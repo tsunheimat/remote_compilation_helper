@@ -101,65 +101,6 @@ fn validate_directory(directory: &Path) -> anyhow::Result<&str> {
 // The source grant held by the caller still excludes cooperating writers; these
 // checks do not replace that grant or promise an atomic snapshot against writers
 // outside the ownership protocol.
-const RESULT_DIRECTORY_PROBE: &str = r#"import os, stat, sys
-root, relative, token = sys.argv[1:]
-parts = relative.split('/')
-if not root.startswith('/') or not parts or any(p in ('', '.', '..') for p in parts):
-    raise ValueError('invalid admitted result path')
-held = [os.open(root, os.O_RDONLY | os.O_DIRECTORY)]
-edges = []
-def identity(metadata):
-    return (metadata.st_dev, metadata.st_ino)
-def unchanged_chain():
-    current = os.stat(root)
-    if not stat.S_ISDIR(current.st_mode) or identity(current) != root_identity:
-        raise ValueError('result source root changed during probe')
-    for parent, name, expected in edges:
-        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        if not stat.S_ISDIR(current.st_mode) or identity(current) != expected:
-            raise ValueError('result parent changed during probe')
-try:
-    root_identity = identity(os.fstat(held[0]))
-    for index, part in enumerate(parts):
-        fd = held[-1]
-        try:
-            metadata = os.stat(part, dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            unchanged_chain()
-            # A directory created while its ancestors were checked invalidates
-            # the earlier miss. Do not persist a sticky absence from that race.
-            try:
-                os.stat(part, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise ValueError('result path appeared during absence probe')
-            print(token + ':absent')
-            break
-        if not stat.S_ISDIR(metadata.st_mode) or index == len(parts) - 1:
-            unchanged_chain()
-            current = os.stat(part, dir_fd=fd, follow_symlinks=False)
-            if (identity(current) != identity(metadata)
-                    or stat.S_IFMT(current.st_mode) != stat.S_IFMT(metadata.st_mode)):
-                raise ValueError('result entry changed during type probe')
-            if stat.S_ISLNK(current.st_mode):
-                print(token + ':symlink')
-            elif not stat.S_ISDIR(current.st_mode):
-                print(token + ':not-directory')
-            else:
-                print(token + ':present')
-            break
-        child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-        held.append(child)
-        opened = os.fstat(child)
-        if not stat.S_ISDIR(opened.st_mode) or identity(opened) != identity(metadata):
-            raise ValueError('result parent replaced between inspection and open')
-        edges.append((fd, part, identity(opened)))
-finally:
-    for fd in reversed(held):
-        os.close(fd)
-"#;
-
 fn probe_command(root: &str, directory: &Path, token: &str) -> anyhow::Result<String> {
     let relative = validate_directory(directory)?;
     anyhow::ensure!(
@@ -167,8 +108,7 @@ fn probe_command(root: &str, directory: &Path, token: &str) -> anyhow::Result<St
         "result probe requires an absolute Unix source root"
     );
     Ok(format!(
-        "python3 -I -S -c {} {} {} {}",
-        shell_escape::escape(RESULT_DIRECTORY_PROBE.into()),
+        "PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH\" exec rch-wkr probe-result-dir {} {} {}",
         shell_escape::escape(root.into()),
         shell_escape::escape(relative.into()),
         shell_escape::escape(token.into()),
@@ -392,16 +332,32 @@ mod tests {
         (directory, session)
     }
 
+    fn probe_result_to_output(
+        result: anyhow::Result<rch_common::worker_ops::ProbePresence>,
+        token: &str,
+    ) -> Output {
+        use std::os::unix::process::ExitStatusExt;
+        match result {
+            Ok(presence) => Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: format!("{token}:{}\n", presence.as_receipt_suffix()).into_bytes(),
+                stderr: Vec::new(),
+            },
+            Err(err) => Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: format!("{err:#}\n").into_bytes(),
+            },
+        }
+    }
+
     fn local_probe(root: &Path, relative: &str) -> anyhow::Result<Presence> {
         let token = "test-receipt";
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(probe_command(
-                root.to_str().unwrap(),
-                Path::new(relative),
-                token,
-            )?)
-            .output()?;
+        let _ = probe_command(root.to_str().unwrap(), Path::new(relative), token)?;
+        let output = probe_result_to_output(
+            rch_common::worker_ops::probe_result_dir(root, relative),
+            token,
+        );
         parse_probe(&output, token)
     }
 
@@ -473,78 +429,92 @@ mod tests {
         }
     }
 
-    // These hooks arrange real renames/creation at the lookup/open boundary.
-    // The probe itself is the exact production program, not a test rewrite.
-    const SWAP_PARENT_ON_OPEN: &str = r#"import os
-_real_open = os.open
-_swapped = False
-def raced_open(path, *args, **kwargs):
-    global _swapped
-    if path == 'reports' and 'dir_fd' in kwargs and not _swapped:
-        _swapped = True
-        parent = kwargs['dir_fd']
-        os.rename('reports', 'retained-reports', src_dir_fd=parent, dst_dir_fd=parent)
-        os.mkdir('reports', dir_fd=parent)
-    return _real_open(path, *args, **kwargs)
-os.open = raced_open
-"#;
+    #[derive(Clone, Copy)]
+    enum ProbeRaceKind {
+        SwapParentOnOpen,
+        SwapTreeOnStat { replace_root: bool },
+        CreateAfterMiss,
+        SwapResultAfterStat,
+    }
 
-    const SWAP_TREE_ON_STAT: &str = r#"import os, sys
-_real_stat = os.stat
-_swapped = False
-def raced_stat(path, *args, **kwargs):
-    global _swapped
-    if path == 'export' and 'dir_fd' in kwargs and not _swapped:
-        _swapped = True
-        root = sys.argv[1]
-        if REPLACE_ROOT:
-            os.rename(root, root + '-retained')
-            os.makedirs(root + '/reports/export')
-        else:
-            os.rename(root + '/reports', root + '/retained-reports')
-            os.makedirs(root + '/reports/export')
-    return _real_stat(path, *args, **kwargs)
-os.stat = raced_stat
-"#;
+    fn raced_probe(root: &Path, race: ProbeRaceKind) -> Output {
+        use rch_common::worker_ops::{ProbeHooks, probe_result_dir_with_hooks};
+        use rustix::fs::{Mode, mkdirat, renameat};
 
-    const CREATE_AFTER_MISS: &str = r#"import os
-_real_stat = os.stat
-_created = False
-def raced_stat(path, *args, **kwargs):
-    global _created
-    try:
-        return _real_stat(path, *args, **kwargs)
-    except FileNotFoundError:
-        if path == 'export' and 'dir_fd' in kwargs and not _created:
-            _created = True
-            os.mkdir('export', dir_fd=kwargs['dir_fd'])
-        raise
-os.stat = raced_stat
-"#;
+        let mode_0700 = Mode::RUSR.union(Mode::WUSR).union(Mode::XUSR);
+        let mut fired = false;
+        let root_buf = root.to_path_buf();
 
-    const SWAP_RESULT_AFTER_STAT: &str = r#"import os
-_real_stat = os.stat
-_swapped = False
-def raced_stat(path, *args, **kwargs):
-    global _swapped
-    metadata = _real_stat(path, *args, **kwargs)
-    if path == 'export' and 'dir_fd' in kwargs and not _swapped:
-        _swapped = True
-        parent = kwargs['dir_fd']
-        os.rename('export', 'retained-export', src_dir_fd=parent, dst_dir_fd=parent)
-        os.mkdir('export', dir_fd=parent)
-    return metadata
-os.stat = raced_stat
-"#;
+        let result = match race {
+            ProbeRaceKind::SwapParentOnOpen => {
+                let mut hook = |parent: &std::fs::File, name: &str| {
+                    if name == "reports" && !fired {
+                        fired = true;
+                        renameat(parent, "reports", parent, "retained-reports").unwrap();
+                        mkdirat(parent, "reports", mode_0700).unwrap();
+                    }
+                };
+                let mut hooks = ProbeHooks {
+                    before_open_child: Some(&mut hook),
+                    ..Default::default()
+                };
+                probe_result_dir_with_hooks(root, "reports/export", &mut hooks)
+            }
+            ProbeRaceKind::SwapTreeOnStat { replace_root } => {
+                let mut hook = |_parent: &std::fs::File, name: &str| {
+                    if name == "export" && !fired {
+                        fired = true;
+                        if replace_root {
+                            let mut retained = root_buf.as_os_str().to_os_string();
+                            retained.push("-retained");
+                            std::fs::rename(&root_buf, PathBuf::from(retained)).unwrap();
+                            std::fs::create_dir_all(root_buf.join("reports/export")).unwrap();
+                        } else {
+                            std::fs::rename(
+                                root_buf.join("reports"),
+                                root_buf.join("retained-reports"),
+                            )
+                            .unwrap();
+                            std::fs::create_dir_all(root_buf.join("reports/export")).unwrap();
+                        }
+                    }
+                };
+                let mut hooks = ProbeHooks {
+                    before_stat_child: Some(&mut hook),
+                    ..Default::default()
+                };
+                probe_result_dir_with_hooks(root, "reports/export", &mut hooks)
+            }
+            ProbeRaceKind::CreateAfterMiss => {
+                let mut hook = |parent: &std::fs::File, name: &str| {
+                    if name == "export" && !fired {
+                        fired = true;
+                        mkdirat(parent, "export", mode_0700).unwrap();
+                    }
+                };
+                let mut hooks = ProbeHooks {
+                    after_stat_miss: Some(&mut hook),
+                    ..Default::default()
+                };
+                probe_result_dir_with_hooks(root, "reports/export", &mut hooks)
+            }
+            ProbeRaceKind::SwapResultAfterStat => {
+                let mut hook = |parent: &std::fs::File, name: &str| {
+                    if name == "export" && !fired {
+                        fired = true;
+                        renameat(parent, "export", parent, "retained-export").unwrap();
+                        mkdirat(parent, "export", mode_0700).unwrap();
+                    }
+                };
+                let mut hooks = ProbeHooks {
+                    after_stat_hit: Some(&mut hook),
+                    ..Default::default()
+                };
+                probe_result_dir_with_hooks(root, "reports/export", &mut hooks)
+            }
+        };
 
-    fn raced_probe(root: &Path, prelude: &str) -> Output {
-        std::process::Command::new("python3")
-            .args(["-I", "-S", "-c"])
-            .arg(format!("{prelude}\n{RESULT_DIRECTORY_PROBE}"))
-            .arg(root)
-            .args(["reports/export", "test-receipt"])
-            .output()
-            .expect("run exact result probe with a controlled filesystem race")
+        probe_result_to_output(result, "test-receipt")
     }
 
     fn assert_race_refused(output: &Output) {
@@ -559,7 +529,7 @@ os.stat = raced_stat
         let root = directory.path().join("source : with ' quotes");
         std::fs::create_dir_all(root.join("reports/export")).unwrap();
         std::fs::write(root.join("reports/export/evidence"), b"retained").unwrap();
-        assert_race_refused(&raced_probe(&root, SWAP_PARENT_ON_OPEN));
+        assert_race_refused(&raced_probe(&root, ProbeRaceKind::SwapParentOnOpen));
         assert_eq!(
             std::fs::read(root.join("retained-reports/export/evidence")).unwrap(),
             b"retained"
@@ -573,9 +543,10 @@ os.stat = raced_stat
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().join("source");
             std::fs::create_dir_all(root.join("reports")).unwrap();
-            let replace_root = if replace_root { "True" } else { "False" };
-            let prelude = format!("REPLACE_ROOT = {replace_root}\n{SWAP_TREE_ON_STAT}");
-            assert_race_refused(&raced_probe(&root, &prelude));
+            assert_race_refused(&raced_probe(
+                &root,
+                ProbeRaceKind::SwapTreeOnStat { replace_root },
+            ));
             assert!(root.join("reports/export").is_dir());
         }
     }
@@ -584,7 +555,10 @@ os.stat = raced_stat
     fn descriptor_probe_refuses_creation_after_a_negative_lookup() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::create_dir(directory.path().join("reports")).unwrap();
-        assert_race_refused(&raced_probe(directory.path(), CREATE_AFTER_MISS));
+        assert_race_refused(&raced_probe(
+            directory.path(),
+            ProbeRaceKind::CreateAfterMiss,
+        ));
         assert!(directory.path().join("reports/export").is_dir());
     }
 
@@ -599,7 +573,10 @@ os.stat = raced_stat
             } else {
                 std::fs::write(reports.join("export"), b"retained file").unwrap();
             }
-            assert_race_refused(&raced_probe(directory.path(), SWAP_RESULT_AFTER_STAT));
+            assert_race_refused(&raced_probe(
+                directory.path(),
+                ProbeRaceKind::SwapResultAfterStat,
+            ));
             assert!(reports.join("export").is_dir());
             assert!(std::fs::symlink_metadata(reports.join("retained-export")).is_ok());
         }
@@ -610,7 +587,7 @@ os.stat = raced_stat
         let (directory, mut session) = fixture(1);
         std::fs::create_dir_all(directory.path().join("reports/export")).unwrap();
         let before = std::fs::read(&session.writer.path).unwrap();
-        let output = raced_probe(directory.path(), SWAP_PARENT_ON_OPEN);
+        let output = raced_probe(directory.path(), ProbeRaceKind::SwapParentOnOpen);
         assert_race_refused(&output);
         assert!(
             settle_result_phase(

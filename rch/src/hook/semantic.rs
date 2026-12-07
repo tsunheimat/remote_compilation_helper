@@ -1,106 +1,146 @@
-//! Bounded, isolated semantic shell planning for shared-workspace verification.
+//! Bounded, pure-Rust semantic shell AST and verification planner.
 //!
-//! The embedded stdlib helper only discovers executable-word spans. Rust owns
-//! every inserted byte; neither side executes shell input or grants permission.
+//! Discovers executable-word insertion spans in-process with zero external
+//! interpreters, subprocesses, or timeouts. Authored shell bytes, quoting,
+//! expansion, cwd changes, operators, and redirects remain in the invoking
+//! shell. Unsupported grammar is an optimization miss (`Ok(None)`), never
+//! permission to execute or a fail-closed runtime error.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, ensure};
 use serde::Deserialize;
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
 
-const HELPER: &str = include_str!("semantic.py");
 const MAX_COMMAND_BYTES: usize = 65_536;
-const MAX_OUTPUT_BYTES: usize = 524_288;
-const MAX_STDERR_BYTES: usize = 8_192;
-const PLAN_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_TOKENS: usize = 4096;
+const MAX_DEPTH: usize = 24;
 
-/// Cheap prefilter only. False positives are harmless; semantics live in the
-/// helper. Bare native compiler commands retain their fast path; compound
-/// commands must be planned as a whole before selecting each stage's backend.
+const CANDIDATE_WORDS: &[&str] = &[
+    "rtk",
+    "go",
+    "cargo",
+    "swift",
+    "pytest",
+    "uv",
+    "npm",
+    "pnpm",
+    "bun",
+    "bunx",
+    "node",
+    "make",
+    "npx",
+    "vitest",
+    "jest",
+    "tsc",
+    "eslint",
+    "prettier",
+    "playwright",
+    "vite",
+    "run_tests.sh",
+];
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_bounded_keyword(haystack: &str, needle: &str, check_right_boundary: bool) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    if nlen == 0 || bytes.len() < nlen {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let idx = offset + rel;
+        let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let end = idx + nlen;
+        let right_ok = !check_right_boundary || end == bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
+/// Fast, zero-allocation token-boundary prefilter. Rejects incidental substrings
+/// inside prose/arguments (such as `good`, `ago`, `ubuntu`, `move`) while matching
+/// bare, path-qualified, or quoted tool invocations (`go`, `/bin/go`, `'go'`).
 pub(super) fn is_candidate(command: &str) -> bool {
     command.len() <= MAX_COMMAND_BYTES
-        && [
-            "go",
-            "cargo",
-            "swift",
-            "pytest",
-            "python",
-            "uv",
-            "npm",
-            "pnpm",
-            "bun",
-            "node",
-            "make",
-            "npx",
-            "vitest",
-            "jest",
-            "tsc",
-            "eslint",
-            "prettier",
-            "playwright",
-            "vite",
-            "run_tests.sh",
-        ]
-        .iter()
-        .any(|word| command.contains(word))
+        && (CANDIDATE_WORDS
+            .iter()
+            .any(|word| contains_bounded_keyword(command, word, true))
+            || contains_bounded_keyword(command, "python", false))
 }
 
-/// A conservative lexical trigger, not a shell parser. Quoted metacharacters
-/// may request planning too; only the bounded structural helper decides spans.
+/// Fast lexical structure check for compound/redirected commands that may
+/// contain either shared-workspace verification or native compilation stages.
 pub(super) fn needs_structure(command: &str) -> bool {
-    command.bytes().any(|byte| b";&|()<>\n\r".contains(&byte))
+    command.len() <= MAX_COMMAND_BYTES
+        && command.bytes().any(|byte| b";&|()<>\n\r".contains(&byte))
         && (is_candidate(command)
             || [
-                "rustc", "gcc", "g++", "clang", "cmake", "ninja", "meson", "nix",
+                "rustc", "gcc", "g++", "clang", "clang++", "cc", "c++", "cmake", "ninja", "meson",
+                "nix",
             ]
             .iter()
-            .any(|word| command.contains(word)))
+            .any(|word| contains_bounded_keyword(command, word, true)))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HookPlan {
-    version: u8,
-    insertions: Vec<HookInsertion>,
+pub(crate) struct HookPlan {
+    pub(crate) version: u8,
+    pub(crate) insertions: Vec<HookInsertion>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HookInsertion {
-    start: usize,
-    end: usize,
-    command_end: usize,
-    word: String,
-    argv: Vec<ArgumentSpan>,
-    env: Vec<String>,
-    verification: bool,
-    native_eligible: bool,
+pub(crate) struct HookInsertion {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) command_end: usize,
+    pub(crate) word: String,
+    pub(crate) argv: Vec<ArgumentSpan>,
+    pub(crate) env: Vec<String>,
+    pub(crate) verification: bool,
+    pub(crate) native_eligible: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ArgumentSpan {
-    start: usize,
-    end: usize,
+pub(crate) struct ArgumentSpan {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
-#[derive(Deserialize)]
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
     version: u8,
     insertions: Vec<Insertion>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Insertion {
+pub(crate) struct Insertion {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) word: String,
+    pub(crate) env: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Word {
+    value: String,
+    raw: String,
     start: usize,
     end: usize,
-    word: String,
-    env: Vec<String>,
+    operator: bool,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct ParseMiss;
 
 fn valid_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -110,15 +150,948 @@ fn valid_env_name(name: &str) -> bool {
         && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-fn apply_plan(command: &str, output: &[u8]) -> Result<Option<String>> {
-    let plan: Plan = serde_json::from_slice(output).context("invalid semantic planner response")?;
-    ensure!(plan.version == 1, "unknown semantic planner version");
-    ensure!(plan.insertions.len() <= 4096, "too many semantic spans");
-    if plan.insertions.is_empty() {
+fn is_assignment(raw: &str) -> bool {
+    let Some((lhs, _)) = raw.split_once('=') else {
+        return false;
+    };
+    let name = lhs.strip_suffix('+').unwrap_or(lhs);
+    valid_env_name(name)
+}
+
+fn is_script_name(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "typecheck",
+        "verify",
+        "build",
+        "check",
+        "test",
+        "lint",
+        "vet",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return (rest.is_empty() || rest.starts_with([':', '.', '-'])) && !rest.contains('\n');
+        }
+    }
+    false
+}
+
+fn is_python_exe(exe: &str) -> bool {
+    if exe == "python" || exe == "python3" {
+        return true;
+    }
+    exe.strip_prefix("python3.")
+        .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_timeout_duration(value: &str) -> bool {
+    let core = value.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(value);
+    if core.is_empty() {
+        return false;
+    }
+    match core.split_once('.') {
+        Some((whole, frac)) => {
+            !whole.is_empty()
+                && !frac.is_empty()
+                && whole.bytes().all(|b| b.is_ascii_digit())
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => core.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+fn is_separator(op: &str) -> bool {
+    matches!(op, ";" | "&&" | "||" | "|" | "|&" | "&" | "(" | ")")
+}
+
+fn is_redirect(op: &str) -> bool {
+    matches!(
+        op,
+        ">" | ">>" | "<" | "<<<" | "<>" | ">&" | "<&" | ">|" | "&>" | "&>>"
+    )
+}
+
+fn is_stateful_builtin(word: &str) -> bool {
+    matches!(
+        word,
+        "export" | "unset" | "declare" | "typeset" | "local" | "readonly" | "set" | "builtin"
+    )
+}
+
+fn is_control_or_forbidden(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "then"
+            | "else"
+            | "elif"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "select"
+            | "function"
+            | "{"
+            | "}"
+            | "[["
+            | "]]"
+            | "coproc"
+            | "alias"
+            | "unalias"
+            | "source"
+            | "."
+            | "eval"
+            | "hash"
+            | "enable"
+            | "disable"
+    ) || (word != "export" && is_stateful_builtin(word))
+}
+
+fn is_shell_whitespace(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
+}
+
+fn next_char(source: &str, index: usize) -> char {
+    source[index..]
+        .chars()
+        .next()
+        .expect("lexer cursor must sit on a valid UTF-8 boundary")
+}
+
+fn char_len_at(source: &str, index: usize) -> usize {
+    next_char(source, index).len_utf8()
+}
+
+fn posix_basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Skip an opaque command or parameter substitution without interpreting its contents.
+fn expansion_end(source: &str, start: usize, depth: usize) -> Result<usize, ParseMiss> {
+    if depth > MAX_DEPTH {
+        return Err(ParseMiss);
+    }
+    let bytes = source.as_bytes();
+    if bytes[start] == b'`' {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return Err(ParseMiss);
+                }
+                i += 1 + char_len_at(source, i + 1);
+            } else if bytes[i] == b'`' {
+                return Ok(i + 1);
+            } else {
+                i += char_len_at(source, i);
+            }
+        }
+        return Err(ParseMiss);
+    }
+    let opening = bytes[start + 1];
+    let closing = if opening == b'(' { b')' } else { b'}' };
+    let mut nesting = 1usize;
+    let mut quote: Option<u8> = None;
+    let mut i = start + 2;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == Some(b'\'') {
+            if b == b'\'' {
+                quote = None;
+            }
+            i += char_len_at(source, i);
+            continue;
+        }
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return Err(ParseMiss);
+            }
+            i += 1 + char_len_at(source, i + 1);
+            continue;
+        }
+        if b == b'`' || source[i..].starts_with("$(") || source[i..].starts_with("${") {
+            i = expansion_end(source, i, depth + 1)?;
+            continue;
+        }
+        if quote == Some(b'"') {
+            if b == b'"' {
+                quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        } else if b == opening {
+            nesting += 1;
+        } else if b == closing {
+            nesting -= 1;
+            if nesting == 0 {
+                return Ok(i + 1);
+            }
+        }
+        i += char_len_at(source, i);
+    }
+    Err(ParseMiss)
+}
+
+/// POSIX single-token lexical unquoting (matching `shlex.split(raw, comments=False, posix=True)`).
+/// Opaque substitutions containing unquoted whitespace split into >1 word and keep `raw`.
+fn decode(raw: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::with_capacity(raw.len());
+    let mut has_token = false;
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\r' | '\n' => {
+                if has_token {
+                    words.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            '\'' => {
+                has_token = true;
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    current.push(inner);
+                }
+                if !closed {
+                    return raw.to_owned();
+                }
+            }
+            '"' => {
+                has_token = true;
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    if inner == '"' {
+                        closed = true;
+                        break;
+                    }
+                    if inner == '\\' {
+                        let Some(escaped) = chars.next() else {
+                            return raw.to_owned();
+                        };
+                        if escaped == '"' || escaped == '\\' {
+                            current.push(escaped);
+                        } else {
+                            current.push('\\');
+                            current.push(escaped);
+                        }
+                    } else {
+                        current.push(inner);
+                    }
+                }
+                if !closed {
+                    return raw.to_owned();
+                }
+            }
+            '\\' => {
+                let Some(escaped) = chars.next() else {
+                    return raw.to_owned();
+                };
+                has_token = true;
+                current.push(escaped);
+            }
+            other => {
+                has_token = true;
+                current.push(other);
+            }
+        }
+    }
+    if has_token {
+        words.push(current);
+    }
+    if words.len() == 1 {
+        words.pop().unwrap_or_else(|| raw.to_owned())
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn lex(source: &str) -> Result<Vec<Word>, ParseMiss> {
+    const OPERATORS: &[&str] = &[
+        "&>>", "<<<", "&&", "||", "|&", ">>", "<<", ">&", "<&", "<>", ">|", "&>",
+    ];
+    let mut result = Vec::new();
+    let mut i = 0usize;
+    while i < source.len() {
+        if result.len() >= MAX_TOKENS {
+            return Err(ParseMiss);
+        }
+        let c = next_char(source, i);
+        if matches!(c, ' ' | '\t' | '\r') {
+            i += 1;
+            continue;
+        }
+        if matches!(c, '\n' | '#') {
+            return Err(ParseMiss);
+        }
+        if source[i..].starts_with("<(") || source[i..].starts_with(">(") {
+            return Err(ParseMiss);
+        }
+        let start = i;
+        if matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')') {
+            let op = OPERATORS
+                .iter()
+                .copied()
+                .find(|candidate| source[i..].starts_with(candidate))
+                .unwrap_or(&source[i..i + 1]);
+            if op == "<<" {
+                return Err(ParseMiss);
+            }
+            i += op.len();
+            result.push(Word {
+                value: op.to_owned(),
+                raw: op.to_owned(),
+                start,
+                end: i,
+                operator: true,
+            });
+            continue;
+        }
+        let mut quote: Option<char> = None;
+        while i < source.len() {
+            let ch = next_char(source, i);
+            if quote == Some('\'') {
+                i += ch.len_utf8();
+                if ch == '\'' {
+                    quote = None;
+                }
+                continue;
+            }
+            if ch == '\\' {
+                if i + 1 >= source.len() {
+                    return Err(ParseMiss);
+                }
+                i += 1 + char_len_at(source, i + 1);
+                continue;
+            }
+            if ch == '`' || source[i..].starts_with("$(") || source[i..].starts_with("${") {
+                i = expansion_end(source, i, 0)?;
+                continue;
+            }
+            if quote == Some('"') {
+                if ch == '"' {
+                    quote = None;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+            if source[i..].starts_with("<(") || source[i..].starts_with(">(") {
+                return Err(ParseMiss);
+            }
+            if is_shell_whitespace(ch) || matches!(ch, ';' | '&' | '|' | '<' | '>' | '(' | ')') {
+                break;
+            }
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+            }
+            i += ch.len_utf8();
+        }
+        if quote.is_some() {
+            return Err(ParseMiss);
+        }
+        let raw = &source[start..i];
+        if raw.is_empty() {
+            return Err(ParseMiss);
+        }
+        result.push(Word {
+            value: decode(raw),
+            raw: raw.to_owned(),
+            start,
+            end: i,
+            operator: false,
+        });
+    }
+    Ok(result)
+}
+
+/// Validate sequence/pipeline/group structure and retain word spans.
+fn invocations(tokens: &[Word]) -> Result<Vec<Vec<Word>>, ParseMiss> {
+    let mut result = Vec::new();
+    let mut current = Vec::new();
+    let mut depth = 0usize;
+    let mut expect_command = true;
+    let mut previous: Option<&str> = None;
+    for token in tokens {
+        if token.operator && is_separator(&token.value) {
+            if !current.is_empty() {
+                result.push(std::mem::take(&mut current));
+                expect_command = false;
+            }
+            let op = token.value.as_str();
+            if op == "(" {
+                if !expect_command {
+                    return Err(ParseMiss);
+                }
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return Err(ParseMiss);
+                }
+            } else if op == ")" {
+                if depth == 0 || (expect_command && !matches!(previous, Some(";" | "&"))) {
+                    return Err(ParseMiss);
+                }
+                depth -= 1;
+                expect_command = false;
+            } else {
+                if expect_command {
+                    return Err(ParseMiss);
+                }
+                expect_command = true;
+            }
+            previous = Some(op);
+        } else {
+            if !expect_command && current.is_empty() {
+                return Err(ParseMiss);
+            }
+            current.push(token.clone());
+            previous = None;
+        }
+    }
+    if !current.is_empty() {
+        result.push(current);
+        expect_command = false;
+    }
+    if depth != 0 || (expect_command && !matches!(previous, Some(";" | "&") | None)) {
+        return Err(ParseMiss);
+    }
+    Ok(result)
+}
+
+fn is_dynamic_fd_binding(raw: &str) -> bool {
+    raw.strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .is_some_and(valid_env_name)
+}
+
+/// Ignore redirections for classification without moving a single byte.
+fn arguments(tokens: &[Word]) -> Result<Vec<Word>, ParseMiss> {
+    let mut kept: Vec<Word> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if token.operator {
+            if !is_redirect(&token.value) || i + 1 == tokens.len() || tokens[i + 1].operator {
+                return Err(ParseMiss);
+            }
+            if let Some(last) = kept.last()
+                && last.end == token.start
+            {
+                if !last.raw.is_empty() && last.raw.bytes().all(|b| b.is_ascii_digit()) {
+                    kept.pop();
+                } else if is_dynamic_fd_binding(&last.raw) {
+                    return Err(ParseMiss);
+                }
+            }
+            i += 2;
+        } else {
+            kept.push(token.clone());
+            i += 1;
+        }
+    }
+    Ok(kept)
+}
+
+fn literal(word: &Word) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = word.raw.chars();
+    while let Some(c) = chars.next() {
+        if quote == Some('\'') {
+            if c == '\'' {
+                quote = None;
+            }
+        } else if c == '\\' {
+            let Some(escaped) = chars.next() else {
+                return false;
+            };
+            if matches!(
+                escaped,
+                '$' | '`' | '*' | '?' | '[' | ']' | '{' | '}' | '~' | '\n'
+            ) {
+                return false;
+            }
+        } else if quote == Some('"') {
+            if c == '"' {
+                quote = None;
+            } else if matches!(c, '$' | '`') {
+                return false;
+            }
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if matches!(c, '$' | '`' | '*' | '?' | '[' | ']' | '{' | '}' | '~') {
+            return false;
+        }
+    }
+    quote.is_none()
+}
+
+fn family(words: &[Word], depth: usize) -> bool {
+    if words.is_empty() || depth > MAX_DEPTH || !literal(&words[0]) {
+        return false;
+    }
+    let exe = posix_basename(&words[0].value);
+    let mut args = &words[1..];
+    if exe == "rch" {
+        return false;
+    }
+    if exe == "rtk" {
+        while !args.is_empty()
+            && matches!(
+                args[0].value.as_str(),
+                "-v" | "-vv" | "-vvv" | "--verbose" | "--ultra-compact" | "--skip-env"
+            )
+        {
+            args = &args[1..];
+        }
+        if args.is_empty() || !literal(&args[0]) {
+            return false;
+        }
+        let mode = args[0].value.as_str();
+        let mut payload = &args[1..];
+        while !payload.is_empty()
+            && matches!(payload[0].value.as_str(), "--ultra-compact" | "--skip-env")
+        {
+            payload = &payload[1..];
+        }
+        if !payload.is_empty() && payload[0].value == "--" {
+            payload = &payload[1..];
+        }
+        if mode == "run" {
+            if payload.is_empty() || !payload.iter().all(literal) {
+                return false;
+            }
+            if matches!(payload[0].value.as_str(), "-c" | "--command") {
+                return payload.len() == 2
+                    && !plan_insertions(&payload[1].value, depth + 1, true).is_empty();
+            }
+            if let Some(cmd) = payload[0].value.strip_prefix("--command=") {
+                return payload.len() == 1 && !plan_insertions(cmd, depth + 1, true).is_empty();
+            }
+            let joined = payload
+                .iter()
+                .map(|w| w.value.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return !plan_insertions(&joined, depth + 1, true).is_empty();
+        }
+        if matches!(mode, "proxy" | "test" | "err" | "summary") {
+            return family(payload, depth + 1);
+        }
+        return family(args, depth + 1);
+    }
+
+    let values: Vec<&str> = args
+        .iter()
+        .map(|w| if literal(w) { w.value.as_str() } else { "" })
+        .collect();
+
+    if matches!(exe, "bash" | "sh") {
+        if args.len() < 2 || !matches!(values[0], "-c" | "-lc") || !literal(&args[1]) {
+            return false;
+        }
+        return !plan_insertions(&args[1].value, depth + 1, true).is_empty();
+    }
+    if matches!(exe, "command" | "exec") {
+        return false;
+    }
+    if matches!(exe, "env" | "nice" | "timeout") {
+        let mut i = 0usize;
+        while i < args.len() {
+            let value = values[i];
+            if exe == "env" && is_assignment(&args[i].value) {
+                i += 1;
+                continue;
+            }
+            if value.is_empty() {
+                return false;
+            }
+            if value == "--" {
+                i += 1;
+                break;
+            }
+            if exe == "env" && matches!(value, "-i" | "--ignore-environment") {
+                i += 1;
+            } else if (exe == "env" && matches!(value, "-C" | "--chdir" | "-u" | "--unset"))
+                || (exe == "nice" && matches!(value, "-n" | "--adjustment"))
+                || (exe == "timeout" && matches!(value, "-s" | "--signal" | "-k" | "--kill-after"))
+            {
+                i += 2;
+            } else if exe == "env"
+                && (value.starts_with("--chdir=") || value.starts_with("--unset="))
+            {
+                i += 1;
+            } else if matches!(exe, "nice" | "timeout") && value.starts_with('-') {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if exe == "timeout" {
+            if i >= args.len() || !is_timeout_duration(values[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return i < args.len() && family(&args[i..], depth + 1);
+    }
+    if matches!(exe, "go" | "cargo" | "swift") {
+        let mut sub_values = &values[..];
+        if exe == "cargo" && sub_values.first().is_some_and(|v| v.starts_with('+')) {
+            sub_values = &sub_values[1..];
+        }
+        let Some(&sub) = sub_values.first() else {
+            return false;
+        };
+        return match exe {
+            "go" => matches!(sub, "test" | "vet" | "build"),
+            "cargo" => matches!(sub, "test" | "t" | "check" | "c" | "build" | "b" | "clippy"),
+            "swift" => matches!(sub, "test" | "build"),
+            _ => false,
+        };
+    }
+    if exe == "pytest" {
+        return true;
+    }
+    if is_python_exe(exe) {
+        let mut i = 0usize;
+        while i < values.len() && matches!(values[i], "-I" | "-B" | "-E" | "-s" | "-S" | "-u") {
+            i += 1;
+        }
+        return values
+            .get(i..i + 2)
+            .is_some_and(|pair| pair == ["-m", "pytest"] || pair == ["-m", "unittest"]);
+    }
+    if exe == "uv" {
+        if values.first().copied() != Some("run") {
+            return false;
+        }
+        let mut i = 1usize;
+        while i < values.len() && values[i].starts_with('-') {
+            i += if matches!(
+                values[i],
+                "--project" | "--directory" | "--package" | "--python" | "--with" | "--group"
+            ) {
+                2
+            } else {
+                1
+            };
+        }
+        return i < args.len() && family(&args[i..], depth + 1);
+    }
+    if exe == "node" {
+        const TAKING_VALUE: &[&str] = &[
+            "--require",
+            "-r",
+            "--import",
+            "--loader",
+            "--experimental-loader",
+            "--test-name-pattern",
+            "--test-skip-pattern",
+            "--test-concurrency",
+            "--test-timeout",
+            "--test-shard",
+            "--test-reporter",
+        ];
+        const STANDALONE: &[&str] = &[
+            "--test-only",
+            "--test-force-exit",
+            "--no-warnings",
+            "--trace-warnings",
+            "--enable-source-maps",
+        ];
+        let mut i = 0usize;
+        while i < args.len() {
+            if !literal(&args[i]) {
+                return false;
+            }
+            let option = args[i].value.as_str();
+            let (flag, has_eq, inline_val) = match option.split_once('=') {
+                Some((f, v)) => (f, true, v),
+                None => (option, false, ""),
+            };
+            if flag == "--test" {
+                return !has_eq || !inline_val.is_empty();
+            }
+            if TAKING_VALUE.contains(&flag) {
+                let val = if has_eq {
+                    inline_val
+                } else {
+                    i += 1;
+                    if i >= args.len() || !literal(&args[i]) {
+                        return false;
+                    }
+                    args[i].value.as_str()
+                };
+                if val.is_empty()
+                    || (flag == "--test-reporter"
+                        && !matches!(val, "spec" | "tap" | "dot" | "junit" | "lcov"))
+                {
+                    return false;
+                }
+            } else if STANDALONE.contains(&option)
+                || (option.starts_with("-r") && !option.starts_with("--") && option.len() > 2)
+            {
+                // Valid standalone option or `-rmodule` short require.
+            } else {
+                return false;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    if matches!(exe, "npm" | "pnpm" | "bun") {
+        let mut i = 0usize;
+        while i < values.len() {
+            let value = values[i];
+            if matches!(
+                value,
+                "--prefix" | "--dir" | "-C" | "--filter" | "--cwd" | "--workspace" | "-w"
+            ) {
+                i += 2;
+            } else if value.starts_with("--prefix=")
+                || value.starts_with("--dir=")
+                || value.starts_with("--filter=")
+                || value.starts_with("--cwd=")
+                || value.starts_with("--workspace=")
+                || matches!(value, "-r" | "--recursive" | "--workspaces")
+            {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= values.len() {
+            return false;
+        }
+        let rest = &values[i..];
+        if rest[0] == "test" || (matches!(exe, "pnpm" | "bun") && is_script_name(rest[0])) {
+            return true;
+        }
+        if matches!(rest[0], "run" | "run-script") && rest.len() > 1 {
+            return is_script_name(rest[1]);
+        }
+        if matches!(rest[0], "exec" | "x") {
+            return i + 1 < args.len() && javascript(&args[i + 1..], depth + 1, false);
+        }
+        return false;
+    }
+    if exe == "make" {
+        let mut targets = Vec::new();
+        let mut i = 0usize;
+        while i < values.len() {
+            let v = values[i];
+            if matches!(v, "-C" | "--directory" | "-f" | "--file" | "-j" | "--jobs") {
+                i += 2;
+                continue;
+            }
+            if v.is_empty() {
+                return false;
+            }
+            if !v.starts_with('-') && !v.contains('=') {
+                targets.push(v);
+            }
+            i += 1;
+        }
+        return !targets.is_empty() && targets.into_iter().all(is_script_name);
+    }
+    if matches!(
+        words[0].value.as_str(),
+        "scripts/run_tests.sh" | "./scripts/run_tests.sh"
+    ) {
+        return true;
+    }
+    javascript(words, depth + 1, true)
+}
+
+fn javascript(words: &[Word], depth: usize, direct: bool) -> bool {
+    if words.is_empty() || depth > MAX_DEPTH {
+        return false;
+    }
+    let mut i = 0usize;
+    if !direct {
+        while i < words.len() {
+            let value = words[i].value.as_str();
+            if matches!(value, "-p" | "--package") {
+                i += 2;
+            } else if value.starts_with("--package=")
+                || matches!(value, "--" | "--no-install" | "--yes" | "-y")
+            {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if i >= words.len() || !literal(&words[i]) {
+        return false;
+    }
+    let exe = posix_basename(&words[i].value);
+    let args: Vec<&str> = words[i + 1..]
+        .iter()
+        .map(|w| if literal(w) { w.value.as_str() } else { "" })
+        .collect();
+    if matches!(exe, "npx" | "bunx") {
+        return javascript(&words[i + 1..], depth + 1, false);
+    }
+    if matches!(exe, "vitest" | "jest" | "tsc" | "eslint") {
+        return true;
+    }
+    if exe == "prettier" {
+        return args.contains(&"--check") || args.contains(&"-c");
+    }
+    !args.is_empty()
+        && ((exe == "playwright" && args[0] == "test") || (exe == "vite" && args[0] == "build"))
+}
+
+pub(crate) fn plan_insertions(source: &str, depth: usize, whole_shell: bool) -> Vec<Insertion> {
+    if depth > MAX_DEPTH || source.contains('\0') || source.len() > MAX_COMMAND_BYTES {
+        return Vec::new();
+    }
+    let Ok(tokens) = lex(source) else {
+        return Vec::new();
+    };
+    let Ok(invocs) = invocations(&tokens) else {
+        return Vec::new();
+    };
+    let mut commands = Vec::with_capacity(invocs.len());
+    for parts in &invocs {
+        let Ok(args) = arguments(parts) else {
+            return Vec::new();
+        };
+        commands.push(args);
+    }
+
+    for words in &commands {
+        let mut prefix = 0usize;
+        while prefix < words.len() {
+            let word = &words[prefix];
+            if is_assignment(&word.raw) || word.value == "!" {
+                prefix += 1;
+            } else if matches!(word.value.as_str(), "command" | "exec") {
+                prefix += 1;
+                while prefix < words.len() && words[prefix].value.starts_with('-') {
+                    let option = words[prefix].value.as_str();
+                    prefix += 1;
+                    if option == "--" {
+                        break;
+                    }
+                    if option == "-a" && word.value == "exec" {
+                        prefix += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if prefix > 0 && prefix < words.len() && is_stateful_builtin(&words[prefix].value) {
+            return Vec::new();
+        }
+    }
+
+    let has_exports = commands
+        .iter()
+        .any(|words| words.first().is_some_and(|w| w.value == "export"));
+    if has_exports
+        && tokens.iter().any(|token| {
+            token.operator
+                && is_separator(&token.value)
+                && !if whole_shell {
+                    matches!(token.value.as_str(), ";" | "&&" | "||")
+                } else {
+                    token.value == ";"
+                }
+        })
+    {
+        return Vec::new();
+    }
+
+    for words in &commands {
+        if words
+            .first()
+            .is_some_and(|w| is_control_or_forbidden(&w.value))
+        {
+            return Vec::new();
+        }
+    }
+
+    let mut edits = Vec::new();
+    let mut exported: Vec<String> = Vec::new();
+    for words in &commands {
+        if words.first().is_some_and(|w| w.value == "export") {
+            if words.len() == 1 {
+                continue;
+            }
+            for word in &words[1..] {
+                let name = match word.raw.split_once('=') {
+                    Some((lhs, _)) => lhs.strip_suffix('+').unwrap_or(lhs),
+                    None => word.raw.as_str(),
+                };
+                if !valid_env_name(name) {
+                    return Vec::new();
+                }
+                if !word.raw.contains('=') && !literal(word) {
+                    return Vec::new();
+                }
+                if !exported.iter().any(|existing| existing == name) {
+                    exported.push(name.to_owned());
+                }
+            }
+            continue;
+        }
+        let mut i = 0usize;
+        let mut env = exported.clone();
+        while i < words.len() && is_assignment(&words[i].raw) {
+            let lhs = words[i]
+                .raw
+                .split_once('=')
+                .map_or(words[i].raw.as_str(), |(k, _)| k);
+            env.push(lhs.strip_suffix('+').unwrap_or(lhs).to_owned());
+            i += 1;
+        }
+        if i < words.len() && words[i].value == "!" && words[i].raw == "!" {
+            i += 1;
+        }
+        while i < words.len()
+            && matches!(words[i].value.as_str(), "command" | "exec")
+            && literal(&words[i])
+        {
+            let builtin = words[i].value.as_str();
+            i += 1;
+            if i < words.len() && words[i].value == "--" {
+                i += 1;
+            } else if i < words.len() && words[i].value.starts_with('-') {
+                break;
+            }
+            if builtin == "exec" && i == words.len() {
+                break;
+            }
+        }
+        if i < words.len() && family(&words[i..], depth) {
+            let word = &words[i];
+            edits.push(Insertion {
+                start: word.start,
+                end: word.end,
+                word: word.raw.clone(),
+                env,
+            });
+        }
+    }
+    edits
+}
+
+fn apply_insertions(command: &str, insertions: Vec<Insertion>) -> Result<Option<String>> {
+    ensure!(insertions.len() <= MAX_TOKENS, "too many semantic spans");
+    if insertions.is_empty() {
         return Ok(None);
     }
     let mut previous_end = 0;
-    for edit in &plan.insertions {
+    for edit in &insertions {
         ensure!(
             edit.start >= previous_end && edit.start < edit.end,
             "unordered or overlapping semantic spans"
@@ -128,14 +1101,14 @@ fn apply_plan(command: &str, output: &[u8]) -> Result<Option<String>> {
             "semantic span does not match authored executable"
         );
         ensure!(
-            edit.env.len() <= 4096 && edit.env.iter().all(|name| valid_env_name(name)),
+            edit.env.len() <= MAX_TOKENS && edit.env.iter().all(|name| valid_env_name(name)),
             "invalid forwarded environment name"
         );
         previous_end = edit.end;
     }
-    let mut rewritten = String::with_capacity(command.len() + plan.insertions.len() * 32);
+    let mut rewritten = String::with_capacity(command.len() + insertions.len() * 32);
     let mut cursor = 0;
-    for edit in plan.insertions {
+    for edit in insertions {
         rewritten.push_str(&command[cursor..edit.start]);
         rewritten.push_str("rch exec --verification");
         for name in edit.env {
@@ -151,20 +1124,195 @@ fn apply_plan(command: &str, output: &[u8]) -> Result<Option<String>> {
     Ok(Some(rewritten))
 }
 
-fn apply_hook_plan(
+#[cfg(test)]
+fn apply_plan(command: &str, output: &[u8]) -> Result<Option<String>> {
+    use anyhow::Context;
+    let plan: Plan = serde_json::from_slice(output).context("invalid semantic planner response")?;
+    ensure!(plan.version == 1, "unknown semantic planner version");
+    apply_insertions(command, plan.insertions)
+}
+
+pub(crate) fn plan_hook_insertions(source: &str) -> Vec<HookInsertion> {
+    if source.contains('\0') || source.len() > MAX_COMMAND_BYTES {
+        return Vec::new();
+    }
+    let Ok(tokens) = lex(source) else {
+        return Vec::new();
+    };
+    let Ok(invocs) = invocations(&tokens) else {
+        return Vec::new();
+    };
+    let mut commands = Vec::with_capacity(invocs.len());
+    for parts in &invocs {
+        let Ok(args) = arguments(parts) else {
+            return Vec::new();
+        };
+        commands.push(args);
+    }
+
+    let scoped_structure = tokens
+        .iter()
+        .any(|token| token.operator && matches!(token.value.as_str(), "&" | "(" | ")"));
+
+    for words in &commands {
+        let mut prefix = 0usize;
+        while prefix < words.len() {
+            let word = &words[prefix];
+            if is_assignment(&word.raw) || word.value == "!" {
+                prefix += 1;
+            } else if matches!(word.value.as_str(), "command" | "exec") {
+                prefix += 1;
+                while prefix < words.len() && words[prefix].value.starts_with('-') {
+                    let option = words[prefix].value.as_str();
+                    prefix += 1;
+                    if option == "--" {
+                        break;
+                    }
+                    if option == "-a" && word.value == "exec" {
+                        prefix += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if prefix > 0 && prefix < words.len() && is_stateful_builtin(&words[prefix].value) {
+            return Vec::new();
+        }
+    }
+
+    let has_exports = commands
+        .iter()
+        .any(|words| words.first().is_some_and(|w| w.value == "export"));
+    if has_exports
+        && tokens
+            .iter()
+            .any(|token| token.operator && is_separator(&token.value) && token.value != ";")
+    {
+        return Vec::new();
+    }
+
+    for words in &commands {
+        if words
+            .first()
+            .is_some_and(|w| is_control_or_forbidden(&w.value))
+        {
+            return Vec::new();
+        }
+    }
+
+    let mut edits = Vec::new();
+    let mut exported: Vec<String> = Vec::new();
+    for (component, words) in invocs.iter().zip(commands.iter()) {
+        if words.first().is_some_and(|w| w.value == "export") {
+            if words.len() == 1 {
+                continue;
+            }
+            for word in &words[1..] {
+                let name = match word.raw.split_once('=') {
+                    Some((lhs, _)) => lhs.strip_suffix('+').unwrap_or(lhs),
+                    None => word.raw.as_str(),
+                };
+                if !valid_env_name(name) {
+                    return Vec::new();
+                }
+                if !word.raw.contains('=') && !literal(word) {
+                    return Vec::new();
+                }
+                if !exported.iter().any(|existing| existing == name) {
+                    exported.push(name.to_owned());
+                }
+            }
+            continue;
+        }
+
+        let mut i = 0usize;
+        let mut env = exported.clone();
+        while i < words.len() && is_assignment(&words[i].raw) {
+            let lhs = words[i]
+                .raw
+                .split_once('=')
+                .map_or(words[i].raw.as_str(), |(k, _)| k);
+            env.push(lhs.strip_suffix('+').unwrap_or(lhs).to_owned());
+            i += 1;
+        }
+        if i < words.len() && words[i].value == "!" && words[i].raw == "!" {
+            i += 1;
+        }
+        while i < words.len()
+            && matches!(words[i].value.as_str(), "command" | "exec")
+            && literal(&words[i])
+        {
+            let builtin = words[i].value.as_str();
+            i += 1;
+            if i < words.len() && words[i].value == "--" {
+                i += 1;
+            } else if i < words.len() && words[i].value.starts_with('-') {
+                break;
+            }
+            if builtin == "exec" && i == words.len() {
+                break;
+            }
+        }
+        let verification = i < words.len() && family(&words[i..], 0);
+        let hook_candidate = i < words.len()
+            && literal(&words[i])
+            && !is_assignment(&words[i].raw)
+            && !words[i].value.starts_with('-')
+            && !matches!(words[i].value.as_str(), "!" | "time");
+        if verification || hook_candidate {
+            let word = &words[i];
+            let first = tokens
+                .iter()
+                .position(|t| t.start == component[0].start)
+                .unwrap_or(0);
+            let last = tokens
+                .iter()
+                .position(|t| t.start == component.last().map_or(0, |c| c.start))
+                .unwrap_or(0);
+            let piped = (first > 0 && matches!(tokens[first - 1].value.as_str(), "|" | "|&"))
+                || (last + 1 < tokens.len()
+                    && matches!(tokens[last + 1].value.as_str(), "|" | "|&"));
+            let native_eligible = env.is_empty()
+                && !scoped_structure
+                && !piped
+                && !component.iter().any(|token| token.operator)
+                && !matches!(
+                    posix_basename(&word.value),
+                    "rtk" | "bash" | "sh" | "env" | "nice" | "timeout"
+                );
+            edits.push(HookInsertion {
+                start: word.start,
+                end: word.end,
+                command_end: words.last().map_or(word.end, |last_word| last_word.end),
+                word: word.raw.clone(),
+                argv: words[i..]
+                    .iter()
+                    .map(|arg| ArgumentSpan {
+                        start: arg.start,
+                        end: arg.end,
+                    })
+                    .collect(),
+                env,
+                verification,
+                native_eligible,
+            });
+        }
+    }
+    edits
+}
+
+fn apply_hook_insertions(
     command: &str,
-    output: &[u8],
+    plan: HookPlan,
     config: &rch_common::RchConfig,
     require_remote: bool,
 ) -> Result<Option<String>> {
-    let plan: HookPlan =
-        serde_json::from_slice(output).context("invalid structural hook response")?;
     ensure!(plan.version == 2, "unknown structural hook version");
     ensure!(
-        plan.insertions.len() <= 4096,
+        plan.insertions.len() <= MAX_TOKENS,
         "too many structural hook spans"
     );
-    // Validate the entire response before accepting any partial rewrite.
     let mut previous_end = 0;
     for edit in &plan.insertions {
         ensure!(
@@ -177,7 +1325,7 @@ fn apply_hook_plan(
             "hook component does not match authored command"
         );
         ensure!(
-            edit.env.len() <= 4096 && edit.env.iter().all(|name| valid_env_name(name)),
+            edit.env.len() <= MAX_TOKENS && edit.env.iter().all(|name| valid_env_name(name)),
             "invalid hook environment name"
         );
         ensure!(
@@ -186,7 +1334,7 @@ fn apply_hook_plan(
         );
         ensure!(
             !edit.argv.is_empty()
-                && edit.argv.len() <= 4096
+                && edit.argv.len() <= MAX_TOKENS
                 && edit.argv[0].start == edit.start
                 && edit.argv[0].end == edit.end,
             "hook argv must start at the authored executable"
@@ -220,10 +1368,6 @@ fn apply_hook_plan(
     let mut cursor = 0;
     let mut changed = false;
     for edit in plan.insertions {
-        // Redirections can occur BETWEEN words (`cargo >log test`). Classify
-        // only the validated authored argv spans so their position cannot
-        // bypass native allowlist/confidence policy. This joined string is
-        // NEVER executed: the rewrite below still preserves all original bytes.
         let component = edit
             .argv
             .iter()
@@ -231,8 +1375,6 @@ fn apply_hook_plan(
             .collect::<Vec<_>>()
             .join(" ");
         let native = super::classify_command(&component);
-        // A generic fallback must not turn an explicitly excluded native
-        // compilation into a shared-workspace bypass of the same policy.
         if native.is_compilation
             && (native.confidence < threshold
                 || native
@@ -272,165 +1414,504 @@ fn apply_hook_plan(
     Ok(Some(rewritten))
 }
 
-fn helper_process() -> Command {
-    let mut process = Command::new("python3");
-    process
-        // The embedded helper is stdlib-only. System sitecustomize/.pth hooks
-        // are not needed and must not consume its bounded startup budget.
-        .args(["-I", "-S", "-c", HELPER])
-        // PATH may resolve python3 to RCH's generic tool shim. Only this
-        // parser subprocess bypasses interception; workload children retain
-        // normal shim behavior and the parent environment is never mutated.
-        .env("RCH_SHIM_BYPASS", "1")
-        .env("RCH_CARGO_WRAPPER_BYPASS", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    process
+#[cfg(test)]
+fn apply_hook_plan(
+    command: &str,
+    output: &[u8],
+    config: &rch_common::RchConfig,
+    require_remote: bool,
+) -> Result<Option<String>> {
+    use anyhow::Context;
+    let plan: HookPlan =
+        serde_json::from_slice(output).context("invalid structural hook response")?;
+    apply_hook_insertions(command, plan, config, require_remote)
+}
+
+fn check_test_fault() -> Result<()> {
+    if let Ok(fault) = std::env::var("RCH_INTERNAL_TEST_PLANNER_FAULT")
+        && !fault.is_empty()
+    {
+        anyhow::bail!("injected semantic planner fault: {fault}");
+    }
+    Ok(())
 }
 
 /// Return an authored-shell rewrite, or `None` on a semantic/grammar miss.
-/// Operational failures are errors for the caller to apply its strict/fallback policy.
-pub(super) async fn plan(command: &str) -> Result<Option<String>> {
-    request_plan(command, None).await
+/// Executes synchronously in-process with zero external process dependencies.
+pub(super) fn plan_sync(command: &str) -> Result<Option<String>> {
+    if command.len() > MAX_COMMAND_BYTES || command.contains('\0') || !is_candidate(command) {
+        return Ok(None);
+    }
+    check_test_fault()?;
+    apply_insertions(command, plan_insertions(command, 0, false))
 }
 
-/// Select a backend per structurally parsed component. Used only for agent
-/// hook compounds; generic shim classification keeps its existing contract.
+/// Async entry point retained for hook/exec/shim call-site compatibility.
+pub(super) async fn plan(command: &str) -> Result<Option<String>> {
+    plan_sync(command)
+}
+
+/// Select a backend per structurally parsed component. Used for agent hook
+/// compounds and candidate fallbacks; runs in-process in pure Rust.
 pub(super) async fn plan_for_hook(
     command: &str,
     config: &rch_common::RchConfig,
 ) -> Result<Option<String>> {
-    request_plan(command, Some(config)).await
-}
-
-async fn request_plan(
-    command: &str,
-    hook_config: Option<&rch_common::RchConfig>,
-) -> Result<Option<String>> {
-    if command.len() > MAX_COMMAND_BYTES
-        || command.contains('\0')
-        || (hook_config.is_none() && !is_candidate(command))
-    {
+    if command.len() > MAX_COMMAND_BYTES || command.contains('\0') {
         return Ok(None);
     }
-    let request = if hook_config.is_some() {
-        serde_json::json!({ "command": command, "mode": "hook" })
-    } else {
-        serde_json::json!({ "command": command })
+    check_test_fault()?;
+    let plan = HookPlan {
+        version: 2,
+        insertions: plan_hook_insertions(command),
     };
-    let request = serde_json::to_vec(&request)?;
-    let started = std::time::Instant::now();
-    let mut child = helper_process()
-        .spawn()
-        .context("start isolated semantic planner")?;
-    let mut stdin = child.stdin.take().context("planner stdin unavailable")?;
-    let stdout = child.stdout.take().context("planner stdout unavailable")?;
-    let stderr = child.stderr.take().context("planner stderr unavailable")?;
-    let spawn_elapsed = started.elapsed();
-    // Keep bounded progress outside the cancelled future. A plain timeout used
-    // to discard the distinction between helper startup, pipe EOF and child
-    // exit. These counters are diagnostic only: no late output is accepted,
-    // budget renewed, helper retried, or command/stream contents disclosed.
-    let mut request_sent = false;
-    let mut stdout_eof = false;
-    let mut stderr_eof = false;
-    let mut waiting_for_exit = false;
-    let mut output = Vec::new();
-    let mut diagnostics = Vec::new();
-    let result = tokio::time::timeout(PLAN_TIMEOUT, async {
-        let write = async {
-            stdin.write_all(&request).await?;
-            // EOF terminates the helper's bounded read. Explicitly close the
-            // pipe rather than relying on AsyncWrite shutdown semantics.
-            drop(stdin);
-            request_sent = true;
-            Ok::<_, std::io::Error>(())
-        };
-        let read_stdout = async {
-            stdout
-                .take((MAX_OUTPUT_BYTES + 1) as u64)
-                .read_to_end(&mut output)
-                .await?;
-            ensure!(
-                output.len() <= MAX_OUTPUT_BYTES,
-                "semantic planner stdout limit"
-            );
-            stdout_eof = true;
-            Ok::<_, anyhow::Error>(())
-        };
-        let read_stderr = async {
-            stderr
-                .take((MAX_STDERR_BYTES + 1) as u64)
-                .read_to_end(&mut diagnostics)
-                .await?;
-            ensure!(
-                diagnostics.len() <= MAX_STDERR_BYTES,
-                "semantic planner stderr limit"
-            );
-            stderr_eof = true;
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(
-            async { write.await.map_err(anyhow::Error::from) },
-            read_stdout,
-            read_stderr
-        )?;
-        waiting_for_exit = true;
-        let status = child.wait().await?;
-        if !status.success() {
-            bail!(
-                "semantic planner exited {status}: {}",
-                String::from_utf8_lossy(&diagnostics)
-            );
-        }
-        match hook_config {
-            Some(config) => apply_hook_plan(
-                command,
-                &output,
-                config,
-                super::exec_requires_remote() || super::role_requires_remote(config.general.role),
-            ),
-            None => apply_plan(command, &output),
-        }
-    })
-    .await;
-    match result {
-        Ok(Ok(plan)) => Ok(plan),
-        Ok(Err(error)) => {
-            let _ = child.kill().await;
-            Err(error)
-        }
-        Err(error) => {
-            let phase = if waiting_for_exit {
-                "exit"
-            } else if request_sent {
-                "pipes"
-            } else {
-                "stdin"
-            };
-            // This status is observed AFTER the deadline, never evidence of
-            // timely completion. try_wait reaps only our exact owned child.
-            let child_after_deadline = child.try_wait();
-            let detail = format!(
-                "semantic planner timed out (phase={phase}; elapsed_ms={}; spawn_ms={}; \
-                 request_sent={request_sent}; stdout_bytes={}; stdout_eof={stdout_eof}; \
-                 stderr_bytes={}; stderr_eof={stderr_eof}; child_after_deadline={child_after_deadline:?})",
-                started.elapsed().as_millis(),
-                spawn_elapsed.as_millis(),
-                output.len(),
-                diagnostics.len(),
-            );
-            let _ = child.kill().await;
-            Err(error).context(detail)
-        }
-    }
+    apply_hook_insertions(
+        command,
+        plan,
+        config,
+        super::exec_requires_remote() || super::role_requires_remote(config.general.role),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rewrite(command: &str) -> String {
+        plan_sync(command)
+            .unwrap()
+            .unwrap_or_else(|| command.to_owned())
+    }
+
+    fn sh_quote(s: &str) -> String {
+        shell_escape::unix::escape(std::borrow::Cow::Borrowed(s)).into_owned()
+    }
+
+    #[test]
+    fn validates_schema_and_utf8_spans() {
+        let command = "printf é; pytest -q";
+        let output =
+            br#"{"version":1,"insertions":[{"start":11,"end":17,"word":"pytest","env":[]}]}"#;
+        assert_eq!(
+            apply_plan(command, output).unwrap().unwrap(),
+            "printf é; rch exec --verification -- pytest -q"
+        );
+        for output in [
+            r#"{"version":2,"insertions":[]}"#,
+            r#"{"version":1,"insertions":[],"grant":true}"#,
+            r#"{"version":1,"insertions":[{"start":8,"end":17,"word":"pytest","env":[]}]}"#,
+            r#"{"version":1,"insertions":[{"start":11,"end":17,"word":"pytest","env":["X;id"]}]}"#,
+            r#"{"version":1,"insertions":[{"start":11,"end":17,"word":"pytest","env":[]},{"start":11,"end":17,"word":"pytest","env":[]}]}"#,
+        ] {
+            assert!(apply_plan(command, output.as_bytes()).is_err(), "{output}");
+        }
+    }
+
+    #[test]
+    fn keeps_original_bytes_and_forwards_prefix_environment() {
+        let output = br#"{"version":1,"insertions":[{"start":6,"end":12,"word":"pytest","env":["X"]},{"start":16,"end":18,"word":"go","env":[]}]}"#;
+        assert_eq!(
+            apply_plan("X='a' pytest && go test", output)
+                .unwrap()
+                .unwrap(),
+            "X='a' rch exec --verification --forward-env X -- pytest && rch exec --verification -- go test"
+        );
+        assert!(!is_candidate("git status"));
+        assert!(!is_candidate("git commit -m 'good algorithm on ubuntu'"));
+        assert!(!is_candidate(&"x".repeat(MAX_COMMAND_BYTES + 1)));
+    }
+
+    #[tokio::test]
+    async fn embedded_helper_plans_without_sibling_imports() {
+        assert_eq!(
+            plan("cd pkg && python3 -m pytest -q 2>&1 | tee out")
+                .await
+                .unwrap()
+                .unwrap(),
+            "cd pkg && rch exec --verification -- python3 -m pytest -q 2>&1 | tee out"
+        );
+        assert!(plan("printf 'pytest'").await.unwrap().is_none());
+    }
+
+    #[test]
+    fn nested_exports_and_conditionals_have_one_shell_owner() {
+        let inner = "export GOTOOLCHAIN=local GOSUMDB=off GOFLAGS=-mod=mod \
+            GOPROXY=file:///fixture/module-proxy \
+            RCH_ACCEPT_LITERAL='literal value ; $HOME 中文'; \
+            go test -v -count=1 ./... && node --test probe.test.cjs";
+        for source in [
+            inner,
+            "false && export X=wrong; go test || node --test probe.test.cjs",
+        ] {
+            assert_eq!(rewrite(source), source);
+            for prefix in [
+                "rtk proxy sh -c ",
+                "rtk proxy bash -c ",
+                "rtk run -c ",
+                "rtk run ",
+            ] {
+                let command = format!("{prefix}{}", sh_quote(source));
+                assert_eq!(
+                    rewrite(&command),
+                    format!("rch exec --verification -- {command}")
+                );
+                assert!(plan_insertions(&command, 0, false)[0].env.is_empty());
+            }
+        }
+        for source in [
+            "(export X=1); go test",
+            "export X=1 | go test",
+            "export X=1 & go test",
+            "export X=1; go test | node --test",
+            "export -n X; go test && node --test",
+            "export X=1; eval 'go test'",
+            "export X=1; if true; then go test; fi",
+        ] {
+            let command = format!("rtk proxy sh -c {}", sh_quote(source));
+            assert_eq!(rewrite(&command), command);
+        }
+    }
+
+    #[test]
+    fn rtk_literal_export_quoted_segments() {
+        let inner = "export GOTOOLCHAIN=local GOSUMDB=off GOFLAGS=-mod=mod \
+            GOPROXY=file:///mnt/vibe-coding-share/scratch/\
+            rch-rtk-live-01a1387e-20261015T044808Z-00d4c2/module-proxy \
+            RCH_ACCEPT_LITERAL='literal value ; $HOME 中文'; \
+            /usr/local/go/bin/go test -v -count=1 ./...";
+        for prefix in [
+            "rtk run -c ",
+            "rtk run ",
+            "rtk proxy sh -c ",
+            "rtk proxy bash -c ",
+        ] {
+            let command = format!("{prefix}{}", sh_quote(inner));
+            assert_eq!(
+                rewrite(&command),
+                format!("rch exec --verification -- {command}")
+            );
+        }
+        for value in [
+            inner,
+            "'go' test",
+            "literal \\\" quote",
+            "'$HOME' ; `data` * [x] {a,b} ~ 中文",
+        ] {
+            let raw = sh_quote(value);
+            let words = lex(&raw).unwrap();
+            assert_eq!(words.len(), 1);
+            assert!(literal(&words[0]), "{raw}");
+            assert_eq!(words[0].value, value);
+        }
+    }
+
+    #[test]
+    fn rtk_dynamic_and_unsupported_shell_sources_still_miss() {
+        let quoted_dynamic_tool = format!("rtk run -c {}", sh_quote("export X=x; \"$TOOL\" test"));
+        let quoted_if = format!("rtk proxy sh -c {}", sh_quote("if true; then go test; fi"));
+        let quoted_eval = format!("rtk proxy sh -c {}", sh_quote("eval 'go test'"));
+        let quoted_printf = format!("rtk run -c {}", sh_quote("printf '%s' 'go test $HOME'"));
+        for command in [
+            "rtk run -c \"export X='$HOME'; go test\"",
+            "rtk run -c 'go test '$SUFFIX",
+            "rtk run -c 'go test '$(printf ./...)",
+            "rtk run -c 'go test '`printf ./...`",
+            "rtk run -c $'go test'",
+            "rtk run -c *.sh",
+            "rtk run -c 'go test",
+            quoted_dynamic_tool.as_str(),
+            quoted_if.as_str(),
+            quoted_eval.as_str(),
+            quoted_printf.as_str(),
+        ] {
+            assert_eq!(rewrite(command), command, "{command}");
+        }
+    }
+
+    #[test]
+    fn rtk_046_shell_proxy_and_filtered_workloads() {
+        for command in [
+            "rtk run -c 'cargo build --release'",
+            "rtk run --command='go test ./...'",
+            "rtk run 'export A=literal; /usr/local/go/bin/go test ./...'",
+            "rtk run go test ./...",
+            "rtk proxy sh -c 'go test ./... && node --test probe.test.cjs'",
+            "rtk --ultra-compact cargo test --offline -- --nocapture",
+            "rtk go test ./...",
+            "rtk go build ./...",
+            "rtk test bun test",
+            "rtk err bun build entry.ts",
+            "rtk summary bun build entry.ts",
+            "rtk proxy /usr/local/go/bin/go test ./...",
+            "rtk test /opt/bun/bin/bun test",
+            "rtk cargo build --release",
+        ] {
+            assert_eq!(
+                rewrite(command),
+                format!("rch exec --verification -- {command}"),
+                "{command}"
+            );
+        }
+        for command in [
+            "rtk run -c 'printf cargo; exit 7'",
+            "rtk proxy git status",
+            "rtk git status",
+            "rtk git commit -m 'fix go test timeout'",
+            "rtk run 'echo go test'",
+            "rtk go --help",
+            "rtk cargo --version",
+        ] {
+            assert_eq!(rewrite(command), command, "{command}");
+        }
+    }
+
+    #[test]
+    fn sibling_families_and_rch_extensions() {
+        let commands = [
+            "go test ./...",
+            "go vet ./...",
+            "go build ./cmd/server",
+            "npm test",
+            "npm --prefix web run build",
+            "npm --prefix=web run test:unit",
+            "pnpm run typecheck",
+            "pnpm --filter web test",
+            "pnpm -r run lint",
+            "bun test",
+            "bun run build",
+            "bun typecheck",
+            "bun x tsc --noEmit",
+            "node --test test/example.test.js",
+            "node --test=foo",
+            "python3 -m pytest -q",
+            "python -m unittest discover",
+            "python3.12 -I -m pytest",
+            "uv run pytest -q",
+            "uv run --project web python -m unittest",
+            "cargo test --locked",
+            "cargo check --locked",
+            "cargo build --locked",
+            "cargo clippy --locked",
+            "cargo +nightly test",
+            "make test",
+            "make test-unit",
+            "make -C web check",
+            "/usr/local/go/bin/go test ./...",
+            "PATH=$HOME/bin:$PATH go test ./...",
+            "swift test --parallel",
+            "swift build -c release",
+            "rtk swift test",
+            "tools/rtk proxy swift build -c debug",
+            "env -C . go test ./...",
+            "env SECRET=value go test ./...",
+            "env X=\"$VALUE\" go test ./...",
+            "command go test ./...",
+            "exec pytest -q",
+            "bash -c 'go test ./...'",
+            "sh -lc 'cd web && npm test'",
+            "timeout --kill-after=5s 30s go test ./...",
+            "nice -n 3 pytest",
+            "npx --package jest@30 jest fixture.test.cjs",
+            "npm exec -- tsc --noEmit",
+            "pnpm exec playwright test",
+            "bunx vitest run",
+            "prettier --check .",
+            "vite build",
+            "eslint .",
+            "./scripts/run_tests.sh",
+        ];
+        for command in commands {
+            assert_eq!(plan_insertions(command, 0, false).len(), 1, "{command}");
+            assert!(
+                rewrite(command).contains("rch exec --verification"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_data_opaque_and_already_rewritten_unchanged() {
+        let commands = [
+            "git status",
+            "printf 'pytest'",
+            "echo go test",
+            "npm install",
+            "bun dev",
+            "python app.py",
+            "uv sync",
+            "swift run",
+            "prettier --write .",
+            "rch exec --verification -- pytest",
+            "env X=1 rch exec -- pytest",
+            "go $OP ./...",
+            "${TOOL} test",
+            "'go test'",
+            "command -v pytest",
+            "exec -a other pytest",
+            "if true; then pytest; fi",
+            "for x in 1; do pytest; done",
+            "{ pytest; }",
+            "f() { pytest; }; f",
+            "alias pytest=other; pytest",
+            "eval 'pytest'",
+            "source x; pytest",
+            "pytest <(printf x)",
+            "pytest <<EOF\nx\nEOF",
+            "pytest # comment",
+            "pytest\necho done",
+            "pytest &&",
+            "pytest 'broken",
+            "pytest >",
+            "pytest $(unterminated",
+            "pytest | | echo x",
+            "(pytest",
+            "pytest )",
+            "printf $(pytest)",
+            "bash -c \"pytest $ARGS\"",
+        ];
+        for command in commands {
+            assert_eq!(rewrite(command), command, "{command}");
+        }
+    }
+
+    #[test]
+    fn exact_authored_structure_and_spans() {
+        let command =
+            "printf é; cd \"web dir\" && X=\"a b\" pytest 2>&1 | tee out; go test ./...>last &";
+        assert_eq!(
+            rewrite(command),
+            "printf é; cd \"web dir\" && X=\"a b\" rch exec --verification --forward-env X -- pytest 2>&1 | tee out; rch exec --verification -- go test ./...>last &"
+        );
+        assert_eq!(
+            rewrite("2>err pytest -q"),
+            "2>err rch exec --verification -- pytest -q"
+        );
+        assert_eq!(
+            rewrite("pytest >out -q"),
+            "rch exec --verification -- pytest >out -q"
+        );
+        assert_eq!(
+            rewrite("(pytest && go test)"),
+            "(rch exec --verification -- pytest && rch exec --verification -- go test)"
+        );
+    }
+
+    #[test]
+    fn planning_is_pure_and_never_evaluates_substitutions() {
+        let fixture = tempfile::Builder::new()
+            .prefix("rch-semantic-isolation-")
+            .tempdir()
+            .unwrap()
+            .keep();
+        let marker = fixture.join("must-not-exist");
+        let command = format!("pytest $(touch {})", marker.display());
+        let rewritten = plan_sync(&command).unwrap().unwrap();
+        assert!(rewritten.starts_with("rch exec --verification -- pytest"));
+        assert!(
+            !marker.exists(),
+            "planning must never evaluate substitutions"
+        );
+    }
+
+    #[test]
+    fn exports_with_ambiguous_scope_stay_unchanged() {
+        for command in [
+            "export X=1 && pytest",
+            "(export X=1); pytest",
+            "export X=1 | pytest",
+            "false && export X=1; pytest",
+            "export -n X; pytest",
+            "export $NAMES; pytest",
+            "export \"X=$VALUE\"; pytest",
+            "export X=1; unset X; pytest",
+            "set -a; X=1; pytest",
+            "declare -x X=1; pytest",
+            "command export X=1; pytest",
+            "command -- export TEST_X=expected; pytest -q",
+            "command -p export TEST_X=expected; pytest -q",
+            "command -- command -- export TEST_X=expected; pytest -q",
+            "X=1 export X; pytest",
+            "export X+; pytest",
+        ] {
+            assert_eq!(rewrite(command), command, "{command}");
+        }
+    }
+
+    #[test]
+    fn enforces_bounds_and_limits() {
+        assert!(
+            plan_sync(&format!("pytest {}", "x".repeat(MAX_COMMAND_BYTES)))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            plan_sync(&format!("{}pytest{}", "(".repeat(30), ")".repeat(30)))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            plan_sync(&format!("pytest {}", "x ".repeat(5000)))
+                .unwrap()
+                .is_none()
+        );
+        assert!(plan_sync("pytest\0bad").unwrap().is_none());
+    }
+
+    #[test]
+    fn node_leading_options_and_boundaries_match_shared_verification_contract() {
+        for command in [
+            "node --import 'setup with spaces.mjs' --test 'literal ; $HOME' ''",
+            "node --require setup.cjs --test tests/unit.cjs",
+            "node -r setup.cjs --test",
+            "node -rsetup.cjs --test",
+            "node --loader custom-loader --test",
+            "node --experimental-loader custom-loader --test",
+            "node --require=setup.cjs --import=setup.mjs --loader=loader --test",
+            "node --no-warnings --trace-warnings --enable-source-maps --test",
+            "node --test-name-pattern='some test' --test-skip-pattern slow --test",
+            "node --test-concurrency 2 --test-timeout=5000 --test-shard 1/2 --test",
+            "node --test-only --test-force-exit --test-reporter tap --test=tests/unit.cjs",
+            "/usr/bin/node --import setup.mjs --test",
+        ] {
+            for prefix in ["", "rtk proxy ", "env CI=1 "] {
+                let source = format!("{prefix}{command}");
+                assert_eq!(
+                    plan_sync(&source).unwrap().as_deref(),
+                    Some(format!("rch exec --verification -- {source}").as_str()),
+                    "{source}"
+                );
+            }
+            let nested = format!("rtk run -c {}", shell_escape::escape(command.into()));
+            assert_eq!(
+                plan_sync(&nested).unwrap().as_deref(),
+                Some(format!("rch exec --verification -- {nested}").as_str()),
+                "{nested}"
+            );
+        }
+
+        for command in [
+            "node app.js --test",
+            "node --require setup.cjs app.js --test",
+            "node --require --test app.js",
+            "node --import --test",
+            "node -r --test",
+            "node --test-name-pattern --test",
+            "node --import= --test",
+            "node --loader --test",
+            "node --test-reporter custom.mjs --test",
+            "node --test-reporter --test",
+            "node --test=",
+            "node -- --test",
+            "node --watch --test",
+            "node --unknown-option --test",
+            "node --no-warnings=yes --test",
+            "node --import $MODULE --test",
+            "node --eval 'console.log(1)' --test",
+            "node --print '1' --test",
+        ] {
+            assert!(plan_sync(command).unwrap().is_none(), "{command}");
+        }
+    }
 
     #[tokio::test]
     async fn structural_hook_selects_each_backend_independently_of_stage_order() {
@@ -597,129 +2078,5 @@ mod tests {
                 "{invalid}"
             );
         }
-    }
-
-    #[test]
-    fn validates_schema_and_utf8_spans() {
-        let command = "printf é; pytest -q";
-        let output =
-            br#"{"version":1,"insertions":[{"start":11,"end":17,"word":"pytest","env":[]}]}"#;
-        assert_eq!(
-            apply_plan(command, output).unwrap().unwrap(),
-            "printf é; rch exec --verification -- pytest -q"
-        );
-        for output in [
-            r#"{"version":2,"insertions":[]}"#,
-            r#"{"version":1,"insertions":[],"grant":true}"#,
-            r#"{"version":1,"insertions":[{"start":8,"end":17,"word":"pytest","env":[]}]}"#,
-            r#"{"version":1,"insertions":[{"start":11,"end":17,"word":"pytest","env":["X;id"]}]}"#,
-            r#"{"version":1,"insertions":[{"start":11,"end":17,"word":"pytest","env":[]},{"start":11,"end":17,"word":"pytest","env":[]}]}"#,
-        ] {
-            assert!(apply_plan(command, output.as_bytes()).is_err(), "{output}");
-        }
-    }
-
-    #[test]
-    fn keeps_original_bytes_and_forwards_prefix_environment() {
-        let output = br#"{"version":1,"insertions":[{"start":6,"end":12,"word":"pytest","env":["X"]},{"start":16,"end":18,"word":"go","env":[]}]}"#;
-        assert_eq!(
-            apply_plan("X='a' pytest && go test", output)
-                .unwrap()
-                .unwrap(),
-            "X='a' rch exec --verification --forward-env X -- pytest && rch exec --verification -- go test"
-        );
-        assert!(!is_candidate("git status"));
-        assert!(!is_candidate(&"x".repeat(MAX_COMMAND_BYTES + 1)));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn planner_helper_bypasses_python_shim_only() {
-        use std::os::unix::fs::PermissionsExt;
-
-        // Retain the fixture: repository instructions forbid deleting files.
-        let fixture = tempfile::Builder::new()
-            .prefix("rch-semantic-shim-")
-            .tempdir()
-            .unwrap()
-            .keep();
-        // Resolve the actual PATH-selected interpreter before replacing PATH.
-        // /usr/bin/python3 may be a platform developer-tool launcher rather
-        // than that interpreter. Resolution is setup, not semantic planning;
-        // the real helper below still has the unchanged PLAN_TIMEOUT budget.
-        let interpreter = tokio::time::timeout(
-            Duration::from_secs(5),
-            Command::new("python3")
-                .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
-                .env("RCH_SHIM_BYPASS", "1")
-                .env("RCH_CARGO_WRAPPER_BYPASS", "1")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(interpreter.status.success(), "{interpreter:?}");
-        let interpreter = String::from_utf8(interpreter.stdout).unwrap();
-        let interpreter = std::path::Path::new(interpreter.trim());
-        assert!(interpreter.is_absolute() && interpreter.is_file());
-        let interpreter = shell_escape::escape(interpreter.to_string_lossy());
-        let sentinel = fixture.join("python3");
-        std::fs::write(
-            &sentinel,
-            format!(
-                "#!/bin/sh\n\
-                 test \"$RCH_SHIM_BYPASS\" = 1 || exit 81\n\
-                 test \"$RCH_CARGO_WRAPPER_BYPASS\" = 1 || exit 82\n\
-                 test \"$1\" = -I || exit 83\n\
-                 test \"$2\" = -S || exit 84\n\
-                 test \"$3\" = -c || exit 85\n\
-                 exec {interpreter} \"$@\"\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let shim_before = std::env::var_os("RCH_SHIM_BYPASS");
-        let cargo_before = std::env::var_os("RCH_CARGO_WRAPPER_BYPASS");
-        let mut process = helper_process();
-        process.env("PATH", &fixture);
-        let mut child = process.spawn().unwrap();
-        let mut input = child.stdin.take().unwrap();
-        input
-            .write_all(br#"{"command":"go test ./..."}"#)
-            .await
-            .unwrap();
-        drop(input);
-        let output = tokio::time::timeout(PLAN_TIMEOUT, child.wait_with_output())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "shim sentinel failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            apply_plan("go test ./...", &output.stdout)
-                .unwrap()
-                .unwrap(),
-            "rch exec --verification -- go test ./..."
-        );
-        assert_eq!(std::env::var_os("RCH_SHIM_BYPASS"), shim_before);
-        assert_eq!(std::env::var_os("RCH_CARGO_WRAPPER_BYPASS"), cargo_before);
-        // A separately constructed workload receives no bypass overrides.
-        assert_eq!(Command::new("go").as_std().get_envs().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn embedded_helper_plans_without_sibling_imports() {
-        assert_eq!(
-            plan("cd pkg && python3 -m pytest -q 2>&1 | tee out")
-                .await
-                .unwrap()
-                .unwrap(),
-            "cd pkg && rch exec --verification -- python3 -m pytest -q 2>&1 | tee out"
-        );
-        assert!(plan("printf 'pytest'").await.unwrap().is_none());
     }
 }

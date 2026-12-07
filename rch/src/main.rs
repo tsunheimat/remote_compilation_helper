@@ -2144,7 +2144,13 @@ fn reliability_metrics_requested(cli: &Cli) -> bool {
 /// Current-thread runtime uses a single thread, drastically reducing startup time.
 fn main() {
     #[cfg(unix)]
+    rch_common::worker_ops::source_lock_fast_entrypoint();
+    #[cfg(unix)]
     if let Some(code) = guarded_exec::subreaper_entrypoint() {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
+    if let Some(code) = commands::shim::multicall_entrypoint() {
         std::process::exit(code);
     }
     // Every agent Bash command runs this binary as a hook. Answer the common

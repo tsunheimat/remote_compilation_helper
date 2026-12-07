@@ -1259,179 +1259,88 @@ fn run_planner_hook(fixture: &Fixture, tools: &Path, source: &str, strict: Optio
 }
 
 #[test]
-fn planner_operational_failures_preserve_strict_hook_policy_and_normal_controls() {
+fn planner_runs_in_process_without_python_and_fault_preserves_strict_hook_policy() {
     let fixture = Fixture::new();
-    for (name, body, diagnostic) in [
-        ("missing", None, "start isolated semantic planner"),
-        (
-            "failed",
-            Some("/bin/cat >/dev/null; printf 'owned planner failure' >&2; exit 19"),
-            "semantic planner exited",
-        ),
-        (
-            "malformed",
-            Some("/bin/cat >/dev/null; printf '{'"),
-            "invalid structural hook response",
-        ),
-        (
-            "excess-output",
-            Some("/bin/cat >/dev/null; exec /usr/bin/python3 -I -S -c 'print(\"x\" * 524289)'"),
-            "semantic planner stdout limit",
-        ),
+    // 1. Pure-Rust planner needs no python3 on PATH and ignores broken python3 shims.
+    let broken_python = planner_fixture(
+        &fixture,
+        "broken-python",
+        Some("printf 'python3 must never be spawned by native Rust planner' >&2; exit 99"),
+    );
+    fixture.configure("hybrid", true);
+    for tools in [&fixture.root.join("missing-python"), &broken_python] {
+        std::fs::create_dir_all(tools).unwrap();
+        let output = run_planner_hook(&fixture, tools, "pytest -q && cargo test", Some("1"));
+        assert!(output.status.success());
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            response["hookSpecificOutput"]["updatedInput"]["command"],
+            "rch exec --verification --require-remote -- pytest -q && rch exec --require-remote -- cargo test"
+        );
+        assert!(output.stderr.is_empty());
+    }
+
+    // 2. Operational planner failures still obey strict/non-strict hook policy.
+    let empty_tools = planner_fixture(&fixture, "fault", None);
+    for (role, policy, allow_fallback, strict) in [
+        ("hybrid", Some("1"), true, true),
+        ("dispatcher", None, true, true),
+        ("hybrid", None, false, true),
+        ("hybrid", None, true, false),
+        ("dispatcher", Some("0"), true, false),
     ] {
-        let tools = planner_fixture(&fixture, name, body);
-        for (role, policy, allow_fallback, strict) in [
-            ("hybrid", Some("1"), true, true),
-            ("dispatcher", None, true, true),
-            ("hybrid", None, false, true),
-            ("hybrid", None, true, false),
-            ("dispatcher", Some("0"), true, false),
-        ] {
-            fixture.configure(role, allow_fallback);
-            for source in ["pytest -q", "pytest -q && cargo test"] {
-                let output = run_planner_hook(&fixture, &tools, source, policy);
-                assert!(
-                    output.status.success(),
-                    "the hook protocol must still return a valid decision"
-                );
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(
-                    stderr.contains(diagnostic),
-                    "{name}/{role}/{policy:?}: {stderr}"
-                );
-                if strict {
-                    let response: Value = serde_json::from_slice(&output.stdout)
-                        .unwrap_or_else(|error| panic!("strict planner failure must deny, not allow unchanged: {name}/{source}: {error}; {stderr}"));
-                    assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
-                    let reason = response["hookSpecificOutput"]["permissionDecisionReason"]
-                        .as_str()
-                        .unwrap();
-                    assert!(
-                        reason.contains("planner") && reason.contains("remote"),
-                        "{reason}"
-                    );
-                    assert!(
-                        response
-                            .pointer("/hookSpecificOutput/updatedInput")
-                            .is_none()
-                    );
-                } else {
-                    assert!(
-                        output.stdout.is_empty(),
-                        "non-strict miss policy remains unchanged"
-                    );
-                }
-                assert!(!fixture.root.join("state/job-leases").exists());
+        fixture.configure(role, allow_fallback);
+        for source in ["pytest -q", "pytest -q && cargo test"] {
+            let request = serde_json::json!({"hook_event_name":"PreToolUse", "tool_name":"Bash",
+                "tool_input":{"command":source}, "cwd":fixture.project});
+            let mut command = fixture.command();
+            command
+                .env("PATH", &empty_tools)
+                .env("RCH_INTERNAL_TEST_PLANNER_FAULT", "simulated-fault");
+            if let Some(strict_val) = policy {
+                command.env("RCH_REQUIRE_REMOTE", strict_val);
             }
+            let output = fixture.run(&mut command, &serde_json::to_vec(&request).unwrap());
+            assert!(output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("injected semantic planner fault"),
+                "{role}/{policy:?}: {stderr}"
+            );
+            if strict {
+                let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
+                let reason = response["hookSpecificOutput"]["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    reason.contains("planner") && reason.contains("remote"),
+                    "{reason}"
+                );
+                assert!(
+                    response
+                        .pointer("/hookSpecificOutput/updatedInput")
+                        .is_none()
+                );
+            } else {
+                assert!(output.stdout.is_empty());
+            }
+            assert!(!fixture.root.join("state/job-leases").exists());
         }
-        // A normal local command never needs this helper, even in strict mode.
-        let ordinary = run_planner_hook(&fixture, &tools, "git status", Some("1"));
+        let ordinary_req = serde_json::json!({"hook_event_name":"PreToolUse", "tool_name":"Bash",
+            "tool_input":{"command":"git status"}, "cwd":fixture.project});
+        let mut ordinary_cmd = fixture.command();
+        ordinary_cmd
+            .env("PATH", &empty_tools)
+            .env("RCH_INTERNAL_TEST_PLANNER_FAULT", "simulated-fault")
+            .env("RCH_REQUIRE_REMOTE", "1");
+        let ordinary = fixture.run(
+            &mut ordinary_cmd,
+            &serde_json::to_vec(&ordinary_req).unwrap(),
+        );
         assert!(ordinary.status.success());
         assert!(ordinary.stdout.is_empty());
         assert!(ordinary.stderr.is_empty());
-    }
-    // Positive control through exactly the same PATH-mediated helper launch.
-    let real = planner_fixture(&fixture, "real", Some("exec /usr/bin/python3 \"$@\""));
-    fixture.configure("hybrid", true);
-    let output = run_planner_hook(&fixture, &real, "pytest -q && cargo test", Some("1"));
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        response["hookSpecificOutput"]["updatedInput"]["command"],
-        "rch exec --verification --require-remote -- pytest -q && rch exec --require-remote -- cargo test"
-    );
-    assert!(output.stderr.is_empty());
-}
-
-#[test]
-fn planner_timeout_is_bounded_reaped_and_not_strict_local_permission() {
-    let fixture = Fixture::new();
-    let tools = planner_fixture(
-        &fixture,
-        "timeout",
-        Some("/bin/cat >/dev/null; printf '%s' $$ > \"$PLANNER_PID\"; exec /bin/sleep 10"),
-    );
-    for source in ["pytest -q", "pytest -q && cargo test"] {
-        let output = run_planner_hook(&fixture, &tools, source, Some("1"));
-        assert!(output.status.success());
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("semantic planner timed out"));
-        let pid = fs::read_to_string(fixture.root.join("planner.pid")).unwrap();
-        assert!(
-            !Path::new("/proc").join(pid.trim()).exists(),
-            "owned helper must be reaped before the hook answers"
-        );
-        assert!(
-            output.elapsed < Duration::from_secs(5),
-            "not a new parser budget; hung-child cleanup sentinel"
-        );
-        assert!(!fixture.root.join("state/job-leases").exists());
-    }
-}
-
-#[test]
-fn planner_timeout_reports_io_or_exit_progress_without_exposing_stream_contents() {
-    let fixture = Fixture::new();
-    for (name, body, phase, stdout_bytes, stderr_bytes, eof) in [
-        (
-            "no-output",
-            "/bin/cat >/dev/null; exec /bin/sleep 10",
-            "pipes",
-            0,
-            0,
-            false,
-        ),
-        (
-            "partial-output",
-            "/bin/cat >/dev/null; printf 'private-out'; printf 'private-err' >&2; exec /bin/sleep 10",
-            "pipes",
-            11,
-            11,
-            false,
-        ),
-        // A complete, valid plan still cannot authorize a rewrite until the
-        // owned helper exits in time. Closed pipes are not process completion.
-        (
-            "closed-output",
-            "/bin/cat >/dev/null; printf '{\"version\":1,\"insertions\":[]}'; exec 1>&- 2>&-; exec /bin/sleep 10",
-            "exit",
-            29,
-            0,
-            true,
-        ),
-    ] {
-        let tools = planner_fixture(&fixture, name, Some(body));
-        let output = run_planner_hook(&fixture, &tools, "pytest -q", Some("1"));
-        assert!(output.status.success());
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert!(
-            response
-                .pointer("/hookSpecificOutput/updatedInput")
-                .is_none()
-        );
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
-        for expected in [
-            "semantic planner timed out".to_owned(),
-            format!("phase={phase}"),
-            "request_sent=true".to_owned(),
-            format!("stdout_bytes={stdout_bytes}"),
-            format!("stderr_bytes={stderr_bytes}"),
-            format!("stdout_eof={eof}"),
-            format!("stderr_eof={eof}"),
-            "child_after_deadline=Ok(None)".to_owned(),
-        ] {
-            assert!(
-                diagnostic.contains(&expected),
-                "{name}: missing {expected}: {diagnostic}"
-            );
-        }
-        assert!(!diagnostic.contains("private-out") && !diagnostic.contains("private-err"));
-        assert!(!fixture.root.join("state/job-leases").exists());
-        assert!(
-            output.elapsed < Duration::from_secs(5),
-            "hung fixture must be stopped, not awaited for ten seconds"
-        );
     }
 }
 
@@ -1740,93 +1649,63 @@ fn generic_shim_planner_failures_preserve_remote_policy() {
     let executable = generic_tool_witness(&fixture);
     let calls = fixture.root.join("generic-calls");
     let guard = fixture.root.join("generic-guard");
-    for (name, body, diagnostic) in [
-        ("shim-missing", None, "start isolated semantic planner"),
-        (
-            "shim-failed",
-            Some("/bin/cat >/dev/null; exit 19"),
-            "semantic planner exited",
-        ),
-        (
-            "shim-malformed",
-            Some("/bin/cat >/dev/null; printf '{'"),
-            "invalid semantic planner response",
-        ),
-        (
-            "shim-oversized",
-            Some("/bin/cat >/dev/null; exec /usr/bin/python3 -I -S -c 'print(\"x\" * 524289)'"),
-            "semantic planner stdout limit",
-        ),
-        (
-            "shim-timeout",
-            Some("/bin/cat >/dev/null; printf '%s' $$ > \"$PLANNER_PID\"; exec /bin/sleep 10"),
-            "semantic planner timed out",
-        ),
+    let tools = planner_fixture(&fixture, "shim-fault", None);
+
+    for (role, policy, allow_fallback, refuse) in [
+        ("hybrid", Some("1"), true, true),
+        ("dispatcher", None, true, true),
+        ("hybrid", None, false, true),
+        ("hybrid", None, true, false),
+        ("dispatcher", Some("0"), true, false),
     ] {
-        let tools = planner_fixture(&fixture, name, body);
-        for (role, policy, allow_fallback, refuse) in [
-            ("hybrid", Some("1"), true, true),
-            ("dispatcher", None, true, true),
-            ("hybrid", None, false, true),
-            ("hybrid", None, true, false),
-            ("dispatcher", Some("0"), true, false),
-        ] {
-            fixture.configure(role, allow_fallback);
-            let before = fs::read(&calls).unwrap_or_default();
-            let mut command = fixture.command();
-            command
-                .args([
-                    "shim",
-                    "dispatch",
-                    "--tool",
-                    "node",
-                    "--",
-                    "--test",
-                    "two words; $HOME",
-                    "",
-                ])
-                .env("RCH_SHIM_REAL_TOOL", &executable)
-                .env("PATH", &tools)
-                .env("RUN_RECORD", &calls)
-                .env("GUARD_RECORD", &guard)
-                .env("PLANNER_PID", fixture.root.join("shim-planner.pid"));
-            if let Some(policy) = policy {
-                command.env("RCH_REQUIRE_REMOTE", policy);
-            }
-            let result = fixture.run(&mut command, b"");
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            assert!(
-                stderr.contains(diagnostic),
-                "{name}/{role}/{policy:?}: {stderr}"
-            );
-            if refuse {
-                assert_ne!(
-                    result.status.code(),
-                    Some(17),
-                    "strict shim planner failure must not launch the local tool: {name}/{role}/{policy:?}"
-                );
-                assert!(!result.status.success());
-                assert!(result.stdout.is_empty());
-                assert!(stderr.contains("refusing local execution"), "{stderr}");
-                assert_eq!(fs::read(&calls).unwrap_or_default(), before);
-            } else {
-                assert_eq!(result.status.code(), Some(17));
-                assert_eq!(result.stdout, b"--test\0two words; $HOME\0\0");
-                assert!(result.stderr.ends_with(b"owned-tool-error"));
-                assert_eq!(fs::read(&calls).unwrap().len(), before.len() + 1);
-            }
-            if name == "shim-timeout" {
-                let pid = fs::read_to_string(fixture.root.join("shim-planner.pid")).unwrap();
-                assert!(
-                    !Path::new("/proc").join(pid.trim()).exists(),
-                    "owned helper must be reaped before dispatch returns"
-                );
-            }
-            assert!(!fixture.root.join("state/job-leases").exists());
+        fixture.configure(role, allow_fallback);
+        let before = fs::read(&calls).unwrap_or_default();
+        let mut command = fixture.command();
+        command
+            .args([
+                "shim",
+                "dispatch",
+                "--tool",
+                "node",
+                "--",
+                "--test",
+                "two words; $HOME",
+                "",
+            ])
+            .env("RCH_SHIM_REAL_TOOL", &executable)
+            .env("PATH", &tools)
+            .env("RCH_INTERNAL_TEST_PLANNER_FAULT", "simulated-shim-fault")
+            .env("RUN_RECORD", &calls)
+            .env("GUARD_RECORD", &guard);
+        if let Some(policy) = policy {
+            command.env("RCH_REQUIRE_REMOTE", policy);
         }
+        let result = fixture.run(&mut command, b"");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("injected semantic planner fault"),
+            "{role}/{policy:?}: {stderr}"
+        );
+        if refuse {
+            assert_ne!(
+                result.status.code(),
+                Some(17),
+                "strict shim planner failure must not launch the local tool: {role}/{policy:?}"
+            );
+            assert!(!result.status.success());
+            assert!(result.stdout.is_empty());
+            assert!(stderr.contains("refusing local execution"), "{stderr}");
+            assert_eq!(fs::read(&calls).unwrap_or_default(), before);
+        } else {
+            assert_eq!(result.status.code(), Some(17));
+            assert_eq!(result.stdout, b"--test\0two words; $HOME\0\0");
+            assert!(result.stderr.ends_with(b"owned-tool-error"));
+            assert_eq!(fs::read(&calls).unwrap().len(), before.len() + 1);
+        }
+        assert!(!fixture.root.join("state/job-leases").exists());
     }
-    // Unknown policy is not permission to execute either. Keep the same
-    // real-tool witness and require its invocation counter to stay unchanged.
+
+    // Unknown policy is not permission to execute either.
     fs::write(fixture.root.join("config/config.toml"), "[general\ninvalid").unwrap();
     let before = fs::read(&calls).unwrap();
     let invalid = fixture.run(
@@ -1835,6 +1714,7 @@ fn generic_shim_planner_failures_preserve_remote_policy() {
             .args(["shim", "dispatch", "--tool", "node", "--", "--test"])
             .env("PATH", fixture.root.join("shim-missing"))
             .env("RCH_SHIM_REAL_TOOL", &executable)
+            .env("RCH_INTERNAL_TEST_PLANNER_FAULT", "simulated-shim-fault")
             .env("RUN_RECORD", &calls)
             .env("GUARD_RECORD", &guard),
         b"",
@@ -1844,9 +1724,7 @@ fn generic_shim_planner_failures_preserve_remote_policy() {
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("refusing local execution"));
     assert_eq!(fs::read(&calls).unwrap(), before);
 
-    // A successful negative classification remains an ordinary interpreter,
-    // even under strict policy; absence of a test workload is not a failure.
-    let real = planner_fixture(&fixture, "shim-real", Some("exec /usr/bin/python3 \"$@\""));
+    // Negative classification succeeds in-process without python3 on PATH.
     fixture.configure("hybrid", true);
     let result = fixture.run(
         fixture
@@ -1854,7 +1732,7 @@ fn generic_shim_planner_failures_preserve_remote_policy() {
             .args([
                 "shim", "dispatch", "--tool", "node", "--", "app.js", "--test",
             ])
-            .env("PATH", real)
+            .env("PATH", &tools)
             .env("RCH_SHIM_REAL_TOOL", &executable)
             .env("RCH_REQUIRE_REMOTE", "1")
             .env("RUN_RECORD", &calls)

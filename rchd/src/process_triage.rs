@@ -832,36 +832,57 @@ fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    if cfg!(target_os = "linux") {
-        return std::path::Path::new(&format!("/proc/{}", pid)).exists();
+    #[cfg(target_os = "linux")]
+    {
+        return std::path::Path::new(&format!("/proc/{pid}")).exists();
     }
-    std::process::Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 0 {
+            return false;
+        }
+        return match kill(Pid::from_raw(raw_pid), None) {
+            Ok(()) | Err(Errno::EPERM) => true,
+            Err(_) => false,
+        };
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// Send a signal to a process.
 fn send_signal(pid: u32, signal: &str) -> Result<(), String> {
-    let status = std::process::Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg(pid.to_string())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("Failed to spawn kill command: {e}"))?;
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "kill -{signal} {pid} failed with exit code {}",
-            status.code().unwrap_or(-1)
-        ))
+        let raw_pid = i32::try_from(pid)
+            .ok()
+            .filter(|p| *p > 1)
+            .ok_or_else(|| format!("Refusing unsafe PID {pid}"))?;
+        let parsed = match signal {
+            "TERM" | "SIGTERM" => Signal::SIGTERM,
+            "KILL" | "SIGKILL" => Signal::SIGKILL,
+            "INT" | "SIGINT" => Signal::SIGINT,
+            "HUP" | "SIGHUP" => Signal::SIGHUP,
+            other => return Err(format!("Unsupported triage signal {other}")),
+        };
+        kill(Pid::from_raw(raw_pid), parsed)
+            .map_err(|err| format!("kill -{signal} {pid} failed: {err}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, signal);
+        Err("Process signalling is only supported on Unix".to_string())
     }
 }
 

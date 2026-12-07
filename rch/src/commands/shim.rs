@@ -1457,6 +1457,426 @@ pub fn shim_uninstall(ctx: &OutputContext) -> Result<()> {
     Ok(())
 }
 
+const LEGACY_SHIM_DIR_COMPONENTS: &[&str] = &[
+    "/.rch/shims/",
+    "/remote-test/shims/",
+    "/remote_test/shims/",
+    "/remote-test-shims/",
+    "/remote_test_shims/",
+    "/remote-test-tool-bin/",
+    "/remote-test-go-bin/",
+];
+
+fn is_managed_or_legacy_shim_path(path: &Path) -> bool {
+    let text = format!("{}/", path.to_string_lossy());
+    if LEGACY_SHIM_DIR_COMPONENTS
+        .iter()
+        .any(|needle| text.contains(needle))
+    {
+        return true;
+    }
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("remote-test-tool-shim" | "remote-test-go")
+    )
+}
+
+fn file_has_managed_shim_header(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = Vec::with_capacity(8192);
+    if file.take(8192).read_to_end(&mut header).is_err() {
+        return false;
+    }
+    for line in header.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(rest) = line.strip_prefix(b"# rch-shim-version: ")
+            && !rest.is_empty()
+            && !rest.iter().any(|b| b.is_ascii_whitespace())
+        {
+            return true;
+        }
+        if line == b"# Generic PATH shim for direct shell/CI entry points.  The installer creates"
+            || line
+                == b"# PATH shim for direct shell/CI Go entry points.  Install this file as `go`"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure-Rust real-tool resolver matching the generic shim PATH contract without
+/// forking `sh`, `readlink`, `head`, or `grep`.
+pub(crate) fn resolve_real_generic_tool(tool: &str, invoked_as: Option<&Path>) -> Result<PathBuf> {
+    anyhow::ensure!(
+        GENERIC_TOOLS.contains(&tool),
+        "unsupported shim tool: {tool}"
+    );
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    #[cfg(unix)]
+    let self_id = invoked_as.and_then(|p| std::fs::metadata(p).ok()).map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino())
+    });
+
+    for entry in std::env::split_paths(&path_var) {
+        let dir = if entry.as_os_str().is_empty() {
+            cwd.clone()
+        } else {
+            cwd.join(entry)
+        };
+        let Ok(canon_dir) = dir.canonicalize() else {
+            continue;
+        };
+        if is_managed_or_legacy_shim_path(&canon_dir) {
+            continue;
+        }
+        let candidate = canon_dir.join(tool);
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() || which::which(&candidate).is_err() {
+            continue;
+        }
+        #[cfg(unix)]
+        if let Some((dev, ino)) = self_id {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() == dev && meta.ino() == ino {
+                continue;
+            }
+        }
+        let resolved = candidate
+            .canonicalize()
+            .unwrap_or_else(|_| candidate.clone());
+        if is_managed_or_legacy_shim_path(&resolved) {
+            continue;
+        }
+        if !file_has_managed_shim_header(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!("rch shim: no real {tool} executable found outside managed/legacy shim paths")
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(unix)]
+fn resolve_real_cargo_native() -> Option<PathBuf> {
+    for var in ["RCH_REAL_CARGO", "RCH_SHIM_REAL_CARGO"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            let p = PathBuf::from(val);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(rustc) = which::which("rustc")
+        && let Ok(out) = std::process::Command::new(rustc)
+            .args(["--print", "sysroot"])
+            .stderr(std::process::Stdio::null())
+            .output()
+        && out.status.success()
+    {
+        let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !sysroot.is_empty() {
+            let candidate = PathBuf::from(sysroot).join("bin").join(REAL_CARGO_NAME);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let proxy = home.join(".cargo").join("bin").join("cargo");
+        if is_executable_file(&proxy) {
+            return Some(proxy);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn exec_local_cargo_native(args: &[std::ffi::OsString]) -> ! {
+    use std::os::unix::process::CommandExt;
+    let jobs = std::env::var_os("CARGO_BUILD_JOBS").unwrap_or_else(|| {
+        std::env::var_os("RCH_LOCAL_MAX_JOBS").unwrap_or_else(|| std::ffi::OsString::from("8"))
+    });
+    if let Some(first) = args.first().and_then(|a| a.to_str())
+        && let Some(selected) = first.strip_prefix('+')
+    {
+        if selected.is_empty() {
+            eprintln!("rch shim: an empty +toolchain selector cannot select Cargo");
+            std::process::exit(2);
+        }
+        let Ok(rustup) = which::which("rustup") else {
+            eprintln!(
+                "rch shim: rustup is required for the selected +{selected}; refusing to use another Cargo"
+            );
+            std::process::exit(127);
+        };
+        let err = std::process::Command::new(rustup)
+            .args(["run", selected, "cargo"])
+            .args(&args[1..])
+            .env("CARGO_BUILD_JOBS", jobs)
+            .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+            .exec();
+        eprintln!("rch shim: failed to exec rustup: {err}");
+        std::process::exit(127);
+    }
+    let Some(real) = resolve_real_cargo_native() else {
+        eprintln!("rch shim: no working real cargo found for local execution");
+        eprintln!(
+            "  tried: $RCH_REAL_CARGO, $RCH_SHIM_REAL_CARGO, <active toolchain>/bin/cargo-rch-real, $HOME/.cargo/bin/cargo"
+        );
+        eprintln!(
+            "  fix: set RCH_REAL_CARGO=/path/to/real/cargo (e.g. $HOME/.rustup/toolchains/<tc>/bin/cargo-rch-real)"
+        );
+        eprintln!("       or restore the stock layout with: rch shim uninstall");
+        std::process::exit(127);
+    };
+    let mut cmd = std::process::Command::new(&real);
+    cmd.args(args).env("CARGO_BUILD_JOBS", jobs);
+    if real.file_name().and_then(|n| n.to_str()) == Some(REAL_CARGO_NAME)
+        && let Some(bin_dir) = real.parent()
+    {
+        let mut paths = vec![bin_dir.to_path_buf()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+    let err = cmd.exec();
+    eprintln!("rch shim: failed to exec {}: {err}", real.display());
+    std::process::exit(127);
+}
+
+#[cfg(unix)]
+fn find_cargo_subcommand(args: &[std::ffi::OsString]) -> Option<&str> {
+    let mut idx = 0usize;
+    if args
+        .first()
+        .and_then(|a| a.to_str())
+        .is_some_and(|s| s.starts_with('+') && s.len() > 1)
+    {
+        idx += 1;
+    }
+    while idx < args.len() {
+        let arg = args[idx].to_str()?;
+        match arg {
+            "-v" | "-vv" | "-vvv" | "--verbose" | "-q" | "--quiet" | "--locked" | "--offline"
+            | "--frozen" => idx += 1,
+            "--color" | "--config" | "-Z" | "-C" => {
+                if idx + 1 >= args.len() {
+                    return None;
+                }
+                idx += 2;
+            }
+            s if s.starts_with("--color=")
+                || s.starts_with("--config=")
+                || (s.starts_with("-Z") && s.len() > 2)
+                || (s.starts_with("-C") && s.len() > 2) =>
+            {
+                idx += 1;
+            }
+            "--" => {
+                idx += 1;
+                break;
+            }
+            s if s.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    args.get(idx).and_then(|a| a.to_str())
+}
+
+#[cfg(unix)]
+fn is_ide_diagnostic_format(args: &[std::ffi::OsString]) -> bool {
+    let mut expect_fmt = false;
+    for raw in args {
+        let Some(arg) = raw.to_str() else {
+            expect_fmt = false;
+            continue;
+        };
+        if expect_fmt {
+            if arg.starts_with("json-diagnostic-rendered-ansi")
+                || arg.starts_with("json-diagnostic-short")
+            {
+                return true;
+            }
+            expect_fmt = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if arg == "--message-format" {
+            expect_fmt = true;
+        } else if let Some(val) = arg.strip_prefix("--message-format=")
+            && (val.starts_with("json-diagnostic-rendered-ansi")
+                || val.starts_with("json-diagnostic-short"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Native Rust multicall shim dispatch when `rch` itself is symlinked, linked,
+/// or copied as `cargo`, `cargo-clippy`, or any `GENERIC_TOOLS` frontend.
+#[cfg(unix)]
+pub(crate) fn multicall_entrypoint() -> Option<i32> {
+    use std::os::unix::process::CommandExt;
+
+    let mut os_args = std::env::args_os();
+    let argv0 = PathBuf::from(os_args.next()?);
+    let name = argv0.file_name()?.to_str()?;
+    if name == "rch" || name.starts_with("rch-") {
+        return None;
+    }
+    let rest: Vec<std::ffi::OsString> = os_args.collect();
+
+    if name == "cargo" {
+        // Check if invoked from a rustup toolchain bin directory with sibling cargo-rch-real.
+        if let Some(parent) = argv0.parent() {
+            let sibling_real = parent.join(REAL_CARGO_NAME);
+            if is_executable_file(&sibling_real) {
+                if std::env::var_os("RCH_CARGO_WRAPPER_BYPASS").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    let jobs = std::env::var_os("CARGO_BUILD_JOBS").unwrap_or_else(|| {
+                        std::env::var_os("RCH_LOCAL_MAX_JOBS")
+                            .unwrap_or_else(|| std::ffi::OsString::from("8"))
+                    });
+                    let mut paths = vec![parent.to_path_buf()];
+                    paths.extend(std::env::split_paths(
+                        &std::env::var_os("PATH").unwrap_or_default(),
+                    ));
+                    let mut cmd = std::process::Command::new(&sibling_real);
+                    cmd.args(&rest).env("CARGO_BUILD_JOBS", jobs);
+                    if let Ok(joined) = std::env::join_paths(paths) {
+                        cmd.env("PATH", joined);
+                    }
+                    let err = cmd.exec();
+                    eprintln!("rch shim: failed to exec {}: {err}", sibling_real.display());
+                    return Some(127);
+                }
+            }
+        }
+        if std::env::var_os("RCH_CARGO_WRAPPER_BYPASS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            || std::env::var_os("RCH_SHIM_LOCAL_IDE").as_deref() == Some(std::ffi::OsStr::new("1"))
+            || std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|v| !v.is_empty())
+            || is_ide_diagnostic_format(&rest)
+        {
+            exec_local_cargo_native(&rest);
+        }
+        if matches!(
+            find_cargo_subcommand(&rest),
+            Some(
+                "build"
+                    | "b"
+                    | "test"
+                    | "t"
+                    | "check"
+                    | "c"
+                    | "clippy"
+                    | "bench"
+                    | "doc"
+                    | "nextest"
+                    | "run"
+                    | "r"
+                    | "zigbuild"
+                    | "xwin"
+            )
+        ) && let Ok(exe) = std::env::current_exe()
+        {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["exec", "--", "cargo"]).args(&rest);
+            if std::env::var_os("RCH_SHIM_ALLOW_LOCAL_FALLBACK").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+            {
+                cmd.env("RCH_REQUIRE_REMOTE", "1")
+                    .env("RCH_QUEUE_WHEN_BUSY", "1");
+            }
+            let _ = cmd.exec();
+        }
+        exec_local_cargo_native(&rest);
+    }
+
+    if name == "cargo-clippy" {
+        let real = std::env::var_os("RCH_SHIM_REAL_CARGO_CLIPPY")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".cargo/bin/cargo-clippy")));
+        let bypass = std::env::var_os("RCH_CARGO_WRAPPER_BYPASS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            || std::env::var_os("RCH_SHIM_LOCAL_IDE").as_deref() == Some(std::ffi::OsStr::new("1"))
+            || rest.first().and_then(|a| a.to_str()) == Some("clippy")
+            || !real.as_deref().is_some_and(is_executable_file);
+        if !bypass && let Ok(exe) = std::env::current_exe() {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["exec", "--", "cargo", "clippy"]).args(&rest);
+            if std::env::var_os("RCH_SHIM_ALLOW_LOCAL_FALLBACK").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+            {
+                cmd.env("RCH_REQUIRE_REMOTE", "1")
+                    .env("RCH_QUEUE_WHEN_BUSY", "1");
+            }
+            let _ = cmd.exec();
+        }
+        let Some(real_bin) = real else {
+            eprintln!("rch shim: no real cargo-clippy executable found");
+            return Some(127);
+        };
+        let jobs = std::env::var_os("CARGO_BUILD_JOBS").unwrap_or_else(|| {
+            std::env::var_os("RCH_LOCAL_MAX_JOBS").unwrap_or_else(|| std::ffi::OsString::from("8"))
+        });
+        let err = std::process::Command::new(&real_bin)
+            .args(&rest)
+            .env("CARGO_BUILD_JOBS", jobs)
+            .exec();
+        eprintln!("rch shim: failed to exec {}: {err}", real_bin.display());
+        return Some(127);
+    }
+
+    if GENERIC_TOOLS.contains(&name) {
+        let real = match resolve_real_generic_tool(name, Some(&argv0)) {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("{err}");
+                return Some(127);
+            }
+        };
+        if std::env::var_os("RCH_SHIM_BYPASS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let err = std::process::Command::new(&real).args(&rest).exec();
+            eprintln!("rch shim: failed to exec {}: {err}", real.display());
+            return Some(127);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let err = std::process::Command::new(exe)
+                .args(["shim", "dispatch", "--tool", name, "--"])
+                .args(&rest)
+                .env("RCH_SHIM_REAL_TOOL", &real)
+                .exec();
+            eprintln!("rch shim: failed to dispatch {name}: {err}");
+        }
+        return Some(127);
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

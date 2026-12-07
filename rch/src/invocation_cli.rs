@@ -133,13 +133,27 @@ pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
         crate::commands::shim::GENERIC_TOOLS.contains(&tool.as_str()),
         "unsupported shim tool"
     );
-    let real = PathBuf::from(
-        std::env::var_os("RCH_SHIM_REAL_TOOL").context("shim did not provide resolved tool")?,
-    );
+    let real = match std::env::var_os("RCH_SHIM_REAL_TOOL").filter(|v| !v.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => crate::commands::shim::resolve_real_generic_tool(&tool, None)?,
+    };
     anyhow::ensure!(
         real.is_absolute() && real.is_file(),
         "shim real executable is unavailable"
     );
+    if std::env::var_os("RCH_SHIM_BYPASS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let mut process = std::process::Command::new(real);
+        process.args(args).env_remove("RCH_SHIM_REAL_TOOL");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            return Err(process.exec()).context("cannot launch bypassed tool command");
+        }
+        #[cfg(not(unix))]
+        {
+            std::process::exit(process.status()?.code().unwrap_or(1));
+        }
+    }
     // Non-UTF-8 arguments cannot be sent through the JSON planning protocol.
     // They remain literal local argv instead of lossy replacement characters.
     let utf8_args = args

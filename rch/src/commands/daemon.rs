@@ -491,16 +491,16 @@ pub async fn daemon_start(ctx: &OutputContext) -> Result<()> {
     tracing::debug!("Using rchd binary: {:?}", rchd_path);
     ensure_socket_parent(socket_path)?;
 
-    // Spawn rchd in background using nohup to detach from terminal
-    // This avoids needing unsafe code for setsid()
-    let mut cmd = Command::new("nohup");
+    // Spawn rchd detached in its own process group without shelling out to nohup.
+    let mut cmd = Command::new(&rchd_path);
     let daemon_args = daemon_start_args(socket_path);
-    cmd.arg(&rchd_path)
-        .args(daemon_args)
+    cmd.args(daemon_args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .stdin(Stdio::null())
         .kill_on_drop(false);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     match cmd.spawn() {
         Ok(_child) => {
@@ -871,17 +871,11 @@ async fn terminate_daemon_process(pid: u32, socket_path: &Path) -> Result<()> {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let output = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output()
-            .await
-            .context("failed to run kill")?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "kill -TERM {pid} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
+        let raw_pid = i32::try_from(pid).context("daemon PID exceeds i32::MAX")?;
+        let target = rustix::process::Pid::from_raw(raw_pid)
+            .with_context(|| format!("invalid daemon PID {pid}"))?;
+        rustix::process::kill_process(target, rustix::process::Signal::TERM)
+            .with_context(|| format!("kill -TERM {pid} failed"))?;
         anyhow::ensure!(
             wait_for_socket_gone(socket_path, 100).await,
             "TERM sent but daemon socket retirement is unconfirmed; endpoint retained"

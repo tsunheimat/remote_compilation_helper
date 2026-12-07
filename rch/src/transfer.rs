@@ -7247,28 +7247,10 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // Open each directory without following symlinks and never replace a
         // pre-existing launch file. The upload is inert, source-fenced prep.
         // A partial file stays private evidence and is never admitted to run.
-        const UPLOAD: &str = r#"import os,sys
-path=sys.argv[1]
-parts=path.split('/')
-assert path.startswith('/') and all(p not in ('.','..') for p in parts)
-os.umask(0o077)
-fd=os.open('/',os.O_RDONLY|os.O_DIRECTORY)
-for part in parts[1:-1]:
- if not part: continue
- try: os.mkdir(part,0o700,dir_fd=fd)
- except FileExistsError: pass
- child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
- os.close(fd);fd=child
-out=os.open(parts[-1],os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
-with os.fdopen(out,'wb') as stream:
- while True:
-  data=sys.stdin.buffer.read(65536)
-  if not data: break
-  stream.write(data)
- stream.flush();os.fsync(stream.fileno())
-os.close(fd)
-"#;
-        let upload = shell_words::join(["python3", "-I", "-c", UPLOAD, &path]);
+        let upload = format!(
+            "PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH\" exec rch-wkr stage-launch {}",
+            escape(Cow::Borrowed(&path))
+        );
         let mut sender =
             self.worker_ssh_command(worker, &["sh", "-c", &escape(Cow::Borrowed(&upload))]);
         sender
@@ -8483,8 +8465,10 @@ sys.argv = sys.argv[:5]
             identity = quote(identity),
         );
         Ok(format!(
-            "if command -v python3 >/dev/null 2>&1; then python3 -c {script} {root} {pool} {epoch} {identity}; \
-             else printf '%s\\n' 'RCH: python3 unavailable; using conservative whole-source freshness' >&2; \
+            "if PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH\" command -v rch-wkr >/dev/null 2>&1; then \
+             PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH\" rch-wkr refresh-freshness {root} {pool} {epoch} {identity}; \
+             elif command -v python3 >/dev/null 2>&1; then python3 -c {script} {root} {pool} {epoch} {identity}; \
+             else printf '%s\\n' 'RCH: rch-wkr unavailable; using conservative whole-source freshness' >&2; \
              {conservative}; fi",
             script = quote(Self::clean_overlay_freshness_ledger_script()),
             root = quote(&root),
@@ -18824,10 +18808,11 @@ fn main() {
             std::thread::sleep(Duration::from_millis(100));
         };
         if status.is_none() {
-            let _ = Command::new("kill")
-                .arg("-KILL")
-                .arg(format!("-{}", child.id()))
-                .status();
+            if let Ok(raw) = i32::try_from(child.id())
+                && let Some(pgid) = rustix::process::Pid::from_raw(raw)
+            {
+                let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+            }
             let _ = child.wait();
         }
         let status = status.expect("deadline kill must not block on a full stderr pipe");
@@ -19868,12 +19853,14 @@ fn main() {
         };
         let (result, ()) = tokio::join!(operation, cancel_when_started);
         assert!(result.unwrap_err().is::<RetrievalCancelled>());
-        let pid = std::fs::read_to_string(pid_path).unwrap();
-        let status = std::process::Command::new("kill")
-            .args(["-0", &pid])
-            .status()
+        let pid: i32 = std::fs::read_to_string(pid_path)
+            .unwrap()
+            .trim()
+            .parse()
             .unwrap();
-        assert!(!status.success(), "cancelled transport child remains alive");
+        let alive = rustix::process::Pid::from_raw(pid)
+            .is_some_and(|p| rustix::process::test_kill_process(p).is_ok());
+        assert!(!alive, "cancelled transport child remains alive");
     }
 
     #[cfg(unix)]

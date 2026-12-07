@@ -102,6 +102,8 @@ pub mod ui;
 pub mod util;
 pub mod worker_config_validation;
 pub mod worker_facts;
+#[cfg(unix)]
+pub mod worker_ops;
 
 pub const BUILD_COMMIT_ENV_VARS: &[&str] = &[
     "RCH_GIT_COMMIT",

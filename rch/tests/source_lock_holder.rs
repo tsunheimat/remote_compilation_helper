@@ -6,7 +6,9 @@ fn source_lock_holder_process_protocol() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../scripts/tests/test_source_lock_holder.py");
     let output = std::process::Command::new("python3")
+        .arg("-I")
         .arg(script)
+        .env("RCH_WKR_BIN", env!("CARGO_BIN_EXE_rch"))
         .output()
         .expect("python3 is required for source-holder process tests");
     assert!(

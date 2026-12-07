@@ -90,8 +90,6 @@ pub(in crate::hook) fn uses_rtk(invocation: &InvocationOptions) -> anyhow::Resul
     uses_rtk_depth(invocation, 0)
 }
 
-const RTK_CAPTURE: &str = include_str!("rtk_capture.py");
-
 /// Captured output belongs to this job, not to a shared source mapping. The
 /// remote copy is retained for collection-only recovery after transport loss.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -137,27 +135,28 @@ impl RtkOutput {
     }
 
     fn command(&self, operation: &str, args: &[String]) -> anyhow::Result<String> {
-        Ok(shell_words::join(
-            std::iter::once("python3".to_owned())
-                .chain([
-                    "-I".into(),
-                    "-c".into(),
-                    RTK_CAPTURE.into(),
-                    operation.into(),
-                    self.remote
-                        .to_str()
-                        .context("RTK output path must be UTF-8")?
-                        .into(),
-                    self.identity.clone(),
-                ])
-                .chain(args.iter().cloned()),
+        let tail = shell_words::join(
+            [
+                "rch-wkr",
+                "rtk-capture",
+                operation,
+                self.remote
+                    .to_str()
+                    .context("RTK output path must be UTF-8")?,
+                &self.identity,
+            ]
+            .into_iter()
+            .chain(args.iter().map(String::as_str)),
+        );
+        Ok(format!(
+            "PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH\" {tail}"
         ))
     }
 
     pub(crate) async fn prepare(&mut self, worker: &WorkerConfig) -> anyhow::Result<()> {
         let output = super::super::ssh::run_offload_ssh_command(
             worker,
-            &self.command("prepare", &[RTK_CAPTURE.into()])?,
+            &self.command("prepare", &[])?,
             Duration::from_secs(15),
         )
         .await?;
@@ -173,13 +172,12 @@ impl RtkOutput {
     fn wrap(&self, options: &mut InvocationOptions) -> anyhow::Result<()> {
         let command = serde_json::to_string(&options.command)?;
         options.command = rch_common::invocation::CommandSpec::Argv(vec![
-            "python3".into(),
-            "-I".into(),
             self.remote
-                .join(".capture.py")
+                .join(".rch-wkr")
                 .to_str()
                 .context("RTK output path must be UTF-8")?
                 .into(),
+            "rtk-capture".into(),
             "run".into(),
             self.remote
                 .to_str()
@@ -1117,28 +1115,119 @@ pub(super) async fn execute_shared_invocation(
 mod tests {
     use super::*;
 
+    const RTK_TEST_SPEC_ENV: &str = "RCH_TEST_RTK_CAPTURE_SPEC";
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct RtkTestSpec {
+        operation: String,
+        root: PathBuf,
+        identity: String,
+        args: Vec<String>,
+        out_path: PathBuf,
+    }
+
+    #[test]
+    fn rtk_capture_test_child_entrypoint() {
+        let Some(raw) = std::env::var_os(RTK_TEST_SPEC_ENV) else {
+            return;
+        };
+        let spec: RtkTestSpec = serde_json::from_slice(raw.as_encoded_bytes()).unwrap();
+        // Capture stdout of CLI helpers when needed by the test harness.
+        if matches!(spec.operation.as_str(), "prepare" | "manifest" | "read") {
+            let code = match rch_common::worker_ops::run_rtk_capture_cli(
+                &spec.operation,
+                &spec.root,
+                &spec.identity,
+                &spec.args,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("{err:#}");
+                    1
+                }
+            };
+            let _ = std::fs::write(&spec.out_path, code.to_string());
+            std::process::exit(code);
+        }
+        let code = match rch_common::worker_ops::run_rtk_capture_cli(
+            &spec.operation,
+            &spec.root,
+            &spec.identity,
+            &spec.args,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("{err:#}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+
+    fn invoke_rtk_capture_in_isolated_group(
+        operation: &str,
+        job: &Path,
+        identity: &str,
+        args: &[String],
+    ) -> std::process::Output {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let out_file = tmp.path().join("stdout.capture");
+        let spec = RtkTestSpec {
+            operation: operation.to_owned(),
+            root: job.to_path_buf(),
+            identity: identity.to_owned(),
+            args: args.to_vec(),
+            out_path: tmp.path().join("status"),
+        };
+        let spec_json = serde_json::to_string(&spec).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        // Redirect child stdout through a shell so libtest's `running 1 test` header
+        // is stripped when the child exits straight out of the test body.
+        let child_test = format!(
+            "{}::rtk_capture_test_child_entrypoint",
+            module_path!()
+                .strip_prefix("rch::")
+                .unwrap_or(module_path!())
+        );
+        let script = format!(
+            "exec {} --exact {} --nocapture > {}",
+            shell_escape::escape(exe.to_string_lossy()),
+            shell_escape::escape(child_test.into()),
+            shell_escape::escape(out_file.to_string_lossy()),
+        );
+        let mut output = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env(RTK_TEST_SPEC_ENV, spec_json)
+            .process_group(0)
+            .output()
+            .unwrap();
+        let raw_stdout = std::fs::read_to_string(&out_file).unwrap_or_default();
+        // Strip libtest's leading `\nrunning 1 test\n` lines, keeping the helper's payload line.
+        let payload = raw_stdout
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with("running 1 test"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        output.stdout = if payload.is_empty() {
+            Vec::new()
+        } else {
+            format!("{payload}\n").into_bytes()
+        };
+        output
+    }
+
     #[test]
     fn rtk_capture_rejects_replaced_directories_and_linked_output() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let root = tempfile::tempdir().unwrap().keep();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let job = root.join("job");
         let identity = uuid::Uuid::new_v4().to_string();
         let invoke = |operation: &str, args: &[String]| {
-            std::process::Command::new("/usr/bin/python3")
-                .args([
-                    "-I",
-                    "-c",
-                    RTK_CAPTURE,
-                    operation,
-                    job.to_str().unwrap(),
-                    &identity,
-                ])
-                .args(args)
-                .output()
-                .unwrap()
+            invoke_rtk_capture_in_isolated_group(operation, &job, &identity, args)
         };
-        let prepared = invoke("prepare", &[RTK_CAPTURE.into()]);
+        let prepared = invoke("prepare", &[]);
         assert!(prepared.status.success(), "{prepared:?}");
         let directory_identity = String::from_utf8(prepared.stdout).unwrap();
         std::fs::write(job.join("outer.stdout"), b"retained").unwrap();
@@ -1177,7 +1266,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(foreign).unwrap(), b"must not read");
         // Preparing the same name again cannot replace an earlier job.
-        assert!(!invoke("prepare", &[RTK_CAPTURE.into()]).status.success());
+        assert!(!invoke("prepare", &[]).status.success());
         assert_eq!(
             std::fs::read(job.join("outer.stdout")).unwrap(),
             b"retained"
@@ -1187,38 +1276,42 @@ mod tests {
     #[test]
     fn rtk_capture_budget_refuses_incomplete_logs_and_excess_commands() {
         use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let root = tempfile::tempdir().unwrap().keep();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = std::process::Command::new("/usr/bin/python3")
-            .args([
-                "-I",
-                "-c",
-                r#"
-import json,pathlib,subprocess,sys,uuid
-script,root=sys.argv[1:];root=pathlib.Path(root)
-for kind in ['bytes','files']:
-    job=root/kind;identity=str(uuid.uuid4())
-    base=[sys.executable,'-I','-c',script]
-    prepare=subprocess.run(base+['prepare',str(job),identity,script],capture_output=True,check=True)
-    if kind=='bytes':
-        (job/'.budget').write_text(str(64*1024*1024-4))
-    else:
-        for _ in range(254): (job/(str(uuid.uuid4())+'.stdout')).write_bytes(b'')
-    marker=root/(kind+'-executed')
-    request=json.dumps({'mode':'argv','value':[sys.executable,'-c',f'from pathlib import Path;Path({str(marker)!r}).write_text("x");print("overflow")']})
-    run=subprocess.run(base+['run',str(job),identity,request],capture_output=True,start_new_session=True,timeout=10)
-    assert run.returncode!=0,(kind,run)
-    assert marker.exists()==(kind=='bytes')
-    assert b'budget' in (job/'capture.error').read_bytes()
-    manifest=subprocess.run(base+['manifest',str(job),identity,prepare.stdout.decode()],capture_output=True)
-    assert manifest.returncode!=0,(kind,manifest)
-"#,
-                RTK_CAPTURE,
-                root.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        for kind in ["bytes", "files"] {
+            let job = root.join(kind);
+            let identity = uuid::Uuid::new_v4().to_string();
+            let prepared = invoke_rtk_capture_in_isolated_group("prepare", &job, &identity, &[]);
+            assert!(prepared.status.success(), "{kind}: {prepared:?}");
+            let dir_id = String::from_utf8(prepared.stdout).unwrap();
+            if kind == "bytes" {
+                std::fs::write(job.join(".budget"), (64_u64 * 1024 * 1024 - 4).to_string())
+                    .unwrap();
+            } else {
+                for _ in 0..254 {
+                    std::fs::write(job.join(format!("{}.stdout", uuid::Uuid::new_v4())), b"")
+                        .unwrap();
+                }
+            }
+            let marker = root.join(format!("{kind}-executed"));
+            let marker_q = shell_escape::escape(marker.to_string_lossy());
+            let request = serde_json::json!({
+                "mode": "argv",
+                "value": ["/bin/sh", "-c", format!("printf x > {marker_q}; printf 'overflow\\n'")],
+            })
+            .to_string();
+            let run = invoke_rtk_capture_in_isolated_group("run", &job, &identity, &[request]);
+            assert!(!run.status.success(), "{kind}: {run:?}");
+            assert_eq!(marker.exists(), kind == "bytes", "{kind}");
+            let err_bytes = std::fs::read(job.join("capture.error")).unwrap();
+            assert!(
+                String::from_utf8_lossy(&err_bytes).contains("budget"),
+                "{kind}: {err_bytes:?}"
+            );
+            let manifest =
+                invoke_rtk_capture_in_isolated_group("manifest", &job, &identity, &[dir_id]);
+            assert!(!manifest.status.success(), "{kind}: {manifest:?}");
+        }
     }
 
     #[test]

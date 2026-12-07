@@ -141,6 +141,95 @@ enum Commands {
         #[arg(long)]
         log_dir: Option<String>,
     },
+
+    /// Descriptor-relative result directory presence probe (internal worker protocol).
+    #[command(hide = true)]
+    ProbeResultDir {
+        #[arg(allow_hyphen_values = true)]
+        root: String,
+        #[arg(allow_hyphen_values = true)]
+        relative: String,
+        #[arg(allow_hyphen_values = true)]
+        token: String,
+    },
+
+    /// Symlink-safe exclusive raw launch script stager from stdin (internal worker protocol).
+    #[command(hide = true)]
+    StageLaunch {
+        #[arg(allow_hyphen_values = true)]
+        path: String,
+    },
+
+    /// Clean-overlay SHA-256 freshness ledger and nanosecond timestamp restorer.
+    #[command(hide = true)]
+    RefreshFreshness {
+        #[arg(allow_hyphen_values = true)]
+        root: String,
+        #[arg(allow_hyphen_values = true)]
+        pool: String,
+        #[arg(allow_hyphen_values = true)]
+        epoch: String,
+        #[arg(allow_hyphen_values = true)]
+        identity: String,
+    },
+
+    /// RTK stream capture session manager and tool proxy.
+    #[command(hide = true)]
+    RtkCapture {
+        mode: String,
+        #[arg(allow_hyphen_values = true)]
+        root: String,
+        #[arg(allow_hyphen_values = true)]
+        identity: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Multi-root `flock(2)` source authority lock holder reading plan from fd 3.
+    #[command(hide = true)]
+    SourceLock {
+        count: usize,
+        #[arg(allow_hyphen_values = true)]
+        ready: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        terminal_and_args: Vec<String>,
+    },
+
+    /// Boot-id and `/proc` start-tick verified process-group cancellation.
+    #[command(hide = true)]
+    CancelGroup {
+        #[arg(allow_hyphen_values = true)]
+        record_path: String,
+        build_id: u64,
+        #[arg(long, default_value = "term")]
+        mode: WorkerCancelMode,
+        #[arg(long, default_value = "daemon")]
+        receipt: WorkerCancelReceipt,
+    },
+
+    /// Out-of-source guarded Go compilation and atomic output publication.
+    #[command(hide = true)]
+    GoBuild {
+        #[arg(long, allow_hyphen_values = true)]
+        output: String,
+        #[arg(long, allow_hyphen_values = true)]
+        expected_env: Option<String>,
+        go_binary: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum WorkerCancelMode {
+    Term,
+    Kill,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum WorkerCancelReceipt {
+    Daemon,
+    E104,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -170,6 +259,12 @@ enum OutputFormat {
 
 fn main() -> Result<()> {
     exit_quietly_when_stdout_reader_is_gone();
+    #[cfg(unix)]
+    rch_common::worker_ops::source_lock_fast_entrypoint();
+    #[cfg(unix)]
+    if let Some(code) = rch_common::worker_ops::rtk_multicall_entrypoint() {
+        std::process::exit(code);
+    }
     let cli = Cli::parse();
     // This bounded control-plane probe is called by watchdogs and recovery.
     // Do not start a thread pool or initialize optional logging sinks for it:
@@ -178,7 +273,98 @@ fn main() -> Result<()> {
     if let Commands::ProcessIdentity { pid } = &cli.command {
         return print_process_identity(*pid);
     }
+    #[cfg(unix)]
+    if let Some(result) = try_run_sync_worker_op(&cli.command) {
+        return result;
+    }
     run_worker(cli)
+}
+
+#[cfg(unix)]
+fn try_run_sync_worker_op(command: &Commands) -> Option<Result<()>> {
+    match command {
+        Commands::ProbeResultDir {
+            root,
+            relative,
+            token,
+        } => Some(rch_common::worker_ops::run_probe_result_dir_cli(
+            std::path::Path::new(root),
+            relative,
+            token,
+        )),
+        Commands::StageLaunch { path } => {
+            Some(rch_common::worker_ops::stage_launch_from_stdin(path))
+        }
+        Commands::RefreshFreshness {
+            root,
+            pool,
+            epoch,
+            identity,
+        } => Some(rch_common::worker_ops::run_refresh_freshness_cli(
+            std::path::Path::new(root),
+            std::path::Path::new(pool),
+            std::path::Path::new(epoch),
+            identity,
+        )),
+        Commands::RtkCapture {
+            mode,
+            root,
+            identity,
+            args,
+        } => match rch_common::worker_ops::run_rtk_capture_cli(
+            mode,
+            std::path::Path::new(root),
+            identity,
+            args,
+        ) {
+            Ok(code) => std::process::exit(code),
+            Err(err) => Some(Err(err)),
+        },
+        Commands::SourceLock {
+            count,
+            ready,
+            terminal_and_args,
+        } => {
+            rch_common::worker_ops::run_source_lock_cli(*count, ready, terminal_and_args);
+        }
+        Commands::CancelGroup {
+            record_path,
+            build_id,
+            mode,
+            receipt,
+        } => {
+            let mode = match mode {
+                WorkerCancelMode::Term => rch_common::worker_ops::CancelSignalMode::TermThenKill,
+                WorkerCancelMode::Kill => rch_common::worker_ops::CancelSignalMode::KillOnly,
+            };
+            let receipt = match receipt {
+                WorkerCancelReceipt::Daemon => rch_common::worker_ops::CancelReceiptStyle::Daemon,
+                WorkerCancelReceipt::E104 => rch_common::worker_ops::CancelReceiptStyle::E104,
+            };
+            let code = rch_common::worker_ops::run_cancel_group_cli(
+                std::path::Path::new(record_path),
+                *build_id,
+                mode,
+                receipt,
+            );
+            std::process::exit(code);
+        }
+        Commands::GoBuild {
+            output,
+            expected_env,
+            go_binary,
+            args,
+        } => {
+            let code = rch_common::worker_ops::run_guarded_go_build_cli(
+                std::path::Path::new(output),
+                expected_env.as_deref(),
+                go_binary,
+                args,
+            );
+            std::process::exit(code);
+        }
+        _ => None,
+    }
 }
 
 /// Rust ignores SIGPIPE, so a write to a reader that already left (an rchd
@@ -226,6 +412,19 @@ async fn run_worker(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::ProcessIdentity { pid } => print_process_identity(pid),
+        Commands::ProbeResultDir { .. }
+        | Commands::StageLaunch { .. }
+        | Commands::RefreshFreshness { .. }
+        | Commands::RtkCapture { .. }
+        | Commands::SourceLock { .. }
+        | Commands::CancelGroup { .. }
+        | Commands::GoBuild { .. } => {
+            #[cfg(unix)]
+            if let Some(res) = try_run_sync_worker_op(&cli.command) {
+                return res;
+            }
+            anyhow::bail!("worker helper subcommands are only supported on Unix")
+        }
         Commands::Execute {
             workdir,
             command,

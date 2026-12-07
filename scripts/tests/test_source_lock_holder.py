@@ -159,9 +159,24 @@ class SourceLockHolderTests(unittest.TestCase):
             if not path.exists():
                 path.symlink_to(BASH)
         if python:
-            path = directory / "python3"
+            wkr = os.environ.get("RCH_WKR_BIN") or shutil.which("rch-wkr")
+            if not wkr:
+                repo_root = Path(__file__).resolve().parents[2]
+                for candidate in (
+                    Path(os.environ.get("CARGO_TARGET_DIR", repo_root / "target")) / "debug/rch-wkr",
+                    Path(os.environ.get("CARGO_TARGET_DIR", repo_root / "target")) / "debug/rch",
+                    repo_root / "target/debug/rch-wkr",
+                    repo_root / "target/debug/rch",
+                    Path.home() / ".local/bin/rch-wkr",
+                ):
+                    if candidate.is_file() and os.access(candidate, os.X_OK):
+                        wkr = str(candidate)
+                        break
+            if not wkr:
+                self.skipTest("RCH_WKR_BIN / rch-wkr binary required for native source-lock tests")
+            path = directory / "rch-wkr"
             if not path.exists():
-                path.symlink_to(sys.executable)
+                path.symlink_to(wkr)
         if portable or not gnu_flock:
             # A successful test must never invoke GNU flock on this path.
             flock = directory / "flock"
@@ -172,7 +187,7 @@ class SourceLockHolderTests(unittest.TestCase):
             path = directory / "flock"
             if not path.exists():
                 path.symlink_to(FLOCK)
-        return {"PATH": str(directory), "LC_ALL": "C"}
+        return {"PATH": str(directory), "HOME": str(directory), "LC_ALL": "C"}
 
     def start(self, specs, portable=True, terminal=None, args=(), **options):
         plan = options.pop("plan", "".join("{} {}\n".format(mode, path) for mode, path in specs))
@@ -345,7 +360,7 @@ class SourceLockHolderTests(unittest.TestCase):
                             env=self.environment(python=False))
         stdout, stderr = holder.failure()
         self.assertEqual(holder.process.returncode, 73, stderr)
-        self.assertIn(b"Darwin source locking requires python3", stderr)
+        self.assertIn(b"Darwin source locking requires rch-wkr", stderr)
         self.assertEqual(stdout, b"")
         self.assertFalse((self.root / "absent").exists())
 
@@ -403,9 +418,9 @@ class SourceLockHolderTests(unittest.TestCase):
     def test_linux_small_plan_avoids_python_and_native_failure_never_falls_back(self):
         directory = self.root / "broken-python"
         directory.mkdir()
-        python = directory / "python3"
-        python.write_text("#!/bin/sh\nprintf 'native bootstrap failed\\n' >&2\nexit 97\n")
-        python.chmod(0o700)
+        wkr = directory / "rch-wkr"
+        wkr.write_text("#!/bin/sh\nprintf 'native bootstrap failed\\n' >&2\nexit 97\n")
+        wkr.chmod(0o700)
         env = self.environment(portable=False, python=False)
         env["PATH"] = str(directory) + os.pathsep + env["PATH"]
         small = [self.root / ("small-{}".format(i)) for i in range(31)]

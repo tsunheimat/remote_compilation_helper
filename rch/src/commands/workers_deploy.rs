@@ -216,14 +216,9 @@ pub(super) fn find_local_binary(name: &str) -> Result<PathBuf> {
         return Ok(same_dir);
     }
 
-    // Check if it's in PATH
-    if let Ok(output) = std::process::Command::new("which").arg(name).output()
-        && output.status.success()
-    {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !path.is_empty() {
-            return Ok(PathBuf::from(path));
-        }
+    // Check if it's in PATH using pure-Rust lookup (zero subprocess)
+    if let Ok(path) = which::which(name) {
+        return Ok(path);
     }
 
     // Check common locations

@@ -8,6 +8,7 @@
 use anyhow::{Context, Result, bail};
 use rch_common::invocation::{CommandSpec, InvocationOptions};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -136,20 +137,38 @@ pub fn subreaper_entrypoint() -> Option<i32> {
     #[cfg(target_os = "linux")]
     {
         let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() == Some(std::ffi::OsStr::new("--rch-local-subreaper-v1")) {
-            let outcome = args
-                .next()
-                .and_then(|address| address.into_string().ok())
-                .filter(|_| args.next().is_none())
-                .context("invalid local supervisor arguments")
-                .and_then(|address| linux::supervise(&address));
-            return Some(match outcome {
-                Ok(()) => 0,
-                Err(error) => {
-                    eprintln!("rch local supervisor: {error:#}");
-                    125
-                }
-            });
+        match args.next().as_deref().and_then(|arg| arg.to_str()) {
+            Some("--rch-local-subreaper-v1") => {
+                let outcome = args
+                    .next()
+                    .and_then(|address| address.into_string().ok())
+                    .filter(|_| args.next().is_none())
+                    .context("invalid local supervisor arguments")
+                    .and_then(|address| linux::supervise(&address));
+                return Some(match outcome {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("rch local supervisor: {error:#}");
+                        125
+                    }
+                });
+            }
+            Some("--rch-local-pty-broker-v1") => {
+                let ready_path = args.next().map(PathBuf::from);
+                let argv: Vec<OsString> = args.collect();
+                let outcome = ready_path
+                    .filter(|_| !argv.is_empty())
+                    .context("invalid local PTY broker arguments")
+                    .and_then(|ready| linux::pty_broker(&ready, &argv, None));
+                return Some(match outcome {
+                    Ok(code) => code,
+                    Err(error) => {
+                        eprintln!("rch local pty broker: {error:#}");
+                        125
+                    }
+                });
+            }
+            _ => {}
         }
     }
     None
@@ -661,16 +680,50 @@ mod linux {
         write_frame(&mut stream, &receipt, MAX_RECEIPT)
     }
 
+    #[cfg(test)]
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct PtyBrokerTestSpec {
+        pub(super) ready_path: PathBuf,
+        pub(super) argv: Vec<String>,
+        pub(super) out_sock: PathBuf,
+    }
+
     fn supervise_workload(request: &SupervisorRequest, stream: &mut UnixStream) -> Result<Receipt> {
         let invocation = &request.invocation;
         let lease_path = &request.lease;
         let lease_fd = File::open(lease_path)?;
+        #[cfg(test)]
+        let mut pty_test_listener: Option<UnixListener> = None;
         let mut command = if invocation.interactive {
-            // A trusted stdlib broker, not a shell parser or a second supervisor.
-            let mut command = Command::new("/usr/bin/python3");
-            command.args(["-I", "-c", PTY_BROKER]);
-            command.arg(lease_path.join("pty-ready"));
-            command.args(command_argv(invocation));
+            // Native Rust session/controlling-terminal broker (no external python3).
+            let mut command = Command::new(std::env::current_exe()?);
+            let ready_path = lease_path.join("pty-ready");
+            let argv = command_argv(invocation);
+            #[cfg(not(test))]
+            {
+                command.arg("--rch-local-pty-broker-v1");
+                command.arg(&ready_path);
+                command.args(&argv);
+            }
+            #[cfg(test)]
+            {
+                let out_sock = lease_path.join("pty-out.sock");
+                let listener = UnixListener::bind(&out_sock)?;
+                listener.set_nonblocking(true)?;
+                let spec = serde_json::to_string(&PtyBrokerTestSpec {
+                    ready_path,
+                    argv,
+                    out_sock,
+                })?;
+                pty_test_listener = Some(listener);
+                command
+                    .args([
+                        "--exact",
+                        "guarded_exec::tests::subreaper_test_entry",
+                        "--nocapture",
+                    ])
+                    .env("RCH_TEST_PTY_BROKER_SPEC", spec);
+            }
             command
         } else {
             let argv = command_argv(invocation);
@@ -706,6 +759,12 @@ mod linux {
                 );
             }
         }
+        #[cfg(test)]
+        if pty_test_listener.is_some() {
+            // Suppress libtest harness banners on stdout/stderr; raw PTY bytes
+            // arrive over the dedicated pty-out.sock stream instead.
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
         for (key, subdir) in CACHE_PATHS {
             let path = lease_path.join(subdir);
             std::fs::create_dir_all(&path)?;
@@ -729,6 +788,41 @@ mod linux {
         let (log_errors_tx, log_errors_rx) = std::sync::mpsc::channel();
         let mut log_threads = Vec::new();
         let setup = (|| -> Result<()> {
+            #[cfg(test)]
+            if let Some(listener) = pty_test_listener.take() {
+                let pty_stream = loop {
+                    match listener.accept() {
+                        Ok((accepted, _)) => {
+                            accepted.set_nonblocking(false)?;
+                            break accepted;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            if start.elapsed() >= SETUP_BUDGET {
+                                bail!("PTY test output channel timed out");
+                            }
+                            std::thread::sleep(POLL_INTERVAL);
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                };
+                if request.capture_logs {
+                    let _stderr = log_files.pop().context("stderr log missing")?;
+                    let stdout = log_files.pop().context("stdout log missing")?;
+                    log_threads.push(start_tee(pty_stream, io::stdout(), stdout, log_errors_tx)?);
+                } else {
+                    log_threads.push(
+                        std::thread::Builder::new()
+                            .name("rch-pty-test-out".into())
+                            .spawn(move || {
+                                let mut reader = pty_stream;
+                                let mut out = io::stdout();
+                                io::copy(&mut reader, &mut out)?;
+                                out.flush()
+                            })?,
+                    );
+                }
+                return Ok(());
+            }
             if request.capture_logs {
                 let stderr = log_files.pop().context("stderr log missing")?;
                 let stdout = log_files.pop().context("stdout log missing")?;
@@ -1134,100 +1228,273 @@ mod linux {
         Ok(result)
     }
 
+    fn named_signal_from_raw(raw: i32) -> Option<Signal> {
+        match raw {
+            3 => Some(Signal::QUIT),
+            4 => Some(Signal::ILL),
+            5 => Some(Signal::TRAP),
+            6 => Some(Signal::ABORT),
+            7 => Some(Signal::BUS),
+            8 => Some(Signal::FPE),
+            9 => Some(Signal::KILL),
+            10 => Some(Signal::USR1),
+            11 => Some(Signal::SEGV),
+            12 => Some(Signal::USR2),
+            13 => Some(Signal::PIPE),
+            14 => Some(Signal::ALARM),
+            _ => None,
+        }
+    }
+
     // The broker becomes a session/group leader, then acquires a controlling
-    // terminal. Its workload starts in that same owned process group; a command
-    // may subsequently leave it. This broker does not provide subtree containment.
-    // Never pty.fork(): that would put the workload in a second, unowned session.
-    const PTY_BROKER: &str = r#"
-import errno, fcntl, os, select, signal, subprocess, sys, termios, time
-os.setsid()
-master, slave = os.openpty()
-fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-try:
-    size = fcntl.ioctl(0, termios.TIOCGWINSZ, b'\0' * 8)
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, size)
-except OSError:
-    pass
-with open(sys.argv[1], 'xb') as ready:
-    ready.write(b'ready\n')
-deadline = time.monotonic() + 5
-while not os.path.exists(os.path.join(os.path.dirname(sys.argv[1]), 'pty-go')):
-    if time.monotonic() >= deadline:
-        raise RuntimeError('PTY ownership handshake timed out')
-    time.sleep(0.01)
-child = subprocess.Popen(sys.argv[2:], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
-os.close(slave)
-signal.signal(signal.SIGINT, signal.SIG_IGN)
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-signal.signal(signal.SIGHUP, signal.SIG_IGN)
-def resize(signum, frame):
-    try:
-        fcntl.ioctl(master, termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, b'\0' * 8))
-    except OSError:
-        pass
-signal.signal(signal.SIGWINCH, resize)
-def write_all(fd, data):
-    while data:
-        data = data[os.write(fd, data):]
-# Only the privately opened master changes flags, never inherited stdio's
-# shared file descriptions. Queue stdin so a full PTY input buffer cannot stop
-# the broker draining output needed by a child before it reads that input.
-os.set_blocking(master, False)
-pending_input = bytearray()
-stdin_open = True
-master_open = True
-while master_open:
-    inputs = [master]
-    if stdin_open and len(pending_input) < 65536:
-        inputs.append(0)
-    readable, writable, _ = select.select(inputs, [master] if pending_input else [], [], 0.1)
-    for fd in readable:
-        try:
-            data = os.read(fd, 65536 if fd == master else 65536 - len(pending_input))
-        except BlockingIOError:
-            continue
-        except OSError as error:
-            if fd == master and error.errno == errno.EIO:
-                data = b''
-            else:
-                raise
-        if not data:
-            if fd == master:
-                master_open = False
-                break
-            stdin_open = False
-            # Canonical VEOF first flushes a partial line; a second VEOF makes
-            # the following read return zero. A PTY has no write-half shutdown:
-            # in raw mode do not invent input bytes or close unread output.
-            attrs = termios.tcgetattr(master)
-            if attrs[3] & termios.ICANON:
-                eof = attrs[6][termios.VEOF]
-                if isinstance(eof, int):
-                    eof = bytes([eof])
-                pending_input.extend(eof * 2)
-        elif fd == master:
-            write_all(1, data)
-        else:
-            pending_input.extend(data)
-    if master_open and master in writable:
-        try:
-            count = os.write(master, pending_input)
-            del pending_input[:count]
-        except BlockingIOError:
-            pass
-        except OSError as error:
-            if error.errno != errno.EIO:
-                raise
-            master_open = False
-    if child.poll() is not None and not readable:
-        break
-status = child.wait()
-os.close(master)
-if status < 0:
-    signal.signal(-status, signal.SIG_DFL)
-    os.kill(os.getpid(), -status)
-sys.exit(status)
-"#;
+    // terminal in pure safe Rust. Its workload starts in that same owned process
+    // group; a command may subsequently leave it. Never fork into a second session.
+    pub(super) fn pty_broker(
+        ready_path: &Path,
+        argv: &[OsString],
+        test_out_sock: Option<&Path>,
+    ) -> Result<i32> {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut test_stream = match test_out_sock {
+            Some(sock) => Some(UnixStream::connect(sock).context("connect PTY test output")?),
+            None => None,
+        };
+
+        rustix::process::setsid().context("enter PTY broker session")?;
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).context("open PTY master")?;
+        grantpt(&master).context("grant PTY slave")?;
+        unlockpt(&master).context("unlock PTY slave")?;
+        let slave_cstr = ptsname(&master, Vec::new()).context("resolve PTY slave path")?;
+        let slave_path = Path::new(std::ffi::OsStr::from_bytes(slave_cstr.as_bytes()));
+        // Opening the slave without O_NOCTTY as a fresh session leader makes it
+        // our session's controlling terminal and foreground group on Linux.
+        let slave = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(slave_path)
+            .context("open controlling PTY slave")?;
+        if let Ok(winsize) = rustix::termios::tcgetwinsize(io::stdin()) {
+            let _ = rustix::termios::tcsetwinsize(&slave, winsize);
+        }
+
+        {
+            let mut ready = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(ready_path)
+                .context("write pty-ready marker")?;
+            ready.write_all(b"ready\n")?;
+        }
+        let go_path = ready_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("pty-go");
+        let deadline = Instant::now() + SETUP_BUDGET;
+        while !go_path.exists() {
+            if Instant::now() >= deadline {
+                bail!("PTY ownership handshake timed out");
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build PTY broker runtime")?;
+
+        runtime.block_on(async move {
+            let mut interrupt =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let mut hangup =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+            let mut resize =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+
+            let slave_in = slave.try_clone()?;
+            let slave_out = slave.try_clone()?;
+            let mut child_cmd = tokio::process::Command::new(&argv[0]);
+            child_cmd
+                .args(&argv[1..])
+                .env_remove("RCH_TEST_PTY_BROKER_SPEC")
+                .stdin(Stdio::from(slave_in))
+                .stdout(Stdio::from(slave_out))
+                .stderr(Stdio::from(slave));
+            let mut child = child_cmd.spawn().context("spawn interactive PTY child")?;
+            drop(child_cmd);
+
+            // Only the privately opened master changes flags, never inherited stdio's
+            // shared file descriptions.
+            let flags = fcntl_getfl(&master)?;
+            fcntl_setfl(&master, flags | OFlags::NONBLOCK)?;
+            let master_file = File::from(master);
+            #[allow(deprecated)]
+            let async_master = tokio::io::unix::AsyncFd::new(master_file)?;
+
+            let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+            let _ = std::thread::Builder::new()
+                .name("rch-pty-stdin".into())
+                .spawn(move || {
+                    let mut stdin = io::stdin();
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+            let mut write_out = |bytes: &[u8]| -> io::Result<()> {
+                if let Some(sock) = test_stream.as_mut() {
+                    sock.write_all(bytes)?;
+                    sock.flush()
+                } else {
+                    let mut out = io::stdout();
+                    out.write_all(bytes)?;
+                    out.flush()
+                }
+            };
+
+            let mut pending_input: Vec<u8> = Vec::new();
+            let mut stdin_open = true;
+            let mut master_open = true;
+            let mut child_status: Option<std::process::ExitStatus> = None;
+            let eio_raw = rustix::io::Errno::IO.raw_os_error();
+
+            while master_open {
+                tokio::select! {
+                    guard = async_master.readable() => {
+                        let mut guard = guard?;
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            let mut reader: &File = guard.get_inner();
+                            match reader.read(&mut buf) {
+                                Ok(0) => {
+                                    master_open = false;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    write_out(&buf[..n])?;
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                    guard.clear_ready();
+                                    break;
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(err) if err.raw_os_error() == Some(eio_raw) => {
+                                    master_open = false;
+                                    break;
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                    }
+                    guard = async_master.writable(), if !pending_input.is_empty() => {
+                        let mut guard = guard?;
+                        loop {
+                            if pending_input.is_empty() {
+                                break;
+                            }
+                            let mut writer: &File = guard.get_inner();
+                            match writer.write(&pending_input) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    pending_input.drain(..n);
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                    guard.clear_ready();
+                                    break;
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(err) if err.raw_os_error() == Some(eio_raw) => {
+                                    master_open = false;
+                                    break;
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                    }
+                    incoming = stdin_rx.recv(), if stdin_open && pending_input.len() < 65_536 => {
+                        match incoming {
+                            Some(chunk) => pending_input.extend_from_slice(&chunk),
+                            None => {
+                                stdin_open = false;
+                                // Canonical VEOF first flushes a partial line; a second VEOF
+                                // makes the next read return zero. Do not invent bytes in raw mode.
+                                if let Ok(attrs) = rustix::termios::tcgetattr(async_master.get_ref())
+                                    && attrs
+                                        .local_modes
+                                        .contains(rustix::termios::LocalModes::ICANON)
+                                {
+                                    let eof = attrs.special_codes
+                                        [rustix::termios::SpecialCodeIndex::VEOF];
+                                    pending_input.push(eof);
+                                    pending_input.push(eof);
+                                }
+                            }
+                        }
+                    }
+                    status = child.wait(), if child_status.is_none() => {
+                        child_status = Some(status?);
+                        // Drain any remaining buffered slave bytes before closing master.
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            let mut reader: &File = async_master.get_ref();
+                            match reader.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => write_out(&buf[..n])?,
+                                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(err)
+                                    if err.kind() == io::ErrorKind::WouldBlock
+                                        || err.raw_os_error() == Some(eio_raw) =>
+                                {
+                                    break;
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                        break;
+                    }
+                    _ = resize.recv() => {
+                        if let Ok(winsize) = rustix::termios::tcgetwinsize(io::stdin()) {
+                            let _ = rustix::termios::tcsetwinsize(async_master.get_ref(), winsize);
+                        }
+                    }
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                    _ = hangup.recv() => {}
+                }
+            }
+
+            let status = match child_status {
+                Some(s) => s,
+                None => child.wait().await?,
+            };
+            drop(async_master);
+            drop(test_stream);
+
+            if let Some(sig) = status.signal() {
+                if let Some(signal) = named_signal_from_raw(sig) {
+                    let _ = rustix::process::kill_process(rustix::process::getpid(), signal);
+                }
+                return Ok(128 + sig);
+            }
+            Ok(status.code().unwrap_or(1))
+        })
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1238,6 +1505,21 @@ mod tests {
 
     #[test]
     fn subreaper_test_entry() {
+        if let Ok(raw_spec) = std::env::var("RCH_TEST_PTY_BROKER_SPEC") {
+            let result = serde_json::from_str::<linux::PtyBrokerTestSpec>(&raw_spec)
+                .context("decode test PTY broker spec")
+                .and_then(|spec| {
+                    let argv: Vec<OsString> = spec.argv.into_iter().map(OsString::from).collect();
+                    linux::pty_broker(&spec.ready_path, &argv, Some(&spec.out_sock))
+                });
+            match result {
+                Ok(code) => std::process::exit(code),
+                Err(error) => {
+                    eprintln!("test pty broker: {error:#}");
+                    std::process::exit(125);
+                }
+            }
+        }
         let Ok(address) = std::env::var("RCH_TEST_SUBREAPER_ADDRESS") else {
             return;
         };
