@@ -248,58 +248,6 @@ dependencies = [
 [[package]]
 name = "asupersync"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f34b1a19ffd6b74570339a156912436335bb09c594c675c62ea164b19a1f2511"
-dependencies = [
- "aes-gcm",
- "base64 0.23.1",
- "bincode-next",
- "chacha20poly1305",
- "crc32fast",
- "crossbeam-queue",
- "franken-decision 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "franken-evidence 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "franken-kernel 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "futures-lite",
- "getrandom 0.4.3",
- "hashbrown 0.17.1",
- "hex",
- "hmac",
- "js-sys",
- "libc",
- "memchr",
- "nix",
- "nkeys",
- "parking_lot",
- "pin-project",
- "polling",
- "prost",
- "rmp-serde",
- "semver",
- "serde",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.0",
- "signal-hook 0.4.4",
- "slab",
- "smallvec",
- "socket2",
- "subtle",
- "sysinfo",
- "tempfile",
- "thiserror 2.0.20",
- "unicode-normalization",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "windows-sys 0.61.2",
- "xattr",
- "zeroize",
-]
-
-[[package]]
-name = "asupersync"
-version = "0.5.0"
 source = "git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e99fea4ea2d868096576021dd3b8e519#78b64636e99fea4ea2d868096576021dd3b8e519"
 dependencies = [
  "aes-gcm",
@@ -309,9 +257,9 @@ dependencies = [
  "chacha20poly1305",
  "crc32fast",
  "crossbeam-queue",
- "franken-decision 0.5.0 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e99fea4ea2d868096576021dd3b8e519)",
- "franken-evidence 0.5.0 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e99fea4ea2d868096576021dd3b8e519)",
- "franken-kernel 0.5.0 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e99fea4ea2d868096576021dd3b8e519)",
+ "franken-decision",
+ "franken-evidence",
+ "franken-kernel",
  "futures-lite",
  "getrandom 0.4.3",
  "hashbrown 0.17.1",
@@ -342,11 +290,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "thiserror 2.0.20",
- "tracing",
- "tracing-log",
- "tracing-subscriber",
  "unicode-normalization",
- "visibility",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -537,7 +481,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "regex",
@@ -1030,7 +974,7 @@ dependencies = [
  "ciborium",
  "clap",
  "criterion-plot",
- "itertools 0.13.0",
+ "itertools",
  "num-traits",
  "oorandom",
  "page_size",
@@ -1050,7 +994,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8d80a2f4f5b554395e47b5d8305bc3d27813bacb73493eb1001e8f76dae29ea"
 dependencies = [
  "cast",
- "itertools 0.13.0",
+ "itertools",
 ]
 
 [[package]]
@@ -1710,32 +1654,11 @@ dependencies = [
 [[package]]
 name = "franken-decision"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b01c92bbc04816e42bc68dbf697777e83d87fc00e9ad5cec70a5c86331d834b3"
-dependencies = [
- "franken-evidence 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "franken-kernel 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde",
-]
-
-[[package]]
-name = "franken-decision"
-version = "0.5.0"
 source = "git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e99fea4ea2d868096576021dd3b8e519#78b64636e99fea4ea2d868096576021dd3b8e519"
 dependencies = [
- "franken-evidence 0.5.0 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e99fea4ea2d868096576021dd3b8e519)",
- "franken-kernel 0.5.0 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e99fea4ea2d868096576021dd3b8e519)",
+ "franken-evidence",
+ "franken-kernel",
  "serde",
-]
-
-[[package]]
-name = "franken-evidence"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccdd9e8e38746aa524dd8b22a35aa7c1485379156d3a145d077521e80ce429de"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1745,15 +1668,6 @@ source = "git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e9
 dependencies = [
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "franken-kernel"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbe470e8d7f35572ff1571ac02cb14486a77bc8a98ac6830eb8756ba4a869c0a"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -1785,7 +1699,7 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "676817a1d88fdc813fee1e9125800d079ac7cbda09f9eca32a53f529fdd1859c"
 dependencies = [
- "asupersync 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "fsqlite-core",
  "fsqlite-error",
  "fsqlite-parser",
@@ -1829,7 +1743,7 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c10641b62c9abac8c7b6cdd1515f6216515d7b367306d182175b605a69ea33"
 dependencies = [
- "asupersync 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "blake3",
  "foldhash",
  "fsqlite-ast",
@@ -1885,7 +1799,7 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d578d72b7e64d376196ae681063bea52bf610c03c1804d1bea1ee53f6c5c2587"
 dependencies = [
- "asupersync 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "blake3",
  "crc32c",
  "crossbeam-epoch",
@@ -1924,7 +1838,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85b5dbb2f44f80a90e3e9f02d7b9fcfe30380b0b908334ce2625fd93cc755d2a"
 dependencies = [
  "argon2",
- "asupersync 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "blake3",
  "bumpalo",
  "chacha20poly1305",
@@ -1981,7 +1895,7 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7acc43cde6f6a05dfd47ba4ed5d338e419330478aadba4b6ba14ef4556c7b41"
 dependencies = [
- "asupersync 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "bitflags 2.13.2",
  "blake3",
  "fsqlite-error",
@@ -2001,7 +1915,7 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353aac5cbd9d3042327fa87ae794bef217a9770f048520878fc9f32f89ec26ec"
 dependencies = [
- "asupersync 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "crossbeam-deque",
  "fsqlite-ast",
  "fsqlite-btree",
@@ -2026,7 +1940,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f07936e5519f370f1fa1196b839738c55143b17e608b12fbd1d0c3c2149c5d8"
 dependencies = [
  "advisory-lock",
- "asupersync 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "fsqlite-error",
  "fsqlite-observability",
  "fsqlite-types",
@@ -2044,7 +1958,7 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f231dd15c6e6f261446b9157bd36f99f2369f5a04d736a5ccf71ad91f1204979"
 dependencies = [
- "asupersync 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "blake3",
  "crc32c",
  "fsqlite-error",
@@ -2793,7 +2707,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c91d8cffac8849493a82233811bd02b2b183b8cf39bf704de0fa0841b737595"
 dependencies = [
  "bstr",
- "hashbrown 0.17.1",
+ "hashbrown 0.16.1",
 ]
 
 [[package]]
@@ -3874,15 +3788,6 @@ name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
 dependencies = [
  "either",
 ]
@@ -5042,7 +4947,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5192,16 +5097,16 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rabs-action"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
  "rabs-protocol",
 ]
 
 [[package]]
 name = "rabs-asupersync"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
- "asupersync 0.5.0 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e99fea4ea2d868096576021dd3b8e519)",
+ "asupersync",
  "parking_lot",
  "proc-macro2",
  "rabs-action",
@@ -5214,7 +5119,7 @@ dependencies = [
 
 [[package]]
 name = "rabs-cas"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
  "blake3",
  "filetime",
@@ -5229,8 +5134,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rabs-cli"
+version = "2.1.36"
+dependencies = [
+ "flate2",
+ "rabs-protocol",
+ "rabs-sandbox",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
 name = "rabs-key"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
  "rabs-protocol",
  "serde_json",
@@ -5240,11 +5160,14 @@ dependencies = [
 
 [[package]]
 name = "rabs-protocol"
-version = "2.1.34"
+version = "2.1.36"
+dependencies = [
+ "toml",
+]
 
 [[package]]
 name = "rabs-replay"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
  "rabs-protocol",
  "serde_json",
@@ -5252,17 +5175,21 @@ dependencies = [
 
 [[package]]
 name = "rabs-sandbox"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
+ "memchr",
+ "object 0.40.0",
  "rabs-protocol",
  "rustix",
+ "serde",
+ "serde_json",
  "sha2 0.11.0",
  "tempfile",
 ]
 
 [[package]]
 name = "rabs-scheduler"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
  "rabs-protocol",
  "tempfile",
@@ -5270,34 +5197,40 @@ dependencies = [
 
 [[package]]
 name = "rabs-wkr"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
- "asupersync 0.5.0 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e99fea4ea2d868096576021dd3b8e519)",
- "rabs-action",
+ "asupersync",
  "rabs-asupersync",
  "rabs-cas",
+ "rabs-key",
  "rabs-protocol",
  "rabs-sandbox",
+ "rustix",
  "serde_json",
  "sha2 0.11.0",
+ "signal-hook 0.4.4",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
 name = "rabs-wrap"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
+ "nix",
  "rabs-protocol",
  "serde_json",
  "sha2 0.11.0",
+ "signal-hook 0.4.4",
  "tempfile",
 ]
 
 [[package]]
 name = "rabsd"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
- "asupersync 0.5.0 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=78b64636e99fea4ea2d868096576021dd3b8e519)",
+ "asupersync",
+ "flate2",
  "rabs-action",
  "rabs-asupersync",
  "rabs-cas",
@@ -5306,9 +5239,12 @@ dependencies = [
  "rabs-replay",
  "rabs-sandbox",
  "rabs-scheduler",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "signal-hook 0.4.4",
+ "tar",
  "tempfile",
  "toml",
 ]
@@ -5438,7 +5374,7 @@ dependencies = [
 
 [[package]]
 name = "rch"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5506,13 +5442,14 @@ dependencies = [
 
 [[package]]
 name = "rch-common"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
  "anyhow",
  "blake3",
  "chrono",
  "criterion",
  "dirs 7.0.0",
+ "flate2",
  "libproc",
  "memchr",
  "object 0.40.0",
@@ -5528,6 +5465,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.11.0",
  "shell-escape",
+ "shell-words",
  "shellexpand",
  "tempfile",
  "thiserror 2.0.20",
@@ -5543,7 +5481,7 @@ dependencies = [
 
 [[package]]
 name = "rch-telemetry"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5568,18 +5506,23 @@ dependencies = [
 
 [[package]]
 name = "rch-wkr"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
  "anyhow",
  "blake3",
  "chrono",
  "clap",
  "dirs 7.0.0",
+ "nix",
  "rch-common",
  "rch-telemetry",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.0",
+ "signal-hook 0.4.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -5589,10 +5532,11 @@ dependencies = [
 
 [[package]]
 name = "rchd"
-version = "2.1.34"
+version = "2.1.36"
 dependencies = [
  "anyhow",
  "axum",
+ "blake3",
  "chrono",
  "clap",
  "cron",
@@ -7322,17 +7266,6 @@ name = "virtue-next"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d5208a9710a6ca1c2da0d64289a5dcca13deb05afdedf651f4e11bcd9fc53eb"
-
-[[package]]
-name = "visibility"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d674d135b4a8c1d7e813e2f8d1c9a58308aee4a680323066025e53132218bd91"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "wait-timeout"

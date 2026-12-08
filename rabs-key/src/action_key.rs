@@ -17,9 +17,10 @@
 //! decision is unrepresentable, and any serialization drift trips the
 //! F001 goldens.
 
-use rabs_protocol::descriptor::{ActionClass, ActionDescriptor};
+use rabs_protocol::descriptor::{ACTION_KEY_COMPONENT_NAMES, ActionClass, ActionDescriptor};
 use rabs_protocol::input_evidence::{
-    ActionInputManifest, INPUT_EVIDENCE_SCHEMA_VERSION, InputFileType,
+    ActionInputManifest, INPUT_EVIDENCE_SCHEMA_VERSION, InputFileType, NegativeDependency,
+    NegativeDependencySet,
 };
 use rabs_protocol::result_identity::{DigestAlgorithm, ObjectId, TypedDigest};
 
@@ -28,6 +29,9 @@ use crate::typed_digest::{DOMAIN_ACTION_KEY, compute};
 
 /// Positive input component domain, shared with descriptor schema vocabulary.
 pub const DOMAIN_ACTION_INPUT_MANIFEST: &str = "rabs.inputs.v1";
+
+/// Negative dependency component domain, shared with descriptor schema vocabulary.
+pub const DOMAIN_NEGATIVE_DEPENDENCY_SET: &str = "rabs.negdeps.v1";
 
 /// A manifest cannot be assigned a canonical input-component identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +60,28 @@ impl std::fmt::Display for InputManifestError {
 }
 
 impl std::error::Error for InputManifestError {}
+
+/// A negative-dependency set cannot be assigned a canonical component identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegativeDependencyError {
+    /// The schema has no encoder in this version.
+    UnsupportedSchema {
+        /// The unsupported version supplied by the caller.
+        found: u32,
+    },
+}
+
+impl std::fmt::Display for NegativeDependencyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedSchema { found } => {
+                write!(f, "unsupported negative dependency schema {found}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NegativeDependencyError {}
 
 fn input_object_encoding(object: &ObjectId) -> Vec<u8> {
     let mut enc = CanonicalEncoder::new();
@@ -140,6 +166,77 @@ pub fn action_input_manifest_digest(
     Ok(compute(DOMAIN_ACTION_INPUT_MANIFEST, &enc.finish()))
 }
 
+fn negative_dependency_encoding(dep: &NegativeDependency) -> Vec<u8> {
+    let mut enc = CanonicalEncoder::new();
+    match dep {
+        NegativeDependency::FailedOpen { virtual_path } => {
+            enc.u32(1).bytes(virtual_path.as_bytes());
+        }
+        NegativeDependency::MissingPath { virtual_path } => {
+            enc.u32(2).bytes(virtual_path.as_bytes());
+        }
+        NegativeDependency::GlobResult { pattern, matches } => {
+            let mut sorted_matches: Vec<_> = matches.iter().collect();
+            sorted_matches.sort_unstable();
+            sorted_matches.dedup();
+            enc.u32(3)
+                .bytes(pattern.as_bytes())
+                .seq(&sorted_matches, |enc, entry| {
+                    enc.bytes(entry.as_bytes());
+                });
+        }
+        NegativeDependency::PathLookupMiss {
+            tool,
+            probed_absent,
+        } => {
+            // Probed-absent PATH directories preserve probe order (an earlier
+            // PATH candidate shadowing a later one is order-sensitive).
+            enc.u32(4)
+                .bytes(tool.as_bytes())
+                .seq(probed_absent, |enc, dir| {
+                    enc.bytes(dir.as_bytes());
+                });
+        }
+        NegativeDependency::MissingSymlinkTarget { symlink, target } => {
+            enc.u32(5)
+                .bytes(symlink.as_bytes())
+                .bytes(target.as_bytes());
+        }
+    }
+    enc.finish()
+}
+
+/// Digest the negative-dependency set as an action-key component (`E020`/`F020`).
+///
+/// Entries are canonicalized as a set (sorted and deduplicated by canonical
+/// encoding), while ordered sub-sequences (`PathLookupMiss::probed_absent`)
+/// preserve their probe order and unordered sub-sets (`GlobResult::matches`)
+/// are sorted and deduplicated.
+pub fn negative_dependency_set_digest(
+    set: &NegativeDependencySet,
+) -> Result<TypedDigest, NegativeDependencyError> {
+    let NegativeDependencySet {
+        schema_version,
+        entries,
+    } = set;
+    if *schema_version != INPUT_EVIDENCE_SCHEMA_VERSION {
+        return Err(NegativeDependencyError::UnsupportedSchema {
+            found: *schema_version,
+        });
+    }
+    let mut encoded_entries: Vec<Vec<u8>> =
+        entries.iter().map(negative_dependency_encoding).collect();
+    encoded_entries.sort_unstable();
+    encoded_entries.dedup();
+
+    let mut enc = CanonicalEncoder::new();
+    enc.u32(*schema_version)
+        .seq(&encoded_entries, |enc, entry| {
+            enc.bytes(entry);
+        });
+    Ok(compute(DOMAIN_NEGATIVE_DEPENDENCY_SET, &enc.finish()))
+}
+
 /// Stable canonical tag for each action class (wire-stable; NOT the Rust
 /// discriminant — enum reordering must not change keys).
 #[must_use]
@@ -178,6 +275,119 @@ pub struct BreakdownComponent {
     pub digest: TypedDigest,
 }
 
+/// Scalar inputs that precede the component digests in canonical key encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionKeyHeader {
+    /// Key namespace epoch.
+    pub key_epoch: u32,
+    /// Result-projection namespace epoch.
+    pub projection_epoch: u32,
+    /// Stable canonical action-class tag, not a Rust enum discriminant.
+    pub action_class_tag: u32,
+}
+
+/// Borrowed SHA-256 component facts, including domains read from durable storage.
+/// No input string must be leaked or assigned a fabricated static lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorrowedKeyComponent<'a> {
+    /// Canonical component name.
+    pub name: &'a str,
+    /// Semantic domain exactly as it entered the key.
+    pub domain: &'a str,
+    /// SHA-256 digest bytes.
+    pub bytes: &'a [u8; 32],
+}
+
+/// A recorded breakdown cannot be interpreted as this key schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyReconstructionError {
+    /// The numeric action class is not supported by this version.
+    UnsupportedActionClass(u32),
+    /// The complete component set is required, including unchanged components.
+    ComponentCount(usize),
+    /// Names must match canonical order without missing or duplicate slots.
+    ComponentName(usize),
+    /// A component has no semantic domain.
+    EmptyDomain(usize),
+}
+
+impl std::fmt::Display for KeyReconstructionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedActionClass(tag) => write!(f, "unsupported action class tag {tag}"),
+            Self::ComponentCount(count) => {
+                write!(f, "expected twelve key components, found {count}")
+            }
+            Self::ComponentName(index) => write!(f, "unexpected key component at position {index}"),
+            Self::EmptyDomain(index) => write!(f, "empty component domain at position {index}"),
+        }
+    }
+}
+
+impl std::error::Error for KeyReconstructionError {}
+
+pub(crate) fn validate_key_inputs(
+    header: ActionKeyHeader,
+    components: &[BorrowedKeyComponent<'_>],
+) -> Result<(), KeyReconstructionError> {
+    // V1's wire-stable class vocabulary is contiguous from 1 through 21.
+    // Future classes require an explicit reconstruction-schema decision.
+    if !(1..=21).contains(&header.action_class_tag) {
+        return Err(KeyReconstructionError::UnsupportedActionClass(
+            header.action_class_tag,
+        ));
+    }
+    if components.len() != ACTION_KEY_COMPONENT_NAMES.len() {
+        return Err(KeyReconstructionError::ComponentCount(components.len()));
+    }
+    for (index, (component, name)) in components
+        .iter()
+        .zip(ACTION_KEY_COMPONENT_NAMES)
+        .enumerate()
+    {
+        if component.name != name {
+            return Err(KeyReconstructionError::ComponentName(index));
+        }
+        if component.domain.is_empty() {
+            return Err(KeyReconstructionError::EmptyDomain(index));
+        }
+    }
+    Ok(())
+}
+
+fn assemble_action_key<'a>(
+    header: ActionKeyHeader,
+    components: impl Iterator<Item = (&'a str, &'a [u8; 32])>,
+) -> TypedDigest {
+    let mut enc = CanonicalEncoder::new();
+    enc.u32(header.key_epoch)
+        .u32(header.projection_epoch)
+        .u32(header.action_class_tag);
+    for (domain, bytes) in components {
+        // The domain participates in identity; matching raw bytes alone do not.
+        enc.str(domain);
+        enc.bytes(bytes);
+    }
+    compute(DOMAIN_ACTION_KEY, &enc.finish())
+}
+
+/// Recompute a key from a complete canonical breakdown, using the same encoder
+/// as live descriptor admission. The caller must separately compare the result
+/// with its requested key and validate any serialized algorithm identifiers.
+///
+/// # Errors
+/// Unsupported action classes, incomplete/reordered names, or empty domains.
+pub fn recompute_action_key(
+    header: ActionKeyHeader,
+    components: &[BorrowedKeyComponent<'_>],
+) -> Result<TypedDigest, KeyReconstructionError> {
+    validate_key_inputs(header, components)?;
+    Ok(assemble_action_key(
+        header,
+        components.iter().map(|c| (c.domain, c.bytes)),
+    ))
+}
+
 /// The structured, redaction-safe key breakdown returned WITH every key.
 /// Digests only — raw component values never appear here, so breakdowns
 /// are safe to persist in receipts and logs.
@@ -206,18 +416,16 @@ pub fn compute_action_key(descriptor: &ActionDescriptor) -> ActionKeyBreakdown {
             digest: digest.clone(),
         })
         .collect();
-    let mut enc = CanonicalEncoder::new();
-    enc.u32(descriptor.key_epoch)
-        .u32(descriptor.projection_epoch)
-        .u32(action_class_tag(descriptor.action_class));
-    for c in &components {
-        // Component digests enter as (domain, bytes): the domain string
-        // participates so a digest can never be replayed across component
-        // slots that happen to share bytes.
-        enc.str(c.digest.domain);
-        enc.bytes(&c.digest.bytes);
-    }
-    let final_key = compute(DOMAIN_ACTION_KEY, &enc.finish());
+    let final_key = assemble_action_key(
+        ActionKeyHeader {
+            key_epoch: descriptor.key_epoch,
+            projection_epoch: descriptor.projection_epoch,
+            action_class_tag: action_class_tag(descriptor.action_class),
+        },
+        components
+            .iter()
+            .map(|c| (c.digest.domain, &c.digest.bytes)),
+    );
     ActionKeyBreakdown {
         key_epoch: descriptor.key_epoch,
         projection_epoch: descriptor.projection_epoch,
@@ -397,6 +605,224 @@ mod tests {
         }
     }
 
+    fn all_action_classes() -> [ActionClass; 21] {
+        [
+            ActionClass::CargoWholeCommandBounded,
+            ActionClass::RustcDependencyCompile,
+            ActionClass::RustcWorkspaceCompile,
+            ActionClass::RustdocCompile,
+            ActionClass::Link,
+            ActionClass::BuildScriptCompile,
+            ActionClass::BuildScriptRun,
+            ActionClass::NativeCompileC,
+            ActionClass::NativeCompileCxx,
+            ActionClass::NativeArchive,
+            ActionClass::BindgenGeneration,
+            ActionClass::CodeGeneratorRun,
+            ActionClass::NextestTestCase,
+            ActionClass::TestBinaryBatch,
+            ActionClass::DoctestCompile,
+            ActionClass::DoctestRun,
+            ActionClass::ClippyCompile,
+            ActionClass::BenchmarkCompile,
+            ActionClass::BenchmarkRun,
+            ActionClass::ToolchainProbe,
+            ActionClass::WorkerProbe,
+        ]
+    }
+
+    fn borrowed_inputs(
+        breakdown: &ActionKeyBreakdown,
+    ) -> (ActionKeyHeader, Vec<BorrowedKeyComponent<'_>>) {
+        (
+            ActionKeyHeader {
+                key_epoch: breakdown.key_epoch,
+                projection_epoch: breakdown.projection_epoch,
+                action_class_tag: breakdown.action_class_tag,
+            },
+            breakdown
+                .components
+                .iter()
+                .map(|component| BorrowedKeyComponent {
+                    name: component.name,
+                    domain: component.digest.domain,
+                    bytes: &component.digest.bytes,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn descriptor_and_reconstruction_preserve_pre_refactor_key_goldens() {
+        // Captured by executing the original compute_action_key implementation
+        // before the borrowed encoder refactor (source SHA-256 ef331d526e5976f1
+        // e2b50791d24953d42d98ab94b99dad94c93b7b83f11522ab). These expectations
+        // are independent of both current entry points and must not be updated
+        // merely to accommodate an encoding change.
+        let baseline = descriptor();
+        let mut edge = descriptor();
+        edge.key_epoch = u32::MAX;
+        edge.projection_epoch = u32::MAX - 1;
+        edge.action_class = ActionClass::WorkerProbe;
+        for (descriptor, expected_hex) in [
+            (
+                baseline,
+                "7dd7ff678ea1f5e1af4afba1253095e8ed455fc6f571ea65c3aed5b9c4b32b4e",
+            ),
+            (
+                edge,
+                "6a0c65105850fbfb1dbc74c45def9f75e756de4260647c4214009a8b08b942e1",
+            ),
+        ] {
+            let breakdown = compute_action_key(&descriptor);
+            assert_eq!(breakdown.final_key.algorithm, DigestAlgorithm::Sha256V1);
+            assert_eq!(breakdown.final_key.domain, "rabs.action-key.sha256.v1");
+            assert_eq!(
+                rabs_protocol::raw_bytes::encode_hex(&breakdown.final_key.bytes),
+                expected_hex
+            );
+            let (header, components) = borrowed_inputs(&breakdown);
+            let reconstructed = recompute_action_key(header, &components).unwrap();
+            assert_eq!(
+                rabs_protocol::raw_bytes::encode_hex(&reconstructed.bytes),
+                expected_hex
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_owned_names_and_domains_roundtrip_all_classes_and_epoch_edges() {
+        for class in all_action_classes() {
+            for (key_epoch, projection_epoch) in [
+                (0, 0),
+                (1, 1),
+                (u32::MAX, 0),
+                (0, u32::MAX),
+                (u32::MAX, u32::MAX),
+            ] {
+                let mut descriptor = descriptor();
+                descriptor.action_class = class;
+                descriptor.key_epoch = key_epoch;
+                descriptor.projection_epoch = projection_epoch;
+                let breakdown = compute_action_key(&descriptor);
+                let expected_key = breakdown.final_key.clone();
+                let header = ActionKeyHeader {
+                    key_epoch,
+                    projection_epoch,
+                    action_class_tag: breakdown.action_class_tag,
+                };
+                let owned: Vec<_> = breakdown
+                    .components
+                    .iter()
+                    .map(|component| {
+                        (
+                            component.name.to_owned(),
+                            component.digest.domain.to_owned(),
+                            component.digest.bytes,
+                        )
+                    })
+                    .collect();
+                drop(breakdown);
+                // Reconstruct from independently owned rows, as a metadata
+                // reader does, after the original breakdown is gone.
+                let borrowed: Vec<_> = owned
+                    .iter()
+                    .map(|(name, domain, bytes)| BorrowedKeyComponent {
+                        name,
+                        domain,
+                        bytes,
+                    })
+                    .collect();
+                assert_eq!(
+                    recompute_action_key(header, &borrowed),
+                    Ok(expected_key),
+                    "class {class:?}, key epoch {key_epoch}, projection epoch {projection_epoch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reconstruction_rejects_incomplete_duplicate_reordered_and_unknown_components() {
+        let breakdown = compute_action_key(&descriptor());
+        let (header, components) = borrowed_inputs(&breakdown);
+        for count in [0, 1, 11] {
+            assert_eq!(
+                recompute_action_key(header, &components[..count]),
+                Err(KeyReconstructionError::ComponentCount(count))
+            );
+        }
+        let mut excess = components.clone();
+        excess.push(components[0]);
+        assert_eq!(
+            recompute_action_key(header, &excess),
+            Err(KeyReconstructionError::ComponentCount(13))
+        );
+
+        let mut duplicate = components.clone();
+        duplicate[1].name = duplicate[0].name;
+        assert_eq!(
+            recompute_action_key(header, &duplicate),
+            Err(KeyReconstructionError::ComponentName(1))
+        );
+        let mut reordered = components.clone();
+        reordered.swap(0, 1);
+        assert_eq!(
+            recompute_action_key(header, &reordered),
+            Err(KeyReconstructionError::ComponentName(0))
+        );
+        let mut unknown = components;
+        unknown[4].name = "future_component";
+        assert_eq!(
+            recompute_action_key(header, &unknown),
+            Err(KeyReconstructionError::ComponentName(4))
+        );
+    }
+
+    #[test]
+    fn reconstruction_rejects_unsupported_classes_and_empty_domains() {
+        let breakdown = compute_action_key(&descriptor());
+        let (header, components) = borrowed_inputs(&breakdown);
+        for tag in [0, 22, u32::MAX] {
+            assert_eq!(
+                recompute_action_key(
+                    ActionKeyHeader {
+                        action_class_tag: tag,
+                        ..header
+                    },
+                    &components,
+                ),
+                Err(KeyReconstructionError::UnsupportedActionClass(tag))
+            );
+        }
+        for index in 0..components.len() {
+            let mut missing_domain = components.clone();
+            missing_domain[index].domain = "";
+            assert_eq!(
+                recompute_action_key(header, &missing_domain),
+                Err(KeyReconstructionError::EmptyDomain(index))
+            );
+        }
+    }
+
+    #[test]
+    fn reconstruction_binds_each_owned_domain_even_when_digest_bytes_match() {
+        let breakdown = compute_action_key(&descriptor());
+        let (header, components) = borrowed_inputs(&breakdown);
+        for index in 0..components.len() {
+            let changed_domain = format!("{}.changed", components[index].domain);
+            let mut changed = components.clone();
+            changed[index].domain = &changed_domain;
+            assert_eq!(changed[index].bytes, components[index].bytes);
+            assert_ne!(
+                recompute_action_key(header, &changed).unwrap(),
+                breakdown.final_key,
+                "domain change for {} must affect identity",
+                components[index].name,
+            );
+        }
+    }
+
     #[test]
     fn identical_descriptors_yield_identical_keys_and_breakdowns() {
         let a = compute_action_key(&descriptor());
@@ -458,29 +884,7 @@ mod tests {
     #[test]
     fn class_tags_are_wire_stable_and_unique() {
         // The tag table, not the Rust discriminant, is the wire identity.
-        let all = [
-            ActionClass::CargoWholeCommandBounded,
-            ActionClass::RustcDependencyCompile,
-            ActionClass::RustcWorkspaceCompile,
-            ActionClass::RustdocCompile,
-            ActionClass::Link,
-            ActionClass::BuildScriptCompile,
-            ActionClass::BuildScriptRun,
-            ActionClass::NativeCompileC,
-            ActionClass::NativeCompileCxx,
-            ActionClass::NativeArchive,
-            ActionClass::BindgenGeneration,
-            ActionClass::CodeGeneratorRun,
-            ActionClass::NextestTestCase,
-            ActionClass::TestBinaryBatch,
-            ActionClass::DoctestCompile,
-            ActionClass::DoctestRun,
-            ActionClass::ClippyCompile,
-            ActionClass::BenchmarkCompile,
-            ActionClass::BenchmarkRun,
-            ActionClass::ToolchainProbe,
-            ActionClass::WorkerProbe,
-        ];
+        let all = all_action_classes();
         let mut tags: Vec<u32> = all.iter().map(|c| action_class_tag(*c)).collect();
         let len = tags.len();
         tags.sort_unstable();
@@ -500,5 +904,183 @@ mod tests {
             assert!(!c.name.is_empty());
             assert_eq!(c.digest.bytes.len(), 32);
         }
+    }
+
+    #[test]
+    fn negative_dependency_set_digest_is_set_invariant_and_preserves_path_probe_order() {
+        let base = NegativeDependencySet {
+            schema_version: INPUT_EVIDENCE_SCHEMA_VERSION,
+            entries: vec![
+                NegativeDependency::FailedOpen {
+                    virtual_path: RawBytes::new(b"/__rabs/workspace/optional.toml".to_vec()),
+                },
+                NegativeDependency::GlobResult {
+                    pattern: RawBytes::new(b"/__rabs/workspace/src/*.rs".to_vec()),
+                    matches: vec![
+                        RawBytes::new(b"/__rabs/workspace/src/b.rs".to_vec()),
+                        RawBytes::new(b"/__rabs/workspace/src/a.rs".to_vec()),
+                    ],
+                },
+                NegativeDependency::PathLookupMiss {
+                    tool: RawBytes::new(b"clang".to_vec()),
+                    probed_absent: vec![
+                        RawBytes::new(b"/__rabs/toolchain/bin".to_vec()),
+                        RawBytes::new(b"/usr/local/bin".to_vec()),
+                    ],
+                },
+            ],
+        };
+        let mut permuted = base.clone();
+        permuted.entries.reverse();
+        if let NegativeDependency::GlobResult { matches, .. } = &mut permuted.entries[1] {
+            matches.reverse();
+            matches.push(matches[0].clone());
+        }
+        let d_base = negative_dependency_set_digest(&base).unwrap();
+        let d_perm = negative_dependency_set_digest(&permuted).unwrap();
+        assert_eq!(d_base.domain, DOMAIN_NEGATIVE_DEPENDENCY_SET);
+        assert_eq!(d_base, d_perm);
+
+        // Reordering PATH probe order IS a semantic change.
+        let mut path_reordered = base.clone();
+        if let NegativeDependency::PathLookupMiss { probed_absent, .. } =
+            &mut path_reordered.entries[2]
+        {
+            probed_absent.reverse();
+        }
+        assert_ne!(
+            d_base,
+            negative_dependency_set_digest(&path_reordered).unwrap(),
+            "PATH probe order is semantic and must change negative_dependency_set_digest"
+        );
+    }
+
+    #[test]
+    fn f020_negative_dependency_and_env_absence_four_family_mutations_change_action_key() {
+        use crate::environment::{EnvDisposition, PathToolEntry, PresentedEnvironment};
+
+        let base_inputs = input_manifest();
+        let base_negdeps = NegativeDependencySet {
+            schema_version: INPUT_EVIDENCE_SCHEMA_VERSION,
+            entries: vec![
+                NegativeDependency::FailedOpen {
+                    virtual_path: RawBytes::new(b"/workspace/optional_cfg.rs".to_vec()),
+                },
+                NegativeDependency::GlobResult {
+                    pattern: RawBytes::new(b"/workspace/plugins/*.rs".to_vec()),
+                    matches: vec![RawBytes::new(b"/workspace/plugins/alpha.rs".to_vec())],
+                },
+                NegativeDependency::PathLookupMiss {
+                    tool: RawBytes::new(b"cc".to_vec()),
+                    probed_absent: vec![
+                        RawBytes::new(b"/opt/custom/bin".to_vec()),
+                        RawBytes::new(b"/usr/local/bin".to_vec()),
+                    ],
+                },
+            ],
+        };
+        let base_env = PresentedEnvironment {
+            variables: vec![
+                (
+                    b"RUSTFLAGS".to_vec(),
+                    EnvDisposition::SemanticHashed(b"-Copt-level=2".to_vec()),
+                ),
+                (b"RUSTC_BOOTSTRAP".to_vec(), EnvDisposition::ScrubbedAbsent),
+            ],
+            path_manifest: vec![PathToolEntry::Resolved {
+                name: "cc".into(),
+                binary_digest: d("rabs.toolchain-object.v1", 0x41),
+            }],
+        };
+
+        let build_desc = |inputs: &ActionInputManifest,
+                          negdeps: &NegativeDependencySet,
+                          env: &PresentedEnvironment| {
+            let mut desc = descriptor();
+            desc.action_inputs = action_input_manifest_digest(inputs).unwrap();
+            desc.negative_dependencies = negative_dependency_set_digest(negdeps).unwrap();
+            desc.environment = env.dataset_digest().unwrap();
+            desc
+        };
+
+        let base_desc = build_desc(&base_inputs, &base_negdeps, &base_env);
+        let base_key = compute_action_key(&base_desc);
+
+        // Family 1: Newly created file satisfying a previously failed open (R57).
+        let mut f1_inputs = base_inputs.clone();
+        f1_inputs.inputs.push(PositiveInput {
+            virtual_path: RawBytes::new(b"/workspace/optional_cfg.rs".to_vec()),
+            object: ObjectId(d("rabs.object.v1", 0x99)),
+            file_type: InputFileType::Regular,
+            executable: false,
+            symlink_resolution: Vec::new(),
+        });
+        let mut f1_negdeps = base_negdeps.clone();
+        f1_negdeps.entries.retain(|e| {
+            !matches!(
+                e,
+                NegativeDependency::FailedOpen { virtual_path }
+                    if virtual_path.as_bytes() == b"/workspace/optional_cfg.rs"
+            )
+        });
+        let f1_desc = build_desc(&f1_inputs, &f1_negdeps, &base_env);
+        let f1_key = compute_action_key(&f1_desc);
+        assert_ne!(
+            f1_desc.negative_dependencies,
+            base_desc.negative_dependencies
+        );
+        assert_ne!(f1_desc.action_inputs, base_desc.action_inputs);
+        assert_ne!(f1_key.final_key, base_key.final_key);
+
+        // Family 2: Directory listing / glob result change when a new file appears.
+        let mut f2_inputs = base_inputs.clone();
+        f2_inputs.directory_enumerations[0]
+            .entries
+            .push(RawBytes::new(b"newly_added.rs".to_vec()));
+        let mut f2_negdeps = base_negdeps.clone();
+        if let NegativeDependency::GlobResult { matches, .. } = &mut f2_negdeps.entries[1] {
+            matches.push(RawBytes::new(b"/workspace/plugins/beta.rs".to_vec()));
+        }
+        let f2_desc = build_desc(&f2_inputs, &f2_negdeps, &base_env);
+        let f2_key = compute_action_key(&f2_desc);
+        assert_ne!(
+            f2_desc.negative_dependencies,
+            base_desc.negative_dependencies
+        );
+        assert_ne!(f2_desc.action_inputs, base_desc.action_inputs);
+        assert_ne!(f2_key.final_key, base_key.final_key);
+
+        // Family 3: Earlier-PATH directory gains a shadowing executable (`cc`).
+        let mut f3_negdeps = base_negdeps.clone();
+        if let NegativeDependency::PathLookupMiss { probed_absent, .. } = &mut f3_negdeps.entries[2]
+        {
+            // `/opt/custom/bin` now has `cc`, so no earlier directory missed!
+            probed_absent.clear();
+        }
+        let mut f3_env = base_env.clone();
+        f3_env.path_manifest = vec![PathToolEntry::Resolved {
+            name: "cc".into(),
+            binary_digest: d("rabs.toolchain-object.v1", 0x42),
+        }];
+        let f3_desc = build_desc(&base_inputs, &f3_negdeps, &f3_env);
+        let f3_key = compute_action_key(&f3_desc);
+        assert_ne!(
+            f3_desc.negative_dependencies,
+            base_desc.negative_dependencies
+        );
+        assert_ne!(f3_desc.environment, base_desc.environment);
+        assert_ne!(f3_key.final_key, base_key.final_key);
+
+        // Family 4: Separately modeled absent environment value (F006/F027).
+        let mut f4_env = base_env.clone();
+        f4_env.variables.retain(|(k, _)| k != b"RUSTC_BOOTSTRAP");
+        let f4_desc = build_desc(&base_inputs, &base_negdeps, &f4_env);
+        let f4_key = compute_action_key(&f4_desc);
+        assert_eq!(
+            f4_desc.negative_dependencies, base_desc.negative_dependencies,
+            "F027 single-owner law: env absence never touches filesystem negative_dependencies"
+        );
+        assert_ne!(f4_desc.environment, base_desc.environment);
+        assert_ne!(f4_key.final_key, base_key.final_key);
     }
 }

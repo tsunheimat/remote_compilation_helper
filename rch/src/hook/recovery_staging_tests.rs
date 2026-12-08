@@ -95,6 +95,7 @@ async fn recover_partial_publication(ram_caller: bool) {
         priority: 100,
         tags: Vec::new(),
         tools: Vec::new(),
+        remote_base: None,
     };
     let writer =
         DurableLeaseWriter::create_in(&root.join("journals"), "make all", true, false).unwrap();
@@ -207,7 +208,7 @@ async fn recover_partial_publication(ram_caller: bool) {
     let old_app = std::fs::read(old_stage.join("build/app")).unwrap();
     writer.record_exit(EXIT_ARTIFACT_TRANSFER_FAILED).unwrap();
     let before = std::fs::read(&writer.path).unwrap();
-    let phases = serde_json::to_value(&session.recipe.phases).unwrap();
+    let mut phases = serde_json::to_value(&session.recipe.phases).unwrap();
     let mut current = TransferConfig {
         retrieval_staging_dir: Some(root.join("full-stage")),
         retrieval_min_free_bytes: u64::MAX,
@@ -228,10 +229,27 @@ async fn recover_partial_publication(ram_caller: bool) {
         recipe: load_recipe(&writer).unwrap(),
         writer: writer.clone(),
     };
-    assert_eq!(
-        serde_json::to_value(&recovered.recipe.phases).unwrap(),
-        phases
-    );
+    let relocated = serde_json::to_value(&recovered.recipe.phases).unwrap();
+    // Relocation forks each on-disk publication journal so that a retry cannot
+    // mutate the retained checkpoint. Its contents and binding must survive.
+    for (index, phase) in phases.as_array_mut().unwrap().iter_mut().enumerate() {
+        if let Some(original) = phase
+            .get_mut("publication_journal")
+            .filter(|j| !j.is_null())
+        {
+            let copy = &relocated[index]["publication_journal"];
+            let directory = writer.path.parent().unwrap();
+            assert_eq!(
+                std::fs::read(directory.join(original["name"].as_str().unwrap())).unwrap(),
+                std::fs::read(directory.join(copy["name"].as_str().unwrap())).unwrap(),
+            );
+            for key in ["name", "inode"] {
+                assert_ne!(original[key], copy[key]);
+                original[key] = copy[key].clone();
+            }
+        }
+    }
+    assert_eq!(relocated, phases);
     recovered.apply_retrieval_config(&current).unwrap();
     let fresh = recovered.stage(0);
     assert!(!fresh.starts_with(&caller));

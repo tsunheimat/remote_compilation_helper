@@ -6,13 +6,16 @@
 //! The reactor never holds a source-state lock across filesystem work, and
 //! cannot obtain an execution source while a frame is being processed.
 //!
-//! Cancellation revokes readiness immediately. It is not interruption of a
-//! blocking kernel filesystem call: cleanup joins the worker rather than
+//! Cancellation revokes readiness immediately and stops source cache reads,
+//! copies and sealing between bounded chunks. A blocking kernel filesystem call
+//! still has to settle: cleanup signals and joins the worker rather than
 //! detaching it or exposing a late successful seal after cancellation.
 
-use crate::source_transfer::{SourceOwner, SourceTransferState};
+use crate::source_transfer::{SourceCache, SourceOwner, SourceTransferState};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
@@ -52,6 +55,7 @@ pub struct SourceTransferTask {
     pending_id: Option<u64>,
     upload_id: Option<u64>,
     cancelled: bool,
+    stop: Arc<AtomicBool>,
     failed: bool,
 }
 
@@ -62,11 +66,21 @@ impl Default for SourceTransferTask {
 }
 
 impl SourceTransferTask {
-    pub fn with_input_budget(input_budget: std::time::Duration) -> Self {
-        Self::with_source(SourceTransferState::with_input_budget(input_budget))
+    /// The worker prepares this bounded cache once, outside the control reactor.
+    /// Every transfer still owns a fresh receiver and one fixed input deadline.
+    pub fn with_configuration(
+        input_budget: Option<std::time::Duration>,
+        cache: Option<SourceCache>,
+    ) -> Self {
+        let source = input_budget.map_or_else(
+            SourceTransferState::default,
+            SourceTransferState::with_input_budget,
+        );
+        Self::with_source(source.with_cache(cache))
     }
 
     fn with_source(source: SourceTransferState) -> Self {
+        let stop = source.cancellation_flag();
         Self {
             source: Some(source),
             shared: Arc::new(Mutex::new(CompletionState::default())),
@@ -75,6 +89,7 @@ impl SourceTransferTask {
             pending_id: None,
             upload_id: None,
             cancelled: false,
+            stop,
             failed: false,
         }
     }
@@ -93,18 +108,19 @@ impl SourceTransferTask {
         let thread = std::thread::Builder::new()
             .name("rabs-source-io".to_owned())
             .spawn(move || {
-                while let Ok(mut job) = receiver.recv() {
+                while let Ok(job) = receiver.recv() {
                     // An unwind cannot return partly mutated state to the
-                    // admission path. The session receives a fatal error.
+                    // admission path. Own the state inside the caught operation
+                    // so retained cache-writer guards drop during the unwind
+                    // and preserve their panic poison. The session fails closed.
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        handle(&mut job.source, &job.frame)
+                        let Job { mut source, frame } = job;
+                        let response = handle(&mut source, &frame);
+                        Completed { source, response }
                     }));
                     let fatal = outcome.is_err();
                     let result = match outcome {
-                        Ok(response) => Ok(Completed {
-                            source: job.source,
-                            response,
-                        }),
+                        Ok(completed) => Ok(completed),
                         Err(_) => Err("source filesystem worker panicked".to_owned()),
                     };
                     let wake = {
@@ -129,6 +145,21 @@ impl SourceTransferTask {
     /// Refusals before submission do not move, poison or replace the receiver.
     /// A second source frame must wait for the first one's completion.
     pub fn submit(&mut self, frame: &Value, enabled: bool, busy: bool) -> Result<(), String> {
+        self.submit_frame(Cow::Borrowed(frame), enabled, busy)
+    }
+
+    /// Move the reactor's parsed frame into its filesystem job without copying
+    /// the encoded source payload. Admission and ownership match borrowed submit.
+    pub fn submit_owned(&mut self, frame: Value, enabled: bool, busy: bool) -> Result<(), String> {
+        self.submit_frame(Cow::Owned(frame), enabled, busy)
+    }
+
+    fn submit_frame(
+        &mut self,
+        frame: Cow<'_, Value>,
+        enabled: bool,
+        busy: bool,
+    ) -> Result<(), String> {
         if !enabled {
             return Err("source transfer not negotiated".to_owned());
         }
@@ -164,7 +195,7 @@ impl SourceTransferTask {
         let source = self.source.take().ok_or("source-operation-pending")?;
         match sender.try_send(Job {
             source,
-            frame: frame.clone(),
+            frame: frame.into_owned(),
         }) {
             Ok(()) => {
                 self.pending_id = Some(id);
@@ -251,6 +282,7 @@ impl SourceTransferTask {
         }
         let accepted = !self.cancelled;
         self.cancelled = true;
+        self.stop.store(true, Ordering::Release);
         Some(accepted)
     }
 
@@ -285,8 +317,11 @@ impl SourceTransferTask {
 
 impl Drop for SourceTransferTask {
     fn drop(&mut self) {
-        // Close the command channel FIRST. The worker completes the one
-        // accepted job, then exits; no join while an idle recv stays open.
+        // Stop in-flight bounded source I/O, then close the command channel.
+        // The worker settles the accepted job before exiting; no detached
+        // writer and no join while an idle recv stays open. Execution custody
+        // already transferred by take_prepared does not retain this flag.
+        self.stop.store(true, Ordering::Release);
         drop(self.sender.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -308,17 +343,21 @@ mod tests {
     const BYTES: &[u8] = b"source\0\xff";
 
     fn request() -> Value {
+        request_for(BYTES)
+    }
+
+    fn request_for(bytes: &[u8]) -> Value {
         let manifest = SourceManifest::new(vec![SourceFile {
             path: "lib.rs".to_owned(),
-            len: BYTES.len() as u64,
-            sha256: Sha256::digest(BYTES).into(),
+            len: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
             executable: false,
         }])
         .unwrap();
         json!({"kind":"canonical-exec", "request_id":7, "source_manifest":{
             "manifest_sha256":hex(&manifest.digest()), "files":[{
-                "path":"lib.rs", "bytes":BYTES.len(),
-                "sha256":hex(&Sha256::digest(BYTES)), "executable":false,
+                "path":"lib.rs", "bytes":bytes.len(),
+                "sha256":hex(&Sha256::digest(bytes)), "executable":false,
             }],
         }})
     }
@@ -403,6 +442,72 @@ mod tests {
             path.exists(),
             "execution, not the I/O thread, owns the sealed tree"
         );
+        assert_eq!(owner.target_cache_inputs(7).unwrap().root, path);
+        drop(owner);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn owned_source_chunks_reach_the_filesystem_thread_without_copying_payloads() {
+        use rabs_sandbox::source_transfer::MAX_SOURCE_CHUNK;
+        let bytes: Vec<_> = (0_u8..=255).cycle().take(MAX_SOURCE_CHUNK + 17).collect();
+        let request = request_for(&bytes);
+        let identity = &request["source_manifest"]["manifest_sha256"];
+        let reactor = std::thread::current().id();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let mut task = SourceTransferTask::default();
+        task.start_worker(move |source, frame| {
+            if let Some(payload) = frame["data_hex"].as_str() {
+                observed_tx
+                    .send((std::thread::current().id(), payload.as_ptr() as usize))
+                    .unwrap();
+            }
+            source.handle(frame, true, false)
+        })
+        .unwrap();
+        task.submit_owned(begin(&request), true, false).unwrap();
+        let ready = finish(&mut task).unwrap();
+        assert_eq!(ready.request_id, 7);
+        let ready = ready.response.unwrap();
+        assert_eq!(ready["kind"], "source-ready");
+        assert_eq!(ready["manifest_sha256"], *identity);
+        assert_eq!(ready["sealed"], false);
+        for (index, chunk) in bytes.chunks(MAX_SOURCE_CHUNK).enumerate() {
+            let offset = index * MAX_SOURCE_CHUNK;
+            let frame = json!({"kind":"source-chunk", "request_id":7,
+                "manifest_sha256":identity, "path":"lib.rs", "offset":offset,
+                "data_hex":hex(chunk), "chunk_sha256":hex(&Sha256::digest(chunk))});
+            let payload = frame["data_hex"].as_str().unwrap().as_ptr() as usize;
+            task.submit_owned(frame, true, false).unwrap();
+            let (worker, received) = observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_ne!(worker, reactor);
+            assert_eq!(received, payload, "the encoded chunk allocation must move");
+            let reply = finish(&mut task).unwrap();
+            assert_eq!(reply.request_id, 7);
+            assert_eq!(
+                reply.response.unwrap(),
+                json!({
+                    "kind":"source-chunk-accepted", "request_id":7,
+                    "manifest_sha256":identity, "path":"lib.rs", "next_offset":offset + chunk.len(),
+                })
+            );
+        }
+        task.submit_owned(
+            json!({"kind":"source-seal", "request_id":7, "manifest_sha256":identity}),
+            true,
+            false,
+        )
+        .unwrap();
+        let sealed = finish(&mut task).unwrap();
+        assert_eq!(sealed.request_id, 7);
+        let sealed = sealed.response.unwrap();
+        assert_eq!(sealed["kind"], "source-ready");
+        assert_eq!(sealed["manifest_sha256"], *identity);
+        assert_eq!(sealed["sealed"], true);
+        let path = std::path::PathBuf::from(task.prepared_path(&request, true).unwrap().unwrap());
+        let owner = task.take_prepared(&request).unwrap().unwrap();
+        drop(task);
+        assert_eq!(std::fs::read(path.join("lib.rs")).unwrap(), bytes);
         drop(owner);
         assert!(!path.exists());
     }
@@ -436,6 +541,10 @@ mod tests {
         assert!(task.take_prepared(&request).is_err());
         assert_eq!(
             task.submit(&begin(&request), true, false).unwrap_err(),
+            "source-operation-pending"
+        );
+        assert_eq!(
+            task.submit_owned(begin(&request), true, false).unwrap_err(),
             "source-operation-pending"
         );
         release_tx.send(()).unwrap();
@@ -482,6 +591,57 @@ mod tests {
         assert!(task.prepared_path(&request, true).is_err());
         assert!(task.take_prepared(&request).is_err());
         assert!(task.submit(&begin(&request), true, false).is_err());
+        assert_eq!(
+            task.submit_owned(begin(&request), true, false).unwrap_err(),
+            "source upload cancelled"
+        );
+    }
+
+    #[test]
+    fn cancelling_or_dropping_task_signals_its_active_source_state_before_join() {
+        for cancel in [false, true] {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (observed_tx, observed_rx) = mpsc::channel();
+            let mut task = SourceTransferTask::default();
+            task.start_worker(move |source, frame| {
+                // Start a real receiver on the worker thread before waiting
+                // for its cancellation flag. No fake successful seal is used.
+                source.handle(frame, true, false)?;
+                entered_tx.send(()).unwrap();
+                let flag = source.cancellation_flag();
+                let until = Instant::now() + Duration::from_secs(5);
+                while !flag.load(Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < until,
+                        "active source work was not signalled"
+                    );
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                let result = source.handle(frame, true, false);
+                observed_tx.send(result.clone()).unwrap();
+                result
+            })
+            .unwrap();
+            task.submit(&begin(&request()), true, false).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if cancel {
+                assert_eq!(task.cancel(8), None);
+                assert!(!task.stop.load(Ordering::Acquire));
+                assert_eq!(task.cancel(7), Some(true));
+                assert_eq!(
+                    finish(&mut task).unwrap().response.unwrap_err(),
+                    "source upload cancelled"
+                );
+            }
+            drop(task);
+            assert_eq!(
+                observed_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap_err(),
+                "source upload cancelled"
+            );
+        }
     }
 
     #[test]
@@ -505,6 +665,23 @@ mod tests {
         let mut missing = begin(&request);
         missing["request_id"] = Value::Null;
         assert!(task.submit(&missing, true, false).is_err());
+        assert_eq!(
+            task.submit_owned(begin(&request), false, false)
+                .unwrap_err(),
+            "source transfer not negotiated"
+        );
+        assert_eq!(
+            task.submit_owned(begin(&request), true, true).unwrap_err(),
+            "worker-busy-or-result-pending"
+        );
+        assert_eq!(
+            task.submit_owned(request.clone(), true, false).unwrap_err(),
+            "unknown source operation"
+        );
+        assert_eq!(
+            task.submit_owned(missing, true, false).unwrap_err(),
+            "source request_id must be unsigned"
+        );
         assert!(task.thread.is_none());
         assert!(!task.is_pending());
         upload(&mut task, &request);
@@ -512,15 +689,89 @@ mod tests {
 
     #[test]
     fn worker_unwind_never_returns_source_authority_or_accepts_more_work() {
-        let mut task = SourceTransferTask::default();
-        task.start_worker(|_, _| panic!("injected source worker unwind"))
-            .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cache = SourceCache::open(
+            parent.path(),
+            crate::source_transfer::DEFAULT_SOURCE_CACHE_BYTES,
+        )
+        .unwrap();
+        let mut task = SourceTransferTask::with_configuration(None, Some(cache.clone()));
+        task.start_worker(|source, frame| {
+            let response = source.handle(frame, true, false);
+            if frame["kind"] == "source-chunk" {
+                assert!(response.is_ok());
+                panic!("injected unwind after completed source checkpoint");
+            }
+            response
+        })
+        .unwrap();
         let request = request();
-        task.submit(&begin(&request), true, false).unwrap();
+        let mut start = begin(&request);
+        start["allow_cached_files"] = json!(true);
+        assert_eq!(exchange(&mut task, &start)["sealed"], false);
+        task.submit(
+            &json!({"kind":"source-chunk", "request_id":7,
+                "manifest_sha256":request["source_manifest"]["manifest_sha256"],
+                "path":"lib.rs", "offset":0, "data_hex":hex(BYTES),
+                "chunk_sha256":hex(&Sha256::digest(BYTES))}),
+            true,
+            false,
+        )
+        .unwrap();
         assert!(finish(&mut task).is_err());
         assert!(task.prepared_path(&request, true).is_err());
         assert!(task.take_prepared(&request).is_err());
         assert!(task.submit(&begin(&request), true, false).is_err());
+        assert_eq!(
+            task.submit_owned(begin(&request), true, false).unwrap_err(),
+            "source filesystem worker failed"
+        );
+        drop(task);
+        assert_eq!(
+            std::fs::read(
+                parent
+                    .path()
+                    .join("source-files-v1")
+                    .join(format!("{}.src", hex(&Sha256::digest(BYTES))))
+            )
+            .unwrap(),
+            BYTES,
+            "the panic happened after a real completed-file cache admission"
+        );
+
+        // The production catch_unwind borrowed the state before this change:
+        // its checkpoint guard then dropped after the unwind and silently
+        // unpoisoned the shared writer. Exercise a later real session to prove
+        // the writer is fenced while optional cache failure still allows a
+        // freshly verified execution source.
+        let bytes = b"different source";
+        let next = request_for(bytes);
+        let mut task = SourceTransferTask::with_configuration(None, Some(cache));
+        let mut start = begin(&next);
+        start["allow_cached_files"] = json!(true);
+        exchange(&mut task, &start);
+        exchange(
+            &mut task,
+            &json!({"kind":"source-chunk", "request_id":7,
+                "manifest_sha256":next["source_manifest"]["manifest_sha256"],
+                "path":"lib.rs", "offset":0, "data_hex":hex(bytes),
+                "chunk_sha256":hex(&Sha256::digest(bytes))}),
+        );
+        let sealed = exchange(
+            &mut task,
+            &json!({"kind":"source-seal", "request_id":7,
+                "manifest_sha256":next["source_manifest"]["manifest_sha256"]}),
+        );
+        assert_eq!(sealed["sealed"], true);
+        assert!(
+            sealed["cache_write_error"]
+                .as_str()
+                .unwrap()
+                .contains("poisoned")
+        );
+        assert!(task.prepared_path(&next, true).is_ok());
     }
 
     #[test]

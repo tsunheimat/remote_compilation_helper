@@ -21,8 +21,8 @@ mod policy;
 
 use super::reply_json::{self, Value};
 use super::{
-    ConsultStream, HELLO, Live, MAX_LIVE_REPLY_BYTES, MAX_REPLY_BYTES, connect_owned,
-    consult_succeeded, live_outcome,
+    ConsultStream, HELLO, Live, MAX_LIVE_REPLY_BYTES, MAX_REPLY_BYTES, PanicFence, connect_owned,
+    live_outcome, shadow_pass_through,
 };
 use policy::WaitPolicy;
 use std::io::{self, BufRead, BufReader, Write};
@@ -160,7 +160,7 @@ pub(super) fn read_decision(
     reader: BufReader<ConsultStream>,
     frame: &str,
     decision_budget: Duration,
-    may_wait: bool,
+    live_requested: bool,
     socket: &str,
     connect_timeout: Duration,
     owned: &impl Fn() -> bool,
@@ -169,7 +169,7 @@ pub(super) fn read_decision(
         reader,
         frame,
         decision_budget,
-        may_wait,
+        live_requested,
         WaitPolicy::from_environment(),
         Some((socket, connect_timeout)),
         owned,
@@ -227,12 +227,37 @@ fn wait_for(reply: &Value) -> Option<WaitFor<'_>> {
                         "toolchain-facts-pending"
                             | "package-facts-pending"
                             | "dependency-facts-pending"
+                            | "remote-toolchain-pending"
                     )
                 ) =>
         {
             Some(WaitFor::Facts)
         }
         _ => None,
+    }
+}
+
+/// Negotiate both protocol layers before releasing the request on this stream.
+pub(super) fn handshake(
+    reader: &mut BufReader<ConsultStream>,
+    deadline: Instant,
+    owned: &impl Fn() -> bool,
+) -> io::Result<()> {
+    write_owned(reader, HELLO.as_bytes(), deadline, owned)?;
+    write_owned(reader, b"\n", deadline, owned)?;
+    let line = read_owned_reply(reader, MAX_REPLY_BYTES, deadline, owned)?;
+    if reply_json::parse(&line).is_some_and(|reply| {
+        reply.get("kind").and_then(Value::as_str) == Some("hello-ok")
+            && ["transport", "application"]
+                .iter()
+                .all(|field| matches!(reply.get(field), Some(Value::Number(n)) if n == "1"))
+    }) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RABS handshake rejected",
+        ))
     }
 }
 
@@ -246,6 +271,7 @@ fn reconnect_waiter(
     decision_budget: Duration,
     absolute_deadline: Instant,
     owned: &impl Fn() -> bool,
+    panic_fence: PanicFence,
 ) -> io::Result<BufReader<ConsultStream>> {
     check_owner(owned)?;
     let remaining = absolute_deadline.saturating_duration_since(Instant::now());
@@ -257,16 +283,12 @@ fn reconnect_waiter(
         .checked_add(decision_budget)
         .ok_or_else(|| io::Error::other("RABS consult deadline overflow"))?
         .min(absolute_deadline);
-    let mut reader = BufReader::new(ConsultStream { stream, deadline });
-    write_owned(&mut reader, HELLO.as_bytes(), deadline, owned)?;
-    write_owned(&mut reader, b"\n", deadline, owned)?;
-    let hello = read_owned_reply(&mut reader, MAX_REPLY_BYTES, deadline, owned)?;
-    if !hello.contains("hello-ok") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "RABS reconnect handshake rejected",
-        ));
-    }
+    let mut reader = BufReader::new(ConsultStream {
+        stream,
+        deadline,
+        panic_fence,
+    });
+    handshake(&mut reader, deadline, owned)?;
     Ok(reader)
 }
 
@@ -284,7 +306,7 @@ fn read_with_policy(
     mut reader: BufReader<ConsultStream>,
     frame: &str,
     decision_budget: Duration,
-    may_wait: bool,
+    live_requested: bool,
     mut policy: WaitPolicy,
     rollover: Option<(&str, Duration)>,
     owned: &impl Fn() -> bool,
@@ -299,13 +321,20 @@ fn read_with_policy(
     // Count reconnects separately from retries: a malicious or broken peer
     // cannot turn the per-connection quota into unlimited socket attempts.
     let mut rollovers = 0_u32;
+    let reply_limit = if live_requested {
+        MAX_LIVE_REPLY_BYTES
+    } else {
+        MAX_REPLY_BYTES
+    };
     loop {
         let response_deadline = reader.get_ref().deadline;
-        let line = read_owned_reply(&mut reader, MAX_LIVE_REPLY_BYTES, response_deadline, owned)
+        let line = read_owned_reply(&mut reader, reply_limit, response_deadline, owned)
             .map_err(|error| wait_io_failure("response", error))?;
         let reply = reply_json::parse(&line).ok_or(())?;
-        if reply.get("kind").and_then(Value::as_str) != Some("rustc-decision") {
-            return if consult_succeeded(&line) {
+        // A names-only observation omitted compiler inputs. Its reply cannot
+        // grant execution, installation, or another request on this connection.
+        if !live_requested || reply.get("kind").and_then(Value::as_str) != Some("rustc-decision") {
+            return if shadow_pass_through(&reply) {
                 Ok(Live::PassThrough)
             } else {
                 Err(())
@@ -317,11 +346,11 @@ fn read_with_policy(
         // duplicate hint fields as present here so wait_for rejects ambiguity.
         let capacity_hint = decision == Some("pass-through")
             && matches!(&reply, Value::Object(fields) if fields.iter().any(|(name, _)| name == "retry"));
-        if !matches!(decision, Some("wait" | "preparing")) && !(may_wait && capacity_hint) {
+        if !matches!(decision, Some("wait" | "preparing")) && !capacity_hint {
             // A changing action identity is not the flight we followed. Drop
             // before accepting a hit or executing an admitted attempt. Any
             // reserved attempt is released by the daemon's connection guard.
-            if matches!(decision, Some("hit" | "execute")) && wait_deadline.is_some() {
+            if matches!(decision, Some("hit" | "execute" | "remote")) && wait_deadline.is_some() {
                 let key = action_key(&reply).ok_or(())?;
                 if following_key
                     .as_deref()
@@ -331,9 +360,6 @@ fn read_with_policy(
                 }
             }
             return live_outcome(&reply, reader, owned);
-        }
-        if !may_wait {
-            return Err(());
         }
         match wait_for(&reply).ok_or(())? {
             WaitFor::Capacity => {
@@ -391,9 +417,19 @@ fn read_with_policy(
             rollovers += 1;
             // Drop the old follower connection before opening a new one. The
             // edge releases any connection-scoped flight accounting on drop.
+            // Panic recovery, unlike connection accounting, belongs to the
+            // whole invocation and must follow any subsequently accepted work.
+            let panic_fence = reader.get_ref().panic_fence.clone();
             drop(reader);
-            reader = reconnect_waiter(socket, connect_timeout, decision_budget, deadline, owned)
-                .map_err(|error| wait_io_failure("rollover handshake", error))?;
+            reader = reconnect_waiter(
+                socket,
+                connect_timeout,
+                decision_budget,
+                deadline,
+                owned,
+                panic_fence,
+            )
+            .map_err(|error| wait_io_failure("rollover handshake", error))?;
             requests_on_connection = 0;
         }
         let request_deadline = Instant::now()

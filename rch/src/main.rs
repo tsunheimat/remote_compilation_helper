@@ -24,6 +24,7 @@ mod invocation_cli;
 pub mod local_builds;
 mod process_output;
 mod self_healing_overrides;
+mod source_topology_probe;
 pub mod state;
 mod status_display;
 mod status_types;
@@ -60,6 +61,33 @@ fn parse_exec_worker(value: &str) -> std::result::Result<rch_common::WorkerId, S
 fn parse_required_tool(value: &str) -> std::result::Result<String, String> {
     rch_common::tool_requirement::validate(value)?;
     Ok(value.to_owned())
+}
+
+fn parse_worker_disable_duration(value: &str) -> std::result::Result<u64, String> {
+    let (amount, multiplier) = match value.as_bytes().last() {
+        Some(b's') => (&value[..value.len() - 1], 1),
+        Some(b'm') => (&value[..value.len() - 1], 60),
+        Some(b'h') => (&value[..value.len() - 1], 60 * 60),
+        Some(b'd') => (&value[..value.len() - 1], 24 * 60 * 60),
+        _ => (value, 1),
+    };
+    let seconds = (!amount.is_empty() && amount.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| amount.parse::<u64>().ok())
+        .flatten()
+        .and_then(|amount| amount.checked_mul(multiplier))
+        .filter(|seconds| *seconds > 0 && seconds.checked_mul(1000).is_some());
+    seconds.ok_or_else(|| {
+        "--for requires a positive whole duration, such as 30m, 2h, or 1d (bare numbers are seconds)"
+            .to_string()
+    })
+}
+
+fn parse_worker_probe_free_gib(value: &str) -> std::result::Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| "--min-free-gib requires a finite positive number".to_owned())
 }
 
 #[cfg(test)]
@@ -507,6 +535,22 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
         action: CacheAction,
     },
 
+    /// Inspect or forget learned disk estimates without restarting the daemon
+    ///
+    /// PROJECT is the exact project ID shown by `rch queue --json`. Forgetting
+    /// estimates affects future admission only; active reservations and worker
+    /// disk limits remain in force. A command filter forgets only that exact
+    /// command and its warm proofs, preserving shared family observations.
+    #[command(after_help = r#"EXAMPLES:
+    rch footprints show franken_engine-5d919732
+    rch --json footprints show franken_engine-5d919732 --command 'cargo test -p engine'
+    rch footprints forget franken_engine-5d919732 --command 'cargo test -p engine'
+    rch footprints forget franken_engine-5d919732"#)]
+    Footprints {
+        #[command(subcommand)]
+        action: commands::footprints::FootprintAction,
+    },
+
     /// Collect stale rch runtime dirs on workers. PREVIEWS BY DEFAULT.
     ///
     /// Scans every root rch itself writes to — the pooled `remote_base`, an
@@ -529,7 +573,9 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
     /// One is released only when it is over 6h old and no process has a cwd,
     /// root, open descriptor or argv at or under its tree.
     ///
-    /// Nothing is removed or released without `--apply`.
+    /// Nothing is removed or released without `--apply`. Windows workers
+    /// provide inventory only and refuse collection until native ownership
+    /// checks are available.
     #[command(after_help = r#"EXAMPLES:
     rch gc                                  # Preview on every worker (default)
     rch gc --workers hz2 --json             # Preview one worker, JSON verdicts
@@ -545,6 +591,11 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
         /// Actually remove the dirs the preview would collect.
         #[arg(long)]
         apply: bool,
+
+        /// Include read-only census of retained `source-content-pair-*.retained-*`
+        /// trees (bd-psywj). Never deletes source directories even with `--apply`.
+        #[arg(long)]
+        retained: bool,
 
         /// Worker IDs to sweep (repeatable). Default: every configured worker.
         #[arg(long, value_name = "WORKER_ID")]
@@ -576,12 +627,14 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
         dry_run: bool,
     },
 
-    /// Explain cache misses and refusals with stable reason codes
+    /// Inspect recorded actions or explain cache misses and refusals
     ///
-    /// Offline miss attribution per plan §102: diffs two seeded key
-    /// breakdowns (F013 taxonomy) or renders an index-level refusal
-    /// code. Use `--json` for the machine-readable envelope.
+    /// Read an action's existing CAS metadata without changing the store,
+    /// compare recorded keys or supplied complete breakdowns, or explain a refusal code.
+    /// Use `--json` for the machine-readable envelope.
     #[command(after_help = r#"EXAMPLES:
+    rch why action <64-hex-action-key> --cas-root /path/to/rabs-state/cas
+    rch why miss --prior-key PRIOR --current-key CURRENT --cas-root /path/to/rabs-state/cas
     rch why miss --prior prior.json --current current.json
     cat current.json | rch why miss --prior prior.json --current -
     rch why refusal --outcome first-seen
@@ -590,6 +643,18 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
         #[command(subcommand)]
         action: commands::why::WhyAction,
     },
+
+    /// Advise crate-architecture changes priced by measured compiler time
+    ///
+    /// Read-only: reads `cargo metadata` and Cargo `--timings` reports, then
+    /// reports duplicate versions, feature-set splits, rebuild tails and link
+    /// time with their evidence, expected saving and evidence limits. Never
+    /// edits source or config. Use `--json` for the machine-readable envelope.
+    #[command(after_help = r#"EXAMPLES:
+    cargo build --timings && rch advise
+    rch advise --manifest-path path/to/Cargo.toml
+    rch --json advise --timings target/cargo-timings/cargo-timing-<stamp>.html"#)]
+    Advise(commands::advise::AdviseArgs),
 
     /// RABS content-addressed store operator commands
     ///
@@ -638,10 +703,13 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
     rch exec -- cargo build --release
     rch exec -- cargo test
     rch exec -- bun test
+    rch exec --sync-only -- cargo build --release
     rch exec --base HEAD --clean-overlay --overlay-path src/lib.rs -- cargo test
     rch exec --base HEAD --clean-overlay --no-overlay -- cargo check
     rch exec --job -- sharded_tests/run.sh
     rch exec --job --result-dir fuzz/corpus --result-dir crashes -- ./fuzz_target.sh
+    rch exec --job --result-dir reports --result-dest /var/tmp/run-output -- ./verify.sh
+    rch exec --job --result-dir reports --fresh-result-dirs -- ./verify.sh
 
 USAGE:
     This command is primarily used internally by the PreToolUse hook.
@@ -662,7 +730,7 @@ USAGE:
         /// Transfer a clean Git baseline plus only explicit overlay paths
         #[arg(long, requires = "base")]
         clean_overlay: bool,
-        /// Repository-relative file or directory to overlay (repeatable)
+        /// Repository-relative file or directory to overlay, including tracked deletions (repeatable)
         #[arg(
             long,
             short = 'o',
@@ -674,17 +742,47 @@ USAGE:
         #[arg(long, requires = "clean_overlay", conflicts_with = "overlay_path")]
         no_overlay: bool,
         /// Emit a worker-verified per-root manifest for the exact transferred source bytes
-        #[arg(long, conflicts_with = "clean_overlay")]
+        #[arg(long)]
         source_content_receipt: bool,
+        /// Upload the admitted source closure for this build without running it.
+        /// Requires a remote worker and reports every synchronized root. No
+        /// compiler, test, artifact retrieval, or local fallback is performed.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "job",
+                "result_dir",
+                "result_dest",
+                "fresh_result_dirs",
+                "clean_overlay",
+                "source_content_receipt",
+                "base",
+                "dependency_base",
+                "overlay_path",
+                "no_overlay",
+            ]
+        )]
+        sync_only: bool,
         /// Admit an arbitrary NON-compilation job (sharded tests, fuzzing,
         /// benchmarks, mutation testing). Bypasses ONLY the compilation
         /// classifier: the command rides the normal selection/sync/execute/
         /// heartbeat/release rails, syncs no artifacts back, and its remote
         /// exit status surfaces verbatim (no toolchain/worker-env rerun
         /// heuristics). The PreToolUse hook never sets this flag.
+        // The whole clean-overlay family is listed, not just --clean-overlay:
+        // clap stops enforcing `requires = "clean_overlay"` once --job conflicts
+        // it away, so `--job --base X --no-overlay` parsed and then died as an
+        // internal error (bd-ythy6).
         #[arg(
             long,
-            conflicts_with_all = ["clean_overlay", "source_content_receipt"]
+            conflicts_with_all = [
+                "clean_overlay",
+                "source_content_receipt",
+                "base",
+                "dependency_base",
+                "overlay_path",
+                "no_overlay",
+            ]
         )]
         job: bool,
         /// Repository-relative directory to sync back from the worker after
@@ -695,6 +793,17 @@ USAGE:
         /// loudly (exit 102) regardless of the job's own exit status.
         #[arg(long, value_name = "DIR", requires = "job")]
         result_dir: Vec<PathBuf>,
+        /// Publish declared result directories under this existing absolute
+        /// caller-owned directory instead of the working tree. For example,
+        /// --result-dir reports writes ROOT/reports. Requires remote execution;
+        /// the root's identity is retained for safe interrupted-job recovery.
+        #[arg(long, value_name = "ROOT", requires_all = ["job", "result_dir"])]
+        result_dest: Option<PathBuf>,
+        /// Start each declared result directory empty on the worker, retaining
+        /// previous directories beside the source tree. Requires remote execution
+        /// on Linux; tracked source files and metadata cannot be result roots.
+        #[arg(long, requires_all = ["job", "result_dir"])]
+        fresh_result_dirs: bool,
         /// Require a verified named tool or exact node@VERSION / bun@VERSION.
         /// Plain names refer to operator-declared worker tool probes.
         /// Repeatable for compilation or jobs; all requirements must match.
@@ -1316,15 +1425,20 @@ enum DaemonAction {
         #[arg(long)]
         force: bool,
     },
-    /// Show daemon status
+    /// Show daemon status (exits 1 when the daemon is not running)
     Status,
+    /// Inspect build admission or recover an abandoned maintenance operation
+    Admission {
+        #[command(subcommand)]
+        action: DaemonAdmissionAction,
+    },
     /// Tail daemon logs
     Logs {
         /// Number of lines to show
         #[arg(short = 'n', long, default_value = "50")]
         lines: usize,
     },
-    /// Reload configuration without restart
+    /// Reload configuration without restart (exits 1 unless the daemon confirms the reload)
     Reload,
 }
 
@@ -1336,10 +1450,19 @@ impl DaemonAction {
             DaemonAction::Stop { .. } => "stop",
             DaemonAction::Restart { .. } => "restart",
             DaemonAction::Status => "status",
+            DaemonAction::Admission { .. } => "admission",
             DaemonAction::Logs { .. } => "logs",
             DaemonAction::Reload => "reload",
         }
     }
+}
+
+#[derive(Subcommand)]
+enum DaemonAdmissionAction {
+    /// Show the admission barrier, maintenance owner, and recovery deadline
+    Status,
+    /// Recover only an absent or expired owner, then verify admission is open
+    Recover,
 }
 
 #[derive(Subcommand)]
@@ -1359,13 +1482,28 @@ enum WorkersAction {
         #[arg(long)]
         command: Option<String>,
     },
-    /// Probe worker connectivity
+    /// Probe worker connectivity and optionally review an administrative hold
+    #[command(after_help = r#"EXAMPLES:
+    rch workers probe css
+    rch workers probe css --verify-disabled connectivity
+    rch workers probe css --verify-disabled cpu-v3
+    rch workers probe css --verify-disabled disk --min-free-gib 16
+
+Verification checks only the selected condition using fresh probe evidence.
+It never changes the recorded disable or enables a worker. The recorded reason
+remains available for the operator to decide whether all conditions are resolved."#)]
     Probe {
         /// Worker ID to probe, or --all for all workers
         worker: Option<String>,
         /// Probe all workers
         #[arg(short = 'a', long)]
         all: bool,
+        /// Review this explicit condition; never infer it from the reason text
+        #[arg(long, value_enum)]
+        verify_disabled: Option<commands::types::DisabledWorkerCheck>,
+        /// Required free GiB on every observed build/temp filesystem (disk only)
+        #[arg(long, requires = "verify_disabled", required_if_eq("verify_disabled", "disk"), value_parser = parse_worker_probe_free_gib)]
+        min_free_gib: Option<f64>,
     },
     /// Run speed benchmarks against one or more workers (br-ifq7s)
     #[command(after_help = r#"EXAMPLES:
@@ -1447,12 +1585,16 @@ The worker will transition: DRAINING/DRAINED/DISABLED → HEALTHY"#)]
     /// Use this when a worker is unavailable (e.g., maintenance, network issues).
     /// Optionally specify --reason to document why the worker is disabled.
     /// Use --drain to complete active builds before disabling.
+    /// Use --for to resume recovery checks after a temporary maintenance window.
     #[command(after_help = r#"EXAMPLES:
     rch workers disable css                    # Disable immediately
     rch workers disable css --reason "hardware upgrade"
     rch workers disable css --drain            # Finish builds first
+    rch workers disable css --for 2h --reason "maintenance"
 
-Use 'rch workers enable css' to bring the worker back online."#)]
+Without --for, the disable remains until 'rch workers enable css'.
+A timed disable survives daemon restarts. Its expiry starts fresh recovery
+checks; the worker accepts builds only after those checks pass."#)]
     Disable {
         /// Worker ID to disable
         worker: String,
@@ -1462,6 +1604,9 @@ Use 'rch workers enable css' to bring the worker back online."#)]
         /// Drain active builds before fully disabling
         #[arg(long)]
         drain: bool,
+        /// Begin recovery checks after this duration (seconds, or suffix s/m/h/d)
+        #[arg(long = "for", value_name = "DURATION", value_parser = parse_worker_disable_duration)]
+        for_secs: Option<u64>,
         /// Skip confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
@@ -1599,8 +1744,9 @@ enum CacheAction {
     ///
     /// Safe by default: a bare `rch cache clean` is a DRY RUN that only reports
     /// what would be removed. Pass `--execute` to actually delete. Trees
-    /// modified within `--older` are kept (an in-flight build keeps its tree
-    /// fresh), and every path is validated as a safe reap path before removal.
+    /// modified within `--older`, source/recovery custody, and live process
+    /// references are kept. Execution rechecks ownership and the observed
+    /// directory identities before removal.
     Clean {
         /// Only prune trees idle at least this long (e.g. `30m`, `24h`, `7d`).
         #[arg(long, value_name = "DURATION", default_value = "24h")]
@@ -1631,11 +1777,17 @@ enum CacheAction {
     /// per-job/per-pid `.rch-target-*` dirs under the remote sync-root plus the
     /// legacy `/data/tmp/rch_target_*` trees — and additionally the pooled
     /// `.rch-target-*-pool-*` dirs (reused across jobs, never swept, but
-    /// usually the largest disk consumers). Read-only.
+    /// usually the largest disk consumers). Read-only. Workers are scanned
+    /// concurrently; one deadline and output budget cover each worker's roots.
+    /// Windows reports inventory only and keeps every directory.
     Status {
         /// Worker IDs to inspect (repeatable). Default: every configured worker.
         #[arg(long, value_name = "WORKER_ID")]
         workers: Vec<String>,
+
+        /// Total deadline per worker in seconds, shared by every scan root.
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..))]
+        worker_timeout: u64,
     },
 }
 
@@ -2153,6 +2305,10 @@ fn main() {
     if let Some(code) = commands::shim::multicall_entrypoint() {
         std::process::exit(code);
     }
+    #[cfg(unix)]
+    if let Some(code) = rch_common::ssh::run_ssh_master_guardian_if_requested() {
+        std::process::exit(code);
+    }
     // Every agent Bash command runs this binary as a hook. Answer the common
     // pass-through before building the CLI or the runtime (bd-1nhd).
     if hook::try_fast_passthrough() {
@@ -2221,6 +2377,7 @@ async fn async_main() {
             }
             std::process::exit(1);
         }
+        let exit_code = commands::jobs::automatic_recovery_exit_code(&error).unwrap_or(1);
         if let Some(exit) = error.downcast_ref::<doctor::DoctorExit>() {
             std::process::exit(exit.0);
         }
@@ -2242,7 +2399,8 @@ async fn async_main() {
                 if let Err(render_error) = ctx.json(&failure.response()) {
                     let _ = writeln!(
                         std::io::stderr().lock(),
-                        "Failed to serialize GC report: {render_error}"
+                        "Failed to serialize {} report: {render_error}",
+                        failure.command
                     );
                 }
             } else {
@@ -2278,7 +2436,7 @@ async fn async_main() {
         } else {
             let _ = writeln!(std::io::stderr().lock(), "Error: {error:#}");
         }
-        std::process::exit(1);
+        std::process::exit(exit_code);
     }
 }
 
@@ -2524,7 +2682,21 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                         min_seq_lag,
                     },
             } => commands::rabs_gc::run_doctor(cas_root, min_seq_lag, &ctx).await,
+            Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Verify { cas_root },
+            } => commands::rabs_gc::run_verify(cas_root, &ctx).await,
+            Commands::Rabs {
+                action:
+                    commands::rabs_gc::RabsCommand::Locate {
+                        object_key,
+                        cas_root,
+                    },
+            } => commands::rabs_gc::run_locate(object_key, cas_root, &ctx).await,
+            Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Quarantine { action },
+            } => commands::rabs_gc::run_quarantine(action, &ctx).await,
             Commands::Why { action } => commands::why::run(action, &ctx).await,
+            Commands::Advise(args) => commands::advise::run(&args, &ctx),
             Commands::Rabs {
                 action:
                     commands::rabs_gc::RabsCommand::Inventory {
@@ -2533,15 +2705,34 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                         allow_namespace,
                     },
             } => commands::rabs_gc::run_inventory(cas_root, l2_root, allow_namespace, &ctx).await,
+            Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::ReleaseVerdict { action },
+            } => commands::rabs_gc::run_release_verdict(action, &ctx).await,
+            Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Telemetry { cas_root },
+            } => commands::rabs_gc::run_telemetry(cas_root, &ctx).await,
             Commands::Config { action } => handle_config(action, &ctx).await,
             Commands::Cache { action } => handle_cache(action, &ctx).await,
+            Commands::Footprints { action } => commands::footprints::run(action, &ctx).await,
             Commands::Gc {
                 dry_run,
                 apply,
+                retained,
                 workers,
                 roots,
                 worker_timeout,
-            } => handle_gc(dry_run, apply, workers, roots, worker_timeout, &ctx).await,
+            } => {
+                handle_gc(
+                    dry_run,
+                    apply,
+                    retained,
+                    workers,
+                    roots,
+                    worker_timeout,
+                    &ctx,
+                )
+                .await
+            }
             Commands::Diagnose { command, dry_run } => {
                 handle_diagnose(command, dry_run, &ctx).await
             }
@@ -2558,8 +2749,11 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                 overlay_path,
                 no_overlay,
                 source_content_receipt,
+                sync_only,
                 job,
                 result_dir,
+                result_dest,
+                fresh_result_dirs,
                 require_tool,
                 worker,
                 require_remote,
@@ -2614,8 +2808,11 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                     overlay_path,
                     no_overlay,
                     source_content_receipt,
+                    sync_only,
                     job,
                     result_dir,
+                    result_dest,
+                    fresh_result_dirs,
                     require_tool,
                     worker,
                     require_remote,
@@ -3011,6 +3208,25 @@ fn schema_json_for_command(command: &Option<Commands>) -> Result<String> {
             serde_json::to_string_pretty(&schema)?
         }
         Some(Commands::Why {
+            action: commands::why::WhyAction::Action { .. },
+        }) => {
+            let schema = SchemaSettings::draft07()
+                .into_generator()
+                .into_root_schema_for::<commands::why::ActionExplanation>();
+            serde_json::to_string_pretty(&schema)?
+        }
+        Some(Commands::Why {
+            action:
+                commands::why::WhyAction::Miss {
+                    prior_key: Some(_), ..
+                },
+        }) => {
+            let schema = SchemaSettings::draft07()
+                .into_generator()
+                .into_root_schema_for::<commands::why::StoredMissExplanation>();
+            serde_json::to_string_pretty(&schema)?
+        }
+        Some(Commands::Why {
             action: commands::why::WhyAction::Miss { .. },
         }) => {
             let schema = SchemaSettings::draft07()
@@ -3024,6 +3240,28 @@ fn schema_json_for_command(command: &Option<Commands>) -> Result<String> {
             let schema = SchemaSettings::draft07()
                 .into_generator()
                 .into_root_schema_for::<commands::why::RefusalExplanation>();
+            serde_json::to_string_pretty(&schema)?
+        }
+        Some(Commands::Why {
+            action: commands::why::WhyAction::Fragmentation { .. },
+        }) => {
+            let schema = SchemaSettings::draft07()
+                .into_generator()
+                .into_root_schema_for::<commands::why::FragmentationReport>();
+            serde_json::to_string_pretty(&schema)?
+        }
+        Some(Commands::Rabs {
+            action: commands::rabs_gc::RabsCommand::Telemetry { .. },
+        }) => {
+            let schema = SchemaSettings::draft07()
+                .into_generator()
+                .into_root_schema_for::<commands::rabs_gc::CasTelemetryReceipt>();
+            serde_json::to_string_pretty(&schema)?
+        }
+        Some(Commands::Advise(_)) => {
+            let schema = SchemaSettings::draft07()
+                .into_generator()
+                .into_root_schema_for::<commands::advise::AdviseReport>();
             serde_json::to_string_pretty(&schema)?
         }
         Some(Commands::Hook { action }) => match action {
@@ -3055,6 +3293,7 @@ fn schema_json_for_command(command: &Option<Commands>) -> Result<String> {
             eprintln!("  rch --schema daemon status     # DaemonStatusResponse");
             eprintln!("  rch --schema diagnose <cmd>    # DiagnoseResponse");
             eprintln!("  rch --schema hook install      # HookActionResponse");
+            eprintln!("  rch --schema advise            # AdviseReport");
             std::process::exit(0);
         }
         _ => {
@@ -3545,27 +3784,33 @@ fn exit_code_capabilities() -> Vec<ExitCodeCapability> {
         },
         ExitCodeCapability {
             code: 2,
-            meaning: "usage error or not ready health check".to_string(),
+            meaning: "usage error, not ready health check, or (rch exec) an invalid --result-dir"
+                .to_string(),
             agent_action:
                 "Correct the command shape, or run `rch doctor --json` when this came from `rch check`."
                     .to_string(),
         },
+        // The codes below come from `rch exec` and builds the hook delegates to it (rch/src/hook.rs
+        // EXIT_TEST_FAILURES, EXIT_ARTIFACT_TRANSFER_FAILED, EXIT_REMOTE_REQUIRED_REFUSED); a test pins them.
         ExitCodeCapability {
-            code: 100,
-            meaning: "network or SSH failure".to_string(),
-            agent_action: "Run `rch workers probe --all --json` and inspect RCH-E1xx errors."
+            code: hook::EXIT_TEST_FAILURES,
+            meaning: "the command itself failed on the worker; rch passes its code through (cargo exits 101 when compilation or tests fail)"
+                .to_string(),
+            agent_action: "Treat it as the build/test result: read the output and fix the code; retrying or re-running locally will fail the same way."
                 .to_string(),
         },
         ExitCodeCapability {
-            code: 101,
-            meaning: "worker error".to_string(),
-            agent_action: "Inspect `rch workers list --json` and worker capability mismatches."
+            code: hook::EXIT_ARTIFACT_TRANSFER_FAILED,
+            meaning: "the remote build succeeded but its artifacts or result dirs did not come back (RCH-E309), so the local build is incomplete"
+                .to_string(),
+            agent_action: "Re-run the command (through rch or locally); the code was fine but the outputs are missing here."
                 .to_string(),
         },
         ExitCodeCapability {
-            code: 102,
-            meaning: "remote build failed".to_string(),
-            agent_action: "Treat as the build/test command result; local re-run is usually redundant."
+            code: hook::EXIT_REMOTE_REQUIRED_REFUSED,
+            meaning: "refused for now under strict remote: no worker slot was free or the daemon was briefly unavailable; nothing ran"
+                .to_string(),
+            agent_action: "Back off and retry; `rch status --workers --json` shows when slots free up."
                 .to_string(),
         },
     ]
@@ -4209,6 +4454,10 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
         DaemonAction::Status => {
             commands::daemon_status(ctx).await?;
         }
+        DaemonAction::Admission { action } => match action {
+            DaemonAdmissionAction::Status => commands::daemon_admission_status(ctx).await?,
+            DaemonAdmissionAction::Recover => commands::daemon_admission_recover(ctx).await?,
+        },
         DaemonAction::Logs { lines } => {
             commands::daemon_logs(lines, ctx)?;
         }
@@ -4227,8 +4476,13 @@ async fn handle_workers(action: WorkersAction, ctx: &OutputContext) -> Result<()
         WorkersAction::Capabilities { refresh, command } => {
             commands::workers_capabilities(command, refresh, ctx).await?;
         }
-        WorkersAction::Probe { worker, all } => {
-            commands::workers_probe(worker, all, ctx).await?;
+        WorkersAction::Probe {
+            worker,
+            all,
+            verify_disabled,
+            min_free_gib,
+        } => {
+            commands::workers_probe(worker, all, verify_disabled, min_free_gib, ctx).await?;
         }
         WorkersAction::Benchmark {
             worker_id,
@@ -4255,9 +4509,10 @@ async fn handle_workers(action: WorkersAction, ctx: &OutputContext) -> Result<()
             worker,
             reason,
             drain,
+            for_secs,
             yes,
         } => {
-            commands::workers_disable(&worker, reason, drain, yes, ctx).await?;
+            commands::workers_disable(&worker, reason, drain, for_secs, yes, ctx).await?;
         }
         WorkersAction::DeployBinary {
             worker,
@@ -4353,7 +4608,7 @@ async fn handle_config(action: ConfigAction, ctx: &OutputContext) -> Result<()> 
 }
 
 async fn handle_diagnose(command: Vec<String>, dry_run: bool, ctx: &OutputContext) -> Result<()> {
-    let joined = command.join(" ");
+    let joined = hook::join_exec_command(&command);
     commands::diagnose(&joined, dry_run, ctx).await?;
     Ok(())
 }
@@ -4364,7 +4619,7 @@ async fn handle_admit(
     command: Vec<String>,
     ctx: &OutputContext,
 ) -> Result<()> {
-    let joined = command.join(" ");
+    let joined = hook::join_exec_command(&command);
     commands::admit(&joined, job, require_tool, ctx).await
 }
 
@@ -4374,6 +4629,8 @@ async fn handle_admit(
 #[derive(Debug, serde::Serialize)]
 struct CacheWarmWorkerResult {
     worker_id: String,
+    /// Exact destination selected by the worker's transfer pipeline.
+    remote_path: String,
     success: bool,
     bytes_transferred: u64,
     files_transferred: u64,
@@ -4409,7 +4666,10 @@ async fn handle_cache(action: CacheAction, ctx: &OutputContext) -> Result<()> {
             base,
             execute,
         } => handle_cache_clean(older, project, base, execute, ctx).await,
-        CacheAction::Status { workers } => handle_cache_status(workers, ctx).await,
+        CacheAction::Status {
+            workers,
+            worker_timeout,
+        } => handle_cache_status(workers, worker_timeout, ctx).await,
     }
 }
 
@@ -4456,7 +4716,10 @@ async fn handle_cache_clean(
             cache_gc::enumerate_staging_trees(base, project.as_deref(), now).map_err(|e| {
                 anyhow::anyhow!("failed to enumerate staging trees under {base:?}: {e}")
             })?;
-        let plan = cache_gc::plan_staging_gc(&trees, cache_gc::StagingGcPolicy { min_age }, base);
+        let plan = cache_gc::inspect_staging_gc_plan(
+            cache_gc::plan_staging_gc(&trees, cache_gc::StagingGcPolicy { min_age }, base),
+            base,
+        );
         if execute {
             let o = cache_gc::execute_staging_gc(&plan, base);
             outcome.removed_count += o.removed_count;
@@ -4508,9 +4771,64 @@ async fn handle_cache_clean(
                 e.age_secs
             );
         }
+        for entry in combined.entries.iter().filter(|entry| {
+            !matches!(
+                entry.action,
+                cache_gc::GcAction::Prune | cache_gc::GcAction::KeepRecent
+            )
+        }) {
+            println!("  keep {} ({})", entry.path, entry.reason);
+        }
         println!("  {} pass --execute to actually delete", style.muted("→"));
     }
     Ok(())
+}
+
+/// Resolve the staging namespace before transport. These explicit staging
+/// operations share the worker override used by isolated remote execution;
+/// ordinary canonical mirrors keep their separate topology.
+fn staging_transfer_config_for_worker(
+    worker: &rch_common::WorkerConfig,
+    configured: &rch_common::TransferConfig,
+) -> Result<rch_common::TransferConfig> {
+    let mut resolved = configured.clone();
+    resolved.remote_base = if transfer::WorkerPlatform::from_worker(worker).is_windows() {
+        anyhow::ensure!(
+            worker.remote_base.is_none(),
+            "worker {} cannot use a POSIX remote_base override with Windows staging",
+            worker.id
+        );
+        transfer::WINDOWS_DEFAULT_REMOTE_BASE.to_owned()
+    } else {
+        let selected = worker
+            .remote_base
+            .as_deref()
+            .unwrap_or(&configured.remote_base);
+        rch_common::types::validate_worker_remote_base(selected, None).map_err(|error| {
+            anyhow::anyhow!("invalid staging root for worker {}: {error}", worker.id)
+        })?
+    };
+    Ok(resolved)
+}
+
+#[cfg(unix)]
+fn cache_warm_pipeline(
+    project_root: &std::path::Path,
+    project_id: &str,
+    project_hash: &str,
+    configured: &rch_common::TransferConfig,
+    worker: &rch_common::WorkerConfig,
+    pooled_idle_hours: u32,
+) -> Result<transfer::TransferPipeline> {
+    let transfer = staging_transfer_config_for_worker(worker, configured)?;
+    Ok(transfer::TransferPipeline::new(
+        project_root.to_path_buf(),
+        project_id.to_owned(),
+        project_hash.to_owned(),
+        transfer,
+    )
+    .with_worker_platform(transfer::WorkerPlatform::from_worker(worker))
+    .with_pooled_target_prune_idle_hours(pooled_idle_hours))
 }
 
 fn resolve_cache_warm_project_root(
@@ -4588,6 +4906,7 @@ fn selected_reap_workers(worker_filter: &[String]) -> Result<Vec<rch_common::Wor
 /// that CREATE the dirs rather than from a second hand-maintained list.
 struct ReapSurfaceConfig {
     roots: rch_common::gc_roots::GcRootSet,
+    windows_roots: rch_common::gc_roots::GcRootSet,
     policy: rch_common::stale_target_reap::GcPolicy,
     idle_hours: u32,
     pooled_idle_hours: u32,
@@ -4596,24 +4915,54 @@ struct ReapSurfaceConfig {
     max_cache_kb: Option<u64>,
 }
 
+impl ReapSurfaceConfig {
+    fn roots_for(&self, worker: &rch_common::WorkerConfig) -> rch_common::gc_roots::GcRootSet {
+        let roots = if transfer::WorkerPlatform::from_worker(worker).is_windows() {
+            self.windows_roots.clone()
+        } else {
+            self.roots.clone()
+        };
+        roots.with_worker_remote_base(worker)
+    }
+
+    fn fleet_roots(
+        &self,
+        workers: &[rch_common::WorkerConfig],
+    ) -> Vec<rch_common::gc_roots::GcRoot> {
+        let mut roots = Vec::new();
+        for worker in workers {
+            for root in &self.roots_for(worker).roots {
+                if !roots.contains(root) {
+                    roots.push(root.clone());
+                }
+            }
+        }
+        roots
+    }
+
+    fn fleet_rejections(
+        &self,
+        workers: &[rch_common::WorkerConfig],
+    ) -> Vec<rch_common::gc_roots::GcRootRejection> {
+        let mut rejected = Vec::new();
+        for worker in workers {
+            for root in &self.roots_for(worker).rejected {
+                if !rejected.contains(root) {
+                    rejected.push(root.clone());
+                }
+            }
+        }
+        rejected
+    }
+}
+
 fn reap_surface_config(cli_roots: &[String]) -> Result<ReapSurfaceConfig> {
     use rch_common::stale_target_reap as reap;
 
     let rch_config = config::load_config().map_err(|e| anyhow::anyhow!("load config: {e}"))?;
     let pooled = &rch_config.remediation.pooled_target;
     let roots = rch_common::gc_roots::derive_gc_roots(pooled, cli_roots);
-    if roots.scan_bases().is_empty() {
-        let detail = roots
-            .rejected
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ");
-        anyhow::bail!(
-            "no usable gc scan root: every candidate failed the reap safety validation, so \
-             nothing may be embedded in a remote shell command ({detail})"
-        );
-    }
+    let windows_roots = rch_common::gc_roots::derive_windows_gc_roots(pooled, cli_roots);
 
     let idle_hours = pooled.reaper_idle_hours;
     let pooled_idle_hours = pooled.reaper_pooled_idle_hours;
@@ -4625,6 +4974,7 @@ fn reap_surface_config(cli_roots: &[String]) -> Result<ReapSurfaceConfig> {
     };
     Ok(ReapSurfaceConfig {
         roots,
+        windows_roots,
         policy,
         idle_hours,
         pooled_idle_hours,
@@ -4647,6 +4997,7 @@ const GC_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 #[derive(Debug, thiserror::Error)]
 #[error("{api_error}")]
 struct GcFailure {
+    command: &'static str,
     data: serde_json::Value,
     api_error: ApiError,
     format: OutputFormat,
@@ -4654,7 +5005,7 @@ struct GcFailure {
 
 impl GcFailure {
     fn response(&self) -> ApiResponse<serde_json::Value> {
-        let mut response = ApiResponse::err("gc", self.api_error.clone());
+        let mut response = ApiResponse::err(self.command, self.api_error.clone());
         response.data = Some(self.data.clone());
         response
     }
@@ -4699,6 +5050,102 @@ fn gc_deadline(seconds: u64) -> Result<tokio::time::Instant> {
         })
 }
 
+/// Registry paths expand discovery only. Validate the entire response and the
+/// resulting command size before exposing any supplemental root to a caller.
+fn merge_worker_gc_roots(
+    roots: &mut rch_common::gc_roots::GcRootSet,
+    stdout: &str,
+) -> std::result::Result<usize, String> {
+    let inventory = rch_common::gc_roots::parse_source_claim_roots_inventory(stdout)?;
+    let mut merged = roots.clone();
+    merged.extend_source_claim_roots(&inventory)?;
+    rch_common::stale_target_reap::enumerate_targets_command_for_roots(&merged.scan_bases())?;
+    let added = merged.roots.len().saturating_sub(roots.roots.len());
+    *roots = merged;
+    Ok(added)
+}
+
+async fn discover_worker_gc_roots(
+    worker: &rch_common::WorkerConfig,
+    configured: &rch_common::gc_roots::GcRootSet,
+    deadline: tokio::time::Instant,
+    output_budget: &mut u64,
+) -> (rch_common::gc_roots::GcRootSet, serde_json::Value) {
+    let mut roots = configured.clone();
+    if transfer::WorkerPlatform::from_worker(worker).is_windows() {
+        return (roots, serde_json::json!({"status": "unsupported-platform"}));
+    }
+    let command = rch_common::gc_roots::source_claim_roots_command();
+    let report = match run_gc_surface_command(worker, &command, deadline, output_budget).await {
+        Ok(result) if result.success() => match merge_worker_gc_roots(&mut roots, &result.stdout) {
+            Ok(added) => serde_json::json!({"status": "ok", "added_roots": added}),
+            Err(error) => serde_json::json!({"status": "error", "error": error}),
+        },
+        Ok(result) => serde_json::json!({
+            "status": "error",
+            "error": format!(
+                "source-root discovery exited {}: {}",
+                result.exit_code, result.stderr.trim()
+            ),
+        }),
+        Err(error) => serde_json::json!({
+            "status": "error", "error": error.to_string(), "timed_out": error.timed_out,
+        }),
+    };
+    (roots, report)
+}
+
+fn gc_root_discovery_failed(report: &serde_json::Value) -> bool {
+    report["root_discovery"]["status"] == "error"
+}
+
+fn print_gc_root_discovery_warning(report: &serde_json::Value) {
+    if gc_root_discovery_failed(report) {
+        eprintln!(
+            "[rch] {}: source-root discovery unavailable; inventory covers configured roots only: {}",
+            report["id"].as_str().unwrap_or("?"),
+            report["root_discovery"]["error"]
+                .as_str()
+                .unwrap_or("unknown error")
+        );
+    }
+}
+
+/// POSIX roots share one traversal, temp scan and liveness snapshot. Windows
+/// keeps independent read-only root results and scans worker temp once.
+fn gc_scan_commands(
+    bases: &[String],
+    windows: bool,
+) -> Vec<(String, std::result::Result<String, String>)> {
+    use rch_common::stale_target_reap as reap;
+
+    if windows {
+        reap::enumerate_windows_target_scans(bases)
+    } else {
+        vec![(
+            if bases.len() == 1 {
+                bases[0].clone()
+            } else {
+                "worker roots".to_string()
+            },
+            reap::enumerate_targets_command_for_roots(bases),
+        )]
+    }
+}
+
+fn gc_scan_root_reports(
+    label: &str,
+    stdout: &str,
+) -> Vec<rch_common::stale_target_reap::ScanRootReport> {
+    let mut reports = rch_common::stale_target_reap::parse_scan_root_reports(stdout);
+    if reports.is_empty() {
+        let mut report = rch_common::stale_target_reap::parse_scan_roots(stdout);
+        report.requested = Some(label.to_string());
+        reports.push(report);
+    }
+    reports
+}
+
 #[cfg(any(unix, test))]
 fn gc_ssh_timed_out(exit_code: Option<i32>, stderr: &str) -> bool {
     let stderr = stderr.to_ascii_lowercase();
@@ -4741,7 +5188,14 @@ fn gc_progress(report: &serde_json::Value) -> String {
 fn gc_ssh_command(
     worker: &rch_common::WorkerConfig,
     remote_command: &str,
-) -> tokio::process::Command {
+) -> (tokio::process::Command, Option<String>) {
+    // Preserve the POSIX shell invocation, but keep its contents out of a
+    // Windows OpenSSH login shell. cmd.exe must see only the fixed stdin
+    // reader; the shared SSH builder quotes the complete script in its input.
+    let shell = rch_common::ssh::remote_shell_command(
+        worker,
+        &format!("sh -c {}", shell_escape::escape(remote_command.into())),
+    );
     let mut command = tokio::process::Command::new("ssh");
     command.env("LC_ALL", "C").env("LANG", "C");
     command.args([
@@ -4773,11 +5227,8 @@ fn gc_ssh_command(
     }
     command
         .arg(format!("{}@{}", worker.user, worker.host))
-        .arg(format!(
-            "sh -c {}",
-            shell_escape::escape(remote_command.into())
-        ));
-    command
+        .arg(shell.command);
+    (command, shell.stdin_script)
 }
 
 #[cfg(unix)]
@@ -4801,6 +5252,7 @@ async fn gc_read_output(
 #[cfg(unix)]
 async fn run_gc_process(
     mut command: tokio::process::Command,
+    stdin_script: Option<&str>,
     deadline: tokio::time::Instant,
     output_budget: u64,
 ) -> std::result::Result<rch_common::CommandResult, GcCommandError> {
@@ -4821,7 +5273,11 @@ async fn run_gc_process(
     }
     let started = std::time::Instant::now();
     let child = command
-        .stdin(Stdio::null())
+        .stdin(if stdin_script.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -4831,29 +5287,58 @@ async fn run_gc_process(
             timed_out: false,
             command_started: false,
         })?;
-    finish_gc_process(child, deadline, output_budget, started).await
+    finish_gc_process(child, stdin_script, deadline, output_budget, started).await
 }
 
 #[cfg(unix)]
 async fn finish_gc_process(
     mut child: tokio::process::Child,
+    stdin_script: Option<&str>,
     deadline: tokio::time::Instant,
     output_budget: u64,
     started: std::time::Instant,
 ) -> std::result::Result<rch_common::CommandResult, GcCommandError> {
+    use tokio::io::AsyncWriteExt;
+
     // Both pipes were explicitly requested above.
     let stdout = child.stdout.take().expect("piped SSH stdout");
     let stderr = child.stderr.take().expect("piped SSH stderr");
+    let stdin = child.stdin.take();
+    let write_script = async move {
+        if let Some(script) = stdin_script {
+            let mut stdin = stdin.expect("piped SSH script input");
+            // Draining both outputs concurrently is essential: SSH may fill
+            // either pipe before the remote shell has consumed our script.
+            // An incomplete write cannot authorize a successful GC inventory.
+            let delivery = async {
+                stdin.write_all(script.as_bytes()).await?;
+                stdin.shutdown().await
+            }
+            .await;
+            match delivery {
+                Ok(()) => {}
+                // An SSH refusal can close stdin before a large script is
+                // sent. Keep its authoritative exit/stderr, but never accept
+                // exit 0 after incomplete delivery.
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                    return Ok(Some(error));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok::<Option<std::io::Error>, std::io::Error>(None)
+    };
     let outcome = tokio::time::timeout_at(deadline, async {
         tokio::try_join!(
             child.wait(),
             gc_read_output(stdout, output_budget),
-            gc_read_output(stderr, output_budget)
+            gc_read_output(stderr, output_budget),
+            write_script
         )
     })
     .await;
     let mut error = match outcome {
-        Ok(Ok((status, stdout, stderr))) => {
+        Ok(Ok((status, stdout, stderr, delivery_error))) => {
             if stdout.len() as u64 + stderr.len() as u64 > output_budget {
                 return Err(GcCommandError {
                     message: format!(
@@ -4880,6 +5365,18 @@ async fn finish_gc_process(
                     command_started: true,
                 });
             }
+            if status.success()
+                && let Some(error) = delivery_error
+            {
+                return Err(GcCommandError {
+                    message: format!(
+                        "SSH exited successfully before the full GC script was delivered: {error}; stderr: {}",
+                        stderr.trim()
+                    ),
+                    timed_out: false,
+                    command_started: true,
+                });
+            }
             return Ok(rch_common::CommandResult {
                 exit_code: status.code().unwrap_or(-1),
                 stdout,
@@ -4888,7 +5385,7 @@ async fn finish_gc_process(
             });
         }
         Ok(Err(error)) => GcCommandError {
-            message: format!("read/wait SSH: {error}"),
+            message: format!("write/read/wait SSH: {error}"),
             timed_out: false,
             command_started: true,
         },
@@ -4918,16 +5415,18 @@ async fn run_gc_surface_command(
     deadline: tokio::time::Instant,
     output_budget: &mut u64,
 ) -> std::result::Result<rch_common::CommandResult, GcCommandError> {
-    run_gc_budgeted_process(gc_ssh_command(worker, command), deadline, output_budget).await
+    let (command, stdin_script) = gc_ssh_command(worker, command);
+    run_gc_budgeted_process(command, stdin_script.as_deref(), deadline, output_budget).await
 }
 
 #[cfg(unix)]
 async fn run_gc_budgeted_process(
     command: tokio::process::Command,
+    stdin_script: Option<&str>,
     deadline: tokio::time::Instant,
     output_budget: &mut u64,
 ) -> std::result::Result<rch_common::CommandResult, GcCommandError> {
-    let result = run_gc_process(command, deadline, *output_budget).await?;
+    let result = run_gc_process(command, stdin_script, deadline, *output_budget).await?;
     *output_budget -= result.stdout.len() as u64 + result.stderr.len() as u64;
     Ok(result)
 }
@@ -4974,6 +5473,7 @@ struct GcDecision {
 async fn handle_gc(
     dry_run: bool,
     apply: bool,
+    retained: bool,
     worker_filter: Vec<String>,
     cli_roots: Vec<String>,
     worker_timeout: u64,
@@ -4987,7 +5487,13 @@ async fn handle_gc(
     let style = ctx.theme();
     let surface = reap_surface_config(&cli_roots)?;
     let workers = selected_reap_workers(&worker_filter)?;
-    let bases = surface.roots.scan_bases();
+    let fleet_roots = surface.fleet_roots(&workers);
+    let fleet_rejections = surface.fleet_rejections(&workers);
+    let bases: Vec<_> = fleet_roots
+        .iter()
+        .filter(|root| !root.is_worker_resolved())
+        .map(|root| root.path.clone())
+        .collect();
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -4995,12 +5501,28 @@ async fn handle_gc(
 
     // Validate before launching any worker; all futures start in this sweep.
     let deadline = gc_deadline(worker_timeout)?;
-    let bases_ref = &bases;
     let surface_ref = &surface;
     let tasks = workers.iter().map(|worker| async move {
-        let bases = bases_ref;
         let surface = surface_ref;
+        let windows = transfer::WorkerPlatform::from_worker(worker).is_windows();
         let mut output_budget = GC_OUTPUT_LIMIT;
+        let configured_roots = surface.roots_for(worker);
+        let (roots, root_discovery) = discover_worker_gc_roots(
+            worker,
+            &configured_roots,
+            deadline,
+            &mut output_budget,
+        )
+        .await;
+        let bases = roots.scan_bases();
+        if bases.is_empty() {
+            return serde_json::json!({
+                "id": worker.id.as_str(), "ok": false, "phase": "roots",
+                "error": "no usable gc scan root for this worker's platform",
+                "root_discovery": root_discovery,
+                "rejected_roots": roots.rejected.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            });
+        }
         // ── enumerate every root (read-only) ───────────────────────────────
         let mut stdout = String::new();
         let mut failure: Option<serde_json::Value> = None;
@@ -5009,10 +5531,9 @@ async fn handle_gc(
             handles: true,
             processes: true,
         };
-        // A root whose guard bailed (missing, unresolvable, too shallow) exits
-        // before the gate snapshots run and so reports none; folding its empty
-        // answer in would mislabel a perfectly healthy worker. Count the runs
-        // that actually reported, and say "unavailable" when none did.
+        // Missing roots do not invalidate a shared snapshot for roots which
+        // were scanned. Count commands which actually report their gates; a
+        // worker with no snapshot remains unavailable.
         let mut gate_runs = 0usize;
         let mut temp_base: Option<String> = None;
         // (resolved path on the worker, label to report it under). Attribution
@@ -5021,30 +5542,43 @@ async fn handle_gc(
         // yields dirs whose paths never start with the configured string, and
         // every one of them would otherwise be filed under the wrong root.
         let mut attribution: Vec<(String, String)> = Vec::new();
-        for base in bases {
-            let command = reap::enumerate_targets_command(base);
+        for (base, command) in gc_scan_commands(&bases, windows) {
+            let command = match command {
+                Ok(command) if apply && !windows => {
+                    // A full temp filesystem must not block the discovery
+                    // phase of an explicitly requested collection.
+                    reap::with_gc_recovery_reserve(reap::SOURCE_CLAIM_REGISTRY, &command)
+                }
+                Ok(command) => command,
+                Err(error) => return serde_json::json!({
+                    "id": worker.id.as_str(), "ok": false, "phase": "roots",
+                    "error": error, "root_discovery": root_discovery,
+                }),
+            };
             match run_gc_surface_command(worker, &command, deadline, &mut output_budget).await {
                 Ok(result) if result.success() => {
-                    let seen = reap::parse_scan_roots(&result.stdout);
-                    if seen.skipped.is_none() {
+                    if result.stdout.lines().any(|line| line.starts_with("RCH_GC_GATES ")) {
                         let gates = reap::parse_gate_availability(&result.stdout);
                         gates_available.handles &= gates.handles;
                         gates_available.processes &= gates.processes;
                         gate_runs += 1;
                     }
-                    if temp_base.is_none() {
-                        temp_base.clone_from(&seen.temp_base);
+                    for seen in gc_scan_root_reports(&base, &result.stdout) {
+                        let requested = seen.requested.as_deref().unwrap_or(&base);
+                        if temp_base.is_none() {
+                            temp_base.clone_from(&seen.temp_base);
+                        }
+                        if let Some(resolved) = seen.resolved.clone()
+                            && !attribution.iter().any(|(path, _)| *path == resolved)
+                        {
+                            attribution.push((resolved, requested.to_string()));
+                        }
+                        scanned_roots.push(serde_json::json!({
+                            "requested": requested,
+                            "resolved": seen.resolved,
+                            "skipped": seen.skipped,
+                        }));
                     }
-                    if let Some(resolved) = seen.resolved.clone()
-                        && !attribution.iter().any(|(path, _)| *path == resolved)
-                    {
-                        attribution.push((resolved, base.clone()));
-                    }
-                    scanned_roots.push(serde_json::json!({
-                        "requested": base,
-                        "resolved": seen.resolved,
-                        "skipped": seen.skipped,
-                    }));
                     stdout.push_str(&result.stdout);
                 }
                 Ok(result) => {
@@ -5074,7 +5608,8 @@ async fn handle_gc(
                 }
             }
         }
-        if let Some(error) = failure {
+        if let Some(mut error) = failure {
+            error["root_discovery"] = root_discovery;
             return error;
         }
         if gate_runs == 0 {
@@ -5089,10 +5624,16 @@ async fn handle_gc(
             .collect();
         let mut verdicts: Vec<reap::GcVerdict> = entries
             .iter()
-            .map(|e| reap::evaluate_gc_candidate(e, now_unix, &surface.policy))
+            .map(|e| {
+                if windows {
+                    reap::evaluate_windows_gc_candidate(e)
+                } else {
+                    reap::evaluate_gc_candidate(e, now_unix, &surface.policy)
+                }
+            })
             .collect();
         let mut triggers: Vec<&'static str> = entries.iter().map(|e| e.class().trigger()).collect();
-        let mut windows: Vec<u64> = entries
+        let mut idle_windows: Vec<u64> = entries
             .iter()
             .map(|e| {
                 surface
@@ -5103,14 +5644,14 @@ async fn handle_gc(
             .collect();
         // Byte-cap eviction, held to the SHORT active-build floor and the same
         // liveness gates as the TTL passes.
-        if let Some(cap_kb) = surface.max_cache_kb {
+        if let Some(cap_kb) = surface.max_cache_kb.filter(|_| !windows) {
             let short_window = reap::idle_minutes_from_hours(surface.idle_hours);
             for idx in
                 reap::select_cap_evictions(&entries, &verdicts, now_unix, &surface.policy, cap_kb)
             {
                 verdicts[idx] = reap::GcVerdict::Collect;
                 triggers[idx] = "cap";
-                windows[idx] = short_window;
+                idle_windows[idx] = short_window;
             }
         }
 
@@ -5128,7 +5669,7 @@ async fn handle_gc(
             .into_iter()
             .zip(verdicts)
             .zip(triggers)
-            .zip(windows)
+            .zip(idle_windows)
             .map(|(((entry, verdict), trigger), idle_minutes)| {
                 let root = attribution
                     .iter()
@@ -5166,7 +5707,9 @@ async fn handle_gc(
         let mut removed_paths: Vec<serde_json::Value> = Vec::new();
         let mut rm_errors: Vec<serde_json::Value> = Vec::new();
         let mut skipped: Vec<serde_json::Value> = Vec::new();
-        let mut apply_error: Option<String> = None;
+        let mut apply_error = (apply && windows).then(|| {
+            "Windows collection is unavailable without native process/handle and durable ownership checks; inventory was read only".to_string()
+        });
         let mut timed_out = false;
         let mut unknown_batch_paths: Vec<String> = Vec::new();
         // One target that cannot be embedded in a remote command (a space in an
@@ -5186,7 +5729,9 @@ async fn handle_gc(
         if apply && !embeddable.is_empty() {
             for (batch_index, batch) in embeddable.chunks(GC_COLLECT_BATCH).enumerate() {
                 let command = match reap::collect_paths_command(batch) {
-                    Ok(command) => command,
+                    Ok(command) => {
+                        reap::with_gc_recovery_reserve(reap::SOURCE_CLAIM_REGISTRY, &command)
+                    }
                     Err(e) => {
                         apply_error = Some(e);
                         break;
@@ -5249,9 +5794,20 @@ async fn handle_gc(
 
         // Stranded GC reservations fence their tree for every build (bd-gyehj).
         // Their scan never fails the worker's dir report; its error is shown.
-        let gc_claims = match run_gc_surface_command(
+        let claims_command = reap::abandoned_gc_claims_command(apply);
+        let claims_command = if apply {
+            reap::with_gc_recovery_reserve(reap::SOURCE_CLAIM_REGISTRY, &claims_command)
+        } else {
+            claims_command
+        };
+        let gc_claims = if windows {
+            serde_json::json!({
+                "status": "unsupported-platform", "claims": [],
+                "reason": "Windows native process/handle and durable ownership exclusion is unavailable; inventory only",
+            })
+        } else { match run_gc_surface_command(
             worker,
-            &reap::abandoned_gc_claims_command(apply),
+            &claims_command,
             deadline,
             &mut output_budget,
         )
@@ -5281,6 +5837,88 @@ async fn handle_gc(
                 "error": format!("claims scan: {e}"),
                 "claims": [],
             }),
+        }};
+
+        // Read-only retained `source-content-pair-*.retained-*` census (bd-psywj).
+        // Never deletes source directories even with `--apply`.
+        let retained_sources = if retained && windows {
+            serde_json::json!({
+                "status": "unsupported-platform", "trees": [], "total_kb": 0, "unclaimed_kb": 0,
+            })
+        } else if retained {
+            let mut retained_entries = Vec::new();
+            let mut retained_seen = std::collections::HashSet::new();
+            let mut retained_error: Option<String> = None;
+            for base in &bases {
+                match run_gc_surface_command(
+                    worker,
+                    &reap::retained_source_trees_census_command(base),
+                    deadline,
+                    &mut output_budget,
+                )
+                .await
+                {
+                    Ok(result) if result.success() => {
+                        let (_status, reports) =
+                            reap::parse_retained_source_reports(&result.stdout);
+                        for r in reports {
+                            if retained_seen.insert(r.path.clone()) {
+                                retained_entries.push(r);
+                            }
+                        }
+                    }
+                    Ok(result) => {
+                        retained_error = Some(format!(
+                            "retained source census of {base} exited {}: {}",
+                            result.exit_code,
+                            result.stderr.trim()
+                        ));
+                        break;
+                    }
+                    Err(e) => {
+                        retained_error = Some(format!("retained source census of {base}: {e}"));
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = retained_error {
+                serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                    "trees": [],
+                    "total_kb": 0,
+                    "unclaimed_kb": 0,
+                })
+            } else {
+                let total_kb: u64 = retained_entries.iter().map(|r| r.kb).sum();
+                let unclaimed_kb: u64 = retained_entries
+                    .iter()
+                    .filter(|r| r.verdict == "unclaimed-preview")
+                    .map(|r| r.kb)
+                    .sum();
+                serde_json::json!({
+                    "status": "ok",
+                    "trees": retained_entries
+                        .iter()
+                        .map(|r| serde_json::json!({
+                            "path": r.path,
+                            "kb": r.kb,
+                            "age_minutes": r.age_minutes,
+                            "verdict": r.verdict,
+                            "reason": r.reason,
+                        }))
+                        .collect::<Vec<_>>(),
+                    "total_kb": total_kb,
+                    "unclaimed_kb": unclaimed_kb,
+                })
+            }
+        } else {
+            serde_json::json!({
+                "status": "not-requested",
+                "trees": [],
+                "total_kb": 0,
+                "unclaimed_kb": 0,
+            })
         };
 
         let dirs: Vec<serde_json::Value> = decisions
@@ -5308,6 +5946,13 @@ async fn handle_gc(
 
         serde_json::json!({
             "id": worker.id.as_str(),
+            "inventory_only": windows,
+            "partial": root_discovery["status"] == "error",
+            "root_discovery": root_discovery,
+            "scan_bases": bases,
+            "rejected_roots": roots.rejected.iter().map(|root| serde_json::json!({
+                "path": root.path, "source": root.source.as_str(), "reason": root.reason,
+            })).collect::<Vec<_>>(),
             "ok": apply_error.is_none(),
             "error": apply_error,
             "timed_out": timed_out,
@@ -5329,10 +5974,14 @@ async fn handle_gc(
             "rm_errors": rm_errors,
             "skipped": skipped,
             "gc_claims": gc_claims,
+            "retained_sources": retained_sources,
         })
     });
-    let worker_reports =
-        collect_gc_reports(tasks, |report| eprintln!("{}", gc_progress(report))).await;
+    let worker_reports = collect_gc_reports(tasks, |report| {
+        print_gc_root_discovery_warning(report);
+        eprintln!("{}", gc_progress(report));
+    })
+    .await;
     let failed = gc_failed(&worker_reports);
     let timed_out_workers: Vec<&str> = worker_reports
         .iter()
@@ -5354,15 +6003,11 @@ async fn handle_gc(
         "applied": apply,
         "remote_base": bases.first().cloned().unwrap_or_default(),
         "scan_bases": bases,
-        "roots": surface
-            .roots
-            .roots
+        "roots": fleet_roots
             .iter()
             .map(|r| serde_json::json!({ "path": r.path, "source": r.source.as_str() }))
             .collect::<Vec<_>>(),
-        "rejected_roots": surface
-            .roots
-            .rejected
+        "rejected_roots": fleet_rejections
             .iter()
             .map(|r| serde_json::json!({
                 "path": r.path, "source": r.source.as_str(), "reason": r.reason,
@@ -5372,12 +6017,14 @@ async fn handle_gc(
         "pooled_idle_hours": surface.pooled_idle_hours,
         "cargo_cache_idle_days": surface.cache_idle_days,
         "worker_timeout_secs": worker_timeout,
+        "partial": worker_reports.iter().any(|report| report["ok"] != true || report["partial"] == true),
         "workers": worker_reports,
     });
 
     if ctx.is_json() {
         if failed {
             return Err(GcFailure {
+                command: "gc",
                 data,
                 api_error,
                 format: ctx.format(),
@@ -5407,10 +6054,10 @@ async fn handle_gc(
             },
         );
         println!("  roots:");
-        for root in &surface.roots.roots {
+        for root in &fleet_roots {
             println!("    {}  [{}]", root.path, root.source);
         }
-        for rejection in &surface.roots.rejected {
+        for rejection in &fleet_rejections {
             println!("    {} {rejection}", style.muted("✗"));
         }
         println!();
@@ -5443,7 +6090,9 @@ async fn handle_gc(
                         }
                     }
                 }
-                continue;
+                if report["inventory_only"] != true || !report["dirs"].is_array() {
+                    continue;
+                }
             }
             let handles_ok = report["gates"]["open_descriptors"].as_bool() == Some(true);
             let procs_ok = report["gates"]["processes"].as_bool() == Some(true);
@@ -5452,6 +6101,11 @@ async fn handle_gc(
                 if handles_ok { "ok" } else { "UNAVAILABLE" },
                 if procs_ok { "ok" } else { "UNAVAILABLE" },
             );
+            if report["inventory_only"] == true {
+                println!(
+                    "    Windows inventory only; native ownership checks are unavailable, so every directory is kept"
+                );
+            }
             if !handles_ok || !procs_ok {
                 println!(
                     "    {} a gate that cannot be evaluated counts as in-use: pooled and \
@@ -5523,6 +6177,7 @@ async fn handle_gc(
                 );
             }
             print_gc_claims(&report["gc_claims"], style);
+            print_retained_sources(&report["retained_sources"], style);
         }
     }
 
@@ -5530,6 +6185,7 @@ async fn handle_gc(
     // always nonzero, and the report retains every completed worker/batch.
     if failed {
         return Err(GcFailure {
+            command: "gc",
             data,
             api_error,
             format: ctx.format(),
@@ -5578,153 +6234,337 @@ fn print_gc_claims(report: &serde_json::Value, style: &ui::Theme) {
     }
 }
 
-/// Run one remote command on a worker over a throwaway SSH session.
-///
-/// Uses a 15-minute command timeout instead of the 300s default: the
-/// enumeration walks every candidate with `du -sk`, and pooled target dirs on
-/// a loaded worker run to tens of GB (observed live: vmi1152480's enumeration
-/// exceeded 300s while hz2's took ~4min). These are explicit operator
-/// commands, not hook-path work, so a long ceiling is the right trade.
-#[cfg(unix)]
-async fn run_reap_surface_command(
-    worker: &rch_common::WorkerConfig,
-    command: &str,
-) -> Result<rch_common::CommandResult> {
-    let options = rch_common::SshOptions {
-        command_timeout: std::time::Duration::from_secs(900),
-        ..rch_common::SshOptions::default()
-    };
-    let mut client = rch_common::SshClient::new(worker.clone(), options);
-    client.connect().await?;
-    let result = client.execute(command).await;
-    let _ = client.disconnect().await;
-    result
+/// Text view of one worker's `retained_sources` report (`rch gc --retained`,
+/// bd-psywj). Silent when `--retained` was not requested.
+fn print_retained_sources(report: &serde_json::Value, style: &ui::Theme) {
+    let trees = report["trees"].as_array().map_or(&[][..], Vec::as_slice);
+    match report["status"].as_str() {
+        Some("not-requested") | None => return,
+        Some("ok") if trees.is_empty() => {
+            println!("    retained source trees: 0 dir(s)");
+            return;
+        }
+        Some("ok") => {}
+        Some("error") => {
+            println!(
+                "    {} retained source trees not checked: {}",
+                style.muted("!"),
+                report["error"].as_str().unwrap_or("?")
+            );
+            return;
+        }
+        Some(other) => {
+            println!(
+                "    {} retained source trees not checked: {other}",
+                style.muted("!"),
+            );
+            return;
+        }
+    }
+    let total_mb = report["total_kb"].as_u64().unwrap_or(0) / 1024;
+    let unclaimed_mb = report["unclaimed_kb"].as_u64().unwrap_or(0) / 1024;
+    println!(
+        "    retained source trees ({} dir(s), {} MB total, {} MB unclaimed; preview-only — never deleted by --apply):",
+        trees.len(),
+        total_mb,
+        unclaimed_mb,
+    );
+    for tree in trees {
+        println!(
+            "      {:>8} MB  {:<18} {:<15} {:>5}h  {}",
+            tree["kb"].as_u64().unwrap_or(0) / 1024,
+            tree["verdict"].as_str().unwrap_or("?"),
+            tree["reason"].as_str().unwrap_or("?"),
+            tree["age_minutes"].as_u64().unwrap_or(0) / 60,
+            tree["path"].as_str().unwrap_or("?"),
+        );
+    }
 }
 
-/// Non-Unix clients have no SSH transport; reap/gc/sweep surface enumeration
-/// is refused instead of silently degrading (bd-86oa1).
-#[cfg(not(unix))]
-async fn run_reap_surface_command(
-    _worker: &rch_common::WorkerConfig,
-    _command: &str,
-) -> Result<rch_common::CommandResult> {
-    anyhow::bail!("cache reap/gc/sweep require the Unix SSH transport")
+/// Only complete root scans contribute inventory. A failed later root retains
+/// earlier evidence without turning a partial tree walk into a complete one.
+#[derive(Default)]
+struct CacheStatusScan {
+    completed_roots: Vec<(String, String)>,
+    failed_root: Option<String>,
+    failure: Option<GcCommandError>,
+}
+
+/// Batch POSIX discovery; retain sequential read-only scans on Windows. The
+/// executor returns the remaining shared stdout/stderr budget. Discovery and
+/// enumeration share the same worker deadline; workers run concurrently.
+async fn scan_cache_status_roots<F, Fut>(
+    bases: &[String],
+    windows: bool,
+    deadline: tokio::time::Instant,
+    mut output_budget: u64,
+    mut execute: F,
+) -> CacheStatusScan
+where
+    F: FnMut(String, tokio::time::Instant, u64) -> Fut,
+    Fut: std::future::Future<
+            Output = (
+                std::result::Result<rch_common::CommandResult, GcCommandError>,
+                u64,
+            ),
+        >,
+{
+    let mut scan = CacheStatusScan::default();
+    if bases.is_empty() {
+        scan.failure = Some(GcCommandError {
+            message: "no usable cache scan root for this worker's platform".to_string(),
+            timed_out: false,
+            command_started: false,
+        });
+        return scan;
+    }
+    for (base, command) in gc_scan_commands(bases, windows) {
+        let result = match command {
+            Ok(command) => {
+                let (result, remaining) = execute(command, deadline, output_budget).await;
+                output_budget = remaining;
+                result
+            }
+            Err(error) => Err(GcCommandError {
+                message: error,
+                timed_out: false,
+                command_started: false,
+            }),
+        };
+        let failure = match result {
+            Ok(result) if result.success() => {
+                scan.completed_roots.push((base.clone(), result.stdout));
+                continue;
+            }
+            Ok(result) => GcCommandError {
+                message: format!(
+                    "enumeration of {base} exited {}: {}",
+                    result.exit_code,
+                    result.stderr.trim()
+                ),
+                timed_out: false,
+                command_started: true,
+            },
+            Err(error) => error,
+        };
+        scan.failed_root = Some(base.clone());
+        scan.failure = Some(failure);
+        break;
+    }
+    scan
+}
+
+fn cache_status_worker_report(
+    id: &str,
+    windows: bool,
+    roots: &rch_common::gc_roots::GcRootSet,
+    policy: &rch_common::stale_target_reap::GcPolicy,
+    now_unix: u64,
+    scan: CacheStatusScan,
+) -> serde_json::Value {
+    use rch_common::stale_target_reap as reap;
+
+    let reports: Vec<_> = scan
+        .completed_roots
+        .iter()
+        .flat_map(|(base, stdout)| gc_scan_root_reports(base, stdout))
+        .collect();
+    let scanned_roots: Vec<_> = reports
+        .iter()
+        .map(|seen| {
+            serde_json::json!({
+                "requested": seen.requested, "resolved": seen.resolved,
+                "worker_temp_base": seen.temp_base, "skipped": seen.skipped,
+            })
+        })
+        .collect();
+    // Attribute physical paths across all completed roots. A later configured
+    // root may own an entry already discovered via an overlapping temp tree.
+    let configured = reports
+        .iter()
+        .filter_map(|report| Some((report.resolved.as_deref()?, report.requested.as_deref()?)));
+    let temp = reports.iter().filter_map(|report| {
+        let path = report.temp_base.as_deref()?;
+        Some((path, path))
+    });
+    let attribution: Vec<_> = configured.chain(temp).collect();
+    let mut seen = std::collections::HashSet::new();
+    let entries: Vec<_> = scan
+        .completed_roots
+        .iter()
+        .flat_map(|(base, stdout)| {
+            reap::parse_target_entries(stdout)
+                .into_iter()
+                .map(move |entry| (base, entry))
+        })
+        .filter(|(_, entry)| seen.insert(entry.path.clone()))
+        .map(|(fallback, entry)| {
+            // max_by_key keeps the last tie. Prefer the first configured
+            // label over an alias or an equally specific temp path.
+            let base = attribution
+                .iter()
+                .rev()
+                .filter(|(path, _)| rch_common::gc_roots::path_is_under(&entry.path, path))
+                .max_by_key(|(path, _)| path.len())
+                .map_or(fallback.as_str(), |(_, label)| *label);
+            // Share the GC verdict, including Windows' fail-closed ownership
+            // rule. A partial inventory must never relax deletion eligibility.
+            let verdict = if windows {
+                reap::evaluate_windows_gc_candidate(&entry)
+            } else {
+                reap::evaluate_gc_candidate(&entry, now_unix, policy)
+            };
+            let reason = match &verdict {
+                reap::GcVerdict::Collect => None,
+                reap::GcVerdict::Keep(reason) => Some(reason.to_string()),
+            };
+            serde_json::json!({
+                "path": entry.path,
+                "enumeration_root": base,
+                "kb": entry.kb,
+                "age_secs": entry.age_secs(now_unix),
+                "class": entry.class().as_str(),
+                "pooled": entry.is_pooled(),
+                "open_handles": entry.open_handles.as_token(),
+                "live_process": entry.live_process.as_token(),
+                "reapable": verdict.is_collect(),
+                "kept_because": reason,
+            })
+        })
+        .collect();
+    let total_kb: u64 = entries
+        .iter()
+        .filter_map(|entry| entry["kb"].as_u64())
+        .sum();
+    let reapable_kb: u64 = entries
+        .iter()
+        .filter(|entry| entry["reapable"] == true)
+        .filter_map(|entry| entry["kb"].as_u64())
+        .sum();
+    serde_json::json!({
+        "id": id,
+        "ok": scan.failure.is_none(),
+        "partial": scan.failure.is_some() && !scan.completed_roots.is_empty(),
+        "inventory_only": windows,
+        "scan_bases": roots.scan_bases(),
+        "scanned_roots": scanned_roots,
+        "failed_root": scan.failed_root,
+        "error": scan.failure.as_ref().map(ToString::to_string),
+        "timed_out": scan.failure.as_ref().is_some_and(|error| error.timed_out),
+        "command_started": scan.failure.as_ref().map(|error| error.command_started),
+        "rejected_roots": roots.rejected.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "entries": entries,
+        "total_kb": total_kb,
+        "reapable_kb": reapable_kb,
+    })
 }
 
 /// `rch cache status` (bead 6dj11): read-only, per-worker enumeration of
 /// remote target dirs — the sweep's candidates (per-job/per-pid + legacy
 /// `rch_target_*`) plus the pooled dirs, with size, idle age, and the verdict
 /// `rch gc` would reach under the configured idle window.
-async fn handle_cache_status(worker_filter: Vec<String>, ctx: &OutputContext) -> Result<()> {
-    use rch_common::stale_target_reap as reap;
-
+async fn handle_cache_status(
+    worker_filter: Vec<String>,
+    worker_timeout: u64,
+    ctx: &OutputContext,
+) -> Result<()> {
     let style = ctx.theme();
     // Same roots and same per-class windows `rch gc` uses: status must show the
     // verdict gc would actually reach, not a second opinion.
     let surface = reap_surface_config(&[])?;
-    let bases = surface.roots.scan_bases();
     let idle_hours = surface.idle_hours;
     let pooled_idle_hours = surface.pooled_idle_hours;
     let workers = selected_reap_workers(&worker_filter)?;
+    let bases: Vec<_> = surface
+        .fleet_roots(&workers)
+        .into_iter()
+        .filter(|root| !root.is_worker_resolved())
+        .map(|root| root.path)
+        .collect();
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let commands: Vec<(String, String)> = bases
-        .iter()
-        .map(|base| (base.clone(), reap::enumerate_targets_command(base)))
-        .collect();
-
-    let mut worker_reports = Vec::new();
-    let mut any_ok = false;
-    for worker in &workers {
-        // One enumeration per scan root; a dir reachable from two roots is
-        // listed once (the paths are absolute and de-duplicated below).
-        let mut stdout = String::new();
-        let mut failure: Option<serde_json::Value> = None;
-        for (base, command) in &commands {
-            match run_reap_surface_command(worker, command).await {
-                Ok(result) if result.success() => {
-                    stdout.push_str(&result.stdout);
-                }
-                Ok(result) => {
-                    failure = Some(serde_json::json!({
-                        "id": worker.id.as_str(),
-                        "ok": false,
-                        "error": format!(
-                            "enumeration of {base} exited {}: {}",
-                            result.exit_code,
-                            result.stderr.trim()
-                        ),
-                    }));
-                    break;
-                }
-                Err(e) => {
-                    failure = Some(serde_json::json!({
-                        "id": worker.id.as_str(),
-                        "ok": false,
-                        "error": format!("ssh: {e}"),
-                    }));
-                    break;
-                }
-            }
+    let deadline = gc_deadline(worker_timeout)?;
+    let surface_ref = &surface;
+    let tasks = workers.iter().map(|worker| async move {
+        let surface = surface_ref;
+        let windows = transfer::WorkerPlatform::from_worker(worker).is_windows();
+        let mut output_budget = GC_OUTPUT_LIMIT;
+        let configured_roots = surface.roots_for(worker);
+        let (roots, root_discovery) =
+            discover_worker_gc_roots(worker, &configured_roots, deadline, &mut output_budget).await;
+        let worker_bases = roots.scan_bases();
+        let scan = scan_cache_status_roots(
+            &worker_bases,
+            windows,
+            deadline,
+            output_budget,
+            |command, deadline, mut budget| async move {
+                let result = run_gc_surface_command(worker, &command, deadline, &mut budget).await;
+                (result, budget)
+            },
+        )
+        .await;
+        let mut report = cache_status_worker_report(
+            worker.id.as_str(),
+            windows,
+            &roots,
+            &surface.policy,
+            now_unix,
+            scan,
+        );
+        report["partial"] =
+            serde_json::json!(report["partial"] == true || root_discovery["status"] == "error");
+        report["root_discovery"] = root_discovery;
+        report
+    });
+    let worker_reports = collect_gc_reports(tasks, |report| {
+        print_gc_root_discovery_warning(report);
+        if !ctx.is_json() && workers.len() > 1 {
+            eprintln!(
+                "[rch cache status] {}: {} ({} completed root(s))",
+                report["id"].as_str().unwrap_or("?"),
+                if report["ok"] == true {
+                    "complete"
+                } else if report["timed_out"] == true {
+                    "timed out"
+                } else {
+                    "failed"
+                },
+                report["scanned_roots"].as_array().map_or(0, Vec::len)
+            );
         }
-        let report = match failure {
-            None => {
-                any_ok = true;
-                let mut seen = std::collections::HashSet::new();
-                let entries: Vec<serde_json::Value> = reap::parse_target_entries(&stdout)
-                    .into_iter()
-                    .filter(|e| seen.insert(e.path.clone()))
-                    .map(|e| {
-                        // The SHARED verdict function, so `rch cache status`
-                        // and `rch gc` can never disagree about one dir.
-                        let verdict = reap::evaluate_gc_candidate(&e, now_unix, &surface.policy);
-                        let reason = match &verdict {
-                            reap::GcVerdict::Collect => None,
-                            reap::GcVerdict::Keep(r) => Some(r.to_string()),
-                        };
-                        serde_json::json!({
-                            "path": e.path,
-                            "kb": e.kb,
-                            "age_secs": e.age_secs(now_unix),
-                            "class": e.class().as_str(),
-                            "pooled": e.is_pooled(),
-                            "open_handles": e.open_handles.as_token(),
-                            "live_process": e.live_process.as_token(),
-                            "reapable": verdict.is_collect(),
-                            "kept_because": reason,
-                        })
-                    })
-                    .collect();
-                let total_kb: u64 = entries.iter().filter_map(|e| e["kb"].as_u64()).sum();
-                let reapable_kb: u64 = entries
-                    .iter()
-                    .filter(|e| e["reapable"].as_bool() == Some(true))
-                    .filter_map(|e| e["kb"].as_u64())
-                    .sum();
-                serde_json::json!({
-                    "id": worker.id.as_str(),
-                    "ok": true,
-                    "entries": entries,
-                    "total_kb": total_kb,
-                    "reapable_kb": reapable_kb,
-                })
-            }
-            Some(error) => error,
-        };
-        worker_reports.push(report);
-    }
+    })
+    .await;
+    let failed = gc_failed(&worker_reports);
+    let timed_out_workers: Vec<_> = worker_reports
+        .iter()
+        .filter(|report| report["timed_out"] == true)
+        .filter_map(|report| report["id"].as_str())
+        .collect();
+    let api_error = if timed_out_workers.is_empty() {
+        ApiError::from_code(ErrorCode::SshConnectionFailed)
+            .with_details("cache status failed on every selected worker")
+    } else {
+        ApiError::from_code(ErrorCode::SshTimeout).with_details(format!(
+            "cache status timed out on worker(s): {}",
+            timed_out_workers.join(", ")
+        ))
+    };
 
     let data = serde_json::json!({
         "remote_base": bases.first().cloned().unwrap_or_default(),
         "scan_bases": bases,
         "idle_hours": idle_hours,
         "pooled_idle_hours": pooled_idle_hours,
+        "worker_timeout_secs": worker_timeout,
+        "partial": worker_reports.iter().any(|report| report["ok"] != true || report["partial"] == true),
         // Issue #53: the transfer-start janitor prunes pooled stores under
         // the SAME window on the next dispatch of that project, so "pooled
         // (kept)" below is exactly as durable as it claims.
         "pooled_janitor": {
+            "platform": "posix",
             "prunes_on_dispatch": pooled_idle_hours != 0,
             "idle_hours": pooled_idle_hours,
         },
@@ -5732,7 +6572,16 @@ async fn handle_cache_status(worker_filter: Vec<String>, ctx: &OutputContext) ->
     });
 
     if ctx.is_json() {
-        ctx.json(&ApiResponse::ok("cache status", data))?;
+        if failed {
+            return Err(GcFailure {
+                command: "cache status",
+                data,
+                api_error,
+                format: ctx.format(),
+            }
+            .into());
+        }
+        ctx.json(&ApiResponse::ok("cache status", &data))?;
     } else {
         println!(
             "Remote target dirs (idle window: {idle_hours}h, pooled: {}, bases: {})",
@@ -5747,7 +6596,7 @@ async fn handle_cache_status(worker_filter: Vec<String>, ctx: &OutputContext) ->
             println!(
                 "  {}\n",
                 style.muted(
-                    "pooled stores are never pruned (reaper_pooled_idle_hours = 0); \
+                    "POSIX pooled stores are never pruned (reaper_pooled_idle_hours = 0); \
                      the transfer-start janitor skips them too"
                 )
             );
@@ -5755,7 +6604,7 @@ async fn handle_cache_status(worker_filter: Vec<String>, ctx: &OutputContext) ->
             println!(
                 "  {}\n",
                 style.muted(&format!(
-                    "pooled stores idle > {pooled_idle_hours}h are also pruned by the \
+                    "POSIX pooled stores idle > {pooled_idle_hours}h are also pruned by the \
                      transfer-start janitor on the next dispatch of their project"
                 ))
             );
@@ -5769,16 +6618,56 @@ async fn handle_cache_status(worker_filter: Vec<String>, ctx: &OutputContext) ->
                     id,
                     report["error"].as_str().unwrap_or("unknown error")
                 );
-                continue;
+                if report["partial"] != true {
+                    continue;
+                }
             }
             let entries = report["entries"].as_array().cloned().unwrap_or_default();
             println!(
-                "  {} ({} dirs, {} MB total, {} MB reapable)",
+                "  {}{} ({} dirs, {} MB total, {} MB reapable)",
                 id,
+                if report["partial"] == true {
+                    " — partial inventory"
+                } else {
+                    ""
+                },
                 entries.len(),
                 report["total_kb"].as_u64().unwrap_or(0) / 1024,
                 report["reapable_kb"].as_u64().unwrap_or(0) / 1024,
             );
+            println!(
+                "    bases: {}",
+                report["scan_bases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if let Some(failed_root) = report["failed_root"].as_str() {
+                println!(
+                    "    totals cover completed roots only; enumeration failed at {failed_root}"
+                );
+            }
+            if gc_root_discovery_failed(report) {
+                println!(
+                    "    totals cover configured roots only; recorded source roots were unavailable"
+                );
+            }
+            if report["inventory_only"] == true {
+                println!(
+                    "    Windows inventory only; every directory is kept until native ownership checks are available"
+                );
+            }
+            for root in report["scanned_roots"].as_array().into_iter().flatten() {
+                if let Some(reason) = root["skipped"].as_str() {
+                    println!(
+                        "    root {} not scanned: {reason}",
+                        root["requested"].as_str().unwrap_or("?")
+                    );
+                }
+            }
             for e in &entries {
                 let verdict = if e["reapable"].as_bool() == Some(true) {
                     "REAPABLE"
@@ -5794,12 +6683,21 @@ async fn handle_cache_status(worker_filter: Vec<String>, ctx: &OutputContext) ->
                     verdict,
                     e["path"].as_str().unwrap_or("?"),
                 );
+                if let Some(reason) = e["kept_because"].as_str() {
+                    println!("      {reason}");
+                }
             }
         }
     }
 
-    if !any_ok {
-        anyhow::bail!("cache status failed on every selected worker");
+    if failed {
+        return Err(GcFailure {
+            command: "cache status",
+            data,
+            api_error,
+            format: ctx.format(),
+        }
+        .into());
     }
     Ok(())
 }
@@ -5909,23 +6807,28 @@ async fn handle_cache_warm(
     let mut succeeded: usize = 0;
     let mut failed: usize = 0;
 
-    for worker in &selected {
-        // Each worker gets its own TransferPipeline so state (env
-        // overrides, color mode, estimated bytes) cannot leak across
-        // warm targets.
-        let pipeline = transfer::TransferPipeline::new(
-            project_root.clone(),
-            project_id.clone(),
-            project_hash.clone(),
-            transfer_config.clone(),
-        )
-        .with_worker_platform(transfer::WorkerPlatform::from_worker(worker))
-        .with_pooled_target_prune_idle_hours(
-            rch_config
-                .remediation
-                .pooled_target
-                .reaper_pooled_idle_hours,
-        );
+    // Validate every selected destination before the first transfer, then keep
+    // each pipeline bound to that worker's exact staging namespace.
+    let pipelines = selected
+        .iter()
+        .map(|worker| {
+            cache_warm_pipeline(
+                &project_root,
+                &project_id,
+                &project_hash,
+                &transfer_config,
+                worker,
+                rch_config
+                    .remediation
+                    .pooled_target
+                    .reaper_pooled_idle_hours,
+            )
+            .map(|pipeline| (worker, pipeline))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    for (worker, pipeline) in pipelines {
+        let remote_path = pipeline.remote_path();
         let started = std::time::Instant::now();
         match pipeline.sync_to_remote(worker).await {
             Ok(sync_result) => {
@@ -5935,6 +6838,7 @@ async fn handle_cache_warm(
                 tracing::info!(
                     target: "rch::cache::warm",
                     worker = %worker.id,
+                    remote_path = %remote_path,
                     bytes = sync_result.bytes_transferred,
                     files = sync_result.files_transferred,
                     duration_ms = sync_result.duration_ms,
@@ -5942,9 +6846,10 @@ async fn handle_cache_warm(
                 );
                 if !ctx.is_json() {
                     eprintln!(
-                        "  {} {}: {} bytes, {} files, {}ms",
+                        "  {} {} → {}: {} bytes, {} files, {}ms",
                         style.format_success("✓"),
                         style.highlight(worker.id.as_str()),
+                        style.muted(&remote_path),
                         sync_result.bytes_transferred,
                         sync_result.files_transferred,
                         sync_result.duration_ms,
@@ -5952,6 +6857,7 @@ async fn handle_cache_warm(
                 }
                 results.push(CacheWarmWorkerResult {
                     worker_id: worker.id.to_string(),
+                    remote_path,
                     success: true,
                     bytes_transferred: sync_result.bytes_transferred,
                     files_transferred: u64::from(sync_result.files_transferred),
@@ -5966,20 +6872,23 @@ async fn handle_cache_warm(
                 tracing::warn!(
                     target: "rch::cache::warm",
                     worker = %worker.id,
+                    remote_path = %remote_path,
                     error = %error_msg,
                     duration_ms,
                     "cache.warm.worker.failed",
                 );
                 if !ctx.is_json() {
                     eprintln!(
-                        "  {} {}: {}",
+                        "  {} {} → {}: {}",
                         style.format_error("✗"),
                         style.highlight(worker.id.as_str()),
+                        style.muted(&remote_path),
                         style.error(&error_msg),
                     );
                 }
                 results.push(CacheWarmWorkerResult {
                     worker_id: worker.id.to_string(),
+                    remote_path,
                     success: false,
                     bytes_transferred: 0,
                     files_transferred: 0,
@@ -6809,6 +7718,33 @@ mod tests {
     use super::*;
     use rch_common::test_guard;
 
+    /// The exit codes `rch capabilities` hands agents must be the ones rch can actually exit with: 0/1/2 from any
+    /// command, and the three `rch exec` codes from hook.rs. The table once advertised 100 "network or SSH failure"
+    /// and 101 "worker error", which nothing emits, and told agents a 102 needed no re-run when it means the
+    /// artifacts never arrived.
+    #[test]
+    fn capability_exit_codes_are_the_codes_rch_exits_with() {
+        let codes: Vec<i32> = exit_code_capabilities().iter().map(|c| c.code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                0,
+                1,
+                2,
+                hook::EXIT_TEST_FAILURES,
+                hook::EXIT_ARTIFACT_TRANSFER_FAILED,
+                hook::EXIT_REMOTE_REQUIRED_REFUSED
+            ]
+        );
+        assert_eq!(codes[3..], [101, 102, 103]);
+        let artifacts = exit_code_capabilities()
+            .into_iter()
+            .find(|c| c.code == hook::EXIT_ARTIFACT_TRANSFER_FAILED)
+            .expect("102 is listed");
+        assert!(artifacts.meaning.contains("RCH-E309"));
+        assert!(artifacts.agent_action.starts_with("Re-run"));
+    }
+
     #[test]
     fn delivered_load_failure_keeps_typed_identity_without_message_matching() {
         let error = anyhow::Error::new(LoadStormReportFailure { held: 2, total: 5 })
@@ -6935,6 +7871,450 @@ mod tests {
         }
     }
 
+    // ── `rch cache status` bounded inventory ──────────────────────────────
+
+    #[test]
+    fn cache_status_worker_deadline_argument_is_positive_and_checked() {
+        let parse = |args: &[&str]| {
+            let command =
+                <CacheAction as clap::Subcommand>::augment_subcommands(clap::Command::new("cache"));
+            let matches = command.try_get_matches_from(args)?;
+            <CacheAction as clap::FromArgMatches>::from_arg_matches(&matches)
+        };
+        assert!(matches!(
+            parse(&["cache", "status"]).unwrap(),
+            CacheAction::Status {
+                worker_timeout: 900,
+                ..
+            }
+        ));
+        let custom = parse(&[
+            "cache",
+            "status",
+            "--workers",
+            "a",
+            "--workers",
+            "b",
+            "--worker-timeout",
+            "12",
+        ])
+        .unwrap();
+        assert!(
+            matches!(custom, CacheAction::Status { workers, worker_timeout: 12 }
+            if workers == ["a", "b"])
+        );
+        for value in ["0", "-1", "invalid", "18446744073709551616"] {
+            assert!(parse(&["cache", "status", "--worker-timeout", value]).is_err());
+        }
+        assert!(gc_deadline(u64::MAX).is_err());
+    }
+
+    /// Real local processes exercise the inventory scheduler and bounded child
+    /// transport. This does not qualify a native worker or an SSH connection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_status_root_deadline_preserves_only_completed_inventory() {
+        // Windows still issues one read-only command per root.
+        let roots = ["C:/rch", "D:/rch", "E:/rch"].map(String::from);
+        let evidence = "RCH_GC_ROOT resolved C:/rch\n\
+                        RCH_TARGET_ENTRY 1 1024 free free C:/rch/p/.rch-target-w-job-1\n";
+        let deadline = gc_deadline(1).unwrap();
+        let mut calls = 0;
+        let scan = scan_cache_status_roots(
+            &roots,
+            true,
+            deadline,
+            GC_OUTPUT_LIMIT,
+            |_, received_deadline, mut budget| {
+                assert_eq!(received_deadline, deadline);
+                calls += 1;
+                let mut command = if calls == 1 {
+                    let mut command = tokio::process::Command::new("sh");
+                    command.args([
+                        "-c",
+                        &format!(
+                            "sleep 0.6; printf '%s' {}",
+                            shell_escape::escape(evidence.into())
+                        ),
+                    ]);
+                    command
+                } else {
+                    let mut command = tokio::process::Command::new("sleep");
+                    command.arg("0.6");
+                    command
+                };
+                command.kill_on_drop(true);
+                async move {
+                    let result =
+                        run_gc_budgeted_process(command, None, deadline, &mut budget).await;
+                    (result, budget)
+                }
+            },
+        )
+        .await;
+        assert_eq!(calls, 2, "must stop before the unvisited root");
+        assert_eq!(
+            scan.completed_roots,
+            [(roots[0].clone(), evidence.to_string())]
+        );
+        assert_eq!(scan.failed_root.as_deref(), Some("D:/rch"));
+        let failure = scan.failure.unwrap();
+        assert!(failure.timed_out && failure.command_started, "{failure}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_status_output_budget_includes_stderr_and_never_resets_per_root() {
+        let roots = ["C:/rch", "D:/rch", "E:/rch"].map(String::from);
+        let evidence = "RCH_TARGET_ENTRY 1 1024 free free C:/rch/p/.rch-target-w-job-1\n";
+        for remaining in [0, 3] {
+            let deadline = gc_deadline(5).unwrap();
+            let initial = evidence.len() as u64 + 4 + remaining;
+            let mut observed_budgets = Vec::new();
+            let scan = scan_cache_status_roots(
+                &roots,
+                true,
+                deadline,
+                initial,
+                |_, deadline, mut budget| {
+                    observed_budgets.push(budget);
+                    let mut command = tokio::process::Command::new("sh");
+                    if observed_budgets.len() == 1 {
+                        command.args([
+                            "-c",
+                            &format!(
+                                "printf '%s' {}; printf diag >&2",
+                                shell_escape::escape(evidence.into())
+                            ),
+                        ]);
+                    } else {
+                        command.args(["-c", "printf abcd"]);
+                    }
+                    async move {
+                        let result =
+                            run_gc_budgeted_process(command, None, deadline, &mut budget).await;
+                        (result, budget)
+                    }
+                },
+            )
+            .await;
+            assert_eq!(observed_budgets, [initial, remaining]);
+            assert_eq!(
+                scan.completed_roots,
+                [(roots[0].clone(), evidence.to_string())]
+            );
+            assert_eq!(scan.failed_root.as_deref(), Some("D:/rch"));
+            let failure = scan.failure.unwrap();
+            assert!(!failure.timed_out);
+            assert_eq!(failure.command_started, remaining != 0);
+            assert!(failure.message.contains(if remaining == 0 {
+                "exhausted"
+            } else {
+                "exceeded"
+            }));
+        }
+    }
+
+    #[test]
+    fn gc_surfaces_keep_each_workers_staging_root_separate() {
+        use rch_common::gc_roots::{derive_gc_roots, derive_windows_gc_roots};
+        let pooled = rch_common::remediation_config::PooledTargetConfig::default();
+        let surface = ReapSurfaceConfig {
+            roots: derive_gc_roots(&pooled, &[]),
+            windows_roots: derive_windows_gc_roots(&pooled, &[]),
+            policy: rch_common::stale_target_reap::GcPolicy {
+                idle_secs: 1,
+                pooled_idle_secs: None,
+                cache_idle_secs: None,
+            },
+            idle_hours: 1,
+            pooled_idle_hours: 0,
+            cache_idle_days: 0,
+            max_cache_kb: None,
+        };
+        let first = rch_common::WorkerConfig {
+            remote_base: Some("/mnt/worker-one/rch".into()),
+            ..Default::default()
+        };
+        let second = rch_common::WorkerConfig {
+            remote_base: Some("/mnt/worker-two/rch".into()),
+            ..Default::default()
+        };
+        let windows = rch_common::WorkerConfig {
+            tags: vec!["os:windows".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            surface.roots_for(&first).scan_bases(),
+            ["/data/projects", "/mnt/worker-one/rch"]
+        );
+        assert_eq!(
+            surface.roots_for(&second).scan_bases(),
+            ["/data/projects", "/mnt/worker-two/rch"]
+        );
+        assert_eq!(surface.roots_for(&windows).scan_bases(), ["C:/rch"]);
+        let fleet = surface.fleet_roots(&[first, second, windows]);
+        for expected in ["/mnt/worker-one/rch", "/mnt/worker-two/rch", "C:/rch"] {
+            assert!(fleet.iter().any(|root| root.path == expected));
+        }
+        assert_eq!(surface.roots.scan_bases(), ["/data/projects"]);
+        let literal = rch_common::WorkerConfig {
+            remote_base: Some("/mnt/Build Disk/rch".into()),
+            ..Default::default()
+        };
+        assert!(
+            surface
+                .fleet_rejections(std::slice::from_ref(&literal))
+                .is_empty()
+        );
+        assert_eq!(
+            surface.roots_for(&literal).scan_bases(),
+            ["/data/projects", "/mnt/Build Disk/rch"]
+        );
+        let unsupported = rch_common::WorkerConfig {
+            remote_base: Some("/mnt/Build\nDisk/rch".into()),
+            ..Default::default()
+        };
+        let rejected = surface.fleet_rejections(&[unsupported]);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].path, "/mnt/Build\nDisk/rch");
+    }
+
+    #[test]
+    fn gc_source_roots_merge_exact_paths_and_reject_partial_inventory() {
+        let mut roots = rch_common::gc_roots::derive_gc_roots(&Default::default(), &[]);
+        let mirror = "/private/tmp/claude-501/session/project";
+        let inventory = serde_json::json!({
+            "schema_version": 1, "roots": [mirror, mirror],
+        })
+        .to_string();
+        assert_eq!(merge_worker_gc_roots(&mut roots, &inventory).unwrap(), 1);
+        let accepted = roots.scan_bases();
+        assert!(accepted.iter().any(|root| root == mirror));
+        assert!(!accepted.iter().any(|root| root == "/private/tmp"));
+        assert_eq!(merge_worker_gc_roots(&mut roots, &inventory).unwrap(), 0);
+
+        for invalid in [
+            r#"{"schema_version":1,"roots":["/private/tmp/another/project","/"]}"#,
+            r#"{"schema_version":2,"roots":[]}"#,
+            r#"{"schema_version":1,"roots":["/private/tmp/another/project"]"#,
+        ] {
+            assert!(merge_worker_gc_roots(&mut roots, invalid).is_err());
+            assert_eq!(roots.scan_bases(), accepted);
+        }
+        // A valid wire inventory can still exceed the SSH argument budget.
+        // Reject the complete extension instead of silently dropping roots.
+        let oversized: Vec<_> = (0..80)
+            .map(|index| format!("/private/tmp/claude-{index}/{}", "x".repeat(512)))
+            .collect();
+        let oversized = serde_json::json!({
+            "schema_version": 1, "roots": oversized,
+        })
+        .to_string();
+        assert!(merge_worker_gc_roots(&mut roots, &oversized).is_err());
+        assert_eq!(roots.scan_bases(), accepted);
+    }
+
+    /// Controlled transport proves batching and report attribution without
+    /// claiming to have contacted a worker or run a filesystem census.
+    #[tokio::test]
+    async fn cache_status_batches_recorded_roots_and_attributes_physical_paths() {
+        let mut roots = rch_common::gc_roots::derive_gc_roots(&Default::default(), &[]);
+        let configured = roots.scan_bases()[0].clone();
+        let mirror = "/private/tmp/claude-501/session/project";
+        merge_worker_gc_roots(
+            &mut roots,
+            &serde_json::json!({
+                "schema_version": 1, "roots": [mirror],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bases = roots.scan_bases();
+        let evidence = format!(
+            "RCH_GC_ROOT base {configured}\n\
+             RCH_GC_ROOT resolved /srv/projects\n\
+             RCH_GC_ROOT base {mirror}\n\
+             RCH_GC_ROOT resolved /srv/mirrors/session/project\n\
+             RCH_GC_ROOT base /dp/session/project\n\
+             RCH_GC_ROOT resolved /srv/mirrors/session/project\n\
+             RCH_GC_ROOT tmp /srv/tmp\n\
+             RCH_GC_GATES handles=1 handles_source=lsof procs=1\n\
+             RCH_TARGET_ENTRY 1 1024 free free /srv/projects/p/.rch-target-w-job-1\n\
+             RCH_TARGET_ENTRY 1 2048 free free /srv/mirrors/session/project/.rch-target-w-pool-key\n\
+             RCH_TARGET_ENTRY 1 2048 free free /srv/mirrors/session/project/.rch-target-w-pool-key\n\
+             RCH_TARGET_ENTRY 1 4096 free free /srv/tmp/rch-cargo-cache-w\n"
+        );
+        let deadline = gc_deadline(5).unwrap();
+        let budget = GC_OUTPUT_LIMIT - 100;
+        let mut calls = 0;
+        let scan = scan_cache_status_roots(
+            &bases,
+            false,
+            deadline,
+            budget,
+            |command, received_deadline, received_budget| {
+                calls += 1;
+                assert_eq!(received_deadline, deadline);
+                assert_eq!(received_budget, budget);
+                for base in &bases {
+                    assert!(command.contains(base));
+                }
+                let remaining = received_budget - evidence.len() as u64;
+                std::future::ready((
+                    Ok(rch_common::CommandResult {
+                        exit_code: 0,
+                        stdout: evidence.clone(),
+                        stderr: String::new(),
+                        duration_ms: 1,
+                    }),
+                    remaining,
+                ))
+            },
+        )
+        .await;
+        assert_eq!(calls, 1);
+        let report = cache_status_worker_report(
+            "worker",
+            false,
+            &roots,
+            &rch_common::stale_target_reap::GcPolicy {
+                idle_secs: 1,
+                pooled_idle_secs: Some(1),
+                cache_idle_secs: Some(1),
+            },
+            10_000_000,
+            scan,
+        );
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["scanned_roots"].as_array().unwrap().len(), 3);
+        assert_eq!(report["scanned_roots"][1]["requested"], mirror);
+        assert_eq!(report["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(report["entries"][0]["enumeration_root"], configured);
+        assert_eq!(report["entries"][1]["enumeration_root"], mirror);
+        assert_eq!(report["entries"][2]["enumeration_root"], "/srv/tmp");
+        assert_eq!(report["total_kb"], 7168);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_status_fast_worker_completes_while_another_process_is_blocked() {
+        let deadline = gc_deadline(1).unwrap();
+        let tasks = ["slow", "fast"].into_iter().map(|id| async move {
+            let roots = rch_common::gc_roots::derive_gc_roots(&Default::default(), &[]);
+            let bases = roots.scan_bases();
+            let scan = scan_cache_status_roots(
+                &bases, false, deadline, GC_OUTPUT_LIMIT,
+                |_, deadline, mut budget| async move {
+                    let mut command = if id == "slow" {
+                        let mut command = tokio::process::Command::new("sleep");
+                        command.arg("10");
+                        command
+                    } else {
+                        let mut command = tokio::process::Command::new("printf");
+                        command.args(["%s", "RCH_TARGET_ENTRY 1 2048 free free /data/projects/p/.rch-target-w-job-1\n"]);
+                        command
+                    };
+                    command.kill_on_drop(true);
+                    let result = run_gc_budgeted_process(command, None, deadline, &mut budget).await;
+                    (result, budget)
+                },
+            ).await;
+            cache_status_worker_report(id, false, &roots, &rch_common::stale_target_reap::GcPolicy {
+                idle_secs: 1, pooled_idle_secs: None, cache_idle_secs: None,
+            }, 100, scan)
+        });
+        let mut observed = Vec::new();
+        let reports = collect_gc_reports(tasks, |report| {
+            observed.push(report["id"].as_str().unwrap().to_string());
+        })
+        .await;
+        assert_eq!(observed, ["fast", "slow"]);
+        assert_eq!(reports[0]["ok"], true);
+        assert_eq!(reports[0]["total_kb"], 2048);
+        assert_eq!(reports[1]["timed_out"], true);
+        assert!(
+            gc_failed(&reports),
+            "a deadline is never hidden by another worker's success"
+        );
+    }
+
+    #[test]
+    fn cache_status_partial_windows_inventory_and_failure_envelope_keep_evidence() {
+        let roots = rch_common::gc_roots::derive_windows_gc_roots(
+            &Default::default(),
+            &["D:/rch-cache".into(), "E:/rch-cache".into()],
+        );
+        let evidence = "RCH_GC_ROOT resolved C:/rch\n\
+                        RCH_GC_ROOT tmp C:/Users/builder/AppData/Local/Temp\n\
+                        RCH_TARGET_ENTRY 1 1024 free free C:/Users/builder/AppData/Local/Temp/rch-cargo-cache-win\n\
+                        RCH_TARGET_ENTRY 1 2048 unknown unknown C:/Users/builder/AppData/Local/Temp/nested/.rch-target-worker-job-2\n";
+        let scan = CacheStatusScan {
+            completed_roots: vec![
+                ("C:/rch".into(), evidence.into()),
+                (
+                    "D:/rch-cache".into(),
+                    "RCH_GC_ROOT resolved C:/Users/builder/AppData/Local/Temp/nested\n\
+                     RCH_TARGET_ENTRY 1 2048 unknown unknown C:/Users/builder/AppData/Local/Temp/nested/.rch-target-worker-job-2\n".into(),
+                ),
+            ],
+            failed_root: Some("E:/rch-cache".into()),
+            failure: Some(GcCommandError {
+                message: "worker deadline expired".into(),
+                timed_out: true,
+                command_started: true,
+            }),
+        };
+        let report = cache_status_worker_report(
+            "windows",
+            true,
+            &roots,
+            &rch_common::stale_target_reap::GcPolicy {
+                idle_secs: 1,
+                pooled_idle_secs: Some(1),
+                cache_idle_secs: Some(1),
+            },
+            100,
+            scan,
+        );
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["partial"], true);
+        assert_eq!(report["inventory_only"], true);
+        assert_eq!(
+            report["entries"].as_array().unwrap().len(),
+            2,
+            "the nested target is deduplicated across roots"
+        );
+        assert_eq!(report["total_kb"], 3072);
+        assert_eq!(report["entries"][1]["enumeration_root"], "D:/rch-cache");
+        assert_eq!(report["reapable_kb"], 0);
+        assert_eq!(
+            report["entries"][0]["enumeration_root"],
+            "C:/Users/builder/AppData/Local/Temp"
+        );
+        assert_eq!(report["entries"][0]["reapable"], false);
+        assert!(
+            report["entries"][0]["kept_because"]
+                .as_str()
+                .unwrap()
+                .contains("Windows process/handle ownership")
+        );
+        assert_eq!(report["failed_root"], "E:/rch-cache");
+        assert_eq!(report["scanned_roots"].as_array().unwrap().len(), 2);
+        let failure = GcFailure {
+            command: "cache status",
+            data: serde_json::json!({"workers":[{"id":"good", "ok":true}, report]}),
+            api_error: ApiError::from_code(ErrorCode::SshTimeout),
+            format: OutputFormat::Json,
+        };
+        let value = serde_json::to_value(failure.response()).unwrap();
+        assert_eq!(value["success"], false);
+        assert_eq!(value["command"], "cache status");
+        assert_eq!(value["error"]["code"], "RCH-E104");
+        assert_eq!(value["data"]["workers"][0]["ok"], true);
+        assert_eq!(value["data"]["workers"][1]["total_kb"], 3072);
+    }
+
     // ── `rch gc` surface (scope-gap fix) ───────────────────────────────────
 
     #[test]
@@ -6964,6 +8344,7 @@ mod tests {
         assert!(gc_failed(std::slice::from_ref(&refused)));
         assert!(gc_failed(&[good.clone(), slow.clone()]));
         let failure = GcFailure {
+            command: "gc",
             data: serde_json::json!({"workers":[good, slow], "dry_run":true}),
             api_error: ApiError::from_code(ErrorCode::SshTimeout),
             format: OutputFormat::Json,
@@ -7031,7 +8412,8 @@ mod tests {
             ..Default::default()
         };
         let script = "printf '%s\\n' 'a; b'";
-        let command = gc_ssh_command(&worker, script);
+        let (command, stdin_script) = gc_ssh_command(&worker, script);
+        assert!(stdin_script.is_none());
         let args: Vec<_> = command
             .as_std()
             .get_args()
@@ -7062,26 +8444,294 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn gc_windows_shell_uses_stdin_and_preserves_script_semantics() {
+        let worker = rch_common::WorkerConfig {
+            host: "windows.example".to_string(),
+            user: "builder".to_string(),
+            tags: vec![rch_common::types::os_tag("Windows")],
+            ..Default::default()
+        };
+        // Real POSIX shells verify the stdin protocol and quoting. Native
+        // Windows OpenSSH execution needs separate worker qualification.
+        for script in [
+            "printf '%s\\n' 'C:/rch/build space' '%PATH% !x! ^ & | < >' \"quote's\"; printf 'diagnostic\\n' >&2; exit 29",
+            "cat; read missing || printf 'stdin-closed\\n'; printf '%s\\n' '$() `literal`'",
+            "cat <<'RCH_END'\nquoted \" %PATH% &\nRCH_END\nprintf done",
+        ] {
+            let (ssh, input) = gc_ssh_command(&worker, script);
+            let args: Vec<_> = ssh.as_std().get_args().collect();
+            assert_eq!(args.last().unwrap(), &std::ffi::OsStr::new("sh -s"));
+            assert!(input.is_some());
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().contains(script))
+            );
+
+            let expected = tokio::process::Command::new("sh")
+                .args(["-c", script])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+                .unwrap();
+            let mut reader = tokio::process::Command::new("sh");
+            reader.arg("-s");
+            let observed = run_gc_process(
+                reader,
+                input.as_deref(),
+                gc_deadline(5).unwrap(),
+                GC_OUTPUT_LIMIT,
+            )
+            .await
+            .unwrap();
+            assert_eq!(observed.exit_code, expected.status.code().unwrap());
+            assert_eq!(observed.stdout.as_bytes(), expected.stdout);
+            assert_eq!(observed.stderr.as_bytes(), expected.stderr);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gc_script_write_drains_both_outputs_and_closes_stdin() {
+        // All three streams exceed a pipe's capacity. A writer awaited before
+        // the output readers deadlocks: the child fills stdout before reading
+        // input, then fills stderr before waiting for the input's closing EOF.
+        let mut command = tokio::process::Command::new("python3");
+        command.args([
+            "-I",
+            "-S",
+            "-c",
+            "import sys\nsys.stdout.write('O' * 262144)\nsys.stdout.flush()\nsys.stderr.write('E' * 262144)\nsys.stderr.flush()\ndata = sys.stdin.buffer.read()\nprint('INPUT:' + str(len(data)))\n",
+        ]);
+        let input = "x".repeat(1024 * 1024);
+        let mut budget = GC_OUTPUT_LIMIT;
+        let observed =
+            run_gc_budgeted_process(command, Some(&input), gc_deadline(10).unwrap(), &mut budget)
+                .await
+                .unwrap();
+        assert!(observed.success());
+        assert_eq!(
+            observed.stdout,
+            format!("{}INPUT:1048576\n", "O".repeat(262144))
+        );
+        assert_eq!(observed.stderr, "E".repeat(262144));
+        assert_eq!(
+            budget,
+            GC_OUTPUT_LIMIT - observed.stdout.len() as u64 - observed.stderr.len() as u64
+        );
+    }
+
+    /// procfs can be mounted in an outer PID namespace. Resolve the owned
+    /// child's identity while it is alive instead of probing /proc/<inner pid>.
+    #[cfg(target_os = "linux")]
+    struct GcTestChildIdentity {
+        path: PathBuf,
+        start_time: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl GcTestChildIdentity {
+        fn capture(pid: u32) -> Self {
+            fn field<'a>(status: &'a str, key: &str) -> Option<&'a str> {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .map(str::trim)
+            }
+
+            let self_status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let parent = field(&self_status, "Pid:").expect("outer parent PID");
+            let inner_pid = pid.to_string();
+            let mut candidates = std::collections::BTreeSet::new();
+            let mut has_children_files = false;
+            for task in std::fs::read_dir("/proc/self/task").unwrap() {
+                match std::fs::read_to_string(task.unwrap().path().join("children")) {
+                    Ok(children) => {
+                        has_children_files = true;
+                        candidates.extend(children.split_whitespace().map(str::to_owned));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("read owned children: {error}"),
+                }
+            }
+            // Some kernels omit task/children. Parent + namespaced PID still
+            // identify only our child; a failed lookup never passes cleanup.
+            if !has_children_files {
+                for entry in std::fs::read_dir("/proc").unwrap() {
+                    let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                    if name.parse::<u32>().is_ok() {
+                        candidates.insert(name);
+                    }
+                }
+            }
+            let mut matches = Vec::new();
+            for candidate in candidates {
+                let path = PathBuf::from("/proc").join(candidate);
+                let Ok(status) = std::fs::read_to_string(path.join("status")) else {
+                    continue;
+                };
+                if field(&status, "PPid:") == Some(parent)
+                    && field(&status, "NSpid:").and_then(|ids| ids.split_whitespace().next_back())
+                        == Some(inner_pid.as_str())
+                {
+                    assert!(
+                        !field(&status, "State:").unwrap().starts_with('Z'),
+                        "child already exited before cleanup"
+                    );
+                    let start_time = Self::read_start_time(&path).unwrap();
+                    matches.push(Self { path, start_time });
+                }
+            }
+            assert_eq!(
+                matches.len(),
+                1,
+                "expected one live owned child for inner PID {pid}"
+            );
+            matches.pop().unwrap()
+        }
+
+        fn read_start_time(path: &std::path::Path) -> std::io::Result<String> {
+            let stat = std::fs::read_to_string(path.join("stat"))?;
+            // Field 3 follows the final ')' in comm; starttime is field 22.
+            stat.rsplit_once(") ")
+                .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+                .map(str::to_owned)
+                .ok_or_else(|| std::io::Error::other("invalid child stat identity"))
+        }
+
+        fn is_present(&self) -> bool {
+            match Self::read_start_time(&self.path) {
+                Ok(start_time) => start_time == self.start_time,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => panic!("check owned child identity: {error}"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn gc_closed_script_pipe_keeps_deadline_and_reaps_owned_child() {
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "exec 0<&-; exec sleep 30"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let identity = GcTestChildIdentity::capture(pid);
+        let input = "x".repeat(1024 * 1024);
+        let error = finish_gc_process(
+            child,
+            Some(&input),
+            tokio::time::Instant::now() + std::time::Duration::from_millis(100),
+            GC_OUTPUT_LIMIT,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.command_started && error.timed_out, "{error}");
+        assert!(error.message.contains("worker deadline expired"), "{error}");
+        assert!(
+            !identity.is_present(),
+            "owned child {pid} was not reaped: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gc_early_stdin_close_preserves_refusal_but_rejects_success() {
+        for exit_code in [23, 0] {
+            let mut command = tokio::process::Command::new("sh");
+            command.args([
+                "-c",
+                &format!("exec 0<&-; printf '%s\\n' 'authentication denied' >&2; exit {exit_code}"),
+            ]);
+            // Larger than a pipe buffer, so early closure must interrupt the
+            // actual write instead of allowing the whole script to queue.
+            let input = "x".repeat(1024 * 1024);
+            let result = run_gc_process(command, Some(&input), gc_deadline(5).unwrap(), 4096).await;
+            if exit_code != 0 {
+                let refused = result.unwrap();
+                assert_eq!(refused.exit_code, exit_code);
+                assert_eq!(refused.stderr, "authentication denied\n");
+                assert!(!refused.success());
+            } else {
+                let error = result.unwrap_err();
+                assert!(!error.timed_out && error.command_started, "{error}");
+                assert!(
+                    error
+                        .message
+                        .contains("before the full GC script was delivered"),
+                    "{error}"
+                );
+                assert!(error.message.contains("authentication denied"), "{error}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn gc_cancelled_script_write_reaps_the_owned_child() {
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let identity = GcTestChildIdentity::capture(pid);
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let input = "x".repeat(1024 * 1024);
+            let _ = entered.send(());
+            finish_gc_process(
+                child,
+                Some(&input),
+                gc_deadline(20).unwrap(),
+                GC_OUTPUT_LIMIT,
+                std::time::Instant::now(),
+            )
+            .await
+        });
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(GC_REAP_TIMEOUT, async {
+            while identity.is_present() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled SSH child was not reaped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn gc_shared_deadline_is_not_reset_between_commands() {
         let deadline = gc_deadline(1).unwrap();
         let mut budget = GC_OUTPUT_LIMIT;
         let mut first = tokio::process::Command::new("sleep");
         first.arg("0.6");
         assert!(
-            run_gc_budgeted_process(first, deadline, &mut budget)
+            run_gc_budgeted_process(first, None, deadline, &mut budget)
                 .await
                 .unwrap()
                 .success()
         );
         let mut second = tokio::process::Command::new("sleep");
         second.arg("0.6");
-        let error = run_gc_budgeted_process(second, deadline, &mut budget)
+        let error = run_gc_budgeted_process(second, None, deadline, &mut budget)
             .await
             .unwrap_err();
         assert!(error.timed_out && error.command_started, "{error}");
         // After expiry even a nonexistent executable must not be spawned.
         let error = run_gc_budgeted_process(
             tokio::process::Command::new("rch-gc-nonexistent-command"),
+            None,
             deadline,
             &mut budget,
         )
@@ -7098,7 +8748,7 @@ mod tests {
         let mut first = tokio::process::Command::new("printf");
         first.arg("abcd");
         assert_eq!(
-            run_gc_budgeted_process(first, deadline, &mut budget)
+            run_gc_budgeted_process(first, None, deadline, &mut budget)
                 .await
                 .unwrap()
                 .stdout,
@@ -7107,17 +8757,20 @@ mod tests {
         assert_eq!(budget, 3);
         let mut second = tokio::process::Command::new("printf");
         second.arg("efgh");
-        let error = run_gc_budgeted_process(second, deadline, &mut budget)
+        let error = run_gc_budgeted_process(second, None, deadline, &mut budget)
             .await
             .unwrap_err();
         assert!(!error.timed_out && error.command_started);
         assert!(error.message.contains("exceeded"), "{error}");
         let mut combined = tokio::process::Command::new("sh");
         combined.args(["-c", "printf ab; printf cd >&2"]);
-        let error = run_gc_process(combined, deadline, 3).await.unwrap_err();
+        let error = run_gc_process(combined, None, deadline, 3)
+            .await
+            .unwrap_err();
         assert!(error.message.contains("combined SSH output"), "{error}");
         let error = run_gc_process(
             tokio::process::Command::new("rch-gc-nonexistent-command"),
+            None,
             deadline,
             0,
         )
@@ -7130,21 +8783,28 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn gc_timeout_and_output_overflow_reap_the_owned_child() {
-        for overflow in [false, true] {
+        for (overflow, scripted) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut command = tokio::process::Command::new(if overflow { "yes" } else { "sleep" });
             if !overflow {
                 command.arg("10");
             }
             let child = command
-                .stdin(std::process::Stdio::null())
+                .stdin(if scripted {
+                    std::process::Stdio::piped()
+                } else {
+                    std::process::Stdio::null()
+                })
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
             let pid = child.id().unwrap();
+            let identity = GcTestChildIdentity::capture(pid);
+            let input = scripted.then(|| "x".repeat(1024 * 1024));
             let result = finish_gc_process(
                 child,
+                input.as_deref(),
                 tokio::time::Instant::now() + std::time::Duration::from_millis(100),
                 32,
                 std::time::Instant::now(),
@@ -7153,7 +8813,7 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(error.timed_out, !overflow, "{error}");
             assert!(
-                !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                !identity.is_present(),
                 "owned child {pid} was not reaped: {error}"
             );
         }
@@ -7197,6 +8857,23 @@ mod tests {
         );
         assert!(workers.is_empty());
         assert!(roots.is_empty());
+    }
+
+    #[test]
+    fn gc_retained_flag_defaults_false_and_parses_opt_in() {
+        let default_cli = Cli::try_parse_from(["rch", "gc"]).unwrap();
+        assert!(matches!(
+            default_cli.command,
+            Some(Commands::Gc {
+                retained: false,
+                ..
+            })
+        ));
+        let retained_cli = Cli::try_parse_from(["rch", "gc", "--retained"]).unwrap();
+        assert!(matches!(
+            retained_cli.command,
+            Some(Commands::Gc { retained: true, .. })
+        ));
     }
 
     #[test]
@@ -7331,10 +9008,14 @@ mod tests {
                 overlay_path,
                 no_overlay,
                 source_content_receipt,
+                sync_only,
                 job,
                 result_dir,
+                result_dest: _,
+                fresh_result_dirs,
                 require_tool: _,
                 worker: _,
+                require_remote: _,
                 command,
                 ..
             }) => {
@@ -7346,8 +9027,10 @@ mod tests {
                 );
                 assert!(!no_overlay);
                 assert!(!source_content_receipt);
+                assert!(!sync_only);
                 assert!(!job);
                 assert!(result_dir.is_empty());
+                assert!(!fresh_result_dirs);
                 assert_eq!(command, vec!["cargo", "test"]);
             }
             _ => fail_expected("Expected clean-overlay exec command"),
@@ -7555,10 +9238,14 @@ mod tests {
                 overlay_path,
                 no_overlay,
                 source_content_receipt,
+                sync_only,
                 job,
                 result_dir,
+                result_dest: _,
+                fresh_result_dirs,
                 require_tool: _,
                 worker: _,
+                require_remote: _,
                 command,
                 ..
             }) => {
@@ -7568,8 +9255,10 @@ mod tests {
                 assert!(overlay_path.is_empty());
                 assert!(no_overlay);
                 assert!(!source_content_receipt);
+                assert!(!sync_only);
                 assert!(!job);
                 assert!(result_dir.is_empty());
+                assert!(!fresh_result_dirs);
                 assert_eq!(command, vec!["cargo", "check"]);
             }
             _ => fail_expected("Expected base-only clean-overlay exec command"),
@@ -7750,21 +9439,166 @@ mod tests {
     }
 
     #[test]
-    fn cli_rejects_source_content_receipt_with_clean_overlay() {
+    fn cli_parses_source_content_receipt_with_clean_overlay() {
         let _guard = test_guard!();
-        let result = Cli::try_parse_from([
+        for (selection, expected_overlay, expected_dependencies) in [
+            (vec!["--no-overlay"], None, Vec::<String>::new()),
+            (
+                vec!["--overlay-path", "src/lib.rs"],
+                Some("src/lib.rs"),
+                vec![],
+            ),
+            (
+                vec!["--no-overlay", "--dependency-base", "../dep=HEAD"],
+                None,
+                vec!["../dep=HEAD".to_owned()],
+            ),
+        ] {
+            let mut args = vec!["rch", "exec", "--base", "HEAD", "--clean-overlay"];
+            args.extend(selection);
+            args.extend(["--source-content-receipt", "--", "cargo", "check"]);
+            match Cli::try_parse_from(args).unwrap().command {
+                Some(Commands::Exec {
+                    base,
+                    clean_overlay,
+                    no_overlay,
+                    overlay_path,
+                    dependency_base,
+                    source_content_receipt,
+                    command,
+                    ..
+                }) => {
+                    assert_eq!(base.as_deref(), Some("HEAD"));
+                    assert!(clean_overlay && source_content_receipt);
+                    assert_eq!(no_overlay, expected_overlay.is_none());
+                    assert_eq!(
+                        overlay_path,
+                        expected_overlay
+                            .map(PathBuf::from)
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(dependency_base, expected_dependencies);
+                    assert_eq!(command, ["cargo", "check"]);
+                }
+                _ => fail_expected("Expected clean-overlay source-content receipt command"),
+            }
+        }
+    }
+
+    #[test]
+    fn cli_parses_exec_require_remote_flag() {
+        let _guard = test_guard!();
+        let parsed = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Some(Commands::Exec {
+                require_remote,
+                job,
+                command,
+                ..
+            }) => (require_remote, job, command),
+            _ => panic!("expected Commands::Exec for {args:?}"), // ubs:ignore — test assertion for an unexpected parser result.
+        };
+        assert_eq!(
+            parsed(&["rch", "exec", "--", "true"]),
+            (false, false, vec!["true".to_string()])
+        );
+        assert_eq!(
+            parsed(&["rch", "exec", "--require-remote", "--", "true"]),
+            (true, false, vec!["true".to_string()])
+        );
+        // With --job the non-compilation command runs on a worker or fails;
+        // the flag is redundant there but accepted.
+        assert_eq!(
+            parsed(&["rch", "exec", "--job", "--require-remote", "--", "true"]),
+            (true, true, vec!["true".to_string()])
+        );
+    }
+
+    #[test]
+    fn cli_parses_source_sync_with_exact_worker_and_build_command() {
+        let _guard = test_guard!();
+        let cli = Cli::try_parse_from([
             "rch",
+            "--json",
             "exec",
-            "--base",
-            "HEAD",
-            "--clean-overlay",
-            "--no-overlay",
-            "--source-content-receipt",
+            "--sync-only",
+            "--worker",
+            "build-worker",
+            "--require-tool",
+            "clang",
+            "--require-remote",
             "--",
             "cargo",
-            "check",
-        ]);
-        assert!(result.is_err());
+            "build",
+            "--release",
+            "--package",
+            "project",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        let Some(Commands::Exec {
+            sync_only,
+            worker,
+            require_tool,
+            require_remote,
+            command,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected source-only exec command");
+        };
+        assert!(sync_only && require_remote);
+        assert_eq!(worker, Some(rch_common::WorkerId::new("build-worker")));
+        assert_eq!(require_tool, ["clang"]);
+        assert_eq!(
+            command,
+            ["cargo", "build", "--release", "--package", "project"]
+        );
+        assert!(Cli::try_parse_from(["rch", "exec", "--sync-only"]).is_err());
+    }
+
+    #[test]
+    fn cli_rejects_source_sync_with_execution_or_ephemeral_source_options() {
+        let _guard = test_guard!();
+        for incompatible in [
+            vec!["--job"],
+            vec!["--result-dir", "reports"],
+            vec!["--result-dest", "/tmp/reports"],
+            vec!["--fresh-result-dirs"],
+            vec!["--clean-overlay"],
+            vec!["--source-content-receipt"],
+            vec!["--base", "HEAD"],
+            vec!["--dependency-base", "../dep=HEAD"],
+            vec!["--overlay-path", "src/lib.rs"],
+            vec!["--no-overlay"],
+        ] {
+            let mut arguments = vec!["rch", "exec", "--sync-only"];
+            arguments.extend(incompatible);
+            arguments.extend(["--", "cargo", "check"]);
+            let Err(error) = Cli::try_parse_from(&arguments) else {
+                panic!("expected a parser error for {arguments:?}");
+            };
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "unexpected parser error for {arguments:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_keeps_source_sync_opt_in_and_preserves_command_arguments() {
+        let _guard = test_guard!();
+        let cli = Cli::try_parse_from(["rch", "exec", "--", "cargo", "test", "--", "--sync-only"])
+            .unwrap();
+        let Some(Commands::Exec {
+            sync_only, command, ..
+        }) = cli.command
+        else {
+            panic!("expected ordinary exec command");
+        };
+        assert!(!sync_only);
+        assert_eq!(command, ["cargo", "test", "--", "--sync-only"]);
     }
 
     #[test]
@@ -7885,6 +9719,51 @@ mod tests {
     }
 
     #[test]
+    fn cli_rejects_job_with_clean_overlay_family_flags() {
+        let _guard = test_guard!();
+        // bd-ythy6: without --clean-overlay these used to parse, because clap
+        // drops a `requires` whose target conflicts with a present arg, and
+        // then failed at run time as RCH-E504 "internal state". The conflict
+        // error's usage line must not suggest the rejected flags either.
+        for flags in [
+            &["--base", "HEAD", "--no-overlay"][..],
+            &["--base", "HEAD"][..],
+            &["--no-overlay"][..],
+            &["--overlay-path", "src/lib.rs"][..],
+            &["--dependency-base", "../dep=HEAD"][..],
+            &["--base", "HEAD", "--clean-overlay", "--no-overlay"][..],
+        ] {
+            let mut args = vec!["rch", "exec", "--job"];
+            args.extend_from_slice(flags);
+            args.extend_from_slice(&["--", "pytest"]);
+            let result = Cli::try_parse_from(&args);
+            assert!(result.is_err(), "{flags:?} must be refused with --job");
+            let Err(err) = result else { continue };
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{flags:?}"
+            );
+            let usage = err.render().to_string();
+            let usage = usage
+                .lines()
+                .find(|line| line.contains("Usage:"))
+                .unwrap_or_default();
+            for rejected in [
+                "--base",
+                "--clean-overlay",
+                "--no-overlay",
+                "--overlay-path",
+            ] {
+                assert!(
+                    !(usage.contains("--job") && usage.contains(rejected)),
+                    "{flags:?}: usage suggests --job with {rejected}: {usage}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cli_parses_exec_result_dir_repeatable() {
         let _guard = test_guard!();
         let cli = Cli::try_parse_from([
@@ -7938,6 +9817,154 @@ mod tests {
         assert!(
             result.is_err(),
             "--result-dir without --job must be refused"
+        );
+    }
+
+    #[test]
+    fn cli_parses_external_job_result_destination() {
+        let _guard = test_guard!();
+        let cli = Cli::try_parse_from([
+            "rch",
+            "exec",
+            "--job",
+            "--result-dir",
+            "reports/shard-a",
+            "--result-dir",
+            "crashes",
+            "--result-dest",
+            "/var/tmp/job-output",
+            "--",
+            "./verify.sh",
+        ])
+        .unwrap();
+        let Some(Commands::Exec {
+            job,
+            result_dir,
+            result_dest,
+            command,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected an exec command");
+        };
+        assert!(job);
+        assert_eq!(
+            result_dir,
+            [PathBuf::from("reports/shard-a"), PathBuf::from("crashes")]
+        );
+        assert_eq!(result_dest, Some(PathBuf::from("/var/tmp/job-output")));
+        assert_eq!(command, ["./verify.sh"]);
+    }
+
+    #[test]
+    fn cli_rejects_result_destination_without_declared_job_outputs() {
+        let _guard = test_guard!();
+        for arguments in [
+            vec!["rch", "exec", "--result-dest", "/tmp/output", "--", "true"],
+            vec![
+                "rch",
+                "exec",
+                "--job",
+                "--result-dest",
+                "/tmp/output",
+                "--",
+                "true",
+            ],
+            vec![
+                "rch",
+                "exec",
+                "--result-dir",
+                "reports",
+                "--result-dest",
+                "/tmp/output",
+                "--",
+                "true",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(&arguments).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn cli_parses_fresh_result_directories_with_optional_external_destination() {
+        let _guard = test_guard!();
+        for external_destination in [false, true] {
+            let mut arguments = vec![
+                "rch",
+                "exec",
+                "--job",
+                "--result-dir",
+                "reports/current",
+                "--result-dir",
+                "crashes",
+                "--fresh-result-dirs",
+            ];
+            if external_destination {
+                arguments.extend(["--result-dest", "/var/tmp/current-results"]);
+            }
+            arguments.extend(["--", "./verify.sh"]);
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            let Some(Commands::Exec {
+                job,
+                result_dir,
+                result_dest,
+                fresh_result_dirs,
+                command,
+                ..
+            }) = cli.command
+            else {
+                panic!("expected fresh-result job execution");
+            };
+            assert!(job && fresh_result_dirs);
+            assert_eq!(
+                result_dir,
+                [PathBuf::from("reports/current"), PathBuf::from("crashes")]
+            );
+            assert_eq!(
+                result_dest,
+                external_destination.then(|| PathBuf::from("/var/tmp/current-results"))
+            );
+            assert_eq!(command, ["./verify.sh"]);
+        }
+    }
+
+    #[test]
+    fn cli_rejects_fresh_result_directories_without_declared_job_outputs() {
+        let _guard = test_guard!();
+        for arguments in [
+            vec!["rch", "exec", "--fresh-result-dirs", "--", "true"],
+            vec!["rch", "exec", "--job", "--fresh-result-dirs", "--", "true"],
+            vec![
+                "rch",
+                "exec",
+                "--result-dir",
+                "reports",
+                "--fresh-result-dirs",
+                "--",
+                "true",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(&arguments).is_err(), "{arguments:?}");
+        }
+        let cli = Cli::try_parse_from([
+            "rch",
+            "exec",
+            "--job",
+            "--result-dir",
+            "reports",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        let Some(Commands::Exec {
+            fresh_result_dirs, ..
+        }) = cli.command
+        else {
+            panic!("expected ordinary job execution");
+        };
+        assert!(
+            !fresh_result_dirs,
+            "ordinary jobs preserve their output policy"
         );
     }
 
@@ -8238,7 +10265,7 @@ mod tests {
         let cli = Cli::try_parse_from(["rch", "workers", "probe", "css"]).unwrap();
         match cli.command {
             Some(Commands::Workers {
-                action: WorkersAction::Probe { worker, all },
+                action: WorkersAction::Probe { worker, all, .. },
             }) => {
                 assert_eq!(worker, Some("css".to_string()));
                 assert!(!all);
@@ -8253,12 +10280,99 @@ mod tests {
         let cli = Cli::try_parse_from(["rch", "workers", "probe", "--all"]).unwrap();
         match cli.command {
             Some(Commands::Workers {
-                action: WorkersAction::Probe { worker, all },
+                action: WorkersAction::Probe { worker, all, .. },
             }) => {
                 assert!(worker.is_none());
                 assert!(all);
             }
             _ => fail_expected("Expected workers probe command"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_explicit_disabled_worker_reviews_and_rejects_invalid_disk_floors() {
+        let _guard = test_guard!();
+        for (value, expected) in [
+            (
+                "connectivity",
+                commands::types::DisabledWorkerCheck::Connectivity,
+            ),
+            ("cpu-v3", commands::types::DisabledWorkerCheck::CpuV3),
+        ] {
+            let cli =
+                Cli::try_parse_from(["rch", "workers", "probe", "css", "--verify-disabled", value])
+                    .unwrap();
+            let Some(Commands::Workers {
+                action:
+                    WorkersAction::Probe {
+                        verify_disabled,
+                        min_free_gib,
+                        ..
+                    },
+            }) = cli.command
+            else {
+                panic!("expected worker probe");
+            };
+            assert_eq!(verify_disabled, Some(expected));
+            assert_eq!(min_free_gib, None);
+        }
+        let cli = Cli::try_parse_from([
+            "rch",
+            "workers",
+            "probe",
+            "--all",
+            "--verify-disabled",
+            "disk",
+            "--min-free-gib",
+            "16.5",
+        ])
+        .unwrap();
+        let Some(Commands::Workers {
+            action:
+                WorkersAction::Probe {
+                    verify_disabled,
+                    min_free_gib,
+                    ..
+                },
+        }) = cli.command
+        else {
+            panic!("expected worker probe");
+        };
+        assert_eq!(
+            verify_disabled,
+            Some(commands::types::DisabledWorkerCheck::Disk)
+        );
+        assert_eq!(min_free_gib, Some(16.5));
+        assert!(
+            Cli::try_parse_from([
+                "rch",
+                "workers",
+                "probe",
+                "css",
+                "--verify-disabled",
+                "disk"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["rch", "workers", "probe", "css", "--min-free-gib", "16"])
+                .is_err()
+        );
+        for invalid in ["0", "-1", "NaN", "inf", "1e999", "16GiB"] {
+            assert!(
+                Cli::try_parse_from([
+                    "rch",
+                    "workers",
+                    "probe",
+                    "css",
+                    "--verify-disabled",
+                    "disk",
+                    "--min-free-gib",
+                    invalid
+                ])
+                .is_err(),
+                "accepted {invalid}"
+            );
         }
     }
 
@@ -8413,6 +10527,85 @@ mod tests {
             }
             _ => fail_expected("Expected workers enable command"),
         }
+    }
+
+    #[test]
+    fn cli_parses_timed_worker_disable_without_changing_permanent_disables() {
+        for (duration, seconds) in [
+            ("1", 1),
+            ("30s", 30),
+            ("30m", 1800),
+            ("2h", 7200),
+            ("1d", 86400),
+        ] {
+            let cli = Cli::try_parse_from([
+                "rch",
+                "workers",
+                "disable",
+                "css",
+                "--for",
+                duration,
+                "--drain",
+                "--reason",
+                "maintenance",
+                "--yes",
+            ])
+            .unwrap();
+            match cli.command {
+                Some(Commands::Workers {
+                    action:
+                        WorkersAction::Disable {
+                            worker,
+                            reason,
+                            drain,
+                            for_secs,
+                            yes,
+                        },
+                }) => {
+                    assert_eq!(worker, "css");
+                    assert_eq!(reason.as_deref(), Some("maintenance"));
+                    assert!(drain && yes);
+                    assert_eq!(for_secs, Some(seconds));
+                }
+                _ => fail_expected("Expected timed worker disable"),
+            }
+        }
+        let cli = Cli::try_parse_from(["rch", "workers", "disable", "css"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Workers {
+                action: WorkersAction::Disable { for_secs: None, .. },
+            })
+        ));
+    }
+
+    #[test]
+    fn cli_rejects_invalid_worker_disable_durations() {
+        for duration in [
+            "",
+            "0",
+            "0m",
+            "-1",
+            "+1",
+            "1.5h",
+            "1h30m",
+            "30 m",
+            "1w",
+            "18446744073709551615",
+            "18446744073709551615d",
+        ] {
+            assert!(
+                Cli::try_parse_from(["rch", "workers", "disable", "css", "--for", duration])
+                    .is_err(),
+                "accepted invalid disable duration {duration:?}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "rch", "workers", "disable", "css", "--for", "1h", "--for", "2h",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -8669,8 +10862,28 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_why_miss_and_refusal() {
+    fn cli_parses_why_action_miss_and_refusal() {
         let _guard = test_guard!();
+        let action_key = "ab".repeat(32);
+        let cli = Cli::try_parse_from([
+            "rch",
+            "--json",
+            "why",
+            "action",
+            &action_key,
+            "--cas-root",
+            "/tmp/rabs-cas",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Why {
+                action: commands::why::WhyAction::Action { key, cas_root },
+            }) => {
+                assert_eq!(key, action_key);
+                assert_eq!(cas_root, Some(std::path::PathBuf::from("/tmp/rabs-cas")));
+            }
+            _ => fail_expected("Expected why action command"),
+        }
         let cli = Cli::try_parse_from([
             "rch",
             "why",
@@ -8683,12 +10896,41 @@ mod tests {
         .unwrap();
         match cli.command {
             Some(Commands::Why {
-                action: commands::why::WhyAction::Miss { prior, current },
+                action: commands::why::WhyAction::Miss { prior, current, .. },
             }) => {
-                assert_eq!(prior, "p.json");
-                assert_eq!(current, "c.json");
+                assert_eq!(prior.as_deref(), Some("p.json"));
+                assert_eq!(current.as_deref(), Some("c.json"));
             }
             _ => fail_expected("Expected why miss command"),
+        }
+        let cli = Cli::try_parse_from([
+            "rch",
+            "--json",
+            "why",
+            "miss",
+            "--prior-key",
+            &action_key,
+            "--current-key",
+            &action_key,
+            "--cas-root",
+            "/tmp/rabs-cas",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Why {
+                action:
+                    commands::why::WhyAction::Miss {
+                        prior_key,
+                        current_key,
+                        cas_root,
+                        ..
+                    },
+            }) => {
+                assert_eq!(prior_key.as_deref(), Some(action_key.as_str()));
+                assert_eq!(current_key.as_deref(), Some(action_key.as_str()));
+                assert_eq!(cas_root, Some(std::path::PathBuf::from("/tmp/rabs-cas")));
+            }
+            _ => fail_expected("Expected recorded why miss command"),
         }
         let cli =
             Cli::try_parse_from(["rch", "why", "refusal", "--outcome", "first-seen"]).unwrap();
@@ -8699,6 +10941,43 @@ mod tests {
                 assert_eq!(outcome, "first-seen");
             }
             _ => fail_expected("Expected why refusal command"),
+        }
+        let cli = Cli::try_parse_from([
+            "rch",
+            "--json",
+            "why",
+            "fragmentation",
+            "--cas-root",
+            "/tmp/rabs-cas",
+            "--limit",
+            "250",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Why {
+                action: commands::why::WhyAction::Fragmentation { cas_root, limit },
+            }) => {
+                assert_eq!(cas_root, Some(std::path::PathBuf::from("/tmp/rabs-cas")));
+                assert_eq!(limit, 250);
+            }
+            _ => fail_expected("Expected why fragmentation command"),
+        }
+        let cli = Cli::try_parse_from([
+            "rch",
+            "--json",
+            "rabs",
+            "telemetry",
+            "--cas-root",
+            "/tmp/rabs-cas",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Telemetry { cas_root },
+            }) => {
+                assert_eq!(cas_root, Some(std::path::PathBuf::from("/tmp/rabs-cas")));
+            }
+            _ => fail_expected("Expected rabs telemetry command"),
         }
     }
 
@@ -9113,6 +11392,109 @@ mod tests {
                 "no writable base outside the default topology roots \
                  (/data/projects, /dp); this test cannot express its contract here",
             )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_warm_binds_the_actual_pipeline_to_each_workers_staging_root() {
+        let configured = rch_common::TransferConfig {
+            remote_base: "/var/cache/rch-default".into(),
+            ..Default::default()
+        };
+        for (id, root, expected) in [
+            ("default", None, "/var/cache/rch-default"),
+            ("linux", Some("/mnt/build/rch"), "/mnt/build/rch"),
+            (
+                "darwin",
+                Some("/Volumes/Build Disk/$HOME/'quoted/rch///"),
+                "/Volumes/Build Disk/$HOME/'quoted/rch",
+            ),
+        ] {
+            let worker = rch_common::WorkerConfig {
+                id: rch_common::WorkerId::new(id),
+                remote_base: root.map(str::to_owned),
+                ..Default::default()
+            };
+            let pipeline = cache_warm_pipeline(
+                std::path::Path::new("/data/projects/demo"),
+                "demo-id",
+                "0123456789abcdef",
+                &configured,
+                &worker,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                pipeline.remote_path(),
+                format!("{expected}/demo-id/0123456789abcdef"),
+                "{id}"
+            );
+        }
+        assert_eq!(configured.remote_base, "/var/cache/rch-default");
+
+        let windows = rch_common::WorkerConfig {
+            tags: vec!["os:windows".into()],
+            ..Default::default()
+        };
+        let pipeline = cache_warm_pipeline(
+            std::path::Path::new("/data/projects/demo"),
+            "demo-id",
+            "0123456789abcdef",
+            &configured,
+            &windows,
+            0,
+        )
+        .unwrap();
+        assert_eq!(pipeline.remote_path(), "C:/rch/demo-id/0123456789abcdef");
+    }
+
+    #[test]
+    fn staging_root_selection_rejects_invalid_selected_storage_before_transport() {
+        for root in [
+            "/",
+            "/tmp",
+            "relative/rch",
+            "~/rch",
+            "/mnt/rch/../outside",
+            "/mnt/build\\rch",
+            "/mnt/build\nrch",
+        ] {
+            let override_worker = rch_common::WorkerConfig {
+                id: rch_common::WorkerId::new("invalid-override"),
+                remote_base: Some(root.into()),
+                ..Default::default()
+            };
+            let error = staging_transfer_config_for_worker(&override_worker, &Default::default())
+                .unwrap_err();
+            assert!(error.to_string().contains("invalid-override"), "{error}");
+            let configured = rch_common::TransferConfig {
+                remote_base: root.into(),
+                ..Default::default()
+            };
+            assert!(
+                staging_transfer_config_for_worker(&Default::default(), &configured).is_err(),
+                "{root:?}"
+            );
+            let valid_override = rch_common::WorkerConfig {
+                remote_base: Some("/mnt/valid/rch".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                staging_transfer_config_for_worker(&valid_override, &configured)
+                    .unwrap()
+                    .remote_base,
+                "/mnt/valid/rch",
+                "a worker override replaces its unused global fallback"
+            );
+        }
+        let windows_override = rch_common::WorkerConfig {
+            tags: vec!["os:windows".into()],
+            remote_base: Some("/mnt/invalid-for-windows/rch".into()),
+            ..Default::default()
+        };
+        assert!(
+            staging_transfer_config_for_worker(&windows_override, &Default::default()).is_err()
+        );
     }
 
     #[test]
@@ -10044,6 +12426,23 @@ mod tests {
         let cli = Cli::try_parse_from(["rch", "daemon", "status", "-v", "--json"]).unwrap();
         assert!(cli.verbose);
         assert!(cli.json);
+    }
+
+    #[test]
+    fn daemon_admission_diagnostics_and_safe_recovery_have_machine_output() {
+        for action in ["status", "recover"] {
+            let cli =
+                Cli::try_parse_from(["rch", "daemon", "admission", action, "--json"]).unwrap();
+            assert!(cli.json);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Daemon {
+                    action: DaemonAction::Admission { .. }
+                })
+            ));
+        }
+        assert!(Cli::try_parse_from(["rch", "daemon", "admission", "recover", "--force"]).is_err());
+        assert!(Cli::try_parse_from(["rch", "daemon", "admission", "release"]).is_err());
     }
 
     // -------------------------------------------------------------------------

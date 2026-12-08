@@ -286,9 +286,10 @@ pub enum CompilationKind {
 
     // Go commands
     //
-    // Builds require an explicit file output and durable artifact delivery.
-    // Even ./... can select one main package and emit an implicit executable.
-    /// `go build -o <file>` (required output returned through staged retrieval)
+    // Builds require a proven output selection and durable completion.
+    // Even ./... can select one main package and emit an implicit executable;
+    // library/multiple-package builds retain their explicit no-file selection.
+    /// `go build` (required files use staged retrieval; compile-only gates stream)
     GoBuild,
     /// `go test ./...`
     GoTest,
@@ -402,6 +403,44 @@ impl CompilationKind {
 /// interception.
 pub fn classify_command(cmd: &str) -> Classification {
     classify_command_inner(cmd, 0)
+}
+
+/// Fixed PATH executables probed for ordinary native build admission.
+/// Compiler aliases are independent capabilities: usable `gcc` does not prove
+/// that `cc`, `g++`, or `c++` can run on the same worker.
+pub const NATIVE_BUILD_TOOLS: &[&str] = &[
+    "gcc", "g++", "cc", "c++", "clang", "clang++", "make", "cmake", "ninja", "meson",
+];
+
+/// The fixed native executable a directly classified command actually invokes.
+///
+/// Do not normalize this word: `/opt/clang`, `PATH=... clang`, `sudo clang`,
+/// compiler caches, and shell/timing wrappers are not proved by a PATH `clang`
+/// probe. Those forms retain their explicit named-tool requirements. The hook
+/// passes an extracted compilation command after rewriting a supported shell
+/// wrapper; an opaque job is never reinterpreted here. The one accepted prefix
+/// is the validated literal Cargo profile settings RCH itself forwards on all
+/// commands; those settings cannot replace PATH or the invoked program.
+#[must_use]
+pub fn native_tool_for_command(command: &str) -> Option<&'static str> {
+    let mut remaining = command.trim_start();
+    let program = loop {
+        let (word, rest) = split_wrapper_word(remaining)?;
+        if let Some((key, value)) = word.split_once('=')
+            && remaining.starts_with(word)
+            && crate::config::env::cargo_profile_env_is_safe(key, value)
+        {
+            remaining = rest;
+        } else {
+            break word;
+        }
+    };
+    let tool = NATIVE_BUILD_TOOLS
+        .iter()
+        .copied()
+        .find(|tool| *tool == program)?;
+    let classification = classify_command(command);
+    (classification.is_compilation && classification.command_prefix.is_none()).then_some(tool)
 }
 
 /// Detect a command that *would* be a compilation command if it weren't for an
@@ -588,7 +627,7 @@ fn try_classify_compound_command(cmd: &str) -> Option<Classification> {
     // rewrite offloads EVERY build in the chain. Previously only the final
     // segment was wrapped and `cargo build --release && cargo test` compiled
     // the first half locally on the dispatcher with no summary line at all.
-    // Segments that do not classify (cd, touch, implicit `go build`, ...)
+    // Segments that do not classify (cd, touch, unsupported Go build modes, ...)
     // are re-emitted verbatim.
     let mut prefix = String::with_capacity(cmd.len() + segments.len() * EXEC_REWRITE_PREFIX.len());
     for segment in &segments[..segments.len() - 1] {
@@ -617,10 +656,10 @@ const EXEC_REWRITE_PREFIX: &str = "rch exec -- ";
 /// command but were not classified as one, and therefore stay local when the
 /// chain is rewritten by the hook (issue #50).
 ///
-/// Example: `go build ./cmd && cargo test` — an implicit Go output cannot yet
-/// be enumerated, so the hook rewrites only `cargo test`;
-/// this returns `["go build ./cmd"]` so the hook can say so instead of
-/// staying silent.
+/// Example: `go build -buildmode=plugin ./cmd && cargo test` — native-library
+/// outputs have no complete delivery contract, so the hook rewrites only
+/// `cargo test`; this returns `["go build -buildmode=plugin ./cmd"]` so the hook
+/// can report the local segment.
 /// Returns an empty vector for anything that is not a plain `&&` chain.
 pub fn compound_local_compilation_segments(cmd: &str) -> Vec<String> {
     let trimmed = cmd.trim();
@@ -862,6 +901,30 @@ fn try_classify_benign_suffix_command(cmd: &str) -> Option<Classification> {
     let leading_classification = classify_command_inner(leading, 1);
     if !leading_classification.is_compilation {
         return None;
+    }
+
+    if matches!(boundary.kind, BoundaryKind::OutputRedirect) {
+        match leading_classification.kind {
+            Some(CompilationKind::CargoClippy | CompilationKind::CargoDoc) => {
+                // In `cargo clippy >log --fix`, --fix still belongs to Clippy.
+                // Only attach a literal log destination and optional descriptor dup.
+                let redirect = suffix.trim_start_matches('>');
+                let (_, remaining) = split_wrapper_word(redirect)?;
+                if !matches!(remaining, "" | "2>&1" | "1>&2") {
+                    return None;
+                }
+            }
+            Some(CompilationKind::CargoBuild | CompilationKind::CargoZigbuild) => {
+                // A redirect may precede Cargo flags. Keep the ordinary log
+                // redirections, but never dispatch an explicit export hidden
+                // behind one. The redirect destination itself is not an option.
+                let words = shell_words::split(suffix.trim_start_matches('>')).ok()?;
+                if cargo_requests_artifact_dir(words.iter().skip(1).map(String::as_str)) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
     }
 
     // Preserve the validated command verbatim. Rebuilding it with normalized
@@ -1506,6 +1569,95 @@ pub(crate) fn split_wrapper_word(input: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Preserve env prefixes whose working directory or argv cannot be tied to
+/// the invocation directory used for sources, dependencies, and artifacts.
+/// Parse literal argv because mixed quoting such as `--chdir='some dir'` is
+/// valid even though the lightweight wrapper scanner leaves it unrecognized.
+fn env_prefix_changes_execution_context(input: &str) -> bool {
+    let Ok(words) = shell_words::split(input) else {
+        return true;
+    };
+    let literal = |word: &str| !word.contains(['$', '`', '*', '?', '[', '{', '}']);
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if !word.starts_with('-') {
+            let assignment = word
+                .split_once('=')
+                .is_some_and(|(key, _)| crate::ssh_utils::is_valid_env_key(key));
+            if !assignment && !literal(word) {
+                return true;
+            }
+            break;
+        }
+        // Expansion or globbing can introduce extra env options. Inspect only
+        // the prefix and its operands; compiler arguments retain their syntax.
+        if !literal(word) {
+            return true;
+        }
+        if word.starts_with("--") {
+            let option = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+            // GNU long options accept unambiguous abbreviations. Split-string
+            // can introduce further chdir options, so its argv also needs a
+            // context-aware parser before it can be delegated.
+            if ["--chdir", "--split-string"]
+                .iter()
+                .any(|candidate| candidate.starts_with(option))
+            {
+                return true;
+            }
+            if ["--unset", "--argv0"]
+                .iter()
+                .any(|candidate| candidate.starts_with(option))
+            {
+                if !word.contains('=') && !words.next().is_some_and(|value| literal(value)) {
+                    return true;
+                }
+                continue;
+            }
+            if [
+                "--ignore-environment",
+                "--debug",
+                "--null",
+                "--default-signal",
+                "--ignore-signal",
+                "--block-signal",
+                "--list-signal-handling",
+            ]
+            .iter()
+            .any(|candidate| candidate.starts_with(option))
+            {
+                continue;
+            }
+            // An unknown value-taking flag could hide a later chdir option
+            // behind an operand that happens to look like a compiler.
+            return true;
+        }
+
+        let mut short_options = word[1..].chars().peekable();
+        while let Some(option) = short_options.next() {
+            match option {
+                'i' | 'v' | '0' => {}
+                'C' | 'S' => return true,
+                'u' | 'a' => {
+                    // The remaining letters belong to the option's value:
+                    // `-uC` unsets C; it does not change directory.
+                    if short_options.peek().is_none()
+                        && !words.next().is_some_and(|value| literal(value))
+                    {
+                        return true;
+                    }
+                    break;
+                }
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
 /// Normalize a command by stripping common wrappers (sudo, time, env, etc.)
 pub fn normalize_command(cmd: &str) -> Cow<'_, str> {
     let mut result = cmd.trim();
@@ -1527,6 +1679,9 @@ pub fn normalize_command(cmd: &str) -> Cow<'_, str> {
                 if rest.is_empty() || rest.starts_with(char::is_whitespace) {
                     result = rest.trim_start();
                     changed = true;
+                    if wrapper == "env" && env_prefix_changes_execution_context(result) {
+                        return Cow::Borrowed(cmd);
+                    }
 
                     // Strip flags that might follow the wrapper (e.g., "time -v", "sudo -E").
                     // We heuristically strip any token starting with '-' until we find a non-flag.
@@ -2274,26 +2429,186 @@ fn classify_node_test(command: &str) -> Classification {
 ///
 /// `args` is the command with the leading `tsc ` / `npx tsc ` already stripped.
 fn classify_tsc(args: &str) -> Classification {
-    let tokens = args.split_whitespace();
-    let mut no_emit = false;
-    for token in tokens {
-        // --watch is interactive and never terminates; never intercept.
-        if token.eq("-w") || token.eq("--watch") || token.eq("--watchFile") {
-            return Classification::not_compilation("tsc --watch is interactive (not intercepted)");
-        }
-        // tsc's flag parsing is case-insensitive (--noemit == --noEmit).
-        if token.eq_ignore_ascii_case("--noemit") {
-            no_emit = true;
-        }
-    }
-
-    if !no_emit {
+    let Some(words) = literal_flag_words(args) else {
         return Classification::not_compilation(
-            "tsc without --noEmit emits output files locally (not intercepted)",
+            "tsc requires literal non-emitting typecheck arguments",
+        );
+    };
+    if tsc_typecheck_flags(&words).is_none() {
+        return Classification::not_compilation(
+            "tsc requires --noEmit without emitting, build, watch or response-file options",
         );
     }
 
     Classification::compilation(CompilationKind::Tsc, 0.95, "tsc --noEmit typecheck")
+}
+
+/// Validate a bounded command line and return whether it explicitly disables
+/// both incremental and composite output. Values are consumed as values, so a
+/// project/outDir named `--noEmit` cannot masquerade as the compiler flag.
+fn tsc_typecheck_flags(words: &[&str]) -> Option<bool> {
+    let mut no_emit = false;
+    let mut incremental_disabled = false;
+    let mut composite_disabled = false;
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+        index += 1;
+        if word.starts_with('@') {
+            return None;
+        }
+        if !word.starts_with('-') {
+            continue;
+        }
+        let flag = word.to_ascii_lowercase();
+        match flag.as_str() {
+            "--noemit" | "--incremental" | "--composite" => {
+                let enabled = match words.get(index).copied() {
+                    Some("false") => {
+                        index += 1;
+                        false
+                    }
+                    Some("true") => {
+                        index += 1;
+                        true
+                    }
+                    Some(value)
+                        if value.eq_ignore_ascii_case("false")
+                            || value.eq_ignore_ascii_case("true") =>
+                    {
+                        return None;
+                    }
+                    _ => true,
+                };
+                match flag.as_str() {
+                    "--noemit" if enabled => no_emit = true,
+                    "--incremental" if !enabled => incremental_disabled = true,
+                    "--composite" if !enabled => composite_disabled = true,
+                    // Even a contradictory later flag stays local rather
+                    // than weakening the required output contract.
+                    _ => return None,
+                }
+            }
+            "-p"
+            | "--project"
+            | "-t"
+            | "--target"
+            | "-m"
+            | "--module"
+            | "--lib"
+            | "--types"
+            | "--typeroots"
+            | "--rootdir"
+            | "--rootdirs"
+            | "--baseurl"
+            | "--moduleresolution"
+            | "--modulesuffixes"
+            | "--customconditions"
+            | "--moduledetection"
+            | "--jsx"
+            | "--jsxfactory"
+            | "--jsxfragmentfactory"
+            | "--jsximportsource"
+            | "--reactnamespace"
+            | "--locale"
+            | "--newline"
+            | "--maxnodemodulejsdepth"
+            | "--ignoredeprecations"
+            | "--outdir"
+            | "--outfile"
+            | "--declarationdir"
+            | "--maproot"
+            | "--sourceroot" => {
+                let value = *words.get(index)?;
+                if value.is_empty() || value.starts_with(['-', '@']) {
+                    return None;
+                }
+                index += 1;
+            }
+            "--strict"
+            | "--strictnullchecks"
+            | "--strictfunctiontypes"
+            | "--strictbindcallapply"
+            | "--strictpropertyinitialization"
+            | "--noimplicitany"
+            | "--noimplicitthis"
+            | "--useunknownincatchvariables"
+            | "--alwaysstrict"
+            | "--nounusedlocals"
+            | "--nounusedparameters"
+            | "--exactoptionalpropertytypes"
+            | "--noimplicitreturns"
+            | "--nofallthroughcasesinswitch"
+            | "--nouncheckedindexedaccess"
+            | "--noimplicitoverride"
+            | "--nopropertyaccessfromindexsignature"
+            | "--allowunusedlabels"
+            | "--allowunreachablecode"
+            | "--skiplibcheck"
+            | "--skipdefaultlibcheck"
+            | "--esmoduleinterop"
+            | "--allowsyntheticdefaultimports"
+            | "--allowjs"
+            | "--checkjs"
+            | "--resolvejsonmodule"
+            | "--resolvepackagejsonexports"
+            | "--resolvepackagejsonimports"
+            | "--allowimportingtsextensions"
+            | "--rewriterelativeimportextensions"
+            | "--allowarbitraryextensions"
+            | "--verbatimmodulesyntax"
+            | "--isolatedmodules"
+            | "--isolateddeclarations"
+            | "--noresolve"
+            | "--preservesymlinks"
+            | "--forceconsistentcasinginfilenames"
+            | "--pretty"
+            | "--diagnostics"
+            | "--extendeddiagnostics"
+            | "--traceresolution"
+            | "--listfiles"
+            | "--listfilesonly"
+            | "--showconfig"
+            | "--disablesizelimit"
+            | "--disablesourceofprojectreferenceredirect"
+            | "--disablesolutionsearching"
+            | "--disablereferencedprojectload"
+            | "--declaration"
+            | "--declarationmap"
+            | "--emitdeclarationonly"
+            | "--sourcemap"
+            | "--inlinesourcemap"
+            | "--inlinesources"
+            | "--noemitonerror" => {
+                if matches!(words.get(index).copied(), Some("true" | "false")) {
+                    index += 1;
+                }
+            }
+            // This includes every spelling of build/watch/init, output
+            // profiling/tracing, response options and unknown future flags.
+            _ => return None,
+        }
+    }
+    no_emit.then_some(incremental_disabled && composite_disabled)
+}
+
+/// Exact argv for the bounded Yarn PnP TypeScript execution path. This accepts
+/// only a literal bare `tsc` command; shell/environment wrappers and `npx`
+/// retain their original semantics outside this path. Explicitly disabling
+/// incremental and composite output prevents inherited tsconfig settings
+/// writing buildinfo, including on a compiler-option error.
+pub fn tsc_invocation(command: &str) -> Option<Vec<String>> {
+    let words = literal_flag_words(command)?;
+    let (program, arguments) = words.split_first()?;
+    if *program != "tsc" || arguments.len() > 256 || !tsc_typecheck_flags(arguments)? {
+        return None;
+    }
+    Some(
+        arguments
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect(),
+    )
 }
 
 /// Parse a bounded literal argv without interpreting shell expansions. Whole
@@ -2324,6 +2639,52 @@ fn literal_flag_words(mut command: &str) -> Option<Vec<&str>> {
     Some(words)
 }
 
+/// Shell-words is a tokenizer, not an expansion engine. Admit only a literal
+/// argv before dropping quoting information. In particular, a quoted `*` is a
+/// filename while an unquoted one can expand to several shell arguments.
+#[must_use]
+pub fn literal_compiler_words(command: &str) -> Option<Vec<String>> {
+    if command.len() > 65_536 {
+        return None;
+    }
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if matches!(ch, '\0' | '\r' | '\n') {
+            return None;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => escaped = true,
+                '$' | '`' => return None,
+                _ => {}
+            },
+            _ => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => escaped = true,
+                '$' | '`' | '|' | '&' | ';' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | '{'
+                | '}' | '~' | '#' => return None,
+                _ => {}
+            },
+        }
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    let words = shell_words::split(command).ok()?;
+    (words.len() <= 4096).then_some(words)
+}
+
 /// The common linker flags that do not introduce another output file. Go's
 /// lower-level flags also include profiles, temporary directories and external
 /// commands, so arbitrary -ldflags/-gcflags/-asmflags cannot share a one-file
@@ -2350,36 +2711,168 @@ fn go_linker_flags_have_one_output(value: &str) -> bool {
     present
 }
 
-/// The one project-relative file promised by a supported `go build -o`.
+/// The one project-relative file promised by a supported Go output command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoBuildOutput {
     /// Literal path, relative to the invocation directory.
     pub path: String,
-    /// Index of the -o option in the normalized argv, including `go build`.
+    /// Index of the -o option in the normalized argv, including `go build`
+    /// or `go test`.
     /// The executor uses this to replace only the actual output option, never
     /// an opaque argument value that happens to resemble a flag.
     pub option_index: usize,
 }
 
-/// Plan the explicit file output of a supported Go build.
+/// Literal arguments of a Go build eligible for output planning.
+///
+/// An implicit invocation is only a candidate: the executor must ask the same
+/// compiler whether it selects one main package, then bind that executable
+/// or an explicit no-file compilation result. A package spelling alone does
+/// not establish either output contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoBuildInvocation {
+    /// An explicit project-relative output, when the command contains `-o`.
+    pub output: Option<GoBuildOutput>,
+    /// Validated build flags and their values, in original argument order.
+    /// Only the actual `-o` option and its value are omitted. In particular,
+    /// an opaque value such as `-tags -o` remains a pair in this list.
+    pub build_flags: Vec<String>,
+    /// Literal package selectors or named `.go` source files, in argument order.
+    /// An empty list means the current package, as it does for `go build`.
+    pub packages: Vec<String>,
+}
+
+/// Literal arguments of a Go test compilation with one executable.
+///
+/// This represents `go test -c [-o FILE]`, never an invocation that runs tests.
+/// The executor must still prove that the selected package has test sources,
+/// since Go can succeed without creating a binary for a package with no tests.
+/// Without `-o`, the selected compiler's package facts must also establish the
+/// default test executable name before execution or artifact publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoTestInvocation {
+    /// Explicit project-relative executable, when supplied; never a directory.
+    pub output: Option<GoBuildOutput>,
+    /// Build flags accepted by both `go test` and the package-discovery query.
+    /// Test compilation controls (`-c`, `-o`) are omitted; opaque values remain.
+    pub build_flags: Vec<String>,
+    /// One contiguous list of literal packages or named `.go` source files.
+    /// An empty list selects the invocation directory.
+    pub packages: Vec<String>,
+}
+
+/// A running Go test whose sole declared file is a coverage profile. Keep
+/// this distinct from `-c`: test failure can still produce a useful report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoCoverageInvocation {
+    /// One explicit project-relative report file, with its original option index.
+    pub output: GoBuildOutput,
+    /// Validated test/build options, excluding only the coverage destination.
+    pub test_flags: Vec<String>,
+    /// One contiguous package list; an empty list selects the invocation directory.
+    pub packages: Vec<String>,
+}
+
+fn go_output_path(path: &str) -> bool {
+    !path.is_empty()
+        && path != "-"
+        && !path.ends_with('/')
+        && !path.ends_with("/.")
+        && !path.chars().any(char::is_control)
+        && std::path::Path::new(path).components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+        && std::path::Path::new(path)
+            .components()
+            .any(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+/// Consume only known build options that preserve a single-file contract.
+/// Sharing this grammar keeps build and compile-only test discovery aligned.
+fn go_build_flag<'a>(
+    flag: &str,
+    inline: Option<&'a str>,
+    args: &mut impl Iterator<Item = (usize, &'a str)>,
+) -> Option<()> {
+    match flag {
+        "-buildmode" => {
+            if !matches!(
+                inline.or_else(|| args.next().map(|(_, value)| value))?,
+                "default" | "exe" | "pie"
+            ) {
+                return None;
+            }
+        }
+        "-compiler" => {
+            if inline.or_else(|| args.next().map(|(_, value)| value))? != "gc" {
+                return None;
+            }
+        }
+        "-p" | "-tags" | "-covermode" | "-coverpkg" => {
+            if inline
+                .or_else(|| args.next().map(|(_, value)| value))?
+                .is_empty()
+            {
+                return None;
+            }
+        }
+        "-ldflags" => {
+            if !go_linker_flags_have_one_output(
+                inline.or_else(|| args.next().map(|(_, value)| value))?,
+            ) {
+                return None;
+            }
+        }
+        "-mod" => {
+            if !matches!(
+                inline.or_else(|| args.next().map(|(_, value)| value))?,
+                "readonly" | "vendor"
+            ) {
+                return None;
+            }
+        }
+        "-buildvcs" => {
+            if inline.is_some_and(|value| !matches!(value, "auto" | "true" | "false")) {
+                return None;
+            }
+        }
+        "-a" | "-race" | "-msan" | "-asan" | "-v" | "-x" | "-trimpath" | "-modcacherw"
+        | "-cover" => {
+            if inline.is_some_and(|value| !matches!(value, "true" | "false")) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Parse the literal arguments of a supported Go build.
 ///
 /// Classification and durable retrieval use this same parser. Implicit output
 /// names depend on the selected packages (including what ./... matches), and
-/// directories or native-library build modes can produce multiple files. Keep
-/// those forms local until their complete output sets can be planned.
+/// require compiler discovery. Directories or native-library build modes can
+/// produce multiple files and remain unsupported. No filesystem or compiler
+/// work occurs during classification.
 #[must_use]
-pub fn go_build_output(command: &str) -> Option<GoBuildOutput> {
+pub fn go_build_invocation(command: &str) -> Option<GoBuildInvocation> {
     let normalized = normalize_command(command);
-    let words = literal_flag_words(&normalized)?;
-    let mut args = words.into_iter().enumerate();
+    let words = literal_compiler_words(&normalized)?;
+    let mut args = words.iter().map(String::as_str).enumerate().peekable();
     if args.next()?.1 != "go" || args.next()?.1 != "build" {
         return None;
     }
     let mut output = None;
+    let mut build_flags = Vec::new();
+    let mut packages = Vec::new();
     let mut packages_started = false;
     while let Some((option_index, arg)) = args.next() {
         if !arg.starts_with('-') {
             packages_started = true;
+            packages.push(arg.to_owned());
             continue;
         }
         if packages_started {
@@ -2388,7 +2881,71 @@ pub fn go_build_output(command: &str) -> Option<GoBuildOutput> {
         let (flag, inline) = arg
             .split_once('=')
             .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        if flag == "-o" {
+            let path = inline.or_else(|| args.next().map(|(_, value)| value))?;
+            if output
+                .replace(GoBuildOutput {
+                    path: path.to_owned(),
+                    option_index,
+                })
+                .is_some()
+                || !go_output_path(path)
+            {
+                return None;
+            }
+        } else {
+            go_build_flag(flag, inline, &mut args)?;
+            let next_index = args.peek().map_or(words.len(), |(index, _)| *index);
+            build_flags.extend_from_slice(&words[option_index..next_index]);
+        }
+    }
+    Some(GoBuildInvocation {
+        output,
+        build_flags,
+        packages,
+    })
+}
+
+/// Parse compile-only Go tests eligible for exact output discovery.
+///
+/// Go accepts known options before and after one contiguous package list.
+/// Unknown options and trailing positional test arguments change that grammar,
+/// so they remain local. No test execution, profiles, fuzz corpus, wrapper,
+/// response file, or native-library output can acquire a one-file contract.
+/// An absent `-o` is only a discovery candidate: it does not authorize a
+/// guessed filename or a multiple-package output directory.
+#[must_use]
+pub fn go_test_invocation(command: &str) -> Option<GoTestInvocation> {
+    let normalized = normalize_command(command);
+    let words = literal_compiler_words(&normalized)?;
+    let mut args = words.iter().map(String::as_str).enumerate().peekable();
+    if args.next()?.1 != "go" || args.next()?.1 != "test" {
+        return None;
+    }
+    let mut compile_only = false;
+    let mut output = None;
+    let mut build_flags = Vec::new();
+    let mut packages = Vec::new();
+    let mut packages_finished = false;
+    while let Some((option_index, arg)) = args.next() {
+        if !arg.starts_with('-') {
+            if packages_finished {
+                return None;
+            }
+            packages.push(arg.to_owned());
+            continue;
+        }
+        packages_finished |= !packages.is_empty();
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(flag, value)| (flag, Some(value)));
         match flag {
+            "-c" => {
+                if compile_only || inline.is_some_and(|value| value != "true") {
+                    return None;
+                }
+                compile_only = true;
+            }
             "-o" => {
                 let path = inline.or_else(|| args.next().map(|(_, value)| value))?;
                 if output
@@ -2397,37 +2954,69 @@ pub fn go_build_output(command: &str) -> Option<GoBuildOutput> {
                         option_index,
                     })
                     .is_some()
-                    || path.is_empty()
-                    || path == "-"
-                    || path.ends_with('/')
-                    || path.chars().any(char::is_control)
-                    || !std::path::Path::new(path).components().all(|part| {
-                        matches!(
-                            part,
-                            std::path::Component::Normal(_) | std::path::Component::CurDir
-                        )
-                    })
-                    || !std::path::Path::new(path)
-                        .components()
-                        .any(|part| matches!(part, std::path::Component::Normal(_)))
+                    || !go_output_path(path)
                 {
                     return None;
                 }
             }
-            "-buildmode" => {
-                if !matches!(
-                    inline.or_else(|| args.next().map(|(_, value)| value))?,
-                    "default" | "exe" | "pie"
-                ) {
-                    return None;
-                }
+            _ => {
+                go_build_flag(flag, inline, &mut args)?;
+                let next_index = args.peek().map_or(words.len(), |(index, _)| *index);
+                build_flags.extend_from_slice(&words[option_index..next_index]);
             }
-            "-compiler" => {
-                if inline.or_else(|| args.next().map(|(_, value)| value))? != "gc" {
-                    return None;
-                }
+        }
+    }
+    compile_only.then_some(GoTestInvocation {
+        output,
+        build_flags,
+        packages,
+    })
+}
+
+/// Parse coverage tests without admitting other output modes, arbitrary test
+/// arguments, fuzzing or executable wrappers. As with `go test -c`, recognized
+/// flags may surround one contiguous package list, and option values are data.
+#[must_use]
+pub fn go_coverage_invocation(command: &str) -> Option<GoCoverageInvocation> {
+    let normalized = normalize_command(command);
+    let words = literal_compiler_words(&normalized)?;
+    let mut args = words.iter().map(String::as_str).enumerate().peekable();
+    if args.next()?.1 != "go" || args.next()?.1 != "test" {
+        return None;
+    }
+    let mut output = None;
+    let mut test_flags = Vec::new();
+    let mut packages = Vec::new();
+    let mut packages_finished = false;
+    while let Some((option_index, argument)) = args.next() {
+        if !argument.starts_with('-') {
+            if packages_finished {
+                return None;
             }
-            "-p" | "-tags" | "-covermode" | "-coverpkg" => {
+            packages.push(argument.to_owned());
+            continue;
+        }
+        packages_finished |= !packages.is_empty();
+        let (flag, inline) = argument
+            .split_once('=')
+            .map_or((argument, None), |(flag, value)| (flag, Some(value)));
+        if flag == "-coverprofile" {
+            let path = inline.or_else(|| args.next().map(|(_, value)| value))?;
+            if !go_output_path(path)
+                || output
+                    .replace(GoBuildOutput {
+                        path: path.to_owned(),
+                        option_index,
+                    })
+                    .is_some()
+            {
+                return None;
+            }
+            continue;
+        }
+        match flag {
+            "-run" | "-skip" | "-count" | "-timeout" | "-parallel" | "-bench" | "-benchtime"
+            | "-shuffle" | "-cpu" | "-list" | "-vet" => {
                 if inline
                     .or_else(|| args.next().map(|(_, value)| value))?
                     .is_empty()
@@ -2435,40 +3024,33 @@ pub fn go_build_output(command: &str) -> Option<GoBuildOutput> {
                     return None;
                 }
             }
-            "-ldflags" => {
-                if !go_linker_flags_have_one_output(
-                    inline.or_else(|| args.next().map(|(_, value)| value))?,
-                ) {
-                    return None;
-                }
-            }
-            "-mod" => {
-                if !matches!(
-                    inline.or_else(|| args.next().map(|(_, value)| value))?,
-                    "readonly" | "vendor"
-                ) {
-                    return None;
-                }
-            }
-            "-buildvcs" => {
-                if inline.is_some_and(|value| !matches!(value, "auto" | "true" | "false")) {
-                    return None;
-                }
-            }
-            "-a" | "-race" | "-msan" | "-asan" | "-v" | "-x" | "-trimpath" | "-modcacherw"
-            | "-cover" => {
+            "-benchmem" | "-json" | "-failfast" | "-short" | "-fullpath" => {
                 if inline.is_some_and(|value| !matches!(value, "true" | "false")) {
                     return None;
                 }
             }
-            _ => return None,
+            _ => go_build_flag(flag, inline, &mut args)?,
         }
+        let next_index = args.peek().map_or(words.len(), |(index, _)| *index);
+        test_flags.extend_from_slice(&words[option_index..next_index]);
     }
-    output
+    Some(GoCoverageInvocation {
+        output: output?,
+        test_flags,
+        packages,
+    })
 }
 
-/// Classify Go builds with a complete explicit output contract, and streaming
-/// test/vet commands. File-producing test modes remain local until they have an
+/// Plan the explicit file output of a supported Go build. An implicit build
+/// has no static output contract, even when its arguments permit discovery.
+#[must_use]
+pub fn go_build_output(command: &str) -> Option<GoBuildOutput> {
+    go_build_invocation(command)?.output
+}
+
+/// Classify Go builds eligible for explicit or compiler-discovered output
+/// delivery, compile-only tests with exact output discovery, and streaming test/vet
+/// commands. Other file-producing test modes remain local until they have an
 /// equivalent contract; arbitrary subcommands are never offloaded here.
 fn classify_go(cmd: &str) -> Classification {
     let mut tokens = cmd.split_whitespace();
@@ -2485,9 +3067,9 @@ fn classify_go(cmd: &str) -> Classification {
 
     match subcommand {
         "build" => {
-            if go_build_output(cmd).is_none() {
+            if go_build_invocation(cmd).is_none() {
                 return Classification::not_compilation(
-                    "go build requires a supported explicit -o file for artifact delivery",
+                    "go build has unsupported arguments or output mode for artifact delivery",
                 );
             }
             if !cfg!(unix) {
@@ -2498,6 +3080,32 @@ fn classify_go(cmd: &str) -> Classification {
             Classification::compilation(CompilationKind::GoBuild, 0.95, "go build command")
         }
         "test" => {
+            if go_coverage_invocation(cmd).is_some() {
+                return if cfg!(unix) {
+                    Classification::compilation(
+                        CompilationKind::GoTest,
+                        0.95,
+                        "go test with exact coverage report delivery",
+                    )
+                } else {
+                    Classification::not_compilation(
+                        "Go output delivery requires a Unix dispatcher and worker",
+                    )
+                };
+            }
+            if go_test_invocation(cmd).is_some() {
+                return if cfg!(unix) {
+                    Classification::compilation(
+                        CompilationKind::GoTest,
+                        0.95,
+                        "go test compilation with exact executable output discovery",
+                    )
+                } else {
+                    Classification::not_compilation(
+                        "Go output delivery requires a Unix dispatcher and worker",
+                    )
+                };
+            }
             // These flags accept both separated and = values. Profiling flags
             // may also be passed directly to the test binary as -test.*.
             if args.iter().any(|arg| {
@@ -2571,6 +3179,13 @@ pub fn cargo_package_verification(command: &str) -> Option<CargoPackageVerificat
     if tokens.next() != Some("cargo") {
         return None;
     }
+    let args: Vec<String> = tokens.map(str::to_owned).collect();
+    let Ok(args) = crate::cargo_args::normalize_manifest_options(&args) else {
+        return None;
+    };
+    // Only actual manifest selectors are expanded. A dry-run-looking operand
+    // remains an operand and must still pass the conservative allowlist below.
+    let mut tokens = args.iter().map(String::as_str);
 
     let mut subcommand = None;
     let mut dry_run = false;
@@ -2704,6 +3319,14 @@ pub fn cargo_xwin_compilation_kind(command: &str) -> Option<CompilationKind> {
         "clippy" => CompilationKind::CargoClippy,
         _ => return None,
     };
+    if kind == CompilationKind::CargoBuild && cargo_requests_artifact_dir(tokens.clone()) {
+        return None;
+    }
+    if kind == CompilationKind::CargoClippy
+        && cargo_may_request_local_option(cmd, tokens.clone(), "--fix")
+    {
+        return None;
+    }
     if tokens.any(|token| matches!(token, "--help" | "-h" | "--version" | "-V")) {
         return None;
     }
@@ -2747,16 +3370,179 @@ pub(crate) fn unquote_literal_option_word(token: &str) -> &str {
     }
 }
 
+/// Size an already-classified Cargo invocation from its literal build options.
+/// The caller supplies the classifier's extracted compilation command, not an
+/// entire `&&` chain or outer shell wrapper. This grants no offload authority.
+pub(crate) fn cargo_build_scope_is_wide(command: &str) -> bool {
+    let command = match find_first_structural_boundary(command) {
+        Some(boundary)
+            if matches!(boundary.kind, BoundaryKind::Pipe | BoundaryKind::Background)
+                && suffix_is_benign(boundary.kind, &command[boundary.byte_pos..]) =>
+        {
+            &command[..boundary.byte_pos]
+        }
+        // Redirections can occur between Cargo arguments, not just after
+        // them (`cargo test >log --workspace`). A shell-word parser does not
+        // remove redirection operands, so keep the broad prior rather than
+        // guessing that all words after the first redirect are filenames.
+        Some(_) => return true,
+        None => command,
+    };
+    let normalized = normalize_command(command);
+    let Ok(words) = shell_words::split(normalized.as_ref()) else {
+        return true;
+    };
+    let mut words = words.iter().map(String::as_str);
+    if !matches!(
+        words.next(),
+        Some("cargo" | "cargo-zigbuild" | "cargo-xwin")
+    ) {
+        return true;
+    }
+    // Expansion may introduce extra options even inside a nominal operand.
+    // shell_words removes quoting without expanding, so uncertain words keep
+    // the broad prior. No shell is evaluated to estimate a disk reservation.
+    let literal = |word: &str| !word.contains(['$', '`', '*', '?', '[', '{', '}', '<', '>']);
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if !literal(word) {
+            return true;
+        }
+        if crate::cargo_args::takes_separate_value(word) {
+            if !words.next().is_some_and(literal) {
+                return true;
+            }
+            continue;
+        }
+        if matches!(
+            word,
+            "--workspace" | "--all" | "--all-targets" | "--all-features"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Single-file Cargo packages do not have the Cargo.toml dependency closure
+/// required by remote source planning. Keep them local before reserving a
+/// worker. Parse argv only on the uncommon script-shaped path, so ordinary
+/// Cargo classification retains its allocation-free scan.
+/// The -Zscript feature flag alone does not select a single-file package.
+/// Recognize Cargo single-file packages before remote manifest planning.
+pub fn cargo_single_file_package(cmd: &str) -> bool {
+    if !cmd.contains(".rs") {
+        return false;
+    }
+    let Ok(words) = shell_words::split(cmd) else {
+        return false;
+    };
+    let mut args = words.iter().skip(1).map(String::as_str);
+    let mut subcommand_seen = false;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" if subcommand_seen => break,
+            "--" => {}
+            "--manifest-path" => {
+                if args.next().is_some_and(|path| path.ends_with(".rs")) {
+                    return true;
+                }
+            }
+            "--color" | "--config" | "-Z" | "-C" | "-p" | "--package" | "--exclude" | "-F"
+            | "--features" | "-j" | "--jobs" | "--target" | "--target-dir" | "--build-dir"
+            | "--lockfile-path" | "--message-format" | "--bin" | "--example" | "--test"
+            | "--bench" | "--profile" | "--out-dir" | "--artifact-dir" | "--index"
+            | "--registry" | "--token" => {
+                let _ = args.next();
+            }
+            _ if arg.starts_with("--manifest-path=") && arg.ends_with(".rs") => {
+                return true;
+            }
+            _ if arg.starts_with('-') && !arg.starts_with("--") => {
+                // Cargo accepts -mfile.rs / -m=file.rs and grouped short flags.
+                // Only skip valueless flags: -p/-F/-Z may contain an m in data.
+                let flags = arg[1..].trim_start_matches(['q', 'v', 'r', 'n', 'l', 'h', 'V']);
+                if let Some(path) = flags.strip_prefix('m') {
+                    let path = if path.is_empty() {
+                        args.next()
+                    } else {
+                        Some(path.strip_prefix('=').unwrap_or(path))
+                    };
+                    if path.is_some_and(|path| path.ends_with(".rs")) {
+                        return true;
+                    }
+                } else if matches!(flags, "Z" | "C" | "p" | "F" | "j") {
+                    let _ = args.next();
+                }
+            }
+            _ if arg.starts_with('-') || arg.starts_with('+') => {}
+            _ if !subcommand_seen => {
+                if arg.ends_with(".rs") {
+                    return true;
+                }
+                subcommand_seen = true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Cargo's exported final artifacts are copies outside its ordinary target
+/// tree. The retrieval contract does not publish them to the caller's chosen
+/// directory. Preserve the caller's Cargo version and path semantics locally.
+fn cargo_requests_artifact_dir<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let option = arg.split_once('=').map_or(arg, |(option, _)| option);
+        if matches!(option, "--artifact-dir" | "--out-dir") {
+            return true;
+        }
+        if crate::cargo_args::takes_separate_value(arg) {
+            let _ = args.next();
+        }
+    }
+    false
+}
+
+/// An expanding shell argument can supply an otherwise invisible option.
+fn cargo_may_request_local_option<'a>(
+    command: &str,
+    args: impl Iterator<Item = &'a str>,
+    option: &str,
+) -> bool {
+    args.take_while(|arg| *arg != "--").any(|arg| arg == option)
+        || (command.contains(['$', '`', '*', '?', '[', '{', '~', '#'])
+            && literal_compiler_words(command).is_none())
+}
+
 /// Classify cargo subcommands.
 ///
-/// Performance: uses iterator `.nth()` to avoid Vec allocation on the hot path.
-/// We only need tokens 0-3 (cargo, [+toolchain], subcommand, [nextest-subcommand]).
+/// Plain commands use a borrowed iterator. Quoted words need shell tokenization
+/// so a config operand or a partially quoted option keeps its actual boundary.
 fn classify_cargo(cmd: &str) -> Classification {
-    let mut tokens = cmd.split_whitespace();
+    if cargo_single_file_package(cmd) {
+        return Classification::not_compilation(
+            "Cargo single-file Rust packages require local execution (remote manifest planning unsupported)",
+        );
+    }
+    if cmd.contains(['\'', '"', '\\']) {
+        let Ok(words) = shell_words::split(cmd) else {
+            return Classification::not_compilation("ambiguous Cargo arguments");
+        };
+        return classify_cargo_args(cmd, words.iter().skip(1).map(String::as_str));
+    }
+    classify_cargo_args(cmd, cmd.split_whitespace().skip(1))
+}
 
-    // Token 0: "cargo" (already validated by caller)
-    let _cargo = tokens.next();
-
+fn classify_cargo_args<'a>(
+    cmd: &str,
+    mut tokens: impl Iterator<Item = &'a str> + Clone,
+) -> Classification {
     // Skip an optional +toolchain override AND any leading global flags that can
     // precede the subcommand (e.g. `cargo --offline build`, `cargo -q test`,
     // `cargo --locked check`, `cargo --color never build`). Without this, a
@@ -2765,7 +3551,7 @@ fn classify_cargo(cmd: &str) -> Classification {
     // written without `=` consume their following value token.
     const CARGO_VALUE_FLAGS: &[&str] = &["--color", "-Z", "-C", "--config"];
     let subcommand = loop {
-        let Some(tok) = tokens.next().map(unquote_whole_word) else {
+        let Some(tok) = tokens.next() else {
             return Classification::not_compilation("bare cargo command");
         };
         if tok.starts_with('+') {
@@ -2781,6 +3567,24 @@ fn classify_cargo(cmd: &str) -> Classification {
         }
         break tok;
     };
+
+    if matches!(subcommand, "build" | "b" | "zigbuild")
+        && cargo_requests_artifact_dir(tokens.clone())
+    {
+        return Classification::not_compilation(
+            "Cargo artifact export requires a caller-local directory",
+        );
+    }
+
+    // Clippy switches from check to source-editing fix mode. Cargo doc can
+    // open a browser on the executing host. Neither effect is returned by
+    // artifact retrieval. Inspect literal option words up to the compiler tail.
+    if subcommand == "clippy" && cargo_may_request_local_option(cmd, &mut tokens, "--fix") {
+        return Classification::not_compilation("cargo clippy may edit local sources");
+    }
+    if subcommand == "doc" && cargo_may_request_local_option(cmd, &mut tokens, "--open") {
+        return Classification::not_compilation("cargo doc may launch the local browser");
+    }
 
     match subcommand {
         "build" | "b" => {
@@ -2859,10 +3663,16 @@ fn classify_cargo(cmd: &str) -> Classification {
 /// locally, matching the conservative stance in `classify_cargo` for non-build
 /// forms. All accepted forms map to `CompilationKind::CargoZigbuild`.
 fn classify_cargo_zigbuild(cmd: &str) -> Classification {
-    let mut tokens = cmd.split_whitespace();
-    // Token 0: "cargo-zigbuild" (already validated by caller).
-    let _bin = tokens.next();
+    if cmd.contains(['\'', '"', '\\']) {
+        let Ok(words) = shell_words::split(cmd) else {
+            return Classification::not_compilation("ambiguous cargo-zigbuild arguments");
+        };
+        return classify_cargo_zigbuild_args(words.iter().skip(1).map(String::as_str));
+    }
+    classify_cargo_zigbuild_args(cmd.split_whitespace().skip(1))
+}
 
+fn classify_cargo_zigbuild_args<'a>(mut tokens: impl Iterator<Item = &'a str>) -> Classification {
     // Skip an optional +toolchain override and leading global flags, mirroring
     // classify_cargo so `cargo-zigbuild +nightly zigbuild ...` still classifies.
     const CARGO_VALUE_FLAGS: &[&str] = &["--color", "-Z", "-C", "--config"];
@@ -2882,6 +3692,11 @@ fn classify_cargo_zigbuild(cmd: &str) -> Classification {
         break tok;
     };
 
+    if cargo_requests_artifact_dir(tokens) {
+        return Classification::not_compilation(
+            "Cargo artifact export requires a caller-local directory",
+        );
+    }
     match subcommand {
         "zigbuild" | "build" | "b" => Classification::compilation(
             CompilationKind::CargoZigbuild,
@@ -3133,6 +3948,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_build_admission_preserves_the_invoked_executable() {
+        for (command, expected) in [
+            ("gcc -c source.c", "gcc"),
+            ("g++ -o app source.cpp", "g++"),
+            ("cc -c source.c", "cc"),
+            ("c++ -c source.cpp", "c++"),
+            ("clang -c source.c", "clang"),
+            ("clang++ -c source.cpp", "clang++"),
+            ("make -j2", "make"),
+            ("cmake --build build", "cmake"),
+            ("ninja -C build", "ninja"),
+            ("meson compile -C build", "meson"),
+            (
+                "CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 gcc -c source.c",
+                "gcc",
+            ),
+        ] {
+            assert_eq!(
+                native_tool_for_command(command),
+                Some(expected),
+                "{command}"
+            );
+        }
+        for command in [
+            "/opt/toolchain/clang -c source.c",
+            "./gcc -c source.c",
+            "PATH=/opt/toolchain/bin gcc -c source.c",
+            "env PATH=/opt/toolchain/bin gcc -c source.c",
+            "env -i gcc -c source.c",
+            "CARGO_PROFILE_DEV_RUSTFLAGS=--sysroot=/opt gcc -c source.c",
+            "'CARGO_PROFILE_DEV_DEBUG=0' gcc -c source.c",
+            "sudo -u builder gcc -c source.c",
+            "nice -n 10 gcc -c source.c",
+            "timeout 10 gcc -c source.c",
+            "ccache gcc -c source.c",
+            "sccache clang -c source.c",
+            "sh -c 'gcc -c source.c'",
+            "cd /project && gcc -c source.c",
+            "gcc -c source.c && clang -c other.c",
+            "echo 'gcc -c source.c'",
+            "./run.sh gcc -c source.c",
+            "make clean",
+            "cmake --version",
+            "ninja -t clean",
+            "meson setup build",
+            "cargo build",
+        ] {
+            assert_eq!(native_tool_for_command(command), None, "{command}");
+        }
+    }
+
+    #[test]
     fn cargo_xwin_compilations_use_their_cargo_contracts() {
         for (subcommand, kind, arguments) in [
             (
@@ -3230,6 +4097,98 @@ mod tests {
         }
     }
     use crate::test_guard;
+
+    #[test]
+    fn cargo_single_file_packages_never_reach_remote_manifest_planning() {
+        for command in [
+            "cargo -Zscript check --manifest-path scripts/example.rs",
+            "cargo +nightly -Z script test --manifest-path scripts/example.rs",
+            "cargo build -Zscript --manifest-path scripts/example.rs",
+            "cargo clippy -Z script --manifest-path scripts/example.rs",
+            "cargo -Z=script build --manifest-path scripts/example.rs",
+            "cargo -Zscript=yes check --manifest-path scripts/example.rs",
+            "cargo check --manifest-path scripts/example.rs",
+            "cargo check --manifest-path=scripts/example.rs",
+            "cargo -Zscript check -m scripts/example.rs",
+            "cargo +nightly -Z script test -mscripts/example.rs",
+            "cargo build -m=scripts/example.rs",
+            "cargo clippy -m 'scripts/a file.rs'",
+            "cargo check '-mscripts/a file.rs'",
+            "cargo check '-m=scripts/a file.rs'",
+            "cargo check -qm scripts/example.rs",
+            "cargo check -qmscripts/example.rs",
+            "cargo check -vvm=scripts/example.rs",
+            "cargo check -rm scripts/example.rs",
+            "cargo package -m scripts/example.rs",
+            "cargo publish --dry-run -mscripts/example.rs",
+            "cargo check '--manifest-path=scripts/a file.rs'",
+            "cargo check --manifest-path 'scripts/a file.rs'",
+            "cargo check --manifest-path scripts/a\\ file.rs",
+            "cargo +nightly --color never -Zscript check --manifest-path scripts/example.rs",
+            "cargo -- check --manifest-path scripts/example.rs",
+            "cargo scripts/example.rs",
+            "RUST_LOG=debug cargo -Zscript check --manifest-path scripts/example.rs",
+            "env RUST_LOG=debug cargo check --manifest-path scripts/example.rs",
+            "cd /repo && cargo -Zscript check --manifest-path scripts/example.rs",
+            "bash -c 'cargo -Zscript test --manifest-path scripts/example.rs'",
+            "cargo -Zscript check --manifest-path scripts/example.rs > log.txt",
+        ] {
+            assert!(
+                !classify_command(command).is_compilation,
+                "single-file package must stay local: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_script_mentions_do_not_disable_ordinary_builds() {
+        for command in [
+            "cargo -Zscript check",
+            "cargo -Z script build",
+            "cargo +nightly -Z=script test",
+            "cargo check -Z script",
+            "cargo -Zscript build --manifest-path Cargo.toml",
+            "cargo -Zscript check --manifest-path scripts.rs/Cargo.toml",
+            "cargo --config=-Zscript check",
+            "cargo --config '-Zscript' check",
+            "cargo --config 'alias.script=\"-Zscript\"' check",
+            "cargo --config script.rs check",
+            "cargo -Zunstable-options check --manifest-path Cargo.toml",
+            "cargo -Z unstable-options check --manifest-path scripts.rs/Cargo.toml",
+            "cargo check --manifest-path scripts/example.rs.toml",
+            "cargo check --manifest-path=ordinary/Cargo.toml",
+            "cargo check -m Cargo.toml",
+            "cargo check -mCargo.toml",
+            "cargo check -m=Cargo.toml",
+            "cargo check -qm scripts.rs/Cargo.toml",
+            "cargo check -vvm=script.rs.toml",
+            "cargo check -pmanifest.rs",
+            "cargo check -Fmanifest.rs",
+            "cargo check -qF manifest.rs",
+            "cargo check -qF -mscripts/example.rs",
+            "cargo check -qZ script",
+            "cargo check --message-format=json.rs",
+            "cargo check --config '-mscripts/example.rs'",
+            "cargo test -- -m scripts/example.rs",
+            "cargo run -- -mscripts/example.rs",
+            "cargo test -- -qm scripts/example.rs",
+            "cargo test --test script.rs",
+            "cargo test script.rs",
+            "cargo test -- -Zscript",
+            "cargo test -- -Z script",
+            "cargo run -- --manifest-path scripts/example.rs",
+            "cargo run -- --manifest-path=scripts/example.rs",
+            "cargo test --config '--manifest-path=scripts/example.rs'",
+            "cargo -Zallow-features=script check",
+            "cargo check --target-dir scripts.rs",
+            "cargo -- build --manifest-path Cargo.toml",
+        ] {
+            assert!(
+                classify_command(command).is_compilation,
+                "ordinary Cargo build must still offload: {command}"
+            );
+        }
+    }
 
     #[test]
     fn test_cargo_build_with_toolchain() {
@@ -3434,6 +4393,85 @@ mod tests {
         let result = classify_command("cargo test");
         assert!(result.is_compilation);
         assert_eq!(result.kind, Some(CompilationKind::CargoTest));
+    }
+
+    #[test]
+    fn cargo_source_edits_and_browser_launch_stay_local() {
+        let _guard = test_guard!();
+        for command in [
+            "cargo clippy --fix --allow-dirty",
+            "cargo +nightly -q clippy --fi'x'",
+            "cargo --config 'build.target-dir = \"build\"' clippy '--fix'",
+            "cargo doc --workspace --open",
+            "cargo clippy $CLIPPY_ARGS",
+            "cd workspace && cargo clippy --fix",
+            "cargo clippy >clippy.log --fix",
+            "cargo doc > doc.log --open",
+            "cargo xwin clippy --fix --allow-dirty",
+            "cargo-xwin xwin clippy '--fix'",
+        ] {
+            assert!(!classify_command(command).is_compilation, "{command}");
+            assert!(
+                !classify_command_detailed(command)
+                    .classification
+                    .is_compilation,
+                "{command}"
+            );
+        }
+        for (command, expected) in [
+            (
+                "cargo clippy -- -Dwarnings --fix",
+                CompilationKind::CargoClippy,
+            ),
+            (
+                "cargo clippy --config 'alias.fix = \"--fix\"'",
+                CompilationKind::CargoClippy,
+            ),
+            ("cargo doc --no-deps", CompilationKind::CargoDoc),
+            (
+                "cargo clippy >clippy.log 2>&1",
+                CompilationKind::CargoClippy,
+            ),
+            ("cargo xwin clippy -- --fix", CompilationKind::CargoClippy),
+        ] {
+            assert_eq!(classify_command(command).kind, Some(expected), "{command}");
+        }
+    }
+
+    #[test]
+    fn cargo_build_export_destinations_stay_local() {
+        let _guard = test_guard!();
+        for command in [
+            "cargo build --artifact-dir dist",
+            "env -- cargo +nightly -Z unstable-options b --out-dir='/absolute/old output'",
+            "cargo -- build --artifact-'dir' 'dist files'",
+            "cd workspace && cargo build --artifact-dir=../deliverables",
+            "cargo build >build.log --out-dir dist",
+            "cargo zigbuild --artifact-dir=dist",
+            "cargo-zigbuild build --artifact-dir='out files'",
+            "cargo xwin build --out-dir foo",
+            "cargo-xwin xwin build '--artifact-dir=dist'",
+        ] {
+            assert!(!classify_command(command).is_compilation, "{command}");
+            assert!(
+                !classify_command_detailed(command)
+                    .classification
+                    .is_compilation,
+                "{command}"
+            );
+        }
+        for command in [
+            "cargo build --target-dir=dist",
+            "cargo build >out.log 2>err.log",
+            "cargo build >'--out-dir' 2>&1",
+            "cargo build --features '--artifact-dir=decoy'",
+            "cargo build -qvp --out-dir --release",
+            "cargo run -- --artifact-dir local-program-output",
+            "cargo-zigbuild build --config 'alias.export = \"--out-dir\"'",
+            "cargo xwin build -- --out-dir",
+        ] {
+            assert!(classify_command(command).is_compilation, "{command}");
+        }
     }
 
     #[test]
@@ -6001,6 +7039,104 @@ mod tests_normalize_whitespace {
     }
 
     #[test]
+    fn env_directory_changes_do_not_lose_their_execution_context() {
+        let _guard = test_guard!();
+        for cmd in [
+            "env -C sub cargo test",
+            "env -Csub cargo test",
+            "env --chdir sub cargo test",
+            "env --chdir=sub cargo test",
+            "env '--chdir=sub dir' cargo test",
+            "env --chdir='sub dir' cargo test",
+            "env '--chdir'=sub cargo test",
+            "env --ch''dir=sub cargo test",
+            "env --unset='RUSTFLAGS' --chdir=sub cargo test",
+            "env -iCsub cargo test",
+            "env -vCsub cargo test",
+            "env -ivC sub cargo test",
+            "env --ch=sub cargo test",
+            "env -S--chdir=sub cargo test",
+            "env --split-string='--chdir=sub' cargo test",
+            "env --un rustc -Csub rustc main.rs",
+            "env --env0-from rustc -Csub rustc main.rs",
+            "env -u $OPTIONS cargo test",
+            "env --unset=$OPTIONS cargo test",
+            "env -u '*' cargo test",
+            "env -u {NAME,--chdir=sub} cargo test",
+            "env ${OPTIONS:=-Csub} cargo test",
+            "RUST_BACKTRACE=1 /usr/bin/env --chdir=sub cargo test",
+            "timeout 60 env --chdir=sub cargo test",
+            "env --chdir=sub bun test",
+            "env --chdir=sub tsc --noEmit",
+        ] {
+            assert_eq!(normalize_command(cmd), cmd, "{cmd}");
+            let basic = classify_command(cmd);
+            assert!(
+                !basic.is_compilation,
+                "must preserve cwd-changing prefix: {cmd}"
+            );
+            let detailed = classify_command_detailed(cmd);
+            assert_eq!(detailed.classification, basic, "{cmd}");
+            assert_eq!(detailed.normalized, cmd, "{cmd}");
+        }
+        let malformed = "env --chdir='unterminated cargo test";
+        assert_eq!(normalize_command(malformed), malformed);
+    }
+
+    #[test]
+    fn env_context_check_stops_at_option_values_and_the_executable() {
+        let _guard = test_guard!();
+        for (cmd, normalized) in [
+            ("env -u C cargo test", "cargo test"),
+            ("env -uC cargo test", "cargo test"),
+            ("env -u -Csub cargo test", "cargo test"),
+            ("env --unset=--chdir cargo test", "cargo test"),
+            ("env --un --chdir cargo test", "cargo test"),
+            ("env --a -Csub cargo test", "cargo test"),
+            ("env -i RUSTFLAGS='-C opt-level=2' cargo test", "cargo test"),
+            ("env RUSTFLAGS=$FLAGS cargo test", "cargo test"),
+            ("env --ignore-environment cargo test", "cargo test"),
+            ("env --debug cargo test", "cargo test"),
+            (
+                "env -- cargo test -- --chdir=sub",
+                "cargo test -- --chdir=sub",
+            ),
+            ("env cargo test -- -Csub", "cargo test -- -Csub"),
+            ("env cargo test -- '$OPTIONS*'", "cargo test -- '$OPTIONS*'"),
+            (
+                "env rustc -C opt-level=2 lib.rs",
+                "rustc -C opt-level=2 lib.rs",
+            ),
+            ("env make -C sub", "make -C sub"),
+        ] {
+            assert_eq!(normalize_command(cmd), normalized, "{cmd}");
+            assert!(classify_command(cmd).is_compilation, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn env_context_refusal_reaches_wrapped_and_compound_classification() {
+        let _guard = test_guard!();
+        for cmd in [
+            "cd /repo && env --chdir=sub cargo test",
+            "sh -c 'env --chdir=sub cargo test'",
+            "env --chdir=sub cargo test | head",
+        ] {
+            let basic = classify_command(cmd);
+            assert!(!basic.is_compilation, "{cmd}");
+            assert_eq!(
+                classify_command_detailed(cmd).classification,
+                basic,
+                "{cmd}"
+            );
+        }
+        let safe = classify_command("cd /repo/sub && cargo test");
+        assert!(safe.is_compilation);
+        assert_eq!(safe.command_prefix.as_deref(), Some("cd /repo/sub && "));
+        assert_eq!(safe.extracted_command.as_deref(), Some("cargo test"));
+    }
+
+    #[test]
     fn test_env_var_whitespace() {
         let _guard = test_guard!();
 
@@ -7404,14 +8540,29 @@ mod regression_classification {
         let result = classify_command("cd /repo && cargo build");
         assert_eq!(result.command_prefix.as_deref(), Some("cd /repo && "));
 
-        // A build-looking segment that must stay local is left verbatim ...
+        // Implicit Go builds enter package-aware output discovery on Unix.
         let result = classify_command("go build ./cmd && cargo test");
         assert!(result.is_compilation);
-        assert_eq!(result.command_prefix.as_deref(), Some("go build ./cmd && "));
+        assert_eq!(
+            result.command_prefix.as_deref(),
+            Some(if cfg!(unix) {
+                "rch exec -- go build ./cmd && "
+            } else {
+                "go build ./cmd && "
+            })
+        );
+
+        // A build-looking segment that must stay local is left verbatim ...
+        let result = classify_command("go build -buildmode=plugin ./cmd && cargo test");
+        assert!(result.is_compilation);
+        assert_eq!(
+            result.command_prefix.as_deref(),
+            Some("go build -buildmode=plugin ./cmd && ")
+        );
         // ... and reported, so the hook can announce it instead of staying silent.
         assert_eq!(
-            compound_local_compilation_segments("go build ./cmd && cargo test"),
-            vec!["go build ./cmd".to_string()]
+            compound_local_compilation_segments("go build -buildmode=plugin ./cmd && cargo test"),
+            vec!["go build -buildmode=plugin ./cmd".to_string()]
         );
         assert!(
             compound_local_compilation_segments("cargo build --release && cargo test").is_empty()
@@ -7780,12 +8931,20 @@ mod regression_classification {
                 reason_contains: "go build command",
                 min_confidence: 0.9,
             },
-            // Implicit output names require package-aware output planning.
+            // Implicit Go outputs enter compiler-authoritative package discovery.
+            #[cfg(unix)]
             Case {
                 cmd: "go build ./cmd/app",
+                expect_compilation: true,
+                expected_kind: Some(CompilationKind::GoBuild),
+                reason_contains: "go build command",
+                min_confidence: 0.9,
+            },
+            Case {
+                cmd: "go build -buildmode=plugin ./cmd/app",
                 expect_compilation: false,
                 expected_kind: None,
-                reason_contains: "requires a supported explicit -o file",
+                reason_contains: "unsupported arguments or output mode",
                 min_confidence: 0.0,
             },
             Case {
@@ -8280,7 +9439,13 @@ mod tests_go_and_typescript {
     fn go_commands_clear_the_confidence_threshold() {
         // Default confidence_threshold is 0.85; anything at or below it is never
         // intercepted, which would silently keep these local.
-        for cmd in ["go build -o app .", "go test ./...", "go vet ./..."] {
+        for cmd in [
+            "go build -o app .",
+            "go build",
+            "go build main.go",
+            "go test ./...",
+            "go vet ./...",
+        ] {
             if !cfg!(unix) && cmd.starts_with("go build") {
                 continue;
             }
@@ -8301,13 +9466,12 @@ mod tests_go_and_typescript {
         assert!(!CompilationKind::GoVet.is_test_command());
     }
 
-    // --- Go: forms that MUST stay local (would otherwise lose artifacts) ---
-
     #[test]
     fn go_build_explicit_outputs_share_one_literal_contract() {
         for (command, path, option_index) in [
             ("go build -o bin/app ./cmd/app", "bin/app", 2),
             ("go build -o=bin/app ./cmd/app", "bin/app", 2),
+            ("go build -o='bin/my app' ./cmd/app", "bin/my app", 2),
             ("go build '-o=bin/app' main.go", "bin/app", 2),
             (
                 "go build -trimpath -p=2 -o './products/app [dev]*?' .",
@@ -8324,6 +9488,11 @@ mod tests_go_and_typescript {
             assert_eq!(selection.path, path, "{command}");
             assert_eq!(selection.option_index, option_index, "{command}");
             assert_eq!(
+                go_build_invocation(command).unwrap().output,
+                Some(selection),
+                "{command}"
+            );
+            assert_eq!(
                 kind_of(command),
                 cfg!(unix).then_some(CompilationKind::GoBuild),
                 "{command}"
@@ -8332,17 +9501,302 @@ mod tests_go_and_typescript {
     }
 
     #[test]
-    fn go_build_implicit_ambiguous_and_extra_outputs_stay_local() {
+    fn go_build_implicit_candidates_preserve_package_selection_arguments() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            ("go build", &[], &[]),
+            ("go build .", &[], &["."]),
+            ("go build ./...", &[], &["./..."]),
+            ("go build main.go", &[], &["main.go"]),
+            ("go build helper.go main.go", &[], &["helper.go", "main.go"]),
+            (
+                "go build ./cmd/app ./cmd/app",
+                &[],
+                &["./cmd/app", "./cmd/app"],
+            ),
+            ("go build './cmd/my tool'", &[], &["./cmd/my tool"]),
+            (
+                "env GOFLAGS= go build -tags 'debug e2e' -mod readonly -trimpath -ldflags '-s -X main.version=v2' ./cmd/app",
+                &[
+                    "-tags",
+                    "debug e2e",
+                    "-mod",
+                    "readonly",
+                    "-trimpath",
+                    "-ldflags",
+                    "-s -X main.version=v2",
+                ],
+                &["./cmd/app"],
+            ),
+            (
+                "go build -buildmode=pie -compiler gc -p=2 -race=false .",
+                &["-buildmode=pie", "-compiler", "gc", "-p=2", "-race=false"],
+                &["."],
+            ),
+            ("go build -tags -o app .", &["-tags", "-o"], &["app", "."]),
+        ];
+        for &(command, flags, packages) in cases {
+            let invocation = go_build_invocation(command).unwrap_or_else(|| panic!("{command}"));
+            assert_eq!(invocation.output, None, "{command}");
+            assert_eq!(invocation.build_flags, flags, "{command}");
+            assert_eq!(invocation.packages, packages, "{command}");
+            // Candidate classification does not invent a static output. The
+            // execution preflight must still prove exactly one main package.
+            assert!(go_build_output(command).is_none(), "{command}");
+            assert_eq!(
+                kind_of(command),
+                cfg!(unix).then_some(CompilationKind::GoBuild),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_build_invocation_removes_only_the_actual_output_option() {
+        let invocation = go_build_invocation(
+            "go build -tags -o -o bin/app -trimpath -ldflags '-X main.version=-o' .",
+        )
+        .unwrap();
+        assert_eq!(
+            invocation.output,
+            Some(GoBuildOutput {
+                path: "bin/app".to_owned(),
+                option_index: 4,
+            })
+        );
+        assert_eq!(
+            invocation.build_flags,
+            ["-tags", "-o", "-trimpath", "-ldflags", "-X main.version=-o"]
+        );
+        assert_eq!(invocation.packages, ["."]);
+
+        let invocation =
+            go_build_invocation("go build -o=bin/app -tags=release -p 2 main.go").unwrap();
+        assert_eq!(invocation.build_flags, ["-tags=release", "-p", "2"]);
+        assert_eq!(invocation.packages, ["main.go"]);
+        assert_eq!(invocation.output.unwrap().option_index, 2);
+    }
+
+    #[test]
+    fn go_compile_only_tests_have_one_explicit_output() {
+        for (command, path, option_index) in [
+            ("go test -c -o app.test", "app.test", 3),
+            ("go test -c=true -o=bin/app.test ./pkg", "bin/app.test", 3),
+            ("go test '-c=true' '-o=app test' ./pkg", "app test", 3),
+            ("go test ./pkg -c -o app.test", "app.test", 4),
+            ("go test -o app.test ./pkg -c=true", "app.test", 2),
+            (
+                "go test -c -trimpath -p=2 -o './products/test [dev]*?' .",
+                "./products/test [dev]*?",
+                5,
+            ),
+            (
+                "env GOFLAGS= go test -c -ldflags '-s -w' -o app.test .",
+                "app.test",
+                5,
+            ),
+            ("go test -c -o app.test main.go main_test.go", "app.test", 3),
+        ] {
+            let invocation = go_test_invocation(command).unwrap_or_else(|| panic!("{command}"));
+            let output = invocation.output.unwrap();
+            assert_eq!(output.path, path, "{command}");
+            assert_eq!(output.option_index, option_index, "{command}");
+            assert_eq!(
+                kind_of(command),
+                cfg!(unix).then_some(CompilationKind::GoTest),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_compile_only_tests_can_discover_their_default_executable() {
         for command in [
-            "go build",
-            "go build .",
-            "go build ./...",
-            "go build main.go",
+            "go test -c",
+            "go test -c ./pkg",
+            "go test -c=true ./pkg",
+            "go test '-c=true' ./pkg",
+            "go test ./pkg -c -trimpath",
+            "go test -c -tags=e2e ./pkg",
+            "go test -c value.go value_test.go",
+            "env GOFLAGS= go test -c -ldflags '-s -w' ./...",
+        ] {
+            let invocation = go_test_invocation(command).unwrap_or_else(|| panic!("{command}"));
+            assert!(invocation.output.is_none(), "{command}");
+            assert_eq!(
+                kind_of(command),
+                cfg!(unix).then_some(CompilationKind::GoTest),
+                "{command}"
+            );
+        }
+        // A flag-looking build-option value is not an explicit output. The
+        // real -c still authorizes discovery, which must validate the packages.
+        let invocation = go_test_invocation("go test -tags -o -c ./pkg").unwrap();
+        assert!(invocation.output.is_none());
+        assert_eq!(invocation.build_flags, ["-tags", "-o"]);
+        assert_eq!(invocation.packages, ["./pkg"]);
+    }
+
+    #[test]
+    fn go_test_discovery_preserves_build_flags_and_contiguous_packages() {
+        let invocation = go_test_invocation(
+            "go test -tags 'debug e2e' -c ./pkg/first ./pkg/second -trimpath -o bin/tests -p=2 -ldflags '-s -X main.version=v2'",
+        )
+        .unwrap();
+        assert_eq!(invocation.output.as_ref().unwrap().path, "bin/tests");
+        assert_eq!(invocation.output.as_ref().unwrap().option_index, 8);
+        assert_eq!(
+            invocation.build_flags,
+            [
+                "-tags",
+                "debug e2e",
+                "-trimpath",
+                "-p=2",
+                "-ldflags",
+                "-s -X main.version=v2",
+            ]
+        );
+        assert_eq!(invocation.packages, ["./pkg/first", "./pkg/second"]);
+
+        let invocation = go_test_invocation(
+            "go test -c -buildmode=pie -compiler gc -race=false -mod readonly -cover -coverpkg ./pkg -covermode atomic -o=test.bin",
+        )
+        .unwrap();
+        assert_eq!(
+            invocation.build_flags,
+            [
+                "-buildmode=pie",
+                "-compiler",
+                "gc",
+                "-race=false",
+                "-mod",
+                "readonly",
+                "-cover",
+                "-coverpkg",
+                "./pkg",
+                "-covermode",
+                "atomic",
+            ]
+        );
+        assert!(invocation.packages.is_empty());
+
+        // A positional word after flags following the package list is a test
+        // argument, not another package; discovery cannot silently change it.
+        assert!(go_test_invocation("go test -c -o app.test ./one -race ./two").is_none());
+    }
+
+    #[test]
+    fn go_test_flag_values_cannot_authorize_compile_only_output() {
+        for command in [
+            "go test -tags -c -o app.test ./pkg",
+            "go test -ldflags '-X main.version=-c' -o app.test ./pkg",
+            "go test -run -c -o app.test ./pkg",
+            "go test -c -run -o app.test ./pkg",
+            "go test -c -o app.test -args -c",
+            "go test -c -o app.test -- -c",
+        ] {
+            assert!(go_test_invocation(command).is_none(), "{command}");
+            assert_eq!(kind_of(command), None, "{command}");
+        }
+        let invocation = go_test_invocation("go test -tags -o -c -o app.test ./pkg").unwrap();
+        assert_eq!(invocation.output.as_ref().unwrap().option_index, 5);
+        assert_eq!(invocation.output.as_ref().unwrap().path, "app.test");
+        assert_eq!(invocation.build_flags, ["-tags", "-o"]);
+        assert_eq!(invocation.packages, ["./pkg"]);
+    }
+
+    #[test]
+    fn go_compile_only_tests_decline_other_output_or_execution_contracts() {
+        for command in [
+            "go test -o app.test",
+            "go test -c=false -o app.test",
+            "go test -c=true -c=false -o app.test",
+            "go test -c -c -o app.test",
+            "go test -c=1 -o app.test",
+            "go test -c -o",
+            "go test -c -o=",
+            "go test -c -o ''",
+            "go test -c -o /tmp/app.test",
+            "go test -c -o ../app.test",
+            "go test -c -o bin/../app.test",
+            "go test -c -o .",
+            "go test -c -o bin/",
+            "go test -c -o bin/.",
+            "go test -c -o -",
+            "go test -c -o one -o two",
+            "go test -c -n -o app.test",
+            "go test -c -work -o app.test",
+            "go test -c -buildmode=c-archive -o app.test",
+            "go test -c -buildmode=c-shared -o app.test",
+            "go test -c -buildmode=plugin -o app.test",
+            "go test -c -compiler gccgo -o app.test",
+            "go test -c -toolexec wrapper -o app.test",
+            "go test -c -overlay overlay.json -o app.test",
+            "go test -c -modfile other.mod -o app.test",
+            "go test -c -mod=mod -o app.test",
+            "go test -c -gcflags '-cpuprofile=compiler.out' -o app.test",
+            "go test -c -asmflags '-debug' -o app.test",
+            "go test -c -ldflags '-tmpdir=products' -o app.test",
+            "go test -c -tags= -o app.test",
+            "go test -c -o $OUTPUT ./pkg",
+            "go test -c -o app* ./pkg",
+            "go test -c -o app.test *.go",
+            "go test -c -o app.test ./pkg/{first,second}",
+            "go test -c -o 'app\nnext' ./pkg",
+            "go test -c -o app.test 'unterminated",
+        ] {
+            assert!(go_test_invocation(command).is_none(), "{command}");
+            assert_eq!(kind_of(command), None, "{command}");
+        }
+        for flag in [
+            "-exec=sudo",
+            "-coverprofile=coverage.out",
+            "-cpuprofile=cpu.out",
+            "-memprofile=mem.out",
+            "-blockprofile=block.out",
+            "-mutexprofile=mutex.out",
+            "-trace=trace.out",
+            "-outputdir=profiles",
+            "-fuzz=FuzzParser",
+            "-test.fuzzcachedir=corpus",
+            "-test.gocoverdir=coverage",
+            "-test.testlogfile=test.log",
+            "-artifacts",
+            "-args",
+            "-run=TestParser",
+            "-unknown",
+        ] {
+            let command = format!("go test -c -o app.test ./pkg {flag}");
+            assert!(go_test_invocation(&command).is_none(), "{command}");
+            assert_eq!(kind_of(&command), None, "{command}");
+        }
+        for command in [
+            "go test -c -o app.test ./pkg; touch marker",
+            "go test -c -o app.test ./pkg > output.log",
+            "go test -c -o app.test ./pkg && echo complete",
+        ] {
+            assert!(go_test_invocation(command).is_none(), "{command}");
+        }
+        assert!(go_test_invocation(&format!("go test -c -o {}", "x".repeat(65_536))).is_none());
+        assert!(
+            go_test_invocation(&format!(
+                "go test -c -o app.test {}",
+                "main.go ".repeat(4093)
+            ))
+            .is_none()
+        );
+    }
+
+    // --- Go: forms that MUST stay local (would otherwise lose artifacts) ---
+
+    #[test]
+    fn go_build_ambiguous_and_extra_outputs_stay_local() {
+        for command in [
             "go build -o",
             "go build -o /tmp/app .",
             "go build -o ../app .",
             "go build -o . .",
             "go build -o bin/ .",
+            "go build -o bin/. .",
             "go build -o - .",
             "go build -o one -o two .",
             "go build -n -o app .",
@@ -8354,7 +9808,6 @@ mod tests_go_and_typescript {
             "go build -o $OUTPUT .",
             "go build -o app* .",
             "go build . -o app",
-            "go build -tags -o app .",
             "go build -overlay overlay.json -o app .",
             "go build -mod=mod -o app .",
             "go build -ldflags '-cpuprofile=cpu.out' -o app .",
@@ -8362,25 +9815,169 @@ mod tests_go_and_typescript {
             "go build -gcflags '-cpuprofile=cpu.out' -o app .",
             "go build -asmflags '-debug' -o app .",
         ] {
+            assert!(go_build_invocation(command).is_none(), "{command}");
             assert!(go_build_output(command).is_none(), "{command}");
             assert_eq!(kind_of(command), None, "{command}");
         }
-        assert!(go_build_output(&format!("go build -o {} .", "x".repeat(65_536))).is_none());
-        assert!(go_build_output("go build -o 'app\nnext' .").is_none());
+    }
+
+    #[test]
+    fn go_build_implicit_discovery_does_not_broaden_flag_or_shell_semantics() {
+        for command in [
+            "go build -n .",
+            "go build -n=false .",
+            "go build -work .",
+            "go build -buildmode=c-shared .",
+            "go build -buildmode=c-archive .",
+            "go build -buildmode=plugin .",
+            "go build -buildmode=archive .",
+            "go build -buildmode=shared .",
+            "go build -compiler gccgo .",
+            "go build -toolexec wrapper .",
+            "go build -overlay overlay.json .",
+            "go build -mod=mod .",
+            "go build -modfile other.mod .",
+            "go build -ldflags '-cpuprofile=cpu.out' .",
+            "go build -gcflags '-cpuprofile=cpu.out' .",
+            "go build -asmflags '-debug' .",
+            "go build -tags",
+            "go build -tags= .",
+            "go build . -tags e2e",
+            "go build main.go -race",
+            "go build -- .",
+            "go build $PACKAGE",
+            "go build *.go",
+            "go build ./cmd/{first,second}",
+            "go build ./cmd/app; touch marker",
+            "go build ./cmd/app > output.log",
+            "go build 'main\nnext.go'",
+            "go build -o 'app\nnext' .",
+        ] {
+            assert!(go_build_invocation(command).is_none(), "{command}");
+        }
+        assert!(go_build_invocation(&format!("go build -o {} .", "x".repeat(65_536))).is_none());
+        assert!(go_build_invocation(&format!("go build {}", "main.go ".repeat(4095))).is_none());
+    }
+
+    #[test]
+    fn go_coverage_tests_plan_one_report_and_preserve_argument_values() {
+        for command in [
+            "go test -coverprofile=coverage.out ./...",
+            "go test -coverprofile='target/coverage [part]*.out' ./...",
+            "go test -coverprofile 'reports/coverage file.out' -race -count=1 ./...",
+            "go test ./pkg ./other -coverprofile coverage.out -run TestSelected",
+            "go test -coverprofile coverage.out -run '-cpuprofile=not-an-output' ./pkg",
+            "env GOFLAGS= go test -coverprofile coverage.out",
+        ] {
+            let invocation = go_coverage_invocation(command).expect(command);
+            assert!(!invocation.output.path.is_empty());
+            assert_eq!(
+                kind_of(command),
+                cfg!(unix).then_some(CompilationKind::GoTest),
+                "{command}"
+            );
+            assert!(
+                go_test_invocation(command).is_none(),
+                "coverage must run tests"
+            );
+        }
+        let invocation = go_coverage_invocation(
+            "go test -tags -run ./first ./second -coverprofile=coverage.out -count 2",
+        )
+        .unwrap();
+        assert_eq!(invocation.packages, ["./first", "./second"]);
+        assert_eq!(invocation.test_flags, ["-tags", "-run", "-count", "2"]);
+        assert_eq!(invocation.output.path, "coverage.out");
+        for command in [
+            "go test -coverprofile=coverage.out -c",
+            "go test -coverprofile=coverage.out -o test.bin",
+            "go test -coverprofile=coverage.out -coverprofile second.out",
+            "go test -coverprofile ../coverage.out",
+            "go test -coverprofile /tmp/coverage.out",
+            "go test -coverprofile reports/../coverage.out",
+            "go test -coverprofile reports/",
+            "go test -coverprofile ''",
+            "go test -coverprofile",
+            "go test -coverprofile=coverage.out -outputdir reports",
+            "go test -coverprofile=coverage.out -cpuprofile=cpu.out",
+            "go test -coverprofile=coverage.out -exec wrapper",
+            "go test -coverprofile=coverage.out -fuzz FuzzInput",
+            "go test -coverprofile=coverage.out ./first -run TestOne ./second",
+            "go test -coverprofile=coverage.out -args -custom",
+            "go test -coverprofile=$OUTPUT",
+            "go test -coverprofile=\"reports/$OUTPUT\" ./...",
+            "go test -coverprofile=reports/*.out ./...",
+            "go test -coverprofile='reports/'*.out ./...",
+            "go test -coverprofile=coverage.out *.go",
+            "go test -coverprofile=coverage.out < diagnostics",
+        ] {
+            assert!(go_coverage_invocation(command).is_none(), "{command}");
+            assert_eq!(kind_of(command), None, "{command}");
+        }
+        assert!(go_coverage_invocation("go test -run -coverprofile ./pkg").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_coverage_redirects_are_consumed_by_the_caller_shell() {
+        let command = "go test -coverprofile=coverage.out > diagnostics";
+        // The exact-output planner accepts argv, not shell structure. The hook
+        // nevertheless supports an output redirect by leaving it outside the
+        // `rch exec` argv, where the caller's shell applies it to the stream.
+        assert!(go_coverage_invocation(command).is_none());
+        let classification = classify_command(command);
+        assert_eq!(classification.kind, Some(CompilationKind::GoTest));
+        assert_eq!(classification.command_prefix.as_deref(), Some(""));
+        assert_eq!(classification.extracted_command.as_deref(), Some(command));
+        assert_eq!(
+            classify_command_detailed(command).classification,
+            classification
+        );
+        let rewritten = format!(
+            "{}rch exec -- {}",
+            classification.command_prefix.as_deref().unwrap(),
+            classification.extracted_command.as_deref().unwrap()
+        );
+
+        // Observe the real shell boundary rather than treating `>` as a Go
+        // argument. This function records argv only; compiler/report behavior
+        // is covered separately by the generated-execution tests.
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "rch() {{ printf '%s\\000' \"$@\" > argv; printf 'test diagnostics\\n'; }}\n{rewritten}"
+            ))
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            std::fs::read(directory.path().join("diagnostics")).unwrap(),
+            b"test diagnostics\n"
+        );
+        let argv = std::fs::read(directory.path().join("argv")).unwrap();
+        assert_eq!(argv, b"exec\0--\0go\0test\0-coverprofile=coverage.out\0");
+        let inner = shell_words::join(
+            std::str::from_utf8(&argv)
+                .unwrap()
+                .split_terminator('\0')
+                .skip(2),
+        );
+        let invocation = go_coverage_invocation(&inner).unwrap();
+        assert_eq!(invocation.output.path, "coverage.out");
     }
 
     #[test]
     fn go_test_binary_profile_and_exec_outputs_stay_local() {
         for command in [
-            "go test -c ./pkg",
-            "go test -c=true ./pkg",
-            "go test '-c=true' ./pkg",
             "go test -exec sudo ./pkg",
             "go test '-exec=sudo' ./pkg",
             "go test -o test.bin ./pkg",
             "go test -o=test.bin ./pkg",
             "go test '-o=test binary' ./pkg",
-            "go test -coverprofile=coverage.out ./pkg",
             "go test -cpuprofile cpu.out ./pkg",
             "go test -memprofile=mem.out ./pkg",
             "go test -blockprofile=block.out ./pkg",
@@ -8551,12 +10148,107 @@ mod tests_go_and_typescript {
         assert_eq!(kind_of("tsc"), None);
         assert_eq!(kind_of("tsc -p tsconfig.json"), None);
         assert_eq!(kind_of("npx tsc --outDir dist"), None);
+        for command in [
+            "tsc --noEmit false",
+            "npx tsc --noEmit true --noEmit false",
+            "tsc --NOEMIT FALSE",
+            "tsc --noEmit --incremental",
+            "tsc --noEmit --incremental true",
+            "tsc --noEmit --composite true",
+            "tsc --noEmit --build",
+            "tsc --noEmit -b",
+            "tsc --noEmit --init",
+            "tsc --noEmit --generateCpuProfile profile.cpuprofile",
+            "tsc --noEmit --generateTrace trace",
+            "tsc --noEmit @response.args",
+            "tsc --project --noEmit --incremental false",
+            "tsc --outDir --noEmit --incremental false input.ts",
+        ] {
+            assert_eq!(kind_of(command), None, "{command}");
+        }
     }
 
     #[test]
     fn tsc_watch_is_not_intercepted() {
         assert_eq!(kind_of("tsc --noEmit --watch"), None);
         assert_eq!(kind_of("tsc --noEmit -w"), None);
+        assert_eq!(kind_of("tsc --noEmit --WATCH"), None);
+        assert_eq!(kind_of("tsc --noEmit -W"), None);
+        assert_eq!(
+            kind_of("tsc --noEmit --watchFile dynamicPriorityPolling"),
+            None
+        );
+    }
+
+    #[test]
+    fn tsc_invocation_preserves_literal_arguments_and_requires_no_buildinfo() {
+        assert_eq!(
+            tsc_invocation(
+                "tsc --noEmit --incremental false --composite false --project 'config with spaces.json' --pretty false"
+            ),
+            Some(Vec::from(
+                [
+                    "--noEmit",
+                    "--incremental",
+                    "false",
+                    "--composite",
+                    "false",
+                    "--project",
+                    "config with spaces.json",
+                    "--pretty",
+                    "false",
+                ]
+                .map(str::to_owned)
+            ))
+        );
+        assert_eq!(
+            tsc_invocation(
+                "'tsc' '--NOEMIT' '--incremental' 'false' '--composite' 'false' 'literal $value; file.ts'"
+            ),
+            Some(Vec::from(
+                [
+                    "--NOEMIT",
+                    "--incremental",
+                    "false",
+                    "--composite",
+                    "false",
+                    "literal $value; file.ts"
+                ]
+                .map(str::to_owned)
+            ))
+        );
+        for command in [
+            "tsc --noEmit",
+            "tsc --noEmit --incremental false",
+            "tsc --noEmit --composite false",
+            "npx tsc --noEmit --incremental false --composite false",
+            "env tsc --noEmit --incremental false --composite false",
+            "env -i tsc --noEmit --incremental false --composite false",
+            "NODE_OPTIONS= tsc --noEmit --incremental false --composite false",
+            "PATH=/caller/bin tsc --noEmit --incremental false --composite false",
+            "nice tsc --noEmit --incremental false --composite false",
+            "./tsc --noEmit --incremental false --composite false",
+            "tsc --noEmit --incremental true --incremental false --composite false",
+            "tsc --noEmit false --incremental false --composite false",
+            "tsc --noEmit --incremental false --composite true",
+            "tsc --noEmit --incremental false --composite true --composite false",
+            "tsc --noEmit --incremental false --composite false --project $CONFIG",
+            "tsc --noEmit --incremental false --composite false && echo completed",
+            "tsc --noEmit --incremental false --composite false; echo completed",
+            "tsc --noEmit --incremental false --composite false @response.args",
+            "tsc --noEmit --incremental false --composite false --future-output-mode file",
+        ] {
+            assert!(tsc_invocation(command).is_none(), "{command}");
+        }
+        let maximum = format!(
+            "tsc --noEmit --incremental false --composite false {}",
+            std::iter::repeat_n("input.ts", 251)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert_eq!(tsc_invocation(&maximum).unwrap().len(), 256);
+        let too_many = format!("{maximum} input.ts");
+        assert!(tsc_invocation(&too_many).is_none());
     }
 
     #[test]

@@ -162,9 +162,10 @@ pub fn capture_stdout(stdout: &str) -> BuildScriptCapture {
 /// Call only after binding this record to the plan's generated-input tree, and
 /// pass the SAME record to `live_dependency_key`. The record is input evidence,
 /// not an instruction to overwrite the request: every declared value must
-/// already be present in Cargo's request. Undeclared ambient variables remain
-/// absent, and descriptor authority and loader injection are never promoted.
-/// Both execution and the environment key receive the same additional values.
+/// already be present in Cargo's request. The live environment preserves and
+/// keys undeclared ambient values too; this binder validates declared values
+/// against captured evidence. Descriptor authority and loader injection are
+/// never promoted. Both execution and the key receive any additional values.
 /// Validation finishes before either environment is modified.
 ///
 /// # Errors
@@ -202,6 +203,7 @@ pub fn bind_rustc_environment(
         }
     }
     let mut additions = BTreeMap::new();
+    let mut promoted = Vec::new();
     for line in text.lines() {
         let Some(Directive::Rustc { kind, value }) = parse_line(line.trim()) else {
             continue;
@@ -247,6 +249,21 @@ pub fn bind_rustc_environment(
             continue;
         }
         if plan.execution_env.iter().any(|(key, _)| key == name) {
+            // Cargo presented this export with exactly this value (checked
+            // above). An ambient name is unkeyed until something names it;
+            // the build script just did, so its value keys the action.
+            // Controls (jobserver, wrapper, shell bookkeeping) stay refused.
+            if matches!(
+                crate::live_dependency::env_role(name),
+                crate::live_dependency::EnvRole::Ambient
+            ) && plan
+                .execution_env
+                .iter()
+                .any(|(key, bound)| key == name && bound == value)
+            {
+                promoted.push((name.to_owned(), value.to_owned()));
+                continue;
+            }
             return Err(LiveRefusal::RefusedEnv(name.to_owned()));
         }
         if additions
@@ -264,6 +281,11 @@ pub fn bind_rustc_environment(
     for (name, value) in additions {
         plan.keyed_env.push((name.clone(), value.clone()));
         plan.execution_env.push((name, value));
+    }
+    for binding in promoted {
+        if !plan.keyed_env.contains(&binding) {
+            plan.keyed_env.push(binding);
+        }
     }
     plan.keyed_env.sort();
     plan.execution_env.sort();
@@ -360,7 +382,8 @@ mod environment_binding_tests {
     };
     use crate::typed_digest::compute;
     use rabs_protocol::input_evidence::{
-        ActionInputManifest, INPUT_EVIDENCE_SCHEMA_VERSION, InputFileType, PositiveInput,
+        ActionInputManifest, DirectoryEnumeration, INPUT_EVIDENCE_SCHEMA_VERSION, InputFileType,
+        PositiveInput,
     };
     use rabs_protocol::raw_bytes::RawBytes;
     use rabs_protocol::result_identity::ObjectId;
@@ -422,13 +445,20 @@ mod environment_binding_tests {
                 executable: false,
                 symlink_resolution: Vec::new(),
             }],
+            // Even an empty generated tree has a captured root directory.
+            // These environment tests retain the same complete-tree evidence
+            // required by production generated-input keying.
+            directory_enumerations: vec![DirectoryEnumeration {
+                virtual_path: RawBytes::new(plan.generated_virtual_root().into_bytes()),
+                entries: Vec::new(),
+            }],
             ..ActionInputManifest::default()
         };
         live_dependency_key(plan, &toolchain, &[], &[], Some(record), &inputs)
     }
 
     #[test]
-    fn declared_values_reach_execution_and_keys_but_ambient_values_stay_absent() {
+    fn declared_and_ambient_values_reach_execution_and_keys() {
         let record = b"cargo:rustc-env=BUILD_LABEL=left side=right\ncargo::rustc-env=EMPTY=\n";
         let (mut plan, env) = fixture(&[
             ("BUILD_LABEL", "left side=right"),
@@ -436,8 +466,8 @@ mod environment_binding_tests {
             ("UNDECLARED", "private"),
         ]);
         assert!(
-            key(&plan, record).is_err(),
-            "baseline refuses a scrubbed rustc-env"
+            key(&plan, record).is_ok(),
+            "the complete environment already keys custom rustc-env values"
         );
         bind_rustc_environment(&mut plan, Some(record), &env).unwrap();
         for pair in [
@@ -447,7 +477,14 @@ mod environment_binding_tests {
             assert!(plan.execution_env.contains(&pair));
             assert!(plan.keyed_env.contains(&pair));
         }
-        assert!(!plan.execution_env.iter().any(|(n, _)| n == "UNDECLARED"));
+        assert!(
+            plan.execution_env
+                .contains(&("UNDECLARED".into(), "private".into()))
+        );
+        assert!(
+            plan.keyed_env
+                .contains(&("UNDECLARED".into(), "private".into()))
+        );
         assert!(!plan.keyed_env.iter().any(|(n, _)| n == "CARGO_MAKEFLAGS"));
         assert!(
             plan.execution_env
@@ -462,6 +499,39 @@ mod environment_binding_tests {
         let again = plan.clone();
         bind_rustc_environment(&mut plan, Some(record), &env).unwrap();
         assert_eq!(plan, again, "idempotent binding cannot duplicate a name");
+    }
+
+    #[test]
+    fn narrowed_plans_key_build_script_exports_but_not_undeclared_ambient_values() {
+        let record = b"cargo:rustc-env=BUILD_LABEL=left side=right\n";
+        let narrowed = |label: &str, undeclared: &str| {
+            let (mut plan, env) = fixture(&[("BUILD_LABEL", label), ("UNDECLARED", undeclared)]);
+            plan.narrow_to_source_env_reads(&[]);
+            assert!(!plan.keyed_env.iter().any(|(n, _)| n == "BUILD_LABEL"));
+            bind_rustc_environment(&mut plan, Some(record), &env).unwrap();
+            plan
+        };
+        let plan = narrowed("left side=right", "private");
+        assert!(
+            plan.keyed_env
+                .contains(&("BUILD_LABEL".into(), "left side=right".into()))
+        );
+        assert!(!plan.keyed_env.iter().any(|(n, _)| n == "UNDECLARED"));
+        assert!(
+            plan.execution_env
+                .contains(&("UNDECLARED".into(), "private".into()))
+        );
+        assert_eq!(
+            key(&plan, record).unwrap().action_key,
+            key(&narrowed("left side=right", "other"), record)
+                .unwrap()
+                .action_key,
+            "an ambient value the build script did not export does not split keys"
+        );
+        // Cargo presenting a different value than the record is refused.
+        let (mut stale, env) = fixture(&[("BUILD_LABEL", "other")]);
+        stale.narrow_to_source_env_reads(&[]);
+        assert!(bind_rustc_environment(&mut stale, Some(record), &env).is_err());
     }
 
     #[test]

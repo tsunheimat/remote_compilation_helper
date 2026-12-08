@@ -7,38 +7,47 @@
 use crate::DaemonContext;
 use crate::alerts::AlertInfo;
 use crate::events::EventBus;
-use crate::history::{BuildHistory, QueueSelectionContract, QueuedWaiterClaim};
+use crate::history::{
+    ActiveBuildAdmission, BuildHistory, QueueSelectionContract, QueuedWaiterClaim,
+};
 use crate::metrics;
 use crate::metrics::budget::{self, BudgetStatusResponse};
 use crate::reload;
-use crate::telemetry::collect_telemetry_from_worker;
+use crate::restart_admission::{MaintenanceFence, MaintenancePeer, RestartAdmissionState};
+use crate::telemetry::{collect_telemetry_from_worker, publish_collected_telemetry};
 use crate::workers::{
     WorkerCapabilitiesResponse, get_workers_capabilities, handle_worker_disable,
     handle_worker_drain, handle_worker_enable,
 };
 use anyhow::{Context, Result, anyhow};
 use chrono::{Duration as ChronoDuration, Utc};
-use rch_common::job_identity::{
-    DurableJobLease, LOCAL_WRAPPER_ID_PREFIX, default_job_lease_directory,
+use rch_common::RestartAdmissionResponse;
+use rch_common::job_identity::journal::{
+    JobJournalGate, JobLeaseDirectory, lease_bytes_fully_modeled, lease_reap_candidate,
 };
-use rch_common::process_identity::{OwnerPresence, owner_presence};
+use rch_common::job_identity::{DurableJobLease, LOCAL_WRAPPER_ID_PREFIX};
+use rch_common::process_identity::{OwnerPresence, ProcessIdentity, owner_presence};
 use rch_common::{
     ApiError, BuildHeartbeatRequest, BuildRecord, BuildStats, BypassRecord, BypassRecordStore,
-    CircuitBreakerConfig, CircuitState, CommandPriority, ErrorCode, ReleaseRequest,
-    RequiredRuntime, SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats, SelectedWorker,
-    SelectionReason, SelectionRequest, SelectionResponse, WorkerId, WorkerStatus,
-    default_bypass_record_path,
+    CircuitState, CommandPriority, ErrorCode, ReleaseRequest, RequiredRuntime,
+    SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats, SelectedWorker, SelectionReason,
+    SelectionRequest, SelectionResponse, WorkerId, WorkerStatus, default_bypass_record_path,
 };
 use rch_telemetry::protocol::{TelemetrySource, TestRunRecord, TestRunStats, WorkerTelemetry};
 use rch_telemetry::speedscore::SpeedScore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+#[path = "ssh_transport_lease.rs"]
+mod ssh_transport_lease;
 
 // ============================================================================
 // Helper Functions
@@ -105,6 +114,14 @@ fn format_wait_time(secs: u64) -> String {
 /// Parsed API request variants.
 #[derive(Debug)]
 enum ApiRequest {
+    /// Read-only placement observation for `rch admit`; reserves nothing.
+    AdmissionPreview(rch_common::admission_preview::PreviewRequest),
+    /// Inspect or explicitly forget estimation evidence, never live reservations.
+    Footprints {
+        project: String,
+        command: Option<String>,
+        forget: bool,
+    },
     SelectWorker {
         request: SelectionRequest,
         toolchain_environment: Option<std::collections::BTreeMap<String, String>>,
@@ -112,16 +129,16 @@ enum ApiRequest {
         local_wrapper_id: Option<String>,
         /// If true and all workers are busy, enqueue and wait for a worker.
         wait_for_worker: bool,
-        /// Optional client-provided max queue wait timeout (seconds).
-        /// Effective wait timeout is min(daemon queue timeout, client timeout).
-        wait_timeout_secs: Option<u64>,
+        /// Requested queue duration and whether a compile explicitly opted in
+        /// to a longer batch wait.
+        queue_wait: QueueWait,
         /// Report which worker would be chosen without reserving slots or
         /// opening a durable build (`rch diagnose`).
         dry_run: bool,
         /// Resume only an identity-matched durable queue row from a prior daemon.
         resume_queued: bool,
     },
-    ReleaseWorker(ReleaseRequest),
+    ReleaseWorker(Box<ReleaseRequest>),
     RecordBuild {
         worker_id: WorkerId,
         project: String,
@@ -145,6 +162,7 @@ enum ApiRequest {
     SpeedScores,
     WorkersCapabilities {
         refresh: bool,
+        worker_id: Option<WorkerId>,
     },
     BenchmarkTrigger {
         worker_id: WorkerId,
@@ -160,10 +178,14 @@ enum ApiRequest {
         limit: usize,
     },
     SelfTestRun(SelfTestRunRequest),
-    Shutdown,
-    /// Atomically close or reopen daemon worker admission for restart safety.
+    Shutdown {
+        fence: MaintenanceFence,
+        force: bool,
+    },
+    /// Atomically mutate fenced daemon maintenance admission.
     RestartAdmission {
-        close: bool,
+        fence: MaintenanceFence,
+        action: MaintenanceAction,
     },
     /// Read the restart barrier without changing daemon state.
     RestartAdmissionStatus,
@@ -179,6 +201,10 @@ enum ApiRequest {
     },
     CancelAllBuilds {
         force: bool,
+    },
+    /// Retire an orphaned build no cancellation can confirm (`rch jobs forget`).
+    ForgetBuild {
+        build_id: u64,
     },
     BuildRecovery {
         build_id: u64,
@@ -198,6 +224,21 @@ enum ApiRequest {
         reason: Option<String>,
         /// If true, drain existing jobs before fully disabling.
         drain_first: bool,
+        /// Explicit administrative duration, in positive whole seconds.
+        for_secs: Option<u64>,
+    },
+    /// Report loss of process observability without completing/releasing a job.
+    WorkerProcessObservationFailure {
+        worker_id: WorkerId,
+        build_id: u64,
+        local_wrapper_id: Option<String>,
+    },
+    /// Report an observed SIGILL without completing/releasing the admitted job
+    /// or changing administrative intent. The underlying cause is unverified.
+    WorkerRuntimeExecutionFailure {
+        worker_id: WorkerId,
+        build_id: u64,
+        local_wrapper_id: Option<String>,
     },
     /// Get repo convergence status for all or a specific worker.
     RepoConvergenceStatus {
@@ -224,6 +265,8 @@ enum ApiRequest {
 pub struct DaemonFullStatus {
     /// Daemon metadata.
     pub daemon: DaemonStatusInfo,
+    /// Effective admission state and the separately fenced maintenance owner.
+    pub admission: RestartAdmissionResponse,
     /// Worker states.
     pub workers: Vec<WorkerStatusInfo>,
     /// Currently active builds.
@@ -294,6 +337,8 @@ pub struct WorkerStatusInfo {
     pub speed_score: f64,
     /// Last error message, if any.
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source_topology_mismatches: Vec<rch_common::SourceTopologyMismatch>,
     /// Consecutive failure count.
     pub consecutive_failures: u32,
     /// Seconds until circuit auto-recovers (None if not open or cooldown elapsed).
@@ -337,6 +382,10 @@ pub struct WorkerStatusInfo {
     /// and auto-rejoin criteria (bd-session-history-remediation-ocv9i.1.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass: Option<BypassRecord>,
+    /// Effective administrative intent from the daemon's live durable store.
+    /// A successful health probe does not clear this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_disable: Option<rch_common::bypass_record::AdminDisableRecord>,
 }
 
 /// Active build information (placeholder).
@@ -420,6 +469,11 @@ pub struct Issue {
     pub summary: String,
     /// Suggested remediation command.
     pub remediation: Option<String>,
+    /// The worker this issue is about, when it concerns one worker rather than
+    /// the daemon. `rch check` rates such an issue as a degraded fleet, not a
+    /// daemon that is not ready. Omitted for daemon-level issues.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
 }
 
 // ============================================================================
@@ -499,19 +553,15 @@ pub struct BuildHeartbeatResponse {
     pub phase: String,
 }
 
-/// Result of atomically closing admission and proving daemon quiescence.
-#[derive(Debug, Serialize)]
-pub struct RestartAdmissionResponse {
-    pub admission_closed: bool,
-    pub restart_permitted: bool,
-    pub active_build_ids: Vec<u64>,
-    pub queued_build_ids: Vec<u64>,
-    /// Nonterminal or unacknowledged client-side durable job leases.
-    pub client_lease_ids: Vec<String>,
-    /// A lease scan failure must fail closed because it makes the zero-state
-    /// proof unprovable.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_lease_scan_error: Option<String>,
+#[derive(Debug)]
+enum MaintenanceAction {
+    Acquire {
+        purpose: String,
+        owner_identity: ProcessIdentity,
+    },
+    Renew,
+    Release,
+    Recover,
 }
 
 // ============================================================================
@@ -778,9 +828,15 @@ async fn handle_connection_with_metrics(
     shutdown_tx: tokio::sync::mpsc::Sender<()>,
     request_metrics: Option<rch_telemetry::metrics::Metrics>,
 ) -> Result<()> {
-    // Kept only to attribute operator actions (worker drain/enable/disable) in
-    // the log; read before the split, while the socket is whole.
+    // Counted until this handler returns, on every path: long-lived event
+    // subscriptions and SSH transport leases included.
+    let _connection = metrics::ActiveConnection::open();
+    // Bind maintenance, and a pre-2.1 client's release (GH #119), to the
+    // connection owner's observed birth before any await. A delayed request
+    // may not acquire rights under a recycled PID. Keep the PID separately
+    // for operator-action log attribution.
     let peer_pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
+    let maintenance_peer = MaintenancePeer::capture(peer_pid);
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
@@ -789,6 +845,20 @@ async fn handle_connection_with_metrics(
     let n = read_line_with_limit(&mut reader, &mut line, MAX_LINE_SIZE).await?;
     if n == 0 {
         return Ok(()); // Connection closed
+    }
+
+    // This route lends transport until its socket closes; its lifetime is not
+    // finite API request latency. Capture peer birth above, before any await.
+    if ssh_transport_lease::is_request(&line) {
+        metrics::inc_requests("ssh-transport-v1");
+        return ssh_transport_lease::handle(
+            &line,
+            &ctx,
+            maintenance_peer.as_ref(),
+            &mut reader,
+            &mut writer,
+        )
+        .await;
     }
 
     let line = line.trim();
@@ -808,12 +878,27 @@ async fn handle_connection_with_metrics(
 
     // Parse and handle the request
     let (response_json, content_type) = match request {
+        Ok(ApiRequest::Footprints {
+            project,
+            command,
+            forget,
+        }) => {
+            metrics::inc_requests(if forget {
+                "footprints-forget"
+            } else {
+                "footprints-show"
+            });
+            (
+                handle_footprints(&ctx, project, command, forget).await?,
+                "application/json",
+            )
+        }
         Ok(ApiRequest::SelectWorker {
             request,
             toolchain_environment,
             local_wrapper_id,
             wait_for_worker,
-            wait_timeout_secs,
+            queue_wait,
             dry_run,
             resume_queued,
         }) => {
@@ -831,7 +916,7 @@ async fn handle_connection_with_metrics(
                     &ctx,
                     request,
                     wait_for_worker,
-                    wait_timeout_secs,
+                    queue_wait,
                     local_wrapper_id,
                     resume_queued,
                 )
@@ -839,7 +924,8 @@ async fn handle_connection_with_metrics(
             };
             (selection_response_json(&response)?, "application/json")
         }
-        Ok(ApiRequest::ReleaseWorker(mut request)) => {
+        Ok(ApiRequest::ReleaseWorker(request)) => {
+            let mut request = *request;
             metrics::inc_requests("release-worker");
             // Read optional JSON body line for timing breakdown
             // Use a short timeout to avoid blocking when no body is sent
@@ -858,7 +944,7 @@ async fn handle_connection_with_metrics(
                     request.timing = Some(timing);
                 }
             }
-            handle_release_worker(&ctx, request).await?;
+            handle_release_worker_from(&ctx, request, maintenance_peer.as_ref()).await?;
             ("{}".to_string(), "application/json")
         }
         Ok(ApiRequest::RecordBuild {
@@ -1024,9 +1110,9 @@ async fn handle_connection_with_metrics(
             let response = handle_speedscore_list(&ctx).await;
             (serde_json::to_string(&response)?, "application/json")
         }
-        Ok(ApiRequest::WorkersCapabilities { refresh }) => {
+        Ok(ApiRequest::WorkersCapabilities { refresh, worker_id }) => {
             metrics::inc_requests("workers-capabilities");
-            let response = handle_workers_capabilities(&ctx, refresh).await;
+            let response = handle_workers_capabilities(&ctx, refresh, worker_id.as_ref()).await;
             (serde_json::to_string(&response)?, "application/json")
         }
         Ok(ApiRequest::BenchmarkTrigger { worker_id }) => {
@@ -1039,6 +1125,12 @@ async fn handle_connection_with_metrics(
             handle_event_stream(&mut writer, ctx.events.clone()).await?;
             return Ok(());
         }
+        Ok(ApiRequest::AdmissionPreview(request)) => {
+            metrics::inc_requests("admission_preview");
+            let preview =
+                crate::http_api::admission_preview::observe_on_socket(&ctx, request).await;
+            (serde_json::to_string(&preview)?, "application/json")
+        }
         Ok(ApiRequest::Status) => {
             metrics::inc_requests("status");
             let status = handle_status(&ctx).await?;
@@ -1046,7 +1138,7 @@ async fn handle_connection_with_metrics(
         }
         Ok(ApiRequest::Metrics) => {
             metrics::inc_requests("metrics");
-            let metrics_text = handle_metrics()?;
+            let metrics_text = metrics::encode_scrape(&ctx.pool, ctx.started_at).await?;
             (metrics_text, "text/plain; version=0.0.4")
         }
         Ok(ApiRequest::Health) => {
@@ -1118,43 +1210,16 @@ async fn handle_connection_with_metrics(
             };
             (serde_json::to_string(&response)?, "application/json")
         }
-        Ok(ApiRequest::Shutdown) => {
+        Ok(ApiRequest::Shutdown { fence, force }) => {
             metrics::inc_requests("shutdown");
-            let admission = ctx.admission_barrier.read().await;
-            let active_build_ids: Vec<_> = ctx
-                .history
-                .active_builds()
-                .into_iter()
-                .map(|build| build.id)
-                .collect();
-            let queued_build_ids: Vec<_> = ctx
-                .history
-                .queued_builds()
-                .into_iter()
-                .map(|build| build.id)
-                .collect();
-            if !*admission || !active_build_ids.is_empty() || !queued_build_ids.is_empty() {
-                (
-                    serde_json::json!({
-                        "status": "shutdown_blocked",
-                        "admission_closed": *admission,
-                        "active_build_ids": active_build_ids,
-                        "queued_build_ids": queued_build_ids,
-                    })
-                    .to_string(),
-                    "application/json",
-                )
-            } else {
-                let _ = shutdown_tx.send(()).await;
-                (
-                    "{\"status\":\"shutting_down\"}".to_string(),
-                    "application/json",
-                )
-            }
+            let response =
+                handle_shutdown(&ctx, &fence, force, maintenance_peer.as_ref(), &shutdown_tx).await;
+            (serde_json::to_string(&response)?, "application/json")
         }
-        Ok(ApiRequest::RestartAdmission { close }) => {
+        Ok(ApiRequest::RestartAdmission { fence, action }) => {
             metrics::inc_requests("restart-admission");
-            let response = handle_restart_admission(&ctx, close).await;
+            let response =
+                handle_restart_admission(&ctx, &fence, action, maintenance_peer.as_ref()).await;
             (serde_json::to_string(&response)?, "application/json")
         }
         Ok(ApiRequest::RestartAdmissionStatus) => {
@@ -1175,6 +1240,7 @@ async fn handle_connection_with_metrics(
                         "added": reload_result.added,
                         "updated": reload_result.updated,
                         "removed": reload_result.removed,
+                        "disk_policy_changed": reload_result.disk_policy_changed,
                         "warnings": reload_result.warnings
                     });
                     (response.to_string(), "application/json")
@@ -1278,6 +1344,14 @@ async fn handle_connection_with_metrics(
             let response = handle_cancel_all_builds(&ctx, force).await;
             (serde_json::to_string(&response)?, "application/json")
         }
+        Ok(ApiRequest::ForgetBuild { build_id }) => {
+            metrics::inc_requests("forget-build");
+            let response = ctx
+                .cancellation
+                .forget_build(&ctx, build_id, crate::cancellation::ForgetOrigin::Operator)
+                .await;
+            (serde_json::to_string(&response)?, "application/json")
+        }
         Ok(ApiRequest::WorkerDrain { worker_id }) => {
             metrics::inc_requests("worker-drain");
             let response = handle_worker_drain(&ctx, &worker_id).await;
@@ -1294,11 +1368,71 @@ async fn handle_connection_with_metrics(
             worker_id,
             reason,
             drain_first,
+            for_secs,
         }) => {
             metrics::inc_requests("worker-disable");
-            let response = handle_worker_disable(&ctx, &worker_id, reason, drain_first).await;
+            let response =
+                handle_worker_disable(&ctx, &worker_id, reason, drain_first, for_secs).await;
             log_worker_admin_action("disable", &worker_id, &response.status, peer_pid).await;
             (serde_json::to_string(&response)?, "application/json")
+        }
+        Ok(ApiRequest::WorkerProcessObservationFailure {
+            worker_id,
+            build_id,
+            local_wrapper_id,
+        }) => {
+            metrics::inc_requests("worker-process-observation-failure");
+            let response = match handle_process_observation_failure(
+                &ctx,
+                &worker_id,
+                build_id,
+                local_wrapper_id.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => serde_json::json!({
+                    "status": "ok",
+                    "build_id": build_id,
+                    "ownership_retained": true,
+                    "slots_released": 0,
+                }),
+                Err(error) => serde_json::json!({
+                    "status": "error",
+                    "build_id": build_id,
+                    "slots_released": 0,
+                    "message": error.to_string(),
+                }),
+            };
+            (response.to_string(), "application/json")
+        }
+        Ok(ApiRequest::WorkerRuntimeExecutionFailure {
+            worker_id,
+            build_id,
+            local_wrapper_id,
+        }) => {
+            metrics::inc_requests("worker-runtime-execution-failure");
+            let response = match handle_runtime_execution_failure(
+                &ctx,
+                &worker_id,
+                build_id,
+                local_wrapper_id.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => serde_json::json!({
+                    "status": "ok",
+                    "build_id": build_id,
+                    "ownership_retained": true,
+                    "slots_released": 0,
+                }),
+                Err(error) => serde_json::json!({
+                    "status": "error",
+                    "build_id": build_id,
+                    "slots_released": 0,
+                    "message": error.to_string(),
+                }),
+            };
+            (response.to_string(), "application/json")
         }
         Ok(ApiRequest::RepoConvergenceStatus { worker_id }) => {
             metrics::inc_requests("repo-convergence-status");
@@ -1345,6 +1479,15 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         return Err(anyhow!("Only GET and POST methods supported"));
     }
 
+    if route_matches_exact_or_child(path, "/footprints") {
+        if !matches!(parts.as_slice(), [_, _] | [_, _, "HTTP/1.0" | "HTTP/1.1"]) {
+            return Err(anyhow!(
+                "Footprint selection must be contained in one encoded request target"
+            ));
+        }
+        return parse_footprint_request(method, path);
+    }
+
     if path == "/events" && method == "GET" {
         return Ok(ApiRequest::Events);
     }
@@ -1357,6 +1500,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         let (path_only, query) = split_path_query(path);
         if path_only == "/workers/capabilities" {
             let mut refresh = false;
+            let mut worker_id = None;
             for param in query.split('&') {
                 if param.is_empty() {
                     continue;
@@ -1366,9 +1510,14 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 let value = kv.next().unwrap_or("");
                 if key == "refresh" && (value == "1" || value.eq_ignore_ascii_case("true")) {
                     refresh = true;
+                } else if key == "worker" {
+                    anyhow::ensure!(worker_id.is_none(), "duplicate worker filter");
+                    let id = percent_unescape_query_value(value);
+                    anyhow::ensure!(!id.is_empty(), "worker filter cannot be empty");
+                    worker_id = Some(WorkerId::new(id));
                 }
             }
-            return Ok(ApiRequest::WorkersCapabilities { refresh });
+            return Ok(ApiRequest::WorkersCapabilities { refresh, worker_id });
         }
     }
 
@@ -1478,20 +1627,45 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         });
     }
 
-    if path == "/shutdown" && method == "POST" {
-        return Ok(ApiRequest::Shutdown);
-    }
-
-    if path == "/restart-admission" && method == "POST" {
-        return Ok(ApiRequest::RestartAdmission { close: true });
-    }
-
-    if path == "/restart-admission" && method == "GET" {
+    let (maintenance_path, maintenance_query) = split_path_query(path);
+    if maintenance_path == "/restart-admission" && method == "GET" {
         return Ok(ApiRequest::RestartAdmissionStatus);
     }
-
-    if path == "/restart-admission/release" && method == "POST" {
-        return Ok(ApiRequest::RestartAdmission { close: false });
+    if method == "POST"
+        && matches!(
+            maintenance_path,
+            "/shutdown"
+                | "/restart-admission"
+                | "/restart-admission/renew"
+                | "/restart-admission/release"
+                | "/restart-admission/recover"
+        )
+    {
+        let MaintenanceQuery {
+            fence,
+            purpose,
+            force,
+            owner_identity,
+        } = parse_maintenance_query(maintenance_query)?;
+        anyhow::ensure!(
+            maintenance_path == "/restart-admission" || owner_identity.is_none(),
+            "owner_identity is only valid for maintenance acquisition"
+        );
+        if maintenance_path == "/shutdown" {
+            return Ok(ApiRequest::Shutdown { fence, force });
+        }
+        anyhow::ensure!(!force, "force is only valid for shutdown");
+        let action = match maintenance_path {
+            "/restart-admission" => MaintenanceAction::Acquire {
+                purpose,
+                owner_identity: owner_identity
+                    .ok_or_else(|| anyhow!("maintenance owner_identity is required"))?,
+            },
+            "/restart-admission/renew" => MaintenanceAction::Renew,
+            "/restart-admission/release" => MaintenanceAction::Release,
+            _ => MaintenanceAction::Recover,
+        };
+        return Ok(ApiRequest::RestartAdmission { fence, action });
     }
 
     if path == "/reload" && method == "POST" {
@@ -1552,6 +1726,12 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         if let Some(rest) = path_only.strip_prefix("/builds/") {
             let rest = rest.trim_matches('/');
             let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() == 2 && parts[1] == "forget" {
+                let build_id = parts[0]
+                    .parse::<u64>()
+                    .map_err(|_| anyhow!("Invalid build id: {}", parts[0]))?;
+                return Ok(ApiRequest::ForgetBuild { build_id });
+            }
             if parts.len() == 2 && parts[1] == "cancel" {
                 let build_id = parts[0]
                     .parse::<u64>()
@@ -1584,6 +1764,14 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
 
     if path == "/status" {
         return Ok(ApiRequest::Status);
+    }
+
+    if method == "GET"
+        && let Some(query) = query_for_exact_route(path, rch_common::admission_preview::ROUTE)
+    {
+        let request = rch_common::admission_preview::PreviewRequest::from_query(query)
+            .map_err(|_| anyhow!("Invalid admission-preview request"))?;
+        return Ok(ApiRequest::AdmissionPreview(request));
     }
 
     if path == "/metrics" {
@@ -1680,12 +1868,16 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         let mut exit_code = None;
         let mut duration_ms = None;
         let mut bytes_transferred = None;
+        let mut disk_peak_output_bytes = None;
+        let mut disk_peak_growth_bytes = None;
+        let mut disk_observation = None;
         let mut local_wrapper_id = None;
         let mut worker_fault = false;
         let mut worker_disk_full = false;
         let mut worker_disk_roots = Vec::new();
         let mut worker_live_checkout_refused = false;
         let mut worker_source_busy = false;
+        let mut worker_source_topology_mismatch = None;
 
         for param in query.split('&') {
             if param.is_empty() {
@@ -1699,9 +1891,43 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 "worker" => worker_id = Some(percent_unescape_query_value(value)),
                 "slots" => slots = value.parse().ok(),
                 "build_id" => build_id = value.parse().ok(),
-                "exit_code" => exit_code = value.parse().ok(),
+                "exit_code" => {
+                    anyhow::ensure!(exit_code.is_none(), "Duplicate release exit code");
+                    exit_code = Some(value.parse::<i32>().context("Invalid release exit code")?);
+                }
                 "duration_ms" => duration_ms = value.parse().ok(),
                 "bytes_transferred" => bytes_transferred = value.parse().ok(),
+                "disk_peak_output_bytes" => {
+                    anyhow::ensure!(
+                        disk_peak_output_bytes.is_none(),
+                        "Duplicate disk peak output measurement"
+                    );
+                    disk_peak_output_bytes = Some(
+                        value
+                            .parse::<u64>()
+                            .context("Invalid disk peak output measurement")?,
+                    );
+                }
+                "disk_peak_growth_bytes" => {
+                    anyhow::ensure!(
+                        disk_peak_growth_bytes.is_none(),
+                        "Duplicate failed disk growth measurement"
+                    );
+                    disk_peak_growth_bytes = Some(
+                        value
+                            .parse::<u64>()
+                            .context("Invalid failed disk growth measurement")?,
+                    );
+                }
+                "disk_observation" => {
+                    anyhow::ensure!(disk_observation.is_none(), "Duplicate disk observation");
+                    disk_observation = Some(
+                        serde_json::from_str::<rch_common::BuildDiskObservation>(
+                            &percent_unescape_query_value(value),
+                        )
+                        .context("Invalid disk observation")?,
+                    );
+                }
                 "local_wrapper_id" => local_wrapper_id = Some(percent_unescape_query_value(value)),
                 "worker_fault" => worker_fault = matches!(value, "1" | "true"),
                 "worker_disk_full" => worker_disk_full = matches!(value, "1" | "true"),
@@ -1709,6 +1935,17 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                     worker_live_checkout_refused = matches!(value, "1" | "true")
                 }
                 "worker_source_busy" => worker_source_busy = matches!(value, "1" | "true"),
+                "worker_source_topology_mismatch" => {
+                    anyhow::ensure!(
+                        worker_source_topology_mismatch.is_none(),
+                        "duplicate source topology refusal"
+                    );
+                    let mismatch: rch_common::SourceTopologyMismatch =
+                        serde_json::from_str(&percent_unescape_query_value(value))
+                            .context("invalid source topology refusal")?;
+                    mismatch.validate().map_err(anyhow::Error::msg)?;
+                    worker_source_topology_mismatch = Some(mismatch);
+                }
                 "worker_disk_roots" => {
                     worker_disk_roots =
                         serde_json::from_str::<Vec<String>>(&percent_unescape_query_value(value))
@@ -1721,13 +1958,27 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         let worker_id = worker_id.ok_or_else(|| anyhow!("Missing 'worker' parameter"))?;
         let slots = slots.unwrap_or(0);
 
-        return Ok(ApiRequest::ReleaseWorker(ReleaseRequest {
+        anyhow::ensure!(
+            disk_peak_output_bytes.is_none() || exit_code.is_some(),
+            "Disk output measurement requires an explicit release exit code"
+        );
+        anyhow::ensure!(
+            disk_observation.as_ref().is_none_or(|observation| {
+                exit_code.is_some()
+                    && disk_peak_output_bytes.is_some_and(|peak| observation.valid_for_peak(peak))
+            }),
+            "Disk observation requires a valid peak and explicit release exit code"
+        );
+        let request = ReleaseRequest {
             worker_id: rch_common::WorkerId::new(worker_id),
             slots,
             build_id,
             exit_code,
             duration_ms,
             bytes_transferred,
+            disk_peak_output_bytes,
+            disk_peak_growth_bytes,
+            disk_observation,
             local_wrapper_id,
             timing: None,
             worker_fault,
@@ -1735,7 +1986,10 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             worker_disk_roots,
             worker_live_checkout_refused,
             worker_source_busy,
-        }));
+            worker_source_topology_mismatch,
+        };
+        validate_failed_disk_growth(&request)?;
+        return Ok(ApiRequest::ReleaseWorker(Box::new(request)));
     }
 
     if let Some(query) = query_for_exact_route(path, "/record-build") {
@@ -1869,6 +2123,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 "disable" => {
                     let mut reason = None;
                     let mut drain_first = false;
+                    let mut for_secs = None;
 
                     for param in query.split('&') {
                         if param.is_empty() {
@@ -1883,6 +2138,13 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                             "drain" => {
                                 drain_first = value == "1" || value.eq_ignore_ascii_case("true")
                             }
+                            "for_secs" => {
+                                anyhow::ensure!(for_secs.is_none(), "duplicate disable duration");
+                                let seconds =
+                                    value.parse::<u64>().context("invalid disable duration")?;
+                                anyhow::ensure!(seconds > 0, "disable duration must be positive");
+                                for_secs = Some(seconds);
+                            }
                             _ => {}
                         }
                     }
@@ -1891,6 +2153,40 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                         worker_id: WorkerId::new(worker_id),
                         reason,
                         drain_first,
+                        for_secs,
+                    });
+                }
+                "process-observation-failure" | "runtime-execution-failure" => {
+                    let mut build_id = None;
+                    let mut local_wrapper_id = None;
+                    for param in query.split('&').filter(|value| !value.is_empty()) {
+                        let (key, value) = param.split_once('=').unwrap_or((param, ""));
+                        match key {
+                            "build_id" if build_id.is_none() => {
+                                build_id = Some(value.parse::<u64>().context("invalid build id")?);
+                            }
+                            "local_wrapper_id" if local_wrapper_id.is_none() => {
+                                let value = percent_unescape_query_value(value);
+                                anyhow::ensure!(!value.is_empty(), "empty wrapper identity");
+                                local_wrapper_id = Some(value);
+                            }
+                            _ => anyhow::bail!("unknown or repeated execution-failure parameter"),
+                        }
+                    }
+                    anyhow::ensure!(!worker_id.is_empty(), "empty worker identity");
+                    if action == "runtime-execution-failure" {
+                        let build_id = build_id.context("missing build_id parameter")?;
+                        anyhow::ensure!(build_id > 0, "invalid build id");
+                        return Ok(ApiRequest::WorkerRuntimeExecutionFailure {
+                            worker_id: WorkerId::new(worker_id),
+                            build_id,
+                            local_wrapper_id,
+                        });
+                    }
+                    return Ok(ApiRequest::WorkerProcessObservationFailure {
+                        worker_id: WorkerId::new(worker_id),
+                        build_id: build_id.context("missing build_id parameter")?,
+                        local_wrapper_id,
                     });
                 }
                 _ => {}
@@ -2032,9 +2328,11 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut command = None;
     let mut cores = None;
     let mut disk_headroom_gib = None;
+    let mut disk_observation_version = None;
     let mut wait_for_worker = false;
     let mut job_mode = false;
-    let mut wait_timeout_secs = None;
+    let mut wait_timeout_value = None;
+    let mut batch_wait = false;
     let mut toolchain = None;
     let mut toolchain_environment = None;
     let mut required_runtime = RequiredRuntime::default();
@@ -2044,6 +2342,8 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut local_wrapper_id = None;
     let mut preferred_workers = Vec::new();
     let mut required_tools: Vec<String> = Vec::new();
+    let mut source_topology = None;
+    let mut isolated_source = None;
     let mut dry_run = false;
 
     for param in query.split('&') {
@@ -2056,6 +2356,25 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
 
         match key {
             "project" => project = Some(percent_unescape_query_value(value)),
+            "source_topology" => {
+                anyhow::ensure!(
+                    source_topology.is_none(),
+                    "duplicate source topology requirement"
+                );
+                let topology: rch_common::SourceTopology =
+                    serde_json::from_str(&percent_unescape_query_value(value))
+                        .context("invalid source topology requirement")?;
+                topology.validate().map_err(anyhow::Error::msg)?;
+                source_topology = Some(topology);
+            }
+            "isolated_source" => {
+                anyhow::ensure!(isolated_source.is_none(), "duplicate isolated source mode");
+                isolated_source = Some(match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => anyhow::bail!("isolated_source must be true or false"),
+                });
+            }
             "command" => command = Some(percent_unescape_query_value(value)),
             "cores" => cores = value.parse::<u32>().ok().filter(|cores| *cores > 0),
             "disk_headroom_gib" => {
@@ -2069,11 +2388,29 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                         .context("disk_headroom_gib must be an unsigned whole GiB count")?,
                 );
             }
+            "disk_observation_version" => {
+                anyhow::ensure!(
+                    disk_observation_version.is_none(),
+                    "Duplicate disk observation version"
+                );
+                disk_observation_version = Some(
+                    value
+                        .parse::<u32>()
+                        .context("Invalid disk observation version")?,
+                );
+            }
             "wait" | "queue" => {
                 wait_for_worker = value == "1" || value.eq_ignore_ascii_case("true");
             }
             "wait_timeout_secs" => {
-                wait_timeout_secs = value.parse::<u64>().ok().filter(|secs| *secs > 0);
+                anyhow::ensure!(
+                    wait_timeout_value.replace(value).is_none(),
+                    "duplicate wait_timeout_secs"
+                );
+            }
+            "queue_wait_class" => {
+                anyhow::ensure!(!batch_wait && value == "batch", "invalid queue wait class");
+                batch_wait = true;
             }
             "toolchain" => {
                 let json = percent_unescape_query_value(value);
@@ -2152,6 +2489,36 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         !environment_route || toolchain.is_some(),
         "toolchain_environment requires a resolved toolchain"
     );
+    let wait_timeout_secs = wait_timeout_value
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|secs| *secs > 0);
+    let queue_wait = if batch_wait {
+        anyhow::ensure!(
+            wait_for_worker
+                && !dry_run
+                && !job_mode
+                && command
+                    .as_deref()
+                    .is_some_and(|cmd| rch_common::classify_command(cmd).is_compilation),
+            "batch queue wait requires a waiting compilation selection"
+        );
+        QueueWait::Batch {
+            batch_wait_secs: wait_timeout_secs
+                .context("batch queue wait requires a positive wait_timeout_secs")?,
+        }
+    } else {
+        QueueWait::Standard(wait_timeout_secs)
+    };
+    let isolated_source = isolated_source.unwrap_or(false);
+    if isolated_source {
+        source_topology
+            .as_ref()
+            .ok_or_else(|| {
+                anyhow!("isolated source selection requires an explicit source topology")
+            })?
+            .for_worker_remote_base(true, None)
+            .map_err(anyhow::Error::msg)?;
+    }
     let estimated_cores = cores.unwrap_or(1);
     let disk_headroom_gib = disk_headroom_gib.unwrap_or(0);
     anyhow::ensure!(
@@ -2178,6 +2545,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             command_priority,
             estimated_cores,
             disk_headroom_gib,
+            disk_observation_version: disk_observation_version.unwrap_or(0),
             preferred_workers,
             toolchain,
             required_runtime,
@@ -2185,9 +2553,11 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             hook_pid,
             job_mode,
             required_tools,
+            source_topology,
+            isolated_source,
         },
         wait_for_worker,
-        wait_timeout_secs,
+        queue_wait,
         local_wrapper_id,
         dry_run,
         resume_queued,
@@ -2201,6 +2571,99 @@ fn parse_worker_id_list(encoded_value: &str) -> Vec<WorkerId> {
         .filter(|id| !id.is_empty())
         .map(WorkerId::new)
         .collect()
+}
+
+fn parse_footprint_request(method: &str, path: &str) -> Result<ApiRequest> {
+    let (route, query) = split_path_query(path);
+    let forget = match (method, route) {
+        ("GET", "/footprints") => false,
+        ("POST", "/footprints/forget") => true,
+        _ => return Err(anyhow!("Use GET /footprints or POST /footprints/forget")),
+    };
+    let mut project = None;
+    let mut command = None;
+    for parameter in query.split('&') {
+        let (key, value) = parameter
+            .split_once('=')
+            .ok_or_else(|| anyhow!("Footprint parameters must be key=value pairs"))?;
+        let slot = match key {
+            "project" => &mut project,
+            "command" => &mut command,
+            _ => return Err(anyhow!("Unknown footprint parameter: {key}")),
+        };
+        if slot.is_some() {
+            return Err(anyhow!("Duplicate footprint parameter: {key}"));
+        }
+        *slot = Some(decode_footprint_query_value(value)?);
+    }
+    let project = project.ok_or_else(|| anyhow!("An exact project ID is required"))?;
+    rch_common::footprints::validate_selection(&project, command.as_deref())
+        .map_err(|reason| anyhow!(reason))?;
+    Ok(ApiRequest::Footprints {
+        project,
+        command: command.map(|command| command.trim().to_owned()),
+        forget,
+    })
+}
+
+/// A reset selector must round-trip exactly. Malformed escapes or lossy UTF-8
+/// would risk selecting evidence for a different project or command.
+fn decode_footprint_query_value(encoded: &str) -> Result<String> {
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut input = encoded.bytes();
+    while let Some(byte) = input.next() {
+        match byte {
+            b'%' => {
+                let high = input.next().and_then(|byte| (byte as char).to_digit(16));
+                let low = input.next().and_then(|byte| (byte as char).to_digit(16));
+                match (high, low) {
+                    (Some(high), Some(low)) => bytes.push(((high << 4) | low) as u8),
+                    _ => return Err(anyhow!("Invalid percent escape in footprint selection")),
+                }
+            }
+            b'+' => bytes.push(b' '),
+            _ => bytes.push(byte),
+        }
+    }
+    String::from_utf8(bytes).context("Footprint selection must be valid UTF-8")
+}
+
+async fn handle_footprints(
+    ctx: &DaemonContext,
+    project: String,
+    command: Option<String>,
+    forget: bool,
+) -> Result<String> {
+    let label = if forget {
+        "footprints forget"
+    } else {
+        "footprints show"
+    };
+    let history = std::sync::Arc::clone(&ctx.history);
+    // Persistence and the footprint mutex are synchronous. Keep both off the
+    // socket runtime; BuildHistory commits the candidate before publishing it.
+    let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+        if forget {
+            let reset = history.forget_footprints(&project, command.as_deref())?;
+            Ok(serde_json::to_value(reset)?)
+        } else {
+            let snapshot = history.footprint_snapshot(&project, command.as_deref());
+            Ok(serde_json::to_value(snapshot)?)
+        }
+    })
+    .await;
+    let response = match result {
+        Ok(Ok(data)) => rch_common::ApiResponse::ok(label, data),
+        Ok(Err(error)) => rch_common::ApiResponse::<serde_json::Value>::err(
+            label,
+            ApiError::internal(format!("Footprint operation failed: {error}")),
+        ),
+        Err(error) => rch_common::ApiResponse::<serde_json::Value>::err(
+            label,
+            ApiError::internal(format!("Footprint operation could not complete: {error}")),
+        ),
+    };
+    Ok(serde_json::to_string(&response)?)
 }
 
 fn query_for_exact_route<'a>(path: &'a str, expected_path: &str) -> Option<&'a str> {
@@ -2303,30 +2766,20 @@ async fn handle_telemetry_poll(ctx: &DaemonContext, worker_id: &WorkerId) -> Tel
         };
     }
 
-    // 20s (matching TelemetryPollerConfig): a fresh SSH connect+auth+exec to a
-    // trans-continental worker can approach/exceed 5s under load.
-    match collect_telemetry_from_worker(&worker, Duration::from_secs(20)).await {
-        Ok((endpoint, telemetry)) => {
-            let Some(_endpoint_guard) = worker.lock_current_endpoint(&endpoint).await else {
-                return TelemetryPollResponse {
-                    status: "error".to_string(),
-                    telemetry: None,
-                    error: Some("worker endpoint changed during telemetry collection".to_string()),
-                    worker_id: Some(worker_id.to_string()),
-                };
-            };
-            ctx.telemetry.ingest_for_endpoint(
-                telemetry.clone(),
-                TelemetrySource::OnDemand,
-                &endpoint,
-            );
-            TelemetryPollResponse {
-                status: "ok".to_string(),
-                telemetry: Some(telemetry),
-                error: None,
-                worker_id: None,
-            }
-        }
+    // Preserve the existing per-phase allowance, but carry one scaled and
+    // bounded deadline through admission, SSH and local cache publication.
+    let result = async {
+        let collected = collect_telemetry_from_worker(&worker, Duration::from_secs(20)).await?;
+        publish_collected_telemetry(&worker, &ctx.telemetry, collected).await
+    }
+    .await;
+    match result {
+        Ok(telemetry) => TelemetryPollResponse {
+            status: "ok".to_string(),
+            telemetry: Some(telemetry),
+            error: None,
+            worker_id: None,
+        },
         Err(e) => TelemetryPollResponse {
             status: "error".to_string(),
             telemetry: None,
@@ -2485,8 +2938,9 @@ async fn handle_speedscore_list(ctx: &DaemonContext) -> ApiResponse<SpeedScoreLi
 async fn handle_workers_capabilities(
     ctx: &DaemonContext,
     refresh: bool,
+    worker_id: Option<&WorkerId>,
 ) -> ApiResponse<WorkerCapabilitiesResponse> {
-    ApiResponse::Ok(get_workers_capabilities(ctx, refresh).await)
+    ApiResponse::Ok(get_workers_capabilities(ctx, refresh, worker_id).await)
 }
 
 async fn handle_benchmark_trigger(
@@ -2612,9 +3066,10 @@ async fn handle_select_worker_dry_run(
     // Same exclusions as a real request: a worker already building this
     // project would not be handed a second build of it.
     let exclusions = project_exclusions(ctx, &request.project);
-    let excluded_worker_ids = exclusions.keys().cloned().collect();
-    // Keep selection and explanations in the same preview round. Inventory
-    // reports configured workers without reserving slots or creating a job.
+    let excluded_worker_ids: std::collections::HashSet<String> =
+        exclusions.keys().cloned().collect();
+    // A preview is what `rch diagnose` shows, so it reports every worker's
+    // decision even when it selects one (GH #125).
     let mut result = ctx
         .worker_selector
         .preview_with_inventory(&ctx.pool, request, &excluded_worker_ids)
@@ -2628,15 +3083,22 @@ async fn handle_select_worker_dry_run(
             // RwLock is fair, and available_slots() reads the config itself.
             let slots_available = worker.available_slots().await;
             let speed_score = worker.get_speed_score();
+            let endpoint = worker.endpoint_snapshot().await;
             let config = worker.config.read().await;
             Some(SelectedWorker {
                 id: config.id.clone(),
                 host: config.host.clone(),
                 user: config.user.clone(),
                 identity_file: config.identity_file.clone(),
+                remote_base: config.remote_base.clone(),
                 slots_available,
+                reserved_slots: None,
                 speed_score,
                 declared_os: rch_common::declared_os(&config.tags),
+                project_lane: 0,
+                disk_budget: ctx
+                    .worker_selector
+                    .build_disk_budget_for_endpoint(request, &endpoint),
             })
         }
         None => None,
@@ -2681,20 +3143,20 @@ async fn handle_select_worker_with_wrapper(
 
 fn queue_selection_digest(
     request: &SelectionRequest,
-    wait_timeout_secs: Option<u64>,
+    wait: impl Into<QueueWait>,
 ) -> Result<[u8; 32]> {
     let mut digest = Sha256::new();
     digest.update(b"rch-queued-selection-v1\0");
-    digest.update(serde_json::to_vec(&(request, wait_timeout_secs))?);
+    digest.update(serde_json::to_vec(&(request, wait.into()))?);
     Ok(digest.finalize().into())
 }
 
 fn queue_environment_digest(
     ctx: &DaemonContext,
     request: &SelectionRequest,
-    wait_timeout_secs: Option<u64>,
+    wait: impl Into<QueueWait>,
 ) -> Result<[u8; 32]> {
-    let base = queue_selection_digest(request, wait_timeout_secs)?;
+    let base = queue_selection_digest(request, wait)?;
     if request.toolchain.is_none() {
         return Ok(base);
     }
@@ -2712,18 +3174,18 @@ async fn handle_select_worker_mode(
     ctx: &DaemonContext,
     request: SelectionRequest,
     wait_for_worker: bool,
-    wait_timeout_secs: Option<u64>,
+    wait: impl Into<QueueWait>,
     local_wrapper_id: Option<String>,
     resume_queued: bool,
 ) -> Result<SelectionResponse> {
+    let wait = wait.into();
+    recover_restart_admission(ctx).await;
     // Resume refusal must close the exchange, never look like a confirmed busy
     // response that permits local fallback. No selector runs before this claim.
     let resumed = if resume_queued {
         anyhow::ensure!(wait_for_worker, "queued resume requires waiting selection");
-        anyhow::ensure!(
-            !*ctx.admission_barrier.read().await,
-            "restart admission barrier active"
-        );
+        let admission = ctx.admission_barrier.read().await;
+        anyhow::ensure!(!admission.is_closed(), "restart admission barrier active");
         let wrapper = local_wrapper_id
             .as_deref()
             .ok_or_else(|| anyhow!("missing queued owner"))?;
@@ -2732,8 +3194,9 @@ async fn handle_select_worker_mode(
             request
                 .hook_pid
                 .ok_or_else(|| anyhow!("missing queued process"))?,
-            &queue_environment_digest(ctx, &request, wait_timeout_secs)?,
+            &queue_environment_digest(ctx, &request, wait)?,
         )?;
+        drop(admission);
         // One line per reattached waiter, so a restart can be checked for
         // queued rows that resumed versus refused (bd-w2qrp).
         info!(
@@ -2758,7 +3221,7 @@ async fn handle_select_worker_mode(
     {
         return Ok(cancelled_selection());
     }
-    if *ctx.admission_barrier.read().await || ctx.history.ownership_failed() {
+    if ctx.admission_barrier.read().await.is_closed() || ctx.history.ownership_failed() {
         anyhow::ensure!(
             !resume_queued,
             "queued resume blocked by restart admission barrier"
@@ -2823,15 +3286,29 @@ async fn handle_select_worker_mode(
         request: &SelectionRequest,
         local_wrapper_id: Option<String>,
         waiter: Option<&QueuedWaiterClaim>,
+        queue_candidates: &mut std::collections::HashSet<String>,
     ) -> Result<SelectionResponse> {
+        queue_candidates.clear();
+        let requested_topology = ctx.worker_selector.source_topology_for(request);
+        requested_topology.validate().map_err(anyhow::Error::msg)?;
+        if request.isolated_source {
+            anyhow::ensure!(
+                request.source_topology.is_some(),
+                "isolated source selection requires an explicit source topology"
+            );
+            requested_topology
+                .for_worker_remote_base(true, None)
+                .map_err(anyhow::Error::msg)?;
+        }
         if local_wrapper_id
             .as_deref()
             .is_some_and(|id| ctx.history.wrapper_cancelled(id))
         {
             return Ok(cancelled_selection());
         }
+        recover_restart_admission(ctx).await;
         let admission = ctx.admission_barrier.read().await;
-        if *admission || ctx.history.ownership_failed() {
+        if admission.is_closed() || ctx.history.ownership_failed() {
             return Ok(SelectionResponse {
                 worker: None,
                 reason: SelectionReason::SelectionError(
@@ -2842,10 +3319,13 @@ async fn handle_select_worker_mode(
             });
         }
         let response = async {
-            // Retry loop to handle race conditions where slots are taken between selection and reservation.
+            // Retry if admission evidence changes between selection and reservation.
             let mut reservation_attempts = 0;
             const MAX_ATTEMPTS: u32 = 3;
-            let mut excluded_worker_ids = project_excluded_workers(ctx, &request.project);
+            let mut classify_disk_refusal_only = false;
+            let mut project_holds = project_exclusions(ctx, &request.project);
+            let mut excluded_worker_ids: std::collections::HashSet<String> =
+                project_holds.keys().cloned().collect();
             // bd-decdd: a worker held for an older starving waiter is busy for
             // this request. Steer off it only when selection actually picks it,
             // so a request the worker would refuse anyway keeps its own reason.
@@ -2854,14 +3334,23 @@ async fn handle_select_worker_mode(
 
             loop {
                 // Use the configured worker selector.
-                let result = ctx
+                let (result, candidates) = ctx
                     .worker_selector
-                    .select_with_exclusions(&ctx.pool, request, &excluded_worker_ids)
+                    .select_with_queue_candidates(
+                        &ctx.pool,
+                        request,
+                        &excluded_worker_ids,
+                        waiter.is_some(),
+                    )
                     .await;
+                *queue_candidates = candidates;
                 let selection_reason = result.reason;
-                let selection_diagnostics = result.diagnostics;
+                let mut selection_diagnostics = result.diagnostics;
 
                 let Some(worker) = result.worker else {
+                    if let Some(diagnostics) = selection_diagnostics.as_mut() {
+                        describe_project_exclusions(diagnostics, &project_holds);
+                    }
                     if local_wrapper_id
                         .as_deref()
                         .is_some_and(|id| ctx.history.wrapper_cancelled(id))
@@ -2872,7 +3361,9 @@ async fn handle_select_worker_mode(
                     return Ok(SelectionResponse {
                         worker: None,
                         // The held worker would have taken it: busy, so it can queue.
-                        reason: if steered_off_hold {
+                        reason: if steered_off_hold
+                            && selection_reason != SelectionReason::SourceTopologyIncompatible
+                        {
                             SelectionReason::AllWorkersBusy
                         } else {
                             selection_reason
@@ -2881,13 +3372,36 @@ async fn handle_select_worker_mode(
                         diagnostics: selection_diagnostics,
                     });
                 };
+                let circuit_permit = result.circuit_permit.ok_or_else(|| {
+                    anyhow::anyhow!("selected worker has no circuit admission permit")
+                })?;
 
                 let selected_endpoint = worker.endpoint_snapshot().await;
+                let source_topology = ctx
+                    .worker_selector
+                    .source_topology_for_worker(request, &selected_endpoint.config)
+                    .map_err(anyhow::Error::msg)?;
+                let execution_requirements = ctx.worker_selector.execution_requirements(request)
+                    .with_source_topology(&source_topology);
                 let selected_worker_id = selected_endpoint.config.id.clone();
-                if held_worker.as_deref() == Some(selected_worker_id.as_str()) {
+                if held_worker.as_deref() == Some(selected_worker_id.as_str())
+                    && ctx.history.queue_hold_against(waiter).as_deref()
+                        == Some(selected_worker_id.as_str())
+                {
                     steered_off_hold = true;
                     excluded_worker_ids.insert(selected_worker_id.as_str().to_string());
                     continue;
+                }
+                if classify_disk_refusal_only {
+                    // The reservation retry budget is spent. A hard refusal
+                    // would already have returned above. This worker is
+                    // eligible again, so the caller may queue.
+                    return Ok(SelectionResponse {
+                        worker: None,
+                        reason: SelectionReason::AllWorkersBusy,
+                        build_id: None,
+                        diagnostics: None,
+                    });
                 }
 
                 // Reserve the slots.
@@ -2920,18 +3434,21 @@ async fn handle_select_worker_mode(
                         request.estimated_cores
                     }
                 };
-                if worker.reserve_slots(reserve_slots).await {
-                    // Keep the returned endpoint and its disk evidence under
-                    // one configuration generation through durable admission.
-                    // A retarget between cloning the address and reading disk
-                    // capacity must not fund the old host with the new host's
-                    // free space. No SSH runs under this short read lock.
-                    let Some(config) = worker.lock_current_endpoint(&selected_endpoint).await
-                    else {
-                        worker.release_slots(reserve_slots).await;
-                        excluded_worker_ids.insert(selected_worker_id.as_str().to_string());
-                        continue;
-                    };
+                if let Some(slot_admission) = worker
+                    .reserve_slots_for_selection(
+                        reserve_slots,
+                        &selected_endpoint,
+                        &execution_requirements,
+                        Some(&circuit_permit),
+                    )
+                    .await
+                {
+                    // Endpoint identity, execution requirements, toolchain
+                    // preflight, and disk evidence were validated before slot
+                    // accounting. Through synchronous durable-history publication
+                    // there is no await, so cancellation cannot strand capacity
+                    // without an owner.
+                    let config = &selected_endpoint.config;
                     let (id, host, user, identity_file, declared_os) = (
                         config.id.clone(),
                         config.host.clone(),
@@ -2945,7 +3462,28 @@ async fn handle_select_worker_mode(
                         .clone()
                         .unwrap_or_else(|| "<unknown>".to_string());
 
-                    let admission = ctx.history.try_start_active_build_with_waiter(
+                    let disk_budget = ctx
+                        .worker_selector
+                        .build_disk_budget_for_endpoint(request, &selected_endpoint);
+                    let disk = crate::disk_pressure::DiskHeadroomAdmission {
+                        requested_gib: disk_budget.map_or(0, |budget| {
+                            u32::try_from(
+                                budget
+                                    .max_growth_bytes
+                                    .div_ceil(rch_common::BuildDiskBudget::GIB),
+                            )
+                            .unwrap_or(u32::MAX)
+                        }),
+                        floor_gib: disk_budget.map_or(0, |budget| {
+                            budget
+                                .min_free_bytes
+                                .div_ceil(rch_common::BuildDiskBudget::GIB)
+                        }),
+                        capacity: slot_admission.disk_capacity,
+                        warm_policy: disk_budget.and_then(|budget| budget.warm_policy),
+                    };
+
+                    let admission = ctx.history.try_start_active_build_in_lanes(
                         request.project.clone(),
                         id.as_str().to_string(),
                         command.clone(),
@@ -2954,16 +3492,20 @@ async fn handle_select_worker_mode(
                         reserve_slots,
                         rch_common::BuildLocation::Remote,
                         waiter,
-                        crate::disk_pressure::DiskHeadroomAdmission {
-                            requested_gib: request.disk_headroom_gib,
-                            capacity: worker.disk_capacity_observation().await,
-                        },
+                        disk,
                         Some(selected_endpoint.clone()),
+                        Some(source_topology.clone()),
+                        ctx.pool.project_lanes(id.as_str()),
                     );
-                    drop(config);
                     let state = match admission {
-                        Ok(Some(state)) => state,
-                        Ok(None) => {
+                        Ok(ActiveBuildAdmission::Admitted(state)) => *state,
+                        Ok(
+                            refusal @ (ActiveBuildAdmission::Rejected
+                            | ActiveBuildAdmission::DiskHeadroomRejected(_)
+                            | ActiveBuildAdmission::HeldForOlderWaiter
+                            | ActiveBuildAdmission::SourceFenceChanged),
+                        ) => {
+                            drop(circuit_permit);
                             worker.release_slots(reserve_slots).await;
                             if local_wrapper_id
                                 .as_deref()
@@ -2987,13 +3529,47 @@ async fn handle_select_worker_mode(
                                         .is_some_and(|id| ctx.history.has_queued_wrapper(id)),
                                 "wrapper already owns a queued selection"
                             );
-                            excluded_worker_ids.insert(id.as_str().to_string());
+                            if let ActiveBuildAdmission::DiskHeadroomRejected(reason) = refusal {
+                                // A concurrent release, reservation or probe changed
+                                // the final disk verdict. Re-evaluate the same allow-set
+                                // so stale capacity can refresh, contention can queue,
+                                // and a real shortage still returns its disk diagnostic.
+                                debug!(worker = %id, %reason, reservation_attempts, "Rechecking disk admission");
+                                classify_disk_refusal_only = reservation_attempts >= MAX_ATTEMPTS;
+                            } else if matches!(refusal, ActiveBuildAdmission::SourceFenceChanged) {
+                                if reservation_attempts >= MAX_ATTEMPTS {
+                                    return Ok(SelectionResponse {
+                                        worker: None,
+                                        reason: SelectionReason::AllWorkersBusy,
+                                        build_id: None,
+                                        diagnostics: None,
+                                    });
+                                }
+                                // A concurrent completion may already have
+                                // retired its source. Reconcile outside history
+                                // locks before deciding whether to exclude it,
+                                // preserving unrelated reservation/queue refusals.
+                                project_holds = project_exclusions(ctx, &request.project);
+                                excluded_worker_ids.extend(project_holds.keys().cloned());
+                            } else {
+                                if matches!(refusal, ActiveBuildAdmission::HeldForOlderWaiter) {
+                                    steered_off_hold = true;
+                                }
+                                excluded_worker_ids.insert(id.as_str().to_string());
+                            }
                             continue;
                         }
                         Err(error) => {
+                            // Durable publication may have reached storage.
+                            // Capacity stays fenced for restart recovery; hand
+                            // its probe to normal circuit outcome accounting.
+                            circuit_permit.commit();
                             return Err(error.into());
                         }
                     };
+                    // No await separates slot accounting, durable ownership,
+                    // and transferring the circuit probe to this operation.
+                    circuit_permit.commit();
                     let build_id = Some(state.id);
                     if !cfg!(test) {
                         metrics::inc_active_builds("remote");
@@ -3029,9 +3605,40 @@ async fn handle_select_worker_mode(
                             host,
                             user,
                             identity_file,
+                            remote_base: selected_endpoint.config.remote_base.clone(),
                             slots_available,
+                            reserved_slots: Some(state.slots),
                             speed_score,
                             declared_os,
+                            project_lane: state.project_lane,
+                            disk_budget: if state.disk_headroom_gib != 0 {
+                                Some(rch_common::BuildDiskBudget {
+                                    max_growth_bytes: u64::from(state.disk_headroom_gib)
+                                        * rch_common::BuildDiskBudget::GIB,
+                                    min_free_bytes: state
+                                        .disk_floor_gib
+                                        .saturating_mul(rch_common::BuildDiskBudget::GIB),
+                                    warm_policy: state.disk_warm_policy,
+                                })
+                            } else if state.recovered {
+                                // Legacy live rows are charged a cold allowance by
+                                // history, and replay must enforce the same charge.
+                                Some(rch_common::BuildDiskBudget {
+                                    max_growth_bytes: u64::from(
+                                        rch_common::BuildDiskBudget::growth_budget_gib(f64::from(
+                                            rch_common::BuildDiskBudget::cold_growth_gib(
+                                                &state.command,
+                                            )
+                                            .unwrap_or(16),
+                                        )),
+                                    ) * rch_common::BuildDiskBudget::GIB,
+                                    min_free_bytes: disk_budget
+                                        .map_or(0, |budget| budget.min_free_bytes),
+                                    warm_policy: None,
+                                })
+                            } else {
+                                None
+                            },
                         }),
                         reason: selection_reason,
                         build_id,
@@ -3053,7 +3660,7 @@ async fn handle_select_worker_mode(
                         diagnostics: None,
                     });
                 }
-                // Loop again - next selection will see reduced slot count.
+                // The next selection sees current capacity and runtime evidence.
             }
         }
         .await;
@@ -3061,6 +3668,7 @@ async fn handle_select_worker_mode(
         response
     }
 
+    let mut queue_candidates = std::collections::HashSet::new();
     let initial = if resumed.is_some() {
         SelectionResponse {
             worker: None,
@@ -3069,7 +3677,14 @@ async fn handle_select_worker_mode(
             diagnostics: None,
         }
     } else {
-        attempt_select_and_reserve(ctx, &request, local_wrapper_id.clone(), None).await?
+        attempt_select_and_reserve(
+            ctx,
+            &request,
+            local_wrapper_id.clone(),
+            None,
+            &mut queue_candidates,
+        )
+        .await?
     };
     if initial.worker.is_some()
         || !wait_for_worker
@@ -3086,10 +3701,11 @@ async fn handle_select_worker_mode(
         .unwrap_or_else(|| "<unknown>".to_string());
 
     let effective_queue_timeout_secs =
-        queue_wait_secs(request.job_mode, wait_timeout_secs, ctx.queue_timeout_secs);
-    let selection_digest = queue_environment_digest(ctx, &request, wait_timeout_secs)?;
+        queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs);
+    let selection_digest = queue_environment_digest(ctx, &request, wait)?;
+    recover_restart_admission(ctx).await;
     let admission = ctx.admission_barrier.read().await;
-    if *admission || ctx.history.ownership_failed() {
+    if admission.is_closed() || ctx.history.ownership_failed() {
         anyhow::ensure!(
             !resume_queued,
             "queued resume blocked by restart admission barrier"
@@ -3251,9 +3867,14 @@ async fn handle_select_worker_mode(
             ctx.history.owns_queued_waiter(&waiter),
             "queued waiter ownership lost"
         );
-        let response =
-            attempt_select_and_reserve(ctx, &request, local_wrapper_id.clone(), Some(&waiter))
-                .await?;
+        let response = attempt_select_and_reserve(
+            ctx,
+            &request,
+            local_wrapper_id.clone(),
+            Some(&waiter),
+            &mut queue_candidates,
+        )
+        .await?;
         if response.worker.is_some() {
             let _ = ctx.history.remove_queued_build(queued.id);
             ctx.history.update_queue_estimates();
@@ -3286,16 +3907,11 @@ async fn handle_select_worker_mode(
             return Ok(response);
         }
 
-        if request.job_mode
-            && queued.slots_needed > 1
-            && queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER
-        {
+        if request.job_mode && queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER {
             let current = ctx.history.queue_hold_of(queued.id);
-            match response
-                .diagnostics
-                .as_ref()
-                .and_then(|diagnostics| queue_hold_candidate(diagnostics, current.as_deref()))
-            {
+            match response.diagnostics.as_ref().and_then(|diagnostics| {
+                queue_hold_candidate(diagnostics, &queue_candidates, current.as_deref())
+            }) {
                 Some(worker_id) => {
                     if ctx.history.claim_queue_hold(
                         queued.id,
@@ -3308,7 +3924,7 @@ async fn handle_select_worker_mode(
                             worker = %worker_id,
                             slots = queued.slots_needed,
                             waited_secs = queued.queued_at_mono.elapsed().as_secs(),
-                            "Queue hold: draining a worker for a starving multi-slot job"
+                            "Queue hold: draining worker resources for a starving job"
                         );
                     }
                 }
@@ -3320,15 +3936,31 @@ async fn handle_select_worker_mode(
     }
 }
 
-/// Longest admission wait the daemon grants a `--job` request (bd-decdd).
+/// Generous upper bound for a client's explicit extended queue wait.
 const JOB_QUEUE_WAIT_CEILING_SECS: u64 = 24 * 3600;
 
-/// How long a queued request waits: the client's wait, capped at the daemon's
-/// queue timeout. A job never falls back to local (bd-decdd), so that cap only
-/// turned its wait into a refusal and a resubmission at the back of the queue;
-/// a job's longer wait is honoured up to a ceiling. The hook-exit check still
-/// drops a dead waiter's row.
-fn queue_wait_secs(job_mode: bool, client_secs: Option<u64>, daemon_secs: u64) -> u64 {
+/// This is part of the persisted queue identity. Standard must serialize as
+/// the original optional number so pre-upgrade waiters can still reattach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum QueueWait {
+    Standard(Option<u64>),
+    Batch { batch_wait_secs: u64 },
+}
+
+impl From<Option<u64>> for QueueWait {
+    fn from(value: Option<u64>) -> Self {
+        Self::Standard(value)
+    }
+}
+
+fn queue_wait_secs(job_mode: bool, wait: impl Into<QueueWait>, daemon_secs: u64) -> u64 {
+    let client_secs = match wait.into() {
+        QueueWait::Batch { batch_wait_secs } => {
+            return batch_wait_secs.min(JOB_QUEUE_WAIT_CEILING_SECS);
+        }
+        QueueWait::Standard(client_secs) => client_secs,
+    };
     let daemon_secs = daemon_secs.max(1);
     let cap = if job_mode {
         daemon_secs.max(JOB_QUEUE_WAIT_CEILING_SECS)
@@ -3339,7 +3971,7 @@ fn queue_wait_secs(job_mode: bool, client_secs: Option<u64>, daemon_secs: u64) -
         .filter(|secs| *secs > 0)
         .map_or(daemon_secs, |secs| secs.min(cap))
 }
-/// How long a multi-slot job waits before it may hold a worker (bd-decdd).
+/// How long a job waits before it may hold CPU or disk capacity (bd-decdd).
 const QUEUE_HOLD_AFTER: Duration = Duration::from_secs(120);
 
 struct QueueHoldRelease<'a> {
@@ -3353,21 +3985,25 @@ impl Drop for QueueHoldRelease<'_> {
     }
 }
 
-/// A worker that refused this request only for `slots.insufficient`: it
-/// passed every other gate and can hold the request once its slots free.
-/// Keeps the current hold while it still qualifies; otherwise prefers the
-/// worker closest to fitting.
+/// Hold only a worker that this selection round checked for suitability.
+/// Multi-slot jobs can drain CPU capacity; disk contention also qualifies
+/// single-slot jobs. Keep an existing hold across the required post-completion
+/// capacity probe, but never start a new hold from stale capacity alone.
 fn queue_hold_candidate(
     diagnostics: &rch_common::SelectionDiagnostics,
+    queue_candidates: &std::collections::HashSet<String>,
     current: Option<&str>,
 ) -> Option<String> {
     let candidates = diagnostics.workers.iter().filter(|worker| {
-        worker.total_slots >= diagnostics.estimated_cores
-            && worker
-                .reason_codes
-                .iter()
-                .map(String::as_str)
-                .eq(["slots.insufficient"])
+        queue_candidates.contains(worker.worker_id.as_str())
+            && worker.total_slots >= diagnostics.estimated_cores
+            && worker.reason_codes.len() == 1
+            && match worker.reason_codes[0].as_str() {
+                "slots.insufficient" => diagnostics.estimated_cores > 1,
+                "disk_headroom_reserved" => true,
+                "disk_headroom_awaiting_probe" => current == Some(worker.worker_id.as_str()),
+                _ => false,
+            }
     });
     let mut best: Option<&rch_common::WorkerSelectionDiagnostic> = None;
     for worker in candidates {
@@ -3388,147 +4024,698 @@ fn queue_hold_candidate(
     best.map(|worker| worker.worker_id.as_str().to_string())
 }
 
-/// Close admission before a restart and report the daemon-owned build/queue
-/// snapshot.  The caller must treat any nonempty list as a hard no-action and
-/// leave the barrier raised; only a fresh daemon instance may reopen it after
-/// a successful restart.  A failed restart can explicitly reopen the barrier
-/// with `close=false`.
-async fn handle_restart_admission(ctx: &DaemonContext, close: bool) -> RestartAdmissionResponse {
+fn maintenance_wall_ms() -> u64 {
+    u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
+struct MaintenanceQuery {
+    fence: MaintenanceFence,
+    purpose: String,
+    force: bool,
+    owner_identity: Option<ProcessIdentity>,
+}
+
+fn parse_maintenance_query(query: &str) -> Result<MaintenanceQuery> {
+    let mut values = std::collections::HashMap::new();
+    for parameter in query.split('&').filter(|value| !value.is_empty()) {
+        let (key, value) = parameter
+            .split_once('=')
+            .ok_or_else(|| anyhow!("invalid maintenance parameter"))?;
+        anyhow::ensure!(
+            matches!(
+                key,
+                "daemon_incarnation" | "token" | "purpose" | "force" | "owner_identity"
+            ),
+            "unknown maintenance parameter: {key}"
+        );
+        anyhow::ensure!(
+            values
+                .insert(key, percent_unescape_query_value(value))
+                .is_none(),
+            "duplicate maintenance parameter: {key}"
+        );
+    }
+    let daemon_incarnation = values
+        .remove("daemon_incarnation")
+        .ok_or_else(|| anyhow!("maintenance daemon_incarnation is required"))?;
+    let token = values
+        .remove("token")
+        .ok_or_else(|| anyhow!("maintenance token is required"))?;
+    for value in [&daemon_incarnation, &token] {
+        anyhow::ensure!(
+            Uuid::parse_str(value).is_ok_and(|uuid| uuid.to_string() == *value),
+            "maintenance fences require canonical UUIDs"
+        );
+    }
+    let purpose = values
+        .remove("purpose")
+        .unwrap_or_else(|| "maintenance".into());
+    anyhow::ensure!(
+        !purpose.is_empty() && purpose.len() <= 96 && !purpose.chars().any(char::is_control),
+        "invalid maintenance purpose"
+    );
+    let force = match values.remove("force").as_deref() {
+        None | Some("false" | "0") => false,
+        Some("true" | "1") => true,
+        _ => return Err(anyhow!("invalid maintenance force flag")),
+    };
+    let owner_identity = values
+        .remove("owner_identity")
+        .map(|record| {
+            ProcessIdentity::from_record(&record)
+                .filter(|identity| identity.to_record().as_deref() == Some(record.as_str()))
+                .ok_or_else(|| {
+                    anyhow!("maintenance owner_identity must be a canonical process birth record")
+                })
+        })
+        .transpose()?;
+    Ok(MaintenanceQuery {
+        fence: MaintenanceFence {
+            daemon_incarnation,
+            token,
+        },
+        purpose,
+        force,
+        owner_identity,
+    })
+}
+
+/// Invoked by worker admission, operator status, and an independent ticker.
+/// Taking the write lock fences recovery against any selection still reserving
+/// durable work, and against shutdown's final ownership/quiescence check.
+pub(crate) async fn recover_restart_admission(ctx: &DaemonContext) {
+    // Selection holds a shared guard through probing and durable reservation.
+    // An unconditional writer here makes an unrelated worker's slow SSH probe
+    // block every new selector, including each retry from the durable queue.
+    if !ctx.admission_barrier.read().await.needs_recovery_check() {
+        return;
+    }
     let mut admission = ctx.admission_barrier.write().await;
-    let was_closed = *admission;
-    let close = close || ctx.history.ownership_failed();
-    *admission = close;
-    let active_build_ids: Vec<u64> = ctx
+    admission.recover(Instant::now(), maintenance_wall_ms());
+    let events = admission.take_events();
+    drop(admission);
+    for event in events {
+        event.emit();
+    }
+}
+
+/// Retire explicitly released client evidence even when no operator asks for
+/// restart readiness. Cleanup has its own single-flight budget: a stuck fsync
+/// or payload read must not reserve the permit needed for read-only admission.
+pub(crate) fn start_client_lease_maintenance(ctx: DaemonContext) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(maintain_client_leases(
+        ctx,
+        Duration::from_secs(60),
+        Arc::new(ClientLeaseMaintenance::default()),
+    ))
+}
+
+async fn maintain_client_leases(
+    ctx: DaemonContext,
+    interval: Duration,
+    maintenance: Arc<ClientLeaseMaintenance>,
+) {
+    // Run once at startup, then skip missed ticks rather than catching up with
+    // repeated full censuses after a stalled filesystem or suspended daemon.
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        // Do not start optional work during restart/shutdown. An already
+        // running cleanup may finish under its gates without blocking census.
+        if ctx.admission_barrier.read().await.is_closed() {
+            continue;
+        }
+        if let Err(error) =
+            bounded_client_lease_maintenance(&ctx, maintenance.clone(), |_| Ok(())).await
+        {
+            debug!(%error, "Client lease maintenance deferred; retaining evidence");
+        }
+    }
+}
+
+async fn bounded_client_lease_scan(ctx: &DaemonContext) -> Result<Vec<String>> {
+    // Retain the permit inside the blocking task even if a caller times out.
+    // A stuck filesystem therefore cannot create an unbounded pile of scans.
+    let lease_dir = ctx.client_lease_dir.clone();
+    run_bounded_client_lease_scan(
+        ctx.client_lease_scans.clone(),
+        Duration::from_secs(3),
+        move |progress| {
+            inspect_client_leases(&lease_dir, ClientLeaseScanMode::Admission, progress, |_| {
+                Ok(())
+            })
+        },
+    )
+    .await
+}
+
+async fn bounded_client_lease_maintenance(
+    ctx: &DaemonContext,
+    maintenance: Arc<ClientLeaseMaintenance>,
+    before_reap: impl FnMut(&std::path::Path) -> Result<()> + Send + 'static,
+) -> Result<Vec<String>> {
+    let lease_dir = ctx.client_lease_dir.clone();
+    run_bounded_client_lease_scan(
+        maintenance.scans.clone(),
+        Duration::from_secs(3),
+        move |progress| {
+            inspect_client_leases(
+                &lease_dir,
+                ClientLeaseScanMode::Maintenance(maintenance),
+                progress,
+                before_reap,
+            )
+        },
+    )
+    .await
+}
+
+async fn run_bounded_client_lease_scan(
+    scans: std::sync::Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+    scan: impl FnOnce(&ClientLeaseScanProgress) -> Result<Vec<String>> + Send + 'static,
+) -> Result<Vec<String>> {
+    let permit = scans
+        .try_acquire_owned()
+        .map_err(|_| anyhow!("client lease scan already in progress"))?;
+    let progress = std::sync::Arc::new(ClientLeaseScanProgress::default());
+    let task_progress = progress.clone();
+    tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            scan(&task_progress)
+        }),
+    )
+    .await
+    .map_err(|_| {
+        let enumeration_complete = progress.enumeration_complete.load(Ordering::Acquire);
+        anyhow!(
+            "client lease scan timed out: inspected {} of {} lease journals among {} directory entries{}; quiescence is unknown. Preview safe reclamation with `rch jobs prune --older-than 1h`",
+            progress.inspected.load(Ordering::Relaxed),
+            progress.journals.load(Ordering::Relaxed),
+            progress.entries.load(Ordering::Relaxed),
+            if enumeration_complete { "" } else { " discovered so far (enumeration incomplete)" },
+        )
+    })?
+    .map_err(|error| anyhow!("client lease scan task failed: {error}"))?
+}
+
+async fn admission_response(
+    ctx: &DaemonContext,
+    admission: &mut RestartAdmissionState,
+    include_leases: bool,
+) -> RestartAdmissionResponse {
+    let scan = if include_leases {
+        bounded_client_lease_scan(ctx).await
+    } else {
+        Ok(Vec::new())
+    };
+    // The scan can outlive the operator or its deadline. Never return a stale
+    // successful acquisition after recovery has invalidated its fence.
+    admission.recover(Instant::now(), maintenance_wall_ms());
+    let mut response = admission.snapshot(Instant::now(), ctx.history.ownership_failure_reason());
+    // A build whose wrapper exited here long ago has nobody to interrupt,
+    // and its durable ownership survives the restart. Waiting on it made
+    // every drain (and the nightly update's restart) wait forever.
+    let now = Instant::now();
+    let (orphaned, active): (Vec<_>, Vec<_>) = ctx
         .history
         .active_builds()
         .into_iter()
-        .map(|build| build.id)
-        .collect();
-    let queued_build_ids: Vec<u64> = ctx
+        .partition(|build| crate::cancellation::is_orphaned_build(build, now));
+    response.active_build_ids = active.into_iter().map(|build| build.id).collect();
+    response.orphaned_build_ids = orphaned.into_iter().map(|build| build.id).collect();
+    response.queued_build_ids = ctx
         .history
         .queued_builds()
         .into_iter()
         .map(|build| build.id)
         .collect();
-    // spawn_blocking: the scan does filesystem I/O and per-lease liveness
-    // syscalls; inline on a runtime thread it starved the accept loop when the
-    // lease directory grew large (bd-daspu).
-    let client_lease_scan = tokio::task::spawn_blocking(nonterminal_client_lease_ids)
-        .await
-        .unwrap_or_else(|error| Err(anyhow!("lease scan task failed: {error}")));
-    let (client_lease_ids, client_lease_scan_error) = match client_lease_scan {
-        Ok(ids) => (ids, None),
-        Err(error) => (Vec::new(), Some(error.to_string())),
-    };
-    let restart_permitted = close
-        && !was_closed
-        && active_build_ids.is_empty()
-        && queued_build_ids.is_empty()
-        && client_lease_ids.is_empty()
-        && client_lease_scan_error.is_none();
-    RestartAdmissionResponse {
-        admission_closed: close,
-        restart_permitted,
-        active_build_ids,
-        queued_build_ids,
-        client_lease_ids,
-        client_lease_scan_error,
+    match scan {
+        Ok(ids) => response.client_lease_ids = ids,
+        Err(error) => response.client_lease_scan_error = Some(error.to_string()),
     }
+    response.restart_permitted = include_leases
+        && response.maintenance_closed
+        && !response.shutdown_committed
+        && !response.ownership_failed
+        && response.active_build_ids.is_empty()
+        && response.queued_build_ids.is_empty()
+        && response.client_lease_ids.is_empty()
+        && response.client_lease_scan_error.is_none();
+    response
 }
 
-/// Snapshot restart admission without changing the barrier.  The hook calls
-/// this after it writes its durable lease and before worker selection, so an
-/// established remediator can refuse new work without a selection race.
+fn maintenance_failure(
+    mut response: RestartAdmissionResponse,
+    reason: &str,
+) -> RestartAdmissionResponse {
+    response.success = false;
+    response.status = reason.into();
+    response.restart_permitted = false;
+    response.message = Some(format!(
+        "Maintenance operation refused: {reason}. Inspect `rch daemon admission status --json`; only the current owner can release or stop the daemon, and abandoned operations recover after their deadline."
+    ));
+    response
+}
+
+async fn handle_restart_admission(
+    ctx: &DaemonContext,
+    fence: &MaintenanceFence,
+    action: MaintenanceAction,
+    connection_peer: Option<&MaintenancePeer>,
+) -> RestartAdmissionResponse {
+    let mut admission = ctx.admission_barrier.write().await;
+    let response = async {
+        admission.recover(Instant::now(), maintenance_wall_ms());
+        // Verify the original connection identity under the lock, after any
+        // request/lock wait. Do not recapture a replacement process as owner.
+        let peer = connection_peer.and_then(MaintenancePeer::revalidate);
+        let include_leases = matches!(
+            action,
+            MaintenanceAction::Acquire { .. } | MaintenanceAction::Renew
+        );
+        let releasing = matches!(
+            action,
+            MaintenanceAction::Release | MaintenanceAction::Recover
+        );
+        let (result, status) = match action {
+            MaintenanceAction::Acquire {
+                purpose,
+                owner_identity,
+            } => {
+                let result = peer
+                    .ok_or("maintenance_peer_identity_unknown")
+                    .and_then(|peer| peer.validate_acquisition_identity(&owner_identity))
+                    .and_then(|()| {
+                        admission.acquire(
+                            fence,
+                            peer,
+                            purpose,
+                            Instant::now(),
+                            maintenance_wall_ms(),
+                        )
+                    });
+                (result, "acquired")
+            }
+            MaintenanceAction::Renew => (
+                admission.renew(fence, peer, Instant::now(), maintenance_wall_ms()),
+                "renewed",
+            ),
+            MaintenanceAction::Release => (admission.release(fence, peer), "released"),
+            MaintenanceAction::Recover => (admission.validate_recovery(fence), "recovered"),
+        };
+        let mut response =
+            admission_response(ctx, &mut admission, include_leases && result.is_ok()).await;
+        if let Err(reason) = result {
+            return maintenance_failure(response, reason);
+        }
+        if releasing && response.admission_closed {
+            return maintenance_failure(response, "ownership_failed");
+        }
+        if !releasing
+            && admission
+                .validate_owner(fence, connection_peer.and_then(MaintenancePeer::revalidate))
+                .is_err()
+        {
+            return maintenance_failure(response, "maintenance_ownership_lost");
+        }
+        response.status = status.into();
+        response
+    }
+    .await;
+    let events = admission.take_events();
+    drop(admission);
+    for event in events {
+        event.emit();
+    }
+    response
+}
+
+async fn handle_shutdown(
+    ctx: &DaemonContext,
+    fence: &MaintenanceFence,
+    force: bool,
+    connection_peer: Option<&MaintenancePeer>,
+    shutdown_tx: &tokio::sync::mpsc::Sender<()>,
+) -> RestartAdmissionResponse {
+    let mut admission = ctx.admission_barrier.write().await;
+    let response = async {
+        admission.recover(Instant::now(), maintenance_wall_ms());
+        if let Err(reason) =
+            admission.validate_owner(fence, connection_peer.and_then(MaintenancePeer::revalidate))
+        {
+            return maintenance_failure(
+                admission_response(ctx, &mut admission, false).await,
+                reason,
+            );
+        }
+        let response = admission_response(ctx, &mut admission, !force).await;
+        if !force && !response.restart_permitted {
+            return maintenance_failure(response, "shutdown_blocked");
+        }
+        // Revalidate after the filesystem scan, under the same lock that selection
+        // needs. Expiry or owner death during the scan invalidates this operation.
+        if let Err(reason) =
+            admission.commit_shutdown(fence, connection_peer.and_then(MaintenancePeer::revalidate))
+        {
+            return maintenance_failure(response, reason);
+        }
+        match shutdown_tx.try_send(()) {
+            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                // Arm before any logging or subsequent await. An output sink or
+                // stalled runtime cannot strand a committed, closed barrier.
+                crate::arm_shutdown_watchdog();
+                let mut committed = admission_response(ctx, &mut admission, false).await;
+                committed.status = "shutting_down".into();
+                committed
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                admission.rollback_shutdown_send_failure();
+                maintenance_failure(
+                    admission_response(ctx, &mut admission, false).await,
+                    "shutdown_delivery_failed",
+                )
+            }
+        }
+    }
+    .await;
+    let events = admission.take_events();
+    drop(admission);
+    for event in events {
+        event.emit();
+    }
+    if response.shutdown_committed && response.success {
+        info!(
+            daemon_incarnation = %response.daemon_incarnation,
+            token = %fence.token,
+            deadline_secs = 30,
+            "Committed daemon shutdown; admission remains closed until process exit, with a bounded process deadline"
+        );
+    }
+    response
+}
+
+pub(crate) async fn restart_admission_snapshot(
+    ctx: &DaemonContext,
+    include_leases: bool,
+) -> RestartAdmissionResponse {
+    let mut admission = ctx.admission_barrier.write().await;
+    admission.recover(Instant::now(), maintenance_wall_ms());
+    let response = admission_response(ctx, &mut admission, include_leases).await;
+    let events = admission.take_events();
+    drop(admission);
+    for event in events {
+        event.emit();
+    }
+    response
+}
+
+/// Status may recover a dead/expired operator, but never another live operation.
 async fn restart_admission_status(ctx: &DaemonContext) -> RestartAdmissionResponse {
-    let admission = ctx.admission_barrier.read().await;
-    let active_build_ids: Vec<u64> = ctx
-        .history
-        .active_builds()
-        .into_iter()
-        .map(|build| build.id)
-        .collect();
-    let queued_build_ids: Vec<u64> = ctx
-        .history
-        .queued_builds()
-        .into_iter()
-        .map(|build| build.id)
-        .collect();
-    // spawn_blocking: the scan does filesystem I/O and per-lease liveness
-    // syscalls; inline on a runtime thread it starved the accept loop when the
-    // lease directory grew large (bd-daspu).
-    let client_lease_scan = tokio::task::spawn_blocking(nonterminal_client_lease_ids)
-        .await
-        .unwrap_or_else(|error| Err(anyhow!("lease scan task failed: {error}")));
-    let (client_lease_ids, client_lease_scan_error) = match client_lease_scan {
-        Ok(ids) => (ids, None),
-        Err(error) => (Vec::new(), Some(error.to_string())),
-    };
-    RestartAdmissionResponse {
-        admission_closed: *admission || ctx.history.ownership_failed(),
-        restart_permitted: false,
-        active_build_ids,
-        queued_build_ids,
-        client_lease_ids,
-        client_lease_scan_error,
+    restart_admission_snapshot(ctx, true).await
+}
+
+struct ClientLeaseMaintenance {
+    scans: Arc<tokio::sync::Semaphore>,
+    // Scheduling only, never deletion authority. Keep it in the blocking
+    // owner's state so progress survives a timed-out or cancelled caller.
+    resume_after: Mutex<Option<std::ffi::OsString>>,
+}
+
+impl Default for ClientLeaseMaintenance {
+    fn default() -> Self {
+        Self {
+            scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            resume_after: Mutex::new(None),
+        }
     }
 }
 
-/// Return every client lease that is not both terminal and explicitly
-/// acknowledged by the daemon.  A malformed directory entry fails closed: a
-/// restart cannot claim a zero-state snapshot when durable evidence is
-/// unreadable.
-fn nonterminal_client_lease_ids() -> Result<Vec<String>> {
-    scan_client_leases(&default_job_lease_directory())
+#[derive(Clone)]
+enum ClientLeaseScanMode {
+    Admission,
+    Maintenance(Arc<ClientLeaseMaintenance>),
 }
 
-/// The scan behind [`nonterminal_client_lease_ids`], parameterized on the
-/// directory so tests exercise it against a temp dir without env games.
+/// Progress is diagnostic only. A partial census never grants restart.
+#[derive(Default)]
+struct ClientLeaseScanProgress {
+    entries: AtomicUsize,
+    journals: AtomicUsize,
+    inspected: AtomicUsize,
+    enumeration_complete: AtomicBool,
+}
+
+const CLIENT_LEASE_CLEANUP_JOBS: usize = 64;
+
+/// Readiness never spends its deadline on optional history cleanup. A malformed
+/// journal still fails closed, including after a large nonblocking prefix.
+#[cfg(test)]
 fn scan_client_leases(lease_dir: &std::path::Path) -> Result<Vec<String>> {
-    let entries = match std::fs::read_dir(lease_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(anyhow!("cannot inspect {}: {error}", lease_dir.display())),
+    inspect_client_leases(
+        lease_dir,
+        ClientLeaseScanMode::Admission,
+        &ClientLeaseScanProgress::default(),
+        |_| Ok(()),
+    )
+}
+
+#[cfg(test)]
+fn reap_client_leases(lease_dir: &std::path::Path) -> Result<Vec<String>> {
+    reap_client_leases_with(lease_dir, |_| Ok(()))
+}
+
+#[cfg(test)]
+fn reap_client_leases_with(
+    lease_dir: &std::path::Path,
+    before_reap: impl FnMut(&std::path::Path) -> Result<()>,
+) -> Result<Vec<String>> {
+    inspect_client_leases(
+        lease_dir,
+        ClientLeaseScanMode::Maintenance(Arc::new(ClientLeaseMaintenance::default())),
+        &ClientLeaseScanProgress::default(),
+        before_reap,
+    )
+}
+
+fn inspect_client_leases(
+    lease_dir: &std::path::Path,
+    mode: ClientLeaseScanMode,
+    progress: &ClientLeaseScanProgress,
+    mut before_reap: impl FnMut(&std::path::Path) -> Result<()>,
+) -> Result<Vec<String>> {
+    let directory = match JobLeaseDirectory::open_if_exists(lease_dir) {
+        Ok(Some(directory)) => directory,
+        Ok(None) => return Ok(Vec::new()),
+        Err(error) => return Err(anyhow!("cannot inspect {}: {error:#}", lease_dir.display())),
     };
+    let entries = directory.entries()?;
+    let mut journals = Vec::new();
+    // Enumerate once before opening journals, so slow reads can name both the
+    // complete directory size and the journal progress in a timeout. Sidecars
+    // and persistent gates count toward directory size but are never opened.
+    for entry in entries {
+        let name =
+            entry.map_err(|error| anyhow!("cannot enumerate {}: {error}", lease_dir.display()))?;
+        progress.entries.fetch_add(1, Ordering::Relaxed);
+        if std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            journals.push(name);
+            progress.journals.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    directory.verify()?;
+    progress.enumeration_complete.store(true, Ordering::Release);
+
+    let maintenance = match &mode {
+        ClientLeaseScanMode::Admission => None,
+        ClientLeaseScanMode::Maintenance(maintenance) => Some(maintenance),
+    };
+    if let Some(maintenance) = maintenance {
+        journals.sort();
+        let resume_after = maintenance
+            .resume_after
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(resume_after) = resume_after {
+            let first = journals.partition_point(|name| name <= &resume_after);
+            journals.rotate_left(first);
+        }
+    }
 
     let now_unix_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
     let mut blocked = Vec::new();
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| anyhow!("cannot enumerate {}: {error}", lease_dir.display()))?;
-        if entry
-            .path()
-            .extension()
-            .is_none_or(|extension| extension != "json")
-        {
+    // Every cleanup attempt, including a no-recipe journal, shares these
+    // budgets. Exhaustion defers mutations, never the remaining census.
+    let mut cleanup_jobs = CLIENT_LEASE_CLEANUP_JOBS;
+    // A valid maximum-size payload must still fit alongside its bounded
+    // journal. Keep independent quotas rather than silently excluding it.
+    let mut cleanup_payload_bytes = rch_common::job_identity::JOB_CUSTODY_RELEASE_MAX_BYTES;
+    let mut cleanup_journal_bytes = rch_common::job_identity::MAX_JOB_LEASE_JOURNAL_BYTES;
+    for name in journals {
+        let path = lease_dir.join(&name);
+        let bytes = match directory.read_lease_bytes(&name) {
+            Ok(bytes) => bytes,
+            Err(error) if lease_journal_not_found(&error) => {
+                // A concurrent supported prune may remove a finished journal
+                // after enumeration. The held parent must still be current;
+                // a renamed/disappeared directory is not proof of quiescence.
+                directory.verify()?;
+                progress.inspected.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            Err(error) if maintenance.is_some() => {
+                directory.verify()?;
+                progress.inspected.fetch_add(1, Ordering::Relaxed);
+                debug!(path = %path.display(), error = %format!("{error:#}"), "Retaining unreadable lease; continuing optional maintenance");
+                continue;
+            }
+            Err(error) => {
+                return Err(anyhow!("cannot read {}: {error:#}", path.display()));
+            }
+        };
+        progress.inspected.fetch_add(1, Ordering::Relaxed);
+        if torn_legacy_lease(&path, &bytes) {
             continue;
         }
-        let bytes = std::fs::read(entry.path())
-            .map_err(|error| anyhow!("cannot read {}: {error}", entry.path().display()))?;
-        let lease: DurableJobLease = serde_json::from_slice(&bytes)
-            .map_err(|error| anyhow!("cannot parse {}: {error}", entry.path().display()))?;
+        let lease: DurableJobLease = match serde_json::from_slice(&bytes) {
+            Ok(lease) => lease,
+            Err(error) if maintenance.is_some() => {
+                directory.verify()?;
+                debug!(path = %path.display(), %error, "Retaining malformed lease; continuing optional maintenance");
+                continue;
+            }
+            Err(error) => return Err(anyhow!("cannot parse {}: {error}", path.display())),
+        };
         if lease_blocks_restart(&lease, now_unix_ms, || {
             owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref())
         }) {
             blocked.push(lease.identity.local_wrapper_id);
-        } else if now_unix_ms.saturating_sub(lease.heartbeat_unix_ms) >= LEASE_REAP_RETENTION_MS
-            && !lease_owns_unretired_source(&lease)
+        } else if let Some(maintenance) = maintenance
+            && cleanup_jobs > 0
+            && lease_reap_candidate(&path, &lease, now_unix_ms, LEASE_REAP_RETENTION_MS)
+            && lease_bytes_fully_modeled(&bytes, &lease)
         {
-            // Reap the file: it no longer blocks restart (terminal+acked, or
-            // provably dead and stale) and its last heartbeat is over the
-            // retention window, so it is pure history. Nothing else ever
-            // removed these — 18k of them accumulated in days and made every
-            // admission re-scan (and re-probe) all of them (bd-daspu). Best
-            // effort: a remove that fails just means we scan it again.
-            let _ = std::fs::remove_file(entry.path());
+            let payload_bytes = lease.custody_release.as_ref().map_or(0, |release| {
+                release
+                    .payloads
+                    .iter()
+                    .map(|payload| payload.bytes)
+                    .sum::<u64>()
+            });
+            let journal_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if payload_bytes > cleanup_payload_bytes || journal_bytes > cleanup_journal_bytes {
+                // Resume at this candidate with fresh quotas next time. Taking
+                // smaller later candidates indefinitely could starve this one.
+                cleanup_jobs = 0;
+                continue;
+            }
+            cleanup_jobs -= 1;
+            cleanup_payload_bytes -= payload_bytes;
+            cleanup_journal_bytes -= journal_bytes;
+            // Advance before trying a gate: busy or unreadable gates consume
+            // bounded work too, and cannot monopolize every future pass.
+            *maintenance
+                .resume_after
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(name.clone());
+            let result = before_reap(&path).and_then(|()| {
+                directory.verify()?;
+                reap_client_lease(&directory, &path, &lease, &bytes, now_unix_ms)
+            });
+            match result {
+                Ok(Some(wrapper)) => blocked.push(wrapper),
+                Ok(None) => {}
+                Err(error) => {
+                    // Optional cleanup cannot make restart readiness fail.
+                    // Changed/unknown evidence is retained for a later scan.
+                    debug!(path = %path.display(), %error, "Client lease cleanup deferred; retaining evidence");
+                }
+            }
         }
     }
+    directory.verify()?;
     blocked.sort();
     Ok(blocked)
 }
 
-/// How long a non-blocking lease is kept after its last heartbeat before the
-/// scan reaps its file. Long enough for post-mortem inspection of a just
-/// finished job; short enough that the directory stays bounded.
+fn lease_journal_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn reap_client_lease(
+    directory: &JobLeaseDirectory,
+    path: &std::path::Path,
+    expected: &DurableJobLease,
+    expected_bytes: &[u8],
+    now_unix_ms: u64,
+) -> Result<Option<String>> {
+    // Writers and detached recovery own this same persistent gate. The first
+    // read is only a candidate; reload before authorizing any mutation.
+    let Some(gate) = JobJournalGate::try_acquire(path)? else {
+        return Ok(None);
+    };
+    directory.verify_gate(&gate)?;
+    let (snapshot, current_bytes) = match gate.read_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) if lease_journal_not_found(&error) => {
+            gate.verify()?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let current: DurableJobLease = serde_json::from_slice(&current_bytes)
+        .with_context(|| format!("cannot reload {}", path.display()))?;
+    if lease_blocks_restart(&current, now_unix_ms, || {
+        owner_presence(current.wrapper_pid, current.owner_identity().as_ref())
+    }) {
+        return Ok(Some(current.identity.local_wrapper_id));
+    }
+    if current != *expected
+        || current_bytes != expected_bytes
+        || !lease_reap_candidate(path, &current, now_unix_ms, LEASE_REAP_RETENTION_MS)
+        || !lease_bytes_fully_modeled(&current_bytes, &current)
+    {
+        return Ok(None);
+    }
+    if current.custody_release.is_some()
+        && !gate.remove_released_payloads_if_unchanged(&snapshot, &current_bytes)?
+    {
+        return Ok(None);
+    }
+    // The exact released payload set precedes its index. Persistent gates,
+    // predecessor snapshots, sources, staging and caller outputs stay intact.
+    let _ = gate.remove_journal_if_unchanged(&snapshot, &current_bytes)?;
+    Ok(None)
+}
+
+/// Wrappers before atomic journal publication created the file and then wrote
+/// it, so ENOSPC or a crash in between left an empty journal. Once no writer can
+/// still be filling it, it names no job and holds no recovery recipe, so it
+/// cannot block a restart. Before this check, one such file made every scan
+/// fail, which left restart readiness unknown for good. The file stays on disk.
+fn torn_legacy_lease(path: &std::path::Path, bytes: &[u8]) -> bool {
+    bytes.is_empty()
+        && std::fs::symlink_metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| {
+                age >= std::time::Duration::from_millis(DEAD_WRAPPER_HEARTBEAT_STALE_MS)
+            })
+}
+
+/// How long an acknowledged terminal lease is kept after its last heartbeat
+/// before the scan may reap its explicitly released evidence or no-recipe file.
+/// Failed, archived, recovered and legacy evidence retains its existing policy.
 const LEASE_REAP_RETENTION_MS: u64 = 60 * 60 * 1000;
 
 /// Heartbeat age past which a lease whose wrapper owner is provably absent is
@@ -3556,13 +4743,15 @@ const DEAD_WRAPPER_HEARTBEAT_STALE_MS: u64 = 15 * 60 * 1000;
 /// can release its worker-side source claim (`rch jobs recover`). Reaping it
 /// after its wrapper died stranded the claim forever and fenced every
 /// overlapping build on that worker (bd-dmg2k: 69 such claims fleet-wide).
-/// Only a recipe that names worker-side ownership (source roots, a source
-/// pair, or a tree to retire) needs keeping.
+/// Worker source fencing applies to unretired recipes that name source roots,
+/// a source pair, or a tree to retire. Journal custody has a separate, broader
+/// retention predicate.
 /// Workers this project must not be placed on: one running build per project
 /// per worker, workers whose failed build's client lease still owns worker
 /// source (their registry would refuse the same root, bd-jqhno), and workers
 /// whose live checkout of the project refused a recent sync (bd-fbtws), and
 /// workers where another owner recently kept the project's source (bd-p3kuz).
+#[cfg(test)]
 fn project_excluded_workers(
     ctx: &DaemonContext,
     project: &str,
@@ -3570,57 +4759,67 @@ fn project_excluded_workers(
     project_exclusions(ctx, project).into_keys().collect()
 }
 
-/// The fork still permits one active project per worker. Do not invent lane
-/// configuration or import the newer lane scheduler merely to explain this
-/// existing exclusion. Other fences keep the same priority and lifetime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why selection skips a worker for one project. Selection only needs the
+/// set; `rch diagnose` names the cause (GH #125).
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ProjectExclusion {
-    ActiveBuild,
-    SourceFenced,
+    /// Every project lane on the worker holds an active build of it.
+    LanesFull,
+    /// A failed build's client lease still owns the project's source there.
+    SourceFenced(String),
+    /// The worker's live checkout of the project refused a source sync.
     LiveCheckout,
+    /// Another owner held the project's source there past the admission wait.
     SourceBusy,
 }
 
 impl ProjectExclusion {
-    fn reason_code(self) -> &'static str {
+    fn reason_code(&self) -> &'static str {
         match self {
-            Self::ActiveBuild => "project.active_build",
-            Self::SourceFenced => "project.source_fenced",
+            Self::LanesFull => "project.lanes_full",
+            Self::SourceFenced(_) => "project.source_fenced",
             Self::LiveCheckout => "project.live_checkout_fenced",
             Self::SourceBusy => "project.source_busy_fenced",
         }
     }
 
-    fn reason(self) -> &'static str {
+    fn reason(&self) -> String {
         match self {
-            Self::ActiveBuild => "this worker already has an active build for this project",
-            Self::SourceFenced => {
-                "a failed build's client lease still owns this project's source on this worker"
-            }
+            Self::LanesFull => "every project lane on this worker holds an active build".into(),
+            Self::SourceFenced(wrapper) => format!(
+                "a failed build's client lease has unresolved source on this worker; run `rch jobs recover {wrapper}`"
+            ),
             Self::LiveCheckout => {
-                "this worker's live checkout of the project refused a source sync"
+                "this worker's live checkout of the project refused a source sync".into()
             }
-            Self::SourceBusy => "another owner holds this project's source on this worker",
+            Self::SourceBusy => "another owner holds this project's source on this worker".into(),
         }
     }
 }
 
+/// The workers excluded for `project`, each with the first cause found.
 fn project_exclusions(
     ctx: &DaemonContext,
     project: &str,
 ) -> std::collections::HashMap<String, ProjectExclusion> {
-    let mut excluded: std::collections::HashMap<_, _> = ctx
+    // A worker is full for this project once every one of its project lanes
+    // holds an active build (bd-sgvod; one lane unless daemon.toml says more).
+    let mut excluded: std::collections::HashMap<String, ProjectExclusion> = ctx
         .history
-        .active_workers_for_project(project)
+        .active_build_counts_for_project(project)
         .into_iter()
-        .map(|worker| (worker, ProjectExclusion::ActiveBuild))
+        .filter(|(worker, count)| *count >= ctx.pool.project_lanes(worker) as usize)
+        .map(|(worker, _)| (worker, ProjectExclusion::LanesFull))
         .collect();
+    let owners = ctx.history.source_fence_owners(project, |wrapper| {
+        crate::cancellation::client_lease_owns_source(&ctx.client_lease_dir, wrapper)
+    });
+    for (worker, wrapper) in owners {
+        excluded
+            .entry(worker)
+            .or_insert(ProjectExclusion::SourceFenced(wrapper));
+    }
     let fences = [
-        (
-            ctx.history
-                .source_fenced_workers(project, crate::cancellation::client_lease_owns_source),
-            ProjectExclusion::SourceFenced,
-        ),
         (
             ctx.history.live_checkout_fenced_workers(project),
             ProjectExclusion::LiveCheckout,
@@ -3632,26 +4831,29 @@ fn project_exclusions(
     ];
     for (workers, cause) in fences {
         for worker in workers {
-            excluded.entry(worker).or_insert(cause);
+            excluded.entry(worker).or_insert_with(|| cause.clone());
         }
     }
     excluded
 }
 
+/// Name each project exclusion's actual cause in the per-worker diagnostics.
+/// The selector reports them all as `active_project_exclusion` because it
+/// sees only the excluded set; that code stays for existing consumers.
 fn describe_project_exclusions(
     diagnostics: &mut rch_common::SelectionDiagnostics,
     exclusions: &std::collections::HashMap<String, ProjectExclusion>,
 ) {
     for worker in &mut diagnostics.workers {
-        if let Some(cause) = exclusions.get(worker.worker_id.as_str())
-            && worker
-                .reason_codes
-                .iter()
-                .any(|code| code == "active_project_exclusion")
+        let Some(cause) = exclusions.get(worker.worker_id.as_str()) else {
+            continue;
+        };
+        if worker
+            .reason_codes
+            .iter()
+            .any(|code| code == "active_project_exclusion")
         {
-            // Retain the existing broad code for consumers, then add the
-            // precise cause. A not-requested worker keeps its earlier denial.
-            worker.final_reason = cause.reason().to_string();
+            worker.final_reason = cause.reason();
             worker.reason_codes.push(cause.reason_code().to_string());
         }
     }
@@ -3679,35 +4881,161 @@ pub(crate) fn lease_blocks_restart(
     if lease.state.is_terminal() && lease.terminal_acknowledged {
         return false;
     }
-    let heartbeat_stale =
-        now_unix_ms.saturating_sub(lease.heartbeat_unix_ms) >= DEAD_WRAPPER_HEARTBEAT_STALE_MS;
+    if lease_waits_for_restart_admission(lease) {
+        // A new wrapper waiting outside the gate owns no execution, queue row
+        // or worker source. Counting it as active makes every new build extend
+        // a drain forever. Its live journal is retained separately by the scan.
+        return false;
+    }
+    // A durable timestamp from a future wall clock cannot establish recent
+    // liveness. Fall back to identity, keeping live/unknown owners conservative.
+    let heartbeat_stale = lease.heartbeat_unix_ms > now_unix_ms
+        || now_unix_ms.saturating_sub(lease.heartbeat_unix_ms) >= DEAD_WRAPPER_HEARTBEAT_STALE_MS;
     if !heartbeat_stale {
         return true;
     }
     wrapper_presence() != OwnerPresence::Absent
 }
 
+fn lease_waits_for_restart_admission(lease: &DurableJobLease) -> bool {
+    lease.phase == "restart_admission_wait"
+        && lease.state == rch_common::job_identity::JobLifecycleState::Queued
+        && lease.identity.remote_build_id.is_none()
+        && lease.worker_id.is_none()
+        && lease.recovery.is_none()
+        && lease.exit_code.is_none()
+        && !lease.terminal_acknowledged
+}
+
+/// Failed growth is a lower bound from a stopped worker execution. It cannot
+/// qualify a successful result or replace the complete retained-pool proof.
+/// The durable owner applies the tighter cold/warm bound before completion.
+fn validate_failed_disk_growth(request: &ReleaseRequest) -> Result<()> {
+    anyhow::ensure!(
+        request.disk_peak_growth_bytes.is_none_or(|growth| {
+            request.exit_code == Some(137)
+                && request.build_id.is_some_and(|id| id > 0)
+                && request.worker_fault
+                && request.disk_observation.is_none()
+                && request.disk_peak_output_bytes.is_some_and(|peak| {
+                    peak <= i64::MAX as u64
+                        && growth <= i64::MAX as u64
+                        && growth <= peak.saturating_mul(2)
+                })
+        }),
+        "Failed disk growth requires bounded output and a started worker failure"
+    );
+    Ok(())
+}
+
+/// Handle a release-worker request that has no connection peer.
+#[cfg(test)]
+pub(crate) async fn handle_release_worker(
+    ctx: &DaemonContext,
+    request: ReleaseRequest,
+) -> Result<()> {
+    handle_release_worker_from(ctx, request, None).await
+}
+
 /// Handle a release-worker request.
-async fn handle_release_worker(ctx: &DaemonContext, request: ReleaseRequest) -> Result<()> {
+///
+/// `peer` is the release connection's kernel-reported process, captured when
+/// the connection was accepted. It is consulted only for a release that omits
+/// `local_wrapper_id` (GH #119, see [`BuildHistory::legacy_release_wrapper`]).
+async fn handle_release_worker_from(
+    ctx: &DaemonContext,
+    mut request: ReleaseRequest,
+    peer: Option<&MaintenancePeer>,
+) -> Result<()> {
+    validate_failed_disk_growth(&request)?;
+    anyhow::ensure!(
+        request.disk_peak_output_bytes.is_none() || request.exit_code.is_some(),
+        "Disk output measurement requires an explicit release exit code"
+    );
+    anyhow::ensure!(
+        request.disk_observation.as_ref().is_none_or(|observation| {
+            request.exit_code.is_some()
+                && request
+                    .disk_peak_output_bytes
+                    .is_some_and(|peak| observation.valid_for_peak(peak))
+        }),
+        "Disk observation requires a valid peak and explicit release exit code"
+    );
     let _release_guard = ctx.history.lock_releases().await;
+    if request.local_wrapper_id.is_none()
+        && let (Some(build_id), Some(peer)) = (request.build_id, peer)
+        && let Some(wrapper) = ctx.history.legacy_release_wrapper(
+            build_id,
+            request.worker_id.as_str(),
+            peer.pid,
+            &peer.identity,
+        )
+    {
+        info!(
+            build_id,
+            worker_id = %request.worker_id,
+            local_wrapper_id = %wrapper,
+            client_pid = peer.pid,
+            "Accepting a release without local_wrapper_id from the build's own client \
+             process (pre-2.1 client, GH #119)"
+        );
+        request.local_wrapper_id = Some(wrapper);
+    }
     let started = std::time::Instant::now();
     let exit_code = request.exit_code.unwrap_or(0);
     let worker_disk_full = exit_code != 0 && request.worker_disk_full;
+    if let Some(mismatch) = &request.worker_source_topology_mismatch {
+        anyhow::ensure!(
+            exit_code != 0,
+            "successful release cannot report incompatible topology"
+        );
+        ctx.history.record_source_topology_mismatch(
+            request
+                .build_id
+                .context("source topology refusal requires durable build_id")?,
+            request.worker_id.as_str(),
+            request.local_wrapper_id.as_deref(),
+            mismatch,
+        )?;
+    }
     let (release_worker_id, release_slots, record, remote_command_started, worker_endpoint) =
         if let Some(build_id) = request.build_id {
-            let completion = ctx.history.complete_durable_with_disk_fault(
-                build_id,
-                request.worker_id.as_str(),
-                request.local_wrapper_id.as_deref(),
-                crate::history::BuildCompletion {
-                    exit_code,
-                    duration_ms: request.duration_ms,
-                    bytes_transferred: request.bytes_transferred,
-                    timing: request.timing,
-                    cancellation: None,
-                },
-                worker_disk_full.then_some(request.worker_disk_roots),
-            )?;
+            let completion = ctx
+                .history
+                .complete_durable_with_disk_fault(
+                    build_id,
+                    request.worker_id.as_str(),
+                    request.local_wrapper_id.as_deref(),
+                    crate::history::BuildCompletion {
+                        exit_code,
+                        duration_ms: request.duration_ms,
+                        bytes_transferred: request.bytes_transferred,
+                        disk_peak_output_bytes: request.disk_peak_output_bytes,
+                        disk_peak_growth_bytes: request.disk_peak_growth_bytes,
+                        disk_observation: request.disk_observation,
+                        timing: request.timing,
+                        cancellation: None,
+                    },
+                    worker_disk_full.then_some(request.worker_disk_roots),
+                )
+                .inspect_err(|error| {
+                    if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        let recorded = ctx.history.active_build(build_id);
+                        let recorded = recorded.as_ref();
+                        warn!(
+                            build_id,
+                            worker_id = %request.worker_id,
+                            presented_wrapper =
+                                request.local_wrapper_id.as_deref().unwrap_or("<none>"),
+                            recorded_worker =
+                                recorded.map_or("<none>", |state| state.worker_id.as_str()),
+                            recorded_wrapper = recorded
+                                .and_then(|state| state.local_wrapper_id.as_deref())
+                                .unwrap_or("<none>"),
+                            "Refusing release: build ownership mismatch"
+                        );
+                    }
+                })?;
             // A retry acknowledges only its original, owner-validated fault.
             // Its newly supplied flags/paths cannot rewrite a terminal build.
             let Some((state, record)) = completion else {
@@ -3792,11 +5120,26 @@ async fn handle_release_worker(ctx: &DaemonContext, request: ReleaseRequest) -> 
         }
         if !cfg!(test) {
             metrics::dec_active_builds("remote");
-            let outcome = if exit_code == 0 { "success" } else { "failure" };
-            metrics::inc_build_total(outcome, "remote");
+            if remote_command_started {
+                let outcome = if exit_code == 0 { "success" } else { "failure" };
+                metrics::inc_build_total(outcome, "remote");
+            }
+        }
+        // Unlike the gauge and counter above, these histograms are recorded
+        // under test too: no test asserts their exact contents. The build
+        // duration covers the same builds rch_builds_total counts.
+        if remote_command_started {
+            metrics::observe_build_duration("remote", rec.duration_ms as f64 / 1000.0);
+        }
+        if let Some(timing) = rec.timing.as_ref() {
+            metrics::observe_transfer_timing(timing);
         }
         ctx.events.emit(
-            "build_completed",
+            if remote_command_started {
+                "build_completed"
+            } else {
+                "build_preparation_completed"
+            },
             &serde_json::json!({
                 "build_id": rec.id,
                 "project_id": rec.project_id,
@@ -3811,7 +5154,8 @@ async fn handle_release_worker(ctx: &DaemonContext, request: ReleaseRequest) -> 
         // Only successful command completions are positive worker-health
         // signals. A nonzero command exit is a build/test result, not an
         // infrastructure failure for the worker circuit.
-        if let Some(endpoint) = worker_endpoint.as_ref()
+        if remote_command_started
+            && let Some(endpoint) = worker_endpoint.as_ref()
             && let Some(worker) = ctx.pool.get(&endpoint.config.id).await
         {
             if exit_code == 0
@@ -3835,6 +5179,22 @@ async fn handle_release_worker(ctx: &DaemonContext, request: ReleaseRequest) -> 
                 .await;
         }
     }
+
+    // This path is reached only for a newly durable terminal transition.
+    // Returning slots does not prove worker health: request a fresh trial on
+    // the build's exact endpoint while retaining every recovery/admin fence.
+    // Duplicate acknowledgments returned above cannot reset failure backoff.
+    if quarantine_result.is_ok()
+        && let Some(endpoint) = worker_endpoint.as_ref()
+    {
+        crate::bypass_recovery_service::request_recovery_after_settlement(
+            &ctx.pool,
+            ctx.bypass_store.as_deref(),
+            endpoint,
+        )
+        .await;
+    }
+
     // The hook fails a finished build closed when this ack is late, so name
     // the slow stage instead of leaving only the client-side timeout.
     let total = started.elapsed();
@@ -3853,6 +5213,109 @@ async fn handle_release_worker(ctx: &DaemonContext, request: ReleaseRequest) -> 
     // failed. Release its slots exactly once, but refuse acknowledgment until
     // the pending durable fault can be finished by retry or daemon startup.
     quarantine_result
+}
+
+/// This is health evidence, never a completion receipt. Require the admitted
+/// owner and its endpoint, and serialize against release/cancellation. An old
+/// job may not quarantine a different host that now uses the same worker ID.
+async fn handle_process_observation_failure(
+    ctx: &DaemonContext,
+    worker_id: &WorkerId,
+    build_id: u64,
+    local_wrapper_id: Option<&str>,
+) -> Result<()> {
+    let _release = ctx.history.lock_releases().await;
+    let build = ctx
+        .history
+        .active_build(build_id)
+        .context("process-observation report has no active build owner")?;
+    anyhow::ensure!(
+        build.worker_id == worker_id.as_str()
+            && build.local_wrapper_id.as_deref() == local_wrapper_id
+            && build.location == rch_common::BuildLocation::Remote,
+        "process-observation build ownership mismatch"
+    );
+    let endpoint = build
+        .worker_endpoint
+        .as_ref()
+        .context("process-observation report has no admitted worker endpoint")?;
+    anyhow::ensure!(
+        !rch_common::declared_os(&endpoint.config.tags)
+            .is_some_and(|os| os.eq_ignore_ascii_case("windows")),
+        "POSIX process-observation recovery is not supported for a Windows worker"
+    );
+    let worker = ctx
+        .pool
+        .get(worker_id)
+        .await
+        .context("process-observation worker is no longer in inventory")?;
+    let Some(store) = &ctx.bypass_store else {
+        let _endpoint = worker
+            .lock_current_endpoint(endpoint)
+            .await
+            .context("process-observation worker endpoint changed")?;
+        worker
+            .enter_bypass(rch_common::BypassFailureClass::ProcessObservation)
+            .await;
+        anyhow::bail!("process-observation quarantine requires durable bypass storage");
+    };
+    crate::bypass_recovery_service::record_process_observation_failure(
+        store,
+        &worker,
+        endpoint,
+        &format!("build:{build_id}:{}", build.started_at),
+        u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0),
+    )
+    .await
+}
+
+/// A typed SIGILL report is bound to the active admission before release. It
+/// grants no CPU diagnosis, slot release, terminal result or administrative
+/// mutation; a separate fresh runtime trial controls eventual eligibility.
+async fn handle_runtime_execution_failure(
+    ctx: &DaemonContext,
+    worker_id: &WorkerId,
+    build_id: u64,
+    local_wrapper_id: Option<&str>,
+) -> Result<()> {
+    let _release = ctx.history.lock_releases().await;
+    let build = ctx
+        .history
+        .active_build(build_id)
+        .context("runtime-execution report has no active build owner")?;
+    anyhow::ensure!(
+        build.worker_id == worker_id.as_str()
+            && build.local_wrapper_id.as_deref() == local_wrapper_id
+            && build.location == rch_common::BuildLocation::Remote,
+        "runtime-execution build ownership mismatch"
+    );
+    let endpoint = build
+        .worker_endpoint
+        .as_ref()
+        .context("runtime-execution report has no admitted worker endpoint")?;
+    let worker = ctx
+        .pool
+        .get(worker_id)
+        .await
+        .context("runtime-execution worker is no longer in inventory")?;
+    let Some(store) = &ctx.bypass_store else {
+        let _endpoint = worker
+            .lock_current_endpoint(endpoint)
+            .await
+            .context("runtime-execution worker endpoint changed")?;
+        worker
+            .enter_bypass(rch_common::BypassFailureClass::RuntimeExecution)
+            .await;
+        anyhow::bail!("runtime-execution quarantine requires durable bypass storage");
+    };
+    crate::bypass_recovery_service::record_runtime_execution_failure(
+        store,
+        &worker,
+        endpoint,
+        &format!("build:{build_id}:{}", build.started_at),
+        u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0),
+    )
+    .await
 }
 
 async fn apply_pending_disk_fault(
@@ -3917,7 +5380,8 @@ fn ownership_mismatch_message(build_id: u64, owner: Option<Option<&str>>) -> Str
             "build ownership mismatch: build {build_id} is owned by wrapper {wrapper}. \
              Cancel it with `rch jobs cancel {wrapper}`. If that wrapper and its lease are \
              gone, the stuck detector releases the build on its own once it has been silent \
-             for 15 min (never started remote work) or 6h (started)"
+             for 15 min (never started remote work) or 6h (started); if its worker cannot \
+             answer, `rch jobs forget {build_id}` retires it"
         ),
         Some(None) => format!(
             "build ownership mismatch: build {build_id} has no wrapper identity; cancel it \
@@ -4031,11 +5495,6 @@ async fn handle_build_heartbeat(
             phase,
         }
     }
-}
-
-/// Handle a metrics request - returns Prometheus text format.
-fn handle_metrics() -> Result<String> {
-    metrics::encode_metrics()
 }
 
 /// Handle a health check request.
@@ -4242,6 +5701,7 @@ fn cancellation_issues_from_recent_builds(recent_builds: &[BuildRecord]) -> Vec<
             remediation: Some(
                 "Run `rch workers probe --all`, then inspect daemon logs for `cancellation_failed` events before retrying affected builds.".to_string(),
             ),
+            worker_id: None,
         });
     }
 
@@ -4255,6 +5715,7 @@ fn cancellation_issues_from_recent_builds(recent_builds: &[BuildRecord]) -> Vec<
             remediation: Some(
                 "Check for stuck toolchain phases with `rch status --jobs` and investigate long-running remote processes.".to_string(),
             ),
+            worker_id: None,
         });
     }
 
@@ -4268,6 +5729,7 @@ fn cancellation_issues_from_recent_builds(recent_builds: &[BuildRecord]) -> Vec<
             remediation: Some(
                 "Validate worker reachability with `rch workers probe --all` and confirm SSH connectivity before resuming remote builds.".to_string(),
             ),
+            worker_id: None,
         });
     }
 
@@ -4281,6 +5743,7 @@ fn cancellation_issues_from_recent_builds(recent_builds: &[BuildRecord]) -> Vec<
             remediation: Some(
                 "No action required. Use `rch status --json` to inspect cancellation metadata if debugging build interruptions.".to_string(),
             ),
+            worker_id: None,
         });
     }
 
@@ -4326,6 +5789,7 @@ fn active_build_issues_from_active_builds(
             "No action needed while the hook stays alive. Inspect with `rch queue --json`; cancel build {} only if it is past its build/test timeout budget. Do not drain {} for this: the worker is healthy.",
             representative.id, representative.worker_id
         )),
+        worker_id: None,
     }]
 }
 
@@ -4479,6 +5943,7 @@ fn worker_issue(
             remediation: Some(format!(
                 "only once the recorded reason no longer applies (an operator decision): rch workers enable {worker_id}"
             )),
+            worker_id: Some(worker_id.to_string()),
         });
     }
     if status == WorkerStatus::Drained {
@@ -4488,6 +5953,7 @@ fn worker_issue(
                 "Worker '{worker_id}' is drained; its slots are withheld and it is not polled for telemetry"
             ),
             remediation: Some(format!("rch workers enable {worker_id}")),
+            worker_id: Some(worker_id.to_string()),
         });
     }
 
@@ -4496,7 +5962,8 @@ fn worker_issue(
         return Some(Issue {
             severity: "error".to_string(),
             summary: format!("Circuit open for worker '{worker_id}'"),
-            remediation: Some(format!("rch workers probe {worker_id} --force")),
+            remediation: Some(format!("rch workers probe {worker_id}")),
+            worker_id: Some(worker_id.to_string()),
         });
     }
     if pressure_state == crate::disk_pressure::PressureState::Critical {
@@ -4509,6 +5976,7 @@ fn worker_issue(
                 "rch workers capabilities --refresh (inspect pressure metrics and ballast policy)"
                     .to_string(),
             ),
+            worker_id: Some(worker_id.to_string()),
         });
     }
     if pressure_state == crate::disk_pressure::PressureState::TelemetryGap {
@@ -4528,6 +5996,7 @@ fn worker_issue(
                 "telemetry ingest is daemon-driven; wait for next poll (~poll-interval) or run `rch daemon restart` to force a fresh poll cycle"
                     .to_string(),
             ),
+            worker_id: Some(worker_id.to_string()),
         });
     }
     if status == WorkerStatus::Unreachable {
@@ -4535,6 +6004,7 @@ fn worker_issue(
             severity: "error".to_string(),
             summary: format!("Worker '{worker_id}' is unreachable"),
             remediation: Some(format!("rch workers probe {worker_id}")),
+            worker_id: Some(worker_id.to_string()),
         });
     }
     if status == WorkerStatus::Degraded {
@@ -4542,6 +6012,7 @@ fn worker_issue(
             severity: "warning".to_string(),
             summary: format!("Worker '{worker_id}' is degraded (slow response)"),
             remediation: None,
+            worker_id: Some(worker_id.to_string()),
         });
     }
 
@@ -4552,6 +6023,7 @@ fn worker_issue(
 /// tailnet API (`http_api::create_api_router`), so it is crate-visible.
 pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatus> {
     let workers = ctx.pool.all_workers().await;
+    let now_unix_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
 
     // Current temporary-bypass records, persisted across daemon restarts. The
     // store file is the single source of truth; a missing/corrupt file yields an
@@ -4567,7 +6039,6 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
     let mut issues = Vec::new();
 
     for worker in &workers {
-        let status = worker.status().await;
         let (worker_id, host, user) = {
             let config = worker.config.read().await;
             (
@@ -4576,20 +6047,43 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
                 config.user.clone(),
             )
         };
+        // Include failed-persistence intent as well as the persisted record.
+        // Snapshot intent and lifecycle in the same administration -> worker
+        // lock order as enable/disable; release both before reading other facts.
+        let (admin_disable, lifecycle_status) = match &ctx.admin_disable_store {
+            Some(store) => {
+                let store = store.lock().await;
+                (store.effective_disable(&worker_id), worker.status().await)
+            }
+            None => (None, worker.status().await),
+        };
+        let status = if admin_disable.is_some() {
+            WorkerStatus::Disabled
+        } else {
+            lifecycle_status
+        };
         let total_slots = worker.effective_total_slots().await;
         let used_slots = worker.used_slots();
         let available_slots = total_slots.saturating_sub(used_slots);
         let circuit_stats = worker.circuit_stats().await;
         let circuit_state = circuit_stats.state();
         let pressure = worker.pressure_assessment().await;
-        let assignable_slots = if worker_accepts_new_builds(status, circuit_state, pressure.state) {
+        let capabilities = worker.capabilities().await;
+        let source_topology_mismatches = crate::workers::source_topology_mismatches(
+            &ctx.history,
+            &*worker.config.read().await,
+            &capabilities,
+        );
+        let assignable_slots = if worker_accepts_new_builds(status, circuit_state, pressure.state)
+            && worker.background_network_allowed().await
+        {
             available_slots
         } else {
             0
         };
 
         // Count healthy workers
-        if status == WorkerStatus::Healthy {
+        if status == WorkerStatus::Healthy && worker.background_network_allowed().await {
             workers_healthy += 1;
         }
 
@@ -4612,9 +6106,22 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             CircuitState::HalfOpen => "half_open",
         };
 
-        // Use default circuit config for recovery time calculation
-        let circuit_config = CircuitBreakerConfig::default();
-        let recovery_in_secs = circuit_stats.recovery_remaining_secs(&circuit_config);
+        // Report the actual transport deadline, including a configured long
+        // cooldown. A default-config estimate claimed recovery in 30 seconds
+        // even when the operator requested fifteen minutes.
+        let recovery_in_secs = if status == WorkerStatus::Disabled {
+            None
+        } else if status == WorkerStatus::Unreachable && worker.transport_is_down().await {
+            Some(
+                worker
+                    .next_health_probe_in()
+                    .await
+                    .unwrap_or_default()
+                    .as_secs(),
+            )
+        } else {
+            circuit_stats.recovery_remaining_secs(&ctx.worker_selector.circuit_config)
+        };
 
         worker_infos.push(WorkerStatusInfo {
             id: worker_id.clone(),
@@ -4626,6 +6133,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             total_slots,
             speed_score: worker.get_speed_score(),
             last_error: worker.last_error().await,
+            source_topology_mismatches: source_topology_mismatches.clone(),
             consecutive_failures: circuit_stats.consecutive_failures(),
             recovery_in_secs,
             failure_history: circuit_stats.recent_results().to_vec(),
@@ -4643,10 +6151,31 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             pressure_telemetry_age_secs: pressure.telemetry_age_secs,
             pressure_telemetry_fresh: pressure.telemetry_fresh,
             bypass: bypass_store.get(&worker_id).cloned(),
+            admin_disable: admin_disable.clone(),
         });
 
         // Generate issues based on worker state
-        if let Some(issue) = worker_issue(
+        for mismatch in source_topology_mismatches {
+            issues.push(Issue {
+                severity: "error".to_string(),
+                summary: format!("Worker '{worker_id}' cannot satisfy source topology canonical={} alias={}: {}", mismatch.topology.canonical_root, mismatch.topology.alias_root, mismatch.detail),
+                remediation: Some("Safely reconcile the reported physical mappings after source owners retire, or select a compatible worker; then run rch workers capabilities --refresh. Existing aliases are never replaced automatically.".to_string()),
+                worker_id: Some(worker_id.clone()),
+            });
+        }
+        if let Some(disabled) = &admin_disable {
+            issues.push(Issue {
+                severity: "warning".to_string(),
+                summary: format!(
+                    "Worker '{worker_id}' is administratively disabled: {}",
+                    disabled.describe(now_unix_ms)
+                ),
+                remediation: Some(format!(
+                    "Review the recorded reason; run rch workers probe {worker_id} --verify-disabled <connectivity|cpu-v3|disk> for the relevant condition. Enable only after an operator confirms the reason no longer applies."
+                )),
+                worker_id: Some(worker_id.clone()),
+            });
+        } else if let Some(issue) = worker_issue(
             &worker_id,
             status,
             circuit_state,
@@ -4718,6 +6247,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             slots_total,
             slots_available,
         },
+        admission: restart_admission_snapshot(ctx, false).await,
         workers: worker_infos,
         active_builds: active_builds
             .into_iter()
@@ -5042,10 +6572,13 @@ mod tests {
             crate::alerts::AlertConfig::default(),
         ));
         let events = EventBus::new(16);
+        let history = Arc::new(BuildHistory::new(100));
+        let mut selector = WorkerSelector::new();
+        selector.set_build_history(history.clone());
         DaemonContext {
             pool,
-            worker_selector: Arc::new(WorkerSelector::new()),
-            history: Arc::new(BuildHistory::new(100)),
+            worker_selector: Arc::new(selector),
+            history,
             telemetry: Arc::new(TelemetryStore::new(Duration::from_secs(300), None)),
             benchmark_queue: Arc::new(BenchmarkQueue::new(ChronoDuration::minutes(5))),
             benchmark_trigger: make_test_benchmark_trigger(),
@@ -5067,7 +6600,9 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            admission_barrier: Arc::new(tokio::sync::RwLock::new(false)),
+            client_lease_dir: crate::test_client_lease_directory(),
+            client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            admission_barrier: Arc::new(tokio::sync::RwLock::new(RestartAdmissionState::default())),
         }
     }
 
@@ -5085,6 +6620,20 @@ mod tests {
             runtime.spawn(scheduler.run());
         }
         handle
+    }
+
+    fn replace_test_history(ctx: &mut DaemonContext, history: BuildHistory) {
+        let history = Arc::new(history);
+        Arc::make_mut(&mut ctx.worker_selector).set_build_history(Arc::clone(&history));
+        ctx.history = history;
+    }
+
+    async fn set_test_build_disk(pool: &WorkerPool, worker_id: &str, free_gib: f64) {
+        let worker = pool.get(&WorkerId::new(worker_id)).await.unwrap();
+        let mut capabilities = worker.capabilities().await;
+        capabilities.build_disk_free_gb = Some(free_gib);
+        capabilities.build_disk_total_gb = Some(200.0);
+        worker.set_capabilities(capabilities).await;
     }
 
     /// Interrupt the actual waiting handler only after its queue row is durable,
@@ -5109,6 +6658,7 @@ mod tests {
         let path = tmp.path().join("history.jsonl");
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("requested", 4)).await;
+        set_test_build_disk(&pool, "requested", 100.0).await;
         assert!(
             pool.get(&WorkerId::new("requested"))
                 .await
@@ -5118,8 +6668,14 @@ mod tests {
         );
         let mut ctx = make_test_context(pool);
         ctx.queue_timeout_secs = queue_timeout_secs;
-        ctx.history = Arc::new(BuildHistory::new(10).with_persistence(path.clone()));
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(10).with_persistence(path.clone()),
+        );
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             project: "resume-project".into(),
             command: Some("cargo build".into()),
             command_priority: CommandPriority::Normal,
@@ -5157,7 +6713,7 @@ mod tests {
         let queue_id = ctx.history.queued_builds()[0].id;
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
-        ctx.history = Arc::new(BuildHistory::load_from_file(&path, 10).unwrap());
+        replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 10).unwrap());
         assert!(ctx.history.queued_build(queue_id).unwrap().recovered);
         (tmp, ctx, request, wrapper, queue_id)
     }
@@ -5300,8 +6856,10 @@ mod tests {
         snapshot["queued"][0]["queued_at"] =
             serde_json::json!((Utc::now() - ChronoDuration::seconds(2)).to_rfc3339());
         std::fs::write(&ownership, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        ctx.history =
-            Arc::new(BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 10).unwrap());
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 10).unwrap(),
+        );
         // Increasing daemon configuration cannot extend the persisted deadline.
         ctx.queue_timeout_secs = 600;
         let worker = ctx.pool.get(&WorkerId::new("requested")).await.unwrap();
@@ -5606,6 +7164,8 @@ mod tests {
             .set_capabilities(WorkerCapabilities {
                 rustc_version: Some("1.93.1".into()),
                 projects_root_ok: Some(true),
+                build_disk_free_gb: Some(100.0),
+                build_disk_total_gb: Some(200.0),
                 ..Default::default()
             })
             .await;
@@ -5716,6 +7276,89 @@ mod tests {
         );
     }
 
+    #[test]
+    fn source_topology_preserves_legacy_queue_digest_and_binds_explicit_roots() {
+        let ApiRequest::SelectWorker { mut request, .. } =
+            parse_request("GET /select-worker?project=legacy&cores=1&hook_pid=123").unwrap()
+        else {
+            panic!("selection expected");
+        };
+        assert!(request.source_topology.is_none());
+        // Exact pre-feature bytes: adding an omitted optional field must not
+        // strand durable queued work when a daemon is upgraded and restarted.
+        let mut old = Sha256::new();
+        old.update(b"rch-queued-selection-v1\0");
+        old.update(br#"[{"project":"legacy","command_priority":"normal","estimated_cores":1,"preferred_workers":[],"toolchain":null,"required_runtime":"none","hook_pid":123},30]"#);
+        let expected: [u8; 32] = old.finalize().into();
+        assert_eq!(
+            queue_selection_digest(&request, Some(30)).unwrap(),
+            expected
+        );
+        request.source_topology = Some(rch_common::SourceTopology {
+            canonical_root: "/Users/dispatcher/projects".into(),
+            alias_root: "/dp".into(),
+        });
+        let explicit = queue_selection_digest(&request, Some(30)).unwrap();
+        assert_ne!(explicit, expected);
+        request.source_topology.as_mut().unwrap().canonical_root = "/data/projects".into();
+        assert_ne!(
+            queue_selection_digest(&request, Some(30)).unwrap(),
+            explicit
+        );
+    }
+
+    #[test]
+    fn isolated_source_selection_requires_one_explicit_root_and_binds_queue_identity() {
+        let topology = rch_common::SourceTopology {
+            canonical_root: "/fallback/staging".into(),
+            alias_root: "/fallback/staging".into(),
+        };
+        let query = format!(
+            "GET /select-worker?project=isolated&cores=1&source_topology={}",
+            urlencoding_encode(&serde_json::to_string(&topology).unwrap()),
+        );
+        let ApiRequest::SelectWorker {
+            request: mirror, ..
+        } = parse_request(&query).unwrap()
+        else {
+            panic!("selection expected");
+        };
+        let ApiRequest::SelectWorker {
+            request: isolated, ..
+        } = parse_request(&format!("{query}&isolated_source=true")).unwrap()
+        else {
+            panic!("selection expected");
+        };
+        assert!(!mirror.isolated_source);
+        assert!(isolated.isolated_source);
+        assert_eq!(isolated.source_topology, Some(topology));
+        assert_ne!(
+            queue_selection_digest(&mirror, Some(30)).unwrap(),
+            queue_selection_digest(&isolated, Some(30)).unwrap(),
+            "a resumed owner cannot change between mirrored and isolated placement"
+        );
+        for suffix in [
+            "isolated_source=1",
+            "isolated_source=",
+            "isolated_source=true&isolated_source=false",
+            "isolated_source=false&isolated_source=false",
+        ] {
+            assert!(parse_request(&format!("{query}&{suffix}")).is_err());
+        }
+        assert!(parse_request("GET /select-worker?project=isolated&isolated_source=true").is_err());
+        let mirrored = rch_common::SourceTopology {
+            canonical_root: "/data/projects".into(),
+            alias_root: "/dp".into(),
+        };
+        assert!(
+            parse_request(&format!(
+                "GET /select-worker?project=isolated&isolated_source=true&source_topology={}",
+                urlencoding_encode(&serde_json::to_string(&mirrored).unwrap()),
+            ))
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn disk_headroom_api_selects_capacity_and_releases_only_owned_budget() {
         let _guard = test_guard!();
@@ -5739,7 +7382,10 @@ mod tests {
                 .await;
         }
         let mut ctx = make_test_context(pool);
-        ctx.history = Arc::new(BuildHistory::new(100).with_persistence(history_path.clone()));
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(100).with_persistence(history_path.clone()),
+        );
         ctx.worker_selector = Arc::new(crate::daemon_worker_selector(
             &rch_common::RchConfig::default(),
             Arc::clone(&ctx.history),
@@ -5784,16 +7430,16 @@ mod tests {
         .await
         .unwrap();
         assert!(refused.worker.is_none());
-        assert!(
-            refused.reason.to_string().contains("disk_headroom"),
-            "{:?}",
-            refused.reason
-        );
+        assert_eq!(refused.reason, SelectionReason::AllWorkersBusy);
         assert_eq!(ctx.history.active_builds().len(), 1);
         let worker = ctx.pool.get(&WorkerId::new("large")).await.unwrap();
         assert_eq!(worker.used_slots(), 1);
 
         let release = |owner: &str| ReleaseRequest {
+            worker_source_topology_mismatch: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             local_wrapper_id: Some(owner.into()),
             worker_id: WorkerId::new("large"),
             slots: 99,
@@ -5872,6 +7518,1075 @@ mod tests {
         assert_eq!(worker.used_slots(), 1);
     }
 
+    async fn disk_contention_fixture() -> (tempfile::TempDir, DaemonContext, SelectionRequest, u64)
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("disk-worker", 8)).await;
+        set_test_build_disk(&pool, "disk-worker", 100.0).await;
+        let mut ctx = make_test_context(pool);
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(100).with_persistence(tmp.path().join("history.jsonl")),
+        );
+        let ApiRequest::SelectWorker { mut request, .. } = parse_request(&format!(
+            "GET /select-worker/disk-budget?project=disk-owner&command=cargo%20check&cores=1&disk_headroom_gib=64&runtime=none&hook_pid={}",
+            crate::history::observable_test_process_id(),
+        )).unwrap() else { panic!("selection request expected") };
+        let response = handle_select_worker_with_wrapper(
+            &ctx,
+            request.clone(),
+            false,
+            None,
+            Some("rchw-disk-owner".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.worker.unwrap().id.as_str(), "disk-worker");
+        request.project = "disk-waiter".into();
+        (tmp, ctx, request, response.build_id.unwrap())
+    }
+
+    fn disk_contention_release(build_id: u64) -> ReleaseRequest {
+        ReleaseRequest {
+            worker_source_topology_mismatch: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
+            local_wrapper_id: Some("rchw-disk-owner".into()),
+            worker_id: WorkerId::new("disk-worker"),
+            slots: 1,
+            build_id: Some(build_id),
+            exit_code: Some(0),
+            duration_ms: None,
+            bytes_transferred: None,
+            timing: None,
+            worker_fault: false,
+            worker_disk_full: false,
+            worker_live_checkout_refused: false,
+            worker_source_busy: false,
+            worker_disk_roots: Vec::new(),
+        }
+    }
+
+    async fn wait_for_disk_queue(ctx: &DaemonContext) -> crate::history::QueuedBuildState {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(queued) = ctx.history.queued_builds().into_iter().next() {
+                    return queued;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("disk contention must enter the durable queue")
+    }
+
+    #[tokio::test]
+    async fn aged_single_slot_disk_waiter_drains_reservations_before_younger_jobs() {
+        let _guard = test_guard!();
+        let (tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
+        request.job_mode = true;
+        let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
+        let mut younger = request.clone();
+        younger.project = "younger-small-job".into();
+        younger.command = Some("true".into());
+        younger.disk_headroom_gib = 0;
+
+        // A cold 64 GiB request does not fit beside the current 64 GiB
+        // owner, but newer small jobs do. Repeated arrivals could previously
+        // consume every opening while this one-slot waiter never gained a hold.
+        for attempt in 0..3 {
+            let blocked = ctx
+                .worker_selector
+                .select_with_waiter(&ctx.pool, &request, &Default::default(), true)
+                .await;
+            assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
+            let wrapper = format!("rchw-younger-before-hold-{attempt}");
+            let admitted = handle_select_worker_with_wrapper(
+                &ctx,
+                younger.clone(),
+                false,
+                None,
+                Some(wrapper.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(admitted.worker.is_some());
+            let mut release = disk_contention_release(admitted.build_id.unwrap());
+            release.local_wrapper_id = Some(wrapper);
+            handle_release_worker(&ctx, release).await.unwrap();
+            set_test_build_disk(&ctx.pool, "disk-worker", 100.0).await;
+        }
+
+        // Recover a genuinely aged durable row, avoiding a two-minute sleep
+        // or a production timeout override. The normal resume handler must
+        // acquire the disk hold despite this request needing only one slot.
+        let wrapper = format!("rchw-{}", Uuid::new_v4());
+        let timeout_secs = 3600;
+        let wait_secs = Some(timeout_secs);
+        let (queued, _) = ctx
+            .history
+            .enqueue_selection_build(
+                request.project.clone(),
+                request.command.clone().unwrap(),
+                request.hook_pid.unwrap(),
+                1,
+                Some(wrapper.clone()),
+                QueueSelectionContract {
+                    digest: queue_selection_digest(&request, wait_secs).unwrap(),
+                    timeout_secs,
+                },
+            )
+            .unwrap();
+        let path = tmp.path().join("history.jsonl");
+        let ownership = path.with_extension("ownership.json");
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ownership).unwrap()).unwrap();
+        snapshot["queued"][0]["queued_at"] =
+            serde_json::json!((Utc::now() - ChronoDuration::seconds(121)).to_rfc3339());
+        std::fs::write(&ownership, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 100).unwrap());
+        let waiting_ctx = ctx.clone();
+        let waiter = tokio::spawn(async move {
+            handle_select_worker_mode(&waiting_ctx, request, true, wait_secs, Some(wrapper), true)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ctx.history.queue_hold_of(queued.id).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("an aged single-slot disk waiter must gain a resource hold");
+
+        let blocked = handle_select_worker_with_wrapper(
+            &ctx,
+            younger.clone(),
+            false,
+            None,
+            Some("rchw-younger-during-hold".into()),
+        )
+        .await
+        .unwrap();
+        assert!(blocked.worker.is_none());
+        assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+
+        handle_release_worker(&ctx, disk_contention_release(owner_id))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(
+            !waiter.is_finished(),
+            "completion is not a fresh capacity sample"
+        );
+        assert_eq!(
+            ctx.history.queue_hold_of(queued.id).as_deref(),
+            Some("disk-worker"),
+            "the hold must survive the mandatory post-completion probe gap"
+        );
+        assert_eq!(worker.used_slots(), 0);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 0);
+
+        set_test_build_disk(&ctx.pool, "disk-worker", 100.0).await;
+        let admitted = tokio::time::timeout(Duration::from_secs(3), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.worker.unwrap().id.as_str(), "disk-worker");
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+        assert_eq!(ctx.history.queue_depth(), 0);
+        assert!(ctx.history.queue_hold_of(queued.id).is_none());
+
+        let next = handle_select_worker_with_wrapper(
+            &ctx,
+            younger,
+            false,
+            None,
+            Some("rchw-younger-after-hold".into()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            next.worker.is_some(),
+            "admission must release the temporary hold"
+        );
+        assert_eq!(worker.used_slots(), 2);
+    }
+
+    #[tokio::test]
+    async fn disk_contention_queue_requires_a_post_completion_probe_before_admission() {
+        let _guard = test_guard!();
+        let (tmp, ctx, request, owner_id) = disk_contention_fixture().await;
+        let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
+        let wrapper = format!("rchw-{}", Uuid::new_v4());
+        let waiting_ctx = ctx.clone();
+        let waiting_request = request.clone();
+        let waiting_wrapper = wrapper.clone();
+        let waiter = tokio::spawn(async move {
+            handle_select_worker_with_wrapper(
+                &waiting_ctx,
+                waiting_request,
+                true,
+                Some(10),
+                Some(waiting_wrapper),
+            )
+            .await
+        });
+        let queued = wait_for_disk_queue(&ctx).await;
+        assert_eq!(
+            worker.used_slots(),
+            1,
+            "disk waiting must not consume CPU slots"
+        );
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+        let restored =
+            BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 100).unwrap();
+        assert_eq!(
+            restored.queued_build(queued.id).unwrap().local_wrapper_id,
+            Some(wrapper)
+        );
+        assert_eq!(restored.reserved_disk_headroom_gib("disk-worker"), 64);
+
+        handle_release_worker(&ctx, disk_contention_release(owner_id))
+            .await
+            .unwrap();
+        let empty = std::collections::HashSet::new();
+        let fresh_request = ctx
+            .worker_selector
+            .select_with_exclusions(&ctx.pool, &request, &empty)
+            .await;
+        assert!(matches!(
+            fresh_request.reason,
+            SelectionReason::NoAdmissibleWorkers(_)
+        ));
+        let still_waiting = ctx
+            .worker_selector
+            .select_with_waiter(&ctx.pool, &request, &empty, true)
+            .await;
+        assert_eq!(still_waiting.reason, SelectionReason::AllWorkersBusy);
+        assert!(
+            still_waiting.diagnostics.unwrap().workers[0]
+                .reason_codes
+                .iter()
+                .any(|code| code == "disk_headroom_awaiting_probe")
+        );
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(
+            !waiter.is_finished(),
+            "release alone must neither admit nor strand a queued request"
+        );
+        assert_eq!(ctx.history.queue_depth(), 1);
+        assert_eq!(worker.used_slots(), 0);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 0);
+
+        set_test_build_disk(&ctx.pool, "disk-worker", 100.0).await;
+        let selected = tokio::time::timeout(Duration::from_secs(3), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.worker.unwrap().id.as_str(), "disk-worker");
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.queue_depth(), 0);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+        handle_release_worker(&ctx, disk_contention_release(owner_id))
+            .await
+            .unwrap();
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+        let restored =
+            BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 100).unwrap();
+        assert!(restored.queued_build(queued.id).is_none());
+        assert!(restored.active_build(selected.build_id.unwrap()).is_some());
+    }
+
+    struct MockCapacityProbe;
+
+    impl MockCapacityProbe {
+        fn enable(ctx: &mut DaemonContext) -> Self {
+            rch_common::mock::set_thread_mock_override(Some(true));
+            Arc::make_mut(&mut ctx.worker_selector).set_ssh_pool(Some(Arc::new(
+                rch_common::SshPool::new(rch_common::SshOptions::default()),
+            )));
+            Self
+        }
+    }
+
+    impl Drop for MockCapacityProbe {
+        fn drop(&mut self) {
+            rch_common::mock::clear_thread_mock_override();
+        }
+    }
+
+    /// GH #155: an existing waiter must drive its own bounded capacity refresh,
+    /// even when no later build completes and no newcomer causes a probe.
+    /// Only capability transport is mocked; queue persistence, completion and
+    /// final resource admission use their normal paths.
+    #[tokio::test]
+    async fn disk_contention_waiter_reprobes_after_completion_without_another_build() {
+        let _guard = test_guard!();
+        let (tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
+        let _mock = MockCapacityProbe::enable(&mut ctx);
+        request.job_mode = true;
+        request.preferred_workers = vec![WorkerId::new("disk-worker")];
+        let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
+        let wrapper = format!("rchw-{}", Uuid::new_v4());
+        let waiting_ctx = ctx.clone();
+        let waiting_wrapper = wrapper.clone();
+        let waiter = tokio::spawn(async move {
+            handle_select_worker_with_wrapper(
+                &waiting_ctx,
+                request,
+                true,
+                Some(10),
+                Some(waiting_wrapper),
+            )
+            .await
+        });
+        let queued = wait_for_disk_queue(&ctx).await;
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+
+        // An already-running probe can prevent this round from refreshing.
+        // The same durable waiter must remain retryable when that probe ends.
+        let in_flight = worker.try_capability_probe().unwrap();
+        handle_release_worker(&ctx, disk_contention_release(owner_id))
+            .await
+            .unwrap();
+        let previous_audit = ctx.worker_selector.get_last_audit_entry().await.unwrap().id;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if ctx
+                    .worker_selector
+                    .get_last_audit_entry()
+                    .await
+                    .is_some_and(|entry| entry.id > previous_audit)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the queued request must retry while another probe is in flight");
+        assert!(!waiter.is_finished());
+        assert_eq!(worker.used_slots(), 0);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 0);
+        assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(100.0));
+        let waiting = ctx.history.queued_build(queued.id).unwrap();
+        assert_eq!(waiting.queued_at, queued.queued_at);
+        assert_eq!(waiting.queued_at_mono, queued.queued_at_mono);
+        assert_eq!(waiting.local_wrapper_id.as_deref(), Some(wrapper.as_str()));
+        let contract = waiting.selection_contract.as_ref().unwrap();
+        assert_eq!(contract.timeout_secs, 10);
+        assert_eq!(contract.digest, queued.selection_contract.unwrap().digest);
+
+        // No test-side publication follows completion. The next queue poll
+        // must obtain and use the probe's fresh generation itself.
+        drop(in_flight);
+        let selected = tokio::time::timeout(Duration::from_secs(3), waiter)
+            .await
+            .expect("the waiter must re-probe without another build or request")
+            .unwrap()
+            .unwrap();
+        let admitted_worker = selected.worker.unwrap();
+        assert_eq!(admitted_worker.id.as_str(), "disk-worker");
+        let budget = admitted_worker.disk_budget.unwrap();
+        assert_eq!(
+            budget.max_growth_bytes,
+            64 * rch_common::BuildDiskBudget::GIB
+        );
+        assert_eq!(budget.min_free_bytes, 10 * rch_common::BuildDiskBudget::GIB);
+        assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(1024.0));
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.queue_depth(), 0);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+        let build_id = selected.build_id.unwrap();
+        assert_ne!(build_id, owner_id);
+        let restored =
+            BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 100).unwrap();
+        assert!(restored.queued_build(queued.id).is_none());
+        let active = restored.active_build(build_id).unwrap();
+        assert_eq!(active.project_id, "disk-waiter");
+        assert_eq!(active.local_wrapper_id.as_deref(), Some(wrapper.as_str()));
+        assert_eq!(active.disk_headroom_gib, 64);
+
+        handle_release_worker(&ctx, disk_contention_release(owner_id))
+            .await
+            .unwrap();
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+    }
+
+    #[tokio::test]
+    async fn final_disk_refusal_rechecks_capacity_and_competing_reservations() {
+        let _guard = test_guard!();
+        for change in ["completion", "reservation", "insufficient", "unknown"] {
+            let (_tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
+            let _mock = MockCapacityProbe::enable(&mut ctx);
+            let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
+            // 24 GiB fits beside the 64 GiB owner and the 10 GiB floor.
+            request.disk_headroom_gib = 24;
+            // Suspend the real selection after choosing the worker and before
+            // reserving its slots, as in the source-fence race regression.
+            let audit = ctx.worker_selector.audit_log.write().await;
+            let selecting = handle_select_worker_with_wrapper(
+                &ctx,
+                request,
+                false,
+                None,
+                Some("rchw-racing-disk-selection".into()),
+            );
+            tokio::pin!(selecting);
+            tokio::task::unconstrained(std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(selecting.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            }))
+            .await;
+            assert_eq!(worker.used_slots(), 1);
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+
+            match change {
+                "completion" => handle_release_worker(&ctx, disk_contention_release(owner_id))
+                    .await
+                    .unwrap(),
+                "reservation" => {
+                    assert!(worker.reserve_slots(1).await);
+                    ctx.history
+                        .try_start_active_build_with_waiter(
+                            "disk-competitor".into(),
+                            "disk-worker".into(),
+                            "cargo check".into(),
+                            0,
+                            Some("rchw-racing-disk-owner".into()),
+                            1,
+                            rch_common::BuildLocation::Remote,
+                            None,
+                            crate::disk_pressure::DiskHeadroomAdmission {
+                                requested_gib: 8,
+                                floor_gib: 10,
+                                capacity: worker.disk_capacity_observation().await,
+                                warm_policy: None,
+                            },
+                            Some(worker.endpoint_snapshot().await),
+                        )
+                        .unwrap()
+                        .unwrap();
+                }
+                "insufficient" => set_test_build_disk(&ctx.pool, "disk-worker", 32.0).await,
+                "unknown" => {
+                    let mut caps = worker.capabilities().await;
+                    caps.build_disk_free_gb = None;
+                    worker.set_capabilities(caps).await;
+                }
+                _ => unreachable!(),
+            }
+            drop(audit);
+            let response = selecting.await.unwrap();
+            if change == "completion" {
+                assert_eq!(response.worker.unwrap().id.as_str(), "disk-worker");
+                assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(1024.0));
+                assert_eq!(worker.used_slots(), 1);
+                assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 24);
+                continue;
+            }
+
+            assert!(response.worker.is_none(), "{change}");
+            let expected_code = if change == "reservation" {
+                assert_eq!(response.reason, SelectionReason::AllWorkersBusy);
+                assert_eq!(worker.used_slots(), 2);
+                assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 72);
+                "disk_headroom_reserved"
+            } else {
+                assert!(matches!(
+                    response.reason,
+                    SelectionReason::NoAdmissibleWorkers(_)
+                ));
+                assert_eq!(worker.used_slots(), 1);
+                assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+                if change == "unknown" {
+                    "disk_headroom_unknown"
+                } else {
+                    "disk_headroom_insufficient"
+                }
+            };
+            assert!(
+                response.diagnostics.unwrap().workers[0]
+                    .reason_codes
+                    .iter()
+                    .any(|code| code == expected_code),
+                "{change}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_contention_cold_retry_queue_preserves_restart_and_cancellation_ownership() {
+        let _guard = test_guard!();
+        let (tmp, mut ctx, request, owner_id) = disk_contention_fixture().await;
+        let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
+        let wrapper = format!("rchw-{}", Uuid::new_v4());
+        let gib = rch_common::BuildDiskBudget::GIB;
+        let mut pools = [None; 8];
+        pools[0] = Some(rch_common::BuildDiskPool {
+            identity: [7; 32],
+            state: [9; 32],
+            retained_bytes: 81 * gib,
+        });
+        assert!(worker.reserve_slots(1).await);
+        let warm = ctx
+            .history
+            .try_start_active_build_with_waiter(
+                request.project.clone(),
+                "disk-worker".into(),
+                request.command.clone().unwrap(),
+                request.hook_pid.unwrap(),
+                Some(wrapper.clone()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                crate::disk_pressure::DiskHeadroomAdmission {
+                    requested_gib: 2,
+                    floor_gib: 10,
+                    capacity: worker.disk_capacity_observation().await,
+                    warm_policy: Some(rch_common::BuildDiskWarmPolicy {
+                        cold_growth_bytes: 64 * gib,
+                        pools,
+                    }),
+                },
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        let mut release = disk_contention_release(warm.id);
+        release.local_wrapper_id = Some(wrapper.clone());
+        release.exit_code = Some(120);
+        handle_release_worker(&ctx, release.clone()).await.unwrap();
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+        // The wrapper acknowledged its prelaunch release and now requests the
+        // unconditional 64 GiB budget. A positive minimum does not replace
+        // explicit cold intent; this fixture retains capability version zero.
+        assert_eq!(request.disk_observation_version, 0);
+        set_test_build_disk(&ctx.pool, "disk-worker", 100.0).await;
+        let waiting_ctx = ctx.clone();
+        let waiting_request = request.clone();
+        let waiting_wrapper = wrapper.clone();
+        let waiter = tokio::spawn(async move {
+            handle_select_worker_with_wrapper(
+                &waiting_ctx,
+                waiting_request,
+                true,
+                Some(10),
+                Some(waiting_wrapper),
+            )
+            .await
+        });
+        let queued = wait_for_disk_queue(&ctx).await;
+        assert_eq!(queued.previous_attempt_id, Some(warm.id));
+        handle_release_worker(&ctx, release.clone()).await.unwrap();
+        assert!(
+            ctx.history.queued_build(queued.id).is_some(),
+            "an old release cannot remove the later waiter"
+        );
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 100).unwrap(),
+        );
+        let recovered = ctx.history.queued_build(queued.id).unwrap();
+        assert!(recovered.recovered);
+        assert_eq!(recovered.previous_attempt_id, Some(warm.id));
+        assert_eq!(recovered.queued_at, queued.queued_at);
+        assert_eq!(
+            recovered.selection_contract.as_ref().unwrap().timeout_secs,
+            10
+        );
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+        let resumed_ctx = ctx.clone();
+        let resumed_request = request.clone();
+        let resumed_wrapper = wrapper.clone();
+        let resumed = tokio::spawn(async move {
+            handle_select_worker_mode(
+                &resumed_ctx,
+                resumed_request,
+                true,
+                Some(10),
+                Some(resumed_wrapper),
+                true,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!resumed.is_finished());
+        assert!(
+            handle_select_worker_mode(
+                &ctx,
+                request.clone(),
+                true,
+                Some(10),
+                Some(wrapper.clone()),
+                true
+            )
+            .await
+            .is_err()
+        );
+        let cancelled = handle_cancel_job(&ctx, &wrapper, false).await.unwrap();
+        assert_eq!(cancelled["status"], "cancelled_before_start");
+        assert_eq!(cancelled["slots_released"], 0);
+        assert!(ctx.history.terminal_build(warm.id, &wrapper).is_some());
+        handle_release_worker(&ctx, release).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), resumed)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.reason, cancelled_selection().reason);
+        assert!(result.worker.is_none());
+        assert_eq!(ctx.history.queue_depth(), 0);
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+        assert!(ctx.history.active_build(owner_id).is_some());
+        let restored =
+            BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 100).unwrap();
+        assert!(restored.wrapper_cancelled(&wrapper));
+        assert!(restored.queued_build(queued.id).is_none());
+        assert_eq!(restored.reserved_disk_headroom_gib("disk-worker"), 64);
+    }
+
+    #[tokio::test]
+    async fn warm_disk_api_preview_and_owned_admission_return_the_same_pool_condition() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("warm-worker", 8)).await;
+        let ctx = make_test_context(pool);
+        let gib = rch_common::BuildDiskBudget::GIB;
+        let added = 300 * 1024 * 1024;
+        let retained = rch_common::BuildDiskPool {
+            identity: [7; 32],
+            state: [9; 32],
+            retained_bytes: 81 * gib - added,
+        };
+        let observation = rch_common::BuildDiskObservation {
+            version: rch_common::BuildDiskObservation::VERSION,
+            baseline_output_bytes: retained.retained_bytes,
+            peak_added_output_bytes: added,
+            peak_free_drop_bytes: added,
+            baseline_pool: retained,
+            final_pool: retained,
+        };
+        let ApiRequest::SelectWorker { request, .. } = parse_request(
+            "GET /select-worker?project=warm-api&command=cargo%20check&cores=1&worker=warm-worker&runtime=none&disk_observation_version=1",
+        ).unwrap() else {
+            panic!("expected warm-capable selection");
+        };
+        for index in 0..3 {
+            // Establish a genuine cold footprint first; subsequent matching
+            // nonempty baselines qualify the separate incremental allowance.
+            let measured = if index == 0 {
+                crate::headroom::cold_footprint_observation(81)
+            } else {
+                observation
+            };
+            let encoded = urlencoding_encode(&serde_json::to_string(&measured).unwrap());
+            set_test_build_disk(&ctx.pool, "warm-worker", 200.0).await;
+            let owner = format!("warm-api-{index}");
+            let mut invocation = request.clone();
+            if index == 0 {
+                invocation.disk_headroom_gib = 102;
+            }
+            let selected = handle_select_worker_with_wrapper(
+                &ctx,
+                invocation,
+                false,
+                None,
+                Some(owner.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(
+                selected
+                    .worker
+                    .unwrap()
+                    .disk_budget
+                    .unwrap()
+                    .warm_policy
+                    .is_none()
+            );
+            let build_id = selected.build_id.unwrap();
+            observe_test_execution(&ctx, build_id);
+            let line = format!(
+                "POST /release-worker?worker=warm-worker&build_id={build_id}&local_wrapper_id={owner}&exit_code=0&disk_peak_output_bytes={}&disk_observation={encoded}",
+                81 * gib,
+            );
+            assert!(
+                line.len() < MAX_LINE_SIZE,
+                "encoded observations fit the actual socket protocol limit"
+            );
+            let ApiRequest::ReleaseWorker(receipt) = parse_request(&line).unwrap() else {
+                panic!("expected measured completion");
+            };
+            assert_eq!(receipt.disk_observation, Some(measured));
+            assert!(parse_request(&format!("{line}&disk_observation={encoded}")).is_err());
+            handle_release_worker(&ctx, *receipt).await.unwrap();
+        }
+        // The measured cold build requires 102 + 10 GiB. A matched warm proof
+        // permits 3 + 10 GiB on this fresh low-capacity observation instead.
+        set_test_build_disk(&ctx.pool, "warm-worker", 40.0).await;
+        let preview = handle_select_worker_dry_run(&ctx, &request).await;
+        let budget = preview.worker.unwrap().disk_budget.unwrap();
+        assert_eq!(budget.max_growth_bytes, 3 * gib);
+        assert_eq!(budget.warm_policy.unwrap().cold_growth_bytes, 102 * gib);
+        assert_eq!(budget.warm_policy.unwrap().pools[0], Some(retained));
+        assert!(ctx.history.active_builds().is_empty());
+        let mut old_client = request.clone();
+        old_client.disk_observation_version = 0;
+        assert!(
+            handle_select_worker_dry_run(&ctx, &old_client)
+                .await
+                .worker
+                .is_none()
+        );
+
+        let response = handle_select_worker_with_wrapper(
+            &ctx,
+            request,
+            false,
+            None,
+            Some("warm-api-active".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.worker.unwrap().disk_budget, Some(budget));
+        let state = ctx
+            .history
+            .active_build(response.build_id.unwrap())
+            .unwrap();
+        assert_eq!(state.disk_warm_policy, budget.warm_policy);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("warm-worker"), 3);
+    }
+
+    #[test]
+    fn warm_disk_protocol_capability_is_bound_to_queued_identity() {
+        let ApiRequest::SelectWorker { mut request, .. } =
+            parse_request("GET /select-worker?project=p&cores=1").unwrap()
+        else {
+            panic!("expected selection");
+        };
+        assert_eq!(request.disk_observation_version, 0);
+        assert!(
+            serde_json::to_value(&request)
+                .unwrap()
+                .get("disk_observation_version")
+                .is_none()
+        );
+        let legacy = queue_selection_digest(&request, Some(30)).unwrap();
+        request.disk_observation_version = rch_common::BuildDiskObservation::VERSION;
+        assert_ne!(queue_selection_digest(&request, Some(30)).unwrap(), legacy);
+        for line in [
+            "GET /select-worker?project=p&disk_observation_version=-1",
+            "GET /select-worker?project=p&disk_observation_version=1&disk_observation_version=1",
+            "POST /release-worker?worker=w&disk_observation=%7B%7D",
+        ] {
+            assert!(parse_request(line).is_err(), "accepted {line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_disk_growth_api_preserves_owner_and_attributed_cold_bounds() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap().keep();
+        let history_path = directory.join("history.jsonl");
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("growth-worker", 8)).await;
+        set_test_build_disk(&pool, "growth-worker", 200.0).await;
+        let mut ctx = make_test_context(pool);
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(100).with_persistence(history_path.clone()),
+        );
+        let gib = rch_common::BuildDiskBudget::GIB;
+        let ApiRequest::SelectWorker { request, .. } = parse_request(
+            "GET /select-worker?project=failed-growth&command=cargo%20test%20-p%20core&cores=1&worker=growth-worker&runtime=none",
+        ).unwrap() else {
+            panic!("expected selection");
+        };
+        let selected = handle_select_worker_with_wrapper(
+            &ctx,
+            request.clone(),
+            false,
+            None,
+            Some("growth-owner".into()),
+        )
+        .await
+        .unwrap();
+        let build_id = selected.build_id.unwrap();
+        let budget = selected.worker.unwrap().disk_budget.unwrap();
+        assert_eq!(budget.max_growth_bytes, 30 * gib);
+        observe_test_execution(&ctx, build_id);
+        let line = format!(
+            "POST /release-worker?worker=growth-worker&build_id={build_id}&local_wrapper_id=growth-owner&exit_code=137&worker_fault=1&disk_peak_output_bytes={}&disk_peak_growth_bytes={}",
+            82 * gib,
+            2 * gib,
+        );
+        let ApiRequest::ReleaseWorker(receipt) = parse_request(&line).unwrap() else {
+            panic!("expected failed disk release");
+        };
+        for case in ["owner", "cold-bound", "successful"] {
+            let mut invalid = receipt.clone();
+            match case {
+                "owner" => invalid.local_wrapper_id = Some("different-owner".into()),
+                // The wire ceiling allows doubled warm accounting, but this
+                // exact admitted operation had no warm pool condition.
+                "cold-bound" => invalid.disk_peak_growth_bytes = Some(83 * gib),
+                _ => invalid.exit_code = Some(0),
+            }
+            assert!(
+                handle_release_worker(&ctx, *invalid).await.is_err(),
+                "{case}"
+            );
+            assert!(ctx.history.active_build(build_id).is_some(), "{case}");
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("growth-worker"), 30);
+            assert_eq!(
+                ctx.history
+                    .learned_footprint_gib("failed-growth", "cargo test -p core"),
+                None,
+                "{case}: rejected evidence must not teach a footprint"
+            );
+        }
+        handle_release_worker(&ctx, *receipt.clone()).await.unwrap();
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("growth-worker"), 0);
+        // A repeated terminal request cannot revise its original measurement.
+        let mut repeated = *receipt;
+        repeated.disk_peak_growth_bytes = Some(80 * gib);
+        handle_release_worker(&ctx, repeated).await.unwrap();
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::load_from_file(&history_path, 100).unwrap(),
+        );
+        assert_eq!(
+            ctx.history
+                .learned_footprint_gib("failed-growth", "cargo test -p core"),
+            Some(24.0),
+            "partial allocation preserves the cold prior without charging the retained pool"
+        );
+        assert_eq!(
+            ctx.history
+                .learned_footprint_gib("failed-growth", "cargo test -p cli"),
+            Some(24.0),
+            "the family lower bound cannot replace its cold minimum with 2 GiB"
+        );
+        set_test_build_disk(&ctx.pool, "growth-worker", 50.0).await;
+        let preview = handle_select_worker_dry_run(&ctx, &request).await;
+        let repeated = preview
+            .worker
+            .expect("the same command must not relearn the retained pool as its own allocation");
+        let repeated_budget = repeated.disk_budget.unwrap();
+        assert_eq!(repeated_budget.max_growth_bytes, 30 * gib);
+        assert_eq!(repeated_budget.min_free_bytes, 10 * gib);
+        assert!(repeated_budget.warm_policy.is_none());
+        let mut sibling = request.clone();
+        sibling.command = Some("cargo test -p cli".into());
+        let preview = handle_select_worker_dry_run(&ctx, &sibling).await;
+        let next = preview.worker.expect("the sibling fits its cold allowance");
+        assert_eq!(next.disk_budget.unwrap().max_growth_bytes, 30 * gib);
+        set_test_build_disk(&ctx.pool, "growth-worker", 39.0).await;
+        assert!(
+            handle_select_worker_dry_run(&ctx, &request)
+                .await
+                .worker
+                .is_none(),
+            "failed growth cannot bypass the cold allowance and protected free-space floor"
+        );
+        assert!(ctx.history.active_builds().is_empty());
+    }
+
+    #[tokio::test]
+    async fn automatic_disk_budget_api_relocates_reported_21_gib_test_and_admits_small_control() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap().keep();
+        let history_path = directory.join("history.jsonl");
+        let pool = WorkerPool::new();
+        for (id, free_gib) in [("hz3", 33.0), ("spare", 100.0)] {
+            pool.add_worker(make_test_worker(id, 8)).await;
+            set_test_build_disk(&pool, id, free_gib).await;
+        }
+        let mut ctx = make_test_context(pool);
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(100).with_persistence(history_path.clone()),
+        );
+        let gib = rch_common::BuildDiskBudget::GIB;
+
+        // Feed attributed measurements through admitted, owner-checked API
+        // completions. The reported failed 21 GiB build stays a lower bound;
+        // it must never be treated as evidence of a successful small build.
+        for (project, peak_gib, exit_code) in [("frankennumpy", 21, 101), ("small-control", 2, 0)] {
+            set_test_build_disk(&ctx.pool, "spare", 100.0).await;
+            let ApiRequest::SelectWorker { request, .. } = parse_request(&format!(
+                "GET /select-worker?project={project}&command=cargo%20test%20--workspace&cores=1&worker=spare&runtime=none",
+            ))
+            .unwrap() else {
+                panic!("expected ordinary selection request")
+            };
+            assert_eq!(request.disk_headroom_gib, 0);
+            let owner = format!("rchw-measured-{project}");
+            let response =
+                handle_select_worker_with_wrapper(&ctx, request, false, None, Some(owner.clone()))
+                    .await
+                    .unwrap();
+            let selected = response.worker.expect("cold build fits the spare worker");
+            assert_eq!(selected.id.as_str(), "spare");
+            let budget = selected.disk_budget.expect("automatic command budget");
+            assert_eq!(budget.max_growth_bytes, 40 * gib);
+            let build_id = response.build_id.unwrap();
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 40);
+            let heartbeat = handle_build_heartbeat(
+                &ctx,
+                BuildHeartbeatRequest {
+                    build_id,
+                    worker_id: WorkerId::new("spare"),
+                    hook_pid: None,
+                    local_wrapper_id: Some(owner.clone()),
+                    remote_pgid_file: None,
+                    phase: rch_common::BuildHeartbeatPhase::Execute,
+                    detail: None,
+                    progress_counter: Some(1),
+                    progress_percent: None,
+                },
+            )
+            .await;
+            assert_eq!(heartbeat.status, "ok");
+
+            let observation = crate::headroom::cold_footprint_observation(peak_gib);
+            let encoded = urlencoding_encode(&serde_json::to_string(&observation).unwrap());
+            let ApiRequest::ReleaseWorker(receipt) = parse_request(&format!(
+                "POST /release-worker?worker=spare&build_id={build_id}&local_wrapper_id={owner}&exit_code={exit_code}&disk_peak_output_bytes={}&disk_observation={encoded}",
+                peak_gib * gib,
+            ))
+            .unwrap() else {
+                panic!("expected measured release receipt")
+            };
+            let mut wrong_owner = receipt.clone();
+            wrong_owner.local_wrapper_id = Some("rchw-other-owner".into());
+            assert!(handle_release_worker(&ctx, *wrong_owner).await.is_err());
+            assert_eq!(
+                ctx.history
+                    .learned_footprint_gib(project, "cargo test --workspace"),
+                None,
+            );
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 40);
+            handle_release_worker(&ctx, *receipt).await.unwrap();
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 0);
+            assert_eq!(
+                ctx.history
+                    .terminal_build(build_id, &owner)
+                    .unwrap()
+                    .exit_code,
+                exit_code,
+            );
+        }
+
+        // Startup must bind placement and admission to the same persisted
+        // measurements, including the failed build's conservative cold floor.
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::load_from_file(&history_path, 100).unwrap(),
+        );
+        assert_eq!(
+            ctx.history
+                .learned_footprint_gib("frankennumpy", "cargo test --workspace"),
+            Some(32.0),
+        );
+        assert_eq!(
+            ctx.history
+                .learned_footprint_gib("small-control", "cargo test --workspace"),
+            Some(2.0),
+        );
+        for (id, free_gib) in [("hz3", 33.0), ("spare", 100.0)] {
+            set_test_build_disk(&ctx.pool, id, free_gib).await;
+        }
+        let ApiRequest::SelectWorker { request, .. } = parse_request(
+            "GET /select-worker?project=frankennumpy&command=cargo%20test%20--workspace&cores=1&runtime=none",
+        )
+        .unwrap() else {
+            panic!("expected automatic admission request")
+        };
+        let preview = handle_select_worker_dry_run(&ctx, &request).await;
+        let preview_worker = preview.worker.expect("preview finds the safe spare");
+        assert_eq!(preview_worker.id.as_str(), "spare");
+        let expected_budget = preview_worker.disk_budget.unwrap();
+        assert_eq!(expected_budget.max_growth_bytes, 40 * gib);
+        assert_eq!(expected_budget.min_free_bytes, 10 * gib);
+        assert!(preview.build_id.is_none());
+        assert!(ctx.history.active_builds().is_empty());
+
+        let mut forced = request.clone();
+        forced.preferred_workers = vec![WorkerId::new("hz3")];
+        let refused = handle_select_worker_with_wrapper(
+            &ctx,
+            forced,
+            false,
+            None,
+            Some("rchw-forced-incident-retry".into()),
+        )
+        .await
+        .unwrap();
+        assert!(refused.worker.is_none());
+        assert!(refused.build_id.is_none());
+        assert!(refused.diagnostics.unwrap().workers.iter().any(|worker| {
+            worker.worker_id.as_str() == "hz3"
+                && worker
+                    .reason_codes
+                    .iter()
+                    .any(|code| code.starts_with("disk_headroom"))
+        }),);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("hz3"), 0);
+
+        let relocated = handle_select_worker_with_wrapper(
+            &ctx,
+            request.clone(),
+            false,
+            None,
+            Some("rchw-safe-incident-retry".into()),
+        )
+        .await
+        .unwrap();
+        let selected = relocated.worker.unwrap();
+        assert_eq!(selected.id.as_str(), "spare");
+        assert_eq!(selected.disk_budget, Some(expected_budget));
+        let active = ctx
+            .history
+            .active_build(relocated.build_id.unwrap())
+            .unwrap();
+        assert_eq!(active.disk_headroom_gib, 40);
+        assert_eq!(active.disk_floor_gib, 10);
+
+        let mut small = request;
+        small.project = "small-control".into();
+        small.preferred_workers = vec![WorkerId::new("hz3")];
+        let admitted = handle_select_worker_with_wrapper(
+            &ctx,
+            small,
+            false,
+            None,
+            Some("rchw-small-control".into()),
+        )
+        .await
+        .unwrap();
+        let selected = admitted.worker.expect("measured small build fits hz3");
+        assert_eq!(selected.id.as_str(), "hz3");
+        assert_eq!(selected.disk_budget.unwrap().max_growth_bytes, 4 * gib);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("hz3"), 4);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 40);
+        assert_eq!(ctx.history.active_builds().len(), 2);
+    }
+
     #[test]
     fn test_parse_request_basic() {
         let _guard = test_guard!();
@@ -5919,9 +8634,13 @@ mod tests {
         let _guard = test_guard!();
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("dry-worker", 8)).await;
+        set_test_build_disk(&pool, "dry-worker", 100.0).await;
         let worker = pool.get(&WorkerId::new("dry-worker")).await.unwrap();
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "dry-run-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -5939,6 +8658,7 @@ mod tests {
         let selected = response.worker.expect("dry run should report a worker");
         assert_eq!(selected.id.as_str(), "dry-worker");
         assert_eq!(selected.slots_available, 8);
+        assert_eq!(selected.reserved_slots, None);
         assert!(response.build_id.is_none());
         assert_eq!(worker.used_slots(), 0);
         assert!(
@@ -5955,6 +8675,7 @@ mod tests {
         let pool = WorkerPool::new();
         for id in ["chosen", "busy", "live-fenced", "source-busy", "active"] {
             pool.add_worker(make_test_worker(id, 8)).await;
+            set_test_build_disk(&pool, id, 100.0).await;
         }
         let busy = pool.get(&WorkerId::new("busy")).await.unwrap();
         assert!(busy.reserve_slots(6).await);
@@ -5978,6 +8699,9 @@ mod tests {
         ctx.history
             .fence_live_checkout("inventory-project", "active");
         let mut request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "inventory-project".into(),
             command: Some("cargo build".into()),
@@ -5988,7 +8712,7 @@ mod tests {
             toolchain: None,
             required_runtime: RequiredRuntime::None,
             classification_duration_us: None,
-            required_tools: vec![],
+            required_tools: Vec::new(),
             hook_pid: None,
         };
         let entry = |response: &SelectionResponse, id: &str| {
@@ -6014,7 +8738,7 @@ mod tests {
         for (id, cause) in [
             ("live-fenced", ProjectExclusion::LiveCheckout),
             ("source-busy", ProjectExclusion::SourceBusy),
-            ("active", ProjectExclusion::ActiveBuild),
+            ("active", ProjectExclusion::LanesFull),
         ] {
             let observed = entry(&response, id);
             assert_eq!(observed.final_decision, Decision::Deny);
@@ -6264,18 +8988,36 @@ mod tests {
         let _guard = test_guard!();
         let req = parse_request("GET /workers/capabilities").unwrap();
         match req {
-            ApiRequest::WorkersCapabilities { refresh } => {
+            ApiRequest::WorkersCapabilities { refresh, worker_id } => {
                 assert!(!refresh);
+                assert!(worker_id.is_none());
             }
             _ => assert!(false, "expected workers capabilities request"),
         }
 
         let req = parse_request("GET /workers/capabilities?refresh=true").unwrap();
         match req {
-            ApiRequest::WorkersCapabilities { refresh } => {
+            ApiRequest::WorkersCapabilities { refresh, worker_id } => {
                 assert!(refresh);
+                assert!(worker_id.is_none());
             }
             _ => assert!(false, "expected workers capabilities request"),
+        }
+
+        let req =
+            parse_request("GET /workers/capabilities?worker=worker%2D1&refresh=true").unwrap();
+        match req {
+            ApiRequest::WorkersCapabilities { refresh, worker_id } => {
+                assert!(refresh);
+                assert_eq!(worker_id, Some(WorkerId::new("worker-1")));
+            }
+            _ => panic!("expected targeted worker capabilities request"),
+        }
+        for invalid in [
+            "GET /workers/capabilities?refresh=true&worker=",
+            "GET /workers/capabilities?worker=worker1&worker=worker2",
+        ] {
+            assert!(parse_request(invalid).is_err(), "accepted {invalid}");
         }
     }
 
@@ -6304,6 +9046,187 @@ mod tests {
         let _guard = test_guard!();
         let req = parse_request("GET /events").unwrap();
         assert!(matches!(req, ApiRequest::Events), "expected events request");
+    }
+
+    #[test]
+    fn footprint_routes_require_explicit_unambiguous_selections() {
+        for (request, project, command, forget) in [
+            ("GET /footprints?project=engine", "engine", None, false),
+            (
+                "GET /footprints?project=engine HTTP/1.1",
+                "engine",
+                None,
+                false,
+            ),
+            (
+                "POST /footprints/forget?project=engine%2B%26%CE%B1&command=%20cargo+test%20",
+                "engine+&α",
+                Some("cargo test"),
+                true,
+            ),
+            (
+                "GET /footprints?project=%20engine%20&command=cargo%20test%20--filter%3Dx%26y",
+                " engine ",
+                Some("cargo test --filter=x&y"),
+                false,
+            ),
+        ] {
+            let ApiRequest::Footprints {
+                project: actual_project,
+                command: actual_command,
+                forget: actual_forget,
+            } = parse_request(request).unwrap()
+            else {
+                panic!("expected footprint route: {request}");
+            };
+            assert_eq!(actual_project, project);
+            assert_eq!(actual_command.as_deref(), command);
+            assert_eq!(actual_forget, forget);
+        }
+        for request in [
+            "GET /footprints",
+            "GET /footprints?project=",
+            "GET /footprints?project=+",
+            "GET /footprints?project=engine&command=",
+            "GET /footprints?project=engine&command=%20",
+            "GET /footprints?project=engine&project=other",
+            "GET /footprints?project=engine&command=a&command=b",
+            "GET /footprints?project=engine&all=true",
+            "GET /footprints?project=engine&",
+            "GET /footprints?project=engine&command",
+            "GET /footprints?command=cargo+test",
+            "GET /footprints?project=%",
+            "GET /footprints?project=%0",
+            "GET /footprints?project=%GG",
+            "GET /footprints?project=%FF",
+            "GET /footprints?project=%C3%28",
+            "GET /footprints?project=engine%0A",
+            "GET /footprints?project=engine&command=cargo%00test",
+            "GET /footprints?%70roject=engine",
+            "POST /footprints?project=engine",
+            "GET /footprints/forget?project=engine",
+            "POST /footprints/forget/extra?project=engine",
+            "POST /footprints/forget-extra?project=engine",
+            "POST /footprints-extra?project=engine",
+            "DELETE /footprints/forget?project=engine",
+            "POST /footprints/forget?project=engine &command=cargo+test",
+            "POST /footprints/forget?project=engine\t&command=cargo+test",
+            "POST /footprints/forget?project=engine HTTP/1.0 &command=cargo+test",
+            "POST /footprints/forget?project=engine /other-target",
+            "GET /footprints?project=engine HTTP/2.0",
+        ] {
+            assert!(parse_request(request).is_err(), "must reject {request}");
+        }
+        assert!(parse_request(&format!("GET /footprints?project={}", "x".repeat(4097))).is_err());
+    }
+
+    #[tokio::test]
+    async fn footprint_socket_show_and_scoped_forget_survive_reload() {
+        use crate::headroom::{FootprintBook, family_footprint_key, footprint_key};
+
+        let _guard = test_guard!();
+        let root = tempfile::TempDir::new().unwrap();
+        let path = root.path().join("history.jsonl");
+        let project = "engine+&α";
+        let command = "cargo test -p core";
+        let other_project = "engine+&α-extra";
+        let now = Utc::now().timestamp();
+        let mut book = FootprintBook::default();
+        book.record(&footprint_key(project, command), 72.0, now, true);
+        book.record(&family_footprint_key(project, command), 50.0, now, false);
+        book.record(&footprint_key(project, "cargo check"), 11.0, now, true);
+        book.record(&footprint_key(other_project, command), 9.0, now, true);
+        book.persist(&path.with_extension("footprints.json"))
+            .unwrap();
+        let mut ctx = make_test_context(WorkerPool::new());
+        replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 20).unwrap());
+
+        async fn request(ctx: &DaemonContext, line: &str) -> serde_json::Value {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let (shutdown_tx, _) = tokio::sync::mpsc::channel(1);
+            let task = tokio::spawn(handle_connection(server, ctx.clone(), shutdown_tx));
+            client.write_all(line.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+                .await
+                .expect("footprint response deadline")
+                .unwrap();
+            task.await.unwrap().unwrap();
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        }
+
+        let shown = request(
+            &ctx,
+            "GET /footprints?project=engine%2B%26%CE%B1&command=cargo+test+-p+core\n",
+        )
+        .await;
+        assert_eq!(shown["success"], true);
+        assert_eq!(shown["command"], "footprints show");
+        let snapshot: rch_common::footprints::FootprintSnapshot =
+            serde_json::from_value(shown["data"].clone()).unwrap();
+        assert_eq!(snapshot.project, project);
+        assert_eq!(snapshot.learned_gib, Some(72.0));
+        assert_eq!(snapshot.records.len(), 2);
+
+        let forgotten = request(
+            &ctx,
+            "POST /footprints/forget?project=engine%2B%26%CE%B1&command=cargo+test+-p+core\n",
+        )
+        .await;
+        assert_eq!(forgotten["success"], true);
+        assert_eq!(forgotten["command"], "footprints forget");
+        assert_eq!(forgotten["data"]["removed_entries"], 1);
+        assert_eq!(forgotten["data"]["persisted"], true);
+        let reloaded = BuildHistory::load_from_file(&path, 20).unwrap();
+        assert_eq!(reloaded.learned_footprint_gib(project, command), Some(50.0));
+        assert_eq!(
+            reloaded.learned_footprint_gib(project, "cargo check"),
+            Some(11.0)
+        );
+        assert_eq!(
+            reloaded.learned_footprint_gib(other_project, command),
+            Some(9.0)
+        );
+        assert!(ctx.history.active_builds().is_empty());
+        assert_eq!(ctx.history.queue_depth(), 0);
+
+        let forgotten = request(&ctx, "POST /footprints/forget?project=engine%2B%26%CE%B1\n").await;
+        assert_eq!(forgotten["success"], true);
+        assert_eq!(forgotten["data"]["removed_entries"], 2);
+        let reloaded = BuildHistory::load_from_file(&path, 20).unwrap();
+        assert!(
+            reloaded
+                .footprint_snapshot(project, None)
+                .records
+                .is_empty()
+        );
+        assert_eq!(
+            reloaded.learned_footprint_gib(other_project, command),
+            Some(9.0)
+        );
+
+        // A failed durable reset must be an explicit wire error and leave the
+        // live evidence intact. Block only the temporary fixture's destination.
+        let footprint_path = path.with_extension("footprints.json");
+        std::fs::rename(&footprint_path, root.path().join("saved-footprints.json")).unwrap();
+        std::fs::create_dir(&footprint_path).unwrap();
+        let refused = request(
+            &ctx,
+            "POST /footprints/forget?project=engine%2B%26%CE%B1-extra\n",
+        )
+        .await;
+        assert_eq!(refused["success"], false);
+        assert_eq!(refused["command"], "footprints forget");
+        assert!(
+            refused["error"]["details"]
+                .as_str()
+                .unwrap()
+                .contains("failed")
+        );
+        assert_eq!(
+            ctx.history.learned_footprint_gib(other_project, command),
+            Some(9.0)
+        );
     }
 
     #[tokio::test]
@@ -6721,6 +9644,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         }
     }
 
@@ -6729,6 +9653,9 @@ mod tests {
         let pool = WorkerPool::new();
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -6764,6 +9691,9 @@ mod tests {
 
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -6796,6 +9726,9 @@ mod tests {
 
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -6828,6 +9761,9 @@ mod tests {
 
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -6856,14 +9792,21 @@ mod tests {
         for by_queue_id in [false, true] {
             let pool = WorkerPool::new();
             pool.add_worker(make_test_worker("requested", 4)).await;
+            set_test_build_disk(&pool, "requested", 100.0).await;
             let worker = pool.get(&WorkerId::new("requested")).await.unwrap();
             assert!(worker.reserve_slots(4).await);
             let tmp = tempfile::TempDir::new().unwrap();
             let path = tmp.path().join("history.jsonl");
             let mut ctx = make_test_context(pool);
-            ctx.history = Arc::new(BuildHistory::new(10).with_persistence(path.clone()));
+            replace_test_history(
+                &mut ctx,
+                BuildHistory::new(10).with_persistence(path.clone()),
+            );
             let wrapper = format!("rchw-{}", Uuid::new_v4());
             let request = SelectionRequest {
+                source_topology: None,
+                isolated_source: false,
+                disk_observation_version: 0,
                 job_mode: false,
                 project: "cancel-queued".into(),
                 command: Some("cargo build".into()),
@@ -6938,7 +9881,7 @@ mod tests {
             assert_eq!(ctx.history.queue_depth(), 0);
             assert_eq!(worker.available_slots().await, 4);
 
-            ctx.history = Arc::new(BuildHistory::load_from_file(&path, 10).unwrap());
+            replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 10).unwrap());
             let retry = handle_select_worker_with_wrapper(
                 &ctx,
                 request,
@@ -6994,6 +9937,9 @@ mod tests {
 
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -7024,6 +9970,9 @@ mod tests {
         pool.add_worker(make_test_worker("alternate", 8)).await;
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -7060,6 +10009,9 @@ mod tests {
 
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -7091,8 +10043,11 @@ mod tests {
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 8)).await;
         let ctx = make_test_context(pool);
-        *ctx.admission_barrier.write().await = true;
+        ctx.admission_barrier.write().await.begin_shutdown();
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "restart-guard".to_string(),
             command: Some("cargo test".to_string()),
@@ -7136,82 +10091,1265 @@ mod tests {
         lease
     }
 
+    fn write_private_test_journal(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn restart_lease_census_is_read_only_even_for_reclaimable_history() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut finished = make_test_lease(stale, std::process::id());
+        finished.acknowledge_terminal(stale);
+        let path = directory
+            .path()
+            .join(format!("{}.json", finished.identity.local_wrapper_id));
+        let bytes = serde_json::to_vec(&finished).unwrap();
+        write_private_test_journal(&path, &bytes);
+        let active = make_test_lease(now, std::process::id());
+        let active_path = directory
+            .path()
+            .join(format!("{}.json", active.identity.local_wrapper_id));
+        write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+        let progress = ClientLeaseScanProgress::default();
+
+        let blocked = inspect_client_leases(
+            directory.path(),
+            ClientLeaseScanMode::Admission,
+            &progress,
+            |_| panic!("restart readiness must never attempt optional cleanup"),
+        )
+        .unwrap();
+
+        assert_eq!(blocked, vec![active.identity.local_wrapper_id]);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!path.with_extension("recovery.lock").exists());
+        assert!(active_path.exists());
+        assert_eq!(progress.entries.load(Ordering::Relaxed), 2);
+        assert_eq!(progress.inspected.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn lease_maintenance_bounds_all_cleanup_and_retains_unmodeled_history() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut candidates = Vec::new();
+        for _ in 0..CLIENT_LEASE_CLEANUP_JOBS + 3 {
+            let mut lease = make_test_lease(stale, std::process::id());
+            lease.acknowledge_terminal(stale);
+            let path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(&lease).unwrap());
+            candidates.push(path);
+        }
+        let mut retained = Vec::new();
+        for nested in [false, true] {
+            let mut lease = make_test_lease(stale, std::process::id());
+            lease.acknowledge_terminal(stale);
+            let mut value = serde_json::to_value(&lease).unwrap();
+            if nested {
+                value["identity"]["future_custody"] = serde_json::json!("retain");
+            } else {
+                value["future_custody"] = serde_json::json!("retain");
+            }
+            let bytes = serde_json::to_vec(&value).unwrap();
+            let path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &bytes);
+            retained.push((path, bytes));
+        }
+        let active = make_test_lease(now, std::process::id());
+        let active_path = directory
+            .path()
+            .join(format!("{}.json", active.identity.local_wrapper_id));
+        write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+        let mut attempts = 0;
+        let blocked = reap_client_leases_with(directory.path(), |_| {
+            attempts += 1;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(blocked, vec![active.identity.local_wrapper_id.clone()]);
+        assert_eq!(attempts, CLIENT_LEASE_CLEANUP_JOBS);
+        assert_eq!(candidates.iter().filter(|path| path.exists()).count(), 3);
+        // The next maintenance tick drains the remaining eligible history,
+        // while unknown fields and the live blocker remain untouched.
+        assert_eq!(
+            reap_client_leases(directory.path()).unwrap(),
+            vec![active.identity.local_wrapper_id]
+        );
+        assert!(candidates.iter().all(|path| !path.exists()));
+        for (path, bytes) in retained {
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(!path.with_extension("recovery.lock").exists());
+        }
+        assert!(active_path.exists());
+    }
+
+    #[test]
+    fn lease_maintenance_accounts_for_journal_and_payload_byte_budget() {
+        use rch_common::job_identity::{JobLeaseCustodyRelease, JobLeasePayload};
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut paths = Vec::new();
+        for _ in 0..3 {
+            let mut lease = make_test_lease(stale, std::process::id());
+            lease.acknowledge_terminal(stale);
+            lease.exit_code = Some(0);
+            let recipe = serde_json::json!({"completed-hook-proof": true});
+            lease.custody_release = Some(JobLeaseCustodyRelease {
+                version: 1,
+                recovery_blake3: blake3::hash(&serde_json::to_vec(&recipe).unwrap())
+                    .to_hex()
+                    .to_string(),
+                // Missing payloads model an interrupted cleanup retry. Even
+                // those receipts must reserve the full declared byte budget.
+                payloads: vec![JobLeasePayload {
+                    name: format!(
+                        "{}.cargo-stdout-{}",
+                        lease.identity.local_wrapper_id,
+                        Uuid::new_v4()
+                    ),
+                    bytes: rch_common::job_identity::JOB_CUSTODY_RELEASE_MAX_BYTES / 2,
+                    blake3: blake3::hash(b"previously removed payload")
+                        .to_hex()
+                        .to_string(),
+                }],
+            });
+            lease.recovery = Some(recipe);
+            let path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(&lease).unwrap());
+            paths.push(path);
+        }
+
+        assert!(reap_client_leases(directory.path()).unwrap().is_empty());
+        assert_eq!(paths.iter().filter(|path| path.exists()).count(), 1);
+        assert!(reap_client_leases(directory.path()).unwrap().is_empty());
+        assert!(paths.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
+    fn lease_maintenance_rotates_past_a_full_budget_of_busy_or_invalid_gates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for busy in [true, false] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+            let stale = now - LEASE_REAP_RETENTION_MS - 1;
+            let mut held_gates = Vec::new();
+            let mut retained = Vec::new();
+            let mut healthy = None;
+            for index in 0..=CLIENT_LEASE_CLEANUP_JOBS {
+                let mut lease = make_test_lease(stale, std::process::id());
+                lease.identity.local_wrapper_id =
+                    format!("rchw-{}", Uuid::from_u128(index as u128 + 1));
+                lease.acknowledge_terminal(stale);
+                let path = directory
+                    .path()
+                    .join(format!("{}.json", lease.identity.local_wrapper_id));
+                let bytes = serde_json::to_vec(&lease).unwrap();
+                write_private_test_journal(&path, &bytes);
+                if index < CLIENT_LEASE_CLEANUP_JOBS {
+                    if busy {
+                        held_gates.push(JobJournalGate::try_acquire(&path).unwrap().unwrap());
+                    } else {
+                        let gate_path = path.with_extension("recovery.lock");
+                        write_private_test_journal(&gate_path, b"retain unsafe gate");
+                        std::fs::set_permissions(gate_path, std::fs::Permissions::from_mode(0o644))
+                            .unwrap();
+                    }
+                    retained.push((path, bytes));
+                } else {
+                    healthy = Some(path);
+                }
+            }
+            let healthy = healthy.unwrap();
+            let mut active = make_test_lease(now, std::process::id());
+            active.identity.local_wrapper_id = format!(
+                "rchw-{}",
+                Uuid::from_u128(CLIENT_LEASE_CLEANUP_JOBS as u128 + 2)
+            );
+            let active_path = directory
+                .path()
+                .join(format!("{}.json", active.identity.local_wrapper_id));
+            write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+            let maintenance = Arc::new(ClientLeaseMaintenance::default());
+
+            for pass in 0..2 {
+                let mut attempts = 0;
+                let progress = ClientLeaseScanProgress::default();
+                let blocked = inspect_client_leases(
+                    directory.path(),
+                    ClientLeaseScanMode::Maintenance(maintenance.clone()),
+                    &progress,
+                    |_| {
+                        attempts += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(blocked, vec![active.identity.local_wrapper_id.clone()]);
+                assert_eq!(attempts, CLIENT_LEASE_CLEANUP_JOBS);
+                assert_eq!(
+                    progress.inspected.load(Ordering::Relaxed),
+                    CLIENT_LEASE_CLEANUP_JOBS + 2
+                );
+                assert_eq!(healthy.exists(), pass == 0);
+            }
+            for (path, bytes) in retained {
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                let gate_path = path.with_extension("recovery.lock");
+                assert!(gate_path.is_file());
+                if !busy {
+                    assert_eq!(std::fs::read(gate_path).unwrap(), b"retain unsafe gate");
+                }
+            }
+            assert!(active_path.is_file());
+            assert!(healthy.with_extension("recovery.lock").is_file());
+            drop(held_gates);
+        }
+    }
+
+    #[test]
+    fn lease_maintenance_retains_unreadable_neighbors_and_continues_cleanup() {
+        use rch_common::job_identity::MAX_JOB_LEASE_JOURNAL_BYTES;
+
+        for invalid in ["malformed", "symlink", "oversized"] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let bad_path = directory
+                .path()
+                .join(format!("rchw-{}.json", Uuid::from_u128(1)));
+            let output_path = directory.path().join("caller-output");
+            match invalid {
+                "malformed" => write_private_test_journal(&bad_path, b"{"),
+                "symlink" => {
+                    write_private_test_journal(&output_path, b"caller output must remain");
+                    std::os::unix::fs::symlink(&output_path, &bad_path).unwrap();
+                }
+                "oversized" => {
+                    write_private_test_journal(&bad_path, b"");
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&bad_path)
+                        .unwrap()
+                        .set_len(MAX_JOB_LEASE_JOURNAL_BYTES + 1)
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+            let stale = now - LEASE_REAP_RETENTION_MS - 1;
+            let mut lease = make_test_lease(stale, std::process::id());
+            lease.identity.local_wrapper_id = format!("rchw-{}", Uuid::from_u128(2));
+            lease.acknowledge_terminal(stale);
+            let healthy_path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&healthy_path, &serde_json::to_vec(&lease).unwrap());
+            let mut active = make_test_lease(now, std::process::id());
+            active.identity.local_wrapper_id = format!("rchw-{}", Uuid::from_u128(3));
+            let active_path = directory
+                .path()
+                .join(format!("{}.json", active.identity.local_wrapper_id));
+            write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+
+            let error = scan_client_leases(directory.path()).unwrap_err();
+            if invalid == "oversized" {
+                assert!(
+                    error.to_string().contains(&format!(
+                        "exceeding the {MAX_JOB_LEASE_JOURNAL_BYTES}-byte limit"
+                    )),
+                    "the admission diagnostic must retain the byte limit: {error}"
+                );
+            }
+            assert!(healthy_path.is_file());
+            assert_eq!(
+                reap_client_leases(directory.path()).unwrap(),
+                vec![active.identity.local_wrapper_id]
+            );
+            assert!(!healthy_path.exists());
+            assert!(active_path.is_file());
+            assert!(!bad_path.with_extension("recovery.lock").exists());
+            match invalid {
+                "malformed" => assert_eq!(std::fs::read(&bad_path).unwrap(), b"{"),
+                "symlink" => {
+                    assert!(std::fs::symlink_metadata(&bad_path).unwrap().is_symlink());
+                    assert_eq!(
+                        std::fs::read(&output_path).unwrap(),
+                        b"caller output must remain"
+                    );
+                }
+                "oversized" => assert_eq!(
+                    std::fs::metadata(&bad_path).unwrap().len(),
+                    MAX_JOB_LEASE_JOURNAL_BYTES + 1
+                ),
+                _ => unreachable!(),
+            }
+            assert!(scan_client_leases(directory.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn lease_maintenance_reclaims_a_maximum_size_released_payload() {
+        use rch_common::job_identity::{
+            JOB_CUSTODY_RELEASE_MAX_BYTES, JobLeaseCustodyRelease, JobLeasePayload,
+        };
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut lease = make_test_lease(stale, std::process::id());
+        lease.acknowledge_terminal(stale);
+        lease.exit_code = Some(0);
+        let recipe = serde_json::json!({"completed-hook-proof": true});
+        let payload_name = format!(
+            "{}.cargo-stdout-{}",
+            lease.identity.local_wrapper_id,
+            Uuid::new_v4()
+        );
+        let payload_path = directory.path().join(&payload_name);
+        write_private_test_journal(&payload_path, b"");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&payload_path)
+            .unwrap()
+            .set_len(JOB_CUSTODY_RELEASE_MAX_BYTES)
+            .unwrap();
+        let zeros = [0_u8; 64 * 1024];
+        let mut hasher = blake3::Hasher::new();
+        for _ in 0..JOB_CUSTODY_RELEASE_MAX_BYTES / zeros.len() as u64 {
+            hasher.update(&zeros);
+        }
+        lease.custody_release = Some(JobLeaseCustodyRelease {
+            version: 1,
+            recovery_blake3: blake3::hash(&serde_json::to_vec(&recipe).unwrap())
+                .to_hex()
+                .to_string(),
+            payloads: vec![JobLeasePayload {
+                name: payload_name,
+                bytes: JOB_CUSTODY_RELEASE_MAX_BYTES,
+                blake3: hasher.finalize().to_hex().to_string(),
+            }],
+        });
+        lease.recovery = Some(recipe);
+        let path = directory
+            .path()
+            .join(format!("{}.json", lease.identity.local_wrapper_id));
+        write_private_test_journal(&path, &serde_json::to_vec(&lease).unwrap());
+
+        assert!(reap_client_leases(directory.path()).unwrap().is_empty());
+        assert!(!payload_path.exists());
+        assert!(!path.exists());
+        assert!(path.with_extension("recovery.lock").is_file());
+    }
+
+    #[test]
+    fn lease_maintenance_reserves_the_next_pass_for_a_receipt_that_did_not_fit() {
+        use rch_common::job_identity::{
+            JOB_CUSTODY_RELEASE_MAX_BYTES, JobLeaseCustodyRelease, JobLeasePayload,
+        };
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut paths = Vec::new();
+        let mut gates = Vec::new();
+        for index in 1..=3 {
+            let mut lease = make_test_lease(stale, std::process::id());
+            lease.identity.local_wrapper_id = format!("rchw-{}", Uuid::from_u128(index));
+            lease.acknowledge_terminal(stale);
+            lease.exit_code = Some(0);
+            let recipe = serde_json::json!({"completed-hook-proof": true});
+            lease.custody_release = Some(JobLeaseCustodyRelease {
+                version: 1,
+                recovery_blake3: blake3::hash(&serde_json::to_vec(&recipe).unwrap())
+                    .to_hex()
+                    .to_string(),
+                // A prior interrupted cleanup may already have removed the
+                // payload. Its receipt still charges the full declared quota.
+                payloads: vec![JobLeasePayload {
+                    name: format!(
+                        "{}.cargo-stdout-{}",
+                        lease.identity.local_wrapper_id,
+                        Uuid::new_v4()
+                    ),
+                    bytes: if index == 2 {
+                        JOB_CUSTODY_RELEASE_MAX_BYTES
+                    } else {
+                        1
+                    },
+                    blake3: blake3::hash(b"previously removed payload")
+                        .to_hex()
+                        .to_string(),
+                }],
+            });
+            lease.recovery = Some(recipe);
+            let path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(&lease).unwrap());
+            if index != 2 {
+                gates.push(JobJournalGate::try_acquire(&path).unwrap().unwrap());
+            }
+            paths.push(path);
+        }
+        let maintenance = Arc::new(ClientLeaseMaintenance::default());
+        for pass in 0..2 {
+            let mut attempts = 0;
+            assert!(
+                inspect_client_leases(
+                    directory.path(),
+                    ClientLeaseScanMode::Maintenance(maintenance.clone()),
+                    &ClientLeaseScanProgress::default(),
+                    |_| {
+                        attempts += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap()
+                .is_empty()
+            );
+            assert_eq!(attempts, 1);
+            assert!(paths[0].is_file());
+            assert_eq!(paths[1].exists(), pass == 0);
+            assert!(paths[2].is_file());
+        }
+        drop(gates);
+    }
+
+    #[tokio::test]
+    async fn restart_lease_census_counts_large_mixed_directory_and_preserves_history() {
+        const ENTRIES: usize = 65_546;
+        const JOURNALS: usize = 27_529;
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut history = make_test_lease(stale, std::process::id());
+        history.acknowledge_terminal(stale);
+        // Older successful recipes retain evidence without a final custody
+        // receipt. Their presence must not make the census mutate history.
+        history.recovery = Some(serde_json::json!({"retired": true}));
+        for index in 0..JOURNALS - 1 {
+            history.identity.local_wrapper_id = format!("rchw-{}", Uuid::from_u128(index as u128));
+            let path = directory
+                .path()
+                .join(format!("{}.json", history.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(&history).unwrap());
+        }
+        for index in 0..ENTRIES - JOURNALS {
+            let suffix = match index % 3 {
+                0 => "recovery.lock",
+                1 => "recovery-retained.before",
+                _ => "cargo-stdout-retained",
+            };
+            write_private_test_journal(
+                &directory.path().join(format!("sidecar-{index}.{suffix}")),
+                b"retained evidence",
+            );
+        }
+        let active = make_test_lease(now, std::process::id());
+        let active_path = directory
+            .path()
+            .join(format!("{}.json", active.identity.local_wrapper_id));
+        write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+        let scans = Arc::new(tokio::sync::Semaphore::new(1));
+        for completed in [false, true] {
+            if completed {
+                let mut terminal = active.clone();
+                terminal.acknowledge_terminal(now);
+                std::fs::write(&active_path, serde_json::to_vec(&terminal).unwrap()).unwrap();
+            }
+            let lease_dir = directory.path().to_owned();
+            let started = Instant::now();
+            let blocked = run_bounded_client_lease_scan(
+                scans.clone(),
+                Duration::from_secs(3),
+                move |progress| {
+                    let blocked = inspect_client_leases(
+                        &lease_dir,
+                        ClientLeaseScanMode::Admission,
+                        progress,
+                        |_| panic!("large read-only censuses must not attempt cleanup"),
+                    )?;
+                    assert_eq!(progress.entries.load(Ordering::Relaxed), ENTRIES);
+                    assert_eq!(progress.journals.load(Ordering::Relaxed), JOURNALS);
+                    assert_eq!(progress.inspected.load(Ordering::Relaxed), JOURNALS);
+                    assert!(progress.enumeration_complete.load(Ordering::Acquire));
+                    Ok(blocked)
+                },
+            )
+            .await
+            .expect("the complete historical census must fit the production restart budget");
+            eprintln!(
+                "lease census: {ENTRIES} entries, {JOURNALS} journals, completed={completed}, elapsed={:?}",
+                started.elapsed()
+            );
+            if completed {
+                assert!(blocked.is_empty());
+            } else {
+                assert_eq!(blocked, vec![active.identity.local_wrapper_id.clone()]);
+            }
+            assert_eq!(
+                std::fs::read_dir(directory.path()).unwrap().count(),
+                ENTRIES
+            );
+            assert!(active_path.exists());
+        }
+    }
+
+    #[test]
+    fn lease_census_allows_missing_children_but_rejects_replaced_directory() {
+        for replace_directory in [false, true] {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let directory = root.path().join("jobs");
+            std::fs::create_dir(&directory).unwrap();
+            let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+            let stale = now - LEASE_REAP_RETENTION_MS - 1;
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let mut lease = make_test_lease(stale, std::process::id());
+                lease.acknowledge_terminal(stale);
+                let path = directory.join(format!("{}.json", lease.identity.local_wrapper_id));
+                write_private_test_journal(&path, &serde_json::to_vec(&lease).unwrap());
+                paths.push(path);
+            }
+            let preserved = root.path().join("preserved");
+            let mut changed = false;
+            let result = reap_client_leases_with(&directory, |candidate| {
+                if !changed {
+                    changed = true;
+                    if replace_directory {
+                        std::fs::rename(&directory, &preserved)?;
+                        std::fs::create_dir(&directory)?;
+                    } else {
+                        let other = paths.iter().find(|path| *path != candidate).unwrap();
+                        std::fs::rename(other, &preserved)?;
+                    }
+                }
+                Ok(())
+            });
+
+            assert!(changed);
+            if replace_directory {
+                assert!(
+                    result.is_err(),
+                    "a moved live namespace cannot prove quiescence"
+                );
+                assert_eq!(std::fs::read_dir(&preserved).unwrap().count(), 2);
+                assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+            } else {
+                assert!(result.unwrap().is_empty());
+                assert!(preserved.is_file());
+                assert!(paths.iter().all(|path| !path.exists()));
+            }
+        }
+    }
+
     #[test]
     fn scan_reaps_only_nonblocking_stale_leases_and_reports_blockers() {
-        let dir = std::env::temp_dir().join(format!("rch-lease-scan-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let dir = directory.path();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
-        let write = |name: &str, lease: &DurableJobLease| {
-            std::fs::write(dir.join(name), serde_json::to_vec(lease).unwrap()).unwrap();
+        let write = |lease: &DurableJobLease| {
+            let path = dir.join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(lease).unwrap());
+            path
         };
 
         // Blocking: fresh heartbeat — must be reported, never reaped.
         let fresh = make_test_lease(now, 1);
-        write("fresh.json", &fresh);
+        let fresh_path = write(&fresh);
         // Non-blocking and past retention: terminal + acknowledged, ancient
         // heartbeat — must be reaped.
         let mut done = make_test_lease(now - LEASE_REAP_RETENTION_MS - 1, 1);
         done.acknowledge_terminal(now - LEASE_REAP_RETENTION_MS - 1);
-        write("done-old.json", &done);
+        let done_path = write(&done);
         // Non-blocking but INSIDE retention: terminal + acknowledged, recent
         // heartbeat — kept for post-mortem, not reaped, not reported.
         let mut recent = make_test_lease(now - 1000, 1);
         recent.acknowledge_terminal(now - 1000);
-        write("done-recent.json", &recent);
+        let recent_path = write(&recent);
         // Not a lease: never touched.
         std::fs::write(dir.join("README.txt"), b"not a lease").unwrap();
 
-        let blocked = scan_client_leases(&dir).unwrap();
-        assert_eq!(blocked.len(), 1, "only the fresh lease blocks: {blocked:?}");
-        assert!(
-            !dir.join("done-old.json").exists(),
-            "stale non-blocker reaped"
-        );
-        assert!(
-            dir.join("done-recent.json").exists(),
-            "recent non-blocker kept"
-        );
-        assert!(dir.join("fresh.json").exists(), "blocker kept");
+        let blocked = reap_client_leases(dir).unwrap();
+        assert_eq!(blocked, vec![fresh.identity.local_wrapper_id]);
+        assert!(!done_path.exists(), "stale non-blocker reaped");
+        assert!(recent_path.exists(), "recent non-blocker kept");
+        assert!(fresh_path.exists(), "blocker kept");
         assert!(dir.join("README.txt").exists(), "non-json untouched");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn scan_never_reaps_a_dead_lease_that_still_owns_worker_source() {
-        let dir = tempfile::tempdir().unwrap();
+    fn scan_reaps_explicitly_released_payloads_before_their_index() {
+        use rch_common::job_identity::{JobLeaseCustodyRelease, JobLeasePayload};
+
+        for case in [
+            "released",
+            "partial-retry",
+            "recent",
+            "changed-payload",
+            "wrong-recipe",
+            "unknown-receipt-field",
+            "busy",
+        ] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let dir = directory.path();
+            let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+            let age = if case == "recent" {
+                1000
+            } else {
+                LEASE_REAP_RETENTION_MS + 1
+            };
+            let mut lease = make_test_lease(now - age, std::process::id());
+            lease.acknowledge_terminal(now - age);
+            lease.exit_code = Some(0);
+            // The hook integration tests prove issuance. Here the daemon
+            // consumes the recipe as opaque bytes, as it must in production.
+            lease.recovery = Some(serde_json::json!({"completed-hook-proof": true}));
+            let payloads = [
+                (
+                    format!(
+                        "{}.cargo-stdout-{}",
+                        lease.identity.local_wrapper_id,
+                        Uuid::new_v4()
+                    ),
+                    b"original stdout".as_slice(),
+                ),
+                (
+                    format!(".rch-publication-{}.journal", Uuid::new_v4().simple()),
+                    b"sealed publication bytes".as_slice(),
+                ),
+            ];
+            for (index, (name, bytes)) in payloads.iter().enumerate() {
+                if !(case == "partial-retry" && index == 0) {
+                    write_private_test_journal(&dir.join(name), bytes);
+                }
+            }
+            lease.custody_release = Some(JobLeaseCustodyRelease {
+                version: 1,
+                recovery_blake3: blake3::hash(
+                    &serde_json::to_vec(lease.recovery.as_ref().unwrap()).unwrap(),
+                )
+                .to_hex()
+                .to_string(),
+                payloads: payloads
+                    .iter()
+                    .map(|(name, bytes)| JobLeasePayload {
+                        name: name.clone(),
+                        bytes: bytes.len() as u64,
+                        blake3: blake3::hash(bytes).to_hex().to_string(),
+                    })
+                    .collect(),
+            });
+            if case == "wrong-recipe" {
+                lease.recovery = Some(serde_json::json!({"new-custody": "must survive"}));
+            }
+            let path = dir.join(format!("{}.json", lease.identity.local_wrapper_id));
+            let mut journal_value = serde_json::to_value(&lease).unwrap();
+            if case == "unknown-receipt-field" {
+                journal_value["custody_release"]["future_evidence"] =
+                    serde_json::json!("retain without blocking admission");
+            }
+            let journal = serde_json::to_vec(&journal_value).unwrap();
+            write_private_test_journal(&path, &journal);
+            if case == "changed-payload" {
+                std::fs::write(dir.join(&payloads[1].0), b"replacement evidence").unwrap();
+            }
+            let _gate = if case == "busy" {
+                JobJournalGate::try_acquire(&path).unwrap()
+            } else {
+                None
+            };
+            let fresh = make_test_lease(now, std::process::id());
+            let fresh_path = dir.join(format!("{}.json", fresh.identity.local_wrapper_id));
+            write_private_test_journal(&fresh_path, &serde_json::to_vec(&fresh).unwrap());
+            let unrelated = dir.join("caller-output");
+            std::fs::write(&unrelated, b"caller-owned output").unwrap();
+
+            assert_eq!(
+                reap_client_leases(dir).unwrap(),
+                vec![fresh.identity.local_wrapper_id]
+            );
+            let removed = matches!(case, "released" | "partial-retry");
+            assert_eq!(!path.exists(), removed, "{case}");
+            if !removed {
+                assert_eq!(std::fs::read(&path).unwrap(), journal, "{case}");
+                assert_eq!(
+                    std::fs::read(dir.join(&payloads[0].0)).unwrap(),
+                    payloads[0].1
+                );
+            } else {
+                assert!(payloads.iter().all(|(name, _)| !dir.join(name).exists()));
+                assert!(path.with_extension("recovery.lock").is_file());
+            }
+            assert_eq!(std::fs::read(unrelated).unwrap(), b"caller-owned output");
+            assert!(fresh_path.is_file(), "{case}: cleanup lost a live blocker");
+        }
+    }
+
+    #[tokio::test]
+    async fn background_lease_maintenance_reaps_released_evidence_without_api_requests() {
+        use rch_common::job_identity::{JobLeaseCustodyRelease, JobLeasePayload};
+
+        let ctx = make_test_context(WorkerPool::new());
+        let unrelated_ctx = make_test_context(WorkerPool::new());
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut released = make_test_lease(stale, std::process::id());
+        released.acknowledge_terminal(stale);
+        released.exit_code = Some(0);
+        released.recovery = Some(serde_json::json!({"completed-hook-proof": true}));
+        let payload_name = format!(
+            "{}.cargo-stdout-{}",
+            released.identity.local_wrapper_id,
+            Uuid::new_v4()
+        );
+        let payload_bytes = b"successful compiler output";
+        let payload_path = ctx.client_lease_dir.join(&payload_name);
+        write_private_test_journal(&payload_path, payload_bytes);
+        released.custody_release = Some(JobLeaseCustodyRelease {
+            version: 1,
+            recovery_blake3: blake3::hash(
+                &serde_json::to_vec(released.recovery.as_ref().unwrap()).unwrap(),
+            )
+            .to_hex()
+            .to_string(),
+            payloads: vec![JobLeasePayload {
+                name: payload_name,
+                bytes: payload_bytes.len() as u64,
+                blake3: blake3::hash(payload_bytes).to_hex().to_string(),
+            }],
+        });
+        let write = |dir: &std::path::Path, lease: &DurableJobLease| {
+            let path = dir.join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(lease).unwrap());
+            path
+        };
+        let released_path = write(&ctx.client_lease_dir, &released);
+        let foreign_path = write(&unrelated_ctx.client_lease_dir, &released);
+        let active = make_test_lease(now, std::process::id());
+        let active_path = write(&ctx.client_lease_dir, &active);
+        let mut recent = make_test_lease(now, std::process::id());
+        recent.acknowledge_terminal(now);
+        let recent_path = write(&ctx.client_lease_dir, &recent);
+        let mut retained = make_test_lease(stale, std::process::id());
+        retained.acknowledge_terminal(stale);
+        retained.recovery = Some(serde_json::json!({"retired": true}));
+        let retained_path = write(&ctx.client_lease_dir, &retained);
+
+        let maintenance = Arc::new(ClientLeaseMaintenance::default());
+        let task = tokio::spawn(maintain_client_leases(
+            ctx.clone(),
+            Duration::from_secs(60),
+            maintenance.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while released_path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the background task must reap without a restart/status request");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // Joining the async owner stops new scans. Its maintenance permit also
+        // fences any already-running blocking scan through its completion.
+        let _completed = maintenance.scans.acquire().await.unwrap();
+
+        assert!(!payload_path.exists());
+        assert!(released_path.with_extension("recovery.lock").is_file());
+        for path in [active_path, recent_path, retained_path, foreign_path] {
+            assert!(path.is_file(), "maintenance removed {}", path.display());
+        }
+        assert!(!ctx.admission_barrier.read().await.is_closed());
+        assert!(ctx.history.active_builds().is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_lease_maintenance_keeps_its_own_budget_and_stops_on_shutdown() {
+        let ctx = make_test_context(WorkerPool::new());
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let write = || {
+            let mut lease = make_test_lease(stale, std::process::id());
+            lease.acknowledge_terminal(stale);
+            let path = ctx
+                .client_lease_dir
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(&lease).unwrap());
+            path
+        };
+        let first = write();
+        let maintenance = Arc::new(ClientLeaseMaintenance::default());
+        let permit = maintenance.scans.clone().try_acquire_owned().unwrap();
+        let task = tokio::spawn(maintain_client_leases(
+            ctx.clone(),
+            Duration::from_millis(10),
+            maintenance.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            first.exists(),
+            "an existing cleanup must retain its maintenance budget"
+        );
+        assert!(bounded_client_lease_scan(&ctx).await.unwrap().is_empty());
+        assert_eq!(ctx.client_lease_scans.available_permits(), 1);
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while first.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a later maintenance tick must retry the skipped census");
+        let completed = maintenance.scans.acquire().await.unwrap();
+        ctx.admission_barrier.write().await.begin_shutdown();
+        let retained = write();
+        drop(completed);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            retained.exists(),
+            "shutdown must stop new maintenance scans"
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(maintenance.scans.available_permits(), 1);
+        assert!(retained.exists());
+    }
+
+    #[tokio::test]
+    async fn stalled_lease_maintenance_keeps_restart_census_available_after_timeout() {
+        let ctx = make_test_context(WorkerPool::new());
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut finished = make_test_lease(stale, std::process::id());
+        finished.acknowledge_terminal(stale);
+        let finished_path = ctx
+            .client_lease_dir
+            .join(format!("{}.json", finished.identity.local_wrapper_id));
+        write_private_test_journal(&finished_path, &serde_json::to_vec(&finished).unwrap());
+        let mut active = make_test_lease(now, std::process::id());
+        let active_path = ctx
+            .client_lease_dir
+            .join(format!("{}.json", active.identity.local_wrapper_id));
+        write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+        let maintenance = Arc::new(ClientLeaseMaintenance::default());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task_ctx = ctx.clone();
+        let task_maintenance = maintenance.clone();
+        let caller = tokio::spawn(async move {
+            let mut started_tx = Some(started_tx);
+            bounded_client_lease_maintenance(&task_ctx, task_maintenance, move |_| {
+                if let Some(started_tx) = started_tx.take() {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let _fence = acquire_test_maintenance(&ctx).await;
+
+        // Exercise the real readiness and maintenance entry points with the
+        // same daemon context. Cleanup already running when the barrier closes
+        // must not reserve admission's census permit.
+        let blocked = restart_admission_snapshot(&ctx, true).await;
+        assert!(blocked.client_lease_scan_error.is_none());
+        assert_eq!(
+            blocked.client_lease_ids,
+            vec![active.identity.local_wrapper_id.clone()]
+        );
+        assert!(!blocked.restart_permitted);
+        active.acknowledge_terminal(now);
+        std::fs::write(&active_path, serde_json::to_vec(&active).unwrap()).unwrap();
+        let idle = restart_admission_snapshot(&ctx, true).await;
+        assert!(idle.client_lease_scan_error.is_none());
+        assert!(idle.client_lease_ids.is_empty());
+        assert!(idle.restart_permitted);
+
+        let error = caller.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert_eq!(maintenance.scans.available_permits(), 0);
+        assert_eq!(ctx.client_lease_scans.available_permits(), 1);
+        let retry = bounded_client_lease_maintenance(&ctx, maintenance.clone(), |_| {
+            panic!("a timed-out blocking cleanup must retain its own permit")
+        })
+        .await
+        .unwrap_err();
+        assert!(retry.to_string().contains("already in progress"));
+        let idle_after_timeout = restart_admission_snapshot(&ctx, true).await;
+        assert!(idle_after_timeout.client_lease_scan_error.is_none());
+        assert!(idle_after_timeout.restart_permitted);
+        release_tx.send(()).unwrap();
+        let completed = tokio::time::timeout(Duration::from_secs(5), maintenance.scans.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!finished_path.exists());
+        assert!(finished_path.with_extension("recovery.lock").is_file());
+        assert!(active_path.is_file());
+        drop(completed);
+    }
+
+    #[test]
+    fn scan_passes_an_old_empty_lease_but_not_a_fresh_or_garbled_one() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let dir = directory.path();
+        let private = |path: &std::path::Path, bytes: &[u8]| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+            file
+        };
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_millis(DEAD_WRAPPER_HEARTBEAT_STALE_MS + 60_000);
+
+        // A writer may still be filling a fresh empty journal.
+        let torn = dir.join("rchw-6f1d1c55-3c1f-4b0e-9d43-2f7c2a0e1b01.json");
+        let torn_file = private(&torn, b"");
+        let error = scan_client_leases(dir).unwrap_err();
+        assert!(error.to_string().contains("cannot parse"), "{error}");
+
+        // Once it is old, it is passed over and the other leases still count.
+        torn_file.set_modified(old).unwrap();
+        drop(torn_file);
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let fresh = make_test_lease(now, 1);
+        let fresh_path = dir.join(format!("{}.json", fresh.identity.local_wrapper_id));
+        drop(private(&fresh_path, &serde_json::to_vec(&fresh).unwrap()));
+        assert_eq!(
+            scan_client_leases(dir).unwrap(),
+            vec![fresh.identity.local_wrapper_id.clone()]
+        );
+        assert!(torn.exists(), "an empty journal is left on disk");
+
+        // Only an empty file is passed over: old garbled bytes stay unreadable evidence.
+        let garbled = dir.join("rchw-6f1d1c55-3c1f-4b0e-9d43-2f7c2a0e1b02.json");
+        let garbled_file = private(&garbled, b"{");
+        garbled_file.set_modified(old).unwrap();
+        drop(garbled_file);
+        assert!(scan_client_leases(dir).is_err());
+    }
+
+    #[test]
+    fn scan_retains_current_recovery_after_worker_source_is_released() {
+        let dir = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         // A PID beyond pid_max: provably dead.
         let dead_pid = 4_194_304 * 2;
-        let write = |name: &str, pid: u32, recipe: serde_json::Value| {
+        let write = |pid: u32, recipe: serde_json::Value| {
             let mut lease = make_test_lease(stale, pid);
             lease.recovery = Some(recipe);
-            std::fs::write(dir.path().join(name), serde_json::to_vec(&lease).unwrap()).unwrap();
+            let path = dir
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
+            path
         };
         let owning = |retired: bool| serde_json::json!({ "source_roots": ["/p"], "pair": null, "retire_root": null, "retired": retired });
-        write("owns-source.json", dead_pid, owning(false));
-        write("retired.json", dead_pid, owning(true));
-        write(
-            "owns-nothing.json",
+        let owns_source = write(dead_pid, owning(false));
+        let retired = write(dead_pid, owning(true));
+        let owns_nothing = write(
             dead_pid,
             serde_json::json!({ "source_roots": [], "pair": null, "retire_root": null, "retired": false }),
         );
 
-        let blocked = scan_client_leases(dir.path()).unwrap();
+        let blocked = reap_client_leases(dir.path()).unwrap();
 
         assert!(blocked.is_empty(), "{blocked:?}");
         assert!(
-            dir.path().join("owns-source.json").exists(),
+            owns_source.exists(),
             "the only authority able to release a worker claim was reaped"
         );
         assert!(
-            !dir.path().join("retired.json").exists(),
-            "retired history is reaped"
+            retired.exists(),
+            "source release does not release recovery evidence custody"
         );
         assert!(
-            !dir.path().join("owns-nothing.json").exists(),
-            "a recipe owning nothing on the worker is plain history"
+            owns_nothing.exists(),
+            "worker ownership is not a complete index of recovery evidence"
+        );
+    }
+
+    #[test]
+    fn scan_retains_opaque_recovery_and_unknown_schema_without_blocking_restart() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let recipes = [
+            serde_json::json!({"version": 2, "retired": true, "retained_root": "/retained", "exit_code": 0, "returned": 0, "phases": [{"complete": true}]}),
+            serde_json::json!({"version": 2, "retired": true, "exit_code": 7, "returned": 102, "phases": [{"complete": false, "pending": ["report", "hash"]}]}),
+            serde_json::json!({"version": 2, "retired": true, "caller_json_policy": "/caller", "caller_delivery": {"path": "/delivery"}}),
+            serde_json::json!({"version": 2, "retired": true, "phases": [{"complete": true}]}),
+            serde_json::json!({"version": 999, "retired": true}),
+            serde_json::json!("unrecognized recovery custody"),
+            serde_json::json!([]),
+        ];
+        let mut retained = Vec::new();
+        for recipe in recipes {
+            let mut lease = make_test_lease(stale, 1);
+            lease.acknowledge_terminal(stale);
+            lease.recovery = Some(recipe);
+            let path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            let bytes = serde_json::to_vec(&lease).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            retained.push((path, bytes));
+        }
+        let mut future = make_test_lease(stale, 1);
+        future.acknowledge_terminal(stale);
+        future.schema_version = 2;
+        let path = directory
+            .path()
+            .join(format!("{}.json", future.identity.local_wrapper_id));
+        let bytes = serde_json::to_vec(&future).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        retained.push((path, bytes));
+        let stage = directory.path().join("retrieval/identity/0");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("source.c"), b"private retained collector input").unwrap();
+        let sidecar = directory.path().join("original.cargo-delivery-receipt");
+        std::fs::write(&sidecar, b"original caller delivery").unwrap();
+
+        assert!(reap_client_leases(directory.path()).unwrap().is_empty());
+        for (path, bytes) in retained {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        assert_eq!(
+            std::fs::read(stage.join("source.c")).unwrap(),
+            b"private retained collector input"
+        );
+        assert_eq!(std::fs::read(sidecar).unwrap(), b"original caller delivery");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_keeps_unacknowledged_no_recipe_for_background_settlement() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        // Background recovery needs this same no-recipe journal after 24h.
+        // Neither the one-hour history TTL nor a dead wrapper settles it.
+        for age in [LEASE_REAP_RETENTION_MS + 1, 25 * 60 * 60 * 1000] {
+            let lease = make_test_lease(now - age, 4_194_304 * 2);
+            let path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            let bytes = serde_json::to_vec(&lease).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(reap_client_leases(directory.path()).unwrap().is_empty());
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn scan_retains_journals_that_do_not_match_the_canonical_writer_identity() {
+        for case in ["alias", "mismatched", "malformed", "noncanonical"] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+            let stale = now - LEASE_REAP_RETENTION_MS - 1;
+            let mut lease = make_test_lease(stale, 1);
+            lease.acknowledge_terminal(stale);
+            match case {
+                "malformed" => lease.identity.local_wrapper_id = "rchw-not-a-uuid".to_string(),
+                "noncanonical" => {
+                    lease.identity.local_wrapper_id =
+                        "rchw-AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA".to_string();
+                }
+                _ => {}
+            }
+            let stem = match case {
+                "alias" => "archived-copy".to_string(),
+                "mismatched" => rch_common::job_identity::JobIdentity::new_local().local_wrapper_id,
+                _ => lease.identity.local_wrapper_id.clone(),
+            };
+            let path = directory.path().join(format!("{stem}.json"));
+            let bytes = serde_json::to_vec(&lease).unwrap();
+            write_private_test_journal(&path, &bytes);
+            let mut ordinary = make_test_lease(stale, 1);
+            ordinary.acknowledge_terminal(stale);
+            let ordinary_path = directory
+                .path()
+                .join(format!("{}.json", ordinary.identity.local_wrapper_id));
+            write_private_test_journal(&ordinary_path, &serde_json::to_vec(&ordinary).unwrap());
+
+            assert!(reap_client_leases(directory.path()).unwrap().is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{case}");
+            assert!(
+                !path.with_extension("recovery.lock").exists(),
+                "must not select an alias gate for {case}"
+            );
+            assert!(
+                !ordinary_path.exists(),
+                "canonical acknowledged history still reaps"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_reloads_changed_evidence_under_gate_and_reports_new_blockers() {
+        for change in ["recovery", "running", "heartbeat"] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+            let stale = now - LEASE_REAP_RETENTION_MS - 1;
+            let mut initial = make_test_lease(stale, 1);
+            initial.acknowledge_terminal(stale);
+            let path = directory
+                .path()
+                .join(format!("{}.json", initial.identity.local_wrapper_id));
+            std::fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+            let mut current = initial.clone();
+            match change {
+                "recovery" => {
+                    current.recovery =
+                        Some(serde_json::json!({"retired": true, "retained_root": "/new-custody"}))
+                }
+                "running" => {
+                    current.state = rch_common::job_identity::JobLifecycleState::Running;
+                    current.terminal_acknowledged = false;
+                    current.heartbeat("retrieving", now);
+                }
+                "heartbeat" => current.heartbeat("finished", now),
+                _ => unreachable!(),
+            }
+            let expected = serde_json::to_vec(&current).unwrap();
+            let mut observed = false;
+            let blocked = reap_client_leases_with(directory.path(), |candidate| {
+                assert_eq!(candidate, path);
+                assert!(!observed);
+                observed = true;
+                // A real cooperating writer wins the gate after the scan's
+                // first read and atomically installs its new journal epoch.
+                let gate = JobJournalGate::try_acquire(candidate)?.unwrap();
+                let temporary = directory.path().join("updated-journal");
+                std::fs::write(&temporary, &expected)?;
+                std::fs::rename(temporary, candidate)?;
+                gate.verify()?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(observed);
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            if change == "running" {
+                assert_eq!(blocked, vec![current.identity.local_wrapper_id]);
+            } else {
+                assert!(blocked.is_empty());
+            }
+            assert!(path.with_extension("recovery.lock").is_file());
+        }
+    }
+
+    #[test]
+    fn scan_does_not_reap_a_journal_held_by_the_shared_writer_gate() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut lease = make_test_lease(stale, 1);
+        lease.acknowledge_terminal(stale);
+        let bytes = serde_json::to_vec(&lease).unwrap();
+        let path = directory
+            .path()
+            .join(format!("{}.json", lease.identity.local_wrapper_id));
+        write_private_test_journal(&path, &bytes);
+        let gate = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+        let inode = gate.lock_metadata().unwrap().ino();
+        assert!(reap_client_leases(directory.path()).unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(gate);
+        assert!(reap_client_leases(directory.path()).unwrap().is_empty());
+        assert!(!path.exists(), "acknowledged no-recipe history still reaps");
+        assert_eq!(
+            std::fs::metadata(path.with_extension("recovery.lock"))
+                .unwrap()
+                .ino(),
+            inode
         );
     }
 
@@ -7279,9 +11417,8 @@ mod tests {
 
     #[test]
     fn is_process_alive_uses_the_syscall_truthfully() {
-        // Our own PID is alive; PID 0 is defined dead; a PID from the far end
-        // of the space is almost certainly dead (and if recycled, "alive" is
-        // the conservative, still-correct answer for lease blocking).
+        // This transient liveness helper remains useful to queue waiters;
+        // durable restart leases separately require process birth identity.
         assert!(is_process_alive(std::process::id()));
         assert!(!is_process_alive(0));
     }
@@ -7329,6 +11466,45 @@ mod tests {
     }
 
     #[test]
+    fn restart_admission_waiter_only_stops_blocking_without_execution_ownership() {
+        let now = 10 * DEAD_WRAPPER_HEARTBEAT_STALE_MS;
+        let mut waiting = make_test_lease(now, std::process::id());
+        waiting.state = rch_common::job_identity::JobLifecycleState::Queued;
+        waiting.identity.remote_build_id = None;
+        waiting.worker_id = None;
+        waiting.phase = "restart_admission_wait".into();
+        assert!(!lease_blocks_restart(&waiting, now, || unreachable!()));
+        let mut admitted = waiting.clone();
+        admitted.identity.remote_build_id = Some(42);
+        assert!(lease_blocks_restart(&admitted, now, || unreachable!()));
+        let mut worker = waiting.clone();
+        worker.worker_id = Some("worker-a".into());
+        assert!(lease_blocks_restart(&worker, now, || unreachable!()));
+        let mut source_owner = waiting.clone();
+        source_owner.recovery = Some(serde_json::json!({"source_roots":["/source"]}));
+        assert!(lease_blocks_restart(&source_owner, now, || unreachable!()));
+        let mut running = waiting;
+        running.state = rch_common::job_identity::JobLifecycleState::Running;
+        assert!(lease_blocks_restart(&running, now, || unreachable!()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_admission_scan_retains_live_waiting_journal_even_with_stale_heartbeat() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut waiting = make_test_lease(1, std::process::id());
+        waiting.process_birth = rch_common::process_identity::current_process_identity();
+        waiting.state = rch_common::job_identity::JobLifecycleState::Queued;
+        waiting.identity.remote_build_id = None;
+        waiting.worker_id = None;
+        waiting.phase = "restart_admission_wait".into();
+        let path = directory.path().join("waiting.json");
+        std::fs::write(&path, serde_json::to_vec(&waiting).unwrap()).unwrap();
+        assert!(scan_client_leases(directory.path()).unwrap().is_empty());
+        assert!(path.exists(), "live waiting lease must remain observable");
+    }
+
+    #[test]
     fn test_lease_blocks_restart_stale_heartbeat_alive_pid_blocks() {
         let now = 10 * DEAD_WRAPPER_HEARTBEAT_STALE_MS;
         let lease = make_test_lease(now - DEAD_WRAPPER_HEARTBEAT_STALE_MS, 1);
@@ -7355,6 +11531,15 @@ mod tests {
     fn test_lease_blocks_restart_stale_unknown_ownership_stays_blocking() {
         let now = 10 * DEAD_WRAPPER_HEARTBEAT_STALE_MS;
         let lease = make_test_lease(1, 4242);
+        assert!(lease_blocks_restart(&lease, now, || OwnerPresence::Unknown));
+    }
+
+    #[test]
+    fn test_lease_blocks_restart_future_heartbeat_requires_owner_evidence() {
+        let now = 10 * DEAD_WRAPPER_HEARTBEAT_STALE_MS;
+        let lease = make_test_lease(u64::MAX, 4242);
+        assert!(!lease_blocks_restart(&lease, now, || OwnerPresence::Absent));
+        assert!(lease_blocks_restart(&lease, now, || OwnerPresence::Live));
         assert!(lease_blocks_restart(&lease, now, || OwnerPresence::Unknown));
     }
 
@@ -7422,6 +11607,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_admission_scans_only_the_contexts_client_lease_directory() {
+        let first = make_test_context(WorkerPool::new());
+        let second = make_test_context(WorkerPool::new());
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let lease = make_test_lease(now, std::process::id());
+        let path = first
+            .client_lease_dir
+            .join(format!("{}.json", lease.identity.local_wrapper_id));
+        write_private_test_journal(&path, &serde_json::to_vec(&lease).unwrap());
+        let held = first
+            .client_lease_scans
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        assert!(
+            restart_admission_snapshot(&first.clone(), true)
+                .await
+                .client_lease_scan_error
+                .is_some_and(|error| error.contains("already in progress"))
+        );
+        assert!(
+            restart_admission_snapshot(&second, true)
+                .await
+                .client_lease_scan_error
+                .is_none()
+        );
+        drop(held);
+        assert_eq!(
+            restart_admission_snapshot(&first, true)
+                .await
+                .client_lease_ids,
+            vec![lease.identity.local_wrapper_id.clone()]
+        );
+        let isolated = restart_admission_snapshot(&second, true).await;
+        assert!(isolated.client_lease_ids.is_empty());
+        assert!(isolated.client_lease_scan_error.is_none());
+
+        write_private_test_journal(&first.client_lease_dir.join("broken.json"), b"{");
+        assert!(
+            restart_admission_snapshot(&first, true)
+                .await
+                .client_lease_scan_error
+                .is_some()
+        );
+        assert!(
+            restart_admission_snapshot(&second, true)
+                .await
+                .client_lease_scan_error
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn test_restart_admission_reports_active_build_and_keeps_barrier_closed() {
         let ctx = make_test_context(WorkerPool::new());
         let active = ctx.history.start_active_build(
@@ -7433,12 +11671,504 @@ mod tests {
             rch_common::BuildLocation::Remote,
         );
 
-        let response = handle_restart_admission(&ctx, true).await;
+        let fence = MaintenanceFence {
+            daemon_incarnation: restart_admission_snapshot(&ctx, false)
+                .await
+                .daemon_incarnation,
+            token: Uuid::new_v4().to_string(),
+        };
+        let response = handle_restart_admission(
+            &ctx,
+            &fence,
+            MaintenanceAction::Acquire {
+                purpose: "restart".into(),
+                owner_identity: rch_common::process_identity::current_process_identity().unwrap(),
+            },
+            MaintenancePeer::capture(i32::try_from(std::process::id()).ok()).as_ref(),
+        )
+        .await;
 
         assert!(!response.restart_permitted);
         assert_eq!(response.active_build_ids, vec![active.id]);
         assert!(response.queued_build_ids.is_empty());
-        assert!(*ctx.admission_barrier.read().await);
+        assert!(ctx.admission_barrier.read().await.is_closed());
+    }
+
+    async fn acquire_test_maintenance(ctx: &DaemonContext) -> MaintenanceFence {
+        let fence = MaintenanceFence {
+            daemon_incarnation: restart_admission_snapshot(ctx, false)
+                .await
+                .daemon_incarnation,
+            token: Uuid::new_v4().to_string(),
+        };
+        let peer = MaintenancePeer::capture(i32::try_from(std::process::id()).ok())
+            .expect("the test process must have a durable kernel identity");
+        ctx.admission_barrier
+            .write()
+            .await
+            .acquire(
+                &fence,
+                Some(&peer),
+                "test-maintenance".into(),
+                Instant::now(),
+                maintenance_wall_ms(),
+            )
+            .unwrap();
+        fence
+    }
+
+    #[tokio::test]
+    async fn restart_admission_scan_timeout_and_cancellation_retain_scan_budget() {
+        for cancel in [false, true] {
+            let scans = Arc::new(tokio::sync::Semaphore::new(1));
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let timeout = if cancel {
+                Duration::from_secs(60)
+            } else {
+                Duration::ZERO
+            };
+            let caller = tokio::spawn(run_bounded_client_lease_scan(
+                scans.clone(),
+                timeout,
+                move |_| {
+                    let _ = started_tx.send(());
+                    // The sender is owned by this test, so unwinding also
+                    // releases this simulated stuck filesystem operation.
+                    let _ = release_rx.recv();
+                    Ok(Vec::new())
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(5), started_rx)
+                .await
+                .expect("blocking scanner started")
+                .unwrap();
+            if cancel {
+                caller.abort();
+                assert!(caller.await.unwrap_err().is_cancelled());
+            } else {
+                let error = caller.await.unwrap().unwrap_err();
+                assert!(error.to_string().contains("quiescence is unknown"));
+                assert!(error.to_string().contains("lease journals among"));
+                assert!(error.to_string().contains("directory entries"));
+                assert!(error.to_string().contains("rch jobs prune --older-than 1h"));
+            }
+            assert_eq!(scans.available_permits(), 0);
+            let refused =
+                run_bounded_client_lease_scan(scans.clone(), Duration::from_secs(5), |_| {
+                    panic!("a pending scan must not start another blocking task")
+                })
+                .await
+                .unwrap_err();
+            assert!(refused.to_string().contains("already in progress"));
+
+            release_tx.send(()).unwrap();
+            let permit = tokio::time::timeout(Duration::from_secs(5), scans.acquire())
+                .await
+                .expect("completed scanner returns its budget")
+                .unwrap();
+            drop(permit);
+            assert_eq!(
+                run_bounded_client_lease_scan(scans, Duration::from_secs(5), |_| {
+                    Ok(vec!["live-wrapper".into()])
+                })
+                .await
+                .unwrap(),
+                vec!["live-wrapper"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_restart_barrier_allows_concurrent_worker_admission() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("ready", 4)).await;
+        set_test_build_disk(&pool, "ready", 100.0).await;
+        let ctx = make_test_context(pool);
+        let ApiRequest::SelectWorker { request, .. } = parse_request(
+            "GET /select-worker?project=next&command=cargo%20check&cores=1&worker=ready&runtime=none",
+        ).unwrap() else {
+            panic!("expected selection");
+        };
+
+        // Stand in for another selector holding its read guard over a slow
+        // capability probe. Admission on a ready worker must still complete.
+        let probing = ctx.admission_barrier.read().await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_select_worker(&ctx, request, false, None),
+        )
+        .await
+        .expect("an idle maintenance barrier blocked a second selection")
+        .unwrap();
+        assert_eq!(response.worker.unwrap().id.as_str(), "ready");
+        assert!(
+            ctx.history
+                .active_build(response.build_id.unwrap())
+                .is_some()
+        );
+        drop(probing);
+    }
+
+    #[tokio::test]
+    async fn restart_admission_lifecycle_logging_releases_lock_before_output() {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::prelude::*;
+
+        // Other daemon tests install subscribers while exercising the same
+        // callsites. Isolate their process-global interest-cache changes from
+        // this test's exact event counts, while retaining the real log sink and
+        // its assertion that lifecycle output never holds the admission lock.
+        const CHILD_ROOT: &str = "RCH_RESTART_ADMISSION_LOG_TEST_ROOT";
+        const TEST: &str =
+            "api::tests::restart_admission_lifecycle_logging_releases_lock_before_output";
+        let child_root = if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            std::path::PathBuf::from(root)
+        } else {
+            let root = tempfile::tempdir().unwrap();
+            let output = tokio::time::timeout(
+                Duration::from_secs(30),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                    .env(CHILD_ROOT, root.path())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("isolated admission lifecycle logging test timed out")
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated admission lifecycle logging failed: {output:?}"
+            );
+            assert!(
+                root.path().join("completed").is_file(),
+                "isolated admission lifecycle logging did not run all assertions: {output:?}"
+            );
+            return;
+        };
+
+        struct CheckUnlocked {
+            admission: Arc<tokio::sync::RwLock<RestartAdmissionState>>,
+            events: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[derive(Default)]
+        struct Message(String);
+
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CheckUnlocked {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _context: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event
+                    .metadata()
+                    .fields()
+                    .field("daemon_incarnation")
+                    .is_some()
+                {
+                    assert!(
+                        self.admission.try_write().is_ok(),
+                        "a blocked lifecycle log sink must not hold the admission lock"
+                    );
+                    let mut message = Message::default();
+                    event.record(&mut message);
+                    self.events.lock().unwrap().push(message.0);
+                }
+            }
+        }
+
+        let ctx = make_test_context(WorkerPool::new());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(CheckUnlocked {
+            admission: ctx.admission_barrier.clone(),
+            events: events.clone(),
+        });
+        let assert_events = |count, stage| {
+            let observed = events.lock().unwrap();
+            assert_eq!(observed.len(), count, "{stage}: {observed:?}");
+        };
+        async {
+            let first = acquire_test_maintenance(&ctx).await;
+            // A cancelled request may leave an acquired event for the independent
+            // recovery task; emitting it must also happen after releasing the lock.
+            recover_restart_admission(&ctx).await;
+            assert_events(1, "first acquisition");
+            let peer_pid = i32::try_from(std::process::id()).ok();
+            let peer = MaintenancePeer::capture(peer_pid).unwrap();
+            let released =
+                handle_restart_admission(&ctx, &first, MaintenanceAction::Release, Some(&peer))
+                    .await;
+            assert!(released.success);
+            assert_events(2, "explicit release");
+
+            let expired = MaintenanceFence {
+                token: Uuid::new_v4().to_string(),
+                ..first
+            };
+            ctx.admission_barrier
+                .write()
+                .await
+                .acquire(
+                    &expired,
+                    Some(&peer),
+                    "expired request".into(),
+                    Instant::now() - crate::restart_admission::MAINTENANCE_TTL,
+                    maintenance_wall_ms(),
+                )
+                .unwrap();
+            recover_restart_admission(&ctx).await;
+            assert_events(4, "expired acquisition and recovery");
+            assert!(
+                !restart_admission_snapshot(&ctx, false)
+                    .await
+                    .admission_closed
+            );
+
+            let shutting_down = acquire_test_maintenance(&ctx).await;
+            recover_restart_admission(&ctx).await;
+            assert_events(5, "shutdown acquisition");
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            let committed = handle_shutdown(&ctx, &shutting_down, true, Some(&peer), &sender).await;
+            assert!(committed.success && committed.shutdown_committed);
+            receiver.try_recv().unwrap();
+        }
+        .with_subscriber(subscriber)
+        .await;
+        assert_events(6, "committed shutdown");
+        std::fs::write(
+            child_root.join("completed"),
+            "six lifecycle events checked\n",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_admission_api_unknown_peer_cannot_close_admission() {
+        let ctx = make_test_context(WorkerPool::new());
+        let fence = MaintenanceFence {
+            daemon_incarnation: restart_admission_snapshot(&ctx, false)
+                .await
+                .daemon_incarnation,
+            token: Uuid::new_v4().to_string(),
+        };
+        let response = handle_restart_admission(
+            &ctx,
+            &fence,
+            MaintenanceAction::Acquire {
+                purpose: "restart".into(),
+                owner_identity: rch_common::process_identity::current_process_identity().unwrap(),
+            },
+            None,
+        )
+        .await;
+        assert!(!response.success);
+        assert_eq!(response.status, "maintenance_peer_identity_unknown");
+        assert!(!response.admission_closed);
+        assert!(response.maintenance_owner.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn restart_admission_recycled_connection_identity_cannot_mutate_barrier() {
+        use rch_common::process_identity::ProcessStart;
+
+        let ctx = make_test_context(WorkerPool::new());
+        let mut recycled =
+            MaintenancePeer::capture(i32::try_from(std::process::id()).ok()).unwrap();
+        let ProcessStart::Linux { ticks } = &mut recycled.identity.start else {
+            panic!("Linux birth marker expected");
+        };
+        *ticks = ticks.saturating_add(1);
+        let candidate = MaintenanceFence {
+            daemon_incarnation: restart_admission_snapshot(&ctx, false)
+                .await
+                .daemon_incarnation,
+            token: Uuid::new_v4().to_string(),
+        };
+        let refused = handle_restart_admission(
+            &ctx,
+            &candidate,
+            MaintenanceAction::Acquire {
+                purpose: "delayed connection".into(),
+                owner_identity: recycled.identity.clone(),
+            },
+            Some(&recycled),
+        )
+        .await;
+        assert!(!refused.success && !refused.admission_closed);
+        assert_eq!(refused.status, "maintenance_peer_identity_unknown");
+
+        // A socket may already have waited in the accept backlog when the
+        // original PID was recycled. Even a currently live peer observation
+        // cannot replace the caller's pre-connect birth witness.
+        let live_peer = MaintenancePeer::capture(i32::try_from(std::process::id()).ok()).unwrap();
+        for (owner_identity, reason) in [
+            (
+                recycled.identity.clone(),
+                "maintenance_owner_identity_mismatch",
+            ),
+            (
+                ProcessIdentity {
+                    boot_id: "0e9306b2-57d4-42c2-85b7-ec00aa52fe86".into(),
+                    ..live_peer.identity.clone()
+                },
+                "maintenance_owner_identity_mismatch",
+            ),
+            (
+                ProcessIdentity {
+                    boot_id: String::new(),
+                    ..live_peer.identity.clone()
+                },
+                "maintenance_owner_identity_unknown",
+            ),
+        ] {
+            let refused = handle_restart_admission(
+                &ctx,
+                &candidate,
+                MaintenanceAction::Acquire {
+                    purpose: "backlogged connection".into(),
+                    owner_identity,
+                },
+                Some(&live_peer),
+            )
+            .await;
+            assert!(!refused.success && !refused.admission_closed, "{refused:?}");
+            assert_eq!(refused.status, reason);
+        }
+
+        let owner = acquire_test_maintenance(&ctx).await;
+        for action in [MaintenanceAction::Renew, MaintenanceAction::Release] {
+            let refused = handle_restart_admission(&ctx, &owner, action, Some(&recycled)).await;
+            assert!(!refused.success && refused.admission_closed);
+            assert_eq!(refused.status, "maintenance_peer_identity_unknown");
+            assert_eq!(refused.maintenance_owner.unwrap().token, owner.token);
+        }
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let refused = handle_shutdown(&ctx, &owner, true, Some(&recycled), &sender).await;
+        assert!(!refused.success && !refused.shutdown_committed);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn restart_admission_api_concurrent_release_and_recovery_leave_live_owner_closed() {
+        let ctx = make_test_context(WorkerPool::new());
+        let first = acquire_test_maintenance(&ctx).await;
+        let second = MaintenanceFence {
+            token: Uuid::new_v4().to_string(),
+            ..first.clone()
+        };
+        let peer = MaintenancePeer::capture(i32::try_from(std::process::id()).ok());
+        for (fence, action) in [
+            (&second, MaintenanceAction::Release),
+            (&second, MaintenanceAction::Renew),
+            (&first, MaintenanceAction::Recover),
+        ] {
+            let refused = handle_restart_admission(&ctx, fence, action, peer.as_ref()).await;
+            assert!(!refused.success);
+            assert!(refused.admission_closed);
+            assert_eq!(refused.maintenance_owner.unwrap().token, first.token);
+        }
+        let released =
+            handle_restart_admission(&ctx, &first, MaintenanceAction::Release, peer.as_ref()).await;
+        assert!(released.success && !released.admission_closed);
+        let verified = restart_admission_snapshot(&ctx, false).await;
+        assert!(!verified.admission_closed && verified.maintenance_owner.is_none());
+    }
+
+    #[tokio::test]
+    async fn restart_admission_shutdown_delivery_error_can_be_released_and_verified() {
+        let ctx = make_test_context(WorkerPool::new());
+        let fence = acquire_test_maintenance(&ctx).await;
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        drop(receiver);
+        let peer = MaintenancePeer::capture(i32::try_from(std::process::id()).ok());
+        let failed = handle_shutdown(&ctx, &fence, true, peer.as_ref(), &sender).await;
+        assert!(!failed.success);
+        assert_eq!(failed.status, "shutdown_delivery_failed");
+        assert!(failed.admission_closed && !failed.shutdown_committed);
+        let released =
+            handle_restart_admission(&ctx, &fence, MaintenanceAction::Release, peer.as_ref()).await;
+        assert!(released.success && !released.admission_closed);
+        assert!(
+            !restart_admission_snapshot(&ctx, false)
+                .await
+                .admission_closed
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_admission_shutdown_commits_before_notify_and_rejects_late_release() {
+        let ctx = make_test_context(WorkerPool::new());
+        let fence = acquire_test_maintenance(&ctx).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let peer = MaintenancePeer::capture(i32::try_from(std::process::id()).ok());
+        let committed = handle_shutdown(&ctx, &fence, true, peer.as_ref(), &sender).await;
+        assert!(committed.success && committed.shutdown_committed && committed.admission_closed);
+        assert_eq!(committed.status, "shutting_down");
+        receiver
+            .try_recv()
+            .expect("shutdown notification was delivered");
+        let refused =
+            handle_restart_admission(&ctx, &fence, MaintenanceAction::Release, peer.as_ref()).await;
+        assert!(!refused.success);
+        assert_eq!(refused.status, "shutdown_committed");
+        assert!(refused.admission_closed && refused.shutdown_committed);
+    }
+
+    #[tokio::test]
+    async fn restart_admission_release_does_not_report_open_after_history_write_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let non_directory = directory.path().join("not-a-directory");
+        std::fs::write(&non_directory, "a regular file").unwrap();
+        let mut ctx = make_test_context(WorkerPool::new());
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(10).with_persistence(non_directory.join("history.jsonl")),
+        );
+        let failure = ctx
+            .history
+            .try_start_active_build_with_wrapper(
+                "test-project".into(),
+                "test-worker".into(),
+                "cargo test".into(),
+                std::process::id(),
+                Some("rchw-test".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+            )
+            .unwrap_err();
+        let fence = acquire_test_maintenance(&ctx).await;
+        let response = handle_restart_admission(
+            &ctx,
+            &fence,
+            MaintenanceAction::Release,
+            MaintenancePeer::capture(i32::try_from(std::process::id()).ok()).as_ref(),
+        )
+        .await;
+        assert!(!response.success && response.admission_closed && response.ownership_failed);
+        assert_eq!(response.status, "ownership_failed");
+        assert!(!response.maintenance_closed && response.maintenance_owner.is_none());
+        assert_eq!(
+            response.ownership_error.as_deref(),
+            Some(failure.to_string().as_str())
+        );
+        let verified = restart_admission_snapshot(&ctx, false).await;
+        assert!(verified.ownership_failed && verified.admission_closed);
+        assert_eq!(verified.ownership_error, response.ownership_error);
     }
 
     #[tokio::test]
@@ -7452,6 +12182,9 @@ mod tests {
             .record_success("worker2", "test-project")
             .await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -7480,9 +12213,13 @@ mod tests {
     async fn test_handle_select_worker_tracks_active_build_when_hook_pid_present() {
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 8)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
 
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: Some("cargo build --release".to_string()),
@@ -7520,11 +12257,16 @@ mod tests {
         );
         assert_eq!(active.slots, 2);
 
+        observe_test_execution(&ctx, build_id);
         // Release should finalize the active build and move it into history
         handle_release_worker(
             &ctx,
             ReleaseRequest {
+                worker_source_topology_mismatch: None,
                 local_wrapper_id: Some("rchw-daemon-correlation".to_string()),
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
                 worker_id: WorkerId::new("worker1"),
                 slots: 2,
                 build_id: Some(build_id),
@@ -7564,6 +12306,91 @@ mod tests {
         );
         assert_eq!(queue_wait_secs(true, None, 300), 300);
         assert_eq!(queue_wait_secs(true, Some(0), 0), 1);
+    }
+
+    #[tokio::test]
+    async fn explicit_batch_compile_persists_its_long_wait_without_job_mode() {
+        let (tmp, ctx, _, _owner_id) = disk_contention_fixture().await;
+        let hook_pid = crate::history::observable_test_process_id();
+        let line = format!(
+            "GET /select-worker/disk-budget?project=batch-compile&command=cargo%20check&cores=1&disk_headroom_gib=64&runtime=none&hook_pid={hook_pid}&local_wrapper_id=rchw-batch&wait=1&wait_timeout_secs=1499"
+        );
+        let ApiRequest::SelectWorker {
+            queue_wait: ordinary,
+            ..
+        } = parse_request(&line).unwrap()
+        else {
+            panic!("selection expected")
+        };
+        let ApiRequest::SelectWorker {
+            request,
+            queue_wait,
+            local_wrapper_id,
+            ..
+        } = parse_request(&format!("{line}&queue_wait_class=batch")).unwrap()
+        else {
+            panic!("batch selection expected")
+        };
+        assert!(!request.job_mode);
+        assert_eq!(queue_wait_secs(false, ordinary, 300), 300);
+        let digest = queue_selection_digest(&request, queue_wait).unwrap();
+        assert_ne!(digest, queue_selection_digest(&request, ordinary).unwrap());
+
+        let waiting_ctx = ctx.clone();
+        let waiter = tokio::spawn(async move {
+            handle_select_worker_mode(
+                &waiting_ctx,
+                request,
+                true,
+                queue_wait,
+                local_wrapper_id,
+                false,
+            )
+            .await
+        });
+        let queued = wait_for_disk_queue(&ctx).await;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        let restored =
+            BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 100).unwrap();
+        let row = restored.queued_build(queued.id).unwrap();
+        let contract = row.selection_contract.unwrap();
+        assert_eq!(row.queued_at, queued.queued_at);
+        assert_eq!(contract.timeout_secs, 1499);
+        assert_eq!(contract.digest, digest);
+        assert!(
+            restored
+                .resume_queued_build("rchw-batch", hook_pid, &digest)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn batch_queue_wait_requires_an_explicit_bounded_compile_request() {
+        let base = "GET /select-worker?project=batch&queue_wait_class=batch";
+        for query in [
+            "&wait=1&command=cargo%20check",
+            "&wait=1&command=cargo%20check&wait_timeout_secs=0",
+            "&wait=1&command=cargo%20check&wait_timeout_secs=x",
+            "&wait=1&command=echo%20hello&wait_timeout_secs=1499",
+            "&wait=0&command=cargo%20check&wait_timeout_secs=1499",
+            "&job_mode=1&wait=1&command=cargo%20check&wait_timeout_secs=1499",
+            "&dry_run=1&wait=1&command=cargo%20check&wait_timeout_secs=1499",
+            "&queue_wait_class=batch&wait=1&command=cargo%20check&wait_timeout_secs=1499",
+        ] {
+            assert!(parse_request(&format!("{base}{query}")).is_err(), "{query}");
+        }
+        let ApiRequest::SelectWorker { queue_wait, .. } = parse_request(&format!(
+            "{base}&wait=1&command=cargo%20check&wait_timeout_secs={}",
+            u64::MAX
+        ))
+        .unwrap() else {
+            panic!("selection expected")
+        };
+        assert_eq!(
+            queue_wait_secs(false, queue_wait, 300),
+            JOB_QUEUE_WAIT_CEILING_SECS
+        );
     }
 
     fn hold_diagnostic(
@@ -7609,32 +12436,79 @@ mod tests {
                 hold_diagnostic("critical", 3, 8, &["pressure.critical"]),
             ],
         };
+        let checked = std::collections::HashSet::from(["busy-a".into(), "busy-b".into()]);
         // Closest to fitting first; an existing hold is kept while it qualifies.
         assert_eq!(
-            queue_hold_candidate(&diagnostics, None).as_deref(),
+            queue_hold_candidate(&diagnostics, &checked, None).as_deref(),
             Some("busy-b")
         );
         assert_eq!(
-            queue_hold_candidate(&diagnostics, Some("busy-a")).as_deref(),
+            queue_hold_candidate(&diagnostics, &checked, Some("busy-a")).as_deref(),
             Some("busy-a")
         );
         assert_eq!(
-            queue_hold_candidate(&diagnostics, Some("excluded")).as_deref(),
+            queue_hold_candidate(&diagnostics, &checked, Some("excluded")).as_deref(),
             Some("busy-b")
         );
         let mut none_fit = diagnostics.clone();
         none_fit
             .workers
             .retain(|w| !w.worker_id.as_str().starts_with("busy"));
-        assert_eq!(queue_hold_candidate(&none_fit, None), None);
+        assert_eq!(queue_hold_candidate(&none_fit, &checked, None), None);
+        assert_eq!(
+            queue_hold_candidate(&diagnostics, &std::collections::HashSet::new(), None),
+            None,
+            "a diagnostic alone does not prove the later suitability gates passed"
+        );
+    }
+
+    #[test]
+    fn single_slot_disk_hold_keeps_only_its_current_post_completion_probe_wait() {
+        let mut diagnostics = rch_common::SelectionDiagnostics {
+            required_runtime: RequiredRuntime::default(),
+            estimated_cores: 1,
+            min_success_rate: 0.0,
+            fallback_min_success_rate: 0.0,
+            active_project_exclusion_count: 0,
+            workers: vec![hold_diagnostic("disk", 7, 8, &["disk_headroom_reserved"])],
+        };
+        let checked = std::collections::HashSet::from(["disk".into()]);
+        assert_eq!(
+            queue_hold_candidate(&diagnostics, &checked, None).as_deref(),
+            Some("disk")
+        );
+        diagnostics.workers[0].reason_codes = vec!["disk_headroom_awaiting_probe".into()];
+        assert_eq!(queue_hold_candidate(&diagnostics, &checked, None), None);
+        assert_eq!(
+            queue_hold_candidate(&diagnostics, &checked, Some("disk")).as_deref(),
+            Some("disk")
+        );
+        for refusal in [
+            "disk_headroom_unknown",
+            "disk_headroom_stale",
+            "disk_headroom_insufficient",
+            "pressure.critical",
+            "slots.insufficient",
+        ] {
+            diagnostics.workers[0].reason_codes = vec![refusal.into()];
+            assert_eq!(
+                queue_hold_candidate(&diagnostics, &checked, Some("disk")),
+                None,
+                "{refusal}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn queue_hold_steers_younger_requests_off_the_held_worker() {
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("held", 3)).await;
+        set_test_build_disk(&pool, "held", 100.0).await;
         let ctx = make_test_context(pool);
         let request = |hook_pid| SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "other-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -7689,12 +12563,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn half_open_api_preview_and_queue_hold_preserve_probe_until_durable_admission() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("recovering", 3)).await;
+        set_test_build_disk(&pool, "recovering", 100.0).await;
+        let worker = pool.get(&WorkerId::new("recovering")).await.unwrap();
+        let mut ctx = make_test_context(pool);
+        Arc::make_mut(&mut ctx.worker_selector)
+            .circuit_config
+            .half_open_max_probes = 1;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(100).with_persistence(path.clone()),
+        );
+        worker.half_open_circuit().await;
+        let ApiRequest::SelectWorker { request, .. } =
+            parse_request("GET /select-worker?project=probe-owner&cores=1").unwrap()
+        else {
+            panic!("selection expected");
+        };
+
+        for _ in 0..2 {
+            let preview = handle_select_worker_dry_run(&ctx, &request).await;
+            assert_eq!(preview.worker.unwrap().id.as_str(), "recovering");
+            assert!(preview.build_id.is_none());
+            assert!(worker.can_probe(&ctx.worker_selector.circuit_config).await);
+        }
+        assert_eq!(worker.used_slots(), 0);
+        assert!(ctx.history.active_builds().is_empty());
+
+        let (queued, _claim) = ctx
+            .history
+            .enqueue_selection_build(
+                "older-project".into(),
+                "bash job.sh".into(),
+                std::process::id(),
+                3,
+                None,
+                QueueSelectionContract {
+                    digest: [7; 32],
+                    timeout_secs: 3600,
+                },
+            )
+            .unwrap();
+        // Stop this request after its worker choice and before reservation.
+        // An older waiter claims that worker during the handoff to history.
+        let audit = ctx.worker_selector.audit_log.write().await;
+        let selecting = handle_select_worker(&ctx, request.clone(), false, None);
+        tokio::pin!(selecting);
+        tokio::task::unconstrained(std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(selecting.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        }))
+        .await;
+        assert!(ctx.history.claim_queue_hold(
+            queued.id,
+            queued.queued_at_mono,
+            "recovering".into()
+        ));
+        drop(audit);
+        let blocked = selecting.await.unwrap();
+        assert!(blocked.worker.is_none());
+        assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
+        assert_eq!(worker.used_slots(), 0);
+        assert!(ctx.history.active_builds().is_empty());
+        assert!(worker.can_probe(&ctx.worker_selector.circuit_config).await);
+
+        ctx.history.release_queue_hold(queued.id);
+        let admitted = handle_select_worker(&ctx, request, false, None)
+            .await
+            .unwrap();
+        assert_eq!(admitted.worker.unwrap().id.as_str(), "recovering");
+        assert_eq!(worker.used_slots(), 1);
+        assert!(!worker.can_probe(&ctx.worker_selector.circuit_config).await);
+        let restored = BuildHistory::load_from_file(&path, 100).unwrap();
+        let active = restored.active_build(admitted.build_id.unwrap()).unwrap();
+        assert_eq!(active.worker_id, "recovering");
+        assert_eq!(active.slots, 1);
+    }
+
+    #[tokio::test]
     async fn test_handle_select_worker_blocks_same_project_on_same_worker() {
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 8)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
 
         let ctx = make_test_context(pool);
         let first_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "shared-project".to_string(),
             command: Some("cargo test".to_string()),
@@ -7719,6 +12680,9 @@ mod tests {
         );
 
         let second_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "shared-project".to_string(),
             command: Some("cargo test".to_string()),
@@ -7754,14 +12718,611 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct LeaseWrapper(std::process::Child);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl LeaseWrapper {
+        fn start() -> Self {
+            Self(
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", "read -r gate"])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+
+        fn interrupt(&mut self) {
+            self.0.kill().unwrap();
+            self.0.wait().unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for LeaseWrapper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn source_fence_test_request(pid: u32) -> SelectionRequest {
+        let ApiRequest::SelectWorker { mut request, .. } =
+            parse_request("GET /select-worker?project=interrupted-project&cores=2&runtime=none")
+                .unwrap()
+        else {
+            panic!("selection expected");
+        };
+        request.command = Some("cargo check --all-targets".into());
+        request.hook_pid = Some(pid);
+        request
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn release_source_fence_test_build(ctx: &DaemonContext, lease: &DurableJobLease) {
+        let ApiRequest::ReleaseWorker(request) = parse_request(&format!(
+            "POST /release-worker?worker=worker1&build_id={}&local_wrapper_id={}&exit_code=130",
+            lease.identity.remote_build_id.unwrap(),
+            lease.identity.local_wrapper_id,
+        ))
+        .unwrap() else {
+            panic!("release expected");
+        };
+        handle_release_worker(ctx, *request).await.unwrap();
+    }
+
+    /// This fixture starts at the worker-settlement boundary. It does not
+    /// exercise SSH, worker activity locks or completion-receipt validation;
+    /// their recovery tests establish when these durable flags may be written.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn settle_source_fence_test_lease(path: &std::path::Path, before: &DurableJobLease) {
+        let mut settled = before.clone();
+        let recipe = settled.recovery.as_mut().unwrap();
+        recipe["sources_released"] = serde_json::json!(true);
+        recipe["tree_retired"] = serde_json::json!(true);
+        recipe["pair_released"] = serde_json::json!(true);
+        recipe["retired"] = serde_json::json!(true);
+        recipe["returned"] = serde_json::json!(143);
+        recipe["daemon_exit_code"] = serde_json::json!(130);
+        settled.exit_code = Some(143);
+        settled.acknowledge_terminal(before.heartbeat_unix_ms + 1);
+        std::fs::write(path, serde_json::to_vec(&settled).unwrap()).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn source_fence_racing_selection_reconciles_before_reserving_a_successor() {
+        use rch_common::job_identity::JobIdentity;
+        use rch_common::process_identity::{ProcessObservation, observe_process};
+
+        let _guard = test_guard!();
+        for settled_before_reservation in [false, true] {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("worker1", 8)).await;
+            set_test_build_disk(&pool, "worker1", 100.0).await;
+            let ctx = make_test_context(pool);
+            let worker = ctx.pool.get(&WorkerId::new("worker1")).await.unwrap();
+            let request = source_fence_test_request(crate::history::observable_test_process_id());
+            assert!(project_excluded_workers(&ctx, &request.project).is_empty());
+
+            // Pause the actual selector after its permissive project snapshot
+            // and worker choice, at the same asynchronous audit publication
+            // used by the topology-admission race regression.
+            let audit = ctx.worker_selector.audit_log.write().await;
+            let selecting = handle_select_worker_with_wrapper(
+                &ctx,
+                request.clone(),
+                false,
+                None,
+                Some(JobIdentity::new_local().local_wrapper_id),
+            );
+            tokio::pin!(selecting);
+            tokio::task::unconstrained(std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(selecting.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            }))
+            .await;
+            assert!(ctx.history.active_builds().is_empty());
+            assert_eq!(worker.used_slots(), 0);
+
+            // Another runtime thread can reserve, publish and complete an
+            // attempt while that selector is suspended. Use the production
+            // ownership and release paths to establish its unresolved fence.
+            let mut wrapper = LeaseWrapper::start();
+            let ProcessObservation::Present(birth) = observe_process(wrapper.0.id()) else {
+                panic!("test wrapper must have a native birth identity");
+            };
+            let mut lease = DurableJobLease::new(
+                JobIdentity::new_local(),
+                wrapper.0.id(),
+                None,
+                None,
+                1_000,
+                false,
+                true,
+                "blake3:source-fence-race".into(),
+            );
+            lease.process_birth = Some(birth);
+            assert!(worker.reserve_slots(2).await);
+            let owner = ctx
+                .history
+                .try_start_active_build_with_waiter(
+                    request.project.clone(),
+                    "worker1".into(),
+                    request.command.clone().unwrap(),
+                    wrapper.0.id(),
+                    Some(lease.identity.local_wrapper_id.clone()),
+                    2,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    crate::disk_pressure::DiskHeadroomAdmission::default(),
+                    Some(worker.endpoint_snapshot().await),
+                )
+                .unwrap()
+                .expect("the concurrent attempt must own its reserved slots");
+            lease.admit(owner.id, "worker1".into(), 1_000);
+            lease.phase = "finalize".into();
+            lease.recovery = Some(serde_json::json!({
+                "source_roots": ["/owned/interrupted-project"],
+                "pair": null, "retire_root": null,
+                "execution_started": true, "retired": false
+            }));
+            let path = ctx
+                .client_lease_dir
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            let bytes = serde_json::to_vec(&lease).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            wrapper.interrupt();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                release_source_fence_test_build(&ctx, &lease),
+            )
+            .await
+            .unwrap();
+            assert!(ctx.history.active_builds().is_empty());
+            assert_eq!(worker.available_slots().await, 8);
+
+            if settled_before_reservation {
+                // Inject the authoritative settlement boundary, not a worker
+                // probe: the eager terminal fence still needs reconciliation.
+                settle_source_fence_test_lease(&path, &lease);
+            }
+            drop(audit);
+            let response = tokio::time::timeout(Duration::from_secs(5), selecting)
+                .await
+                .unwrap()
+                .unwrap();
+            let attempts: Vec<_> = ctx
+                .worker_selector
+                .get_audit_log(None)
+                .await
+                .into_iter()
+                .filter(|entry| entry.project == request.project)
+                .collect();
+            assert_eq!(
+                attempts.len(),
+                2,
+                "the new fence must force a fresh selection"
+            );
+            assert_eq!(attempts[0].selected_worker_id.as_deref(), Some("worker1"));
+            assert_eq!(
+                attempts[1].selected_worker_id.as_deref(),
+                settled_before_reservation.then_some("worker1")
+            );
+
+            let admitted = if settled_before_reservation {
+                response
+            } else {
+                assert!(response.worker.is_none());
+                assert_eq!(
+                    response.reason,
+                    SelectionReason::NoAdmissibleWorkers("active_project_exclusion=1".into())
+                );
+                assert!(ctx.history.active_builds().is_empty());
+                assert_eq!(worker.available_slots().await, 8);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                settle_source_fence_test_lease(&path, &lease);
+                handle_select_worker_with_wrapper(
+                    &ctx,
+                    request.clone(),
+                    false,
+                    None,
+                    Some(JobIdentity::new_local().local_wrapper_id),
+                )
+                .await
+                .unwrap()
+            };
+            assert_eq!(admitted.reason, SelectionReason::Success);
+            assert_eq!(admitted.worker.as_ref().unwrap().id.as_str(), "worker1");
+            assert_ne!(admitted.build_id, Some(owner.id));
+            assert_eq!(ctx.history.active_builds().len(), 1);
+            assert_eq!(worker.used_slots(), 2);
+            let competitor = handle_select_worker_with_wrapper(
+                &ctx,
+                request,
+                false,
+                None,
+                Some(JobIdentity::new_local().local_wrapper_id),
+            )
+            .await
+            .unwrap();
+            assert!(competitor.worker.is_none());
+            assert_eq!(
+                competitor.reason,
+                SelectionReason::NoAdmissibleWorkers("active_project_exclusion=1".into())
+            );
+            assert_eq!(ctx.history.active_builds().len(), 1);
+            assert_eq!(worker.used_slots(), 2);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn interrupted_execute_and_finalize_source_fences_restore_real_admission() {
+        use rch_common::job_identity::JobIdentity;
+        use rch_common::process_identity::{ProcessObservation, ProcessStart, observe_process};
+
+        let _guard = test_guard!();
+        for phase in ["execute", "finalize"] {
+            for recycled in [false, true] {
+                let pool = WorkerPool::new();
+                pool.add_worker(make_test_worker("worker1", 8)).await;
+                set_test_build_disk(&pool, "worker1", 100.0).await;
+                let ctx = make_test_context(pool);
+                let worker = ctx.pool.get(&WorkerId::new("worker1")).await.unwrap();
+                let mut wrapper = LeaseWrapper::start();
+                let ProcessObservation::Present(birth) = observe_process(wrapper.0.id()) else {
+                    panic!("test wrapper must have a native birth identity");
+                };
+                let mut lease = DurableJobLease::new(
+                    JobIdentity::new_local(),
+                    wrapper.0.id(),
+                    None,
+                    None,
+                    1_000,
+                    false,
+                    true,
+                    "blake3:interrupted-admission".into(),
+                );
+                lease.process_birth = Some(birth.clone());
+                let admitted = handle_select_worker_with_wrapper(
+                    &ctx,
+                    source_fence_test_request(wrapper.0.id()),
+                    false,
+                    None,
+                    Some(lease.identity.local_wrapper_id.clone()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(admitted.reason, SelectionReason::Success);
+                assert_eq!(worker.used_slots(), 2);
+                lease.admit(admitted.build_id.unwrap(), "worker1".into(), 1_000);
+                lease.phase = phase.into();
+                lease.recovery = Some(serde_json::json!({
+                    "source_roots": ["/owned/interrupted-project"],
+                    "pair": null, "retire_root": null,
+                    "execution_started": true, "retired": false
+                }));
+                if recycled {
+                    // Model a recycled PID deterministically: this process is
+                    // alive, but its recorded predecessor has a different birth.
+                    match &mut lease.process_birth.as_mut().unwrap().start {
+                        ProcessStart::Linux { ticks } => *ticks = ticks.saturating_add(1),
+                        ProcessStart::Darwin { seconds, .. } => {
+                            *seconds = seconds.saturating_add(1);
+                        }
+                    }
+                } else {
+                    wrapper.interrupt();
+                }
+                assert_eq!(
+                    owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref()),
+                    OwnerPresence::Absent
+                );
+                let path = ctx
+                    .client_lease_dir
+                    .join(format!("{}.json", lease.identity.local_wrapper_id));
+                let bytes = serde_json::to_vec(&lease).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+
+                // Reproduce the report's misleading capacity: the daemon has
+                // completed the failed build, but the client still owns source.
+                release_source_fence_test_build(&ctx, &lease).await;
+                assert!(ctx.history.active_builds().is_empty());
+                assert_eq!(worker.available_slots().await, 8);
+                // A fresh post-completion probe funds the next build, but
+                // cannot release the interrupted wrapper's source fence.
+                set_test_build_disk(&ctx.pool, "worker1", 100.0).await;
+                for _attempt in 0..2 {
+                    let denied = handle_select_worker(
+                        &ctx,
+                        source_fence_test_request(crate::history::observable_test_process_id()),
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(denied.worker.is_none());
+                    assert_eq!(
+                        denied.reason,
+                        SelectionReason::NoAdmissibleWorkers("active_project_exclusion=1".into())
+                    );
+                    let detail = denied
+                        .diagnostics
+                        .unwrap()
+                        .workers
+                        .into_iter()
+                        .find(|worker| worker.worker_id.as_str() == "worker1")
+                        .unwrap();
+                    assert!(
+                        detail
+                            .reason_codes
+                            .iter()
+                            .any(|code| code == "project.source_fenced")
+                    );
+                    assert!(detail.final_reason.contains(&format!(
+                        "rch jobs recover {}",
+                        lease.identity.local_wrapper_id
+                    )));
+                    // Ordinary cancellation reports the exact existing daemon
+                    // receipt; it cannot settle the worker's source obligation.
+                    let (result, response) = serve_socket_request(
+                        &ctx,
+                        &format!(
+                            "POST /builds/{}/cancel?local_wrapper_id={}\n",
+                            lease.identity.remote_build_id.unwrap(),
+                            lease.identity.local_wrapper_id,
+                        ),
+                    )
+                    .await;
+                    result.unwrap();
+                    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+                    let cancelled: serde_json::Value = serde_json::from_str(body).unwrap();
+                    assert_eq!(cancelled["status"], "completed");
+                    assert_eq!(cancelled["record"]["exit_code"], 130);
+                    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                    assert!(ctx.history.active_builds().is_empty());
+                    assert_eq!(worker.available_slots().await, 8);
+                }
+
+                // A local terminal flag alone is not worker settlement.
+                let mut acknowledged = lease.clone();
+                acknowledged.acknowledge_terminal(1_001);
+                std::fs::write(&path, serde_json::to_vec(&acknowledged).unwrap()).unwrap();
+                let denied = handle_select_worker(
+                    &ctx,
+                    source_fence_test_request(crate::history::observable_test_process_id()),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(denied.worker.is_none());
+                assert_eq!(
+                    denied.reason,
+                    SelectionReason::NoAdmissibleWorkers("active_project_exclusion=1".into())
+                );
+
+                settle_source_fence_test_lease(&path, &lease);
+                let request =
+                    source_fence_test_request(crate::history::observable_test_process_id());
+                let (first, competing) = tokio::join!(
+                    Box::pin(handle_select_worker(&ctx, request.clone(), false, None)),
+                    Box::pin(handle_select_worker(&ctx, request, false, None)),
+                );
+                let responses = [first.unwrap(), competing.unwrap()];
+                assert_eq!(
+                    responses
+                        .iter()
+                        .filter(|response| response.worker.is_some())
+                        .count(),
+                    1,
+                    "settlement must restore one admission without allowing two project owners"
+                );
+                let accepted = responses
+                    .iter()
+                    .find(|response| response.worker.is_some())
+                    .unwrap();
+                assert_eq!(accepted.reason, SelectionReason::Success);
+                assert_eq!(accepted.worker.as_ref().unwrap().id.as_str(), "worker1");
+                assert!(accepted.build_id.is_some());
+                assert!(responses.iter().any(|response| {
+                    response.reason
+                        == SelectionReason::NoAdmissibleWorkers("active_project_exclusion=1".into())
+                }));
+                assert_eq!(ctx.history.active_builds().len(), 1);
+                assert_eq!(worker.used_slots(), 2);
+                if recycled {
+                    assert!(wrapper.0.try_wait().unwrap().is_none());
+                    assert_eq!(
+                        owner_presence(wrapper.0.id(), Some(&birth)),
+                        OwnerPresence::Live
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn interrupted_execute_failed_cancellation_and_restart_keep_ownership_until_settlement() {
+        use rch_common::job_identity::JobIdentity;
+        use rch_common::process_identity::{ProcessObservation, observe_process};
+
+        let _guard = test_guard!();
+        let directory = tempfile::Builder::new()
+            .prefix("rch-interrupted-admission-")
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let history_path = directory.path().join("history.jsonl");
+        let lease_dir = directory.path().join("job-leases");
+        std::fs::create_dir(&lease_dir).unwrap();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
+        let mut ctx = make_test_context(pool);
+        ctx.client_lease_dir = lease_dir.clone();
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(100).with_persistence(history_path.clone()),
+        );
+        let mut wrapper = LeaseWrapper::start();
+        let ProcessObservation::Present(birth) = observe_process(wrapper.0.id()) else {
+            panic!("test wrapper must have a native birth identity");
+        };
+        let mut lease = DurableJobLease::new(
+            JobIdentity::new_local(),
+            wrapper.0.id(),
+            None,
+            None,
+            1_000,
+            false,
+            true,
+            "blake3:interrupted-restart".into(),
+        );
+        lease.process_birth = Some(birth);
+        let selected = handle_select_worker_with_wrapper(
+            &ctx,
+            source_fence_test_request(wrapper.0.id()),
+            false,
+            None,
+            Some(lease.identity.local_wrapper_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.reason, SelectionReason::Success);
+        let build_id = selected.build_id.unwrap();
+        lease.admit(build_id, "worker1".into(), 1_000);
+        lease.phase = "execute".into();
+        lease.recovery = Some(serde_json::json!({
+            "source_roots": ["/owned/interrupted-project"],
+            "pair": null, "retire_root": null,
+            "execution_started": true, "retired": false
+        }));
+        ctx.history
+            .record_build_heartbeat(BuildHeartbeatRequest {
+                build_id,
+                worker_id: WorkerId::new("worker1"),
+                hook_pid: Some(wrapper.0.id()),
+                local_wrapper_id: Some(lease.identity.local_wrapper_id.clone()),
+                // Interrupted metadata publication: cancellation cannot obtain
+                // a worker kill receipt. This path deliberately makes no SSH call.
+                remote_pgid_file: None,
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .unwrap();
+        let path = lease_dir.join(format!("{}.json", lease.identity.local_wrapper_id));
+        let bytes = serde_json::to_vec(&lease).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        wrapper.interrupt();
+
+        for restart in [false, true] {
+            if restart {
+                let restored = BuildHistory::load_from_file(&history_path, 100).unwrap();
+                let pool = WorkerPool::new();
+                pool.add_worker(make_test_worker("worker1", 8)).await;
+                set_test_build_disk(&pool, "worker1", 100.0).await;
+                let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
+                for active in restored.active_builds() {
+                    worker.restore_slots(active.slots).unwrap();
+                }
+                ctx = make_test_context(pool);
+                ctx.client_lease_dir = lease_dir.clone();
+                replace_test_history(&mut ctx, restored);
+            }
+            let worker = ctx.pool.get(&WorkerId::new("worker1")).await.unwrap();
+            let cancelled = handle_cancel_build(&ctx, build_id, true).await;
+            assert_eq!(cancelled.status, "failed", "{cancelled:?}");
+            assert_eq!(cancelled.slots_released, 0);
+            assert!(ctx.history.active_build(build_id).is_some());
+            assert!(!ctx.history.has_terminal_build(build_id));
+            assert_eq!(worker.used_slots(), 2);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let denied = handle_select_worker(
+                &ctx,
+                source_fence_test_request(crate::history::observable_test_process_id()),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(denied.worker.is_none());
+            assert_eq!(
+                denied.reason,
+                SelectionReason::NoAdmissibleWorkers("active_project_exclusion=1".into())
+            );
+        }
+
+        // Source fences are a transient scheduling cache. Create this one
+        // after restoring the active reservation, just as a failed completion
+        // after restart does; no test assumes the cache itself is persisted.
+        release_source_fence_test_build(&ctx, &lease).await;
+        let worker = ctx.pool.get(&WorkerId::new("worker1")).await.unwrap();
+        assert!(ctx.history.active_builds().is_empty());
+        assert_eq!(worker.available_slots().await, 8);
+        let denied = handle_select_worker(
+            &ctx,
+            source_fence_test_request(crate::history::observable_test_process_id()),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(denied.worker.is_none());
+        assert_eq!(
+            denied.reason,
+            SelectionReason::NoAdmissibleWorkers("active_project_exclusion=1".into())
+        );
+        settle_source_fence_test_lease(&path, &lease);
+        let request = source_fence_test_request(crate::history::observable_test_process_id());
+        // Source settlement restores the lane. The disk reading taken on
+        // restart still predates the release of the previous build's budget.
+        let stale = handle_select_worker(&ctx, request.clone(), false, None)
+            .await
+            .unwrap();
+        assert!(stale.worker.is_none());
+        assert_eq!(
+            stale.reason,
+            SelectionReason::NoAdmissibleWorkers("disk_headroom=1".into())
+        );
+        assert!(
+            stale.diagnostics.unwrap().workers[0]
+                .reason_codes
+                .iter()
+                .any(|code| code == "disk_headroom_stale")
+        );
+        assert!(ctx.history.active_builds().is_empty());
+        assert_eq!(worker.used_slots(), 0);
+        set_test_build_disk(&ctx.pool, "worker1", 100.0).await;
+        let admitted = handle_select_worker(&ctx, request, false, None)
+            .await
+            .unwrap();
+        assert_eq!(admitted.reason, SelectionReason::Success);
+        assert_eq!(admitted.worker.as_ref().unwrap().id.as_str(), "worker1");
+        assert_ne!(admitted.build_id, Some(build_id));
+        assert!(admitted.build_id.is_some());
+        assert_eq!(worker.used_slots(), 2);
+    }
+
     #[tokio::test]
     async fn test_handle_select_worker_routes_same_project_to_different_worker() {
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 8)).await;
         pool.add_worker(make_test_worker("worker2", 8)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
+        set_test_build_disk(&pool, "worker2", 100.0).await;
 
         let ctx = make_test_context(pool);
         let first_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "shared-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -7786,6 +13347,9 @@ mod tests {
         );
 
         let second_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "shared-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -7819,9 +13383,14 @@ mod tests {
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 8)).await;
         pool.add_worker(make_test_worker("worker2", 8)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
+        set_test_build_disk(&pool, "worker2", 100.0).await;
 
         let ctx = make_test_context(pool);
         let shard = |pid: u32, job_mode: bool| SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode,
             project: "burst-project".to_string(),
             command: Some("./run_shard.sh".to_string()),
@@ -7869,9 +13438,13 @@ mod tests {
     async fn test_handle_select_worker_allows_different_projects_on_same_worker() {
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 8)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
 
         let ctx = make_test_context(pool);
         let first_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "project-a".to_string(),
             command: Some("cargo check".to_string()),
@@ -7892,6 +13465,9 @@ mod tests {
         assert_eq!(first_response.reason, SelectionReason::Success);
 
         let second_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "project-b".to_string(),
             command: Some("cargo check".to_string()),
@@ -7928,6 +13504,9 @@ mod tests {
 
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -7952,6 +13531,9 @@ mod tests {
         // allow-set: the selection refuses with NoMatchingWorkers instead of
         // handing back worker1.
         let absent_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-absent".to_string(),
             command: None,
@@ -8053,6 +13635,7 @@ mod tests {
     fn test_worker_status_info_serialization() {
         let _guard = test_guard!();
         let info = WorkerStatusInfo {
+            source_topology_mismatches: Vec::new(),
             id: "worker1".to_string(),
             host: "localhost".to_string(),
             user: "user".to_string(),
@@ -8079,6 +13662,7 @@ mod tests {
             pressure_telemetry_age_secs: Some(7),
             pressure_telemetry_fresh: true,
             bypass: None,
+            admin_disable: None,
         };
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("\"id\":\"worker1\""));
@@ -8191,10 +13775,20 @@ mod tests {
             severity: "warning".to_string(),
             summary: "Worker w1 is unreachable".to_string(),
             remediation: Some("rch doctor".to_string()),
+            worker_id: None,
         };
         let json = serde_json::to_string(&issue).unwrap();
         assert!(json.contains("\"severity\":\"warning\""));
         assert!(json.contains("\"remediation\":\"rch doctor\""));
+        // Daemon-level issues keep their pre-existing wire shape.
+        assert!(!json.contains("worker_id"));
+
+        let worker_scoped = Issue {
+            worker_id: Some("w1".to_string()),
+            ..issue
+        };
+        let json = serde_json::to_string(&worker_scoped).unwrap();
+        assert!(json.contains("\"worker_id\":\"w1\""));
     }
 
     #[test]
@@ -8242,6 +13836,7 @@ mod tests {
             reason: None,
             message: Some("Worker draining started".to_string()),
             active_slots: Some(4),
+            expires_unix_ms: None,
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"action\":\"drain\""));
@@ -8340,25 +13935,105 @@ mod tests {
     #[test]
     fn test_parse_request_shutdown() {
         let _guard = test_guard!();
-        let req = parse_request("POST /shutdown").unwrap();
-        assert!(matches!(req, ApiRequest::Shutdown));
+        assert!(parse_request("POST /shutdown").is_err());
+        let query = format!(
+            "daemon_incarnation={}&token={}",
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        );
+        let req = parse_request(&format!("POST /shutdown?{query}")).unwrap();
+        assert!(matches!(req, ApiRequest::Shutdown { force: false, .. }));
+        let req = parse_request(&format!("POST /shutdown?{query}&force=true")).unwrap();
+        assert!(matches!(req, ApiRequest::Shutdown { force: true, .. }));
     }
 
     #[test]
     fn test_parse_request_restart_admission_routes() {
         let _guard = test_guard!();
+        let query = format!(
+            "daemon_incarnation={}&token={}",
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        );
+        let owner_record = "6a5a0649-d23a-4d74-b542-85f5e69de721:42";
+        assert!(parse_request("POST /restart-admission").is_err());
+        assert!(parse_request("POST /restart-admission/release").is_err());
+        assert!(parse_request(&format!("POST /restart-admission?{query}")).is_err());
         assert!(matches!(
-            parse_request("POST /restart-admission").unwrap(),
-            ApiRequest::RestartAdmission { close: true }
+            parse_request(&format!(
+                "POST /restart-admission?{query}&owner_identity={owner_record}"
+            ))
+            .unwrap(),
+            ApiRequest::RestartAdmission {
+                action: MaintenanceAction::Acquire { owner_identity, .. },
+                ..
+            } if owner_identity.to_record().as_deref() == Some(owner_record)
         ));
         assert!(matches!(
-            parse_request("POST /restart-admission/release").unwrap(),
-            ApiRequest::RestartAdmission { close: false }
+            parse_request(&format!("POST /restart-admission/release?{query}")).unwrap(),
+            ApiRequest::RestartAdmission {
+                action: MaintenanceAction::Release,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_request(&format!("POST /restart-admission/renew?{query}")).unwrap(),
+            ApiRequest::RestartAdmission {
+                action: MaintenanceAction::Renew,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_request(&format!("POST /restart-admission/recover?{query}")).unwrap(),
+            ApiRequest::RestartAdmission {
+                action: MaintenanceAction::Recover,
+                ..
+            }
         ));
         assert!(matches!(
             parse_request("GET /restart-admission").unwrap(),
             ApiRequest::RestartAdmissionStatus
         ));
+        assert!(
+            parse_request(&format!(
+                "POST /restart-admission?{query}&token={}",
+                Uuid::new_v4()
+            ))
+            .is_err()
+        );
+        assert!(parse_request("POST /restart-admission?daemon_incarnation=bad&token=bad").is_err());
+        for record in [
+            "",
+            "unknown",
+            "6a5a0649-d23a-4d74-b542-85f5e69de721:042",
+            "6a5a0649-d23a-4d74-b542-85f5e69de721:darwin:100:1000000",
+        ] {
+            assert!(
+                parse_request(&format!(
+                    "POST /restart-admission?{query}&owner_identity={record}"
+                ))
+                .is_err()
+            );
+        }
+        assert!(
+            parse_request(&format!(
+                "POST /restart-admission?{query}&owner_identity={owner_record}&owner_identity={owner_record}"
+            ))
+            .is_err()
+        );
+        for endpoint in [
+            "/shutdown",
+            "/restart-admission/renew",
+            "/restart-admission/release",
+            "/restart-admission/recover",
+        ] {
+            assert!(
+                parse_request(&format!(
+                    "POST {endpoint}?{query}&owner_identity={owner_record}"
+                ))
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -8385,6 +14060,520 @@ mod tests {
             }
             _ => assert!(false, "expected cancel build request with force"),
         }
+    }
+
+    #[test]
+    fn process_observation_request_requires_exact_build_identity() {
+        match parse_request(
+            "POST /workers/worker%2Fone/process-observation-failure?build_id=42&local_wrapper_id=owner%26one",
+        )
+        .unwrap()
+        {
+            ApiRequest::WorkerProcessObservationFailure {
+                worker_id,
+                build_id,
+                local_wrapper_id,
+            } => {
+                assert_eq!(worker_id.as_str(), "worker/one");
+                assert_eq!(build_id, 42);
+                assert_eq!(local_wrapper_id.as_deref(), Some("owner&one"));
+            }
+            other => panic!("wrong report route: {other:?}"),
+        }
+        for request in [
+            "GET /workers/w/process-observation-failure?build_id=42",
+            "POST /workers/w/process-observation-failure",
+            "POST /workers/w/process-observation-failure?build_id=no",
+            "POST /workers/w/process-observation-failure?build_id=42&build_id=43",
+            "POST /workers/w/process-observation-failure?build_id=42&local_wrapper_id=",
+            "POST /workers/w/process-observation-failure?build_id=42&slots=1",
+        ] {
+            assert!(parse_request(request).is_err(), "{request}");
+        }
+    }
+
+    async fn process_observation_fixture() -> (
+        tempfile::TempDir,
+        DaemonContext,
+        Arc<crate::workers::WorkerState>,
+        u64,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
+        let mut ctx = make_test_context(pool);
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(100).with_persistence(directory.path().join("history.jsonl")),
+        );
+        ctx.bypass_store = Some(Arc::new(tokio::sync::Mutex::new(
+            BypassRecordStore::with_path(directory.path().join("bypass.json")),
+        )));
+        let build = ctx
+            .history
+            .try_start_active_build_with_waiter(
+                "process-owner".into(),
+                "worker1".into(),
+                "cargo test".into(),
+                0,
+                Some("owner1".into()),
+                2,
+                rch_common::BuildLocation::Remote,
+                None,
+                crate::disk_pressure::DiskHeadroomAdmission::default(),
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(worker.reserve_slots(2).await);
+        (directory, ctx, worker, build.id)
+    }
+
+    #[test]
+    fn runtime_execution_report_requires_one_unambiguous_owner() {
+        let request = parse_request(
+            "POST /workers/worker%2Fone/runtime-execution-failure?build_id=42&local_wrapper_id=owner%26one",
+        )
+        .unwrap();
+        let ApiRequest::WorkerRuntimeExecutionFailure {
+            worker_id,
+            build_id,
+            local_wrapper_id,
+        } = request
+        else {
+            panic!("runtime execution report expected");
+        };
+        assert_eq!(worker_id.as_str(), "worker/one");
+        assert_eq!(build_id, 42);
+        assert_eq!(local_wrapper_id.as_deref(), Some("owner&one"));
+        for request in [
+            "GET /workers/w/runtime-execution-failure?build_id=42",
+            "POST /workers/w/runtime-execution-failure",
+            "POST /workers/w/runtime-execution-failure?build_id=0",
+            "POST /workers/w/runtime-execution-failure?build_id=no",
+            "POST /workers/w/runtime-execution-failure?build_id=42&build_id=43",
+            "POST /workers/w/runtime-execution-failure?build_id=42&local_wrapper_id=",
+            "POST /workers/w/runtime-execution-failure?build_id=42&local_wrapper_id=a&local_wrapper_id=b",
+            "POST /workers/w/runtime-execution-failure?build_id=42&slots=1",
+            "POST /workers/w/runtime-execution-failure?build_id=42&reason=AVX2",
+        ] {
+            assert!(parse_request(request).is_err(), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_execution_report_survives_release_without_administrative_disable() {
+        let (directory, mut ctx, worker, build_id) = process_observation_fixture().await;
+        let admin_path = directory.path().join("admin.json");
+        ctx.admin_disable_store = Some(Arc::new(tokio::sync::Mutex::new(
+            rch_common::bypass_record::AdminDisableStore::with_path(&admin_path),
+        )));
+        let id = WorkerId::new("worker1");
+        for _ in 0..2 {
+            handle_runtime_execution_failure(&ctx, &id, build_id, Some("owner1"))
+                .await
+                .unwrap();
+        }
+        let before = BypassRecordStore::load(directory.path().join("bypass.json"))
+            .get("worker1")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            before.failure_class,
+            rch_common::BypassFailureClass::RuntimeExecution
+        );
+        assert_eq!(before.consecutive_failures, 1, "reports are idempotent");
+        assert_eq!(
+            before
+                .details
+                .get("runtime_execution_required")
+                .map(String::as_str),
+            Some("rust_compile_run_v1")
+        );
+        assert!(before.last_diagnostic.contains("cause unverified"));
+        assert!(ctx.history.active_build(build_id).is_some());
+        assert!(!ctx.history.has_terminal_build(build_id));
+        assert_eq!(worker.used_slots(), 2);
+        assert!(!worker.reserve_slots(1).await);
+        assert_eq!(
+            worker.lifecycle().await.admin,
+            crate::workers::AdminIntent::Active
+        );
+        assert!(!admin_path.exists());
+
+        let ApiRequest::ReleaseWorker(request) = parse_request(&format!(
+            "POST /release-worker?worker=worker1&build_id={build_id}&local_wrapper_id=owner1&exit_code=132&worker_fault=1"
+        ))
+        .unwrap()
+        else {
+            panic!("release request expected");
+        };
+        handle_release_worker(&ctx, (*request).clone())
+            .await
+            .unwrap();
+        handle_release_worker(&ctx, *request).await.unwrap();
+        assert_eq!(worker.used_slots(), 0);
+        assert!(ctx.history.has_terminal_build(build_id));
+        assert!(ctx.history.active_build(build_id).is_none());
+        worker.record_success().await;
+        worker.apply_health_status(WorkerStatus::Healthy).await;
+        assert!(!worker.reserve_slots(1).await);
+        assert!(!handle_ready(&ctx).await.workers_available);
+        let after = BypassRecordStore::load(directory.path().join("bypass.json"))
+            .get("worker1")
+            .cloned()
+            .unwrap();
+        assert_eq!(after.details, before.details);
+        assert_eq!(after.consecutive_failures, 1);
+        assert!(
+            handle_runtime_execution_failure(&ctx, &id, build_id, Some("owner1"))
+                .await
+                .is_err(),
+            "completed ownership cannot submit a new quarantine"
+        );
+        assert!(!admin_path.exists());
+    }
+
+    #[tokio::test]
+    async fn runtime_execution_report_rejects_wrong_owner_and_replaced_endpoint() {
+        for change in ["wrapper", "missing_wrapper", "worker", "retarget", "aba"] {
+            let (_directory, ctx, worker, build_id) = process_observation_fixture().await;
+            let original = worker.config.read().await.clone();
+            if matches!(change, "retarget" | "aba") {
+                let mut replacement = original.clone();
+                replacement.host = "replacement.example".into();
+                worker.update_config(replacement).await;
+                if change == "aba" {
+                    worker.update_config(original).await;
+                }
+            }
+            let id = WorkerId::new(if change == "worker" {
+                "worker2"
+            } else {
+                "worker1"
+            });
+            let wrapper = match change {
+                "wrapper" => Some("owner2"),
+                "missing_wrapper" => None,
+                _ => Some("owner1"),
+            };
+            assert!(
+                handle_runtime_execution_failure(&ctx, &id, build_id, wrapper)
+                    .await
+                    .is_err(),
+                "{change}"
+            );
+            assert!(
+                ctx.bypass_store
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .await
+                    .all()
+                    .is_empty()
+            );
+            assert_eq!(worker.used_slots(), 2);
+            assert!(ctx.history.active_build(build_id).is_some());
+            assert_ne!(
+                worker.eligibility().await,
+                crate::workers::EligibilityState::TemporaryBypass
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_execution_persistence_failure_retains_quarantine_and_owner() {
+        let (directory, ctx, worker, build_id) = process_observation_fixture().await;
+        let path = directory.path().join("bypass.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            handle_runtime_execution_failure(
+                &ctx,
+                &WorkerId::new("worker1"),
+                build_id,
+                Some("owner1")
+            )
+            .await
+            .is_err()
+        );
+        assert!(!worker.lifecycle().await.is_schedulable());
+        assert_eq!(worker.used_slots(), 2);
+        assert!(ctx.history.active_build(build_id).is_some());
+        std::fs::rename(&path, directory.path().join("preserved-obstacle")).unwrap();
+        handle_runtime_execution_failure(&ctx, &WorkerId::new("worker1"), build_id, Some("owner1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            BypassRecordStore::load(path)
+                .get("worker1")
+                .unwrap()
+                .consecutive_failures,
+            1
+        );
+        assert_eq!(worker.used_slots(), 2);
+    }
+
+    #[tokio::test]
+    async fn runtime_execution_report_never_changes_human_or_legacy_disable_intent() {
+        for reason in [
+            "operator maintenance",
+            "cpu-capability-fault (build-script SIGILL) — likely missing ISA (e.g. AVX2)",
+        ] {
+            let (directory, mut ctx, worker, build_id) = process_observation_fixture().await;
+            let path = directory.path().join("admin.json");
+            ctx.admin_disable_store = Some(Arc::new(tokio::sync::Mutex::new(
+                rch_common::bypass_record::AdminDisableStore::with_path(&path),
+            )));
+            let id = WorkerId::new("worker1");
+            assert_eq!(
+                handle_worker_disable(&ctx, &id, Some(reason.into()), false, None)
+                    .await
+                    .status,
+                "ok"
+            );
+            let before = std::fs::read(&path).unwrap();
+            handle_runtime_execution_failure(&ctx, &id, build_id, Some("owner1"))
+                .await
+                .unwrap();
+            assert_eq!(
+                worker.lifecycle().await.admin,
+                crate::workers::AdminIntent::Disabled
+            );
+            assert_eq!(worker.status().await, WorkerStatus::Disabled);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(worker.used_slots(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn process_observation_report_quarantines_without_releasing_or_completing() {
+        let (directory, ctx, worker, build_id) = process_observation_fixture().await;
+        let id = WorkerId::new("worker1");
+        for _ in 0..2 {
+            handle_process_observation_failure(&ctx, &id, build_id, Some("owner1"))
+                .await
+                .unwrap();
+        }
+        assert!(ctx.history.active_build(build_id).is_some());
+        assert!(!ctx.history.has_terminal_build(build_id));
+        assert_eq!(worker.used_slots(), 2);
+        assert!(!worker.reserve_slots(1).await);
+        assert_eq!(
+            worker.lifecycle().await.admin,
+            crate::workers::AdminIntent::Active
+        );
+        assert_eq!(worker.status().await, WorkerStatus::Unreachable);
+        let record = ctx
+            .bypass_store
+            .as_ref()
+            .unwrap()
+            .lock()
+            .await
+            .get("worker1")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            record.failure_class,
+            rch_common::BypassFailureClass::ProcessObservation
+        );
+        assert_eq!(record.consecutive_failures, 1);
+        assert!(!record.local_fallback_allowed);
+        assert_eq!(
+            BypassRecordStore::load(directory.path().join("bypass.json")).get("worker1"),
+            Some(&record)
+        );
+        assert!(
+            BuildHistory::load_from_file(&directory.path().join("history.jsonl"), 100)
+                .unwrap()
+                .active_build(build_id)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn process_observation_bypass_survives_safe_unstarted_release() {
+        let (directory, ctx, worker, build_id) = process_observation_fixture().await;
+        assert!(
+            !ctx.history
+                .active_build(build_id)
+                .unwrap()
+                .remote_command_started()
+        );
+        handle_process_observation_failure(
+            &ctx,
+            &WorkerId::new("worker1"),
+            build_id,
+            Some("owner1"),
+        )
+        .await
+        .unwrap();
+        let before = BypassRecordStore::load(directory.path().join("bypass.json"))
+            .get("worker1")
+            .cloned()
+            .unwrap();
+        let ApiRequest::ReleaseWorker(request) = parse_request(&format!(
+            "POST /release-worker?worker=worker1&build_id={build_id}&local_wrapper_id=owner1&exit_code=125"
+        ))
+        .unwrap()
+        else {
+            panic!("release request expected")
+        };
+        handle_release_worker(&ctx, (*request).clone())
+            .await
+            .unwrap();
+        let settled = BypassRecordStore::load(directory.path().join("bypass.json"))
+            .get("worker1")
+            .cloned()
+            .unwrap();
+        // Settlement makes a recovery probe due. Only that probe can
+        // supply evidence toward clearing the worker's quarantine.
+        assert!(settled.probe_due(u64::try_from(Utc::now().timestamp_millis()).unwrap()));
+        assert!(settled.next_probe_unix_ms <= before.next_probe_unix_ms);
+        assert_eq!(
+            settled,
+            BypassRecord {
+                next_probe_unix_ms: settled.next_probe_unix_ms,
+                ..before
+            }
+        );
+        handle_release_worker(&ctx, *request).await.unwrap();
+        assert_eq!(worker.used_slots(), 0);
+        assert!(ctx.history.active_build(build_id).is_none());
+        assert!(ctx.history.has_terminal_build(build_id));
+        worker.record_success().await;
+        worker.apply_health_status(WorkerStatus::Healthy).await;
+        assert_eq!(worker.status().await, WorkerStatus::Unreachable);
+        assert!(!worker.reserve_slots(1).await);
+        assert!(!handle_ready(&ctx).await.workers_available);
+        assert_eq!(
+            BypassRecordStore::load(directory.path().join("bypass.json")).get("worker1"),
+            Some(&settled),
+            "duplicate release and heartbeat must preserve the pending recovery probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_observation_report_rejects_wrong_owner_and_replaced_endpoint() {
+        for change in ["wrapper", "worker", "retarget", "aba"] {
+            let (_directory, ctx, worker, build_id) = process_observation_fixture().await;
+            let original = worker.config.read().await.clone();
+            if matches!(change, "retarget" | "aba") {
+                let mut replacement = original.clone();
+                replacement.host = "replacement.example".into();
+                worker.update_config(replacement).await;
+                if change == "aba" {
+                    worker.update_config(original).await;
+                }
+            }
+            let id = WorkerId::new(if change == "worker" {
+                "worker2"
+            } else {
+                "worker1"
+            });
+            let wrapper = if change == "wrapper" {
+                "owner2"
+            } else {
+                "owner1"
+            };
+            assert!(
+                handle_process_observation_failure(&ctx, &id, build_id, Some(wrapper))
+                    .await
+                    .is_err(),
+                "{change}"
+            );
+            assert!(
+                !ctx.bypass_store
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .await
+                    .contains("worker1")
+            );
+            assert_eq!(worker.used_slots(), 2);
+            assert!(ctx.history.active_build(build_id).is_some());
+            assert!(!matches!(
+                worker.eligibility().await,
+                crate::workers::EligibilityState::TemporaryBypass
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn process_observation_persistence_failure_excludes_but_never_acknowledges() {
+        let (directory, ctx, worker, build_id) = process_observation_fixture().await;
+        std::fs::create_dir(directory.path().join("bypass.json")).unwrap();
+        assert!(
+            handle_process_observation_failure(
+                &ctx,
+                &WorkerId::new("worker1"),
+                build_id,
+                Some("owner1")
+            )
+            .await
+            .is_err()
+        );
+        assert!(!worker.lifecycle().await.is_schedulable());
+        assert_eq!(worker.used_slots(), 2);
+        assert!(ctx.history.active_build(build_id).is_some());
+        std::fs::rename(
+            directory.path().join("bypass.json"),
+            directory.path().join("preserved-obstacle"),
+        )
+        .unwrap();
+        handle_process_observation_failure(
+            &ctx,
+            &WorkerId::new("worker1"),
+            build_id,
+            Some("owner1"),
+        )
+        .await
+        .unwrap();
+        assert!(BypassRecordStore::load(directory.path().join("bypass.json")).contains("worker1"));
+        assert_eq!(worker.used_slots(), 2);
+    }
+
+    #[tokio::test]
+    async fn process_observation_report_does_not_require_posix_recovery_on_windows() {
+        let (_directory, ctx, worker, original_build) = process_observation_fixture().await;
+        let mut config = worker.config.read().await.clone();
+        config.tags.push("os:windows".into());
+        worker.update_config(config).await;
+        let build = ctx
+            .history
+            .try_start_active_build_with_waiter(
+                "windows-project".into(),
+                "worker1".into(),
+                "cargo test".into(),
+                0,
+                Some("windows-owner".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                crate::disk_pressure::DiskHeadroomAdmission::default(),
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        let error = handle_process_observation_failure(
+            &ctx,
+            &WorkerId::new("worker1"),
+            build.id,
+            Some("windows-owner"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Windows worker"));
+        assert!(
+            !ctx.bypass_store
+                .as_ref()
+                .unwrap()
+                .lock()
+                .await
+                .contains("worker1")
+        );
+        assert!(ctx.history.active_build(original_build).is_some());
+        assert!(ctx.history.active_build(build.id).is_some());
     }
 
     #[test]
@@ -8440,10 +14629,12 @@ mod tests {
                 worker_id,
                 reason,
                 drain_first,
+                for_secs,
             } => {
                 assert_eq!(worker_id.as_str(), "css");
                 assert!(reason.is_none());
                 assert!(!drain_first);
+                assert_eq!(for_secs, None);
             }
             _ => assert!(false, "expected worker disable request"),
         }
@@ -8454,12 +14645,42 @@ mod tests {
                 worker_id,
                 reason,
                 drain_first,
+                for_secs,
             } => {
                 assert_eq!(worker_id.as_str(), "css");
                 assert_eq!(reason, Some("maintenance".to_string()));
                 assert!(drain_first);
+                assert_eq!(for_secs, None);
             }
             _ => assert!(false, "expected worker disable request with options"),
+        }
+    }
+
+    #[test]
+    fn timed_worker_disable_request_requires_one_positive_integer_duration() {
+        let request =
+            parse_request("POST /workers/css/disable?reason=maintenance&drain=true&for_secs=3600")
+                .unwrap();
+        assert!(matches!(
+            request,
+            ApiRequest::WorkerDisable {
+                for_secs: Some(3600),
+                drain_first: true,
+                ..
+            }
+        ));
+        for query in [
+            "for_secs=0",
+            "for_secs=-1",
+            "for_secs=1.5",
+            "for_secs=",
+            "for_secs=1&for_secs=2",
+            "for_secs=18446744073709551616",
+        ] {
+            assert!(
+                parse_request(&format!("POST /workers/css/disable?{query}")).is_err(),
+                "{query}"
+            );
         }
     }
 
@@ -8521,6 +14742,113 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_release_disk_peak_requires_one_unsigned_measurement() {
+        let ApiRequest::ReleaseWorker(request) = parse_request(
+            "POST /release-worker?worker=hz3&exit_code=0&disk_peak_output_bytes=22548578304",
+        )
+        .unwrap() else {
+            panic!("expected release")
+        };
+        assert_eq!(
+            request.disk_peak_output_bytes,
+            Some(21 * rch_common::BuildDiskBudget::GIB),
+        );
+        for suffix in [
+            "-1",
+            "NaN",
+            "18446744073709551616",
+            "1&disk_peak_output_bytes=2",
+        ] {
+            assert!(
+                parse_request(&format!(
+                    "POST /release-worker?worker=hz3&exit_code=0&disk_peak_output_bytes={suffix}",
+                ))
+                .is_err(),
+            );
+        }
+    }
+
+    #[test]
+    fn failed_disk_growth_requires_one_bounded_failed_execution_measurement() {
+        let valid = "POST /release-worker?worker=hz3&build_id=42&exit_code=137&worker_fault=1&disk_peak_output_bytes=100";
+        for growth in [0, 2, 100, 200] {
+            let ApiRequest::ReleaseWorker(request) =
+                parse_request(&format!("{valid}&disk_peak_growth_bytes={growth}")).unwrap()
+            else {
+                panic!("expected failed disk release");
+            };
+            assert_eq!(request.disk_peak_output_bytes, Some(100));
+            assert_eq!(request.disk_peak_growth_bytes, Some(growth));
+            assert!(request.disk_observation.is_none());
+        }
+        for growth in [
+            "-1",
+            "NaN",
+            "201",
+            "18446744073709551616",
+            "9223372036854775808",
+            "1&disk_peak_growth_bytes=2",
+        ] {
+            assert!(
+                parse_request(&format!("{valid}&disk_peak_growth_bytes={growth}")).is_err(),
+                "accepted {growth}"
+            );
+        }
+        for (from, to) in [
+            ("&build_id=42", ""),
+            ("&build_id=42", "&build_id=0"),
+            ("&exit_code=137", ""),
+            ("&exit_code=137", "&exit_code=0"),
+            ("&exit_code=137", "&exit_code=101"),
+            ("&exit_code=137", "&exit_code=130"),
+            ("&worker_fault=1", ""),
+            ("&worker_fault=1", "&worker_fault=0"),
+            ("&disk_peak_output_bytes=100", ""),
+            (
+                "&disk_peak_output_bytes=100",
+                "&disk_peak_output_bytes=9223372036854775808",
+            ),
+        ] {
+            let invalid = format!("{}&disk_peak_growth_bytes=2", valid.replace(from, to));
+            assert!(parse_request(&invalid).is_err(), "accepted {invalid}");
+        }
+        let retained = rch_common::BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: 98,
+        };
+        let observation = rch_common::BuildDiskObservation {
+            version: rch_common::BuildDiskObservation::VERSION,
+            baseline_output_bytes: 98,
+            peak_added_output_bytes: 2,
+            peak_free_drop_bytes: 2,
+            baseline_pool: retained,
+            final_pool: retained,
+        };
+        assert!(observation.valid_for_peak(100));
+        let observation = urlencoding_encode(&serde_json::to_string(&observation).unwrap());
+        assert!(
+            parse_request(&format!(
+                "{valid}&disk_peak_growth_bytes=2&disk_observation={observation}"
+            ))
+            .is_err(),
+            "failed growth cannot impersonate a complete retained-pool observation"
+        );
+    }
+
+    #[test]
+    fn disk_peak_requires_an_explicit_unambiguous_terminal_status() {
+        for status in ["", "&exit_code=bad", "&exit_code=1&exit_code=0"] {
+            assert!(
+                parse_request(&format!(
+                    "POST /release-worker?worker=hz3{status}&disk_peak_output_bytes=2147483648",
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_request_record_build() {
         let _guard = test_guard!();
         let req =
@@ -8567,11 +14895,11 @@ mod tests {
         match req {
             ApiRequest::SelectWorker {
                 wait_for_worker,
-                wait_timeout_secs,
+                queue_wait,
                 ..
             } => {
                 assert!(wait_for_worker);
-                assert_eq!(wait_timeout_secs, Some(45));
+                assert_eq!(queue_wait, QueueWait::Standard(Some(45)));
             }
             _ => assert!(false, "expected select worker request"),
         }
@@ -8580,21 +14908,19 @@ mod tests {
         match req {
             ApiRequest::SelectWorker {
                 wait_for_worker,
-                wait_timeout_secs,
+                queue_wait,
                 ..
             } => {
                 assert!(!wait_for_worker);
-                assert_eq!(wait_timeout_secs, None);
+                assert_eq!(queue_wait, QueueWait::Standard(None));
             }
             _ => assert!(false, "expected select worker request"),
         }
 
         let req = parse_request("GET /select-worker?project=test&wait_timeout_secs=0").unwrap();
         match req {
-            ApiRequest::SelectWorker {
-                wait_timeout_secs, ..
-            } => {
-                assert_eq!(wait_timeout_secs, None);
+            ApiRequest::SelectWorker { queue_wait, .. } => {
+                assert_eq!(queue_wait, QueueWait::Standard(None));
             }
             _ => assert!(false, "expected select worker request"),
         }
@@ -8785,7 +15111,7 @@ mod tests {
         let ctx = make_test_context(pool);
 
         let response =
-            handle_worker_disable(&ctx, &WorkerId::new("nonexistent"), None, false).await;
+            handle_worker_disable(&ctx, &WorkerId::new("nonexistent"), None, false, None).await;
         assert_eq!(response.status, "error");
         assert!(response.message.unwrap().contains("not found"));
     }
@@ -8801,6 +15127,7 @@ mod tests {
             &WorkerId::new("worker1"),
             Some("maintenance".to_string()),
             false,
+            None,
         )
         .await;
         assert_eq!(response.status, "ok");
@@ -8819,7 +15146,8 @@ mod tests {
         let worker = ctx.pool.get(&WorkerId::new("worker1")).await.unwrap();
         assert!(worker.reserve_slots(1).await);
 
-        let response = handle_worker_disable(&ctx, &WorkerId::new("worker1"), None, true).await;
+        let response =
+            handle_worker_disable(&ctx, &WorkerId::new("worker1"), None, true, None).await;
         assert_eq!(response.status, "ok");
         assert_eq!(response.action, "disable");
         // When drain_first is true, should set to draining first
@@ -8844,6 +15172,7 @@ mod tests {
             &WorkerId::new("worker1"),
             Some("cpu-capability-fault (SIGILL)".to_string()),
             false,
+            None,
         )
         .await;
         assert_eq!(response.status, "ok");
@@ -8883,7 +15212,8 @@ mod tests {
 
         let worker = ctx.pool.get(&WorkerId::new("worker1")).await.unwrap();
         assert!(worker.reserve_slots(1).await);
-        let response = handle_worker_disable(&ctx, &WorkerId::new("worker1"), None, true).await;
+        let response =
+            handle_worker_disable(&ctx, &WorkerId::new("worker1"), None, true, None).await;
         assert_eq!(response.new_status, Some("draining".to_string()));
 
         // The intent is durable even while the worker is still draining.
@@ -8902,6 +15232,7 @@ mod tests {
     fn test_worker_capabilities_info_serialization() {
         let _guard = test_guard!();
         let info = WorkerCapabilitiesInfo {
+            source_topology_mismatches: Vec::new(),
             id: "worker1".to_string(),
             host: "localhost".to_string(),
             user: "test".to_string(),
@@ -9253,7 +15584,7 @@ mod tests {
         let pool = WorkerPool::new();
         let ctx = make_test_context(pool);
 
-        let response = handle_workers_capabilities(&ctx, false).await;
+        let response = handle_workers_capabilities(&ctx, false, None).await;
         match response {
             ApiResponse::Ok(r) => {
                 assert!(r.workers.is_empty());
@@ -9270,7 +15601,7 @@ mod tests {
         pool.add_worker(make_test_worker("worker2", 4)).await;
         let ctx = make_test_context(pool);
 
-        let response = handle_workers_capabilities(&ctx, false).await;
+        let response = handle_workers_capabilities(&ctx, false, None).await;
         match response {
             ApiResponse::Ok(r) => {
                 assert_eq!(r.workers.len(), 2);
@@ -9281,6 +15612,91 @@ mod tests {
             }
             _ => assert!(false, "expected ok response"),
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn targeted_capability_refresh_invalidates_only_current_worker_preflight() {
+        let _guard = test_guard!();
+        struct MockOverrideGuard;
+        impl Drop for MockOverrideGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_mock_overrides();
+            }
+        }
+        rch_common::mock::set_mock_enabled_override(Some(true));
+        let _mock_guard = MockOverrideGuard;
+        let pool = WorkerPool::new();
+        let target_id = WorkerId::new("target");
+        let other_id = WorkerId::new("other");
+        for id in [&target_id, &other_id] {
+            pool.add_worker(make_test_worker(id.as_str(), 8)).await;
+            pool.get(id)
+                .await
+                .unwrap()
+                .record_toolchain_preflight(
+                    "nightly-2026-11-11".into(),
+                    false,
+                    Some("toolchain_preflight_command_failed:1:missing".into()),
+                )
+                .await;
+        }
+        let target = pool.get(&target_id).await.unwrap();
+        let other = pool.get(&other_id).await.unwrap();
+        let ctx = make_test_context(pool);
+
+        // An overlapping inventory request is reported as cached and cannot
+        // clear a refusal before the live probe has actually published.
+        let inventory_in_flight = target.try_capability_probe().unwrap();
+        let response = handle_workers_capabilities(&ctx, true, Some(&target_id)).await;
+        let ApiResponse::Ok(response) = response else {
+            panic!("overlapping refresh query failed");
+        };
+        assert_eq!(response.workers.len(), 1);
+        assert!(!response.workers[0].refresh.as_ref().unwrap().live);
+        assert!(
+            !target
+                .toolchain_preflight_status("nightly-2026-11-11")
+                .await
+                .unwrap()
+                .usable
+        );
+        drop(inventory_in_flight);
+
+        let response = handle_workers_capabilities(&ctx, true, Some(&target_id)).await;
+        let ApiResponse::Ok(response) = response else {
+            panic!("targeted refresh failed");
+        };
+        assert_eq!(response.workers.len(), 1);
+        assert_eq!(response.workers[0].id, "target");
+        assert!(response.workers[0].refresh.as_ref().unwrap().live);
+        assert!(
+            target
+                .toolchain_preflight_status("nightly-2026-11-11")
+                .await
+                .is_none()
+        );
+        assert!(
+            !other
+                .toolchain_preflight_status("nightly-2026-11-11")
+                .await
+                .unwrap()
+                .usable
+        );
+
+        let response =
+            handle_workers_capabilities(&ctx, true, Some(&WorkerId::new("absent"))).await;
+        let ApiResponse::Ok(response) = response else {
+            panic!("missing worker query failed");
+        };
+        assert!(response.workers.is_empty());
+        assert!(
+            !other
+                .toolchain_preflight_status("nightly-2026-11-11")
+                .await
+                .unwrap()
+                .usable
+        );
     }
 
     // =========================================================================
@@ -9346,7 +15762,7 @@ mod tests {
             };
             assert_eq!(request.worker_disk_full, flag);
             assert_eq!(request.worker_disk_roots, ["/build-volume/rch"]);
-            let result = handle_release_worker(&ctx, request.clone()).await;
+            let result = handle_release_worker(&ctx, (*request).clone()).await;
             let owned = request_worker == "worker1" && wrapper == "owner";
             assert_eq!(result.is_ok(), owned, "{request:?}: {result:?}");
             assert_eq!(worker.used_slots(), if owned { 0 } else { 2 });
@@ -9379,7 +15795,7 @@ mod tests {
                     !handle_ready(&ctx).await.workers_available,
                     "quarantined free slots must not advertise ready capacity"
                 );
-                handle_release_worker(&ctx, request).await.unwrap();
+                handle_release_worker(&ctx, *request).await.unwrap();
                 assert_eq!(
                     store.lock().await.get("worker1"),
                     Some(&before),
@@ -9450,7 +15866,7 @@ mod tests {
                 panic!("release request expected")
             };
             assert_eq!(request.worker_live_checkout_refused, flag);
-            let result = handle_release_worker(&ctx, request).await;
+            let result = handle_release_worker(&ctx, *request).await;
             assert_eq!(result.is_ok(), wrapper == "owner", "{result:?}");
             // A refused release keeps the build active, which excludes the
             // worker on its own; the fence is what outlives completion.
@@ -9503,7 +15919,7 @@ mod tests {
             };
             assert_eq!(request.worker_source_busy, flag);
             assert!(!request.worker_live_checkout_refused);
-            handle_release_worker(&ctx, request).await.unwrap();
+            handle_release_worker(&ctx, *request).await.unwrap();
             assert_eq!(
                 project_excluded_workers(&ctx, "held-project").contains("worker1"),
                 fenced
@@ -9517,8 +15933,922 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn project_lanes_keep_a_worker_eligible_until_every_lane_is_busy() {
+        // bd-sgvod
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let start = |wrapper: &str| {
+            ctx.history
+                .try_start_active_build_in_lanes(
+                    "lane-project".into(),
+                    "worker1".into(),
+                    "cargo test".into(),
+                    12345,
+                    Some(wrapper.into()),
+                    1,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    crate::disk_pressure::DiskHeadroomAdmission::default(),
+                    None,
+                    None,
+                    ctx.pool.project_lanes("worker1"),
+                )
+                .unwrap()
+        };
+        assert!(matches!(start("one"), ActiveBuildAdmission::Admitted(_)));
+        // One lane (the default): a second build of the project is excluded.
+        assert!(project_excluded_workers(&ctx, "lane-project").contains("worker1"));
+        pool.set_project_lanes(std::collections::HashMap::from([(
+            "worker1".to_string(),
+            2,
+        )]));
+        assert!(!project_excluded_workers(&ctx, "lane-project").contains("worker1"));
+        let ActiveBuildAdmission::Admitted(second) = start("two") else {
+            panic!("the second project lane must admit another build");
+        };
+        assert_eq!(second.project_lane, 1);
+        assert!(project_excluded_workers(&ctx, "lane-project").contains("worker1"));
+        assert!(project_excluded_workers(&ctx, "other-project").is_empty());
+        // Out-of-range settings are clamped.
+        pool.set_project_lanes(std::collections::HashMap::from([(
+            "worker1".to_string(),
+            0,
+        )]));
+        assert_eq!(pool.project_lanes("worker1"), 1);
+        pool.set_project_lanes(std::collections::HashMap::from([(
+            "worker1".to_string(),
+            99,
+        )]));
+        assert_eq!(
+            pool.project_lanes("worker1"),
+            crate::workers::MAX_PROJECT_LANES
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_remote_base_selection_binds_each_worker_and_retains_mirrors() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        for (id, base) in [
+            ("worker-a", Some("/mnt/fast/rch")),
+            ("worker-b", Some("/srv/storage/rch")),
+            ("worker-default", None),
+        ] {
+            let mut config = make_test_worker(id, 8);
+            config.remote_base = base.map(str::to_owned);
+            pool.add_worker(config).await;
+            set_test_build_disk(&pool, id, 100.0).await;
+            if let Some(root) = base {
+                let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+                let mut capabilities = worker.capabilities().await;
+                capabilities.staging_disk = Some(rch_common::types::StagingDiskProbe {
+                    root: root.to_owned(),
+                    free_gb: Some(100.0),
+                    total_gb: Some(200.0),
+                });
+                worker.set_capabilities(capabilities).await;
+            }
+        }
+        let ctx = make_test_context(pool.clone());
+        let fallback = rch_common::SourceTopology {
+            canonical_root: "/fallback/staging".into(),
+            alias_root: "/fallback/staging".into(),
+        };
+        let mirrored = rch_common::SourceTopology {
+            canonical_root: "/data/projects".into(),
+            alias_root: "/dp".into(),
+        };
+        for (id, override_base) in [
+            ("worker-a", Some("/mnt/fast/rch")),
+            ("worker-b", Some("/srv/storage/rch")),
+            ("worker-default", None),
+        ] {
+            for isolated in [true, false] {
+                let requested = if isolated { &fallback } else { &mirrored };
+                let ApiRequest::SelectWorker { request, .. } = parse_request(&format!(
+                    "GET /select-worker?project={id}-{isolated}&cores=1&worker={id}&isolated_source={isolated}&source_topology={}",
+                    urlencoding_encode(&serde_json::to_string(requested).unwrap()),
+                )).unwrap() else { panic!("selection expected"); };
+                let selected = handle_select_worker_with_wrapper(
+                    &ctx,
+                    request,
+                    false,
+                    None,
+                    Some(format!("rchw-{}", Uuid::new_v4())),
+                )
+                .await
+                .unwrap();
+                let worker = selected.worker.unwrap();
+                assert_eq!(worker.id.as_str(), id);
+                assert_eq!(worker.remote_base.as_deref(), override_base);
+                let active = ctx
+                    .history
+                    .active_build(selected.build_id.unwrap())
+                    .unwrap();
+                let expected = if isolated {
+                    let base = override_base.unwrap_or("/fallback/staging");
+                    rch_common::SourceTopology {
+                        canonical_root: base.into(),
+                        alias_root: base.into(),
+                    }
+                } else {
+                    mirrored.clone()
+                };
+                assert_eq!(active.requested_source_topology, Some(expected));
+                assert_eq!(
+                    active
+                        .worker_endpoint
+                        .unwrap()
+                        .config
+                        .remote_base
+                        .as_deref(),
+                    override_base
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_remote_base_ownership_survives_reload_and_restart_without_retargeting() {
+        let _guard = test_guard!();
+        for original_base in [None, Some("/mnt/original/rch")] {
+            let temporary = tempfile::tempdir().unwrap();
+            let path = temporary.path().join("history.jsonl");
+            let pool = WorkerPool::new();
+            let mut config = make_test_worker("storage-worker", 8);
+            config.remote_base = original_base.map(str::to_owned);
+            pool.add_worker(config).await;
+            set_test_build_disk(&pool, "storage-worker", 100.0).await;
+            let worker = pool.get(&WorkerId::new("storage-worker")).await.unwrap();
+            if let Some(root) = original_base {
+                let mut capabilities = worker.capabilities().await;
+                capabilities.staging_disk = Some(rch_common::types::StagingDiskProbe {
+                    root: root.to_owned(),
+                    free_gb: Some(100.0),
+                    total_gb: Some(200.0),
+                });
+                worker.set_capabilities(capabilities).await;
+            }
+            let mut ctx = make_test_context(pool.clone());
+            replace_test_history(
+                &mut ctx,
+                BuildHistory::new(100).with_persistence(path.clone()),
+            );
+            let topology = rch_common::SourceTopology {
+                canonical_root: "/fallback/staging".into(),
+                alias_root: "/fallback/staging".into(),
+            };
+            let ApiRequest::SelectWorker { request, .. } = parse_request(&format!(
+                "GET /select-worker?project=retained-storage&cores=1&isolated_source=true&source_topology={}",
+                urlencoding_encode(&serde_json::to_string(&topology).unwrap()),
+            )).unwrap() else { panic!("selection expected"); };
+            let wrapper = format!("rchw-{}", Uuid::new_v4());
+            let selected = handle_select_worker_with_wrapper(
+                &ctx,
+                request.clone(),
+                false,
+                None,
+                Some(wrapper.clone()),
+            )
+            .await
+            .unwrap();
+            let build_id = selected.build_id.unwrap();
+            assert_eq!(
+                selected.worker.unwrap().remote_base.as_deref(),
+                original_base
+            );
+            let mut updated = worker.config.read().await.clone();
+            updated.remote_base = Some("/mnt/replacement/rch".into());
+            worker.update_config(updated).await;
+
+            let recovered = BuildHistory::load_from_file(&path, 100).unwrap();
+            let active = recovered.active_build(build_id).unwrap();
+            let expected_root = original_base.unwrap_or("/fallback/staging");
+            assert_eq!(
+                active.requested_source_topology,
+                Some(rch_common::SourceTopology {
+                    canonical_root: expected_root.into(),
+                    alias_root: expected_root.into(),
+                })
+            );
+            assert_eq!(
+                active
+                    .worker_endpoint
+                    .unwrap()
+                    .config
+                    .remote_base
+                    .as_deref(),
+                original_base,
+                "recovery must retain None as well as explicit original overrides"
+            );
+
+            let mut changed = request;
+            changed.project = "retarget-attempt".into();
+            changed.source_topology = Some(rch_common::SourceTopology {
+                canonical_root: "/different/request".into(),
+                alias_root: "/different/request".into(),
+            });
+            let retry =
+                handle_select_worker_with_wrapper(&ctx, changed, false, None, Some(wrapper))
+                    .await
+                    .unwrap();
+            assert!(retry.worker.is_none());
+            assert_eq!(worker.used_slots(), 1);
+            assert_eq!(ctx.history.active_builds().len(), 1);
+            assert!(ctx.history.active_build(build_id).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn source_topology_refusal_is_durable_scoped_and_reported() {
+        let _guard = test_guard!();
+        let tmp = tempfile::tempdir().unwrap();
+        let history_path = tmp.path().join("history.jsonl");
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        pool.add_worker(make_test_worker("worker2", 8)).await;
+        let mut ctx = make_test_context(pool.clone());
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(100).with_persistence(history_path.clone()),
+        );
+        for id in ["worker1", "worker2"] {
+            set_test_build_disk(&pool, id, 100.0).await;
+        }
+        let topology = rch_common::SourceTopology {
+            canonical_root: "/Users/dispatcher/projects".into(),
+            alias_root: "/dp".into(),
+        };
+        let mismatch = rch_common::SourceTopologyMismatch {
+            topology: topology.clone(),
+            detail: "conflicting alias base: /dp resolves to /data/projects, canonical resolves to /Users/dispatcher/projects".into(),
+        };
+        let ApiRequest::SelectWorker { request: pinned, .. } = parse_request(&format!(
+            "GET /select-worker?project=topology-project&cores=1&worker=worker1&runtime=none&source_topology={}",
+            urlencoding_encode(&serde_json::to_string(&topology).unwrap()),
+        )).unwrap() else { panic!("selection expected"); };
+        let wrapper = format!("rchw-{}", Uuid::new_v4());
+        let admitted = handle_select_worker_with_wrapper(
+            &ctx,
+            pinned.clone(),
+            false,
+            None,
+            Some(wrapper.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(admitted.worker.unwrap().id.as_str(), "worker1");
+        let build_id = admitted.build_id.unwrap();
+        let ApiRequest::ReleaseWorker(release) = parse_request(&format!(
+            "POST /release-worker?worker=worker1&build_id={build_id}&local_wrapper_id={wrapper}&exit_code=1&worker_source_topology_mismatch={}",
+            urlencoding_encode(&serde_json::to_string(&mismatch).unwrap()),
+        )).unwrap() else { panic!("release expected"); };
+
+        let release = *release;
+        let mut wrong_owner = release.clone();
+        wrong_owner.local_wrapper_id = Some("wrong-owner".into());
+        assert!(handle_release_worker(&ctx, wrong_owner).await.is_err());
+        assert!(ctx.history.source_topology_fences().is_empty());
+        let mut wrong_mapping = release.clone();
+        wrong_mapping
+            .worker_source_topology_mismatch
+            .as_mut()
+            .unwrap()
+            .topology
+            .alias_root = "/unrelated-alias".into();
+        assert!(
+            handle_release_worker(&ctx, wrong_mapping.clone())
+                .await
+                .is_err()
+        );
+        assert!(ctx.history.source_topology_fences().is_empty());
+        assert_eq!(
+            ctx.history
+                .active_build(build_id)
+                .unwrap()
+                .requested_source_topology
+                .as_ref(),
+            Some(&topology)
+        );
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::load_from_file(&history_path, 100).unwrap(),
+        );
+        assert_eq!(
+            ctx.history
+                .active_build(build_id)
+                .unwrap()
+                .requested_source_topology
+                .as_ref(),
+            Some(&topology)
+        );
+        assert!(handle_release_worker(&ctx, wrong_mapping).await.is_err());
+        assert!(ctx.history.source_topology_fences().is_empty());
+        handle_release_worker(&ctx, release.clone()).await.unwrap();
+        handle_release_worker(&ctx, release.clone()).await.unwrap();
+        assert_eq!(ctx.history.source_topology_fences().len(), 1);
+        assert!(ctx.history.active_builds().is_empty());
+        let worker1 = pool.get(&WorkerId::new("worker1")).await.unwrap();
+        assert_eq!(worker1.used_slots(), 0);
+
+        let mut contradictory = release.clone();
+        contradictory
+            .worker_source_topology_mismatch
+            .as_mut()
+            .unwrap()
+            .detail = "a different refusal".into();
+        assert!(handle_release_worker(&ctx, contradictory).await.is_err());
+        // Liveness/capabilities success cannot erase a requested-topology failure.
+        let mut healthy_capabilities = worker1.capabilities().await;
+        healthy_capabilities.projects_root_ok = Some(true);
+        worker1.set_capabilities(healthy_capabilities).await;
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::load_from_file(&history_path, 100).unwrap(),
+        );
+        assert_eq!(ctx.history.source_topology_fences().len(), 1);
+        for _ in 0..3 {
+            let refused = handle_select_worker(&ctx, pinned.clone(), false, None)
+                .await
+                .unwrap();
+            assert_eq!(refused.reason, SelectionReason::SourceTopologyIncompatible);
+            assert!(refused.worker.is_none());
+            assert!(refused.build_id.is_none());
+            let diagnostic = refused
+                .diagnostics
+                .unwrap()
+                .workers
+                .into_iter()
+                .find(|worker| worker.worker_id.as_str() == "worker1")
+                .unwrap();
+            assert!(
+                diagnostic
+                    .reason_codes
+                    .iter()
+                    .any(|code| code == "topology.source_incompatible")
+            );
+            assert!(
+                diagnostic
+                    .final_reason
+                    .contains("/Users/dispatcher/projects")
+            );
+            assert!(diagnostic.final_reason.contains("--refresh"));
+        }
+        assert!(ctx.history.active_builds().is_empty());
+        Arc::make_mut(&mut ctx.worker_selector).set_default_source_topology(topology.clone());
+        let mut legacy = pinned.clone();
+        legacy.source_topology = None;
+        assert_eq!(
+            handle_select_worker_dry_run(&ctx, &legacy).await.reason,
+            SelectionReason::SourceTopologyIncompatible
+        );
+        let status = handle_status(&ctx).await.unwrap();
+        let worker_status = status
+            .workers
+            .iter()
+            .find(|worker| worker.id == "worker1")
+            .unwrap();
+        assert_eq!(
+            worker_status.source_topology_mismatches,
+            vec![mismatch.clone()]
+        );
+        let status_json = serde_json::to_value(worker_status).unwrap();
+        assert_eq!(
+            status_json["source_topology_mismatches"][0]["topology"]["canonical_root"],
+            "/Users/dispatcher/projects"
+        );
+        assert!(status.issues.iter().any(|issue| {
+            issue.summary.contains("/dp")
+                && issue
+                    .remediation
+                    .as_ref()
+                    .is_some_and(|action| action.contains("--refresh"))
+        }));
+        let capabilities = get_workers_capabilities(&ctx, false, None).await;
+        assert_eq!(
+            capabilities
+                .workers
+                .iter()
+                .find(|worker| worker.id == "worker1")
+                .unwrap()
+                .source_topology_mismatches,
+            vec![mismatch.clone()]
+        );
+
+        let mut automatic = pinned.clone();
+        automatic.preferred_workers.clear();
+        ctx.worker_selector
+            .record_success("worker1", &automatic.project)
+            .await;
+        let fallback = handle_select_worker_dry_run(&ctx, &automatic).await;
+        assert_eq!(fallback.worker.unwrap().id.as_str(), "worker2");
+        let worker2 = pool.get(&WorkerId::new("worker2")).await.unwrap();
+        assert!(worker2.reserve_slots(8).await);
+        let busy = handle_select_worker_dry_run(&ctx, &automatic).await;
+        assert!(busy.worker.is_none());
+        assert_ne!(
+            busy.reason,
+            SelectionReason::SourceTopologyIncompatible,
+            "a compatible worker can become available"
+        );
+        worker2.release_slots(8).await;
+
+        let mut other_layout = pinned.clone();
+        other_layout
+            .source_topology
+            .as_mut()
+            .unwrap()
+            .canonical_root = "/data/projects".into();
+        assert_eq!(
+            handle_select_worker_dry_run(&ctx, &other_layout)
+                .await
+                .worker
+                .unwrap()
+                .id
+                .as_str(),
+            "worker1"
+        );
+
+        let original_endpoint = worker1.config.read().await.clone();
+        let mut replacement = original_endpoint.clone();
+        replacement.host = "replacement-host".into();
+        worker1.update_config(replacement).await;
+        worker1
+            .record_transport_result(true, Duration::from_secs(30), &Default::default())
+            .await;
+        worker1.apply_health_status(WorkerStatus::Healthy).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
+        assert_eq!(
+            handle_select_worker_dry_run(&ctx, &pinned)
+                .await
+                .worker
+                .unwrap()
+                .id
+                .as_str(),
+            "worker1",
+            "old endpoint evidence must not exclude a replacement worker"
+        );
+        worker1.update_config(original_endpoint).await;
+        worker1
+            .record_transport_result(true, Duration::from_secs(30), &Default::default())
+            .await;
+        worker1.apply_health_status(WorkerStatus::Healthy).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
+        assert_eq!(
+            handle_select_worker_dry_run(&ctx, &pinned).await.reason,
+            SelectionReason::SourceTopologyIncompatible
+        );
+
+        let fence = ctx.history.source_topology_fences().pop().unwrap();
+        ctx.history.clear_source_topology_fence(&fence).unwrap();
+        // A lost acknowledgment retried after successful revalidation must not
+        // restore the old exclusion, and must still acknowledge the same owner.
+        handle_release_worker(&ctx, release).await.unwrap();
+        assert!(ctx.history.source_topology_fences().is_empty());
+        assert_eq!(
+            handle_select_worker_dry_run(&ctx, &pinned)
+                .await
+                .worker
+                .unwrap()
+                .id
+                .as_str(),
+            "worker1"
+        );
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::load_from_file(&history_path, 100).unwrap(),
+        );
+        assert!(ctx.history.source_topology_fences().is_empty());
+    }
+
+    #[tokio::test]
+    async fn source_topology_final_admission_rechecks_refusal_published_after_selection() {
+        let _guard = test_guard!();
+        for add_compatible_peer in [false, true] {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("worker1", 8)).await;
+            set_test_build_disk(&pool, "worker1", 100.0).await;
+            let ctx = make_test_context(pool.clone());
+            let topology = rch_common::SourceTopology {
+                canonical_root: "/Users/dispatcher/projects".into(),
+                alias_root: "/dp".into(),
+            };
+            let mismatch = rch_common::SourceTopologyMismatch {
+                topology: topology.clone(),
+                detail: "conflicting alias base".into(),
+            };
+            let ApiRequest::SelectWorker { mut request, .. } = parse_request(&format!(
+                "GET /select-worker?project=refusing-owner&cores=1&source_topology={}",
+                urlencoding_encode(&serde_json::to_string(&topology).unwrap()),
+            ))
+            .unwrap() else {
+                panic!("selection expected");
+            };
+            let first_wrapper = format!("rchw-{}", Uuid::new_v4());
+            let first = handle_select_worker_with_wrapper(
+                &ctx,
+                request.clone(),
+                false,
+                None,
+                Some(first_wrapper.clone()),
+            )
+            .await
+            .unwrap();
+            let first_id = first.build_id.unwrap();
+            request.project = "concurrent-new-owner".into();
+            let next_wrapper = format!("rchw-{}", Uuid::new_v4());
+
+            // The audit is published after the selector has chosen worker1.
+            // Hold only that final publication to expose the real asynchronous
+            // gap between choosing a candidate and committing its ownership.
+            let audit = ctx.worker_selector.audit_log.write().await;
+            let selecting = handle_select_worker_with_wrapper(
+                &ctx,
+                request,
+                false,
+                None,
+                Some(next_wrapper.clone()),
+            );
+            tokio::pin!(selecting);
+            // A cooperative-budget yield can otherwise stop selection before
+            // the audit wait, while it still owns a cache read guard needed by
+            // release. Only the held audit lock should suspend this fixture.
+            tokio::task::unconstrained(std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(selecting.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            }))
+            .await;
+            let ApiRequest::ReleaseWorker(release) = parse_request(&format!(
+                "POST /release-worker?worker=worker1&build_id={first_id}&local_wrapper_id={first_wrapper}&exit_code=1&worker_source_topology_mismatch={}",
+                urlencoding_encode(&serde_json::to_string(&mismatch).unwrap()),
+            )).unwrap() else { panic!("release expected"); };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                handle_release_worker(&ctx, *release),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if add_compatible_peer {
+                pool.add_worker(make_test_worker("worker2", 8)).await;
+                set_test_build_disk(&pool, "worker2", 100.0).await;
+            }
+            drop(audit);
+            let response = tokio::time::timeout(Duration::from_secs(5), selecting)
+                .await
+                .unwrap()
+                .unwrap();
+            let attempts: Vec<_> = ctx
+                .worker_selector
+                .get_audit_log(None)
+                .await
+                .into_iter()
+                .filter(|entry| entry.project == "concurrent-new-owner")
+                .collect();
+            assert_eq!(
+                attempts.len(),
+                2,
+                "stale selection must be reconsidered after final admission refuses it"
+            );
+            assert_eq!(
+                attempts[0].selected_worker_id.as_deref(),
+                Some("worker1"),
+                "the paused request must have selected worker1 before the refusal was published"
+            );
+            assert_eq!(
+                attempts[1].selected_worker_id.as_deref(),
+                add_compatible_peer.then_some("worker2")
+            );
+            let worker1 = pool.get(&WorkerId::new("worker1")).await.unwrap();
+            assert_eq!(
+                worker1.used_slots(),
+                0,
+                "stale candidate reservation must be returned"
+            );
+            if add_compatible_peer {
+                assert_eq!(response.worker.unwrap().id.as_str(), "worker2");
+                assert!(response.build_id.is_some());
+                assert_eq!(ctx.history.active_builds().len(), 1);
+            } else {
+                assert_eq!(response.reason, SelectionReason::SourceTopologyIncompatible);
+                assert!(response.worker.is_none());
+                assert!(response.build_id.is_none());
+                assert!(ctx.history.active_builds().is_empty());
+            }
+            assert!(
+                !ctx.history
+                    .active_builds()
+                    .iter()
+                    .any(|build| build.worker_id == "worker1")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn source_topology_retargeted_report_stays_diagnostic_after_aba_and_restart() {
+        let _guard = test_guard!();
+        for restore_original_endpoint in [false, true] {
+            let temporary = tempfile::tempdir().unwrap();
+            let path = temporary.path().join("history.jsonl");
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("worker1", 8)).await;
+            set_test_build_disk(&pool, "worker1", 100.0).await;
+            let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
+            let mut ctx = make_test_context(pool.clone());
+            replace_test_history(
+                &mut ctx,
+                BuildHistory::new(100).with_persistence(path.clone()),
+            );
+            let mismatch = rch_common::SourceTopologyMismatch {
+                topology: rch_common::SourceTopology {
+                    canonical_root: "/Users/dispatcher/projects".into(),
+                    alias_root: "/dp".into(),
+                },
+                detail: "conflicting alias base".into(),
+            };
+            let ApiRequest::SelectWorker { request, .. } = parse_request(&format!(
+                "GET /select-worker?project=retargeted-owner&cores=1&source_topology={}",
+                urlencoding_encode(&serde_json::to_string(&mismatch.topology).unwrap()),
+            ))
+            .unwrap() else {
+                panic!("selection expected");
+            };
+            let wrapper = format!("rchw-{}", Uuid::new_v4());
+            let selected = handle_select_worker_with_wrapper(
+                &ctx,
+                request,
+                false,
+                None,
+                Some(wrapper.clone()),
+            )
+            .await
+            .unwrap();
+            let build_id = selected.build_id.unwrap();
+            let original = worker.config.read().await.clone();
+            let mut replacement = original.clone();
+            replacement.host = "replacement.example".into();
+            assert!(worker.update_config(replacement).await);
+            if restore_original_endpoint {
+                assert!(worker.update_config(original).await);
+            }
+            assert!(
+                ctx.history
+                    .active_build(build_id)
+                    .unwrap()
+                    .worker_endpoint
+                    .unwrap()
+                    .source_was_retargeted()
+            );
+
+            // Crash after recording the refusal but before completion. The
+            // report-only decision must survive loss of the runtime generation
+            // even when the current endpoint has returned to its old identity.
+            ctx.history
+                .record_source_topology_mismatch(build_id, "worker1", Some(&wrapper), &mismatch)
+                .unwrap();
+            assert!(ctx.history.source_topology_fences().is_empty());
+            replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 100).unwrap());
+            assert_eq!(
+                ctx.history
+                    .active_build(build_id)
+                    .unwrap()
+                    .source_topology_mismatch,
+                Some(mismatch.clone())
+            );
+            let ApiRequest::ReleaseWorker(release) = parse_request(&format!(
+                "POST /release-worker?worker=worker1&build_id={build_id}&local_wrapper_id={wrapper}&exit_code=1&worker_source_topology_mismatch={}",
+                urlencoding_encode(&serde_json::to_string(&mismatch).unwrap()),
+            )).unwrap() else { panic!("release expected"); };
+            let release = *release;
+            handle_release_worker(&ctx, release.clone()).await.unwrap();
+            assert_eq!(worker.used_slots(), 0);
+            assert!(ctx.history.active_builds().is_empty());
+            assert!(ctx.history.source_topology_fences().is_empty());
+            assert_eq!(
+                ctx.history
+                    .terminal_build(build_id, &wrapper)
+                    .unwrap()
+                    .exit_code,
+                1
+            );
+            replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 100).unwrap());
+            handle_release_worker(&ctx, release).await.unwrap();
+            assert!(ctx.history.source_topology_fences().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn source_topology_legacy_row_completes_without_poisoning_an_unbound_mapping() {
+        let _guard = test_guard!();
+        for has_endpoint in [false, true] {
+            let temporary = tempfile::tempdir().unwrap();
+            let path = temporary.path().join("history.jsonl");
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("worker1", 8)).await;
+            set_test_build_disk(&pool, "worker1", 100.0).await;
+            let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
+            let mut ctx = make_test_context(pool.clone());
+            replace_test_history(
+                &mut ctx,
+                BuildHistory::new(100).with_persistence(path.clone()),
+            );
+            let wrapper = format!("rchw-{}", Uuid::new_v4());
+            assert!(worker.reserve_slots(1).await);
+            // Pre-upgrade rows retain their wrapper but may also predate saved
+            // endpoint coordinates. Neither shape proves a requested topology.
+            let old = ctx
+                .history
+                .try_start_active_build_with_waiter(
+                    "legacy-project".into(),
+                    "worker1".into(),
+                    "cargo check".into(),
+                    std::process::id(),
+                    Some(wrapper.clone()),
+                    1,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    crate::disk_pressure::DiskHeadroomAdmission::default(),
+                    if has_endpoint {
+                        Some(worker.endpoint_snapshot().await)
+                    } else {
+                        None
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                serde_json::to_value(&old)
+                    .unwrap()
+                    .get("requested_source_topology")
+                    .is_none()
+            );
+            replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 100).unwrap());
+            let mismatch = rch_common::SourceTopologyMismatch {
+                topology: rch_common::SourceTopology {
+                    canonical_root: "/configured/projects".into(),
+                    alias_root: "/dp".into(),
+                },
+                detail: "conflicting alias base".into(),
+            };
+            let ApiRequest::ReleaseWorker(release) = parse_request(&format!(
+            "POST /release-worker?worker=worker1&build_id={}&local_wrapper_id={wrapper}&exit_code=1&worker_source_topology_mismatch={}",
+            old.id, urlencoding_encode(&serde_json::to_string(&mismatch).unwrap()),
+        )).unwrap() else { panic!("release expected"); };
+            let release = *release;
+            ctx.history
+                .record_source_topology_mismatch(old.id, "worker1", Some(&wrapper), &mismatch)
+                .unwrap();
+            replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 100).unwrap());
+            handle_release_worker(&ctx, release.clone()).await.unwrap();
+            assert_eq!(worker.used_slots(), 0);
+            assert!(ctx.history.active_builds().is_empty());
+            assert!(ctx.history.source_topology_fences().is_empty());
+            assert_eq!(
+                ctx.history
+                    .terminal_build(old.id, &wrapper)
+                    .unwrap()
+                    .exit_code,
+                1
+            );
+            replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 100).unwrap());
+            handle_release_worker(&ctx, release.clone()).await.unwrap();
+            assert!(ctx.history.source_topology_fences().is_empty());
+
+            // A new admission from a legacy client still receives the daemon's
+            // configured scope atomically; only pre-upgrade rows lack this proof.
+            Arc::make_mut(&mut ctx.worker_selector)
+                .set_default_source_topology(mismatch.topology.clone());
+            let ApiRequest::SelectWorker { request, .. } =
+                parse_request("GET /select-worker?project=legacy-client&cores=1").unwrap()
+            else {
+                panic!("selection expected");
+            };
+            assert!(request.source_topology.is_none());
+            let new_wrapper = format!("rchw-{}", Uuid::new_v4());
+            let selected = handle_select_worker_with_wrapper(
+                &ctx,
+                request,
+                false,
+                None,
+                Some(new_wrapper.clone()),
+            )
+            .await
+            .unwrap();
+            let new_id = selected.build_id.unwrap();
+            assert_eq!(
+                ctx.history
+                    .active_build(new_id)
+                    .unwrap()
+                    .requested_source_topology,
+                Some(mismatch.topology.clone())
+            );
+            let mut bound_release = release.clone();
+            bound_release.build_id = Some(new_id);
+            bound_release.local_wrapper_id = Some(new_wrapper);
+            handle_release_worker(&ctx, bound_release).await.unwrap();
+            handle_release_worker(&ctx, release).await.unwrap();
+            assert_eq!(ctx.history.source_topology_fences().len(), 1);
+            assert_eq!(ctx.history.source_topology_fences()[0].build_id, new_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn source_topology_refusal_requires_an_owned_preexecution_endpoint() {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
+        let mismatch = rch_common::SourceTopologyMismatch {
+            topology: rch_common::SourceTopology {
+                canonical_root: "/projects".into(),
+                alias_root: "/dp".into(),
+            },
+            detail: "conflicting alias base".into(),
+        };
+        let build = ctx
+            .history
+            .try_start_active_build_with_waiter(
+                "test".into(),
+                "worker1".into(),
+                "cargo check".into(),
+                12345,
+                Some("owner".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                crate::disk_pressure::DiskHeadroomAdmission::default(),
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        ctx.history
+            .record_build_heartbeat(BuildHeartbeatRequest {
+                build_id: build.id,
+                worker_id: WorkerId::new("worker1"),
+                local_wrapper_id: Some("owner".into()),
+                hook_pid: None,
+                remote_pgid_file: None,
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: None,
+                progress_percent: None,
+            })
+            .expect("owned execution heartbeat accepted");
+        assert!(
+            ctx.history
+                .record_source_topology_mismatch(build.id, "worker1", Some("owner"), &mismatch)
+                .is_err()
+        );
+        assert!(ctx.history.source_topology_fences().is_empty());
+        assert!(ctx.history.active_build(build.id).is_some());
+    }
+
+    #[tokio::test]
+    async fn source_topology_scoped_probe_is_visible_without_global_worker_quarantine() {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("layout-worker", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let worker = pool.get(&WorkerId::new("layout-worker")).await.unwrap();
+        worker
+            .set_capabilities(WorkerCapabilities {
+                projects_root_ok: Some(false),
+                projects_root_topology: Some(rch_common::SourceTopology {
+                    canonical_root: "/projects".into(),
+                    alias_root: "/dp".into(),
+                }),
+                projects_root_issue: Some("alias_wrong_target:/other".into()),
+                ..Default::default()
+            })
+            .await;
+        let status = handle_status(&ctx).await.unwrap();
+        let reported = status
+            .workers
+            .iter()
+            .find(|worker| worker.id == "layout-worker")
+            .unwrap();
+        assert_eq!(reported.status, "healthy");
+        assert_eq!(reported.source_topology_mismatches.len(), 1);
+        assert!(
+            reported.source_topology_mismatches[0]
+                .detail
+                .starts_with("worker capability probe")
+        );
+        assert!(ctx.history.source_topology_fences().is_empty());
+        let capabilities = get_workers_capabilities(&ctx, false, None).await;
+        assert_eq!(
+            capabilities.workers[0].source_topology_mismatches,
+            reported.source_topology_mismatches
+        );
+    }
+
     fn disk_fault_release_request(build_id: u64) -> ReleaseRequest {
         ReleaseRequest {
+            worker_source_topology_mismatch: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             local_wrapper_id: Some("disk-owner".into()),
             worker_id: WorkerId::new("worker1"),
             slots: 2,
@@ -9545,7 +16875,10 @@ mod tests {
             let pool = WorkerPool::new();
             pool.add_worker(make_test_worker("worker1", 8)).await;
             let mut ctx = make_test_context(pool);
-            ctx.history = Arc::new(BuildHistory::new(10).with_persistence(history_path.clone()));
+            replace_test_history(
+                &mut ctx,
+                BuildHistory::new(10).with_persistence(history_path.clone()),
+            );
             ctx.bypass_store = Some(Arc::new(tokio::sync::Mutex::new(
                 BypassRecordStore::with_path(&store_path),
             )));
@@ -9576,6 +16909,9 @@ mod tests {
                     crate::history::BuildCompletion {
                         exit_code: 101,
                         duration_ms: Some(50),
+                        disk_peak_output_bytes: None,
+                        disk_peak_growth_bytes: None,
+                        disk_observation: None,
                         bytes_transferred: None,
                         timing: None,
                         cancellation: None,
@@ -9621,7 +16957,10 @@ mod tests {
             // replay must never release it on behalf of the terminal build.
             assert!(worker.reserve_slots(3).await);
             let mut restored = make_test_context(pool);
-            restored.history = Arc::new(BuildHistory::load_from_file(&history_path, 10).unwrap());
+            replace_test_history(
+                &mut restored,
+                BuildHistory::load_from_file(&history_path, 10).unwrap(),
+            );
             let store = Arc::new(tokio::sync::Mutex::new(BypassRecordStore::load(
                 &store_path,
             )));
@@ -9657,7 +16996,10 @@ mod tests {
             store.lock().await.remove("worker1").unwrap();
             worker.recover_to_canary().await.unwrap();
             worker.promote_from_canary().await.unwrap();
-            restored.history = Arc::new(BuildHistory::load_from_file(&history_path, 10).unwrap());
+            replace_test_history(
+                &mut restored,
+                BuildHistory::load_from_file(&history_path, 10).unwrap(),
+            );
             replay_pending_disk_faults(&restored).await.unwrap();
             handle_release_worker(&restored, duplicate).await.unwrap();
             assert!(!store.lock().await.contains("worker1"));
@@ -9679,7 +17021,10 @@ mod tests {
         let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
         assert!(worker.reserve_slots(5).await);
         let mut ctx = make_test_context(pool);
-        ctx.history = Arc::new(BuildHistory::new(10).with_persistence(history_path.clone()));
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(10).with_persistence(history_path.clone()),
+        );
         let store = Arc::new(tokio::sync::Mutex::new(BypassRecordStore::with_path(
             &store_path,
         )));
@@ -9750,8 +17095,10 @@ mod tests {
                 pool.add_worker(original.clone()).await;
                 let mut worker = pool.get(&original.id).await.unwrap();
                 let mut ctx = make_test_context(pool);
-                ctx.history =
-                    Arc::new(BuildHistory::new(100).with_persistence(history_path.clone()));
+                replace_test_history(
+                    &mut ctx,
+                    BuildHistory::new(100).with_persistence(history_path.clone()),
+                );
                 if durable_store {
                     ctx.bypass_store = Some(Arc::new(tokio::sync::Mutex::new(
                         BypassRecordStore::with_path(&store_path),
@@ -9797,6 +17144,9 @@ mod tests {
                             crate::history::BuildCompletion {
                                 exit_code: 101,
                                 duration_ms: None,
+                                disk_peak_output_bytes: None,
+                                disk_peak_growth_bytes: None,
+                                disk_observation: None,
                                 bytes_transferred: None,
                                 timing: None,
                                 cancellation: None,
@@ -9805,8 +17155,10 @@ mod tests {
                         )
                         .unwrap()
                         .unwrap();
-                    ctx.history =
-                        Arc::new(BuildHistory::load_from_file(&history_path, 100).unwrap());
+                    replace_test_history(
+                        &mut ctx,
+                        BuildHistory::load_from_file(&history_path, 100).unwrap(),
+                    );
                     ctx.pool = WorkerPool::new();
                     ctx.pool.add_worker(replacement).await;
                     worker = ctx.pool.get(&original.id).await.unwrap();
@@ -9857,7 +17209,10 @@ mod tests {
 
                 // An archived stale fault remains evidence when the old
                 // coordinates return in a later daemon; it never replays.
-                ctx.history = Arc::new(BuildHistory::load_from_file(&history_path, 100).unwrap());
+                replace_test_history(
+                    &mut ctx,
+                    BuildHistory::load_from_file(&history_path, 100).unwrap(),
+                );
                 ctx.pool = WorkerPool::new();
                 ctx.pool.add_worker(original.clone()).await;
                 worker = ctx.pool.get(&original.id).await.unwrap();
@@ -9893,10 +17248,14 @@ mod tests {
         let ctx = make_test_context(pool.clone());
 
         let request = ReleaseRequest {
+            worker_source_topology_mismatch: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 4,
             build_id: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             exit_code: None,
             duration_ms: None,
             bytes_transferred: None,
@@ -9912,6 +17271,204 @@ mod tests {
         assert!(result.is_err());
         // An unowned legacy request cannot free another build's reservation.
         assert_eq!(worker.available_slots().await, 4);
+    }
+
+    /// Select a build the way every client since v1.0.56 does: with a wrapper
+    /// identity and this test process as its hook process.
+    async fn select_wrapper_owned_build(ctx: &DaemonContext, worker_id: &str) -> (u64, String) {
+        let wrapper = format!("rchw-{}", Uuid::new_v4());
+        let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
+            job_mode: false,
+            project: "legacy-client-project".to_string(),
+            command: Some("cargo build".to_string()),
+            command_priority: CommandPriority::Normal,
+            estimated_cores: 4,
+            disk_headroom_gib: 0,
+            preferred_workers: vec![WorkerId::new(worker_id)],
+            toolchain: None,
+            required_runtime: RequiredRuntime::default(),
+            classification_duration_us: None,
+            required_tools: Vec::new(),
+            hook_pid: Some(crate::history::observable_test_process_id()),
+        };
+        let response =
+            handle_select_worker_with_wrapper(ctx, request, false, None, Some(wrapper.clone()))
+                .await
+                .unwrap();
+        assert_eq!(response.worker.unwrap().id.as_str(), worker_id);
+        (response.build_id.unwrap(), wrapper)
+    }
+
+    fn observe_test_execution(ctx: &DaemonContext, build_id: u64) {
+        let state = ctx.history.active_build(build_id).unwrap();
+        ctx.history
+            .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                build_id,
+                worker_id: WorkerId::new(state.worker_id),
+                hook_pid: None,
+                local_wrapper_id: state.local_wrapper_id,
+                remote_pgid_file: None,
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .expect("completed build fixture entered execution");
+    }
+
+    /// Serve one request over a real socket pair, so the daemon reads its peer
+    /// from the kernel exactly as it does in production.
+    async fn serve_socket_request(ctx: &DaemonContext, line: &str) -> (Result<()>, String) {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let peer_pid = server.peer_cred().unwrap().pid().unwrap();
+        assert_eq!(
+            u32::try_from(peer_pid).unwrap(),
+            crate::history::observable_test_process_id(),
+            "the socket peer and the procfs identity must name this test process"
+        );
+        let (shutdown_tx, _) = tokio::sync::mpsc::channel(1);
+        let connection = tokio::spawn(handle_connection(server, ctx.clone(), shutdown_tx));
+        client.write_all(line.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        (connection.await.unwrap(), response)
+    }
+
+    /// GH #119: v1.0.56-v2.0.x clients select with `local_wrapper_id` but
+    /// release without it. The build's own client process must still be able
+    /// to release it, over the real socket route and with the v2.0.x request
+    /// line byte for byte.
+    #[tokio::test]
+    async fn legacy_client_release_without_wrapper_frees_its_own_build() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("legacy", 8)).await;
+        set_test_build_disk(&pool, "legacy", 100.0).await;
+        let ctx = make_test_context(pool.clone());
+        let worker = pool.get(&WorkerId::new("legacy")).await.unwrap();
+        let (build_id, wrapper) = select_wrapper_owned_build(&ctx, "legacy").await;
+        assert_eq!(worker.used_slots(), 4);
+
+        let (result, response) = serve_socket_request(
+            &ctx,
+            &format!(
+                "POST /release-worker?worker=legacy&slots=4&build_id={build_id}&exit_code=0\n"
+            ),
+        )
+        .await;
+        result.unwrap();
+        assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+        assert_eq!(worker.used_slots(), 0);
+        assert!(ctx.history.active_build(build_id).is_none());
+        // The terminal receipt keeps the recorded owner: the same release
+        // presented by that owner is an acknowledged repeat.
+        assert!(
+            ctx.history
+                .complete_durable(
+                    build_id,
+                    "legacy",
+                    Some(&wrapper),
+                    crate::history::BuildCompletion {
+                        exit_code: 0,
+                        duration_ms: None,
+                        bytes_transferred: None,
+                        disk_peak_output_bytes: None,
+                        disk_peak_growth_bytes: None,
+                        disk_observation: None,
+                        timing: None,
+                        cancellation: None,
+                    },
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// GH #119: the legacy acceptance is no ownership bypass. A wrapper-less
+    /// release from any process but the build's client, one naming another
+    /// worker, and a current client's wrong wrapper (even from the owner
+    /// process) are all still refused, and the slots stay reserved.
+    #[tokio::test]
+    async fn release_without_wrapper_is_refused_unless_the_builds_own_client_sends_it() {
+        use rch_common::process_identity::ProcessStart;
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("legacy", 8)).await;
+        pool.add_worker(make_test_worker("other", 8)).await;
+        set_test_build_disk(&pool, "legacy", 100.0).await;
+        let ctx = make_test_context(pool.clone());
+        let worker = pool.get(&WorkerId::new("legacy")).await.unwrap();
+        let (build_id, wrapper) = select_wrapper_owned_build(&ctx, "legacy").await;
+        let owner = MaintenancePeer::capture(
+            i32::try_from(crate::history::observable_test_process_id()).ok(),
+        )
+        .unwrap();
+        let mut recycled = owner.clone();
+        recycled.identity.start = match recycled.identity.start {
+            ProcessStart::Linux { ticks } => ProcessStart::Linux { ticks: ticks + 1 },
+            ProcessStart::Darwin {
+                seconds,
+                microseconds,
+            } => ProcessStart::Darwin {
+                seconds: seconds + 1,
+                microseconds,
+            },
+        };
+        let mut other_pid = owner.clone();
+        other_pid.pid += 1;
+        let release = |worker_id: &str, local_wrapper_id: Option<&str>| ReleaseRequest {
+            worker_source_topology_mismatch: None,
+            local_wrapper_id: local_wrapper_id.map(str::to_owned),
+            worker_id: WorkerId::new(worker_id),
+            slots: 4,
+            build_id: Some(build_id),
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
+            exit_code: Some(0),
+            duration_ms: None,
+            bytes_transferred: None,
+            timing: None,
+            worker_fault: false,
+            worker_disk_full: false,
+            worker_live_checkout_refused: false,
+            worker_source_busy: false,
+            worker_disk_roots: Vec::new(),
+        };
+
+        for (case, request, peer) in [
+            ("no peer", release("legacy", None), None),
+            ("recycled PID", release("legacy", None), Some(&recycled)),
+            ("another process", release("legacy", None), Some(&other_pid)),
+            ("another worker", release("other", None), Some(&owner)),
+            (
+                "wrong wrapper from the owner",
+                release("legacy", Some("rchw-not-the-owner")),
+                Some(&owner),
+            ),
+        ] {
+            assert!(
+                handle_release_worker_from(&ctx, request, peer)
+                    .await
+                    .is_err(),
+                "{case}: release must be refused"
+            );
+            assert_eq!(worker.used_slots(), 4, "{case}: slots must stay reserved");
+            assert!(ctx.history.active_build(build_id).is_some(), "{case}");
+        }
+
+        // The current protocol is unchanged: the owner's wrapper releases it.
+        handle_release_worker_from(&ctx, release("legacy", Some(&wrapper)), Some(&recycled))
+            .await
+            .unwrap();
+        assert_eq!(worker.used_slots(), 0);
+        assert!(ctx.history.active_build(build_id).is_none());
     }
 
     #[tokio::test]
@@ -9944,13 +17501,18 @@ mod tests {
 
         // Reserve slots
         worker.reserve_slots(4).await;
+        observe_test_execution(&ctx, build_id);
 
         let request = ReleaseRequest {
+            worker_source_topology_mismatch: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 4,
             build_id: Some(build_id),
             exit_code: Some(0),
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             duration_ms: Some(5000),
             bytes_transferred: Some(1024 * 1024),
             timing: None,
@@ -9982,6 +17544,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn successful_preparation_releases_once_without_compiler_feedback() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
+        worker
+            .record_failure(Some("prior compiler failure".into()))
+            .await;
+        let wrapper = "source-only-owner";
+        let build = ctx
+            .history
+            .try_start_active_build_with_waiter(
+                "source-project".into(),
+                "worker1".into(),
+                "cargo build".into(),
+                12345,
+                Some(wrapper.into()),
+                2,
+                rch_common::BuildLocation::Remote,
+                None,
+                crate::disk_pressure::DiskHeadroomAdmission::default(),
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!build.remote_command_started());
+        assert!(worker.reserve_slots(2).await);
+        let mut events = ctx.events.subscribe();
+        let release = ReleaseRequest {
+            worker_source_topology_mismatch: None,
+            local_wrapper_id: Some(wrapper.into()),
+            worker_id: WorkerId::new("worker1"),
+            slots: 2,
+            build_id: Some(build.id),
+            exit_code: Some(0),
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
+            duration_ms: None,
+            bytes_transferred: Some(1024),
+            timing: None,
+            worker_fault: false,
+            worker_disk_full: false,
+            worker_live_checkout_refused: false,
+            worker_source_busy: false,
+            worker_disk_roots: Vec::new(),
+        };
+        let mut forged = release.clone();
+        forged.local_wrapper_id = Some("different-owner".into());
+        assert!(handle_release_worker(&ctx, forged).await.is_err());
+        assert_eq!(worker.used_slots(), 2);
+        assert!(ctx.history.active_build(build.id).is_some());
+
+        handle_release_worker(&ctx, release.clone()).await.unwrap();
+        assert_eq!(worker.used_slots(), 0);
+        assert!(ctx.history.active_build(build.id).is_none());
+        assert_eq!(
+            ctx.history
+                .terminal_build(build.id, wrapper)
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert!(ctx.history.recent(10).is_empty());
+        assert_eq!(worker.circuit_stats().await.recent_results(), &[false]);
+        assert_eq!(
+            ctx.worker_selector
+                .get_fallback_worker("source-project")
+                .await,
+            None
+        );
+        assert_eq!(
+            ctx.worker_selector
+                .get_pinned_worker("source-project")
+                .await,
+            None
+        );
+        assert_eq!(
+            ctx.worker_selector
+                .cache_warmth(
+                    "worker1",
+                    "source-project",
+                    crate::selection::CacheUse::Build
+                )
+                .await,
+            0.0
+        );
+        let event: serde_json::Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(event["event"], "build_preparation_completed");
+        assert_eq!(event["data"]["build_id"], build.id);
+
+        assert!(worker.reserve_slots(1).await);
+        handle_release_worker(&ctx, release).await.unwrap();
+        assert_eq!(
+            worker.used_slots(),
+            1,
+            "duplicate release cannot free a later reservation"
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "a duplicate produces no second terminal event"
+        );
+    }
+
+    #[tokio::test]
     async fn completed_build_feedback_is_bound_but_slot_release_survives_retarget_and_restart() {
         for change in ["unchanged", "retarget", "aba", "restart", "legacy"] {
             let directory = tempfile::tempdir().unwrap();
@@ -9989,9 +17657,13 @@ mod tests {
             let original = make_test_worker("bound-completion", 8);
             let pool = WorkerPool::new();
             pool.add_worker(original.clone()).await;
+            set_test_build_disk(&pool, original.id.as_str(), 100.0).await;
             let mut worker = pool.get(&original.id).await.unwrap();
             let mut ctx = make_test_context(pool.clone());
-            ctx.history = Arc::new(BuildHistory::new(100).with_persistence(history_path.clone()));
+            replace_test_history(
+                &mut ctx,
+                BuildHistory::new(100).with_persistence(history_path.clone()),
+            );
             let other = ctx.history.start_active_build(
                 "other-build".into(),
                 original.id.to_string(),
@@ -10018,6 +17690,9 @@ mod tests {
                 let response = handle_select_worker(
                     &ctx,
                     SelectionRequest {
+                        source_topology: None,
+                        isolated_source: false,
+                        disk_observation_version: 0,
                         job_mode: false,
                         project: "finished-build".into(),
                         command: Some("cargo build".into()),
@@ -10051,6 +17726,7 @@ mod tests {
                 id
             };
             assert_eq!(worker.used_slots(), 3);
+            observe_test_execution(&ctx, build_id);
             if matches!(change, "retarget" | "aba") {
                 let mut replacement = original.clone();
                 replacement.host = "replacement.host".into();
@@ -10059,7 +17735,10 @@ mod tests {
                     pool.add_worker(original.clone()).await;
                 }
             } else if change == "restart" {
-                ctx.history = Arc::new(BuildHistory::load_from_file(&history_path, 100).unwrap());
+                replace_test_history(
+                    &mut ctx,
+                    BuildHistory::load_from_file(&history_path, 100).unwrap(),
+                );
                 ctx.pool = WorkerPool::new();
                 ctx.pool.add_worker(original.clone()).await;
                 worker = ctx.pool.get(&original.id).await.unwrap();
@@ -10071,8 +17750,12 @@ mod tests {
                 .record_failure(Some("current endpoint evidence".into()))
                 .await;
             let release = ReleaseRequest {
+                worker_source_topology_mismatch: None,
                 local_wrapper_id: None,
                 worker_id: original.id.clone(),
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
                 slots: 999,
                 build_id: Some(build_id),
                 exit_code: Some(0),
@@ -10137,9 +17820,13 @@ mod tests {
         assert!(worker.reserve_slots(4).await);
 
         let request = ReleaseRequest {
+            worker_source_topology_mismatch: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 0,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             build_id: Some(build_id),
             exit_code: Some(0),
             duration_ms: Some(5000),
@@ -10178,6 +17865,10 @@ mod tests {
         assert!(worker.reserve_slots(4).await);
 
         let release = || ReleaseRequest {
+            worker_source_topology_mismatch: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 4,
@@ -10227,7 +17918,11 @@ mod tests {
                 handle_release_worker(
                     &ctx,
                     ReleaseRequest {
+                        worker_source_topology_mismatch: None,
                         local_wrapper_id: None,
+                        disk_peak_output_bytes: None,
+                        disk_peak_growth_bytes: None,
+                        disk_observation: None,
                         worker_id: WorkerId::new("worker1"),
                         slots: 4,
                         build_id: Some(build_id),
@@ -10267,9 +17962,13 @@ mod tests {
         handle_release_worker(
             &ctx,
             ReleaseRequest {
+                worker_source_topology_mismatch: None,
                 local_wrapper_id: None,
                 worker_id: WorkerId::new("worker1"),
                 slots: 4,
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
                 build_id: Some(build_id),
                 exit_code: Some(1),
                 duration_ms: None,
@@ -10316,6 +18015,10 @@ mod tests {
             build.id
         };
         let release = |build_id| ReleaseRequest {
+            worker_source_topology_mismatch: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 2,
@@ -10433,11 +18136,15 @@ mod tests {
         worker.reserve_slots(4).await;
 
         let request = ReleaseRequest {
+            worker_source_topology_mismatch: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 4,
             build_id: Some(build_id),
             exit_code: Some(101),
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             duration_ms: Some(5000),
             bytes_transferred: Some(1024 * 1024),
             timing: None,
@@ -10467,6 +18174,176 @@ mod tests {
                 .await,
             None
         );
+    }
+
+    /// bd-ejd3e: rch_build_duration_seconds and rch_transfer_duration_seconds
+    /// were registered, but no release ever observed them.
+    #[tokio::test]
+    async fn test_release_observes_build_and_transfer_durations() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let build_id = ctx
+            .history
+            .start_active_build(
+                "duration-metrics-project".to_string(),
+                "worker1".to_string(),
+                "cargo build".to_string(),
+                12345,
+                2,
+                rch_common::BuildLocation::Remote,
+            )
+            .id;
+        assert!(
+            pool.get(&WorkerId::new("worker1"))
+                .await
+                .unwrap()
+                .reserve_slots(2)
+                .await
+        );
+        ctx.history
+            .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                build_id,
+                worker_id: WorkerId::new("worker1"),
+                hook_pid: None,
+                local_wrapper_id: None,
+                remote_pgid_file: None,
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .expect("heartbeat accepted");
+
+        let build = metrics::BUILD_DURATION.with_label_values(&["remote"]);
+        let upload = metrics::TRANSFER_DURATION.with_label_values(&["upload"]);
+        let download = metrics::TRANSFER_DURATION.with_label_values(&["download"]);
+        let before = [&build, &upload, &download]
+            .map(|histogram| (histogram.get_sample_count(), histogram.get_sample_sum()));
+
+        handle_release_worker(
+            &ctx,
+            ReleaseRequest {
+                worker_source_topology_mismatch: None,
+                local_wrapper_id: None,
+                worker_id: WorkerId::new("worker1"),
+                slots: 2,
+                build_id: Some(build_id),
+                exit_code: Some(0),
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
+                duration_ms: Some(42_000),
+                bytes_transferred: None,
+                timing: Some(rch_common::CommandTimingBreakdown {
+                    sync_up: Some(Duration::from_secs(3)),
+                    exec: Some(Duration::from_secs(36)),
+                    sync_down: Some(Duration::from_secs(2)),
+                    total: Some(Duration::from_secs(42)),
+                    ..Default::default()
+                }),
+                worker_fault: false,
+                worker_disk_full: false,
+                worker_live_checkout_refused: false,
+                worker_source_busy: false,
+                worker_disk_roots: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Other tests may observe the same process-global series concurrently,
+        // so require at least this release's sample, count and sum alike.
+        for ((histogram, seconds), (count, sum)) in
+            [(&build, 42.0), (&upload, 3.0), (&download, 2.0)]
+                .into_iter()
+                .zip(before)
+        {
+            assert!(histogram.get_sample_count() > count);
+            assert!(histogram.get_sample_sum() >= sum + seconds);
+        }
+    }
+
+    /// bd-ejd3e: rch_daemon_connections_active stayed 0 however many clients
+    /// held the socket open.
+    #[tokio::test]
+    async fn test_open_socket_connections_count_as_active() {
+        let _guard = test_guard!();
+        let ctx = make_test_context(WorkerPool::new());
+        let gauge = || metrics::DAEMON_CONNECTIONS_ACTIVE.get();
+
+        let mut clients = Vec::new();
+        let mut handlers = Vec::new();
+        for _ in 0..3 {
+            let (client, server) = UnixStream::pair().unwrap();
+            let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+            handlers.push(tokio::spawn(handle_connection(
+                server,
+                ctx.clone(),
+                shutdown_tx,
+            )));
+            clients.push(client);
+        }
+        // The handlers wait for a request line; each open connection counts.
+        // Other tests' connections only add to the process-global gauge.
+        let peak = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if gauge() >= 3.0 {
+                    return gauge();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("three open connections, gauge {}", gauge()));
+
+        drop(clients);
+        for handler in handlers {
+            handler.await.unwrap().unwrap();
+        }
+        // Closing them takes all three back out.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while gauge() > peak - 3.0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "closed connections still counted: {} > {}",
+                gauge(),
+                peak - 3.0
+            )
+        });
+    }
+
+    /// bd-ejd3e: the socket `/metrics` route reports uptime, not 0.
+    #[tokio::test]
+    async fn test_socket_metrics_reports_daemon_uptime() {
+        let _guard = test_guard!();
+        let _ = metrics::register_metrics();
+        let mut ctx = make_test_context(WorkerPool::new());
+        ctx.started_at = Instant::now() - Duration::from_secs(100);
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let handler = tokio::spawn(handle_connection(server, ctx, shutdown_tx));
+        client.write_all(b"GET /metrics\n").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        handler.await.unwrap().unwrap();
+
+        let uptime: f64 = response
+            .lines()
+            .find_map(|line| line.strip_prefix("rch_daemon_uptime_seconds "))
+            .expect("uptime sample")
+            .parse()
+            .unwrap();
+        assert!((100.0..106.0).contains(&uptime), "uptime {uptime}");
     }
 
     #[tokio::test]
@@ -10504,12 +18381,16 @@ mod tests {
                 exit_code: Some(exit),
                 duration_ms: Some(3100),
                 bytes_transferred: None,
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
                 timing: None,
                 worker_fault: false,
                 worker_disk_full: false,
                 worker_source_busy: false,
                 worker_live_checkout_refused: false,
                 worker_disk_roots: Vec::new(),
+                worker_source_topology_mismatch: None,
             };
             handle_release_worker(&ctx, request()).await.unwrap();
             assert_eq!(worker.available_slots().await, 6);
@@ -10684,6 +18565,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_preserves_effective_admin_disable_and_never_reenables() {
+        use rch_common::bypass_record::{AdminDisableRecord, AdminDisableStore};
+
+        let _guard = test_guard!();
+        for persistence_failure in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let parent = directory.path().join("state");
+            if persistence_failure {
+                std::fs::write(&parent, b"unrelated file").unwrap();
+            } else {
+                std::fs::create_dir(&parent).unwrap();
+            }
+            let path = parent.join("administrative.json");
+            let record = AdminDisableRecord {
+                worker_id: "worker1".into(),
+                reason: Some("operator review required".into()),
+                disabled_unix_ms: 1_000,
+                // An elapsed deadline authorizes the separate recovery owner;
+                // status itself must never consume or rewrite the decision.
+                expires_unix_ms: Some(2_000),
+            };
+            let mut store = AdminDisableStore::with_path(&path);
+            assert_eq!(store.upsert(record.clone()).is_err(), persistence_failure);
+            let store = Arc::new(tokio::sync::Mutex::new(store));
+            let pool = WorkerPool::new().with_admin_disable_store(Arc::clone(&store));
+            pool.add_worker(make_test_worker("worker1", 8)).await;
+            pool.add_worker(make_test_worker("worker2", 4)).await;
+            let mut ctx = make_test_context(pool);
+            ctx.admin_disable_store = Some(Arc::clone(&store));
+            ctx.pool
+                .get(&WorkerId::new("worker1"))
+                .await
+                .unwrap()
+                .open_circuit()
+                .await;
+
+            for _ in 0..2 {
+                let status = handle_status(&ctx).await.unwrap();
+                let disabled = status.workers.iter().find(|w| w.id == "worker1").unwrap();
+                assert_eq!(disabled.admin_disable.as_ref(), Some(&record));
+                assert_eq!(disabled.status, "disabled");
+                assert_eq!(disabled.recovery_in_secs, None);
+                assert!(
+                    status
+                        .workers
+                        .iter()
+                        .find(|w| w.id == "worker2")
+                        .unwrap()
+                        .admin_disable
+                        .is_none()
+                );
+                assert_eq!(status.daemon.workers_healthy, 1);
+                assert_eq!(status.daemon.slots_available, 4);
+                let issue = status
+                    .issues
+                    .iter()
+                    .find(|issue| {
+                        issue.worker_id.as_deref() == Some("worker1")
+                            && issue.summary.contains("administratively disabled")
+                    })
+                    .unwrap();
+                assert!(issue.summary.contains("operator review required"));
+                assert!(issue.summary.contains("stale"));
+                assert!(
+                    issue
+                        .remediation
+                        .as_ref()
+                        .unwrap()
+                        .contains("--verify-disabled")
+                );
+                assert_eq!(
+                    store.lock().await.effective_disable("worker1"),
+                    Some(record.clone())
+                );
+            }
+            if persistence_failure {
+                assert_eq!(std::fs::read(&parent).unwrap(), b"unrelated file");
+            } else {
+                assert_eq!(
+                    AdminDisableStore::try_load(&path).unwrap().get("worker1"),
+                    Some(&record)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_handle_status_slots_available_counts_only_assignable_capacity() {
         let _guard = test_guard!();
         let pool = WorkerPool::new();
@@ -10758,11 +18726,12 @@ mod tests {
             pool.add_worker(make_test_worker("w1", 8)).await;
             let worker = pool.get(&WorkerId::new("w1")).await.unwrap();
             if case == "disk_critical" {
-                // 45 GB of 926 GB (4.9%): below the 5% critical ratio, via the
-                // same policy path the capabilities probe takes.
+                // At the default 25 GiB cap and below the 5% ratio: still
+                // Critical via the same path the capabilities probe takes.
+                // The above-cap positive is covered alongside this test.
                 worker
                     .set_capabilities(WorkerCapabilities {
-                        disk_free_gb: Some(45.0),
+                        disk_free_gb: Some(25.0),
                         disk_total_gb: Some(926.0),
                         ..Default::default()
                     })
@@ -10816,6 +18785,164 @@ mod tests {
         }
     }
 
+    /// bd-lnbuz: removing a percentage-only exclusion must still require a
+    /// complete authorized byte budget at the actual API admission boundary.
+    #[tokio::test]
+    async fn default_large_disk_admission_preserves_budgets_and_recovers_capacity() {
+        use tower::ServiceExt;
+        let _guard = test_guard!();
+        let gib = rch_common::BuildDiskBudget::GIB;
+        for total in [774.0, 900.0] {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("large-disk", 8)).await;
+            let worker = pool.get(&WorkerId::new("large-disk")).await.unwrap();
+            let capabilities = |free| WorkerCapabilities {
+                projects_root_ok: Some(true),
+                disk_free_gb: Some(free),
+                disk_total_gb: Some(total),
+                build_disk_free_gb: Some(free),
+                build_disk_total_gb: Some(total),
+                ..Default::default()
+            };
+            worker.set_capabilities(capabilities(30.0)).await;
+            let mut ctx = make_test_context(pool);
+            ctx.worker_selector = Arc::new(crate::daemon_worker_selector(
+                &rch_common::RchConfig::default(),
+                Arc::clone(&ctx.history),
+                None,
+            ));
+
+            let status = handle_status(&ctx).await.unwrap();
+            assert_eq!(status.daemon.slots_available, 2);
+            assert_eq!(status.workers[0].pressure_state, "warning");
+            assert!(
+                status.workers[0]
+                    .pressure_policy_rule
+                    .contains("selection.disk_critical_ratio_cap_gb=25")
+            );
+            assert!(handle_ready(&ctx).await.workers_available);
+            let http_ready = crate::http_api::create_router(crate::http_api::HttpState {
+                pool: ctx.pool.clone(),
+                version: "test",
+                started_at: Instant::now(),
+                pid: 1,
+            })
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/ready")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(http_ready.status(), axum::http::StatusCode::OK);
+
+            let ApiRequest::SelectWorker { mut request, .. } = parse_request(
+                "GET /select-worker/disk-budget?project=first&command=cargo%20check&cores=1&disk_headroom_gib=21&runtime=none",
+            ).unwrap() else { panic!("expected selection") };
+            // 21 GiB plus the protected 10 GiB floor cannot fit in 30 GiB.
+            let preview = handle_select_worker_dry_run(&ctx, &request).await;
+            assert!(preview.worker.is_none());
+            let refused = handle_select_worker_with_wrapper(
+                &ctx,
+                request.clone(),
+                false,
+                None,
+                Some("rchw-too-large".into()),
+            )
+            .await
+            .unwrap();
+            assert!(refused.worker.is_none());
+            assert!(refused.reason.to_string().contains("disk_headroom"));
+            assert!(ctx.history.active_builds().is_empty());
+            assert_eq!(worker.used_slots(), 0);
+
+            // At the exact budget boundary, return the authorization that is
+            // reserved in history and enforced by the worker disk watchdog.
+            request.disk_headroom_gib = 20;
+            let admitted = handle_select_worker_with_wrapper(
+                &ctx,
+                request.clone(),
+                false,
+                None,
+                Some("rchw-large-disk-owner".into()),
+            )
+            .await
+            .unwrap();
+            let budget = admitted.worker.unwrap().disk_budget.unwrap();
+            assert_eq!(budget.max_growth_bytes, 20 * gib);
+            assert_eq!(budget.min_free_bytes, 10 * gib);
+            assert!(budget.warm_policy.is_none());
+            let build_id = admitted.build_id.unwrap();
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("large-disk"), 20);
+            assert_eq!(worker.used_slots(), 1);
+            assert_eq!(worker.available_slots().await, 1);
+
+            request.project = "second".into();
+            request.disk_headroom_gib = 4;
+            let blocked = handle_select_worker_with_wrapper(
+                &ctx,
+                request.clone(),
+                false,
+                None,
+                Some("rchw-second-owner".into()),
+            )
+            .await
+            .unwrap();
+            assert!(
+                blocked.worker.is_none(),
+                "a spare CPU slot cannot spend reserved bytes"
+            );
+            assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
+            assert!(
+                blocked
+                    .diagnostics
+                    .as_ref()
+                    .unwrap()
+                    .workers
+                    .iter()
+                    .any(|entry| entry.worker_id.as_str() == "large-disk"
+                        && entry
+                            .reason_codes
+                            .iter()
+                            .any(|reason| reason == "disk_headroom_reserved"))
+            );
+            assert_eq!(ctx.history.active_builds().len(), 1);
+            assert_eq!(worker.used_slots(), 1);
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("large-disk"), 20);
+
+            // Actual exhaustion still closes readiness and retains ownership.
+            worker.set_capabilities(capabilities(8.0)).await;
+            assert_eq!(handle_status(&ctx).await.unwrap().daemon.slots_available, 0);
+            assert!(!handle_ready(&ctx).await.workers_available);
+            assert_eq!(
+                worker.pressure_assessment().await.state,
+                PressureState::Critical
+            );
+            assert_eq!(worker.used_slots(), 1);
+            let ApiRequest::ReleaseWorker(release) = parse_request(&format!(
+                "POST /release-worker?worker=large-disk&build_id={build_id}&local_wrapper_id=rchw-large-disk-owner&exit_code=0",
+            )).unwrap() else { panic!("expected release") };
+            handle_release_worker(&ctx, *release).await.unwrap();
+            assert_eq!(worker.used_slots(), 0);
+
+            // Only a new post-completion observation can fund another build.
+            worker.set_capabilities(capabilities(30.0)).await;
+            assert_eq!(handle_status(&ctx).await.unwrap().daemon.slots_available, 2);
+            let recovered = handle_select_worker_with_wrapper(
+                &ctx,
+                request,
+                false,
+                None,
+                Some("rchw-recovered-owner".into()),
+            )
+            .await
+            .unwrap();
+            assert!(recovered.worker.is_some(), "{}", recovered.reason);
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("large-disk"), 4);
+        }
+    }
+
     #[tokio::test]
     async fn test_disk_slots_status_preserves_usage_after_derating() {
         let _guard = test_guard!();
@@ -10854,6 +18981,9 @@ mod tests {
             .await;
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "disk-capacity".to_string(),
             command: None,
@@ -10870,7 +19000,9 @@ mod tests {
         let response = handle_select_worker(&ctx, request, false, None)
             .await
             .unwrap();
-        assert_eq!(response.worker.unwrap().slots_available, 0);
+        let selected = response.worker.unwrap();
+        assert_eq!(selected.slots_available, 0);
+        assert_eq!(selected.reserved_slots, Some(3));
         assert_eq!(worker.used_slots(), 3);
         let build_id = response.build_id.unwrap();
         assert_eq!(ctx.history.active_build(build_id).unwrap().slots, 3);
@@ -10884,8 +19016,12 @@ mod tests {
         handle_release_worker(
             &ctx,
             ReleaseRequest {
+                worker_source_topology_mismatch: None,
                 local_wrapper_id: None,
                 worker_id: WorkerId::new("disk-worker"),
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
                 slots: 4,
                 build_id: Some(build_id),
                 exit_code: Some(0),
@@ -10925,6 +19061,9 @@ mod tests {
         assert!(worker.reserve_slots(1).await);
         let ctx = make_test_context(pool);
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "degraded-busy".to_string(),
             command: None,
@@ -10946,6 +19085,7 @@ mod tests {
             "degraded worker with free slots must be admitted: {}",
             response.reason
         );
+        assert_eq!(response.worker.unwrap().reserved_slots, Some(2));
         assert_eq!(worker.used_slots(), 3);
         let build_id = response.build_id.unwrap();
         assert_eq!(ctx.history.active_build(build_id).unwrap().slots, 2);
@@ -10976,6 +19116,7 @@ mod tests {
                 memory_pressure: Some(44.0),
                 telemetry_age_secs: Some(8),
                 telemetry_fresh: true,
+                telemetry_received_at_unix_ms: None,
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
@@ -11026,6 +19167,7 @@ mod tests {
                 memory_pressure: Some(82.0),
                 telemetry_age_secs: Some(7),
                 telemetry_fresh: true,
+                telemetry_received_at_unix_ms: None,
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
@@ -11701,6 +19843,8 @@ mod tests {
         .expect("issue expected");
         assert_eq!(circuit.severity, "error");
         assert!(circuit.summary.contains("Circuit open"));
+        // Worker-scoped, so `rch check` rates it degraded rather than not ready.
+        assert_eq!(circuit.worker_id.as_deref(), Some("w1"));
 
         let critical = worker_issue(
             "w2",
@@ -11713,6 +19857,7 @@ mod tests {
         .expect("issue expected");
         assert_eq!(critical.severity, "error");
         assert!(critical.summary.contains("critical pressure state"));
+        assert_eq!(critical.worker_id.as_deref(), Some("w2"));
 
         let unreachable = worker_issue(
             "w3",

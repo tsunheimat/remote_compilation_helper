@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonFullStatusResponse {
     pub daemon: DaemonInfoFromApi,
+    /// Authoritative admission state, including fencing and recovery evidence.
+    #[serde(default)]
+    pub admission: Option<rch_common::RestartAdmissionResponse>,
     pub workers: Vec<WorkerStatusFromApi>,
     pub active_builds: Vec<ActiveBuildFromApi>,
     #[serde(default)]
@@ -62,6 +65,10 @@ pub struct WorkerStatusFromApi {
     pub total_slots: u32,
     pub speed_score: f64,
     pub last_error: Option<String>,
+    /// Confirmed exclusions for particular source-root mappings. Other
+    /// topologies can still use this worker's healthy capacity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_topology_mismatches: Vec<rch_common::SourceTopologyMismatch>,
     /// Consecutive failure count.
     #[serde(default)]
     pub consecutive_failures: u32,
@@ -115,6 +122,9 @@ pub struct WorkerStatusFromApi {
     /// on the transient-eligibility axis (bd-session-history-remediation-ocv9i.1.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass: Option<BypassRecord>,
+    /// Persistent administrative intent, independent of observed connectivity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_disable: Option<rch_common::bypass_record::AdminDisableRecord>,
 }
 
 /// Worker capabilities information from API.
@@ -124,6 +134,8 @@ pub struct WorkerCapabilitiesFromApi {
     pub host: String,
     pub user: String,
     pub capabilities: WorkerCapabilities,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_topology_mismatches: Vec<rch_common::SourceTopologyMismatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh: Option<WorkerCapabilitiesRefreshFromApi>,
 }
@@ -230,6 +242,10 @@ pub struct IssueFromApi {
     pub severity: String,
     pub summary: String,
     pub remediation: Option<String>,
+    /// Set when the issue concerns one worker rather than the daemon. Older
+    /// daemons omit it, so `serde(default)` keeps them parsing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
 }
 
 /// Alert information from API.
@@ -353,12 +369,20 @@ pub enum SystemPosture {
     Degraded,
     /// No workers are configured, healthy, or admissible for remote work.
     LocalOnly,
+    /// Daemon admission is closed, regardless of available worker capacity.
+    AdmissionClosed,
 }
 
 impl SystemPosture {
     /// Compute posture from daemon status response.
     pub fn from_status(status: &DaemonFullStatusResponse) -> Self {
-        if status.daemon.workers_total == 0
+        if status
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.admission_closed)
+        {
+            Self::AdmissionClosed
+        } else if status.daemon.workers_total == 0
             || status.daemon.workers_healthy == 0
             || (!status.workers.is_empty() && remote_admissible_worker_count(&status.workers) == 0)
         {
@@ -378,6 +402,7 @@ impl SystemPosture {
             Self::RemoteReady => "remote-ready",
             Self::Degraded => "degraded",
             Self::LocalOnly => "local-only",
+            Self::AdmissionClosed => "admission-closed",
         }
     }
 
@@ -388,14 +413,125 @@ impl SystemPosture {
                 "Some workers unavailable or pressure-blocked, partial remote capability"
             }
             Self::LocalOnly => "No admissible remote workers available; builds cannot run remotely",
+            Self::AdmissionClosed => {
+                "Daemon admission is closed; new remote builds are waiting or refused"
+            }
         }
+    }
+}
+
+/// Explain the daemon's actual admission blocker without assuming that every
+/// closed barrier is a restart. Shared by status, doctor, and recovery output.
+pub(crate) fn admission_diagnostic_lines(
+    admission: &rch_common::RestartAdmissionResponse,
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Admission: {}; daemon incarnation {}",
+        if admission.admission_closed {
+            "CLOSED"
+        } else {
+            "open"
+        },
+        admission.daemon_incarnation
+    )];
+    if let Some(owner) = &admission.maintenance_owner {
+        lines.push(format!(
+            "Maintenance: {} (PID {}, owner {}, generation {}, token {})",
+            owner.purpose, owner.pid, owner.owner_presence, owner.generation, owner.token
+        ));
+        if !admission.shutdown_committed {
+            lines.push(format!(
+                "Recovery deadline: {} Unix ms ({} ms remaining; bounded by the daemon's monotonic clock)",
+                owner.deadline_unix_ms, owner.remaining_ms
+            ));
+            lines.push("Recovery: rch daemon admission recover (only an absent or expired owner can be recovered)".into());
+        }
+        lines.push(format!("Process identity: {:?}", owner.process_identity));
+    }
+    if admission.ownership_failed {
+        lines.push(format!(
+            "Durable ownership failure: {}",
+            admission
+                .ownership_error
+                .as_deref()
+                .unwrap_or("daemon did not provide the storage error")
+        ));
+        lines.push("Repair the reported ownership storage error and inspect `rch daemon logs`. This fault is latched until daemon process restart; maintenance recovery and `rch daemon restart --force` cannot clear it.".into());
+        lines.push("The daemon requests automatic shutdown for a latched ownership fault. Verify its exit and open admission on a replacement; if no replacement starts, use the matching supervisor, or `rch daemon start` after the original process has exited. See the daemon-restart runbook's supervisor recovery procedure.".into());
+    }
+    if admission.shutdown_committed {
+        lines.push("Shutdown is committed; expiry and maintenance recovery cannot reopen admission. Wait for daemon exit/restart and verify admission on the new daemon incarnation.".into());
+    }
+    if !admission.active_build_ids.is_empty() || !admission.queued_build_ids.is_empty() {
+        lines.push(format!(
+            "Daemon workload: {} active builds, {} queued builds; inspect `rch queue`.",
+            admission.active_build_ids.len(),
+            admission.queued_build_ids.len()
+        ));
+    }
+    // The inexpensive snapshot nested in /status does not scan durable leases.
+    // An empty lease list therefore cannot establish that there are none.
+    if !admission.client_lease_ids.is_empty() {
+        lines.push(format!(
+            "Durable restart blockers: {} client leases reported; inspect `rch jobs`.",
+            admission.client_lease_ids.len()
+        ));
+    }
+    if let Some(error) = &admission.client_lease_scan_error {
+        lines.push(format!(
+            "Restart readiness unknown: durable client leases could not be inspected: {error}"
+        ));
+    }
+    if let Some(recovery) = &admission.last_recovery {
+        lines.push(format!(
+            "Last recovery: {} (PID {}, token {}, at {} Unix ms)",
+            recovery.reason, recovery.pid, recovery.token, recovery.recovered_unix_ms
+        ));
+    }
+    if let Some(message) = &admission.message {
+        lines.push(message.clone());
+    }
+    lines
+}
+
+#[cfg(test)]
+pub(crate) fn admission_test_snapshot(closed: bool) -> rch_common::RestartAdmissionResponse {
+    rch_common::RestartAdmissionResponse {
+        success: true,
+        status: if closed {
+            "maintenance_active"
+        } else {
+            "admission_open"
+        }
+        .into(),
+        daemon_incarnation: "e97bc294-4bc6-4c5c-a5e6-8c486398ec98".into(),
+        admission_closed: closed,
+        maintenance_closed: closed,
+        maintenance_owner: closed.then(|| rch_common::MaintenanceOwner {
+            token: "1d8233f0-9cad-40da-85f8-47c6c4cc3d22".into(),
+            pid: 4242,
+            process_identity: rch_common::process_identity::ProcessIdentity {
+                boot_id: "d942b936-8764-4926-ab0d-ee11d56e6d71".into(),
+                start: rch_common::process_identity::ProcessStart::Linux { ticks: 12345 },
+            },
+            purpose: "restart".into(),
+            generation: 3,
+            acquired_unix_ms: 10_000,
+            deadline_unix_ms: 40_000,
+            remaining_ms: 20_000,
+            owner_presence: "live".into(),
+        }),
+        restart_permitted: !closed,
+        ..Default::default()
     }
 }
 
 /// Whether a worker can currently accept remote work according to status-level
 /// signals that mirror the daemon's hard admission blockers.
 pub fn worker_has_remote_admission_capacity(worker: &WorkerStatusFromApi) -> bool {
-    worker.status == "healthy" && worker.pressure_state.as_deref() != Some("critical")
+    worker.admin_disable.is_none()
+        && worker.status == "healthy"
+        && worker.pressure_state.as_deref() != Some("critical")
 }
 
 /// Count workers that should be eligible for remote admission from the status surface.
@@ -430,11 +566,76 @@ pub struct RemediationHint {
     pub worker_id: Option<String>,
 }
 
-/// Generate remediation hints for workers with non-healthy states.
+/// Describe a mapping-specific exclusion without changing global worker health.
+pub fn source_topology_remediation(
+    worker_id: &str,
+    mismatch: &rch_common::SourceTopologyMismatch,
+) -> RemediationHint {
+    RemediationHint {
+        reason_code: "source_topology_incompatible".into(),
+        severity: "warning".into(),
+        message: format!(
+            "Worker {} is excluded for source topology (canonical {:?}, alias {:?}): {}",
+            worker_id.escape_debug(),
+            mismatch.topology.canonical_root,
+            mismatch.topology.alias_root,
+            mismatch.detail.escape_debug(),
+        ),
+        suggested_action: "Choose a compatible worker, or safely correct the reported mapping and run `rch workers capabilities --refresh`; existing aliases and source directories must be preserved".into(),
+        worker_id: Some(worker_id.to_owned()),
+    }
+}
+
+/// Generate remediation hints for worker health and mapping-specific exclusions.
 pub fn generate_worker_remediations(workers: &[WorkerStatusFromApi]) -> Vec<RemediationHint> {
+    let now_unix_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    generate_worker_remediations_at(workers, now_unix_ms)
+}
+
+fn generate_worker_remediations_at(
+    workers: &[WorkerStatusFromApi],
+    now_unix_ms: u64,
+) -> Vec<RemediationHint> {
     let mut hints = Vec::new();
 
     for w in workers {
+        if w.status == "disabled" || w.admin_disable.is_some() {
+            let stale = w
+                .admin_disable
+                .as_ref()
+                .is_some_and(|record| record.is_stale(now_unix_ms));
+            let detail = w.admin_disable.as_ref().map_or_else(
+                || {
+                    "disable age and reason unavailable; inspect the daemon's administrative state"
+                        .to_string()
+                },
+                |record| record.describe(now_unix_ms),
+            );
+            hints.push(RemediationHint {
+                reason_code: if stale {
+                    "admin_disable_stale"
+                } else {
+                    "admin_disabled"
+                }
+                .into(),
+                severity: "warning".into(),
+                message: format!("Worker {} is administratively disabled: {detail}", w.id),
+                suggested_action: format!(
+                    "Review the recorded reason; rch workers probe {} --verify-disabled <connectivity|cpu-v3|disk> checks a selected condition without enabling the worker",
+                    w.id
+                ),
+                worker_id: Some(w.id.clone()),
+            });
+            // Administrative disables stop telemetry polling. Stale pressure
+            // and circuit history cannot be repaired by waiting or restarting
+            // the daemon and must not obscure the operator's actual decision.
+            continue;
+        }
+        hints.extend(
+            w.source_topology_mismatches
+                .iter()
+                .map(|mismatch| source_topology_remediation(&w.id, mismatch)),
+        );
         // Circuit breaker issues
         match w.circuit_state.as_str() {
             "open" => {
@@ -450,7 +651,7 @@ pub fn generate_worker_remediations(workers: &[WorkerStatusFromApi]) -> Vec<Reme
                     reason_code: "circuit_open".into(),
                     severity: "critical".into(),
                     message: msg,
-                    suggested_action: format!("rch workers probe {} --force", w.id),
+                    suggested_action: format!("rch workers probe {}", w.id),
                     worker_id: Some(w.id.clone()),
                 });
             }
@@ -1253,6 +1454,7 @@ mod tests {
         assert_eq!(worker.total_slots, 16);
         assert_eq!(worker.speed_score, 85.5);
         assert!(worker.last_error.is_none());
+        assert!(worker.admin_disable.is_none());
     }
 
     #[test]
@@ -1385,6 +1587,8 @@ mod tests {
             issue.remediation,
             Some("Check network connection".to_string())
         );
+        // Daemons older than the worker_id field still parse.
+        assert_eq!(issue.worker_id, None);
     }
 
     #[test]
@@ -1515,6 +1719,7 @@ mod tests {
         workers_healthy: usize,
     ) -> DaemonFullStatusResponse {
         DaemonFullStatusResponse {
+            admission: None,
             daemon: DaemonInfoFromApi {
                 pid: 1,
                 uptime_secs: 100,
@@ -1557,6 +1762,89 @@ mod tests {
     }
 
     #[test]
+    fn admission_closure_overrides_a_healthy_fleet_and_survives_json() {
+        let mut status = make_daemon_status(2, 2);
+        let mut admission = admission_test_snapshot(true);
+        admission.maintenance_owner.as_mut().unwrap().owner_presence = "unknown".into();
+        status.admission = Some(admission);
+        assert_eq!(
+            SystemPosture::from_status(&status),
+            SystemPosture::AdmissionClosed
+        );
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["admission"]["admission_closed"], true);
+        assert_eq!(
+            json["admission"]["maintenance_owner"]["owner_presence"],
+            "unknown"
+        );
+        assert_eq!(
+            json["admission"]["maintenance_owner"]["deadline_unix_ms"],
+            40_000
+        );
+        let parsed: DaemonFullStatusResponse = serde_json::from_value(json).unwrap();
+        let lines = admission_diagnostic_lines(parsed.admission.as_ref().unwrap()).join("\n");
+        assert!(lines.contains("owner unknown"));
+        assert!(lines.contains("generation 3"));
+        assert!(lines.contains("20000 ms remaining"));
+        assert!(lines.contains("rch daemon admission recover"));
+
+        let mut committed = admission_test_snapshot(true);
+        committed.shutdown_committed = true;
+        committed.maintenance_owner.as_mut().unwrap().remaining_ms = 0;
+        let lines = admission_diagnostic_lines(&committed).join("\n");
+        assert!(lines.contains("Shutdown is committed"));
+        assert!(lines.contains("new daemon incarnation"));
+        assert!(!lines.contains("Recovery deadline:"));
+        assert!(!lines.contains("rch daemon admission recover"));
+
+        let mut fault = admission_test_snapshot(false);
+        fault.admission_closed = true;
+        fault.ownership_failed = true;
+        fault.ownership_error = Some("No space left on device while persisting ownership".into());
+        status.admission = Some(fault);
+        assert_eq!(
+            SystemPosture::from_status(&status),
+            SystemPosture::AdmissionClosed
+        );
+        let lines = admission_diagnostic_lines(status.admission.as_ref().unwrap()).join("\n");
+        assert!(lines.contains("No space left on device"));
+        assert!(lines.contains("latched until daemon process restart"));
+        assert!(lines.contains("matching supervisor"));
+        assert!(!lines.contains("Maintenance:"));
+        status.admission.as_mut().unwrap().client_lease_scan_error =
+            Some("lease directory unreadable".into());
+        let lines = admission_diagnostic_lines(status.admission.as_ref().unwrap()).join("\n");
+        assert!(lines.contains("Restart readiness unknown"));
+        assert!(lines.contains("lease directory unreadable"));
+    }
+
+    #[test]
+    fn admission_diagnostics_do_not_treat_unscanned_leases_as_zero_blockers() {
+        let mut admission = admission_test_snapshot(true);
+        admission.active_build_ids = vec![41];
+        admission.queued_build_ids = vec![42];
+        admission.restart_permitted = false;
+
+        let lines = admission_diagnostic_lines(&admission).join("\n");
+        assert!(lines.contains("1 active builds, 1 queued builds"));
+        assert!(lines.contains("rch queue"));
+        assert!(!lines.contains("client leases"));
+        assert!(!lines.contains("restart permitted"));
+
+        admission.client_lease_ids = vec!["lease-43".into()];
+        let lines = admission_diagnostic_lines(&admission).join("\n");
+        assert!(lines.contains("1 client leases reported"));
+        assert!(lines.contains("rch jobs"));
+
+        admission.client_lease_ids.clear();
+        admission.client_lease_scan_error = Some("lease directory unreadable".into());
+        let lines = admission_diagnostic_lines(&admission).join("\n");
+        assert!(lines.contains("Restart readiness unknown"));
+        assert!(lines.contains("lease directory unreadable"));
+        assert!(!lines.contains("0 durable"));
+    }
+
+    #[test]
     fn test_system_posture_degraded() {
         let _guard = test_guard!();
         let status = make_daemon_status(3, 1);
@@ -1589,10 +1877,12 @@ mod tests {
         assert_eq!(SystemPosture::RemoteReady.label(), "remote-ready");
         assert_eq!(SystemPosture::Degraded.label(), "degraded");
         assert_eq!(SystemPosture::LocalOnly.label(), "local-only");
+        assert_eq!(SystemPosture::AdmissionClosed.label(), "admission-closed");
 
         assert!(!SystemPosture::RemoteReady.description().is_empty());
         assert!(!SystemPosture::Degraded.description().is_empty());
         assert!(!SystemPosture::LocalOnly.description().is_empty());
+        assert!(!SystemPosture::AdmissionClosed.description().is_empty());
     }
 
     #[test]
@@ -1602,6 +1892,7 @@ mod tests {
             SystemPosture::RemoteReady,
             SystemPosture::Degraded,
             SystemPosture::LocalOnly,
+            SystemPosture::AdmissionClosed,
         ] {
             let json = serde_json::to_string(&posture).unwrap();
             let deserialized: SystemPosture = serde_json::from_str(&json).unwrap();
@@ -1613,6 +1904,7 @@ mod tests {
 
     fn make_worker(id: &str, status: &str, circuit: &str) -> WorkerStatusFromApi {
         WorkerStatusFromApi {
+            source_topology_mismatches: Vec::new(),
             id: id.to_string(),
             host: "10.0.0.1".to_string(),
             user: "ubuntu".to_string(),
@@ -1639,7 +1931,53 @@ mod tests {
             pressure_telemetry_age_secs: None,
             pressure_telemetry_fresh: None,
             bypass: None,
+            admin_disable: None,
         }
+    }
+
+    #[test]
+    fn admin_disable_remediation_keeps_intent_ahead_of_stale_health() {
+        use rch_common::bypass_record::{ADMIN_DISABLE_STALE_AFTER_SECS, AdminDisableRecord};
+
+        let mut worker = make_worker("held", "disabled", "open");
+        worker.pressure_state = Some("telemetry_gap".into());
+        worker.admin_disable = Some(AdminDisableRecord {
+            worker_id: worker.id.clone(),
+            reason: Some("CPU capability needs review".into()),
+            disabled_unix_ms: 1_000,
+            expires_unix_ms: None,
+        });
+        let stale_at = 1_000 + ADMIN_DISABLE_STALE_AFTER_SECS * 1_000;
+        for (now, code) in [
+            (stale_at - 1, "admin_disabled"),
+            (stale_at, "admin_disable_stale"),
+        ] {
+            let hints = generate_worker_remediations_at(std::slice::from_ref(&worker), now);
+            assert_eq!(hints.len(), 1);
+            assert_eq!(hints[0].reason_code, code);
+            assert!(hints[0].message.contains("CPU capability needs review"));
+            assert!(hints[0].suggested_action.contains("--verify-disabled"));
+            assert!(!hints[0].suggested_action.contains("restart"));
+        }
+        let encoded = serde_json::to_value(&worker).unwrap();
+        let decoded: WorkerStatusFromApi = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.admin_disable, worker.admin_disable);
+
+        // A retained disable wins even if an older lifecycle snapshot says
+        // healthy; status cannot count the worker as available capacity.
+        worker.status = "healthy".into();
+        assert!(!worker_has_remote_admission_capacity(&worker));
+        assert_eq!(remote_admissible_worker_count(&[worker]), 0);
+    }
+
+    #[test]
+    fn legacy_disabled_status_does_not_suggest_impossible_telemetry_recovery() {
+        let mut worker = make_worker("held", "disabled", "half_open");
+        worker.pressure_state = Some("telemetry_gap".into());
+        let hints = generate_worker_remediations_at(&[worker], 1_000);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].reason_code, "admin_disabled");
+        assert!(hints[0].message.contains("age and reason unavailable"));
     }
 
     #[test]
@@ -1688,7 +2026,8 @@ mod tests {
         assert_eq!(circuit_hints.len(), 1);
         assert_eq!(circuit_hints[0].severity, "critical");
         assert!(circuit_hints[0].message.contains("5 consecutive failures"));
-        assert!(circuit_hints[0].suggested_action.contains("probe"));
+        // `workers probe` takes no `--force` flag (#126).
+        assert_eq!(circuit_hints[0].suggested_action, "rch workers probe w1");
         assert_eq!(circuit_hints[0].worker_id.as_deref(), Some("w1"));
     }
 
@@ -1780,6 +2119,86 @@ mod tests {
         let w = make_worker("w7", "healthy", "closed");
         let hints = generate_worker_remediations(&[w]);
         assert!(hints.is_empty(), "healthy worker should produce no hints");
+    }
+
+    #[test]
+    fn source_topology_status_retains_mapping_and_action_without_global_disable() {
+        let mismatch = serde_json::json!({
+            "topology": {
+                "canonical_root": "/Users/dispatcher/projects",
+                "alias_root": "/dp"
+            },
+            "detail": "canonical resolves to /Users/dispatcher/projects; alias resolves to /data/projects"
+        });
+        let worker: WorkerStatusFromApi = serde_json::from_value(serde_json::json!({
+            "id": "different-layout",
+            "host": "worker.example",
+            "user": "builder",
+            "status": "healthy",
+            "circuit_state": "closed",
+            "used_slots": 0,
+            "total_slots": 8,
+            "speed_score": 1.0,
+            "last_error": null,
+            "source_topology_mismatches": [mismatch.clone()]
+        }))
+        .unwrap();
+        let json = serde_json::to_value(&worker).unwrap();
+        assert_eq!(json["source_topology_mismatches"][0], mismatch);
+        assert!(worker_has_remote_admission_capacity(&worker));
+        let hints = generate_worker_remediations(&[worker]);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].worker_id.as_deref(), Some("different-layout"));
+        assert_eq!(hints[0].reason_code, "source_topology_incompatible");
+        for path in ["/Users/dispatcher/projects", "/dp", "/data/projects"] {
+            assert!(hints[0].message.contains(path));
+        }
+        assert!(hints[0].message.contains("is excluded for source topology"));
+        assert!(
+            hints[0]
+                .suggested_action
+                .contains("Choose a compatible worker")
+        );
+        assert!(
+            hints[0]
+                .suggested_action
+                .contains("rch workers capabilities --refresh")
+        );
+        assert!(hints[0].suggested_action.contains("must be preserved"));
+    }
+
+    #[test]
+    fn source_topology_capabilities_roundtrip_and_older_response_default() {
+        let mut wire = serde_json::json!({
+            "id": "different-layout", "host": "worker.example", "user": "builder",
+            "capabilities": {}
+        });
+        let older: WorkerCapabilitiesFromApi = serde_json::from_value(wire.clone()).unwrap();
+        assert!(older.source_topology_mismatches.is_empty());
+        wire["source_topology_mismatches"] = serde_json::json!([{
+            "topology": {"canonical_root": "/Users/dispatcher/projects", "alias_root": "/dp"},
+            "detail": "conflicting physical directories"
+        }]);
+        let current: WorkerCapabilitiesFromApi = serde_json::from_value(wire.clone()).unwrap();
+        let rendered = serde_json::to_value(current).unwrap();
+        assert_eq!(
+            rendered["source_topology_mismatches"],
+            wire["source_topology_mismatches"]
+        );
+    }
+
+    #[test]
+    fn source_topology_remediation_escapes_terminal_controls() {
+        let mismatch = rch_common::SourceTopologyMismatch {
+            topology: rch_common::SourceTopology {
+                canonical_root: "/Users/dispatcher/projects".into(),
+                alias_root: "/dp".into(),
+            },
+            detail: "path diagnostic\n\u{1b}[31m".into(),
+        };
+        let hint = source_topology_remediation("worker\u{1b}[31m", &mismatch);
+        assert!(!hint.message.chars().any(char::is_control));
+        assert!(hint.message.contains("path diagnostic\\n"));
     }
 
     #[test]
@@ -2022,7 +2441,7 @@ mod tests {
     #[test]
     fn test_cli_status_schema_version_constant() {
         let _guard = test_guard!();
-        assert_eq!(STATUS_SCHEMA_VERSION, "1.0.0");
+        assert_eq!(STATUS_SCHEMA_VERSION, "1.1.0");
     }
 
     #[test]

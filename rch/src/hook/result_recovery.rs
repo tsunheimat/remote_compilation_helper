@@ -107,11 +107,25 @@ fn probe_command(root: &str, directory: &Path, token: &str) -> anyhow::Result<St
         Path::new(root).is_absolute() && !root.chars().any(char::is_control),
         "result probe requires an absolute Unix source root"
     );
+    anyhow::ensure!(
+        !token.is_empty() && token.len() <= 256 && !token.chars().any(char::is_control),
+        "invalid result receipt token"
+    );
+    // The worker owns the descriptor-relative traversal and revalidation.
+    // A missing/older binary retains ownership with a diagnostic; it never
+    // turns an unavailable observation into sticky absence evidence.
     Ok(format!(
-        "PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH\" exec rch-wkr probe-result-dir {} {} {}",
+        "( {locate}\n\
+         if ! rch_wkr_locate; then \
+         printf 'RCH_RESULT_DIRECTORY_UNAVAILABLE: rch-wkr is not installed on this worker\\n' >&2; exit 73; fi; \
+         if ! rch_result_version=$(\"$RCH_WKR\" result-directory probe) || \
+         [ \"$rch_result_version\" != 'rch-wkr result-directory v1' ]; then \
+         printf 'RCH_RESULT_DIRECTORY_UNAVAILABLE: deploy the matching rch-wkr with result-directory support\\n' >&2; exit 73; fi; \
+         exec \"$RCH_WKR\" result-directory {} {} {} )",
         shell_escape::escape(root.into()),
         shell_escape::escape(relative.into()),
         shell_escape::escape(token.into()),
+        locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
     ))
 }
 
@@ -133,8 +147,24 @@ fn parse_probe(output: &Output, token: &str) -> anyhow::Result<Presence> {
     }
 }
 
+fn granted_probe_command(
+    namespace: SourceAuthorityNamespace,
+    identity: &str,
+    root: &str,
+    directory: &Path,
+    token: &str,
+) -> anyhow::Result<String> {
+    let prefix = namespace.activity_prefix(identity, false)?;
+    let probe = probe_command(root, directory, token)?;
+    Ok(format!(
+        "{prefix} sh -c {}",
+        shell_escape::escape(probe.into())
+    ))
+}
+
 async fn probe_directory(
     worker: &WorkerConfig,
+    namespace: SourceAuthorityNamespace,
     source_identity: &str,
     root: &str,
     directory: &Path,
@@ -145,8 +175,7 @@ async fn probe_directory(
         return Ok(Presence::Present);
     }
     let token = format!("RCH_RESULT_DIRECTORY_V2:{}", uuid::Uuid::new_v4().simple());
-    let command = probe_command(root, directory, &token)?;
-    let command = crate::hook::ssh::wrap_remote_source_activity(&command, source_identity)?;
+    let command = granted_probe_command(namespace, source_identity, root, directory, &token)?;
     let output =
         crate::hook::ssh::run_offload_ssh_command(worker, &command, Duration::from_secs(20))
             .await?;
@@ -173,10 +202,16 @@ pub(super) async fn collect_result(
         .as_deref()
         .context("not a result-directory phase")?;
     let identity = session.recipe.identity.clone();
+    // Recovery has already located and reacquired this exact worker grant.
+    // The probe and the subsequent rsync must serialize on the same lock.
+    let namespace = session
+        .recipe
+        .source_authority_namespace
+        .context("result collection has no bound source authority namespace")?;
     settle_result_phase(
         session,
         index,
-        probe_directory(worker, &identity, &phase.remote, directory),
+        probe_directory(worker, namespace, &identity, &phase.remote, directory),
         async {
             pipeline
                 .retrieve_result_dir(worker, directory)
@@ -279,6 +314,7 @@ mod tests {
             priority: 100,
             tags: Vec::new(),
             tools: Vec::new(),
+            remote_base: None,
         };
         let writer = DurableLeaseWriter {
             path: directory.path().join("lease.json"),
@@ -324,6 +360,7 @@ mod tests {
             baseline: BTreeMap::new(),
             published: BTreeMap::new(),
             pending: None,
+            publication_journal: None,
             complete: false,
             missing_result: None,
         });
@@ -393,6 +430,175 @@ mod tests {
         assert_eq!(
             local_probe(&root_alias, "reports/missing").unwrap(),
             Presence::Absent
+        );
+    }
+
+    // Filesystem/type/replacement tests live with the descriptor probe in
+    // rch-wkr::result_probe. These exercise the transport and journal boundary.
+    fn worker_fixture(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn run_probe_command(root: &Path, binary: &Path) -> Output {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(
+                probe_command(
+                    root.to_str().unwrap(),
+                    Path::new("reports/export"),
+                    "test-receipt",
+                )
+                .unwrap(),
+            )
+            .env("RCH_WKR_BIN", binary)
+            .output()
+            .expect("run result-probe transport")
+    }
+
+    #[test]
+    fn result_probe_native_worker_returns_bound_observations() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("source with ' quotes");
+        std::fs::create_dir_all(root.join("reports")).unwrap();
+        std::fs::create_dir(root.join("reports/export")).unwrap();
+        std::fs::write(root.join("reports/file"), b"not a directory").unwrap();
+        std::os::unix::fs::symlink("export", root.join("reports/link")).unwrap();
+        for (relative, expected) in [
+            ("reports/export", Presence::Present),
+            ("reports/missing", Presence::Absent),
+            ("reports/file", Presence::NotDirectory),
+            ("reports/link", Presence::Symlink),
+        ] {
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &probe_command(root.to_str().unwrap(), Path::new(relative), "native-token")
+                        .unwrap(),
+                ])
+                .env(
+                    "RCH_WKR_BIN",
+                    crate::transfer::native_control_worker_for_test(),
+                )
+                .env("PATH", directory.path().join("no-tools"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                parse_probe(&output, "native-token").unwrap(),
+                expected,
+                "{relative}: {output:?}"
+            );
+            assert!(parse_probe(&output, "other-token").is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn result_probe_observes_only_under_the_recovered_source_grant() {
+        use sha2::{Digest as _, Sha256};
+
+        let source = tempfile::tempdir().unwrap();
+        let worker = crate::transfer::native_control_worker_for_test();
+        for (namespace, registry) in [
+            (
+                SourceAuthorityNamespace::Current,
+                "/var/tmp/rch-source-authority-locks/claims-v1",
+            ),
+            (
+                SourceAuthorityNamespace::Legacy,
+                "/tmp/rch-source-authority-locks/claims-v1",
+            ),
+        ] {
+            let private = tempfile::tempdir().unwrap();
+            let identity = "cab1";
+            let command = granted_probe_command(
+                namespace,
+                identity,
+                source.path().to_str().unwrap(),
+                Path::new("reports"),
+                "result-token",
+            )
+            .unwrap();
+            // Redirect only the selected registry and lock operands. Run the
+            // real flock and digest check without touching either host registry.
+            let lock = format!("{identity}.activity.lock");
+            let mut args = shell_words::split(&command).unwrap();
+            let registry_lock = format!("{registry}/{lock}");
+            let mut relocated = 0;
+            for word in &mut args {
+                if *word == registry {
+                    *word = private.path().display().to_string();
+                    relocated += 1;
+                } else if *word == registry_lock {
+                    *word = private.path().join(&lock).display().to_string();
+                    relocated += 1;
+                }
+            }
+            assert_eq!(relocated, 2, "wrong authority in {command}");
+            let run = || {
+                std::process::Command::new(&args[0])
+                    .args(&args[1..])
+                    .env("RCH_WKR_BIN", &worker)
+                    .output()
+                    .unwrap()
+            };
+            assert!(!run().status.success());
+            let roots = format!("{}\n", source.path().display());
+            let digest: String = Sha256::digest(roots.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let claim = private.path().join(format!("{identity}.{digest}.claim"));
+            std::fs::write(&claim, roots).unwrap();
+            assert_eq!(
+                parse_probe(&run(), "result-token").unwrap(),
+                Presence::Absent
+            );
+            std::fs::hard_link(&claim, claim.with_extension("cancelling")).unwrap();
+            assert!(!run().status.success());
+        }
+    }
+
+    #[test]
+    fn result_probe_transport_preserves_quoted_paths_and_bound_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("source : with ' quotes");
+        let binary = directory.path().join("worker with ' quotes");
+        worker_fixture(
+            &binary,
+            r#"#!/bin/sh
+set -eu
+[ "$1" = result-directory ] || exit 2
+if [ "$#" = 2 ] && [ "$2" = probe ]; then
+    printf 'rch-wkr result-directory v1\n'
+    exit 0
+fi
+[ "$#" = 4 ] && [ "$2" = "$TEST_ROOT" ] && [ "$3" = 'reports/export' ] && [ "$4" = test-receipt ] || exit 2
+printf '%s:absent\n' "$4"
+"#,
+        );
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(
+                probe_command(
+                    root.to_str().unwrap(),
+                    Path::new("reports/export"),
+                    "test-receipt",
+                )
+                .unwrap(),
+            )
+            .env("RCH_WKR_BIN", binary)
+            .env("TEST_ROOT", &root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            parse_probe(&output, "test-receipt").unwrap(),
+            Presence::Absent
+        );
+        assert!(
+            !root.exists(),
+            "transport fixture must not invent a result tree"
         );
     }
 
@@ -604,6 +810,44 @@ mod tests {
         assert!(session.writer.acknowledge_terminal().is_err());
         assert!(session.writer.ensure_released_for_retry().is_err());
         assert!(directory.path().join("retained-reports/export").is_dir());
+    }
+
+    #[tokio::test]
+    async fn unavailable_worker_probe_cannot_settle_delivery_or_release_ownership() {
+        for script in [
+            None,
+            Some("#!/bin/sh\necho 'error: unknown subcommand' >&2\nexit 2\n"),
+            Some("#!/bin/sh\necho 'rch-wkr result-directory v0'\nexit 0\n"),
+            Some("#!/bin/sh\necho 'rch-wkr result-directory v1'\nexit 1\n"),
+        ] {
+            let (directory, mut session) = fixture(1);
+            let binary = directory.path().join("worker");
+            if let Some(script) = script {
+                worker_fixture(&binary, script);
+            }
+            let before = std::fs::read(&session.writer.path).unwrap();
+            let output = run_probe_command(directory.path(), &binary);
+            assert_eq!(output.status.code(), Some(73), "{output:?}");
+            assert!(output.stdout.is_empty(), "no absence receipt: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("RCH_RESULT_DIRECTORY_UNAVAILABLE")
+            );
+            assert!(
+                settle_result_phase(
+                    &mut session,
+                    0,
+                    async { parse_probe(&output, "test-receipt") },
+                    async { panic!("an unavailable probe must not dispatch result transfer") },
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&session.writer.path).unwrap(), before);
+            assert!(!has_missing_results(&session.recipe));
+            assert!(session.writer.acknowledge_terminal().is_err());
+            assert!(session.writer.ensure_released_for_retry().is_err());
+        }
     }
 
     #[test]
@@ -946,6 +1190,10 @@ mod tests {
         session.tree_retired().unwrap();
         session.pair_released().unwrap();
         session.sources_released().unwrap();
+        // Explicit recovery otherwise asks the worker whether an older failed
+        // delivery hides a cancellation. Record that this one has none to find.
+        session.recipe.source_cancellation_settled = Some(true);
+        session.persist().unwrap();
         session.retired().unwrap();
         session
             .writer

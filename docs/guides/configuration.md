@@ -181,6 +181,145 @@ rch config validate
   `"~/.cache/rch/rch.sock"`; falls back to `"/tmp/rch.sock"`) — Unix socket path
   used to communicate with the daemon.
 
+### `[timeouts]`
+
+- `scale` (number, default `1.0`, inclusive range `1.0..=10.0`) — Multiplies
+  bounded slow-path control deadlines for healthy workers whose SSH, filesystem
+  scans and locks take longer under load. Both integer and fractional TOML
+  values are accepted. `RCH_TIMING_SCALE` overrides the file setting. Empty,
+  malformed, non-finite and out-of-range values are errors rather than silently
+  falling back to a different policy.
+
+```toml
+[timeouts]
+scale = 2.5
+```
+
+The client resolves defaults, user TOML, project TOML and the environment in that
+order. An explicit project `scale = 1` resets a larger user value. The on-disk
+configuration cache stores only the file layers; each invocation reapplies the
+current environment. The client explicitly exports its validated value to
+embedded remote helpers, so workers need no environment setup for that job.
+
+The daemon resolves its own user `config.toml` and `RCH_TIMING_SCALE` at startup,
+including starts without a configuration file. Restart `rchd` after changing
+its timing policy. A project setting or a variable supplied only to `rch exec`
+affects that invocation, not the daemon already running in another process.
+To use one fleet policy for both, set it in the user configuration and restart
+the daemon, or provide the variable to both processes.
+
+Health monitoring and recovery of recorded workers share the same scaled
+`worker_timeout_secs` allowance. SSH connection-pool reuse checks also use the
+scale. Toolchain and capability checks keep their original elapsed deadline
+through connection setup, lock waits and publication. A late or cancelled
+capability check retains the previous complete snapshot; it cannot advertise
+new capacity or reset that snapshot's age. A late toolchain verdict cannot
+refresh a cached worker exclusion.
+
+Periodic and on-demand telemetry retain their original collection deadline
+through SSH and publication. A periodic poll commits its sample and clears
+command-failure evidence together after checking the worker's endpoint and
+administrative generation. On-demand publication preserves its existing
+circuit behavior. Waiting for a busy telemetry cache cannot give an old sample
+a new freshness window or clear a failure after the probe deadline. If a timely
+remote sample cannot be published locally, the poll leaves existing evidence
+unchanged instead of recording a worker command failure. Exhausted remote
+polls have a fixed one-second local window to record failure; that window starts
+at the remote deadline, permits no more SSH work and cannot overwrite a newer
+successful observation.
+
+Cancellation uses one overall deadline starting before recovery admission.
+Connection inspection, the remote stop attempt and local settlement consume
+that same allowance. Historical recovery checks also retain that deadline while
+waiting to publish transport evidence. Queued publication consumes the proof's
+lifetime; when a down endpoint recovers, its next probe remains due at the
+proof's original expiry. A response at or after expiry remains unconfirmed; the
+existing process identity, exact receipt and reservation-retention rules still
+apply. A timely remote confirmation stays
+recorded if later local settlement expires, while incomplete overall
+cancellation retains ownership. Durable completion and fallback disk receipts
+both use the scaled ten-second read allowance and terminate their owned local
+transport on timeout.
+
+The disk monitor's mandatory completion acknowledgment uses the existing scaled
+heartbeat allowance when its pipe is full. The guardian also drains queued
+heartbeats before accepting that acknowledgment and normal supervisor exit.
+Parent loss, cancellation, abnormal exit and uncertain delivery still stop the
+owned process group.
+
+Automatic recovery of a dead client's lease scales its five-minute control
+allowance and retains a fixed thirty seconds of local exit slack, within the
+one-hour cap. Admission, historical transport verification, SSH inspection,
+the recovery client and final journal confirmation consume one original
+deadline. The child receives the daemon's resolved timing scale and a
+whole-second timeout derived from the remaining allowance; the parent enforces
+the exact elapsed boundary. Readiness scans also bound queued lock waits while
+retaining candidates and their ownership for a later scan. These limits govern
+recovery control work and do not change compiler or test lifetimes.
+
+Worker-side source namespace location and cancellation settlement share one
+five-second lock-admission budget multiplied by the transported scale. Current
+and legacy activity and metadata locks consume that same original window;
+waiting for the next lock does not renew it. A lock becoming free at or after
+the deadline cannot admit a registry transaction. The enclosing metadata
+guardian keeps its separate scaled fifteen-second program limit. Expiry
+retains the cancellation obligation and grants no source or slot release.
+
+Recovery of temporarily bypassed workers keeps one captured allowance across
+its concurrency queue, admission, SSH setup, capability probes and optional
+canary. Telemetry retains its original, unscaled freshness limit through local
+publication and the canary; a longer control allowance cannot make an old
+sample current. An exhausted remote phase has a fixed one-second allowance for
+local failure bookkeeping, with no further SSH work.
+
+Full worker rejoin stages the durable record removal before the final evidence
+check and acquires all live eligibility and circuit guards before committing.
+Expired or cancelled queued work retains quarantine. The final check uses the
+original deadline, telemetry expiry, endpoint and administrative authority.
+Once the atomic replacement commits under valid evidence, its outcome remains
+explicit even if the directory flush takes longer; unconfirmed durability
+retains the live quarantine for a later recovery attempt.
+
+Newly durable, owner-validated job completion requests a fresh probe of the
+saved worker endpoint when recovery is waiting on backoff. The hint bounds
+queued local waits to one second; an admitted durable schedule write finishes
+synchronously. It preserves administrative disable/drain intent, quarantine,
+failure counters, active probes, and the spacing between successful recovery
+probes. Duplicate completion acknowledgments do not renew the hint. Returning
+slots supplies no health evidence: normal probes and any required canary must
+still pass before the worker can accept builds again.
+
+The affected operations are worker toolchain/capability/telemetry probes,
+embedded disk-monitor admission and heartbeat observations, source-namespace
+control, cancellation observation and settlement, and completion-receipt
+retries. Their enclosing transport budgets must allow the same scaled work.
+Retry windows remain bounded by elapsed time. The shared duration policy caps
+each scaled control budget at one hour, even at scale 1.0; oversized configured
+base budgets and multiplication overflow cannot create an unbounded deadline.
+Fractional values remain fractional inside the control deadlines. OpenSSH's
+integer-only `ConnectTimeout` rounds upward: a five-second connection budget
+at scale `2.5` becomes `12.5s` internally and `13s` in the SSH argument.
+The enclosing elapsed deadline still applies; rounding the transport argument
+does not grant extra time to publish a result.
+
+The scale does not change compiler/test lifetimes, signal-escalation grace,
+queue limits, periodic polling cadence, worker-exclusion cooldowns, resource or
+disk thresholds, or process-ownership evidence. A larger deadline cannot
+authorize a signal, declare an unknown process dead, bypass disk admission or
+release a reservation without its existing confirmation. Source acquisition,
+source release, completion receipts and telemetry reject evidence arriving at
+or after their elapsed deadline. An incomplete ownership acknowledgment remains
+a failure even when the transport exits successfully.
+
+Scope binding and launch admission may retry an unknown observation while their
+original deadline is open. They recheck cancellation and process identity and
+keep the execution gate closed until positive evidence is available. Retries
+refuse a stopped or backward-moving observation clock. Cancellation settlement
+also stays bounded and retains the process record when cleanup is unconfirmed.
+
+Use `rch config set timeouts.scale 2.5`, `get`, `reset`,
+`show --sources`, `diff` or `export` to manage and inspect this setting.
+
 ### `[compilation]`
 - `confidence_threshold` (float, default `0.85`) — Minimum classifier confidence
   to intercept a command.
@@ -193,13 +332,56 @@ rch config validate
 
 ### `[transfer]`
 - `compression_level` (u32, default `3`) — zstd compression level.
-- `exclude_patterns` (list) — Patterns excluded from transfer. Defaults include:
+- `exclude_patterns` (list) — Patterns excluded from source upload. Defaults include:
   `target/`, `.git/`, `node_modules/`, common build caches, and
-  coverage output. Use `rch config show` to see the full effective list.
+  coverage output. Use `rch config show` to see the full effective list. These
+  patterns do not filter artifact downloads.
+- `cargo_retrieval_exclude_dirs` (list, default `[]`) — Literal directories
+  relative to the Cargo target root that stay on the worker, for example
+  `debug/.wrapper-shims` or `aarch64-unknown-linux-gnu/release/.wrapper-shims`.
+  These add to built-in cache exclusions and never inherit upload exclusions.
+  Use the actual directory name for a custom profile. No globs, absolute paths,
+  empty, `.` or `..` components, trailing slashes, backslashes, colons, control
+  characters or leading/trailing whitespace are accepted. Interior spaces and
+  Unicode are supported. The limit is 128 directories, each at most 4096 bytes.
+  A project list replaces the user list; `[]` clears it. Use `rch config get`,
+  `set`, `reset`, `show --sources`, `diff` or `export --format json` to inspect
+  and manage this setting.
+  Successful `cargo build`, ordinary `cargo zigbuild`, and `test/bench --no-run`
+  delivery requires durable POSIX execution and a complete Cargo output receipt;
+  rules overlapping required executables, libraries, sidecars or priority
+  includes refuse delivery.
+  Full builds use human output; explicit Cargo JSON remains limited to the
+  existing named-executable contract for ordinary Cargo commands when its
+  evidence permits. Zigbuild requires the default message format. An explicit
+  `--target universal2-apple-darwin` is refused for this opt-in policy.
+  Unsupported command/format combinations refuse before remote execution.
+  Streaming check, clippy, running tests, native outputs and explicit result
+  directories are unaffected. See
+  [Cargo target exclusions](../recovery-artifact-selection.md#cargo-target-exclusions)
+  for the supported command grammar and immutable recovery behavior.
 - `ssh_server_alive_interval_secs` (u64, optional) — Sets `ssh -o ServerAliveInterval`
   for remote execution and rsync transfers to reduce dropped connections on flaky networks.
-- `ssh_control_persist_secs` (u64, optional) — Sets `ssh -o ControlPersist=<N>s` for
-  remote execution (ControlMaster). Use `0` to disable persistence (`ControlPersist=no`).
+- `ssh_control_persist_secs` (u64, optional) — Positive values opt Unix dispatches
+  into one supervised foreground SSH connection, shared by preparation, transfers,
+  execution and cleanup. When daemon connection pooling is enabled and its
+  keepalive and idle settings match, the dispatch borrows the daemon's connection
+  under its admitted build and wrapper identity. The open local lease pins that
+  connection through cleanup, then leaves it warm for the next dispatch. Only
+  one external dispatch borrows a master at a time; a busy pool, an older daemon,
+  or different project settings use the existing dedicated per-dispatch connection.
+  That dedicated connection is reaped after cleanup. Both paths keep the SSH
+  process supervised, without a detached background ControlPersist process.
+  Loss of a granted lease stops new channels and retains unconfirmed work for
+  recovery; it never redials or replays an admitted command. Unset or `0` keeps
+  one-shot transports. Windows workers and automatic
+  recovery also retain their one-shot transports. Enable it for high-latency
+  workers. A dispatch makes many short SSH requests, and without it each one
+  pays a fresh handshake: several seconds per request on an intercontinental
+  link, against about half a second on a reused connection. One such setup
+  (#132) cut the fixed per-`rch exec` overhead from about 60 s to about 24 s.
+  Without a matching daemon pool, the dedicated connection lasts for one dispatch
+  only, so each `rch exec` pays one handshake.
 - `sync_timeout_ms` (u64, optional; `1000..=3600000`) — Per-attempt timeout for
   uploading source to the worker. When unset, RCH uses a payload-aware default:
   30 seconds plus one second per MiB at a conservative 1 MiB/s floor, capped at
@@ -225,12 +407,22 @@ rch config validate
   shows the resolved binary and flavour.
 
 ### `[circuit]`
-- `failure_threshold` (u32, default `3`) — Consecutive failures to open.
+
+- `failure_threshold` (u32, default `3`; alias `down_after_failures`) — Consecutive failures to open; consecutive connection failures also mark the worker temporarily offline.
 - `success_threshold` (u32, default `2`) — Consecutive successes to close.
 - `error_rate_threshold` (float, default `0.5`) — Error rate to open in window.
 - `window_secs` (u64, default `60`) — Rolling error window size.
 - `open_cooldown_secs` (u64, default `30`) — Cooldown before half-open.
 - `half_open_max_probes` (u32, default `1`) — Concurrent probes allowed.
+- `command_failure_threshold` (u32, default `2`) — Consecutive remote command failures to open, tracked separately from connection failures.
+- `open_cooldown_max_secs` (u64, default `480`) — Maximum exponential circuit cooldown after repeated reopens, never less than `open_cooldown_secs`.
+- `recovery_probe_interval_secs` (u64, default `300`) — Minimum interval between single bounded SSH attempts while offline. A larger `open_cooldown_secs` also applies. Other background polling waits for recovery; the first successful recovery probe restores transport availability.
+
+These settings support `rch config set`, `get`, `reset`, `show --sources`, and `diff`.
+The failure threshold and recovery probe interval must be positive. Restart
+`rchd` after changing daemon circuit settings. `rch workers disable <id>`
+suppresses connections until an explicit enable; the administrative state is
+durable across daemon restarts.
 
 Example:
 
@@ -248,6 +440,8 @@ remote_speedup_threshold = 1.2
 [transfer]
 compression_level = 3
 exclude_patterns = ["target/", "node_modules/"]
+# Optional worker-private directories relative to the Cargo target root.
+# cargo_retrieval_exclude_dirs = ["debug/.wrapper-shims", "debug/.kache-build-script-shims"]
 ssh_server_alive_interval_secs = 30
 ssh_control_persist_secs = 60
 
@@ -258,6 +452,9 @@ error_rate_threshold = 0.5
 window_secs = 60
 open_cooldown_secs = 30
 half_open_max_probes = 1
+command_failure_threshold = 2
+open_cooldown_max_secs = 480
+recovery_probe_interval_secs = 300
 ```
 
 ### `[path_topology]`
@@ -348,6 +545,92 @@ exit 137 is still a completed nonzero command. Missing completion, unverified
 cleanup, output delivery failure or an unacknowledged release remains a control
 failure with retained recovery ownership and no automatic replay.
 
+#### Worker compatibility and permanent namespace refusals
+
+For ordinary source mirrors, each selected worker must resolve the configured
+canonical and alias roots to **the same physical directory**. The worker may
+use a different symlink layout: both roots can be symlinks to one directory.
+However, `/dp -> /data/projects` and a separate real `/Users/me/Projects`
+directory are incompatible with a request for `/Users/me/Projects` plus `/dp`.
+The initializer refuses that mapping before taking source authority or copying
+sources. It never replaces an existing alias or merges distinct source trees.
+
+A confirmed `RCH_SOURCE_TOPOLOGY_INCOMPATIBLE` refusal is permanent for that
+worker endpoint and requested mapping. After acknowledging the failed
+reservation, `rch exec` may select a different eligible worker within the
+caller's requested worker set. A pinned incompatible worker, or a pool containing
+only workers known to reject that mapping, exits **1**, including when
+`RCH_REQUIRE_REMOTE=1`. It does not exit 103 or execute the command locally.
+JSON reports `outcome: "refused"`,
+`fallback_reason: "source_topology_incompatible"`, and the stable error marker;
+the initialization failure identifies the worker and the configured/physical
+paths. No compiler exit is invented for a command that never started.
+
+These confirmed preflight refusals do not spend the execution retry budget
+(`RCH_MAX_REMOTE_ATTEMPTS`, default `3`). Each rejected worker is excluded from
+the invocation, so relocation remains bounded by the eligible worker set.
+Actual execution and other pipeline failures still consume attempts, and
+`--source-content-receipt` remains restricted to its single selected worker.
+
+The daemon saves namespace-initialization refusals across restarts. It excludes only the
+recorded endpoint/mapping pair: another worker, or a different compatible mapping
+on the same worker, remains eligible. Last-success affinity cannot override this
+exclusion. Isolated overlays, source-content receipt jobs, and off-root staging
+use their staging namespace as the placement key. A transient overlapping source
+owner remains separately classified and may still produce retryable exit 103.
+If another compatible worker is temporarily busy, the normal capacity retry
+policy still applies to that worker.
+
+The admitted reservation records the exact requested roots. A refusal report
+cannot exclude a different mapping, and final admission checks the saved
+exclusions again in case another attempt reported a conflict during selection.
+Jobs admitted before this scope was recorded can complete normally; their late
+reports do not create new exclusions for unproven mappings.
+
+If startup quarantines contradictory ownership records, it preserves every
+independently validated topology exclusion and archives the original snapshot
+before replacing it. If the snapshot is truncated, malformed, or has invalid
+topology records, startup retains the original file and stops with its path and
+repair instructions. An unreadable snapshot cannot establish that no permanent
+exclusions existed. Restore a valid ownership snapshot instead of deleting it to
+make an incompatible worker eligible again.
+
+Worker capability reports also identify the roots they actually checked. A
+confirmed physical conflict for those exact roots can prevent selection before
+namespace initialization. A probe for different roots cannot prove the requested
+mapping incompatible; namespace initialization still validates it before source
+authority is acquired. Missing paths and failed probes are not classified as
+confirmed physical conflicts. These capability observations are updated by the
+worker probe; they cannot clear a saved namespace-initialization refusal.
+
+Inspect the exact refusals with:
+
+```bash
+rch workers list --json
+rch workers capabilities --json
+rch status --workers --json
+```
+
+Each affected worker exposes `source_topology_mismatches` with its requested
+mapping and diagnostic detail. To continue immediately, select a compatible
+worker, for example `rch exec --worker compatible-builder -- cargo check`, or
+remove an unnecessary pin so RCH can select an eligible peer. To restore an
+excluded mapping, have the operator reconcile its physical layout safely after
+checking existing source owners and the contents of both trees. Do not replace
+an existing alias, remove a real directory, or change dispatcher topology merely
+to suppress the refusal. Once the mapping actually resolves to one directory:
+
+```bash
+rch workers capabilities --refresh
+```
+
+Refresh performs a read-only check of saved namespace refusals. Only a complete,
+successful check of the exact mapping and current endpoint clears the saved exclusion;
+failed probes, ordinary healthy-worker reports, elapsed time, and daemon restarts
+do not clear it. Refresh does not create directories, replace links, or release
+source ownership. Existing ownership and execution-recovery uncertainty always
+retain their stricter no-replay rules.
+
 ### `[api]` — daemon status API over the tailnet
 
 `rchd`'s rich state (`/status`, `/workers/capabilities`) lives on a `0600` Unix
@@ -404,7 +687,9 @@ Each worker entry:
 - `identity_file` (string, default `"~/.ssh/id_rsa"`) — SSH key path.
 - `total_slots` (u32, default `8`) — CPU slots available.
 - `priority` (u32, default `100`) — Higher = preferred.
-- `tags` (list, default `[]`) — Optional selection tags.
+- `tags` (list, default `[]`) — Descriptive labels; worker selection ignores
+  them. Use `os`, `tools` or `priority` to affect selection (see
+  [Worker Selection](../extending/custom-worker-selection.md)).
 - `tools` (list, default `[]`) — Verified named tool probes; see below.
 - `enabled` (bool, default `true`) — Skip worker if false.
 
@@ -471,6 +756,16 @@ it before worker reservation instead of ignoring the requirement.
 A required tool no worker has verified admits no
 worker at all; selection reports
 `capability_missing:tool:<name>:probe_failed` or `...:not_declared`.
+
+`required_tools` and `--require-tool` (alias `--require-toolchain`) also take
+exact runtime versions, `node@MAJOR.MINOR.PATCH` and `bun@MAJOR.MINOR.PATCH`
+(for example `required_tools = ["node@22.11.0"]`). They match the version in
+the worker's reported capabilities exactly; ranges, partial versions and
+aliases are refused, and a mismatch reports
+`capability_missing:runtime_version:node:required=<v>:observed=<v>`. Rust has
+no such form: pin it with an exact `rust-toolchain.toml` channel, which RCH
+preflights on the worker (`rustup run <toolchain> rustc --version`) before
+selecting it.
 These cached presence probes do not identify the actual compiler or SDK bytes
 used in a particular build. `rch admit --require-tool NAME -- <command>` is a
 static requirement preview, not live worker or release qualification.
@@ -487,6 +782,19 @@ Fields:
 - `max_jobs_per_slot` (default `1`) — Max concurrent jobs per slot.
 - `connection_pooling` (default `true`) — Reuse SSH connections.
 - `log_level` (default `"info"`) — Daemon logging level.
+- `[project_lanes]` (default empty) — how many builds of one project a worker
+  may run at once, keyed by worker id. Without it, a worker runs at most one
+  build per project, because builds share the worker's mirror of the project.
+  Lane `k > 0` syncs into its own mirror, `<root>.rch-lane-<k>`, with its own
+  source lock and target dir. Each lane costs a full extra mirror on disk, so
+  give lanes only to workers with the disk, cores and slots for them.
+  Values are clamped to 1-8, and changes take effect after a daemon restart:
+
+  ```toml
+  [project_lanes]
+  hz3 = 2
+  hz4 = 2
+  ```
 
 ## Environment Variables (RCH_*)
 
@@ -498,6 +806,7 @@ applied in your version, verify with `rch config show --sources` or `rch --help`
 These are read by the hook configuration loader:
 
 - `RCH_ENABLED`
+- `RCH_TIMING_SCALE` (validated `[timeouts].scale` override, finite `1.0..=10.0`)
 - `RCH_LOG_LEVEL`
 - `RCH_SOCKET_PATH`
 - `RCH_CONFIDENCE_THRESHOLD`
@@ -528,18 +837,20 @@ which layer supplied each value.
 SSH identities are per worker (`identity_file` in `workers.toml`); there is no
 global `RCH_SSH_KEY` override.
 
-### Hook integration variables
-Used by hook integration scripts (see `docs/extending/integration-hooks.md`):
+### Integration variables
+Read by the integration points described in
+[Integration Points](../extending/integration-hooks.md):
 
-- `RCH_COMMAND`
-- `RCH_PROJECT`
-- `RCH_ESTIMATED_CORES`
-- `RCH_WORKER`
-- `RCH_LAST_BUILD_WORKER`
-- `RCH_BUILD_SUCCESS`
-- `RCH_BUILD_ERROR`
-- `RCH_AVAILABLE_WORKERS`
-- `RCH_TEST_HOOK`
+- `RCH_JSON`, `RCH_OUTPUT_FORMAT` (`json` or `toon`), `TOON_DEFAULT_FORMAT`
+  — machine-readable output for any command.
+- `RCH_OTEL_ENABLED`, `RCH_OTEL_EXPORTER_OTLP_ENDPOINT` (falls back to
+  `OTEL_EXPORTER_OTLP_ENDPOINT`), `RCH_OTEL_EXPORT_INTERVAL_SECS`,
+  `OTEL_SERVICE_NAME` — OTLP metrics export.
+- `RCH_SHIM_LOCAL_IDE` — set to `1` to make the cargo shim run that build
+  locally.
+
+RCH runs no pre-build, post-build or worker-selection scripts, so it sets no
+variables for them.
 
 ### Fleet dashboard
 
@@ -580,7 +891,6 @@ Used by hook integration scripts (see `docs/extending/integration-hooks.md`):
 - `RCH_E2E_WORKER_USER`
 - `RCH_CIRCUIT_FAILURE_THRESHOLD`
 - `RCH_CIRCUIT_RESET_TIMEOUT_SEC`
-- `RCH_OTEL_ENABLED`
 - `RCH_PRESET`
 - `RCH_BAD_BOOL`
 - `RCH_TEST_`

@@ -5,6 +5,8 @@ use rand::RngExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Unique identifier for a worker in the fleet.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -90,8 +92,15 @@ pub enum RequiredRuntime {
     Nix,
     /// Requires the Go toolchain (`go` binary).
     Go,
-    /// Requires the zig cross-compilation toolchain (`cargo-zigbuild` + `zig`).
+    /// Requires Rust/Cargo and its cross-compilation helpers (`cargo-zigbuild` + `zig`).
     Zig,
+}
+
+impl RequiredRuntime {
+    /// Cargo cross-compilation still runs with the caller's Rust toolchain.
+    pub fn needs_rust_toolchain(self) -> bool {
+        matches!(self, Self::Rust | Self::Zig)
+    }
 }
 
 /// Per-command priority hint for worker selection.
@@ -149,6 +158,10 @@ pub struct SelectionRequest {
     /// this build's lifetime; zero leaves disk admission to the ordinary policy.
     #[serde(default, skip_serializing_if = "disk_headroom_disabled")]
     pub disk_headroom_gib: u32,
+    /// Worker receipt/conditional-admission version understood by this client.
+    /// Older clients must never receive a discounted budget they cannot fence.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub disk_observation_version: u32,
     /// Preferred worker IDs (e.g., from project config).
     #[serde(default)]
     pub preferred_workers: Vec<WorkerId>,
@@ -180,9 +193,128 @@ pub struct SelectionRequest {
     /// run without the tool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_tools: Vec<String>,
+    /// Exact worker namespace required by this attempt. A refusal for another
+    /// pair of roots must not make an otherwise compatible worker ineligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_topology: Option<SourceTopology>,
+    /// Source closure uses an invocation-owned or off-root staging namespace.
+    /// Only these requests may select a worker-specific staging base; ordinary
+    /// shared mirrors retain their explicitly requested canonical/alias roots.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_source: bool,
     /// Process ID of the hook (for active build tracking).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_pid: Option<u32>,
+}
+
+/// The logical roots a worker must resolve to the same physical directory.
+/// These identify placement eligibility, never source ownership or permission
+/// to repair a worker's filesystem.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourceTopology {
+    pub canonical_root: String,
+    pub alias_root: String,
+}
+
+impl SourceTopology {
+    pub fn from_policy(policy: &crate::path_topology::PathTopologyPolicy) -> Self {
+        Self {
+            canonical_root: policy
+                .canonical_root()
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_owned(),
+            alias_root: policy
+                .alias_root()
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_owned(),
+        }
+    }
+
+    /// Match the namespace the transfer pipeline will initialize. Isolated and
+    /// off-root jobs use only the staging base, never the dispatcher's shared
+    /// alias. This is a placement key, not permission to create any path.
+    pub fn for_worker_namespace(
+        policy: &crate::path_topology::PathTopologyPolicy,
+        isolated: bool,
+        remote_base: &str,
+    ) -> Result<Self, String> {
+        let topology = if isolated || policy.is_off_root() {
+            let root = validate_remote_base(remote_base)?;
+            Self {
+                canonical_root: root.clone(),
+                alias_root: root,
+            }
+        } else {
+            Self::from_policy(policy)
+        };
+        topology.validate().map_err(str::to_owned)?;
+        Ok(topology)
+    }
+
+    /// Resolve an isolated placement against one worker's configured storage.
+    /// The returned value is the exact physical-root identity persisted at
+    /// admission and compared with native preflight and recovery evidence.
+    pub fn for_worker_remote_base(
+        &self,
+        isolated_source: bool,
+        remote_base: Option<&str>,
+    ) -> Result<Self, String> {
+        self.validate().map_err(str::to_owned)?;
+        if !isolated_source {
+            return Ok(self.clone());
+        }
+        if self.canonical_root != self.alias_root {
+            return Err("isolated source placement requires one staging root".into());
+        }
+        let root = validate_worker_remote_base(remote_base.unwrap_or(&self.canonical_root), None)?;
+        Ok(Self {
+            canonical_root: root.clone(),
+            alias_root: root,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        for root in [&self.canonical_root, &self.alias_root] {
+            if !root.starts_with('/')
+                || root.len() < 2
+                || root.len() > 4096
+                || root.ends_with('/')
+                || root.contains('\\')
+                || root.chars().any(char::is_control)
+                || root[1..]
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | ".."))
+            {
+                return Err("source topology roots must be normalized absolute directory paths");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A confirmed, deterministic namespace refusal. Detail is limited to the
+/// requested/physical paths and corrective action; it contains no source data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourceTopologyMismatch {
+    pub topology: SourceTopology,
+    pub detail: String,
+}
+
+impl SourceTopologyMismatch {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.topology.validate()?;
+        if self.detail.trim().is_empty()
+            || self.detail.len() > 4096
+            || self.detail.chars().any(char::is_control)
+        {
+            return Err("source topology refusal requires a bounded diagnostic");
+        }
+        Ok(())
+    }
 }
 
 fn disk_headroom_disabled(gib: &u32) -> bool {
@@ -210,6 +342,9 @@ pub enum SelectionReason {
     NoWorkersPassedHealth,
     /// All candidate workers failed hard preflight checks.
     AllWorkersFailedPreflight,
+    /// Every available requested worker has a confirmed incompatibility with
+    /// the requested source namespace. Repeating the job cannot repair it.
+    SourceTopologyIncompatible,
     /// All candidate workers failed repo convergence checks (repos missing/stale/failed).
     AllWorkersFailedConvergence,
     /// Workers exist but admission was blocked by concrete capacity/preflight reasons.
@@ -243,6 +378,12 @@ impl std::fmt::Display for SelectionReason {
             Self::AllWorkersBusy => write!(f, "all workers at capacity"),
             Self::NoWorkersPassedHealth => write!(f, "no workers passed health thresholds"),
             Self::AllWorkersFailedPreflight => write!(f, "all workers failed preflight checks"),
+            Self::SourceTopologyIncompatible => {
+                write!(
+                    f,
+                    "requested workers have an incompatible source topology; repair the reported mappings and run rch workers capabilities --refresh"
+                )
+            }
             Self::AllWorkersFailedConvergence => {
                 write!(f, "all workers failed repo convergence checks")
             }
@@ -350,19 +491,78 @@ pub struct SelectionConfig {
         deserialize_with = "deserialize_disk_gb_per_slot"
     )]
     pub disk_gb_per_slot: f64,
-    /// Free-disk ratio at or below which rchd marks a worker Critical and
-    /// gives it no slots (bd-xxck3). Read by rchd at startup.
+    /// Free-disk ratio used by rchd's warning rule, together with
+    /// `disk_warning_ratio_cap_gb`. Must exceed the critical ratio and be below 1.
+    #[serde(default = "default_disk_warning_free_ratio")]
+    pub disk_warning_free_ratio: f64,
+    /// Apply the warning ratio only while free space is at or below this many
+    /// GiB. The default is uncapped, preserving the unconditional warning ratio.
+    /// JSON null and TOML `"uncapped"` both select the unconditional rule.
+    #[serde(
+        default,
+        serialize_with = "serialize_disk_ratio_cap_gb",
+        deserialize_with = "deserialize_disk_ratio_cap_gb"
+    )]
+    pub disk_warning_ratio_cap_gb: Option<f64>,
+    /// Free-disk ratio used by rchd's critical rule, together with
+    /// `disk_critical_ratio_cap_gb` (bd-xxck3). Read at startup and policy reload.
     #[serde(default = "default_disk_critical_free_ratio")]
     pub disk_critical_free_ratio: f64,
-    /// When set, the ratio rule above trips only while free space is also at
-    /// or below this many GB, so a large disk is judged by absolute headroom
-    /// (5% of 900 GB is 45 GB). Unset keeps the ratio rule unconditional.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The ratio rule above trips only while free space is also at or below
+    /// this many GiB (default: 25), so large disks retain usable headroom.
+    /// Explicit `None`, JSON null, or TOML `"uncapped"` keeps the ratio rule
+    /// unconditional. This does not disable the absolute floor or build budgets.
+    #[serde(
+        default = "default_disk_critical_ratio_cap_gb",
+        serialize_with = "serialize_disk_ratio_cap_gb",
+        deserialize_with = "deserialize_disk_ratio_cap_gb"
+    )]
     pub disk_critical_ratio_cap_gb: Option<f64>,
+}
+
+fn default_disk_warning_free_ratio() -> f64 {
+    0.12
 }
 
 fn default_disk_critical_free_ratio() -> f64 {
     0.05
+}
+
+fn default_disk_critical_ratio_cap_gb() -> Option<f64> {
+    Some(25.0)
+}
+
+fn serialize_disk_ratio_cap_gb<S>(cap: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match cap {
+        Some(cap) => cap.serialize(serializer),
+        // TOML has no null. Omitting None would restore the default cap when
+        // a config edit, overlay or cache reload deserializes it (bd-lnbuz).
+        None => serializer.serialize_str("uncapped"),
+    }
+}
+
+fn deserialize_disk_ratio_cap_gb<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RatioCap {
+        Gib(f64),
+        Mode(String),
+    }
+
+    match Option::<RatioCap>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(RatioCap::Gib(cap)) => Ok(Some(cap)),
+        Some(RatioCap::Mode(mode)) if mode == "uncapped" => Ok(None),
+        Some(RatioCap::Mode(_)) => Err(serde::de::Error::custom(
+            "disk ratio cap must be a number or \"uncapped\"",
+        )),
+    }
 }
 
 impl Default for SelectionConfig {
@@ -376,8 +576,10 @@ impl Default for SelectionConfig {
             max_load_per_core: default_max_load_per_core(),
             min_free_gb: default_min_free_gb(),
             disk_gb_per_slot: default_disk_gb_per_slot(),
+            disk_warning_free_ratio: default_disk_warning_free_ratio(),
+            disk_warning_ratio_cap_gb: None,
             disk_critical_free_ratio: default_disk_critical_free_ratio(),
-            disk_critical_ratio_cap_gb: None,
+            disk_critical_ratio_cap_gb: default_disk_critical_ratio_cap_gb(),
         }
     }
 }
@@ -581,6 +783,206 @@ fn default_fallback_min_success_rate() -> f64 {
     0.5 // More lenient than normal min_success_rate (0.8)
 }
 
+/// Physical identity and exact retained state of one managed Cargo target.
+/// The worker computes both digests from bounded scans, without trusting a
+/// pathname or a directory's byte count as proof that its artifacts survived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildDiskPool {
+    pub identity: [u8; 32],
+    pub state: [u8; 32],
+    pub retained_bytes: u64,
+}
+
+impl BuildDiskPool {
+    pub fn is_valid(&self) -> bool {
+        self.identity != [0; 32] && self.state != [0; 32] && self.retained_bytes <= i64::MAX as u64
+    }
+}
+
+/// Additional allocations observed without subtracting concurrent cleanup.
+/// Only a complete, exit-status-bound supervisor receipt may supply this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildDiskObservation {
+    pub version: u32,
+    pub baseline_output_bytes: u64,
+    pub peak_added_output_bytes: u64,
+    pub peak_free_drop_bytes: u64,
+    pub baseline_pool: BuildDiskPool,
+    pub final_pool: BuildDiskPool,
+}
+
+impl BuildDiskObservation {
+    pub const VERSION: u32 = 1;
+
+    pub fn valid_for_peak(&self, peak_output_bytes: u64) -> bool {
+        self.version == Self::VERSION
+            && peak_output_bytes <= i64::MAX as u64
+            && self.baseline_output_bytes <= peak_output_bytes
+            && self.peak_added_output_bytes <= peak_output_bytes
+            && self.peak_free_drop_bytes <= i64::MAX as u64
+            && self.baseline_pool.is_valid()
+            && self.final_pool.is_valid()
+            && self.baseline_pool.identity == self.final_pool.identity
+            && self.baseline_pool.retained_bytes <= self.baseline_output_bytes
+            && self.final_pool.retained_bytes <= peak_output_bytes
+            && self.additional_bytes() <= i64::MAX as u64
+    }
+
+    /// Only the attested target pool receives retained allocation credit.
+    /// Source staging and other output/cache roots remain charged in full.
+    /// Other writers may inflate the free-space decline; it can raise this
+    /// bound, but never replace the attributed output scan.
+    pub fn additional_bytes(&self) -> u64 {
+        self.baseline_output_bytes
+            .saturating_sub(self.baseline_pool.retained_bytes)
+            .saturating_add(self.peak_added_output_bytes.max(self.peak_free_drop_bytes))
+    }
+}
+
+/// A warm allowance is conditional on one of these exact pool snapshots.
+/// Eight proofs cover bounded project lanes without an unbounded wire/ledger
+/// payload. A mismatch requires a new cold reservation before execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildDiskWarmPolicy {
+    pub cold_growth_bytes: u64,
+    pub pools: [Option<BuildDiskPool>; 8],
+}
+
+impl BuildDiskWarmPolicy {
+    pub fn valid_for_budget(&self, max_growth_bytes: u64) -> bool {
+        max_growth_bytes > 0
+            && self.cold_growth_bytes > max_growth_bytes
+            && self.cold_growth_bytes <= i64::MAX as u64
+            && self.pools.iter().any(Option::is_some)
+            && self.pools.iter().enumerate().all(|(index, pool)| {
+                pool.is_none_or(|pool| {
+                    pool.is_valid()
+                        && pool.retained_bytes > 0
+                        && !self.pools[..index]
+                            .iter()
+                            .flatten()
+                            .any(|previous| previous.identity == pool.identity)
+                })
+            })
+    }
+}
+
+/// A job's additional allocation allowance and the worker's protected reserve.
+///
+/// The daemon reserves growth atomically; the worker enforces these byte limits
+/// against fresh filesystem observations for the lifetime of the execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BuildDiskBudget {
+    pub max_growth_bytes: u64,
+    pub min_free_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_policy: Option<BuildDiskWarmPolicy>,
+}
+
+impl BuildDiskBudget {
+    pub const GIB: u64 = 1 << 30;
+
+    /// Keep learned command families aligned with the cold estimator's scope.
+    /// Workspace/all-target builds must not set a narrow package's prior.
+    pub fn has_wide_scope(command: &str) -> bool {
+        let classification = crate::classify_command(command);
+        if classification
+            .kind
+            .is_some_and(|kind| kind.command_base() == "cargo")
+        {
+            // The classifier owns shell-wrapper and compound-command extraction.
+            // Only Cargo's build options determine its family and cold prior.
+            return crate::patterns::cargo_build_scope_is_wide(
+                classification
+                    .extracted_command
+                    .as_deref()
+                    .unwrap_or(command),
+            );
+        }
+        // Preserve existing family scope for non-Cargo and unclassified jobs.
+        command.split_whitespace().any(|arg| {
+            matches!(
+                arg,
+                "--workspace" | "--all" | "--all-targets" | "--all-features"
+            )
+        })
+    }
+
+    /// Conservative cold output estimates until this project and command have
+    /// successful, attributable worker measurements. Test workspaces have much
+    /// larger linker and incremental outputs than metadata-only checks.
+    pub fn cold_growth_gib(command: &str) -> Option<u32> {
+        let wide = Self::has_wide_scope(command);
+        Some(match crate::classify_command(command).kind? {
+            CompilationKind::CargoTest
+            | CompilationKind::CargoNextest
+            | CompilationKind::CargoBench => {
+                if wide {
+                    32
+                } else {
+                    24
+                }
+            }
+            CompilationKind::CargoBuild | CompilationKind::CargoZigbuild => {
+                if wide {
+                    16
+                } else {
+                    8
+                }
+            }
+            CompilationKind::CargoCheck | CompilationKind::CargoClippy => {
+                if wide {
+                    8
+                } else {
+                    2
+                }
+            }
+            CompilationKind::CargoDoc => 8,
+            CompilationKind::Rustc
+            | CompilationKind::Gcc
+            | CompilationKind::Gpp
+            | CompilationKind::Clang
+            | CompilationKind::Clangpp
+            | CompilationKind::BunTypecheck
+            | CompilationKind::GoVet
+            | CompilationKind::Tsc => 2,
+            CompilationKind::BunTest
+            | CompilationKind::NodeTest
+            | CompilationKind::GoBuild
+            | CompilationKind::GoTest => 4,
+            CompilationKind::Make
+            | CompilationKind::CmakeBuild
+            | CompilationKind::Ninja
+            | CompilationKind::Meson
+            | CompilationKind::NixBuild
+            | CompilationKind::Job => 16,
+        })
+    }
+
+    /// Allow at least 2 GiB or 25% above the observed high water, rounded up.
+    /// Invalid history must never turn into a zero-size admission allowance.
+    pub fn growth_budget_gib(footprint_gib: f64) -> u32 {
+        if !footprint_gib.is_finite() || footprint_gib < 0.0 {
+            return u32::MAX;
+        }
+        (footprint_gib + (footprint_gib * 0.25).max(2.0)).ceil() as u32
+    }
+
+    /// Compatibility fallback for a new client talking to a pre-budget daemon.
+    /// Worker-side admission remains authoritative even without a wire budget.
+    pub fn cold_for_command(command: &str) -> Option<Self> {
+        let footprint = Self::cold_growth_gib(command)?;
+        Some(Self {
+            max_growth_bytes: u64::from(Self::growth_budget_gib(f64::from(footprint))) * Self::GIB,
+            min_free_bytes: 10 * Self::GIB,
+            warm_policy: None,
+        })
+    }
+}
+
 /// Details about a selected worker for remote compilation.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SelectedWorker {
@@ -594,6 +996,11 @@ pub struct SelectedWorker {
     pub identity_file: String,
     /// Number of slots available on this worker after reservation.
     pub slots_available: u32,
+    /// Slots actually charged to this build's durable admission record.
+    /// This may be below the requested estimate on a capacity-degraded worker.
+    /// Previews and older daemon replies have no committed reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_slots: Option<u32>,
     /// Worker's speed score (0-100).
     pub speed_score: f64,
     /// Operator-declared host OS (e.g. `windows`), if any. Propagated so the
@@ -603,6 +1010,26 @@ pub struct SelectedWorker {
     /// wire-compatible.
     #[serde(default)]
     pub declared_os: Option<String>,
+    /// Exact worker staging override bound to this isolated admission. Retried
+    /// or recovered operations retain this value rather than rereading config.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_worker_remote_base",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remote_base: Option<String>,
+    /// The worker project lane this build holds (bd-sgvod). 0 is the
+    /// canonical mirror; k > 0 means every remote root is `<root>.rch-lane-<k>`.
+    /// Old daemons never send it, so old and new hooks both read 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub project_lane: u32,
+    /// The allowance committed with this build's durable admission record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_budget: Option<BuildDiskBudget>,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Worker selection response from daemon to hook.
@@ -713,6 +1140,18 @@ pub struct ReleaseRequest {
     /// Optional bytes transferred during the pipeline (upload + artifact download).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes_transferred: Option<u64>,
+    /// Peak allocated output bytes, including the preexisting output pool.
+    /// Only a confirmed worker receipt may supply this measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_peak_output_bytes: Option<u64>,
+    /// Additional allocation lower bound from a started disk-budget failure
+    /// after confirmed teardown. Never complete-build or retained-pool proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_peak_growth_bytes: Option<u64>,
+    /// Qualified additional allocation evidence, never inferred from an old
+    /// total-output or filesystem-delta sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_observation: Option<BuildDiskObservation>,
     /// Optional per-phase timing breakdown for the build pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<CommandTimingBreakdown>,
@@ -739,6 +1178,10 @@ pub struct ReleaseRequest {
     /// (bd-p3kuz). The daemon keeps the project off the worker briefly.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worker_source_busy: bool,
+    /// Confirmed permanent namespace refusal, bound to this release's exact
+    /// owner and worker endpoint. Never interpreted as temporary contention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_source_topology_mismatch: Option<SourceTopologyMismatch>,
 }
 
 /// Build execution phase for daemon heartbeat tracking.
@@ -820,6 +1263,15 @@ pub struct WorkerConfig {
     /// `--require-tool` gate selection on evidence instead of on a promise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<WorkerToolProbe>,
+    /// Optional absolute POSIX staging root for isolated/off-root jobs. Shared
+    /// canonical mirrors keep their own path topology. Never expanded against
+    /// the dispatcher's HOME or applied to the Windows transport.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_worker_remote_base",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remote_base: Option<String>,
 }
 
 /// One operator-declared tool probe as it appears in `workers.toml`.
@@ -881,8 +1333,82 @@ impl Default for WorkerConfig {
             priority: default_priority(),
             tags: Vec::new(),
             tools: Vec::new(),
+            remote_base: None,
         }
     }
+}
+
+/// Evidence from fixed native build-tool probes, separate from operator aliases.
+/// Every name is the actual PATH executable tested with `--version`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NativeToolCapabilities {
+    /// Executables whose fixed probe completed successfully before its deadline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub present: Vec<String>,
+    /// Executables that could not run or whose probe exited unsuccessfully.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent: Vec<String>,
+    /// Executables without a timely definitive result, including unstarted probes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<String>,
+}
+
+impl NativeToolCapabilities {
+    /// Whether this snapshot contains no native build-tool observations.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.present.is_empty() && self.absent.is_empty() && self.pending.is_empty()
+    }
+
+    /// Why a fixed native executable cannot be admitted, or `None` when verified.
+    /// Incomplete and negative observations override a contradictory positive.
+    #[must_use]
+    pub fn missing_reason(&self, tool: &str) -> Option<&'static str> {
+        if self.pending.iter().any(|name| name == tool) {
+            Some("probe_pending")
+        } else if self.absent.iter().any(|name| name == tool) {
+            Some("probe_failed")
+        } else if self.present.iter().any(|name| name == tool) {
+            None
+        } else {
+            Some("unprobed")
+        }
+    }
+}
+
+/// Disk evidence for the exact worker-local staging root requested by a probe.
+/// The root remains present when measurement fails, so an unavailable staging
+/// volume cannot silently inherit capacity from the canonical projects mount.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StagingDiskProbe {
+    /// Normalized literal path requested by the dispatcher.
+    pub root: String,
+    /// Free GiB on the resolved staging filesystem, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_gb: Option<f64>,
+    /// Total GiB on the resolved staging filesystem, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_gb: Option<f64>,
+}
+
+impl StagingDiskProbe {
+    /// Return only a complete, valid measurement for a normalized root.
+    pub fn measured_gb(&self) -> Option<(f64, f64)> {
+        if validate_worker_remote_base(&self.root, None)
+            .ok()
+            .as_deref()
+            != Some(self.root.as_str())
+        {
+            return None;
+        }
+        valid_build_disk_gb(self.free_gb, self.total_gb)
+    }
+}
+
+fn valid_build_disk_gb(free: Option<f64>, total: Option<f64>) -> Option<(f64, f64)> {
+    let (free, total) = (free?, total?);
+    (free.is_finite() && total.is_finite() && total > 0.0 && free >= 0.0 && free <= total)
+        .then_some((free, total))
 }
 
 /// Runtime capabilities detected on a worker.
@@ -955,13 +1481,28 @@ pub struct WorkerCapabilities {
     /// verified capability and a tag somebody wrote by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools_present: Vec<String>,
-    /// Operator-declared named tools whose probe RAN and did not exit zero.
+    /// Operator-declared named tools whose probe completed unsuccessfully or
+    /// whose executable was missing or unusable.
     ///
     /// Kept separate from "never declared" so an operator can tell a worker
     /// that is missing a tool from a fleet that never probed for it — the two
     /// have different fixes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools_absent: Vec<String>,
+    /// Operator-declared named tools without a timely, definitive probe result.
+    /// This includes timeouts, an exhausted phase budget, and temporary errors
+    /// starting or waiting for the probe.
+    ///
+    /// These are unverified rather than absent. A requirement for one of these
+    /// tools remains inadmissible until a fresh completed probe verifies it,
+    /// even if an inconsistent snapshot also lists it as present or absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools_pending: Vec<String>,
+
+    /// Fixed PATH-native compiler/build-tool evidence. Operator-declared named
+    /// probes cannot satisfy this gate, even when their names match a compiler.
+    #[serde(default, skip_serializing_if = "NativeToolCapabilities::is_empty")]
+    pub native_tools: NativeToolCapabilities,
 
     // Health metrics (bd-3eaa)
     /// Number of CPU cores on the worker.
@@ -993,12 +1534,30 @@ pub struct WorkerCapabilities {
     /// Total size in GB of the mount reported in `build_disk_free_gb`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_disk_total_gb: Option<f64>,
-    /// Canonical path-topology preflight status (`/data/projects` + `/dp` alias).
+    /// Exact staging-root evidence when the dispatcher configures a worker
+    /// override. Canonical projects and temporary storage retain their own
+    /// measurements; they may live on different filesystems.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_disk: Option<StagingDiskProbe>,
+    /// Free space in GB on `/tmp`, retained independently of the tightest
+    /// mount. Its absolute safety floor can be violated even when a build
+    /// filesystem has a lower free-space ratio. Older workers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmp_disk_free_gb: Option<f64>,
+    /// Total size in GB of the mount reported in `tmp_disk_free_gb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmp_disk_total_gb: Option<f64>,
+    /// Worker-local path-topology preflight status.
     ///
     /// `Some(false)` indicates a hard preflight failure that should exclude this
-    /// worker from remote scheduling until a subsequent successful revalidation.
+    /// worker from requests for the probed mapping until successful revalidation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projects_root_ok: Option<bool>,
+    /// Exact roots inspected by the worker capability probe. Older workers
+    /// omit this scope, so their failed probe remains conservative for every
+    /// request. A different mapping still undergoes mandatory source admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_root_topology: Option<SourceTopology>,
     /// Machine-readable failure reason for path-topology preflight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projects_root_issue: Option<String>,
@@ -1047,6 +1606,23 @@ impl WorkerCapabilities {
         self.rustc_version.is_some()
     }
 
+    /// Whether this snapshot can satisfy a command's required runtime.
+    /// Use the same predicate for selection, affinity fallback and final slot
+    /// admission so historical success cannot override fresh negative evidence.
+    /// `cargo zigbuild` also needs usable Rust/Cargo, not just its two helpers.
+    #[must_use]
+    pub fn has_runtime(&self, required: RequiredRuntime) -> bool {
+        match required {
+            RequiredRuntime::None => true,
+            RequiredRuntime::Rust => self.has_rust(),
+            RequiredRuntime::Bun => self.has_bun(),
+            RequiredRuntime::Node => self.has_node(),
+            RequiredRuntime::Nix => self.has_nix(),
+            RequiredRuntime::Go => self.has_go(),
+            RequiredRuntime::Zig => self.has_rust() && self.has_zig(),
+        }
+    }
+
     /// Check whether `component` is installed for `toolchain`.
     ///
     /// Rustup reports pinned toolchains with a host-triple suffix. The request
@@ -1072,7 +1648,8 @@ impl WorkerCapabilities {
         self.go_version.is_some()
     }
 
-    /// Check if this worker can run `cargo zigbuild` cross-compiles.
+    /// Check whether this worker has both helpers used by `cargo zigbuild`.
+    /// Usable Rust/Cargo is checked separately by [`Self::has_runtime`].
     ///
     /// Requires BOTH halves of the toolchain: the `cargo-zigbuild` cargo
     /// subcommand and the `zig` binary it drives as the linker. Either one
@@ -1106,13 +1683,40 @@ impl WorkerCapabilities {
     /// are about that filesystem, not about a small tmpfs `/tmp` that happens
     /// to be the tightest mount. Falls back to the tightest-mount sample when
     /// the worker does not report a build-disk sample (older `rch-wkr`), which
-    /// is the conservative pre-GH-#78 behaviour.
+    /// is the conservative pre-GH-#78 behaviour. A configured staging root
+    /// instead requires complete evidence for both build locations and uses
+    /// the lower free-byte measurement; missing staging never falls back.
     pub fn build_disk_gb(&self) -> (Option<f64>, Option<f64>) {
+        if self.staging_disk.is_some() {
+            return self
+                .measured_build_disk_gb()
+                .map_or((None, None), |(free, total)| (Some(free), Some(total)));
+        }
         if self.build_disk_free_gb.is_some() {
             (self.build_disk_free_gb, self.build_disk_total_gb)
         } else {
             (self.disk_free_gb, self.disk_total_gb)
         }
+    }
+
+    /// Complete build-storage capacity, without the legacy `/tmp` fallback.
+    /// Reservations remain worker-wide, so the minimum free bytes across
+    /// usable build roots conservatively funds work on either filesystem.
+    pub fn measured_build_disk_gb(&self) -> Option<(f64, f64)> {
+        let projects = valid_build_disk_gb(self.build_disk_free_gb, self.build_disk_total_gb);
+        let Some(staging) = &self.staging_disk else {
+            return projects;
+        };
+        let staging = staging.measured_gb()?;
+        // A worker also serves shared-mirror requests, including explicitly
+        // scoped namespaces. Staging evidence alone cannot authorize their
+        // different filesystem, even if the default topology is fenced.
+        let projects = projects?;
+        Some(if staging.0 < projects.0 {
+            staging
+        } else {
+            projects
+        })
     }
 
     /// Check if the build disk is below the free-space threshold.
@@ -1126,6 +1730,52 @@ impl WorkerCapabilities {
     /// Returns `None` when probe data is unavailable (fail-open behavior).
     pub fn is_topology_healthy(&self) -> Option<bool> {
         self.projects_root_ok
+    }
+
+    /// A worker-local probe says nothing about different requested roots.
+    /// Missing or invalid scope retains the legacy conservative hard refusal;
+    /// confirmed request-specific source refusals are enforced separately.
+    pub fn is_topology_healthy_for(&self, requested: Option<&SourceTopology>) -> Option<bool> {
+        if let (Some(probed), Some(requested)) = (&self.projects_root_topology, requested)
+            && probed.validate().is_ok()
+            && requested.validate().is_ok()
+            && probed != requested
+        {
+            return None;
+        }
+        self.projects_root_ok
+    }
+
+    /// A scoped capability probe can prove a permanent physical conflict
+    /// before source admission runs. Missing paths and failed probes do not
+    /// prove this verdict. Legacy probes without exact roots stay uncertain.
+    pub fn source_topology_mismatch(&self) -> Option<SourceTopologyMismatch> {
+        if self.projects_root_ok != Some(false) {
+            return None;
+        }
+        let topology = self.projects_root_topology.as_ref()?;
+        topology.validate().ok()?;
+        let issue = self.projects_root_issue.as_deref()?;
+        if !matches!(issue, "canonical_not_directory" | "alias_not_directory")
+            && !issue
+                .strip_prefix("alias_wrong_target:")
+                .is_some_and(|path| path.starts_with('/'))
+        {
+            return None;
+        }
+        // Only machine verdicts and path metadata enter this bounded report.
+        // Distinguish live capability evidence from durable namespace refusals.
+        let mut detail = String::new();
+        for character in format!("worker capability probe confirmed {issue:?}").chars() {
+            if detail.len() + character.len_utf8() > 4096 {
+                break;
+            }
+            detail.push(character);
+        }
+        Some(SourceTopologyMismatch {
+            topology: topology.clone(),
+            detail,
+        })
     }
 }
 
@@ -1189,6 +1839,11 @@ pub struct PathTopologyConfig {
     /// Defaults to `/dp` when absent.
     #[serde(default)]
     pub alias_root: Option<String>,
+
+    /// Whether `canonical_root` was overridden by an ad-hoc `RCH_CANONICAL_PROJECT_ROOT`
+    /// environment variable that differs from the configured canonical root (bd-5edh1).
+    #[serde(skip)]
+    pub off_root: bool,
 }
 
 impl PathTopologyConfig {
@@ -1213,7 +1868,8 @@ impl PathTopologyConfig {
         let policy = crate::path_topology::PathTopologyPolicy::new(
             PathBuf::from(canonical),
             PathBuf::from(alias),
-        );
+        )
+        .with_off_root(self.off_root);
         match self
             .source_root
             .as_deref()
@@ -1232,6 +1888,9 @@ impl PathTopologyConfig {
 pub struct RchConfig {
     #[serde(default)]
     pub general: GeneralConfig,
+    /// Bounded slow-path control deadlines shared by client and daemon.
+    #[serde(default)]
+    pub timeouts: crate::timing::TimeoutsConfig,
     #[serde(default)]
     pub compilation: CompilationConfig,
     #[serde(default)]
@@ -1310,6 +1969,13 @@ pub struct JobsConfig {
     /// shared source mappings; defaults to the RCH job lease directory.
     #[serde(default)]
     pub rtk_tee_root: Option<PathBuf>,
+    /// Allow explicit argv rules to delegate non-compilation hook commands.
+    /// Unset/false preserves compilation-only interception.
+    #[serde(default)]
+    pub intercept_enabled: bool,
+    /// Ordered, operator-authorized rules. The first exact match wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<crate::job_rules::JobRule>,
 }
 
 /// Daemon status API over TCP (`[api]`).
@@ -1692,7 +2358,7 @@ pub struct GeneralConfig {
 }
 
 /// Environment variable passthrough configuration.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvironmentConfig {
     /// Allowlist of environment variables to forward to remote workers.
     #[serde(default)]
@@ -1700,6 +2366,21 @@ pub struct EnvironmentConfig {
     /// Persistent worker-side defaults (for example GOPROXY or NPM_CONFIG_REGISTRY).
     #[serde(default)]
     pub remote: std::collections::BTreeMap<String, String>,
+    /// Automatically forward validated Cargo artifact-size settings, including
+    /// custom profiles and build overrides. Exact allowlist entries still work
+    /// when this is disabled; arbitrary Cargo variables are never added.
+    #[serde(default = "default_true")]
+    pub forward_cargo_profile_settings: bool,
+}
+
+impl Default for EnvironmentConfig {
+    fn default() -> Self {
+        Self {
+            allowlist: Vec::new(),
+            remote: std::collections::BTreeMap::new(),
+            forward_cargo_profile_settings: true,
+        }
+    }
 }
 
 impl Default for GeneralConfig {
@@ -2059,7 +2740,10 @@ impl Default for SelfTestConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CircuitBreakerConfig {
     /// Consecutive failures to open circuit.
-    #[serde(default = "default_circuit_failure_threshold")]
+    #[serde(
+        default = "default_circuit_failure_threshold",
+        alias = "down_after_failures"
+    )]
     pub failure_threshold: u32,
     /// Consecutive successes to close circuit.
     #[serde(default = "default_circuit_success_threshold")]
@@ -2097,6 +2781,11 @@ pub struct CircuitBreakerConfig {
     /// disable the backoff.
     #[serde(default = "default_circuit_open_cooldown_max_secs")]
     pub open_cooldown_max_secs: u64,
+    /// Minimum interval between single SSH recovery attempts for an offline
+    /// worker. Health checks own these attempts; other background services stay
+    /// quiet. A longer `open_cooldown_secs` also applies to these probes.
+    #[serde(default = "default_recovery_probe_interval_secs")]
+    pub recovery_probe_interval_secs: u64,
 }
 
 impl Default for CircuitBreakerConfig {
@@ -2110,11 +2799,21 @@ impl Default for CircuitBreakerConfig {
             half_open_max_probes: default_circuit_half_open_max_probes(),
             command_failure_threshold: default_circuit_command_failure_threshold(),
             open_cooldown_max_secs: default_circuit_open_cooldown_max_secs(),
+            recovery_probe_interval_secs: default_recovery_probe_interval_secs(),
         }
     }
 }
 
 impl CircuitBreakerConfig {
+    /// A zero setting must not create a busy reconnect loop. One second is
+    /// useful for diagnostics/tests; the production default is five minutes.
+    pub fn recovery_probe_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.recovery_probe_interval_secs
+                .max(self.open_cooldown_secs)
+                .max(1),
+        )
+    }
     /// Effective cooldown (ms) for the given reopen streak, with exponential
     /// backoff capped at `open_cooldown_max_secs`. `reopen_streak` counts
     /// Open transitions since the circuit last closed (1 = first open).
@@ -2128,6 +2827,58 @@ impl CircuitBreakerConfig {
         let exponent = reopen_streak.saturating_sub(1).min(16);
         base_ms.saturating_mul(1u64 << exponent).min(cap_ms)
     }
+}
+
+const PROBE_PENDING: u8 = 0;
+const PROBE_COMMITTED: u8 = 1;
+const PROBE_ABANDONED: u8 = 2;
+
+/// Circuit admission held between worker selection and durable build ownership.
+///
+/// Dropping an uncommitted permit returns its half-open probe immediately, even
+/// when the selecting future is cancelled. Committing hands that probe to the
+/// existing circuit policy: a recorded circuit outcome or transition settles it.
+#[derive(Debug)]
+pub struct CircuitSelectionPermit {
+    probe: Option<Arc<AtomicU8>>,
+}
+
+impl CircuitSelectionPermit {
+    /// Transfer the admitted operation's probe to circuit outcome accounting.
+    pub fn commit(self) {
+        if let Some(probe) = &self.probe {
+            probe.store(PROBE_COMMITTED, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for CircuitSelectionPermit {
+    fn drop(&mut self) {
+        if let Some(probe) = &self.probe {
+            let _ = probe.compare_exchange(
+                PROBE_PENDING,
+                PROBE_ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+}
+
+/// Circuit events counted since they were last taken with
+/// [`CircuitStats::take_event_counts`].
+///
+/// Every failure, trip and recovery passes through [`CircuitStats::record_failure`],
+/// [`CircuitStats::open`] or [`CircuitStats::close`], so these counts see them all,
+/// whichever subsystem drove the circuit. rchd exports them as Prometheus counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CircuitEventCounts {
+    /// Failures recorded against the circuit.
+    pub failures: u64,
+    /// Transitions into Open.
+    pub trips: u64,
+    /// Transitions from Open or HalfOpen into Closed.
+    pub recoveries: u64,
 }
 
 /// Circuit breaker statistics for tracking state transitions.
@@ -2152,6 +2903,10 @@ pub struct CircuitStats {
     last_state_change: u64,
     /// Current active probes in half-open state.
     active_probes: u32,
+    /// Selection probes, including cancellable reservations not yet handed to
+    /// an operation. Identity is scoped to this circuit incarnation; transitions
+    /// clear the list so an old permit cannot release or admit a new probe.
+    selection_probes: Vec<Arc<AtomicU8>>,
     /// Consecutive command-class failures (telemetry poll exhaustion, probe
     /// sessions that connected but never completed). Reset only by a
     /// command-class success or a circuit close — NOT by a liveness success,
@@ -2163,6 +2918,8 @@ pub struct CircuitStats {
     /// Recent health check results (true=success, false=failure).
     /// Used for history visualization in status display.
     recent_results: Vec<bool>,
+    /// Failures, trips and recoveries not yet taken for export.
+    untaken_events: CircuitEventCounts,
 }
 
 /// Maximum number of recent results to keep for history visualization.
@@ -2180,10 +2937,17 @@ impl CircuitStats {
             opened_at: None,
             last_state_change: Self::now_millis(),
             active_probes: 0,
+            selection_probes: Vec::new(),
             consecutive_command_failures: 0,
             reopen_streak: 0,
             recent_results: Vec::with_capacity(CIRCUIT_HISTORY_SIZE),
+            untaken_events: CircuitEventCounts::default(),
         }
+    }
+
+    /// Take the failures, trips and recoveries counted since the last call.
+    pub fn take_event_counts(&mut self) -> CircuitEventCounts {
+        std::mem::take(&mut self.untaken_events)
     }
 
     /// Consecutive command-class failures observed since the last
@@ -2251,9 +3015,7 @@ impl CircuitStats {
 
         if self.state == CircuitState::HalfOpen {
             self.consecutive_successes += 1;
-            if self.active_probes > 0 {
-                self.active_probes -= 1;
-            }
+            self.finish_probe();
         }
     }
 
@@ -2264,13 +3026,12 @@ impl CircuitStats {
     pub fn record_failure(&mut self) {
         self.window_failures += 1;
         self.consecutive_failures += 1;
+        self.untaken_events.failures = self.untaken_events.failures.saturating_add(1);
         self.push_result(false);
 
         if self.state == CircuitState::HalfOpen {
             self.consecutive_successes = 0;
-            if self.active_probes > 0 {
-                self.active_probes -= 1;
-            }
+            self.finish_probe();
         }
     }
 
@@ -2342,7 +3103,63 @@ impl CircuitStats {
             return false;
         }
 
-        self.active_probes < config.half_open_max_probes
+        let reserved = self
+            .selection_probes
+            .iter()
+            .filter(|probe| probe.load(Ordering::Acquire) != PROBE_ABANDONED)
+            .count();
+        u64::from(self.active_probes).saturating_add(reserved as u64)
+            < u64::from(config.half_open_max_probes)
+    }
+
+    /// Atomically recheck the circuit and reserve a selection's probe budget.
+    pub fn reserve_selection(
+        &mut self,
+        config: &CircuitBreakerConfig,
+    ) -> Option<CircuitSelectionPermit> {
+        match self.state {
+            CircuitState::Open => None,
+            CircuitState::Closed => Some(CircuitSelectionPermit { probe: None }),
+            CircuitState::HalfOpen => {
+                self.selection_probes
+                    .retain(|probe| probe.load(Ordering::Acquire) != PROBE_ABANDONED);
+                if !self.can_probe(config) {
+                    return None;
+                }
+                let probe = Arc::new(AtomicU8::new(PROBE_PENDING));
+                self.selection_probes.push(Arc::clone(&probe));
+                Some(CircuitSelectionPermit { probe: Some(probe) })
+            }
+        }
+    }
+
+    /// Revalidate a selection at the slot-accounting boundary. A circuit that
+    /// reopened, entered a different half-open generation, or lost its permit
+    /// must not admit work from an earlier eligibility snapshot.
+    pub fn allows_selection(&self, permit: &CircuitSelectionPermit) -> bool {
+        match self.state {
+            CircuitState::Closed => true,
+            CircuitState::Open => false,
+            CircuitState::HalfOpen => permit.probe.as_ref().is_some_and(|probe| {
+                probe.load(Ordering::Acquire) == PROBE_PENDING
+                    && self
+                        .selection_probes
+                        .iter()
+                        .any(|current| Arc::ptr_eq(current, probe))
+            }),
+        }
+    }
+
+    fn finish_probe(&mut self) {
+        if self.active_probes > 0 {
+            self.active_probes -= 1;
+        } else if let Some(index) = self
+            .selection_probes
+            .iter()
+            .position(|probe| probe.load(Ordering::Acquire) == PROBE_COMMITTED)
+        {
+            self.selection_probes.swap_remove(index);
+        }
     }
 
     /// Start a probe request in half-open state.
@@ -2364,9 +3181,11 @@ impl CircuitStats {
             self.last_state_change = Self::now_millis();
             self.consecutive_successes = 0;
             self.active_probes = 0;
+            self.selection_probes.clear();
             // Every open without an intervening close lengthens the next
             // cooldown (see `CircuitBreakerConfig::cooldown_ms_for_streak`).
             self.reopen_streak = self.reopen_streak.saturating_add(1);
+            self.untaken_events.trips = self.untaken_events.trips.saturating_add(1);
         }
     }
 
@@ -2377,6 +3196,7 @@ impl CircuitStats {
             self.last_state_change = Self::now_millis();
             self.consecutive_successes = 0;
             self.active_probes = 0;
+            self.selection_probes.clear();
         }
     }
 
@@ -2389,6 +3209,7 @@ impl CircuitStats {
             self.consecutive_failures = 0;
             self.consecutive_successes = 0;
             self.active_probes = 0;
+            self.selection_probes.clear();
             self.consecutive_command_failures = 0;
             self.reopen_streak = 0;
             // Reset the window on close, INCLUDING the recent-results history
@@ -2399,6 +3220,7 @@ impl CircuitStats {
             self.window_successes = 0;
             self.window_failures = 0;
             self.recent_results.clear();
+            self.untaken_events.recoveries = self.untaken_events.recoveries.saturating_add(1);
         }
     }
 
@@ -2934,17 +3756,35 @@ pub struct TransferConfig {
     /// zstd compression level (1-19).
     #[serde(default = "default_compression")]
     pub compression_level: u32,
-    /// Patterns to exclude from transfer.
+    /// Patterns to exclude from source upload.
     #[serde(default = "default_excludes")]
     pub exclude_patterns: Vec<String>,
+    /// Literal directories relative to the Cargo target root to omit from
+    /// artifact return. Additive to built-in cache exclusions; never applied
+    /// to source uploads or inherited from their exclude patterns.
+    #[serde(default)]
+    pub cargo_retrieval_exclude_dirs: Vec<String>,
+    /// Built-in default exclude patterns that a custom `exclude_patterns` list
+    /// omits on purpose (for example `*.pem` when TLS test fixtures must reach
+    /// workers). Only the omitted-defaults diagnostics read it; it never
+    /// changes what is transferred (bd-rqjaj).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_defaults_acknowledged: Vec<String>,
     /// SSH keepalive interval in seconds (`ssh -o ServerAliveInterval=<N>`).
     ///
     /// When unset, build transfers use 15 seconds. Zero defers to OpenSSH configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_server_alive_interval_secs: Option<u64>,
-    /// SSH ControlPersist idle timeout in seconds (`ssh -o ControlPersist=<N>s`).
+    /// Optional SSH connection-reuse idle window in seconds.
     ///
-    /// - Unset preserves OpenSSH defaults (ControlPersist enabled by default via mux).
+    /// Positive values enable one supervised foreground connection across a
+    /// Unix dispatch's control, transfer and execution channels. A matching
+    /// daemon pool lends its connection under an open build-bound lease and
+    /// retains it for later dispatches; unavailable or busy pools use a
+    /// dedicated connection reaped after cleanup. No detached ControlPersist
+    /// process is left behind. Windows and automatic recovery retain their
+    /// one-shot transports.
+    /// - Unset does not request connection reuse.
     /// - `0` disables persistence (`ControlPersist=no`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_control_persist_secs: Option<u64>,
@@ -3079,6 +3919,8 @@ impl Default for TransferConfig {
             retrieval_min_free_bytes: 0,
             compression_level: 3,
             exclude_patterns: default_excludes(),
+            cargo_retrieval_exclude_dirs: Vec::new(),
+            exclude_defaults_acknowledged: Vec::new(),
             ssh_server_alive_interval_secs: None,
             ssh_control_persist_secs: None,
             remote_base: default_remote_base(),
@@ -3102,6 +3944,47 @@ impl Default for TransferConfig {
 }
 
 impl TransferConfig {
+    /// Keep retrieval policy anchored and literal. A wildcard or an aliasing
+    /// spelling cannot establish that every required Cargo output survives.
+    pub fn validate_cargo_retrieval_exclude_dirs(&self) -> Result<(), String> {
+        if self.cargo_retrieval_exclude_dirs.len() > 128 {
+            return Err(
+                "transfer.cargo_retrieval_exclude_dirs accepts at most 128 directories".into(),
+            );
+        }
+        for (index, directory) in self.cargo_retrieval_exclude_dirs.iter().enumerate() {
+            if directory.is_empty()
+                || directory.len() > 4096
+                || directory.trim() != directory
+                || directory.chars().any(char::is_control)
+                || directory.contains(['\\', ':', '*', '?', '[', ']'])
+                || directory
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | ".."))
+            {
+                return Err(format!(
+                    "transfer.cargo_retrieval_exclude_dirs[{index}] must be a literal target-relative directory without traversal, glob syntax, or leading/trailing slashes"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Built-in default exclude patterns that `exclude_patterns` lacks and
+    /// `exclude_defaults_acknowledged` does not list. A configured list replaces
+    /// the defaults, so without this check defaults added after the list was
+    /// written (agent state, credentials) are dropped silently (bd-rqjaj).
+    #[must_use]
+    pub fn unacknowledged_omitted_default_excludes(&self) -> Vec<String> {
+        default_excludes()
+            .into_iter()
+            .filter(|pattern| {
+                !self.exclude_patterns.contains(pattern)
+                    && !self.exclude_defaults_acknowledged.contains(pattern)
+            })
+            .collect()
+    }
+
     /// Smallest accepted explicit source-sync timeout (one second).
     pub const MIN_SYNC_TIMEOUT_MS: u64 = 1_000;
     /// Largest accepted explicit or derived source-sync timeout (one hour).
@@ -3449,6 +4332,50 @@ pub fn validate_remote_base(path: &str) -> Result<String, String> {
     }
 
     Ok(normalized)
+}
+
+/// Validate an operator's worker-local POSIX staging path without consulting
+/// the dispatcher's filesystem or expanding its environment. Existing source
+/// namespace ownership and native preflight remain authoritative on the host.
+pub fn validate_worker_remote_base(
+    path: &str,
+    declared_os: Option<&str>,
+) -> Result<String, String> {
+    if declared_os.is_some_and(|os| os.trim().eq_ignore_ascii_case("windows")) {
+        return Err("worker remote_base overrides require a POSIX worker; Windows uses its native staging layout".into());
+    }
+    if !path.starts_with('/')
+        || path.len() > 4096
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return Err("worker remote_base must be a literal bounded absolute POSIX path".into());
+    }
+    let normalized = validate_remote_base(path)?;
+    SourceTopology {
+        canonical_root: normalized.clone(),
+        alias_root: normalized.clone(),
+    }
+    .validate()
+    .map_err(str::to_owned)?;
+    Ok(normalized)
+}
+
+/// Share literal-path validation across worker configuration, admission replies
+/// and retained recovery snapshots. Platform admission is checked separately.
+pub fn deserialize_worker_remote_base<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .as_deref()
+        .map(|path| validate_worker_remote_base(path, None))
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
+fn default_recovery_probe_interval_secs() -> u64 {
+    300
 }
 
 fn default_circuit_failure_threshold() -> u32 {
@@ -4395,11 +5322,13 @@ retry_max = 2
             half_open_max_probes: 2,
             command_failure_threshold: 4,
             open_cooldown_max_secs: 900,
+            recovery_probe_interval_secs: 600,
         };
         let json = serde_json::to_string(&config).unwrap();
         let parsed: CircuitBreakerConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.command_failure_threshold, 4);
         assert_eq!(parsed.open_cooldown_max_secs, 900);
+        assert_eq!(parsed.recovery_probe_interval_secs, 600);
         assert_eq!(parsed.failure_threshold, 5);
         assert_eq!(parsed.success_threshold, 3);
         assert_eq!(parsed.error_rate_threshold, 0.75);
@@ -4446,6 +5375,37 @@ retry_max = 2
 
         caps.rustc_version = Some("rustc 1.76.0 (07dca489a 2024-02-04)".to_string());
         assert!(caps.has_rust());
+    }
+
+    #[test]
+    fn failed_cargo_probe_blocks_rust_runtimes_without_discarding_other_facts() {
+        // Successful probe JSON may retain inventories even when executable
+        // Cargo failed. Those inventories must not restore Rust eligibility.
+        let mut caps: WorkerCapabilities = serde_json::from_value(serde_json::json!({
+            "rustup_toolchains": ["nightly-fixture"],
+            "rustup_components": ["nightly-fixture:clippy"],
+            "node_version": "v22.0.0",
+            "zig_version": "0.14.0",
+            "cargo_zigbuild_version": "0.20.0",
+            "probe_warnings": ["worker Cargo execution check failed: toolchain Cargo refused"]
+        }))
+        .unwrap();
+
+        assert!(caps.has_zig(), "helper inventory remains available");
+        assert!(!caps.has_runtime(RequiredRuntime::Rust));
+        assert!(!caps.has_runtime(RequiredRuntime::Zig));
+        assert!(caps.has_runtime(RequiredRuntime::Node));
+        assert!(caps.has_runtime(RequiredRuntime::None));
+        assert!(caps.has_rustup_component("nightly-fixture", "clippy"));
+
+        // Fresh positive execution evidence restores both Cargo routes.
+        caps.rustc_version = Some("1.100.0-nightly".into());
+        caps.probe_warnings.clear();
+        let refreshed: WorkerCapabilities =
+            serde_json::from_slice(&serde_json::to_vec(&caps).unwrap()).unwrap();
+        assert!(refreshed.has_runtime(RequiredRuntime::Rust));
+        assert!(refreshed.has_runtime(RequiredRuntime::Zig));
+        assert!(refreshed.has_runtime(RequiredRuntime::Node));
     }
 
     #[test]
@@ -4643,6 +5603,71 @@ retry_max = 2
     }
 
     #[test]
+    fn test_worker_capabilities_preserve_pending_tool_facts_on_the_wire() {
+        let legacy = serde_json::json!({
+            "node_version": "v20.11.0",
+            "tools_present": ["clang"],
+            "tools_absent": ["missing-linker"],
+        });
+        let capabilities: WorkerCapabilities = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(capabilities.tools_pending.is_empty());
+        assert_eq!(serde_json::to_value(&capabilities).unwrap(), legacy);
+
+        let partial = serde_json::json!({
+            "node_version": "v20.11.0",
+            "tools_present": ["clang"],
+            "tools_absent": ["missing-linker"],
+            "tools_pending": ["slow-formatter", "unstarted-checker"],
+            "probe_warnings": ["slow-formatter probe timed out"],
+        });
+        let capabilities: WorkerCapabilities = serde_json::from_value(partial.clone()).unwrap();
+        assert_eq!(
+            capabilities.tools_pending,
+            ["slow-formatter", "unstarted-checker"]
+        );
+        assert_eq!(capabilities.tools_present, ["clang"]);
+        assert_eq!(capabilities.tools_absent, ["missing-linker"]);
+        assert!(capabilities.has_node());
+        assert_eq!(serde_json::to_value(&capabilities).unwrap(), partial);
+    }
+
+    #[test]
+    fn native_tool_capabilities_keep_aliases_and_unverified_facts_separate() {
+        let legacy: WorkerCapabilities = serde_json::from_value(serde_json::json!({
+            "tools_present": ["clang"],
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.native_tools.missing_reason("clang"),
+            Some("unprobed")
+        );
+        let observed = serde_json::json!({
+            "tools_present": ["gcc"],
+            "native_tools": {
+                "present": ["clang", "cc", "gcc", "make"],
+                "absent": ["gcc", "make"],
+                "pending": ["make"],
+            },
+        });
+        let capabilities: WorkerCapabilities = serde_json::from_value(observed.clone()).unwrap();
+        assert_eq!(capabilities.native_tools.missing_reason("clang"), None);
+        assert_eq!(capabilities.native_tools.missing_reason("cc"), None);
+        assert_eq!(
+            capabilities.native_tools.missing_reason("c++"),
+            Some("unprobed")
+        );
+        assert_eq!(
+            capabilities.native_tools.missing_reason("gcc"),
+            Some("probe_failed")
+        );
+        assert_eq!(
+            capabilities.native_tools.missing_reason("make"),
+            Some("probe_pending")
+        );
+        assert_eq!(serde_json::to_value(capabilities).unwrap(), observed);
+    }
+
+    #[test]
     fn test_worker_capabilities_serialization_with_versions() {
         let _guard = test_guard!();
         let caps = WorkerCapabilities {
@@ -4719,6 +5744,221 @@ retry_max = 2
 
         caps.projects_root_ok = Some(false);
         assert_eq!(caps.is_topology_healthy(), Some(false));
+    }
+
+    #[test]
+    fn test_worker_capabilities_topology_health_is_scoped_to_probed_roots() {
+        let probed = SourceTopology {
+            canonical_root: "/data/projects".into(),
+            alias_root: "/dp".into(),
+        };
+        let requested = SourceTopology {
+            canonical_root: "/Users/dispatcher/projects".into(),
+            alias_root: "/dp".into(),
+        };
+        let mut caps = WorkerCapabilities {
+            projects_root_ok: Some(false),
+            projects_root_topology: Some(probed.clone()),
+            ..Default::default()
+        };
+        assert_eq!(caps.is_topology_healthy_for(Some(&probed)), Some(false));
+        assert_eq!(caps.is_topology_healthy_for(Some(&requested)), None);
+        assert_eq!(caps.is_topology_healthy_for(None), Some(false));
+        caps.projects_root_topology = None;
+        assert_eq!(caps.is_topology_healthy_for(Some(&requested)), Some(false));
+        caps.projects_root_topology = Some(SourceTopology {
+            canonical_root: "../not-a-root".into(),
+            alias_root: "/dp".into(),
+        });
+        assert_eq!(caps.is_topology_healthy_for(Some(&requested)), Some(false));
+        let wire = serde_json::to_string(&caps).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WorkerCapabilities>(&wire)
+                .unwrap()
+                .projects_root_topology,
+            caps.projects_root_topology
+        );
+    }
+
+    #[test]
+    fn source_topology_reports_reject_unsafe_or_unbounded_metadata() {
+        let valid = SourceTopology {
+            canonical_root: "/Users/dispatcher/projects".into(),
+            alias_root: "/dp".into(),
+        };
+        assert!(valid.validate().is_ok());
+        for root in [
+            "/",
+            "relative",
+            "/dp/",
+            "/dp/../other",
+            "/dp//other",
+            "/dp/./other",
+            "/dp\nother",
+            "/dp\u{1b}[2J",
+            "/dp\\other",
+        ] {
+            let mut invalid = valid.clone();
+            invalid.alias_root = root.into();
+            assert!(invalid.validate().is_err(), "accepted unsafe root {root:?}");
+        }
+        for detail in [
+            String::new(),
+            "\n".into(),
+            "terminal\u{1b}[2J".into(),
+            "x".repeat(4097),
+        ] {
+            assert!(
+                SourceTopologyMismatch {
+                    topology: valid.clone(),
+                    detail
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        assert!(
+            SourceTopologyMismatch {
+                topology: valid,
+                detail: "conflicting alias base: /dp -> /data/projects".into()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn worker_remote_base_resolves_only_isolated_source_namespaces() {
+        let mirrored = SourceTopology {
+            canonical_root: "/data/projects".into(),
+            alias_root: "/dp".into(),
+        };
+        let staged = SourceTopology {
+            canonical_root: "/data/tmp/rch".into(),
+            alias_root: "/data/tmp/rch".into(),
+        };
+        let worker_base = "/Users/builder/rch-staging";
+        assert_eq!(
+            mirrored
+                .for_worker_remote_base(false, Some(worker_base))
+                .unwrap(),
+            mirrored
+        );
+        assert!(
+            mirrored
+                .for_worker_remote_base(true, Some(worker_base))
+                .is_err()
+        );
+        assert_eq!(staged.for_worker_remote_base(true, None).unwrap(), staged);
+        assert!(
+            SourceTopology {
+                canonical_root: "/tmp".into(),
+                alias_root: "/tmp".into(),
+            }
+            .for_worker_remote_base(true, None)
+            .is_err()
+        );
+        let resolved = staged
+            .for_worker_remote_base(true, Some(worker_base))
+            .unwrap();
+        assert_eq!(resolved.canonical_root, worker_base);
+        assert_eq!(resolved.alias_root, worker_base);
+        assert_eq!(staged.canonical_root, "/data/tmp/rch");
+        // Native preflight still reports just the exact pair of physical roots.
+        let native: SourceTopology = serde_json::from_value(serde_json::json!({
+            "canonical_root": worker_base, "alias_root": worker_base
+        }))
+        .unwrap();
+        assert_eq!(resolved, native);
+    }
+
+    #[test]
+    fn worker_remote_base_requires_literal_safe_posix_storage() {
+        for path in [
+            "",
+            "/",
+            "/tmp",
+            "relative/rch",
+            "~/rch",
+            "$HOME/rch",
+            "/data/../rch",
+            "/data/./rch",
+            "/data//rch",
+            "/data/rch\\other",
+            "/data/rch\nother",
+            "C:/rch",
+            "//server/rch",
+        ] {
+            assert!(validate_worker_remote_base(path, None).is_err(), "{path:?}");
+        }
+        assert!(validate_worker_remote_base(&format!("/data/{}", "a".repeat(4096)), None).is_err());
+        assert!(validate_worker_remote_base("/data/rch", Some("WINDOWS")).is_err());
+        for os in [None, Some("linux"), Some("darwin")] {
+            assert_eq!(
+                validate_worker_remote_base("/Volumes/Build Disk/rch///", os).unwrap(),
+                "/Volumes/Build Disk/rch"
+            );
+        }
+        let original = WorkerConfig {
+            remote_base: Some("/Users/builder/rch-staging".into()),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&original).unwrap();
+        let restored: WorkerConfig = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(restored.remote_base, original.remote_base);
+        let mut invalid = wire;
+        invalid["remote_base"] = serde_json::json!("~/dispatcher-home");
+        assert!(serde_json::from_value::<WorkerConfig>(invalid).is_err());
+        assert!(
+            serde_json::to_value(WorkerConfig::default())
+                .unwrap()
+                .get("remote_base")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn source_topology_capability_verdict_requires_scoped_physical_evidence() {
+        let mut capabilities = WorkerCapabilities {
+            projects_root_ok: Some(false),
+            projects_root_topology: Some(SourceTopology {
+                canonical_root: "/projects".into(),
+                alias_root: "/dp".into(),
+            }),
+            ..Default::default()
+        };
+        for issue in [
+            "canonical_not_directory",
+            "alias_not_directory",
+            "alias_wrong_target:/other\npath",
+        ] {
+            capabilities.projects_root_issue = Some(issue.into());
+            let mismatch = capabilities.source_topology_mismatch().unwrap();
+            assert!(mismatch.validate().is_ok());
+            assert!(!mismatch.detail.chars().any(char::is_control));
+            assert!(mismatch.detail.starts_with("worker capability probe"));
+        }
+        for issue in [
+            "canonical_missing",
+            "alias_missing",
+            "alias_not_symlink",
+            "alias_wrong_target:",
+            "alias_wrong_target:relative",
+            "canonical_probe_error:permission denied",
+            "alias_resolve_error:permission denied",
+        ] {
+            capabilities.projects_root_issue = Some(issue.into());
+            assert!(
+                capabilities.source_topology_mismatch().is_none(),
+                "misclassified {issue}"
+            );
+        }
+        capabilities.projects_root_issue = Some("canonical_not_directory".into());
+        capabilities.projects_root_ok = Some(true);
+        assert!(capabilities.source_topology_mismatch().is_none());
+        capabilities.projects_root_ok = Some(false);
+        capabilities.projects_root_topology = None;
+        assert!(capabilities.source_topology_mismatch().is_none());
     }
 
     #[test]
@@ -4865,8 +6105,12 @@ retry_max = 2
                 user: "user".to_string(),
                 identity_file: "~/.ssh/id_rsa".to_string(),
                 slots_available: 8,
+                reserved_slots: Some(2),
                 speed_score: 75.0,
                 declared_os: None,
+                remote_base: None,
+                project_lane: 0,
+                disk_budget: None,
             }),
             reason: SelectionReason::Success,
             build_id: None,
@@ -4959,8 +6203,12 @@ retry_max = 2
                 user: "ubuntu".to_string(),
                 identity_file: "/path/to/key".to_string(),
                 slots_available: 16,
+                reserved_slots: Some(3),
                 speed_score: 90.5,
                 declared_os: None,
+                remote_base: None,
+                project_lane: 0,
+                disk_budget: BuildDiskBudget::cold_for_command("cargo test --workspace"),
             }),
             reason: SelectionReason::Success,
             build_id: None,
@@ -4975,7 +6223,355 @@ retry_max = 2
         assert_eq!(worker.id.as_str(), "worker-1");
         assert_eq!(worker.host, "192.168.1.100");
         assert_eq!(worker.slots_available, 16);
+        assert_eq!(worker.reserved_slots, Some(3));
+        assert_eq!(
+            worker.disk_budget,
+            BuildDiskBudget::cold_for_command("cargo test --workspace")
+        );
         assert_eq!(parsed.reason, SelectionReason::Success);
+    }
+
+    #[test]
+    fn selected_worker_without_reservation_does_not_infer_one_from_free_slots() {
+        let worker: SelectedWorker = serde_json::from_value(serde_json::json!({
+            "id": "preview-or-legacy",
+            "host": "worker.example",
+            "user": "builder",
+            "identity_file": "key",
+            "slots_available": 64,
+            "speed_score": 90.0
+        }))
+        .unwrap();
+        assert_eq!(worker.reserved_slots, None);
+        assert!(
+            serde_json::to_value(worker)
+                .unwrap()
+                .get("reserved_slots")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn build_disk_budget_incident_and_small_build_controls() {
+        assert_eq!(BuildDiskBudget::growth_budget_gib(21.0), 27);
+        assert_eq!(BuildDiskBudget::growth_budget_gib(2.0), 4);
+        assert_eq!(
+            BuildDiskBudget::cold_growth_gib("cargo test --workspace"),
+            Some(32)
+        );
+        assert_eq!(BuildDiskBudget::cold_growth_gib("cargo check"), Some(2));
+        assert_eq!(BuildDiskBudget::cold_growth_gib("echo hello"), None);
+        for invalid in [f64::NAN, f64::INFINITY, -1.0] {
+            assert_eq!(BuildDiskBudget::growth_budget_gib(invalid), u32::MAX);
+        }
+    }
+
+    #[test]
+    fn build_disk_budget_cargo_scope_reads_quoted_flags_and_aliases() {
+        for (command, expected) in [
+            ("cargo test '--workspace'", 32),
+            (r#"cargo test "--workspace""#, 32),
+            ("cargo test --work'space'", 32),
+            (r"cargo test --work\space", 32),
+            ("cargo t '--all'", 32),
+            ("cargo +nightly t '--all-targets'", 32),
+            ("cargo b '--all-features'", 16),
+            ("cargo c '--workspace'", 8),
+            ("cargo +nightly check '--workspace'", 8),
+            ("cargo clippy '--all-targets'", 8),
+            ("cargo bench '--workspace'", 32),
+            ("cargo nextest run '--workspace'", 32),
+            ("cargo-zigbuild zigbuild '--workspace'", 16),
+            ("cargo-xwin build '--workspace'", 16),
+        ] {
+            assert_eq!(
+                BuildDiskBudget::cold_growth_gib(command),
+                Some(expected),
+                "scope for {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_disk_budget_cargo_scope_consumes_option_operands() {
+        for (command, expected) in [
+            ("cargo test --test '--workspace'", 24),
+            ("cargo test --test --workspace", 24),
+            ("cargo test --test=--workspace", 24),
+            ("cargo test --bin '--all'", 24),
+            ("cargo test --bin --all-features", 24),
+            ("cargo test --example=--all-targets", 24),
+            ("cargo test --features '--all-features'", 24),
+            ("cargo test -F '--workspace'", 24),
+            ("cargo test -qF '--workspace'", 24),
+            ("cargo --config 'alias.w=--workspace' test", 24),
+            ("cargo test --test '--workspace' --all-targets", 32),
+            ("cargo nextest run -E '--workspace'", 24),
+            ("cargo nextest run --filterset=--workspace", 24),
+            ("cargo nextest run -P '--workspace'", 24),
+            ("cargo build --bin '--workspace'", 8),
+            ("cargo check --bin '--all'", 2),
+        ] {
+            assert_eq!(
+                BuildDiskBudget::cold_growth_gib(command),
+                Some(expected),
+                "scope for {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_disk_budget_cargo_scope_stops_at_program_arguments() {
+        for (command, expected) in [
+            ("cargo test -- --workspace", 24),
+            ("cargo test '--' '--all-targets'", 24),
+            ("cargo run -- --all-features", 8),
+            ("cargo test -- $FILTER", 24),
+            ("cargo run -- $OPTIONS", 8),
+            ("cargo test --workspace -- --ignored", 32),
+            ("cargo test --test '--workspace' -- --all-targets", 24),
+        ] {
+            assert_eq!(
+                BuildDiskBudget::cold_growth_gib(command),
+                Some(expected),
+                "scope for {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_disk_budget_cargo_scope_follows_extracted_compilation() {
+        for (command, expected) in [
+            ("env SCOPE=--workspace cargo test", 24),
+            ("env NOTE='scope --workspace ignored' cargo test", 24),
+            ("SCOPE='--workspace' cargo check", 2),
+            ("env -u SCOPE cargo test '--workspace'", 32),
+            ("time cargo check '--workspace'", 8),
+            ("timeout 30s cargo check", 2),
+            ("bash -c 'cargo test --workspace'", 32),
+            ("sh -c 'cargo test -- --workspace'", 24),
+            ("printf '%s' --workspace && cargo test", 24),
+            ("cargo test --workspace && cargo check", 2),
+            ("cargo check && cargo test '--workspace'", 32),
+            ("bash -c 'cargo test --workspace && cargo check'", 2),
+            ("cargo test | grep -- '--workspace'", 24),
+            ("cargo test | grep -- --workspace", 24),
+            ("cargo test &", 24),
+        ] {
+            assert_eq!(
+                BuildDiskBudget::cold_growth_gib(command),
+                Some(expected),
+                "scope for {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_disk_budget_cargo_scope_keeps_unknown_argv_conservative() {
+        for (command, expected) in [
+            ("cargo test $CARGO_SCOPE", 32),
+            ("cargo check --features $FEATURES", 8),
+            ("cargo build --features 'feature*'", 16),
+            ("cargo test --test", 32),
+            ("cargo check 'unterminated", 8),
+            ("cargo check >build.log --workspace", 8),
+            ("cargo test --workspace>build.log", 32),
+            ("cargo test --workspace>&2", 32),
+            ("cargo check >build.log", 8),
+        ] {
+            assert_eq!(
+                BuildDiskBudget::cold_growth_gib(command),
+                Some(expected),
+                "scope for {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_disk_budget_cargo_scope_preserves_other_kind_priors_and_refusals() {
+        for (command, expected) in [
+            ("cargo doc '--workspace'", 8),
+            ("rustc foo.rs", 2),
+            ("go test ./...", 4),
+            ("make", 16),
+        ] {
+            assert_eq!(
+                BuildDiskBudget::cold_growth_gib(command),
+                Some(expected),
+                "prior for {command:?}"
+            );
+        }
+        for command in [
+            "echo --workspace",
+            "cargo clean --workspace",
+            "cargo metadata --all-features",
+            "cargo test || cargo check --workspace",
+            "env -C /other cargo test --workspace",
+        ] {
+            assert_eq!(
+                BuildDiskBudget::cold_growth_gib(command),
+                None,
+                "refused command {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_disk_budget_shared_scope_preserves_public_family_contract() {
+        for (command, expected_scope, expected_prior) in [
+            ("cargo test '--workspace'", true, Some(32)),
+            ("cargo test --test --workspace", false, Some(24)),
+            ("cargo test -- --workspace", false, Some(24)),
+            ("cargo test --workspace && cargo check", false, Some(2)),
+            ("cargo check $SCOPE", true, Some(8)),
+            ("cargo doc '--workspace'", true, Some(8)),
+            ("cargo doc --bin --workspace", false, Some(8)),
+            ("make --all-targets", true, Some(16)),
+            ("make '--all-targets'", false, Some(16)),
+            ("echo --workspace", true, None),
+        ] {
+            assert_eq!(
+                BuildDiskBudget::has_wide_scope(command),
+                expected_scope,
+                "family scope for {command:?}"
+            );
+            assert_eq!(
+                BuildDiskBudget::cold_growth_gib(command),
+                expected_prior,
+                "cold prior for {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_disk_observations_reject_inconsistent_or_unversioned_evidence() {
+        let gib = BuildDiskBudget::GIB;
+        let baseline = BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: 80 * gib,
+        };
+        let observation = BuildDiskObservation {
+            version: BuildDiskObservation::VERSION,
+            baseline_output_bytes: 81 * gib,
+            peak_added_output_bytes: gib / 4,
+            peak_free_drop_bytes: gib / 2,
+            baseline_pool: baseline,
+            final_pool: BuildDiskPool {
+                state: [3; 32],
+                ..baseline
+            },
+        };
+        let peak = 82 * gib;
+        assert!(observation.valid_for_peak(peak));
+        assert_eq!(observation.additional_bytes(), gib + gib / 2);
+        let encoded = serde_json::to_string(&observation).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BuildDiskObservation>(&encoded).unwrap(),
+            observation
+        );
+        for invalid in [
+            BuildDiskObservation {
+                version: 0,
+                ..observation
+            },
+            BuildDiskObservation {
+                version: 2,
+                ..observation
+            },
+            BuildDiskObservation {
+                baseline_output_bytes: peak + 1,
+                ..observation
+            },
+            BuildDiskObservation {
+                peak_added_output_bytes: peak + 1,
+                ..observation
+            },
+            BuildDiskObservation {
+                peak_free_drop_bytes: u64::MAX,
+                ..observation
+            },
+            BuildDiskObservation {
+                peak_free_drop_bytes: i64::MAX as u64,
+                ..observation
+            },
+            BuildDiskObservation {
+                final_pool: BuildDiskPool {
+                    identity: [9; 32],
+                    ..baseline
+                },
+                ..observation
+            },
+            BuildDiskObservation {
+                baseline_pool: BuildDiskPool {
+                    retained_bytes: peak,
+                    ..baseline
+                },
+                ..observation
+            },
+            BuildDiskObservation {
+                final_pool: BuildDiskPool {
+                    state: [0; 32],
+                    ..baseline
+                },
+                ..observation
+            },
+        ] {
+            assert!(!invalid.valid_for_peak(peak), "{invalid:?}");
+        }
+        // An aggregate free-space drop can exceed this job's output; it can
+        // only raise the estimate, never supply attributed complete output.
+        let shared = BuildDiskObservation {
+            peak_free_drop_bytes: 100 * gib,
+            ..observation
+        };
+        assert!(shared.valid_for_peak(peak));
+        assert_eq!(shared.additional_bytes(), 101 * gib);
+        let only_pool = BuildDiskObservation {
+            baseline_output_bytes: 80 * gib,
+            ..observation
+        };
+        assert_eq!(only_pool.additional_bytes(), gib / 2);
+    }
+
+    #[test]
+    fn conditional_disk_policy_is_bounded_and_never_silently_widens_a_reservation() {
+        let pool = BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: 4096,
+        };
+        let mut policy = BuildDiskWarmPolicy {
+            cold_growth_bytes: 100 * BuildDiskBudget::GIB,
+            pools: [None; 8],
+        };
+        let warm = 3 * BuildDiskBudget::GIB;
+        assert!(!policy.valid_for_budget(warm));
+        policy.pools[0] = Some(pool);
+        assert!(policy.valid_for_budget(warm));
+        assert!(!policy.valid_for_budget(0));
+        assert!(!policy.valid_for_budget(policy.cold_growth_bytes));
+        assert!(!policy.valid_for_budget(u64::MAX));
+        policy.pools[1] = Some(pool);
+        assert!(
+            !policy.valid_for_budget(warm),
+            "duplicate physical pools are invalid"
+        );
+        policy.pools[1] = Some(BuildDiskPool {
+            identity: [3; 32],
+            ..pool
+        });
+        assert!(policy.valid_for_budget(warm));
+        let mut wire = serde_json::to_value(policy).unwrap();
+        wire["pools"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::Value::Null);
+        assert!(serde_json::from_value::<BuildDiskWarmPolicy>(wire).is_err());
+        let legacy: BuildDiskBudget =
+            serde_json::from_str(r#"{"max_growth_bytes":4294967296,"min_free_bytes":10737418240}"#)
+                .unwrap();
+        assert!(legacy.warm_policy.is_none());
     }
 
     #[test]
@@ -5118,6 +6714,52 @@ retry_max = 2
         // Error rate must be reset and the circuit must NOT immediately re-open.
         assert_eq!(stats.error_rate(), 0.0);
         assert!(!stats.should_open(&config));
+    }
+
+    #[test]
+    fn test_circuit_event_counts_cover_every_transition_once() {
+        let _guard = test_guard!();
+        let config = CircuitBreakerConfig {
+            failure_threshold: 2,
+            success_threshold: 1,
+            open_cooldown_secs: 300,
+            ..Default::default()
+        };
+        let mut stats = CircuitStats::new();
+        // Two health failures trip it; a command failure while open is one
+        // more failure but no second trip.
+        stats.apply_health_outcome(false, false, &config);
+        stats.apply_health_outcome(false, false, &config);
+        stats.apply_command_outcome(false, &config);
+        assert_eq!(stats.state(), CircuitState::Open);
+        // Opening or closing an already open or closed circuit is no event.
+        stats.open();
+        stats.half_open();
+        stats.close();
+        stats.close();
+        assert_eq!(
+            stats.take_event_counts(),
+            CircuitEventCounts {
+                failures: 3,
+                trips: 1,
+                recoveries: 1,
+            }
+        );
+        assert_eq!(stats.take_event_counts(), CircuitEventCounts::default());
+
+        // A half-open probe failure reopens: a second trip, no recovery.
+        stats.open();
+        stats.half_open();
+        stats.apply_health_outcome(false, false, &config);
+        assert_eq!(stats.state(), CircuitState::Open);
+        assert_eq!(
+            stats.take_event_counts(),
+            CircuitEventCounts {
+                failures: 1,
+                trips: 2,
+                recoveries: 0,
+            }
+        );
     }
 
     #[test]
@@ -6917,11 +8559,83 @@ retry_max = 2
     }
 
     #[test]
+    fn staging_capacity_uses_free_bytes_and_requires_both_build_volumes() {
+        let _guard = test_guard!();
+        for (projects, staging) in [
+            ((300.0, 1000.0), (20.0, 100.0)),
+            ((20.0, 100.0), (300.0, 1000.0)),
+            ((80.0, 100.0), (30.0, 1000.0)),
+        ] {
+            let mut caps = WorkerCapabilities {
+                disk_free_gb: Some(500.0),
+                disk_total_gb: Some(1000.0),
+                build_disk_free_gb: Some(projects.0),
+                build_disk_total_gb: Some(projects.1),
+                staging_disk: Some(StagingDiskProbe {
+                    root: "/mnt/staging/rch".into(),
+                    free_gb: Some(staging.0),
+                    total_gb: Some(staging.1),
+                }),
+                ..Default::default()
+            };
+            let expected = if staging.0 < projects.0 {
+                staging
+            } else {
+                projects
+            };
+            assert_eq!(caps.measured_build_disk_gb(), Some(expected));
+            assert_eq!(caps.build_disk_gb(), (Some(expected.0), Some(expected.1)));
+
+            caps.build_disk_free_gb = None;
+            caps.projects_root_ok = Some(false);
+            caps.projects_root_topology = Some(SourceTopology {
+                canonical_root: "/data/projects".into(),
+                alias_root: "/dp".into(),
+            });
+            assert_eq!(caps.measured_build_disk_gb(), None);
+            assert_eq!(caps.build_disk_gb(), (None, None));
+        }
+    }
+
+    #[test]
+    fn staging_capacity_never_falls_back_after_failed_or_invalid_measurement() {
+        let _guard = test_guard!();
+        let mut caps = WorkerCapabilities {
+            build_disk_free_gb: Some(300.0),
+            build_disk_total_gb: Some(1000.0),
+            ..Default::default()
+        };
+        for (free, total) in [
+            (None, Some(100.0)),
+            (Some(20.0), None),
+            (Some(-1.0), Some(100.0)),
+            (Some(101.0), Some(100.0)),
+            (Some(f64::NAN), Some(100.0)),
+            (Some(0.0), Some(0.0)),
+        ] {
+            caps.staging_disk = Some(StagingDiskProbe {
+                root: "/mnt/staging/rch".into(),
+                free_gb: free,
+                total_gb: total,
+            });
+            assert_eq!(caps.measured_build_disk_gb(), None);
+            assert_eq!(caps.build_disk_gb(), (None, None));
+        }
+        caps.staging_disk = Some(StagingDiskProbe {
+            root: "relative/root".into(),
+            free_gb: Some(20.0),
+            total_gb: Some(100.0),
+        });
+        assert_eq!(caps.measured_build_disk_gb(), None);
+    }
+
+    #[test]
     fn build_disk_sample_is_optional_on_the_wire() {
         let _guard = test_guard!();
         let old: WorkerCapabilities =
             serde_json::from_str(r#"{"disk_free_gb":13.9,"disk_total_gb":15.5}"#).unwrap();
         assert_eq!(old.build_disk_free_gb, None);
+        assert!(old.staging_disk.is_none());
         assert_eq!(old.build_disk_gb(), (Some(13.9), Some(15.5)));
 
         let new: WorkerCapabilities = serde_json::from_str(
@@ -6931,6 +8645,16 @@ retry_max = 2
         assert_eq!(new.build_disk_gb(), (Some(1700.0), Some(1900.0)));
         let json = serde_json::to_string(&new).unwrap();
         assert!(json.contains("\"build_disk_free_gb\":1700.0"), "{json}");
+        let mut with_staging = new;
+        with_staging.staging_disk = Some(StagingDiskProbe {
+            root: "/mnt/staging/rch".into(),
+            free_gb: None,
+            total_gb: None,
+        });
+        let roundtrip: WorkerCapabilities =
+            serde_json::from_str(&serde_json::to_string(&with_staging).unwrap()).unwrap();
+        assert_eq!(roundtrip.staging_disk, with_staging.staging_disk);
+        assert_eq!(roundtrip.measured_build_disk_gb(), None);
     }
 
     #[test]
@@ -6941,6 +8665,10 @@ retry_max = 2
         assert_eq!(config.max_load_per_core, Some(2.0));
         assert_eq!(config.min_free_gb, Some(10.0));
         assert_eq!(config.disk_gb_per_slot, 10.0);
+        assert_eq!(config.disk_warning_free_ratio, 0.12);
+        assert_eq!(config.disk_warning_ratio_cap_gb, None);
+        assert_eq!(config.disk_critical_free_ratio, 0.05);
+        assert_eq!(config.disk_critical_ratio_cap_gb, Some(25.0));
     }
 
     #[test]
@@ -6971,6 +8699,85 @@ retry_max = 2
     }
 
     #[test]
+    fn selection_disk_ratio_cap_defaults_for_missing_and_partial_config() {
+        for contents in ["", "[selection]\n", "[selection]\ndisk_gb_per_slot = 5.0\n"] {
+            let config: RchConfig = toml::from_str(contents).unwrap();
+            assert_eq!(config.selection.disk_warning_ratio_cap_gb, None);
+            assert_eq!(config.selection.disk_warning_free_ratio, 0.12);
+            assert_eq!(config.selection.disk_critical_ratio_cap_gb, Some(25.0));
+            assert_eq!(config.selection.disk_critical_free_ratio, 0.05);
+            assert_eq!(config.selection.min_free_gb, Some(10.0));
+        }
+        let selection: SelectionConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(selection.disk_warning_ratio_cap_gb, None);
+        assert_eq!(selection.disk_warning_free_ratio, 0.12);
+        assert_eq!(selection.disk_critical_ratio_cap_gb, Some(25.0));
+    }
+
+    #[test]
+    fn selection_disk_ratio_overrides_survive_toml_and_json_roundtrips() {
+        for (cap, warning_cap) in [
+            (Some(15.0), Some(25.0)),
+            (Some(25.0), Some(100.0)),
+            (Some(30.0), None),
+            (None, Some(64.0)),
+            (None, None),
+        ] {
+            let selection = SelectionConfig {
+                disk_warning_free_ratio: 0.2,
+                disk_warning_ratio_cap_gb: warning_cap,
+                disk_critical_free_ratio: 0.03,
+                disk_critical_ratio_cap_gb: cap,
+                ..SelectionConfig::default()
+            };
+            let toml = toml::to_string(&selection).unwrap();
+            let json = serde_json::to_string(&selection).unwrap();
+            if cap.is_none() {
+                assert!(toml.contains("disk_critical_ratio_cap_gb = \"uncapped\""));
+                assert!(json.contains("\"disk_critical_ratio_cap_gb\":\"uncapped\""));
+            }
+            if warning_cap.is_none() {
+                assert!(toml.contains("disk_warning_ratio_cap_gb = \"uncapped\""));
+                assert!(json.contains("\"disk_warning_ratio_cap_gb\":\"uncapped\""));
+            }
+            for restored in [
+                toml::from_str::<SelectionConfig>(&toml).unwrap(),
+                serde_json::from_str::<SelectionConfig>(&json).unwrap(),
+            ] {
+                assert_eq!(restored.disk_warning_ratio_cap_gb, warning_cap);
+                assert_eq!(restored.disk_warning_free_ratio, 0.2);
+                assert_eq!(restored.disk_critical_ratio_cap_gb, cap);
+                assert_eq!(restored.disk_critical_free_ratio, 0.03);
+            }
+        }
+
+        let explicit_null: SelectionConfig = serde_json::from_str(
+            r#"{"disk_warning_ratio_cap_gb":null,"disk_critical_ratio_cap_gb":null}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit_null.disk_warning_ratio_cap_gb, None);
+        assert_eq!(explicit_null.disk_critical_ratio_cap_gb, None);
+        let explicit_uncapped: SelectionConfig = toml::from_str(
+            "disk_warning_ratio_cap_gb = \"uncapped\"\ndisk_critical_ratio_cap_gb = \"uncapped\"",
+        )
+        .unwrap();
+        assert_eq!(explicit_uncapped.disk_warning_ratio_cap_gb, None);
+        assert_eq!(explicit_uncapped.disk_critical_ratio_cap_gb, None);
+    }
+
+    #[test]
+    fn selection_disk_ratio_cap_rejects_unknown_modes() {
+        for key in ["disk_warning_ratio_cap_gb", "disk_critical_ratio_cap_gb"] {
+            for value in ["\"\"", "\"none\"", "\"25\"", "true", "[]"] {
+                assert!(
+                    toml::from_str::<SelectionConfig>(&format!("{key} = {value}")).is_err(),
+                    "invalid {key} = {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_selection_disk_weight_validation_and_roundtrip() {
         for value in ["-0.1", "1.1", "nan", "inf", "-inf"] {
             assert!(toml::from_str::<SelectionWeightConfig>(&format!("disk = {value}")).is_err());
@@ -6997,6 +8804,8 @@ retry_max = 2
             load_avg_15: Some(1.8),
             disk_free_gb: Some(50.5),
             disk_total_gb: Some(100.0),
+            tmp_disk_free_gb: Some(1.0),
+            tmp_disk_total_gb: Some(2.0),
             ..Default::default()
         };
         let json = serde_json::to_string(&caps).unwrap();
@@ -7004,6 +8813,16 @@ retry_max = 2
         assert_eq!(parsed.num_cpus, Some(8));
         assert_eq!(parsed.load_avg_1, Some(1.5));
         assert_eq!(parsed.disk_free_gb, Some(50.5));
+        assert_eq!(parsed.tmp_disk_free_gb, Some(1.0));
+        assert_eq!(parsed.tmp_disk_total_gb, Some(2.0));
+
+        let legacy: WorkerCapabilities =
+            serde_json::from_str(r#"{"disk_free_gb":50.5,"disk_total_gb":100.0}"#).unwrap();
+        assert_eq!(legacy.tmp_disk_free_gb, None);
+        assert_eq!(legacy.tmp_disk_total_gb, None);
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("tmp_disk_free_gb").is_none());
+        assert!(legacy_json.get("tmp_disk_total_gb").is_none());
     }
 
     #[test]

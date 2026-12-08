@@ -8,7 +8,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn rabsd() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rabsd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rabsd"));
+    command.env_remove("RABS_PREPARED_CONCURRENCY");
+    command
 }
 
 fn run_capture(args: &[&str], envs: &[(&str, &str)]) -> (String, String, i32, Duration) {
@@ -25,6 +27,50 @@ fn run_capture(args: &[&str], envs: &[(&str, &str)]) -> (String, String, i32, Du
         output.status.code().unwrap_or(-1),
         start.elapsed(),
     )
+}
+
+#[test]
+fn build_info_ignores_runtime_configuration_and_creates_no_daemon_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("invalid.toml");
+    std::fs::write(&config, "this is not TOML").unwrap();
+    let socket = dir.path().join("daemon.sock");
+
+    let output = rabsd()
+        .arg("--rabs-build-info")
+        .env("RABS_CONFIG", &config)
+        .env("RABS_SOCKET_PATH", &socket)
+        .env("RABS_BUILD_IDENTITY", "runtime-value-must-not-win")
+        .env("RCH_BUILD_SOURCE", "runtime-value-must-not-win")
+        .env("RABS_PREPARED_CONCURRENCY", "invalid")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema"], 1);
+    assert_eq!(report["kind"], "rabs-build-info");
+    assert_eq!(report["tool"], "rabsd");
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        report["build_identity"],
+        rabs_protocol::release_authorization::default_build_identity()
+    );
+    let expected_source = option_env!("RCH_BUILD_SOURCE").filter(|source| {
+        source.len() == 40
+            && source
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    assert_eq!(
+        report.get("compiled_source"),
+        Some(&serde_json::json!(expected_source))
+    );
+    assert_eq!(report.as_object().unwrap().len(), 6);
+    assert!(!socket.exists());
+    assert_eq!(std::fs::read_to_string(config).unwrap(), "this is not TOML");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[test]
@@ -69,6 +115,47 @@ fn unknown_config_keys_refuse_loudly() {
 }
 
 #[test]
+fn prepared_concurrency_configuration_and_environment_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let path = config.to_str().unwrap();
+    for (contents, expected) in [
+        ("[rabs]\n", 4),
+        ("[rabs]\nprepared_concurrency = 1\n", 1),
+        ("[rabs]\nprepared_concurrency = 8\n", 8),
+        ("[rabs]\nprepared_concurrency = 32\n", 32),
+    ] {
+        std::fs::write(&config, contents).unwrap();
+        let (stdout, stderr, code, _) = run_capture(&["--check-config"], &[("RABS_CONFIG", path)]);
+        assert_eq!(code, 0, "{stderr}");
+        let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(value["prepared_concurrency"], expected);
+    }
+    std::fs::write(&config, "[rabs]\nprepared_concurrency = 1\n").unwrap();
+    let (stdout, stderr, code, _) = run_capture(
+        &["--check-config"],
+        &[("RABS_CONFIG", path), ("RABS_PREPARED_CONCURRENCY", "8")],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["prepared_concurrency"], 8);
+    for raw in ["0", "33", "-1", "", "1.5", "many", "18446744073709551616"] {
+        let (stdout, stderr, code, _) = run_capture(
+            &["--check-config"],
+            &[("RABS_CONFIG", path), ("RABS_PREPARED_CONCURRENCY", raw)],
+        );
+        assert_eq!(code, 1, "{raw}: {stdout}");
+        assert!(stderr.contains("RABS_PREPARED_CONCURRENCY"), "{stderr}");
+    }
+    for raw in ["0", "33", "-1", "1.5", "\"8\"", "true"] {
+        std::fs::write(&config, format!("[rabs]\nprepared_concurrency = {raw}\n")).unwrap();
+        let (stdout, stderr, code, _) = run_capture(&["--check-config"], &[("RABS_CONFIG", path)]);
+        assert_eq!(code, 1, "{raw}: {stdout}");
+        assert!(stderr.contains("rabs.prepared_concurrency"), "{stderr}");
+    }
+}
+
+#[test]
 fn hundred_boot_shutdown_cycles_all_obligation_clean() {
     // THE S1 acceptance loop: 100 real boot/shutdown cycles, every
     // receipt clean, every marker removed. Unique socket per test —
@@ -79,6 +166,8 @@ fn hundred_boot_shutdown_cycles_all_obligation_clean() {
     // concurrent daemons fight over one store (and scribble on the
     // developer's own).
     let dir = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let marker = dir.path().join("rabsd.boot");
     let socket = dir.path().join("rabsd.sock");
     let state = dir.path().join("state");
@@ -108,6 +197,12 @@ fn hundred_boot_shutdown_cycles_all_obligation_clean() {
 fn spawn_daemon(marker: &std::path::Path) -> Child {
     // Unique socket AND state dir beside the marker: concurrent daemons
     // on one host must never share the default socket path or the store.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        marker.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     let socket = marker.with_extension("sock");
     rabsd()
         .env("RABS_BOOT_MARKER", marker)
@@ -201,4 +296,125 @@ fn kill_nine_leaves_evidence_and_next_boot_reports_recovery() {
         stdout.contains("\"recovered_from_unclean\":true"),
         "{stdout}"
     );
+}
+
+/// The actual daemon must finish even when its caller stops consuming either
+/// event stream. The child receives a blocking descriptor; the test never
+/// drains it to make progress and checks that its flags remain unchanged.
+#[cfg(target_os = "linux")]
+#[test]
+fn stalled_or_closed_output_does_not_hold_daemon_lifetime() {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::io::Errno;
+    use rustix::pipe::{PipeFlags, pipe_with};
+    use std::fs::{self, File};
+
+    struct ChildOwner(Child);
+    impl Drop for ChildOwner {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    for stream in ["stdout", "stderr"] {
+        for broken in [false, true] {
+            // Keep sockets short independently of an inherited worker TMPDIR.
+            let root = tempfile::Builder::new()
+                .prefix("rabsd-output-")
+                .tempdir_in("/tmp")
+                .unwrap()
+                .keep();
+            let marker = root.join("boot");
+            let socket = root.join("daemon.sock");
+            let state = root.join("state");
+            let observed = root.join("observed.log");
+            let (reader, writer) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).unwrap();
+            let reader = if broken {
+                drop(reader);
+                None
+            } else {
+                let bytes = [0x5a; 4096];
+                loop {
+                    match rustix::io::write(&writer, &bytes) {
+                        Ok(count) => assert!(count > 0),
+                        Err(Errno::AGAIN) => break,
+                        result => panic!("fill daemon {stream}: {result:?}"),
+                    }
+                }
+                assert_eq!(rustix::io::write(&writer, b"x"), Err(Errno::AGAIN));
+                Some(reader)
+            };
+            let flags = fcntl_getfl(&writer).unwrap() & !OFlags::NONBLOCK;
+            fcntl_setfl(&writer, flags).unwrap();
+            let writer = File::from(writer);
+            let log = File::create(&observed).unwrap();
+            let mut command = rabsd();
+            command
+                .args(["--run-for-ms", "1000"])
+                .env("RABS_BOOT_MARKER", &marker)
+                .env("RABS_SOCKET_PATH", &socket)
+                .env("RABS_STATE_DIR", &state)
+                .env("RABS_CONFIG", root.join("missing-config.toml"))
+                .env("RABS_GC_RECLAIM", "0")
+                .env("RABS_GC_INTERVAL_SECS", "60")
+                .env("RABS_GC_GRACE_SECS", "300")
+                .env("RABS_GC_MAX_LOCATIONS", "64")
+                .env("RABS_LIVE_DEPENDENCY", "0")
+                .stdin(Stdio::null());
+            if stream == "stdout" {
+                command.stdout(writer.try_clone().unwrap()).stderr(log);
+            } else {
+                command.stdout(log).stderr(writer.try_clone().unwrap());
+            }
+            let mut child = ChildOwner(command.spawn().expect("spawn actual rabsd"));
+            wait_for_marker(&mut child.0, &marker);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{stream} (broken={broken}) retained the daemon: {}",
+                    fs::read_to_string(&observed).unwrap(),
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(
+                fcntl_getfl(&writer).unwrap(),
+                flags,
+                "the caller's blocking output description must not be changed",
+            );
+            assert!(
+                !marker.exists(),
+                "{stream} (broken={broken}) did not complete clean ownership shutdown",
+            );
+            let captured = fs::read_to_string(&observed).unwrap();
+            assert!(
+                !captured.contains("panicked at"),
+                "{stream} (broken={broken}) panicked: {captured}",
+            );
+            if stream == "stdout" {
+                assert_eq!(status.code(), Some(1), "{captured}");
+                assert!(
+                    captured.contains("shutdown receipt delivery failed after ownership drained"),
+                    "undelivered receipt must be an explicit error: {captured}",
+                );
+            } else {
+                assert_eq!(status.code(), Some(0), "{captured}");
+                let receipt: serde_json::Value =
+                    serde_json::from_str(captured.lines().last().unwrap()).unwrap();
+                assert_eq!(receipt["clean"], true, "{captured}");
+            }
+            // Reopen the real store to check it remains usable after daemon
+            // teardown. The same-process janitor regressions separately prove
+            // mount release before their test child exits.
+            let reopened = rabsd::janitor::store::mount_and_reconcile(&state.join("cas")).unwrap();
+            drop(reopened);
+            drop(reader);
+        }
+    }
 }

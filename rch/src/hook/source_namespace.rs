@@ -8,19 +8,109 @@
 use super::super::ssh::{
     RemoteSourceAuthorityLock, acquire_remote_source_authority_lock,
     canonical_source_authority_root, run_offload_ssh_command_with_stdin,
-    validate_source_authority_intent,
+    source_namespace_control_script, validate_source_authority_intent,
 };
 use super::{PathTopologyPolicy, SyncClosurePlanEntry, WorkerConfig};
 use anyhow::Context as _;
+use rch_common::WorkerId;
 use sha2::{Digest as _, Sha256};
+use std::path::PathBuf;
 use std::time::Duration;
 
-const REGISTRY: &str = "/tmp/rch-source-authority-locks/claims-v1";
+const REGISTRY: &str = "/var/tmp/rch-source-authority-locks/claims-v1";
 const PATHS: &str = include_str!("source_namespace_paths.sh");
 const ADMISSION: &str = include_str!("source_claim_admission.sh");
-const CLAIMS: &str = include_str!("source_claim_registry.sh");
-const CONTROL: &str = include_str!("source_namespace_control.sh");
 const SOURCE_ADMISSION_WAIT: Duration = Duration::from_secs(60);
+
+/// A completed namespace verdict proved that this worker's existing physical
+/// roots cannot satisfy the requested topology. Another worker may serve the
+/// job, but repeating it on this worker cannot repair its filesystem layout.
+#[derive(Debug, Clone)]
+pub(in crate::hook) struct SourceTopologyIncompatible {
+    pub(in crate::hook) worker_id: WorkerId,
+    pub(in crate::hook) mismatch: rch_common::SourceTopologyMismatch,
+}
+
+impl SourceTopologyIncompatible {
+    pub(in crate::hook) fn mismatch(&self) -> &rch_common::SourceTopologyMismatch {
+        &self.mismatch
+    }
+}
+
+impl std::fmt::Display for SourceTopologyIncompatible {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "worker {} has incompatible source topology (canonical {:?}, alias {:?}): {}; \
+             choose a worker with a compatible layout or have the operator correct the configured \
+             mapping; existing directories and aliases will not be overwritten",
+            self.worker_id,
+            self.mismatch.topology.canonical_root,
+            self.mismatch.topology.alias_root,
+            self.mismatch.detail,
+        )
+    }
+}
+
+impl std::error::Error for SourceTopologyIncompatible {}
+
+/// Only the path program's finite metadata belongs in a permanent worker
+/// report. SSH startup banners or unrelated stderr may contain source data.
+fn topology_refusal_detail(
+    verdict: &str,
+    stderr: &str,
+    requested: &rch_common::SourceTopology,
+) -> String {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PhysicalMapping {
+        canonical: String,
+        canonical_physical: String,
+        alias: String,
+        alias_physical: String,
+    }
+
+    let physical_path = |path: &str| {
+        (path.starts_with('/') || path == "<unresolved>") && !path.contains(['\0', '\n', '\r'])
+    };
+    let mut mappings = stderr.lines().filter_map(|line| {
+        let mapping: PhysicalMapping =
+            serde_json::from_str(line.strip_prefix("RCH_SOURCE_TOPOLOGY_PATHS ")?).ok()?;
+        (mapping.canonical == requested.canonical_root
+            && mapping.alias == requested.alias_root
+            && physical_path(&mapping.canonical_physical)
+            && physical_path(&mapping.alias_physical))
+        .then_some(mapping)
+    });
+    let first = mappings.next();
+    let Some(mapping) = first.filter(|_| mappings.next().is_none()) else {
+        return format!(
+            "{verdict}; physical mapping metadata unavailable or did not match the requested roots"
+        );
+    };
+    // Reserve space for both physical roots. One unusually long path must
+    // not remove the other mapping or introduce raw terminal controls.
+    let path_metadata = |value: &str| {
+        let escaped = format!("{value:?}");
+        if escaped.len() <= 1792 {
+            return escaped;
+        }
+        let mut bounded = String::new();
+        for character in escaped.chars() {
+            if bounded.len() + character.len_utf8() > 1792 {
+                break;
+            }
+            bounded.push(character);
+        }
+        bounded.push_str(" [truncated]");
+        bounded
+    };
+    format!(
+        "{verdict}; canonical_physical={}; alias_physical={}",
+        path_metadata(&mapping.canonical_physical),
+        path_metadata(&mapping.alias_physical),
+    )
+}
 
 fn retryable_source_admission_error(error: &anyhow::Error) -> bool {
     let detail = format!("{error:#}");
@@ -41,7 +131,8 @@ pub(super) async fn acquire_source_authority_with_retry(
     identity: &str,
     wait_timeout: Duration,
 ) -> anyhow::Result<RemoteSourceAuthorityLock> {
-    let deadline = tokio::time::Instant::now() + wait_timeout.min(SOURCE_ADMISSION_WAIT);
+    let deadline = tokio::time::Instant::now()
+        + wait_timeout.min(rch_common::timing::scale_duration(SOURCE_ADMISSION_WAIT));
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -139,27 +230,26 @@ fn namespace_command(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
+    let paths_script = rch_common::source_namespace_paths::shell_script(PATHS);
     let paths = |mode: &str| {
         format!(
-            "set -- {mode} {} {}\n{PATHS}",
+            "set -- {mode} {} {}\n{paths_script}",
             quote(&canonical),
             quote(&alias),
         )
     };
-    let registry_script = format!(
-        "{}\n{CLAIMS}",
-        rch_common::stale_target_reap::SOURCE_CLAIM_RECORD_HELPERS,
-    );
+    let registry_script = super::ssh::source_registry_script();
     // Match ssh.rs's registry layout. No source, pair or activity descriptors
     // exist in this parent. Every attempt drops its metadata flock before the
     // bounded wait, allowing exact-owner recovery to release the old claim.
     Ok(format!(
-        "{setup}rch_source_attempt() {{ (\nset -eu\n\
-         exec flock -x -- \"$registry/metadata.lock\" sh -c {script} \
+        "{locate}{setup}rch_source_attempt() {{ (\nset -eu\n\
+         exec \"$rch_admission_worker\" source-admission metadata-lock \"$registry/metadata.lock\" sh -c {script} \
          rch-source-namespace \"$registry\" {identity} {digest} topology {check} {create} \
          <<'RCH_NAMESPACE_SCOPE'\n{body}RCH_NAMESPACE_SCOPE\n\
-         ); }}\nrch_admission_attempts=6\n{ADMISSION}",
+         ); }}\nrch_admission_retry_seconds=5\n{ADMISSION}",
         setup = super::ssh::source_registry_setup(registry),
+        locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
         script = quote(&registry_script),
         identity = quote(identity),
         check = quote(&paths("check")),
@@ -167,47 +257,164 @@ fn namespace_command(
     ))
 }
 
+/// Batch the read-only destination guards and topology observation with the
+/// initializer. They still run before registry setup or any namespace write;
+/// the registry transaction independently rechecks the physical mapping under
+/// its mutex. Keeping this on one bounded channel saves two SSH round trips
+/// without caching an observation or granting any source authority.
+fn namespace_preflight_command(
+    policy: &PathTopologyPolicy,
+    identity: &str,
+    registry: &str,
+    source_roots: &[PathBuf],
+) -> anyhow::Result<String> {
+    let initializer = namespace_command(policy, identity, registry)?;
+    let mut guard = String::from("set -eu\n");
+    for root in source_roots {
+        let root = root.to_str().context("source destination is not UTF-8")?;
+        guard.push_str(&crate::transfer::live_checkout_sync_guard(root));
+        guard.push_str(" || exit 73\n");
+    }
+    // The controller accepts only the final topology acknowledgment on stdout.
+    // This observation is diagnostic, never permission to skip initialization.
+    guard.push_str(&format!(
+        "({}) >&2\n",
+        super::ssh::build_worker_projects_topology_probe_cmd(policy),
+    ));
+    // Keep the guard's original 30-second allowance separate from the
+    // namespace controller's 15-second mutation deadline. This finite RPC has
+    // no source grant yet and owns only its read-only guard process group.
+    let guard = crate::transfer::source_activity_bounded_script(
+        "",
+        &guard,
+        rch_common::timing::scale_duration(Duration::from_secs(30)),
+    );
+    let controller = shell_escape::escape(source_namespace_control_script().into());
+    let mut delimiter = format!("RCH_NAMESPACE_{}", uuid::Uuid::new_v4().simple());
+    while initializer.lines().any(|line| line == delimiter) {
+        delimiter.push('_');
+    }
+    // Parse the entire compound before running either operation. A truncated
+    // stdin upload cannot launch a partially received initializer.
+    Ok(format!(
+        "{}{{\n(\n{guard}\n) || exit $?\nsh -c {controller} <<'{delimiter}'\n{initializer}\n{delimiter}\n}}\n",
+        rch_common::timing::shell_prefix(),
+    ))
+}
+
 pub(super) async fn initialize_worker_namespace(
     worker: &WorkerConfig,
     policy: &PathTopologyPolicy,
     identity: &str,
-) -> anyhow::Result<()> {
-    let script = namespace_command(policy, identity, REGISTRY)?;
+    source_roots: &[PathBuf],
+) -> anyhow::Result<bool> {
+    let script = namespace_preflight_command(policy, identity, REGISTRY, source_roots)?;
     // Bound the worker as well as the SSH client. Killing only the local SSH
     // process can leave a queued initializer or a pipe-holding descendant on
     // the worker, retaining the registry mutex after this future has failed.
-    // CONTROL owns only pre-intent namespace setup, never a source/build grant.
+    // Both controllers own only pre-intent setup, never a source/build grant.
     let output = run_offload_ssh_command_with_stdin(
         worker,
-        CONTROL,
+        "sh -s",
         script.as_bytes(),
-        Duration::from_secs(20),
+        rch_common::timing::scale_duration(Duration::from_secs(50)),
     )
     .await?;
     if output.status.success() && output.stdout.as_slice() == b"RCH_TOPOLOGY_OK\n" {
-        return Ok(());
+        return Ok(output
+            .stderr
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == b"RCH_TOPOLOGY_INITIALIZATION_REQUIRED"));
     }
     Err(namespace_refusal(
         worker,
+        policy,
         output.status.code(),
         &output.stderr,
     ))
 }
 
 /// The initializer's refusal as an error. Its admission loop already retried
-/// a briefly overlapping owner (`rch_admission_attempts`), so an overlap
+/// a briefly overlapping owner (`rch_admission_retry_seconds`), so an overlap
 /// verdict means another owner still holds this worker's source. Typed busy,
 /// the release fences the (project, worker) pair (bd-p3kuz). Untyped, rchd
 /// kept placing the project on the same worker: vmi1153651 refused it four
 /// times in 30 minutes on 2026-10-23 while one long build held the source.
-fn namespace_refusal(worker: &WorkerConfig, status: Option<i32>, stderr: &[u8]) -> anyhow::Error {
-    let error = anyhow::anyhow!(
-        "worker source namespace initialization refused on {} (status {:?}): {}",
-        worker.id,
-        status,
-        String::from_utf8_lossy(stderr).trim(),
+fn namespace_refusal(
+    worker: &WorkerConfig,
+    policy: &PathTopologyPolicy,
+    status: Option<i32>,
+    stderr: &[u8],
+) -> anyhow::Error {
+    let detail = String::from_utf8_lossy(stderr);
+    let admission_unconfirmed = detail.lines().any(|line| {
+        line.starts_with("RCH_SOURCE_ADMISSION_UNCONFIRMED")
+            || line.starts_with("RCH_SOURCE_ADMISSION_CLOCK_UNAVAILABLE")
+    });
+    let permanent_mapping = if status == Some(73)
+        && !detail.lines().any(|line| {
+            [
+                "RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED",
+                "RCH_SOURCE_NAMESPACE_INTERRUPTED",
+                "RCH_SOURCE_NAMESPACE_PROCESS_TERMINATED",
+                "RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY",
+                "RCH_SOURCE_REGISTRY_PUBLICATION_UNCONFIRMED",
+                "RCH_SOURCE_CANCELLATION_FENCE",
+                "RCH_SOURCE_ADMISSION_UNCONFIRMED",
+                "RCH_SOURCE_ADMISSION_CLOCK_UNAVAILABLE",
+                "RCH: durable source ownership: unfinished overlapping",
+            ]
+            .iter()
+            .any(|marker| line.starts_with(marker))
+        }) {
+        detail.lines().find(|line| {
+            matches!(
+                *line,
+                "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: conflicting_alias_base"
+                    | "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: canonical_not_directory"
+            )
+        })
+    } else {
+        None
+    };
+    let detail = detail.trim();
+    let detail = if detail.is_empty() {
+        "RCH_SOURCE_NAMESPACE_INTERRUPTED: worker returned no diagnostic; publication and teardown are unconfirmed"
+    } else {
+        detail
+    };
+    let topology = rch_common::SourceTopology::from_policy(policy);
+    let rendered_detail = permanent_mapping.map_or_else(
+        || detail.escape_debug().to_string(),
+        |verdict| topology_refusal_detail(verdict, detail, &topology),
     );
-    if retryable_source_admission_error(&error) {
+    let error = crate::transfer::destination_check_refusal(
+        format!(
+            "worker source namespace initialization refused on {} (status {:?}): {}",
+            worker.id, status, rendered_detail,
+        ),
+        detail,
+    );
+    if permanent_mapping.is_some() {
+        error.context(SourceTopologyIncompatible {
+            worker_id: worker.id.clone(),
+            mismatch: rch_common::SourceTopologyMismatch {
+                topology,
+                detail: rendered_detail,
+            },
+        })
+    } else if !admission_unconfirmed
+        && status == Some(76)
+        && detail.contains("RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY")
+    {
+        error.context(crate::transfer::SourceAuthorityBusy(format!(
+            "worker registry metadata lock on {} remained busy; no source grant was admitted",
+            worker.id
+        )))
+    } else if !admission_unconfirmed
+        && status == Some(75)
+        && retryable_source_admission_error(&error)
+    {
         overlapping_owner_outlived_wait(error, worker)
     } else {
         error
@@ -219,6 +426,10 @@ mod tests {
     use super::super::SyncClosureMode;
     use super::*;
     use std::path::PathBuf;
+
+    fn test_policy() -> PathTopologyPolicy {
+        PathTopologyPolicy::new("/Users/test/projects".into(), "/dp".into())
+    }
 
     fn root(path: &str) -> SyncClosurePlanEntry {
         SyncClosurePlanEntry {
@@ -297,10 +508,21 @@ mod tests {
         let alias = temp.path().join("alias");
         let registry = temp.path().join("registry");
         let policy = PathTopologyPolicy::new(canonical.clone(), alias.clone());
-        let command = namespace_command(&policy, "0123", registry.to_str().unwrap()).unwrap();
-        for _ in 0..2 {
+        let source = canonical.join("repository");
+        let command = namespace_preflight_command(
+            &policy,
+            "0123",
+            registry.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+        for observation in [
+            "RCH_TOPOLOGY_INITIALIZATION_REQUIRED",
+            "RCH_TOPOLOGY_PATHS_PRESENT",
+        ] {
             let mut child = std::process::Command::new("sh")
-                .args(["-c", CONTROL])
+                .arg("-s")
+                .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -319,7 +541,13 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(output.stdout, b"RCH_TOPOLOGY_OK\n");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .any(|line| line == observation)
+            );
             assert_eq!(std::fs::canonicalize(&alias).unwrap(), canonical);
+            assert!(!source.exists(), "preflight must not create source trees");
             assert!(std::fs::read_dir(&registry).unwrap().all(|entry| {
                 let path = entry.unwrap().path();
                 !matches!(
@@ -327,6 +555,114 @@ mod tests {
                     Some("claim" | "pending")
                 )
             }));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_preflight_checks_every_destination_before_any_mutation() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().join("projects");
+        let alias = temp.path().join("alias");
+        let registry = temp.path().join("registry");
+        let policy = PathTopologyPolicy::new(canonical.clone(), alias.clone());
+        // A valid first root must not cause the initializer to run before
+        // checking the later unsafe root. Even registry setup is forbidden.
+        let command = namespace_preflight_command(
+            &policy,
+            "0123",
+            registry.to_str().unwrap(),
+            &[canonical.join("safe repository"), PathBuf::from("/")],
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("sh")
+            .arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(command.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(73));
+        assert!(output.stdout.is_empty());
+        assert!(!canonical.exists() && !alias.exists() && !registry.exists());
+        let worker = WorkerConfig::default();
+        let error = namespace_refusal(&worker, &policy, output.status.code(), &output.stderr);
+        assert!(
+            error.is::<crate::transfer::LiveCheckoutRefused>(),
+            "{error:#}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_preflight_truncated_upload_never_starts_a_program_or_mutates_paths() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().join("projects with ' quotes");
+        let alias = temp.path().join("alias");
+        let registry = temp.path().join("registry");
+        let policy = PathTopologyPolicy::new(canonical.clone(), alias.clone());
+        let source = canonical.join("repository");
+        let command = namespace_preflight_command(
+            &policy,
+            "0123",
+            registry.to_str().unwrap(),
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+        assert!(command.ends_with("}\n"));
+        let outer_heredoc_end = command.rfind("\nRCH_NAMESPACE_").unwrap();
+        // A complete heredoc alone is insufficient: the outer compound must
+        // also arrive before even the read-only guards or observation run.
+        for (name, end) in [
+            ("mid_program", command.len() / 2),
+            ("missing_final_heredoc", outer_heredoc_end),
+            ("missing_outer_brace", command.len() - 2),
+        ] {
+            let mut child = std::process::Command::new("sh")
+                .arg("-s")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&command.as_bytes()[..end])
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "{name} accepted a truncated command"
+            );
+            assert!(output.stdout.is_empty(), "{name}");
+            assert!(
+                !diagnostic.contains("RCH_TOPOLOGY_"),
+                "{name}: {diagnostic}"
+            );
+            assert!(
+                !diagnostic.contains("RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED"),
+                "{name}: {diagnostic}"
+            );
+            assert!(!canonical.exists(), "{name}");
+            assert!(std::fs::symlink_metadata(&alias).is_err(), "{name}");
+            assert!(!registry.exists(), "{name}");
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0, "{name}");
         }
     }
 
@@ -363,7 +699,7 @@ mod tests {
 
     /// An overlap verdict from the initializer must reach the release as
     /// source-busy, or rchd never fences the pair and re-places the project on
-    /// the same held worker (2026-10-23). Every other refusal stays untyped.
+    /// the same held worker (2026-10-23). A topology mismatch is a separate type.
     #[test]
     fn namespace_overlap_refusal_is_typed_source_busy() {
         let worker = WorkerConfig {
@@ -375,21 +711,417 @@ mod tests {
             priority: 1,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         for overlap in [
             "RCH: durable source ownership: unfinished overlapping physical source owner\n",
             "RCH: durable source ownership: unfinished overlapping source owner\n",
         ] {
-            let error = namespace_refusal(&worker, Some(75), overlap.as_bytes());
+            let error = namespace_refusal(&worker, &test_policy(), Some(75), overlap.as_bytes());
             assert!(crate::transfer::source_authority_busy(&error), "{error:#}");
             assert!(format!("{error:#}").contains("initialization refused on w1"));
+            // Only the completed registry overlap status authorizes a busy
+            // report. Interrupted/unknown failures can retain older stderr.
+            for status in [None, Some(0), Some(73), Some(76), Some(137), Some(255)] {
+                let error = namespace_refusal(&worker, &test_policy(), status, overlap.as_bytes());
+                assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+            }
         }
         for terminal in [
             "RCH: durable source ownership: invalid claim record\n",
             "RCH_TOPOLOGY_ERR_CANONICAL_NOT_DIRECTORY\n",
         ] {
-            let error = namespace_refusal(&worker, Some(73), terminal.as_bytes());
+            let error = namespace_refusal(&worker, &test_policy(), Some(73), terminal.as_bytes());
             assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
         }
+    }
+
+    #[test]
+    fn unconfirmed_admission_never_becomes_busy_or_permanent() {
+        let worker = WorkerConfig {
+            id: WorkerId::new("unconfirmed-admission"),
+            ..WorkerConfig::default()
+        };
+        let policy = test_policy();
+        for marker in [
+            "RCH_SOURCE_ADMISSION_UNCONFIRMED cause=deadline-after-success",
+            "RCH_SOURCE_ADMISSION_CLOCK_UNAVAILABLE",
+        ] {
+            let diagnostic = format!(
+                "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: conflicting_alias_base\n\
+                 RCH: durable source ownership: unfinished overlapping source owner\n\
+                 RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY elapsed_ms=5000\n\
+                 {marker}\n"
+            );
+            for status in [None, Some(73), Some(75), Some(76), Some(137)] {
+                let error = namespace_refusal(&worker, &policy, status, diagnostic.as_bytes());
+                assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+                assert!(error.downcast_ref::<SourceTopologyIncompatible>().is_none());
+                assert!(format!("{error:#}").contains(marker));
+            }
+        }
+    }
+
+    #[test]
+    fn source_namespace_permanent_mapping_requires_completed_explicit_verdict() {
+        let worker = WorkerConfig {
+            id: WorkerId::new("incompatible-worker"),
+            ..WorkerConfig::default()
+        };
+        let policy = test_policy();
+        for reason in ["conflicting_alias_base", "canonical_not_directory"] {
+            let diagnostic = format!("RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: {reason}\n");
+            let error = namespace_refusal(&worker, &policy, Some(73), diagnostic.as_bytes())
+                .context("outer namespace preflight context");
+            let mismatch = error.downcast_ref::<SourceTopologyIncompatible>().unwrap();
+            assert_eq!(mismatch.worker_id, worker.id);
+            assert_eq!(
+                mismatch.mismatch().topology.canonical_root,
+                "/Users/test/projects"
+            );
+            assert_eq!(mismatch.mismatch().topology.alias_root, "/dp");
+            assert!(mismatch.mismatch().detail.contains(reason));
+            assert!(!crate::transfer::source_authority_busy(&error));
+            let message = mismatch.to_string();
+            assert!(message.contains("incompatible-worker"));
+            assert!(message.contains("choose a worker with a compatible layout"));
+            assert!(message.contains("operator correct the configured mapping"));
+
+            // A diagnostic observed before termination, transport failure or
+            // contention is not a completed permanent refusal.
+            for status in [None, Some(0), Some(75), Some(76), Some(137), Some(255)] {
+                let error = namespace_refusal(&worker, &policy, status, diagnostic.as_bytes());
+                assert!(error.downcast_ref::<SourceTopologyIncompatible>().is_none());
+            }
+            for uncertain in [
+                "RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED status=137",
+                "RCH_SOURCE_NAMESPACE_INTERRUPTED",
+                "RCH_SOURCE_NAMESPACE_PROCESS_TERMINATED status=137",
+                "RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY elapsed_ms=5000",
+                "RCH_SOURCE_REGISTRY_PUBLICATION_UNCONFIRMED",
+                "RCH_SOURCE_CANCELLATION_FENCE",
+                "RCH_SOURCE_ADMISSION_UNCONFIRMED cause=deadline-after-success",
+                "RCH_SOURCE_ADMISSION_CLOCK_UNAVAILABLE",
+                "RCH: durable source ownership: unfinished overlapping source owner",
+            ] {
+                let mixed = format!("{diagnostic}{uncertain}\n");
+                let error = namespace_refusal(&worker, &policy, Some(73), mixed.as_bytes());
+                assert!(error.downcast_ref::<SourceTopologyIncompatible>().is_none());
+                assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+            }
+        }
+        for diagnostic in [
+            "RCH: source namespace: conflicting alias base",
+            "prefix RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: conflicting_alias_base",
+            " RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: conflicting_alias_base",
+            "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: conflicting_alias_base suffix",
+            "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: unknown",
+            "RCH_SOURCE_NAMESPACE_METADATA_LOCK_INVALID invalid lock inode",
+            "RCH: source namespace: cannot create canonical base",
+            "RCH: source namespace: namespace changed during initialization",
+            "RCH_SOURCE_REGISTRY_PUBLICATION_UNCONFIRMED",
+            "RCH_SOURCE_NAMESPACE_PROCESS_TERMINATED status=137",
+        ] {
+            let error = namespace_refusal(&worker, &policy, Some(73), diagnostic.as_bytes());
+            assert!(error.downcast_ref::<SourceTopologyIncompatible>().is_none());
+        }
+    }
+
+    #[test]
+    fn source_namespace_mapping_diagnostic_is_bounded_and_control_safe() {
+        let worker = WorkerConfig::default();
+        let paths = serde_json::json!({
+            "canonical": "/Users/test/projects",
+            "alias": "/dp",
+            "canonical_physical": format!("/canonical\u{1b}[31m/{}", "é".repeat(5000)),
+            "alias_physical": "/physical\t/alias",
+        });
+        let diagnostic = format!(
+            "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: conflicting_alias_base\n\
+             RCH_SOURCE_TOPOLOGY_PATHS {paths}\n"
+        );
+        let error = namespace_refusal(&worker, &test_policy(), Some(73), diagnostic.as_bytes());
+        let mismatch = error.downcast_ref::<SourceTopologyIncompatible>().unwrap();
+        assert!(mismatch.mismatch().detail.len() <= 4096);
+        assert!(mismatch.mismatch().detail.contains("[truncated]"));
+        assert!(mismatch.mismatch().detail.contains("alias_physical="));
+        assert!(!mismatch.mismatch().detail.chars().any(char::is_control));
+        assert!(!format!("{error:#}").chars().any(char::is_control));
+    }
+
+    #[test]
+    fn source_namespace_permanent_diagnostics_ignore_unrelated_or_unbound_data() {
+        let worker = WorkerConfig::default();
+        let mapping = serde_json::json!({
+            "canonical": "/Users/test/projects",
+            "canonical_physical": "/worker/canonical",
+            "alias": "/dp",
+            "alias_physical": "/worker/other-projects",
+        });
+        let verdict = "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: conflicting_alias_base";
+        let diagnostic = format!(
+            "private startup/source sentinel\n{verdict}\nRCH_SOURCE_TOPOLOGY_PATHS {mapping}\nprivate trailing source sentinel\n"
+        );
+        let error = namespace_refusal(&worker, &test_policy(), Some(73), diagnostic.as_bytes());
+        let mismatch = error.downcast_ref::<SourceTopologyIncompatible>().unwrap();
+        assert!(mismatch.mismatch().detail.contains("/worker/canonical"));
+        assert!(
+            mismatch
+                .mismatch()
+                .detail
+                .contains("/worker/other-projects")
+        );
+        assert!(!mismatch.to_string().contains("sentinel"));
+        assert!(!format!("{error:#}").contains("sentinel"));
+        mismatch.mismatch().validate().unwrap();
+
+        for changed in ["canonical", "alias", "unexpected_key", "alias_physical"] {
+            let mut mapping = mapping.clone();
+            mapping[changed] = serde_json::Value::String("private source sentinel".into());
+            let diagnostic = format!("{verdict}\nRCH_SOURCE_TOPOLOGY_PATHS {mapping}\n");
+            let error = namespace_refusal(&worker, &test_policy(), Some(73), diagnostic.as_bytes());
+            let mismatch = error.downcast_ref::<SourceTopologyIncompatible>().unwrap();
+            assert!(mismatch.mismatch().detail.contains("metadata unavailable"));
+            assert!(!format!("{error:#}").contains("sentinel"));
+        }
+        // Conflicting duplicate metadata must not select an arbitrary physical
+        // mapping even when both copies name the requested logical roots.
+        let mut second = mapping.clone();
+        second["alias_physical"] = serde_json::Value::String("/different/physical".into());
+        let diagnostic = format!(
+            "{verdict}\nRCH_SOURCE_TOPOLOGY_PATHS {mapping}\nRCH_SOURCE_TOPOLOGY_PATHS {second}\n"
+        );
+        let error = namespace_refusal(&worker, &test_policy(), Some(73), diagnostic.as_bytes());
+        let mismatch = error.downcast_ref::<SourceTopologyIncompatible>().unwrap();
+        assert!(mismatch.mismatch().detail.contains("metadata unavailable"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_namespace_production_conflict_preserves_roots_and_is_permanent() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+        use std::process::Stdio;
+
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().join("Users/test/projects");
+        let physical = temp.path().join("data/projects");
+        let alias = temp.path().join("dp");
+        let registry = temp.path().join("registry");
+        std::fs::create_dir_all(&canonical).unwrap();
+        std::fs::create_dir_all(&physical).unwrap();
+        std::fs::write(canonical.join("keep"), b"canonical source contents").unwrap();
+        std::fs::write(physical.join("keep"), b"other source contents").unwrap();
+        symlink(&physical, &alias).unwrap();
+        let inode = std::fs::symlink_metadata(&alias).unwrap().ino();
+        let policy = PathTopologyPolicy::new(canonical.clone(), alias.clone());
+        let command = namespace_command(&policy, "0123", registry.to_str().unwrap()).unwrap();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &source_namespace_control_script()])
+            .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(command.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(73));
+        assert!(output.stdout.is_empty());
+        let worker = WorkerConfig {
+            id: WorkerId::new("different-layout"),
+            ..WorkerConfig::default()
+        };
+        let error = namespace_refusal(&worker, &policy, output.status.code(), &output.stderr);
+        assert!(error.is::<SourceTopologyIncompatible>(), "{error:#}");
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains(physical.to_str().unwrap()));
+        assert!(diagnostic.contains(canonical.to_str().unwrap()));
+        assert!(!diagnostic.contains("source contents"));
+        assert_eq!(std::fs::symlink_metadata(&alias).unwrap().ino(), inode);
+        assert_eq!(std::fs::read_link(&alias).unwrap(), physical);
+        assert_eq!(
+            std::fs::read(canonical.join("keep")).unwrap(),
+            b"canonical source contents"
+        );
+        assert_eq!(
+            std::fs::read(physical.join("keep")).unwrap(),
+            b"other source contents"
+        );
+        assert!(std::fs::read_dir(registry).unwrap().all(|entry| {
+            !matches!(
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .and_then(|extension| extension.to_str()),
+                Some("claim" | "pending")
+            )
+        }));
+    }
+
+    #[test]
+    fn source_namespace_restores_absent_canonical_name_beside_a_real_alias() {
+        use std::io::Write as _;
+        use std::os::unix::fs::symlink;
+        use std::process::Stdio;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let physical = root.join("data/projects");
+        let alias = root.join("dp");
+        let registry = root.join("registry");
+        std::fs::create_dir_all(&physical).unwrap();
+        std::fs::write(physical.join("keep"), b"source contents").unwrap();
+        symlink(&physical, &alias).unwrap();
+        let run = |canonical: &std::path::Path| {
+            let policy = PathTopologyPolicy::new(canonical.to_path_buf(), alias.clone());
+            let command = namespace_command(&policy, "0123", registry.to_str().unwrap()).unwrap();
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", &source_namespace_control_script()])
+                .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(command.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        // The parent is absent too, as on a worker whose home was never populated.
+        let canonical = root.join("Users/test/projects");
+        for _ in 0..2 {
+            let output = run(&canonical);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout, b"RCH_TOPOLOGY_OK\n");
+            assert_eq!(std::fs::read_link(&canonical).unwrap(), physical);
+        }
+        assert_eq!(std::fs::read_link(&alias).unwrap(), physical);
+        assert_eq!(
+            std::fs::read(canonical.join("keep")).unwrap(),
+            b"source contents"
+        );
+
+        // A link that cannot be made stays the permanent refusal it always was,
+        // and leaves no second tree behind.
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, b"a file, not a directory").unwrap();
+        let output = run(&blocked.join("projects"));
+        assert_eq!(output.status.code(), Some(73));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("RCH_SOURCE_TOPOLOGY_INCOMPATIBLE: conflicting_alias_base")
+        );
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"a file, not a directory");
+    }
+
+    #[test]
+    fn source_namespace_metadata_busy_requires_status_and_explicit_lock_verdict() {
+        let worker = WorkerConfig {
+            id: rch_common::WorkerId::new("metadata-worker"),
+            host: "localhost".to_owned(),
+            user: "test".to_owned(),
+            identity_file: "/tmp/test_key".to_owned(),
+            total_slots: 4,
+            priority: 1,
+            tags: vec![],
+            tools: vec![],
+            remote_base: None,
+        };
+        let busy = b"RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY elapsed_ms=5003 lock=/registry/metadata.lock\n";
+        let error = namespace_refusal(&worker, &test_policy(), Some(76), busy);
+        assert!(crate::transfer::source_authority_busy(&error), "{error:#}");
+        let detail = format!("{error:#}");
+        assert!(detail.contains("metadata-worker"));
+        assert!(detail.contains("elapsed_ms=5003"));
+        assert!(detail.contains("no source grant was admitted"));
+
+        // A killed/interrupted controller might have captured a busy line
+        // before failing elsewhere. That is not a completed busy verdict.
+        for status in [None, Some(73), Some(137)] {
+            let error = namespace_refusal(&worker, &test_policy(), status, busy);
+            assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("elapsed_ms=5003"));
+        }
+        for refusal in [
+            "RCH_SOURCE_NAMESPACE_METADATA_LOCK_INVALID metadata lock changed while waiting",
+            "RCH_SOURCE_CANCELLATION_FENCE identity=abc record=/registry/abc.cancelling",
+            "RCH_SOURCE_REGISTRY_PUBLICATION_UNCONFIRMED identity=abc operation=topology stage=publish",
+            "RCH_SOURCE_NAMESPACE_PROCESS_TERMINATED status=137 signal=9 signal_origin=unknown",
+            "Killed",
+        ] {
+            for status in [Some(73), Some(76)] {
+                let error = namespace_refusal(&worker, &test_policy(), status, refusal.as_bytes());
+                assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+                assert!(format!("{error:#}").contains(refusal));
+            }
+        }
+    }
+
+    #[test]
+    fn source_namespace_empty_diagnostic_reports_uncertain_publication_and_teardown() {
+        let worker = WorkerConfig {
+            id: rch_common::WorkerId::new("silent-worker"),
+            host: "localhost".to_owned(),
+            user: "test".to_owned(),
+            identity_file: "/tmp/test_key".to_owned(),
+            total_slots: 4,
+            priority: 1,
+            tags: vec![],
+            tools: vec![],
+            remote_base: None,
+        };
+        for status in [None, Some(73), Some(76), Some(137)] {
+            for stderr in [b"".as_slice(), b" \n\t".as_slice()] {
+                let error = namespace_refusal(&worker, &test_policy(), status, stderr);
+                assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+                let detail = format!("{error:#}");
+                assert!(detail.contains("silent-worker"));
+                assert!(detail.contains("RCH_SOURCE_NAMESPACE_INTERRUPTED"));
+                assert!(detail.contains("publication and teardown are unconfirmed"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_namespace_registry_lock_process_protocol() {
+        let fixture = tempfile::tempdir().unwrap().keep();
+        let policy = PathTopologyPolicy::new(fixture.join("canonical"), fixture.join("alias"));
+        let registry = fixture.join("registry");
+        let command = namespace_command(&policy, "0123", registry.to_str().unwrap()).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+            .env("RCH_TIMING_SCALE", "1")
+            .env("TOKIO_WORKER_THREADS", "0")
+            .output()
+            .expect("execute native registry-lock topology transaction");
+        assert!(
+            output.status.success(),
+            "metadata-lock qualification failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert_eq!(output.stdout, b"RCH_TOPOLOGY_OK\n");
+        assert_eq!(
+            std::fs::canonicalize(fixture.join("alias")).unwrap(),
+            fixture.join("canonical")
+        );
     }
 }

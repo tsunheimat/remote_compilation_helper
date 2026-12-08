@@ -28,7 +28,7 @@ use crate::wire_time::{DeadlineBudget, PeerId};
 /// The semantic action classes (plan §15). Purpose/priority are NOT
 /// classes — a speculative and a foreground compile with identical
 /// semantics must share one key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[allow(missing_docs)] // Variant names are the plan's own vocabulary.
 pub enum ActionClass {
     CargoWholeCommandBounded,
@@ -53,6 +53,60 @@ pub enum ActionClass {
     ToolchainProbe,
     WorkerProbe,
 }
+
+impl ActionClass {
+    /// Whether this action class is a cacheable `rustc` compile invocation
+    /// counted in the §6 "Fleet rustc invocations served rather than executed"
+    /// denominator (`bd-cl8mf`).
+    ///
+    /// Capability probes (`ToolchainProbe`, `WorkerProbe`), whole-Cargo
+    /// wrappers, link/run steps, and native C/C++ steps are excluded from the
+    /// `rustc`-invocation denominator. Exhaustive match ensures any future
+    /// `ActionClass` variant requires an explicit denominator decision.
+    #[must_use]
+    pub const fn is_rustc_compile(self) -> bool {
+        match self {
+            Self::RustcDependencyCompile
+            | Self::RustcWorkspaceCompile
+            | Self::BuildScriptCompile
+            | Self::DoctestCompile
+            | Self::ClippyCompile
+            | Self::BenchmarkCompile => true,
+            Self::CargoWholeCommandBounded
+            | Self::RustdocCompile
+            | Self::Link
+            | Self::BuildScriptRun
+            | Self::NativeCompileC
+            | Self::NativeCompileCxx
+            | Self::NativeArchive
+            | Self::BindgenGeneration
+            | Self::CodeGeneratorRun
+            | Self::NextestTestCase
+            | Self::TestBinaryBatch
+            | Self::DoctestRun
+            | Self::BenchmarkRun
+            | Self::ToolchainProbe
+            | Self::WorkerProbe => false,
+        }
+    }
+}
+
+/// Canonical component names and order for action-key assembly and inspection.
+/// Changing this order changes semantic key identity and requires a new epoch.
+pub const ACTION_KEY_COMPONENT_NAMES: [&str; 12] = [
+    "normalized_invocation",
+    "virtual_working_directory",
+    "action_inputs",
+    "negative_dependencies",
+    "dependency_inputs",
+    "toolchain",
+    "output_platform",
+    "environment",
+    "sandbox_semantic_policy",
+    "build_path_semantic_policy",
+    "execution_semantics",
+    "output_declarations",
+];
 
 /// The immutable semantic descriptor: its fields are EXACTLY the action-key
 /// inputs (plan §16/§17). No subscriber, priority, worker, or presentation
@@ -116,20 +170,24 @@ impl ActionDescriptor {
             execution_semantics,
             output_declarations,
         } = self;
-        vec![
-            ("normalized_invocation", normalized_invocation),
-            ("virtual_working_directory", virtual_working_directory),
-            ("action_inputs", action_inputs),
-            ("negative_dependencies", negative_dependencies),
-            ("dependency_inputs", dependency_inputs),
-            ("toolchain", toolchain),
-            ("output_platform", output_platform),
-            ("environment", environment),
-            ("sandbox_semantic_policy", sandbox_semantic_policy),
-            ("build_path_semantic_policy", build_path_semantic_policy),
-            ("execution_semantics", execution_semantics),
-            ("output_declarations", output_declarations),
-        ]
+        let components: [&TypedDigest; ACTION_KEY_COMPONENT_NAMES.len()] = [
+            normalized_invocation,
+            virtual_working_directory,
+            action_inputs,
+            negative_dependencies,
+            dependency_inputs,
+            toolchain,
+            output_platform,
+            environment,
+            sandbox_semantic_policy,
+            build_path_semantic_policy,
+            execution_semantics,
+            output_declarations,
+        ];
+        ACTION_KEY_COMPONENT_NAMES
+            .into_iter()
+            .zip(components)
+            .collect()
     }
 }
 

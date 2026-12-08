@@ -13,12 +13,13 @@
 //! and RABS_WORKER_TOOLCHAIN_CACHE_BYTES to a nonzero retention budget. Without
 //! CACHE_DIR the existing process-local policy is unchanged. The durable store
 //! has at most eight entries and the configured logical-byte budget, including
-//! incomplete reservations. A full store uses private execution copies; it never
+//! incomplete reservations. A full store uses private execution inputs; it never
 //! evicts a published tree. Inspect pending entries before operator-directed
 //! cleanup with the worker stopped. Filesystem I/O is checkpointed but kernel
 //! calls are not claimed interruptible. No state or directories are deleted here.
 
 use super::{MAX_POOL_BYTES, MAX_POOL_ENTRIES, WAIT_SLICE, checkpoint, invalid};
+use crate::toolchain_transfer::SealedToolchain;
 use rabs_sandbox::toolchain_dataset::{
     PreparedToolchain, ToolchainIdentity, ToolchainLimits, capture_toolchain, open_toolchain,
 };
@@ -62,6 +63,14 @@ pub(super) struct DurableCache {
 struct Catalogue {
     entries: usize,
     bytes: u64,
+}
+
+pub(super) enum UploadedCapture {
+    Retained {
+        toolchain: PreparedToolchain,
+        disposition: &'static str,
+    },
+    Declined(SealedToolchain),
 }
 
 fn require(condition: bool, detail: &str) -> io::Result<()> {
@@ -448,6 +457,19 @@ impl DurableCache {
             ..ToolchainLimits::default()
         };
         let prepared = open_toolchain(&path.join("tree"), expected, &limits, stopped)?;
+        self.validate_reopened(&prepared, stopped)?;
+        Ok(Some(prepared))
+    }
+
+    /// Finish this reopen against the inventory that just hashed every byte.
+    /// Permission inspection must not refresh that inventory or authorize a
+    /// later acquisition: even restored bytes or namespace membership invalidate
+    /// its original mutation stamps. Later leases still perform fresh hashes.
+    fn validate_reopened(
+        &self,
+        prepared: &PreparedToolchain,
+        stopped: &impl Fn() -> bool,
+    ) -> io::Result<()> {
         // Source inventories may contain hardlinks and writable installation
         // files. A persisted captured tree may not: no writable alias is granted
         // merely because the content identity matches again after a restart.
@@ -479,13 +501,18 @@ impl DurableCache {
                 }
             }
         }
-        prepared.verify(stopped)?;
+        // open_toolchain already completed this acquisition's full byte scan.
+        // Revalidate its exact original generation after inspecting permissions
+        // rather than reading the whole SDK twice in this same reopen. This
+        // includes the stronger final directory-membership and alias barriers.
+        prepared.verify_retained_generation(stopped)?;
         checkpoint(stopped)?;
-        Ok(Some(prepared))
+        Ok(())
     }
 
     /// Capture directly into the durable store, without a second toolchain copy.
-    /// Capacity or writer contention uses the existing private-capture lane.
+    /// Capacity or writer contention declines retention so the caller can keep
+    /// its owned upload or capture private execution inputs.
     /// Corruption/I/O/cancellation is an error, not permission to trust a path.
     pub(super) fn capture(
         &self,
@@ -493,6 +520,52 @@ impl DurableCache {
         expected: &ToolchainIdentity,
         stopped: &impl Fn() -> bool,
     ) -> io::Result<Option<PreparedToolchain>> {
+        self.capture_with(expected, stopped, |limits| {
+            self.capture_source(source, expected, limits, stopped, || Ok(()))
+                .map(|toolchain| (toolchain, "captured"))
+        })
+        .map(|captured| captured.map(|(toolchain, _)| toolchain))
+    }
+
+    /// Retain the actual sealed upload when admission permits. A same-filesystem
+    /// parent move preserves every dataset inode and generation. A definitive
+    /// cross-device or unsupported rename selects the verified capture path.
+    /// A declined reservation returns the
+    /// original owner, and a verified durable hit ignores a redundant upload.
+    pub(super) fn capture_upload(
+        &self,
+        upload: SealedToolchain,
+        stopped: &impl Fn() -> bool,
+    ) -> io::Result<UploadedCapture> {
+        let expected = *upload.identity();
+        let mut owner = Some(upload);
+        let captured = self.capture_with(&expected, stopped, |limits| {
+            self.capture_owned(
+                owner
+                    .take()
+                    .ok_or_else(|| invalid("durable upload producer lost its owner"))?,
+                &expected,
+                limits,
+                stopped,
+            )
+        })?;
+        match captured {
+            Some((toolchain, disposition)) => Ok(UploadedCapture::Retained {
+                toolchain,
+                disposition,
+            }),
+            None => Ok(UploadedCapture::Declined(owner.ok_or_else(|| {
+                invalid("declined durable upload lost its private owner")
+            })?)),
+        }
+    }
+
+    fn capture_with(
+        &self,
+        expected: &ToolchainIdentity,
+        stopped: &impl Fn() -> bool,
+        produce: impl FnOnce(&ToolchainLimits) -> io::Result<(PreparedToolchain, &'static str)>,
+    ) -> io::Result<Option<(PreparedToolchain, &'static str)>> {
         checkpoint(stopped)?;
         if expected.bytes > self.max_bytes {
             return Ok(None);
@@ -505,7 +578,12 @@ impl DurableCache {
             }
         };
         if let Some(prepared) = self.load(expected, stopped)? {
-            return Ok(Some(prepared));
+            return Ok(Some((prepared, "captured")));
+        }
+        match fs::symlink_metadata(self.root.join(OBJECTS).join(name(expected))) {
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         let used = self.catalogue(stopped)?;
         if used.entries >= self.max_entries || expected.bytes > self.max_bytes - used.bytes {
@@ -519,45 +597,29 @@ impl DurableCache {
             expected.files <= limits.max_entries as u64 && expected.bytes <= limits.max_bytes,
             "persistent toolchain capture exceeds dataset bounds",
         )?;
+        produce(&limits).map(Some)
+    }
+
+    fn capture_source(
+        &self,
+        source: &Path,
+        expected: &ToolchainIdentity,
+        limits: &ToolchainLimits,
+        stopped: &impl Fn() -> bool,
+        verify_source: impl Fn() -> io::Result<()>,
+    ) -> io::Result<PreparedToolchain> {
+        verify_source()?;
         let entry = self.root.join(OBJECTS).join(name(expected));
-        // mkdir is an exclusive reservation, including on NFS. Never adopt or
-        // replace an existing incomplete entry; its full identity stays charged.
-        // Sync the parent before copying so the reservation survives interruption.
-        match make_directory(&entry) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                private_directory(&entry)?;
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        }
-        let result = (|| -> io::Result<Option<PreparedToolchain>> {
-            let prepared = capture_toolchain(
-                source,
-                &entry.join("tree"),
-                Some(expected),
-                &limits,
-                stopped,
-            )?;
-            prepared.sync(stopped)?;
-            File::open(&entry)?.sync_all()?;
-            checkpoint(stopped)?;
-            self.publish(&entry, stopped)?;
-            checkpoint(stopped)?;
-            let prepared = self
-                .load(expected, stopped)?
-                .ok_or_else(|| invalid("published persistent toolchain disappeared"))?;
-            Ok(Some(prepared))
+        // An exclusive mkdir reserves the complete identity on NFS too. An
+        // interrupted capture stays charged and never becomes a lookup hit.
+        make_directory(&entry)?;
+        let result = (|| -> io::Result<PreparedToolchain> {
+            let prepared =
+                capture_toolchain(source, &entry.join("tree"), Some(expected), limits, stopped)?;
+            verify_source()?;
+            self.finish_capture(prepared, &entry, expected, stopped)
         })();
-        result.map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "persistent toolchain capture failed; inspect retained entry {}: {error}",
-                    entry.display(),
-                ),
-            )
-        })
+        result.map_err(|error| Self::capture_error(&entry, error))
     }
 
     fn publication(&self, stopped: &impl Fn() -> bool) -> io::Result<MutexGuard<'_, bool>> {
@@ -621,6 +683,167 @@ impl DurableCache {
         sync(&marker, &directory)?;
         *confirmed = true;
         Ok(())
+    }
+
+    fn capture_error(staging: &Path, error: io::Error) -> io::Error {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "persistent toolchain capture failed; inspect retained staging {} and final entry: {error}",
+                staging.display(),
+            ),
+        )
+    }
+
+    fn upload_directory(path: &Path) -> io::Result<()> {
+        private_directory(path)?;
+        let mut children = fs::read_dir(path)?;
+        let child = children
+            .next()
+            .transpose()?
+            .ok_or_else(|| invalid("owned toolchain upload directory has no sealed tree"))?;
+        require(
+            child.file_name() == "tree" && children.next().transpose()?.is_none(),
+            "owned toolchain upload directory contains unrelated entries",
+        )
+    }
+
+    fn capture_owned(
+        &self,
+        upload: SealedToolchain,
+        expected: &ToolchainIdentity,
+        limits: &ToolchainLimits,
+        stopped: &impl Fn() -> bool,
+    ) -> io::Result<(PreparedToolchain, &'static str)> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{
+                CWD, Mode, OFlags, RenameFlags, ResolveFlags, openat2, renameat_with,
+            };
+            use std::os::unix::fs::MetadataExt;
+
+            let source = fs::canonicalize(upload.directory())?;
+            require(
+                upload.prepared().root() == source.join("tree"),
+                "durable upload differs from its owned directory",
+            )?;
+            Self::upload_directory(&source)?;
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let resolve = ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_SYMLINKS;
+            let held = File::from(openat2(CWD, &source, flags, Mode::empty(), resolve)?);
+            let metadata = held.metadata()?;
+            upload.prepared().verify_retained_generation(stopped)?;
+            let parent = source
+                .parent()
+                .ok_or_else(|| invalid("owned toolchain directory has no parent"))?;
+            let parent = File::from(openat2(CWD, parent, flags, Mode::empty(), resolve)?);
+            let source_name = source
+                .file_name()
+                .ok_or_else(|| invalid("owned toolchain directory has no name"))?;
+            // Retain the upload under a charged pending name before publishing
+            // its final lookup name. The suffix identifies this physical owner.
+            let pending = format!(
+                "{PENDING}{}-{:016x}{:016x}",
+                name(expected),
+                metadata.dev(),
+                metadata.ino(),
+            );
+            let staging = self.root.join(OBJECTS).join(&pending);
+            self.check_root()?;
+            require(
+                same_file(&metadata, &fs::symlink_metadata(&source)?),
+                "owned toolchain directory was replaced before relocation",
+            )?;
+            checkpoint(stopped)?;
+            match renameat_with(
+                &parent,
+                source_name,
+                &self.objects_handle,
+                pending.as_str(),
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => {}
+                Err(
+                    rustix::io::Errno::XDEV
+                    | rustix::io::Errno::OPNOTSUPP
+                    | rustix::io::Errno::NOSYS
+                    | rustix::io::Errno::INVAL,
+                ) => {
+                    // These refusals leave the source in place. Revalidate its
+                    // exact owner before copying; all uncertain errors refuse.
+                    require(
+                        same_file(&metadata, &fs::symlink_metadata(&source)?),
+                        "owned toolchain directory changed after rename refusal",
+                    )?;
+                    return self
+                        .capture_source(upload.prepared().root(), expected, limits, stopped, || {
+                            upload.prepared().verify_retained_generation(stopped)
+                        })
+                        .map(|toolchain| (toolchain, "captured"));
+                }
+                Err(error) => return Err(io::Error::from(error)),
+            }
+            // The atomic move establishes the complete charged reservation.
+            // No fallible operation or cancellation may remove it from now on.
+            let (prepared, directory) = upload.into_parts();
+            let _ = directory.keep();
+            let result = (|| -> io::Result<PreparedToolchain> {
+                // Attempt both sides of the cross-directory durability barrier
+                // before observing cancellation. An I/O error remains uncertain
+                // custody, never permission to erase the moved image.
+                let source_sync = parent.sync_all();
+                let destination_sync = self.objects_handle.sync_all();
+                source_sync?;
+                destination_sync?;
+                self.check_root()?;
+                require(
+                    same_file(&metadata, &fs::symlink_metadata(&staging)?),
+                    "relocated toolchain directory differs from its held owner",
+                )?;
+                Self::upload_directory(&staging)?;
+                let prepared = prepared.rebind_root(&staging.join("tree"), stopped)?;
+                prepared.verify(stopped)?;
+                prepared.sync(stopped)?;
+                File::open(&staging)?.sync_all()?;
+                checkpoint(stopped)?;
+                let entry = self.root.join(OBJECTS).join(name(expected));
+                rabs_cas::materialization::publish_new_directory(&staging, &entry)?;
+                let prepared = prepared.rebind_root(&entry.join("tree"), stopped)?;
+                self.finish_capture(prepared, &entry, expected, stopped)
+            })();
+            result
+                .map(|toolchain| (toolchain, "adopted"))
+                .map_err(|error| Self::capture_error(&staging, error))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (upload, expected, limits, stopped);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "owned durable toolchain relocation requires Linux",
+            ))
+        }
+    }
+
+    fn finish_capture(
+        &self,
+        prepared: PreparedToolchain,
+        entry: &Path,
+        expected: &ToolchainIdentity,
+        stopped: &impl Fn() -> bool,
+    ) -> io::Result<PreparedToolchain> {
+        prepared.sync(stopped)?;
+        File::open(entry)?.sync_all()?;
+        checkpoint(stopped)?;
+        self.publish(entry, stopped)?;
+        checkpoint(stopped)?;
+        // Retain the original generation witness through durable publication
+        // and reopening. A new inventory cannot excuse intervening mutation.
+        let reopened = self
+            .load(expected, stopped)?
+            .ok_or_else(|| invalid("published persistent toolchain disappeared"))?;
+        prepared.verify_retained_generation(stopped)?;
+        Ok(reopened)
     }
 }
 

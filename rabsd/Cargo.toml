@@ -26,6 +26,8 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
 tempfile = "3.25.0"
+flate2 = { workspace = true }
+tar = { workspace = true }
 rabs-action = { path = "../rabs-action" }
 rabs-key = { path = "../rabs-key" }
 rabs-cas = { path = "../rabs-cas" }
@@ -36,22 +38,29 @@ rabs-asupersync = { path = "../rabs-asupersync" }
 # satisfy the I14 boundary test; pin matches rabs-asupersync's A003 rule).
 asupersync = { version = "=0.5.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "78b64636e99fea4ea2d868096576021dd3b8e519", default-features = false, features = ["proc-macros"] }
 
+[target.'cfg(unix)'.dependencies]
+# Native Cargo clients retain cancellation signals through cleanup and relay
+# the exact child termination after their operation owner has drained.
+signal-hook = { version = "0.4.4", default-features = false, features = ["iterator"] }
+# Selected registry cache files are opened relative to retained directory
+# descriptors; neither symlinked ancestors nor a substituted FIFO are inputs.
+rustix = { version = "1.1.5", features = ["fs", "process", "net", "event", "pty"] }
+
 [dev-dependencies]
 tempfile = "3.25.0"
 # bd-g900u: the public offer / ready-store builders, so the live commit
 # tests (bd-epyez) can drive the real publication engine from out here.
-rabs-cas = { path = "../rabs-cas", features = ["test-support"] }
+rabs-cas = { path = "../rabs-cas", features = ["test-support", "fsqlite"] }
 # T011: the coord serving tests drive the REAL stock-differential release
 # gate, so what authorizes a serve here is a verdict an actual passing
 # corpus run minted — not a hand-built row that merely has its shape.
 # Dev-graph only; rabsd is the top of the dependency order, so this adds
 # no production edge for A002 to refuse.
 rabs-replay = { path = "../rabs-replay" }
-# G003: the actor-shell smoke test constructs `Cx::for_testing()`, which
-# asupersync gates behind `test-internals` (br-asupersync-2x6hbi) so
-# production code cannot mint an all-caps context out of band. Dev-graph
-# only; the pin matches rabs-asupersync's exact-revision rule (bead A003).
-asupersync = { version = "=0.5.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "78b64636e99fea4ea2d868096576021dd3b8e519", default-features = false, features = ["proc-macros", "test-internals"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# Exercise real terminal refusal and inherited pipe input at the CLI boundary.
+rustix = { version = "1.1.5", features = ["pty", "pipe"] }
 
 [lints.rust]
 unsafe_code = "forbid"

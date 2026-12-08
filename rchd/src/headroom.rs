@@ -19,7 +19,8 @@
 #![allow(dead_code)] // Initial integration; consumers land in follow-on beads.
 
 use crate::history::BuildHistory;
-use rch_common::{BuildLocation, WorkerId};
+use rch_common::footprints::{FootprintRecord, FootprintReset, FootprintScope, FootprintSource};
+use rch_common::{BuildDiskObservation, BuildDiskPool, BuildLocation, WorkerId};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -382,46 +383,423 @@ impl HeadroomEstimator {
 // Learned build footprints (bd-wv746)
 // =========================================================================
 
-/// Samples retained per (project, command class).
+/// Samples retained per project and command, including its high-water marks.
 const FOOTPRINT_SAMPLES: usize = 8;
+/// Bound both the retained lane proofs and their independent high-water books.
+const FOOTPRINT_POOLS: usize = 8;
 /// A footprint older than this no longer describes the project.
 const FOOTPRINT_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
 /// Growth below this is measurement noise (free space is sampled in whole GiB).
 const FOOTPRINT_MIN_GROWTH_GIB: f64 = 1.0;
 
-/// Key a footprint by project and command class. `cargo test --all-features`
-/// can need 10x the space of `cargo check` in the same project, so the
-/// classifier kind is part of the identity; unclassified commands share one.
+/// Exact command options and profile settings affect output size. A small
+/// package check must not establish the budget for a full workspace test.
+/// Version 3 admits only attributed allocation: version 2's pooled totals
+/// cannot distinguish a cold build from artifacts left by unrelated commands.
+/// Ignoring them restores the conservative prior immediately, without making
+/// an already-starved command run successfully before it can be admitted.
 pub fn footprint_key(project_id: &str, command: &str) -> String {
+    serde_json::to_string(&(3_u8, footprint_project(project_id), command.trim()))
+        .expect("string tuple serializes")
+}
+
+/// Clean-overlay ownership is per invocation, but its project evidence must
+/// survive the next invocation. Strip only the suffix the hook generates.
+pub(crate) fn footprint_project(project_id: &str) -> &str {
+    if let Some((project, nonce)) = project_id.rsplit_once("::clean-overlay::")
+        && !project.is_empty()
+        && nonce.len() == 16
+        && nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        project
+    } else {
+        project_id
+    }
+}
+
+/// Version 3 accepted ambiguous total-only receipts. Version 4 learned
+/// attributed allocation, but classified scope from raw whitespace. Version 5
+/// uses parsed Cargo arguments, so old incorrectly grouped samples cannot
+/// inflate a narrow invocation's budget.
+pub fn family_footprint_key(project_id: &str, command: &str) -> String {
     let kind = rch_common::classify_command(command)
         .kind
         .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"));
-    format!("{project_id}\u{1f}{kind}")
+    serde_json::to_string(&(
+        5_u8,
+        footprint_project(project_id),
+        "family",
+        kind,
+        rch_common::BuildDiskBudget::has_wide_scope(command),
+    ))
+    .expect("string tuple serializes")
+}
+
+/// Version 4's two scopes contain attributed measurements, but raw flag
+/// matching could put a wide command in either bucket. Wide work retains both
+/// high-water marks; neither bucket establishes a new narrow command's cost.
+pub(crate) fn legacy_scoped_family_footprint_keys(project_id: &str, command: &str) -> [String; 2] {
+    let kind = rch_common::classify_command(command)
+        .kind
+        .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"));
+    [false, true].map(|wide| {
+        serde_json::to_string(&(4_u8, footprint_project(project_id), "family", &kind, wide))
+            .expect("string tuple serializes")
+    })
+}
+
+/// Version 2 mixed narrow and workspace-wide jobs, and charged whole retained
+/// pools to each family. Preserve that upper bound for wide jobs, but do not
+/// attribute it to a new narrow command whose actual scope was never recorded.
+pub(crate) fn unscoped_family_footprint_key(project_id: &str, command: &str) -> String {
+    let kind = rch_common::classify_command(command)
+        .kind
+        .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"));
+    serde_json::to_string(&(2_u8, footprint_project(project_id), "family", kind))
+        .expect("string tuple serializes")
+}
+
+/// Old free-filesystem deltas can raise a budget, but never prove a small one.
+pub fn legacy_footprint_key(project_id: &str, command: &str) -> String {
+    let kind = rch_common::classify_command(command)
+        .kind
+        .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"));
+    format!("{}\u{1f}{kind}", footprint_project(project_id))
+}
+
+/// Incremental evidence never crosses an endpoint or exact command boundary.
+/// Its versioned namespace is separate from legacy total-output evidence.
+pub(crate) fn warm_footprint_key(
+    project_id: &str,
+    command: &str,
+    endpoint: &crate::workers::WorkerEndpointIdentity,
+) -> String {
+    serde_json::to_string(&(
+        BuildDiskObservation::VERSION,
+        "warm_pool",
+        footprint_project(project_id),
+        command.trim(),
+        endpoint,
+    ))
+    .expect("warm footprint key serializes")
+}
+
+pub fn cold_build_footprint_gib(command: &str) -> Option<f64> {
+    rch_common::BuildDiskBudget::cold_growth_gib(command).map(f64::from)
+}
+
+/// Only recognized schemas may be inspected or removed by operator selection.
+/// Unknown versions and malformed keys remain available for newer readers.
+struct ParsedFootprintKey {
+    source: FootprintSource,
+    version: u32,
+    project: String,
+    kind: String,
+    scope: Option<FootprintScope>,
+    command: Option<String>,
+    endpoint_host: Option<String>,
+}
+
+fn command_footprint_kind(command: &str) -> String {
+    rch_common::classify_command(command)
+        .kind
+        .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"))
+}
+
+fn footprint_scope(wide: bool) -> FootprintScope {
+    if wide {
+        FootprintScope::Wide
+    } else {
+        FootprintScope::Narrow
+    }
+}
+
+fn known_footprint_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "other"
+            | "CargoBuild"
+            | "CargoTest"
+            | "CargoCheck"
+            | "CargoClippy"
+            | "CargoDoc"
+            | "CargoNextest"
+            | "CargoBench"
+            | "CargoZigbuild"
+            | "Rustc"
+            | "Gcc"
+            | "Gpp"
+            | "Clang"
+            | "Clangpp"
+            | "Make"
+            | "CmakeBuild"
+            | "Ninja"
+            | "Meson"
+            | "BunTest"
+            | "BunTypecheck"
+            | "GoBuild"
+            | "GoTest"
+            | "GoVet"
+            | "Tsc"
+            | "NixBuild"
+            | "Job"
+    )
+}
+
+impl ParsedFootprintKey {
+    fn parse(key: &str, warm: bool) -> Option<Self> {
+        let parsed = if warm {
+            let (version, namespace, project, command, endpoint): (
+                u32,
+                String,
+                String,
+                String,
+                crate::workers::WorkerEndpointIdentity,
+            ) = serde_json::from_str(key).ok()?;
+            if version != BuildDiskObservation::VERSION || namespace != "warm_pool" {
+                return None;
+            }
+            rch_common::footprints::validate_selection(&project, Some(&command)).ok()?;
+            Self {
+                source: FootprintSource::Warm,
+                version,
+                project,
+                kind: command_footprint_kind(&command),
+                scope: Some(footprint_scope(
+                    rch_common::BuildDiskBudget::has_wide_scope(&command),
+                )),
+                command: Some(command.trim().to_owned()),
+                endpoint_host: Some(endpoint.host),
+            }
+        } else if let Ok((version, project, command)) =
+            serde_json::from_str::<(u32, String, String)>(key)
+        {
+            if !matches!(version, 2 | 3) {
+                return None;
+            }
+            rch_common::footprints::validate_selection(&project, Some(&command)).ok()?;
+            Self {
+                source: FootprintSource::Exact,
+                version,
+                project,
+                kind: command_footprint_kind(&command),
+                scope: Some(footprint_scope(
+                    rch_common::BuildDiskBudget::has_wide_scope(&command),
+                )),
+                command: Some(command.trim().to_owned()),
+                endpoint_host: None,
+            }
+        } else if let Ok((version, project, namespace, kind)) =
+            serde_json::from_str::<(u32, String, String, String)>(key)
+        {
+            if version != 2 || namespace != "family" || !known_footprint_kind(&kind) {
+                return None;
+            }
+            Self {
+                source: FootprintSource::Family,
+                version,
+                project,
+                kind,
+                scope: None,
+                command: None,
+                endpoint_host: None,
+            }
+        } else if let Ok((version, project, namespace, kind, scope)) =
+            serde_json::from_str::<(u32, String, String, String, bool)>(key)
+        {
+            if !matches!(version, 3..=5) || namespace != "family" || !known_footprint_kind(&kind) {
+                return None;
+            }
+            Self {
+                source: FootprintSource::Family,
+                version,
+                project,
+                kind,
+                scope: Some(footprint_scope(scope)),
+                command: None,
+                endpoint_host: None,
+            }
+        } else {
+            if key.trim_start().starts_with('[') {
+                return None;
+            }
+            let (project, kind) = key.rsplit_once('\u{1f}')?;
+            if !known_footprint_kind(kind) {
+                return None;
+            }
+            Self {
+                source: FootprintSource::Legacy,
+                version: 1,
+                project: project.to_owned(),
+                kind: kind.to_owned(),
+                scope: None,
+                command: None,
+                endpoint_host: None,
+            }
+        };
+        rch_common::footprints::validate_selection(&parsed.project, parsed.command.as_deref())
+            .ok()?;
+        Some(parsed)
+    }
+
+    fn matches_project(&self, project: &str) -> bool {
+        footprint_project(&self.project) == footprint_project(project)
+    }
+
+    fn matches_snapshot(&self, project: &str, command: Option<&str>) -> bool {
+        if !self.matches_project(project) {
+            return false;
+        }
+        let Some(command) = command else {
+            return true;
+        };
+        match self.source {
+            FootprintSource::Exact | FootprintSource::Warm => {
+                self.command.as_deref() == Some(command.trim())
+            }
+            FootprintSource::Legacy => self.kind == command_footprint_kind(command),
+            FootprintSource::Family => {
+                if self.kind != command_footprint_kind(command) {
+                    return false;
+                }
+                let scope = footprint_scope(rch_common::BuildDiskBudget::has_wide_scope(command));
+                if matches!(self.version, 2 | 4) {
+                    scope == FootprintScope::Wide
+                } else {
+                    self.scope == Some(scope)
+                }
+            }
+        }
+    }
+
+    fn matches_forget(&self, project: &str, command: Option<&str>) -> bool {
+        self.matches_project(project)
+            && command.is_none_or(|command| {
+                matches!(self.source, FootprintSource::Exact | FootprintSource::Warm)
+                    && self.command.as_deref() == Some(command.trim())
+            })
+    }
+
+    fn record(self) -> FootprintRecord {
+        FootprintRecord {
+            source: self.source,
+            version: self.version,
+            retired: matches!(
+                (self.source, self.version),
+                (FootprintSource::Exact, 2) | (FootprintSource::Family, 3)
+            ),
+            kind: Some(self.kind),
+            scope: self.scope,
+            command: self.command,
+            endpoint_host: self.endpoint_host,
+            sample_count: 0,
+            valid_sample_count: 0,
+            complete_sample_count: 0,
+            high_water_gib: None,
+            latest_observed_unix: None,
+            pool_count: 0,
+            qualified_pool_count: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
 struct FootprintSample {
     growth_gib: f64,
     observed_unix: i64,
+    /// For exact entries, only a successful attributed observation with an
+    /// empty output baseline establishes complete cold evidence. Family and
+    /// nonempty-baseline entries remain incomplete lower bounds. Pool entries
+    /// use this flag for successful incremental evidence under their separate
+    /// verified retained-pool condition.
+    #[serde(default)]
+    complete: bool,
 }
 
-/// Observed build-filesystem growth of recent remote builds.
-///
-/// A sample is the drop in a worker's free build-disk space between the
-/// admission-time probe and the lowest probe seen while the build ran. It is
-/// only taken when no other build this daemon admitted shared the worker, so
-/// the growth is attributable to the one build. Other dispatchers' builds can
-/// still inflate it; cache cleanup can deflate it. The estimate is therefore
-/// used to steer placement between workers, never to refuse a build.
-#[derive(Debug, Default, Serialize, serde::Deserialize)]
+impl FootprintSample {
+    fn valid_at(&self, now_unix: i64) -> bool {
+        self.growth_gib.is_finite()
+            && self.growth_gib >= FOOTPRINT_MIN_GROWTH_GIB
+            && (0..=FOOTPRINT_MAX_AGE_SECS).contains(&now_unix.saturating_sub(self.observed_unix))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolFootprint {
+    identity: [u8; 32],
+    /// Only a successful, complete receipt may create an anchor. A failed or
+    /// cancelled attempt removes it without erasing larger observed growth.
+    anchor: Option<BuildDiskPool>,
+    observed_unix: i64,
+    /// An anchor alone is not a measurement of an incremental execution.
+    qualified: bool,
+    samples: VecDeque<FootprintSample>,
+}
+
+impl PoolFootprint {
+    fn fresh_at(&self, now_unix: i64) -> bool {
+        (0..=FOOTPRINT_MAX_AGE_SECS).contains(&now_unix.saturating_sub(self.observed_unix))
+    }
+}
+
+fn record_footprint_sample(
+    samples: &mut VecDeque<FootprintSample>,
+    growth_gib: f64,
+    now_unix: i64,
+    complete: bool,
+) {
+    samples.retain(|sample| sample.valid_at(now_unix));
+    samples.push_back(FootprintSample {
+        growth_gib,
+        observed_unix: now_unix,
+        complete,
+    });
+    if samples.len() > FOOTPRINT_SAMPLES {
+        let high_water = samples
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.growth_gib.total_cmp(&b.growth_gib))
+            .map(|(index, _)| index);
+        let complete_high_water = samples
+            .iter()
+            .enumerate()
+            .filter(|(_, sample)| sample.complete)
+            .max_by(|(_, a), (_, b)| a.growth_gib.total_cmp(&b.growth_gib))
+            .map(|(index, _)| index);
+        let excess = samples.len() - FOOTPRINT_SAMPLES;
+        let mut removed = 0;
+        let mut index = 0;
+        samples.retain(|_| {
+            let keep = Some(index) == high_water
+                || Some(index) == complete_high_water
+                || removed == excess;
+            index += 1;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+    }
+}
+
+/// Recent cold output measurements and conditional incremental observations.
+/// Partial builds and worker df changes cannot establish a complete footprint.
+/// Warm estimates require separate pool evidence. Retain high-water marks so
+/// repeated small builds cannot erase evidence of a larger allocation.
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
 pub struct FootprintBook {
     #[serde(default)]
     entries: HashMap<String, VecDeque<FootprintSample>>,
+    #[serde(default)]
+    pools: HashMap<String, VecDeque<PoolFootprint>>,
 }
 
 impl FootprintBook {
     /// Load a persisted book. A missing or unreadable file is an empty book:
-    /// footprints are advisory and are relearned from the next builds.
+    /// admission then uses conservative cold requirements.
     pub fn load(path: &std::path::Path) -> Self {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
@@ -439,20 +817,226 @@ impl FootprintBook {
         std::fs::rename(&staged, path)
     }
 
+    pub(crate) fn snapshot_records(
+        &self,
+        project: &str,
+        command: Option<&str>,
+        now_unix: i64,
+    ) -> Vec<FootprintRecord> {
+        fn add_sample(record: &mut FootprintRecord, sample: &FootprintSample, valid: bool) {
+            record.sample_count += 1;
+            if !valid {
+                return;
+            }
+            record.valid_sample_count += 1;
+            record.complete_sample_count += usize::from(sample.complete);
+            record.high_water_gib = Some(
+                record
+                    .high_water_gib
+                    .map_or(sample.growth_gib, |high| high.max(sample.growth_gib)),
+            );
+            record.latest_observed_unix = Some(
+                record
+                    .latest_observed_unix
+                    .map_or(sample.observed_unix, |latest| {
+                        latest.max(sample.observed_unix)
+                    }),
+            );
+        }
+
+        let mut records = Vec::new();
+        for (key, samples) in &self.entries {
+            let Some(parsed) = ParsedFootprintKey::parse(key, false)
+                .filter(|parsed| parsed.matches_snapshot(project, command))
+            else {
+                continue;
+            };
+            let mut record = parsed.record();
+            for sample in samples {
+                add_sample(&mut record, sample, sample.valid_at(now_unix));
+            }
+            records.push((key, record));
+        }
+        for (key, pools) in &self.pools {
+            let Some(parsed) = ParsedFootprintKey::parse(key, true)
+                .filter(|parsed| parsed.matches_snapshot(project, command))
+            else {
+                continue;
+            };
+            let mut record = parsed.record();
+            record.pool_count = pools.len();
+            record.qualified_pool_count = self
+                .warm_estimate(key, now_unix)
+                .map_or(0, |(_, proofs)| proofs.iter().flatten().count());
+            for pool in pools {
+                for sample in &pool.samples {
+                    add_sample(
+                        &mut record,
+                        sample,
+                        pool.fresh_at(now_unix) && sample.valid_at(now_unix),
+                    );
+                }
+            }
+            records.push((key, record));
+        }
+        records.sort_unstable_by_key(|(left, _)| *left);
+        records.into_iter().map(|(_, record)| record).collect()
+    }
+
+    /// Mutate a candidate book only. The caller persists it before replacing
+    /// the live book, so failed operator writes never publish a partial reset.
+    pub(crate) fn forget_selection(
+        &mut self,
+        project: &str,
+        command: Option<&str>,
+    ) -> FootprintReset {
+        let mut reset = FootprintReset {
+            project: footprint_project(project).to_owned(),
+            command: command.map(|command| command.trim().to_owned()),
+            removed_entries: 0,
+            removed_pools: 0,
+            removed_samples: 0,
+            persisted: false,
+        };
+        self.entries.retain(|key, samples| {
+            let selected = ParsedFootprintKey::parse(key, false)
+                .is_some_and(|parsed| parsed.matches_forget(project, command));
+            if selected {
+                reset.removed_entries += 1;
+                reset.removed_samples += samples.len();
+            }
+            !selected
+        });
+        self.pools.retain(|key, pools| {
+            let selected = ParsedFootprintKey::parse(key, true)
+                .is_some_and(|parsed| parsed.matches_forget(project, command));
+            if selected {
+                reset.removed_entries += 1;
+                reset.removed_pools += pools.len();
+                reset.removed_samples += pools.iter().map(|pool| pool.samples.len()).sum::<usize>();
+            }
+            !selected
+        });
+        reset
+    }
+
     /// Record one observed growth. Returns whether the book changed.
-    pub fn record(&mut self, key: &str, growth_gib: f64, now_unix: i64) -> bool {
+    pub fn record(&mut self, key: &str, growth_gib: f64, now_unix: i64, complete: bool) -> bool {
         if !growth_gib.is_finite() || growth_gib < FOOTPRINT_MIN_GROWTH_GIB {
             return false;
         }
         let samples = self.entries.entry(key.to_string()).or_default();
-        if samples.len() >= FOOTPRINT_SAMPLES {
-            samples.pop_front();
-        }
-        samples.push_back(FootprintSample {
-            growth_gib,
-            observed_unix: now_unix,
-        });
+        record_footprint_sample(samples, growth_gib, now_unix, complete);
         true
+    }
+
+    /// Preserve a successful pool snapshot, and learn incremental growth only
+    /// when this invocation began at the exact previous successful snapshot.
+    /// This prevents a cold build, a cleared pool, or a legacy receipt from
+    /// independently establishing a small warm allowance.
+    pub(crate) fn record_pool(
+        &mut self,
+        key: &str,
+        observation: &BuildDiskObservation,
+        now_unix: i64,
+        success: bool,
+    ) {
+        let pools = self.pools.entry(key.to_owned()).or_default();
+        pools.retain(|pool| pool.fresh_at(now_unix));
+        let previous = pools
+            .iter()
+            .position(|pool| pool.identity == observation.baseline_pool.identity)
+            .and_then(|index| pools.remove(index));
+        let mut pool = previous.unwrap_or_else(|| PoolFootprint {
+            identity: observation.baseline_pool.identity,
+            anchor: None,
+            observed_unix: now_unix,
+            qualified: false,
+            samples: VecDeque::new(),
+        });
+        let matches_anchor = pool.anchor == Some(observation.baseline_pool);
+        let growth_gib = (observation.additional_bytes() as f64
+            / rch_common::BuildDiskBudget::GIB as f64)
+            .max(FOOTPRINT_MIN_GROWTH_GIB);
+        if matches_anchor {
+            // Failed executions are lower bounds. They cannot qualify the
+            // pool, but their larger allocations must survive later successes.
+            record_footprint_sample(&mut pool.samples, growth_gib, now_unix, success);
+        }
+        pool.observed_unix = now_unix;
+        pool.anchor = success.then_some(observation.final_pool);
+        pool.qualified = success && matches_anchor;
+        pools.push_back(pool);
+        while pools.len() > FOOTPRINT_POOLS {
+            pools.pop_front();
+        }
+    }
+
+    /// A completion without usable measurement cannot attest which pool it
+    /// changed. Retire all current anchors for the exact endpoint/command,
+    /// retaining the high-water samples for subsequent qualified executions.
+    pub(crate) fn invalidate_pools(&mut self, key: &str) -> bool {
+        let Some(pools) = self.pools.get_mut(key) else {
+            return false;
+        };
+        for pool in pools {
+            pool.anchor = None;
+            pool.qualified = false;
+        }
+        true
+    }
+
+    /// Return only current, qualified proofs, using the largest additional
+    /// allocation bound across every candidate. The worker must match one
+    /// exact proof before it may execute on this conditional allowance.
+    pub(crate) fn warm_estimate(
+        &self,
+        key: &str,
+        now_unix: i64,
+    ) -> Option<(f64, [Option<BuildDiskPool>; FOOTPRINT_POOLS])> {
+        let candidates = self.pools.get(key)?;
+        let mut proofs: [Option<BuildDiskPool>; FOOTPRINT_POOLS] = [None; FOOTPRINT_POOLS];
+        let mut count = 0;
+        let mut high_water = 0.0_f64;
+        for pool in candidates {
+            let Some(anchor) = pool.anchor else {
+                continue;
+            };
+            if !pool.qualified
+                || !pool.fresh_at(now_unix)
+                || !anchor.is_valid()
+                || anchor.retained_bytes == 0
+                || anchor.identity != pool.identity
+            {
+                continue;
+            }
+            let mut complete = false;
+            let mut largest = 0.0_f64;
+            for sample in pool
+                .samples
+                .iter()
+                .filter(|sample| sample.valid_at(now_unix))
+            {
+                complete |= sample.complete;
+                largest = largest.max(sample.growth_gib);
+            }
+            if !complete {
+                continue;
+            }
+            // Oversized or duplicate persisted evidence grants no warm credit.
+            if count == FOOTPRINT_POOLS
+                || proofs[..count]
+                    .iter()
+                    .flatten()
+                    .any(|previous| previous.identity == anchor.identity)
+            {
+                return None;
+            }
+            proofs[count] = Some(anchor);
+            count += 1;
+            high_water = high_water.max(largest);
+        }
+        (count > 0).then_some((high_water, proofs))
     }
 
     /// The largest unexpired growth for this key. The maximum (not the mean)
@@ -462,34 +1046,78 @@ impl FootprintBook {
         self.entries
             .get(key)?
             .iter()
-            .filter(|sample| {
-                now_unix.saturating_sub(sample.observed_unix) <= FOOTPRINT_MAX_AGE_SECS
-            })
+            .filter(|sample| sample.valid_at(now_unix))
             .map(|sample| sample.growth_gib)
             .reduce(f64::max)
+    }
+
+    pub fn has_complete_observation(&self, key: &str, now_unix: i64) -> bool {
+        self.entries.get(key).is_some_and(|samples| {
+            samples
+                .iter()
+                .any(|sample| sample.complete && sample.valid_at(now_unix))
+        })
+    }
+
+    pub fn admission_estimate_gib(&self, key: &str, now_unix: i64, cold_gib: f64) -> Option<f64> {
+        let high_water = self.estimate_gib(key, now_unix)?;
+        Some(if self.has_complete_observation(key, now_unix) {
+            high_water
+        } else {
+            high_water.max(cold_gib)
+        })
     }
 
     /// Drop expired samples and empty keys.
     pub fn prune(&mut self, now_unix: i64) {
         for samples in self.entries.values_mut() {
-            samples.retain(|sample| {
-                now_unix.saturating_sub(sample.observed_unix) <= FOOTPRINT_MAX_AGE_SECS
-            });
+            samples.retain(|sample| sample.valid_at(now_unix));
         }
         self.entries.retain(|_, samples| !samples.is_empty());
+        for pools in self.pools.values_mut() {
+            pools.retain(|pool| pool.fresh_at(now_unix));
+            for pool in pools {
+                pool.samples.retain(|sample| sample.valid_at(now_unix));
+            }
+        }
+        self.pools.retain(|_, pools| !pools.is_empty());
     }
 }
 
-/// Space a worker should have before taking a build with a learned footprint:
-/// the footprint plus 10% (at least 5 GiB), so the build does not end with the
-/// disk at zero bytes.
+/// Per-job growth allowance; the worker's reserve floor is accounted separately.
 pub fn footprint_requirement_gib(footprint_gib: f64) -> f64 {
-    footprint_gib + (footprint_gib * 0.1).max(5.0)
+    f64::from(rch_common::BuildDiskBudget::growth_budget_gib(
+        footprint_gib,
+    ))
 }
 
 // =========================================================================
 // Tests
 // =========================================================================
+
+/// An attributed cold receipt for history, selection and API tests. A bare
+/// total cannot prove that this invocation allocated an existing pool's bytes.
+#[cfg(test)]
+pub(crate) fn cold_footprint_observation(total_peak_gib: u64) -> BuildDiskObservation {
+    let peak = total_peak_gib * rch_common::BuildDiskBudget::GIB;
+    let baseline = BuildDiskPool {
+        identity: [1; 32],
+        state: [1; 32],
+        retained_bytes: 0,
+    };
+    BuildDiskObservation {
+        version: BuildDiskObservation::VERSION,
+        baseline_output_bytes: 0,
+        peak_added_output_bytes: peak,
+        peak_free_drop_bytes: peak,
+        baseline_pool: baseline,
+        final_pool: BuildDiskPool {
+            state: [2; 32],
+            retained_bytes: peak,
+            ..baseline
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -941,15 +1569,70 @@ mod tests {
     // =====================================================================
 
     #[test]
-    fn footprint_key_separates_command_classes_and_projects() {
+    fn footprint_key_separates_options_profiles_and_projects() {
         let test = footprint_key("fgdb", "cargo test --all-features");
-        assert_eq!(test, footprint_key("fgdb", "cargo test -p core"));
+        assert_ne!(test, footprint_key("fgdb", "cargo test -p core"));
         assert_ne!(test, footprint_key("fgdb", "cargo check --workspace"));
         assert_ne!(test, footprint_key("other", "cargo test --all-features"));
-        assert_eq!(
+        assert_ne!(
             footprint_key("fgdb", "echo hi"),
             footprint_key("fgdb", "ls -la")
         );
+        assert_ne!(
+            footprint_key("fgdb", "cargo test"),
+            footprint_key("fgdb", "CARGO_PROFILE_TEST_DEBUG=0 cargo test")
+        );
+        assert_ne!(
+            footprint_key("fgdb", "cargo test --profile release"),
+            footprint_key("fgdb", "cargo test")
+        );
+        assert_eq!(
+            footprint_key("fgdb", "cargo test"),
+            r#"[3,"fgdb","cargo test"]"#
+        );
+        assert_eq!(
+            family_footprint_key("fgdb", "cargo test"),
+            r#"[5,"fgdb","family","CargoTest",false]"#
+        );
+        assert_ne!(
+            family_footprint_key("fgdb", "cargo test --all-features"),
+            family_footprint_key("fgdb", "cargo test -p core")
+        );
+        assert_eq!(
+            family_footprint_key("fgdb", "cargo test --all-features"),
+            family_footprint_key("fgdb", "cargo test --workspace --all-targets")
+        );
+        assert_eq!(
+            family_footprint_key("fgdb", "cargo test -p core --test first"),
+            family_footprint_key("fgdb", "cargo test -p core --test second")
+        );
+        assert_ne!(
+            family_footprint_key("fgdb", "cargo test -p core"),
+            unscoped_family_footprint_key("fgdb", "cargo test -p core")
+        );
+    }
+
+    #[test]
+    fn footprint_project_shares_only_generated_clean_overlay_nonces() {
+        let key = footprint_key("frankennumpy", "cargo test --workspace");
+        for suffix in ["0123456789abcdef", "fedcba9876543210"] {
+            assert_eq!(
+                key,
+                footprint_key(
+                    &format!("frankennumpy::clean-overlay::{suffix}"),
+                    "cargo test --workspace"
+                )
+            );
+        }
+        for project in [
+            "other::clean-overlay::0123456789abcdef",
+            "frankennumpy::clean-overlay::short",
+            "frankennumpy::clean-overlay::0123456789abcdeg",
+            "frankennumpy::clean-overlay::0123456789ABCDEf",
+            "frankennumpy::clean-overlay::0123456789abcdef-extra",
+        ] {
+            assert_ne!(key, footprint_key(project, "cargo test --workspace"));
+        }
     }
 
     #[test]
@@ -958,20 +1641,21 @@ mod tests {
         let now = 1_800_000_000;
         assert_eq!(book.estimate_gib("k", now), None);
         // Sub-GiB growth is noise in whole-GiB probes; non-finite is junk.
-        assert!(!book.record("k", 0.5, now));
-        assert!(!book.record("k", f64::NAN, now));
-        assert!(!book.record("k", f64::INFINITY, now));
+        assert!(!book.record("k", 0.5, now, false));
+        assert!(!book.record("k", f64::NAN, now, false));
+        assert!(!book.record("k", f64::INFINITY, now, false));
         assert_eq!(book.estimate_gib("k", now), None);
 
-        assert!(book.record("k", 64.0, now - FOOTPRINT_MAX_AGE_SECS - 1));
-        assert!(book.record("k", 3.0, now));
-        assert!(book.record("k", 12.0, now));
-        // The 64 GiB sample expired; a warm 3 GiB rebuild does not hide 12.
-        assert_eq!(book.estimate_gib("k", now), Some(12.0));
+        assert!(book.record("k", 64.0, now - FOOTPRINT_MAX_AGE_SECS - 1, true));
         assert_eq!(
             book.estimate_gib("k", now - FOOTPRINT_MAX_AGE_SECS),
             Some(64.0)
         );
+        assert!(book.record("k", 3.0, now, true));
+        assert!(book.record("k", 12.0, now, true));
+        // The 64 GiB sample expired; a warm 3 GiB rebuild does not hide 12.
+        assert_eq!(book.estimate_gib("k", now), Some(12.0));
+        assert_eq!(book.estimate_gib("k", now - FOOTPRINT_MAX_AGE_SECS), None);
 
         book.prune(now);
         assert_eq!(book.entries["k"].len(), 2);
@@ -980,18 +1664,22 @@ mod tests {
     }
 
     #[test]
-    fn footprint_book_keeps_a_bounded_window() {
+    fn footprint_book_keeps_a_bounded_window_without_losing_high_water() {
         let mut book = FootprintBook::default();
         let now = 1_800_000_000;
-        book.record("k", 100.0, now);
-        for growth in 0..FOOTPRINT_SAMPLES {
-            book.record("k", 2.0 + growth as f64, now);
+        book.record("k", 100.0, now, false);
+        book.record("k", 21.0, now, true);
+        for growth in 0..(4 * FOOTPRINT_SAMPLES) {
+            book.record("k", 2.0 + (growth % 3) as f64, now + growth as i64, true);
         }
         assert_eq!(book.entries["k"].len(), FOOTPRINT_SAMPLES);
-        // The oldest (100 GiB) sample rolled out of the window.
-        assert_eq!(
-            book.estimate_gib("k", now),
-            Some(1.0 + FOOTPRINT_SAMPLES as f64)
+        // Neither repeated small builds nor a partial large build can erase
+        // the cold pool high-water mark or the strongest complete measurement.
+        assert_eq!(book.estimate_gib("k", now + 100), Some(100.0));
+        assert!(
+            book.entries["k"]
+                .iter()
+                .any(|sample| sample.complete && sample.growth_gib == 21.0)
         );
     }
 
@@ -1002,7 +1690,7 @@ mod tests {
         assert!(FootprintBook::load(&path).entries.is_empty());
 
         let mut book = FootprintBook::default();
-        book.record("k", 40.0, 1_800_000_000);
+        book.record("k", 40.0, 1_800_000_000, true);
         book.persist(&path).unwrap();
         let loaded = FootprintBook::load(&path);
         assert_eq!(loaded.estimate_gib("k", 1_800_000_000), Some(40.0));
@@ -1012,8 +1700,492 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_expired_future_and_invalid_samples_cannot_lower_cold_estimates() {
+        let now = 1_800_000_000;
+        let mut book = FootprintBook::default();
+        book.record("partial", 2.0, now, false);
+        assert_eq!(
+            book.admission_estimate_gib("partial", now, 24.0),
+            Some(24.0)
+        );
+        book.record("partial", 3.0, now, true);
+        assert_eq!(book.admission_estimate_gib("partial", now, 24.0), Some(3.0));
+        book.record("large", 21.0, now, true);
+        book.record("large", 2.0, now, true);
+        assert_eq!(book.admission_estimate_gib("large", now, 24.0), Some(21.0));
+        for (key, growth, observed) in [
+            ("future", 2.0, now + 1),
+            ("expired", 2.0, now - FOOTPRINT_MAX_AGE_SECS - 1),
+            ("negative", -1.0, now),
+            ("zero", 0.0, now),
+            ("nan", f64::NAN, now),
+        ] {
+            // Simulate malformed persisted data without going through record's
+            // validation. Neither deserialization nor a true flag grants trust.
+            book.entries.insert(
+                key.into(),
+                VecDeque::from([FootprintSample {
+                    growth_gib: growth,
+                    observed_unix: observed,
+                    complete: true,
+                }]),
+            );
+            assert_eq!(book.admission_estimate_gib(key, now, 24.0), None);
+        }
+        let old: FootprintBook = serde_json::from_str(
+            r#"{"entries":{"legacy":[{"growth_gib":2.0,"observed_unix":1800000000}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.admission_estimate_gib("legacy", now, 24.0), Some(24.0));
+    }
+
+    #[test]
     fn footprint_requirement_adds_a_margin() {
-        assert!((footprint_requirement_gib(64.0) - 70.4).abs() < 1e-9);
-        assert!((footprint_requirement_gib(10.0) - 15.0).abs() < 1e-9);
+        assert_eq!(footprint_requirement_gib(21.0), 27.0);
+        assert_eq!(footprint_requirement_gib(2.0), 4.0);
+        assert_eq!(footprint_requirement_gib(64.0), 80.0);
+        assert_eq!(footprint_requirement_gib(f64::NAN), f64::from(u32::MAX));
+    }
+
+    fn footprint_admin_endpoint() -> crate::workers::WorkerEndpointIdentity {
+        crate::workers::WorkerEndpointIdentity {
+            id: WorkerId::new("footprint-worker"),
+            host: "footprint-host".into(),
+            user: "builder".into(),
+            identity_file: "/private/ssh/identity".into(),
+            declared_os: Some("linux".into()),
+        }
+    }
+
+    #[test]
+    fn footprint_snapshot_reports_valid_samples_and_applicable_contributors() {
+        let now = 1_800_000_000;
+        let command = "cargo test --test first";
+        let mut book = FootprintBook::default();
+        book.entries.insert(
+            footprint_key("engine", command),
+            [
+                FootprintSample {
+                    growth_gib: 8.0,
+                    observed_unix: now - 30,
+                    complete: true,
+                },
+                FootprintSample {
+                    growth_gib: 42.0,
+                    observed_unix: now - 10,
+                    complete: false,
+                },
+                FootprintSample {
+                    growth_gib: 999.0,
+                    observed_unix: now - FOOTPRINT_MAX_AGE_SECS - 1,
+                    complete: true,
+                },
+                FootprintSample {
+                    growth_gib: 88.0,
+                    observed_unix: now + 1,
+                    complete: true,
+                },
+                FootprintSample {
+                    growth_gib: 0.0,
+                    observed_unix: now,
+                    complete: true,
+                },
+            ]
+            .into(),
+        );
+        for (key, growth) in [
+            (family_footprint_key("engine", command), 12.0),
+            (
+                serde_json::to_string(&(2_u8, "engine", command)).unwrap(),
+                888.0,
+            ),
+            (
+                serde_json::to_string(&(3_u8, "engine", "family", "CargoTest", false)).unwrap(),
+                777.0,
+            ),
+            (
+                serde_json::to_string(&(4_u8, "engine", "family", "CargoTest", false)).unwrap(),
+                81.0,
+            ),
+            (
+                serde_json::to_string(&(4_u8, "engine", "family", "CargoTest", true)).unwrap(),
+                96.0,
+            ),
+            (
+                family_footprint_key("engine", "cargo test --workspace"),
+                100.0,
+            ),
+            (unscoped_family_footprint_key("engine", command), 80.8),
+            (legacy_footprint_key("engine", command), 64.0),
+            (family_footprint_key("engine", "cargo check"), 8.0),
+            (footprint_key("engine", "cargo test --test second"), 55.0),
+            (footprint_key("engine-copy", command), 88.0),
+        ] {
+            book.record(&key, growth, now, false);
+        }
+        let warm = warm_footprint_key("engine", command, &footprint_admin_endpoint());
+        let retained = pool_snapshot(1, 2, 81);
+        let observation =
+            pool_observation(retained, retained, 2 * rch_common::BuildDiskBudget::GIB, 0);
+        book.record_pool(&warm, &observation, now, true);
+        book.record_pool(&warm, &observation, now, true);
+
+        let records = book.snapshot_records("engine", Some(" cargo test --test first "), now);
+        assert_eq!(records.len(), 6);
+        assert_eq!(records.iter().filter(|record| record.retired).count(), 2);
+        let exact = records
+            .iter()
+            .find(|record| record.source == FootprintSource::Exact && !record.retired)
+            .unwrap();
+        assert_eq!(exact.sample_count, 5);
+        assert_eq!(exact.valid_sample_count, 2);
+        assert_eq!(exact.complete_sample_count, 1);
+        assert_eq!(exact.high_water_gib, Some(42.0));
+        assert_eq!(exact.latest_observed_unix, Some(now - 10));
+        let family = records
+            .iter()
+            .find(|record| record.source == FootprintSource::Family && !record.retired)
+            .unwrap();
+        assert_eq!(family.version, 5);
+        assert_eq!(family.scope, Some(FootprintScope::Narrow));
+        let warm = records
+            .iter()
+            .find(|record| record.source == FootprintSource::Warm)
+            .unwrap();
+        assert_eq!(warm.pool_count, 1);
+        assert_eq!(warm.qualified_pool_count, 1);
+        assert_eq!(warm.valid_sample_count, 1);
+        assert_eq!(warm.complete_sample_count, 1);
+        assert_eq!(warm.high_water_gib, Some(2.0));
+        assert_eq!(warm.endpoint_host.as_deref(), Some("footprint-host"));
+        assert!(
+            !serde_json::to_string(&records)
+                .unwrap()
+                .contains("/private/ssh")
+        );
+        assert_eq!(records, book.snapshot_records("engine", Some(command), now));
+
+        let wide = book.snapshot_records("engine", Some("cargo test --workspace"), now);
+        assert_eq!(
+            wide.len(),
+            5,
+            "wide work sees v5 wide, both old v4 scopes, v2 family, and legacy evidence"
+        );
+        assert_eq!(
+            wide.iter()
+                .filter(|record| record.source == FootprintSource::Family)
+                .count(),
+            4
+        );
+        assert_eq!(wide.iter().filter(|record| record.version == 4).count(), 2);
+        assert!(wide.iter().all(|record| !record.retired));
+        assert!(
+            !wide
+                .iter()
+                .any(|record| record.source == FootprintSource::Exact
+                    || record.source == FootprintSource::Warm)
+        );
+    }
+
+    #[test]
+    fn footprint_forget_matches_project_and_exact_command_without_erasing_unknown_schemas() {
+        let now = 1_800_000_000;
+        let command = "cargo test --test first";
+        let mut book = FootprintBook::default();
+        for key in [
+            footprint_key("engine", command),
+            footprint_key("engine", "cargo test --test second"),
+            family_footprint_key("engine", command),
+            serde_json::to_string(&(2_u8, "engine", command)).unwrap(),
+            serde_json::to_string(&(3_u8, "engine", "family", "CargoTest", false)).unwrap(),
+            serde_json::to_string(&(4_u8, "engine", "family", "CargoTest", false)).unwrap(),
+            serde_json::to_string(&(4_u8, "engine", "family", "CargoTest", true)).unwrap(),
+            unscoped_family_footprint_key("engine", command),
+            legacy_footprint_key("engine", command),
+            // A known old row may still contain the generated overlay suffix.
+            serde_json::to_string(&(
+                2_u8,
+                "engine::clean-overlay::0123456789abcdef",
+                "cargo check",
+            ))
+            .unwrap(),
+        ] {
+            book.record(&key, 81.0, now, true);
+        }
+        let preserved = [
+            footprint_key("engine-copy", command),
+            footprint_key(" engine ", command),
+            footprint_key("engine::clean-overlay::not-a-nonce", command),
+            r#"[4,"engine","cargo test --test first"]"#.to_owned(),
+            r#"[6,"engine","family","CargoTest",false]"#.to_owned(),
+            r#"[3,"engine","family","CargoTest","wide"]"#.to_owned(),
+            r#"[3,"engine","family","CargoTest",null]"#.to_owned(),
+            r#"[2,"engine","future","CargoTest"]"#.to_owned(),
+            r#"[2,"engine","family","FutureCompiler"]"#.to_owned(),
+            r#"[2,"engine",""]"#.to_owned(),
+            r#"[2,"engine","cargo test\n"]"#.to_owned(),
+            r#"[2,"engine","cargo test",false]"#.to_owned(),
+        ];
+        for key in &preserved {
+            book.record(key, 99.0, now, true);
+        }
+        let warm = warm_footprint_key("engine", command, &footprint_admin_endpoint());
+        let retained = pool_snapshot(1, 2, 81);
+        let observation =
+            pool_observation(retained, retained, 2 * rch_common::BuildDiskBudget::GIB, 0);
+        for key in [&warm, "unrecognized warm key"] {
+            book.record_pool(key, &observation, now, true);
+            book.record_pool(key, &observation, now, true);
+        }
+        let selected = book.forget_selection("engine", Some(" cargo test --test first "));
+        assert_eq!(selected.removed_entries, 3);
+        assert_eq!(selected.removed_pools, 1);
+        assert_eq!(selected.removed_samples, 3);
+        assert!(!selected.persisted);
+        assert_eq!(
+            book.estimate_gib(&family_footprint_key("engine", command), now),
+            Some(81.0)
+        );
+        assert_eq!(
+            book.estimate_gib(&legacy_footprint_key("engine", command), now),
+            Some(81.0)
+        );
+        assert_eq!(
+            book.estimate_gib(&footprint_key("engine", "cargo test --test second"), now),
+            Some(81.0)
+        );
+
+        let project = book.forget_selection("engine::clean-overlay::fedcba9876543210", None);
+        assert_eq!(project.project, "engine");
+        assert_eq!(project.removed_entries, 8);
+        assert_eq!(project.removed_samples, 8);
+        assert_eq!(project.removed_pools, 0);
+        for key in preserved {
+            assert_eq!(book.estimate_gib(&key, now), Some(99.0), "{key}");
+        }
+        assert!(book.pools.contains_key("unrecognized warm key"));
+        assert!(book.snapshot_records("engine", None, now).is_empty());
+    }
+
+    fn pool_snapshot(identity: u8, state: u8, gib: u64) -> BuildDiskPool {
+        BuildDiskPool {
+            identity: [identity; 32],
+            state: [state; 32],
+            retained_bytes: gib * rch_common::BuildDiskBudget::GIB,
+        }
+    }
+
+    fn pool_observation(
+        baseline_pool: BuildDiskPool,
+        final_pool: BuildDiskPool,
+        added: u64,
+        free_drop: u64,
+    ) -> BuildDiskObservation {
+        BuildDiskObservation {
+            version: BuildDiskObservation::VERSION,
+            baseline_output_bytes: baseline_pool.retained_bytes,
+            peak_added_output_bytes: added,
+            peak_free_drop_bytes: free_drop,
+            baseline_pool,
+            final_pool,
+        }
+    }
+
+    #[test]
+    fn warm_pool_requires_a_successful_anchor_and_matching_incremental_receipt() {
+        let now = 1_800_000_000;
+        let mut book = FootprintBook::default();
+        let empty = pool_snapshot(1, 1, 0);
+        let retained = pool_snapshot(1, 2, 81);
+        let cold = pool_observation(empty, retained, retained.retained_bytes, 0);
+        book.record_pool("k", &cold, now, true);
+        assert_eq!(book.warm_estimate("k", now), None, "cold only anchors");
+
+        let incremental = pool_observation(retained, retained, 300 * 1024 * 1024, 0);
+        book.record_pool("k", &incremental, now + 1, true);
+        let (growth, pools) = book.warm_estimate("k", now + 1).unwrap();
+        assert_eq!(
+            growth, 1.0,
+            "small complete observations retain a 1 GiB minimum"
+        );
+        assert_eq!(pools[0], Some(retained));
+        assert_eq!(pools.iter().flatten().count(), 1);
+        assert_eq!(book.estimate_gib("k", now + 1), None);
+    }
+
+    #[test]
+    fn warm_pool_changed_or_cleared_state_requires_a_new_successful_anchor() {
+        let now = 1_800_000_000;
+        let mut book = FootprintBook::default();
+        let original = pool_snapshot(1, 2, 81);
+        let same = pool_observation(original, original, 0, 0);
+        book.record_pool("k", &same, now, true);
+        book.record_pool("k", &same, now + 1, true);
+        assert!(book.warm_estimate("k", now + 1).is_some());
+
+        // Equal retained bytes with a different content stamp are not a match.
+        let repopulated = pool_snapshot(1, 3, 81);
+        let rebuilt = pool_observation(repopulated, repopulated, 0, 0);
+        book.record_pool("k", &rebuilt, now + 2, true);
+        assert_eq!(book.warm_estimate("k", now + 2), None);
+        book.record_pool("k", &rebuilt, now + 3, true);
+        assert_eq!(
+            book.warm_estimate("k", now + 3).unwrap().1[0],
+            Some(repopulated)
+        );
+
+        let cleared = pool_snapshot(1, 4, 0);
+        book.record_pool(
+            "k",
+            &pool_observation(cleared, cleared, 0, 0),
+            now + 4,
+            true,
+        );
+        book.record_pool(
+            "k",
+            &pool_observation(cleared, cleared, 0, 0),
+            now + 5,
+            true,
+        );
+        assert_eq!(
+            book.warm_estimate("k", now + 5),
+            None,
+            "an empty pool is cold"
+        );
+    }
+
+    #[test]
+    fn failed_warm_pool_receipts_invalidate_trust_without_erasing_larger_growth() {
+        let now = 1_800_000_000;
+        let mut book = FootprintBook::default();
+        let retained = pool_snapshot(1, 2, 81);
+        let small = pool_observation(retained, retained, 0, 0);
+        book.record_pool("k", &small, now, true);
+        book.record_pool("k", &small, now + 1, true);
+        let failed = pool_observation(retained, retained, 20 * rch_common::BuildDiskBudget::GIB, 0);
+        book.record_pool("k", &failed, now + 2, false);
+        assert_eq!(book.warm_estimate("k", now + 2), None);
+        book.record_pool("k", &small, now + 3, true);
+        assert_eq!(
+            book.warm_estimate("k", now + 3),
+            None,
+            "recovery first anchors"
+        );
+        for offset in 4..32 {
+            book.record_pool("k", &small, now + offset, true);
+        }
+        assert_eq!(book.warm_estimate("k", now + 32).unwrap().0, 20.0);
+        assert_eq!(book.pools["k"][0].samples.len(), FOOTPRINT_SAMPLES);
+        assert!(book.invalidate_pools("k"));
+        assert_eq!(book.warm_estimate("k", now + 32), None);
+    }
+
+    #[test]
+    fn warm_pool_uses_both_attributed_growth_and_peak_free_space_drop() {
+        let now = 1_800_000_000;
+        let mut book = FootprintBook::default();
+        let before = pool_snapshot(1, 2, 81);
+        let after_cleanup = pool_snapshot(1, 3, 70);
+        book.record_pool("k", &pool_observation(before, before, 0, 0), now, true);
+        let observation = pool_observation(
+            before,
+            after_cleanup,
+            8 * rch_common::BuildDiskBudget::GIB,
+            12 * rch_common::BuildDiskBudget::GIB,
+        );
+        book.record_pool("k", &observation, now + 1, true);
+        assert_eq!(book.warm_estimate("k", now + 1).unwrap().0, 12.0);
+        // Cleanup may increase free space throughout an invocation; observed
+        // attributed additions still cannot be subtracted from the allowance.
+        let next = pool_observation(
+            after_cleanup,
+            after_cleanup,
+            16 * rch_common::BuildDiskBudget::GIB,
+            0,
+        );
+        book.record_pool("k", &next, now + 2, true);
+        assert_eq!(book.warm_estimate("k", now + 2).unwrap().0, 16.0);
+    }
+
+    #[test]
+    fn warm_pool_history_is_bounded_fresh_and_persistent() {
+        let now = 1_800_000_000;
+        let mut book = FootprintBook::default();
+        for identity in 1..=12 {
+            let retained = pool_snapshot(identity, 1, 81);
+            let observation = pool_observation(
+                retained,
+                retained,
+                u64::from(identity) * rch_common::BuildDiskBudget::GIB,
+                0,
+            );
+            book.record_pool("k", &observation, now, true);
+            // Multiple receipts may share one clock second. Keep time monotonic
+            // across identities so future-sample rejection is not this fixture's
+            // eviction mechanism.
+            book.record_pool("k", &observation, now, true);
+        }
+        assert_eq!(book.pools["k"].len(), FOOTPRINT_POOLS);
+        let (growth, pools) = book.warm_estimate("k", now + 1).unwrap();
+        assert_eq!(growth, 12.0);
+        assert_eq!(pools.iter().flatten().count(), FOOTPRINT_POOLS);
+        assert_eq!(pools[0].unwrap().identity, [5; 32]);
+        let encoded = serde_json::to_vec(&book).unwrap();
+        let mut restored: FootprintBook = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored.warm_estimate("k", now + 1), Some((growth, pools)));
+        assert_eq!(restored.warm_estimate("k", now - 1), None);
+        assert_eq!(
+            restored.warm_estimate("k", now + FOOTPRINT_MAX_AGE_SECS + 2),
+            None
+        );
+        restored.prune(now + FOOTPRINT_MAX_AGE_SECS + 2);
+        assert!(restored.pools.is_empty());
+    }
+
+    #[test]
+    fn old_total_output_history_never_becomes_warm_evidence() {
+        let old: FootprintBook = serde_json::from_str(
+            r#"{"entries":{"legacy":[{"growth_gib":95.0,"observed_unix":1800000000,"complete":true}]}}"#,
+        ).unwrap();
+        assert_eq!(old.estimate_gib("legacy", 1_800_000_000), Some(95.0));
+        assert_eq!(old.warm_estimate("legacy", 1_800_000_000), None);
+    }
+
+    #[test]
+    fn warm_pool_keys_bind_exact_command_project_and_endpoint() {
+        let endpoint = crate::workers::WorkerEndpointIdentity {
+            id: WorkerId::new("worker"),
+            host: "old-host".into(),
+            user: "builder".into(),
+            identity_file: "key".into(),
+            declared_os: Some("linux".into()),
+        };
+        let key = warm_footprint_key("project", "cargo check", &endpoint);
+        assert_ne!(key, footprint_key("project", "cargo check"));
+        assert_ne!(key, warm_footprint_key("other", "cargo check", &endpoint));
+        assert_ne!(
+            key,
+            warm_footprint_key("project", "cargo check --all-features", &endpoint)
+        );
+        for changed in [
+            crate::workers::WorkerEndpointIdentity {
+                host: "new-host".into(),
+                ..endpoint.clone()
+            },
+            crate::workers::WorkerEndpointIdentity {
+                user: "other".into(),
+                ..endpoint.clone()
+            },
+            crate::workers::WorkerEndpointIdentity {
+                identity_file: "other-key".into(),
+                ..endpoint.clone()
+            },
+            crate::workers::WorkerEndpointIdentity {
+                declared_os: Some("macos".into()),
+                ..endpoint.clone()
+            },
+        ] {
+            assert_ne!(key, warm_footprint_key("project", "cargo check", &changed));
+        }
     }
 }

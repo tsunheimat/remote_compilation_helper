@@ -174,6 +174,7 @@ rch daemon restart
 [general]
 enabled = true
 log_level = "info"
+# socket_path = "/run/user/1000/rch.sock"  # absolute; default $XDG_RUNTIME_DIR/rch.sock, else <cache dir>/rch/rch.sock
 
 [compilation]
 confidence_threshold = 0.85  # 0.0-1.0
@@ -188,13 +189,26 @@ exclude_patterns = [
 ]
 
 [selection]
-slot_weight = 0.4
-speed_weight = 0.5
-cache_weight = 0.1
+strategy = "balanced"        # priority | fastest | balanced | cache_affinity | fair_fastest
 
-[daemon]
-socket_path = "~/.cache/rch/rch.sock"
-health_interval_secs = 30
+[selection.weights]          # read by rchd at startup; restart it after a change
+speedscore = 0.5
+slots = 0.4
+cache = 0.2
+```
+
+`config.toml` has no `[daemon]` section; a `[daemon]` table there is ignored.
+The daemon socket is `[general] socket_path` above.
+
+### Daemon Config (`~/.config/rch/daemon.toml`)
+
+rchd's own settings are top-level keys in `daemon.toml`, read once at startup
+(restart the daemon after editing it):
+
+```toml
+health_check_interval_secs = 30  # worker health check cadence (default 30)
+worker_timeout_secs = 10         # budget for one health/recovery probe (default 10)
+connection_pooling = true        # reuse SSH connections (default true)
 ```
 
 ### Workers Config (`~/.config/rch/workers.toml`)
@@ -216,7 +230,9 @@ tags = ["fast", "ssd"]
 # Override settings for this project
 [general]
 enabled = true
-preferred_workers = ["worker1"]
+
+[routing]
+preferred_workers = ["worker1"]   # only these workers take this project's builds
 
 [transfer]
 exclude_patterns = [
@@ -225,8 +241,69 @@ exclude_patterns = [
 ]
 
 [environment]
-RUSTFLAGS = "-C target-cpu=native"
+allowlist = ["RUSTFLAGS"]
 ```
+
+### Forward Cargo artifact-size settings
+
+RCH forwards supported Cargo profile settings from the caller's environment by
+default, including when an existing `environment.allowlist` only contains
+`TMPDIR`, `CARGO_TARGET_DIR`, and `RUSTUP_TOOLCHAIN`. For example:
+
+```bash
+CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_INCREMENTAL=false \
+  rch exec -- cargo test --workspace
+```
+
+Automatic forwarding validates both the setting name and its scalar value. The
+supported `CARGO_PROFILE_<PROFILE>_<SETTING>` controls are:
+
+| Setting | Accepted values |
+|---------|-----------------|
+| `DEBUG` | `0`, `1`, `2`, `false`, `true`, `none`, `limited`, `full`, `line-directives-only`, `line-tables-only` |
+| `STRIP` | `none`, `debuginfo`, `symbols`, `false`, `true` |
+| `INCREMENTAL` | `false`, `true` |
+| `SPLIT_DEBUGINFO` | `off`, `packed`, `unpacked` |
+| `OPT_LEVEL` | `0`, `1`, `2`, `3`, `s`, `z` |
+| `CODEGEN_UNITS` | Positive decimal integers fitting in `u32` |
+| `LTO` | `false`, `true`, `off`, `thin`, `fat` |
+
+Custom profile names use Cargo's uppercase spelling with dashes replaced by
+underscores: `ci-small` becomes `CARGO_PROFILE_CI_SMALL_DEBUG`. Build-dependency
+overrides use `CARGO_PROFILE_<PROFILE>_BUILD_OVERRIDE_<SETTING>` with the same
+validation, except that Cargo does not support `LTO` in build overrides. RCH
+also forwards `CARGO_INCREMENTAL=0|1` and
+`CARGO_BUILD_INCREMENTAL=false|true`, which can override profile incremental
+settings. Executable paths, output paths, compiler flags, credentials, and
+arbitrary `CARGO_*` variables are not added by this policy.
+
+Caller values take precedence over RCH's Layer 0 defaults. Assignments inside
+the delegated command retain shell precedence, and explicit `env -u` or `env -i`
+still remove inherited values. Managed artifact directories and the remote
+loop-prevention setting retain their existing isolation policy.
+
+To disable automatic forwarding while preserving the exact allowlist:
+
+```toml
+[environment]
+forward_cargo_profile_settings = false
+allowlist = ["TMPDIR", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"]
+```
+
+The equivalent CLI command is
+`rch config set environment.forward_cargo_profile_settings false`.
+`RCH_FORWARD_CARGO_PROFILE_SETTINGS=false` overrides file configuration. Resetting
+the key returns to `true`. An explicitly allowlisted supported profile key still
+forwards when automatic forwarding is disabled, with the same value validation.
+
+Reducing `DEBUG` can reduce intermediate compilation artifacts; `STRIP` controls
+stripping of final binaries and is not a substitute for reducing generated debug
+information. Disabling incremental compilation saves its additional target data
+but may slow subsequent builds. These settings complement worker disk admission
+and monitoring; they do not constitute a disk quota. See Cargo's
+[environment-variable reference](https://doc.rust-lang.org/cargo/reference/environment-variables.html)
+and [profile reference](https://doc.rust-lang.org/cargo/reference/profiles.html)
+for toolchain and target-specific behavior.
 
 ## Validation Steps
 

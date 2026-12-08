@@ -10,9 +10,13 @@
 
 mod cargo;
 
-use super::{MAX_SOURCE_ROOTS, SourceUpload, invalid, manifest_value, require, valid_closure_root};
+use super::control::PreparationControl;
+use super::{
+    MAX_SOURCE_ROOTS, PreparationContext, SourceUpload, invalid, manifest_value, require,
+    valid_closure_root,
+};
 use rabs_sandbox::snapshot_capture::{
-    MemberDisposition, capture_sealed_source, member_disposition,
+    CaptureError, MemberDisposition, capture_sealed_source_cancellable, member_disposition,
 };
 use rabs_sandbox::source_transfer::{
     MAX_SOURCE_BYTES, MAX_SOURCE_FILES, SourceFile, SourceManifest,
@@ -30,6 +34,7 @@ pub(super) struct SourcePreparation {
     selections: Vec<(String, Vec<String>)>,
     closure: bool,
     cargo: Option<cargo::CargoSource>,
+    stdin_file: Option<String>,
 }
 
 fn selected_files(value: &Value) -> io::Result<Vec<String>> {
@@ -69,7 +74,11 @@ fn local_root(base: &Path, value: &Value) -> io::Result<PathBuf> {
 }
 
 impl SourcePreparation {
-    pub(super) fn parse(base: &Path, specification: &Value) -> io::Result<Self> {
+    pub(super) fn parse(
+        base: &Path,
+        specification: &Value,
+        context: PreparationContext,
+    ) -> io::Result<Self> {
         require(base.is_absolute(), "source root must be absolute")?;
         require(
             specification.is_object(),
@@ -91,11 +100,21 @@ impl SourcePreparation {
             "source preparation specification exceeds the request bound",
         )?;
 
+        if context == PreparationContext::RemoteRequest {
+            // Local canonical settings have a different request shape and are
+            // admitted by their typed Profile before reaching this preparer.
+            // Worker requests must carry their exact nextest execution contract.
+            rabs_sandbox::cargo_artifacts::nextest::fresh_execution_slots(specification)?;
+            rabs_sandbox::cargo_artifacts::test_threads::requested(specification)?;
+        }
+
         let mut roots = Vec::new();
         let mut selections = Vec::new();
+        let stdin_file =
+            rabs_sandbox::captured_stdin::selected_path(specification)?.map(str::to_owned);
         let cargo = specification
             .get("cargo_source")
-            .map(cargo::CargoSource::parse)
+            .map(|value| cargo::CargoSource::parse_request(value, specification, context))
             .transpose()?;
         let closure = specification.get("source_roots").is_some();
         if let Some(cargo) = &cargo {
@@ -103,8 +122,21 @@ impl SourcePreparation {
                 !closure && specification.get("source_files").is_none(),
                 "cargo_source, source_roots and source_files are mutually exclusive",
             )?;
+            if cargo.cargo_home_projection().is_some() {
+                require(
+                    specification.get("cargo_home").is_none()
+                        && specification.get("dependency_context").is_none(),
+                    "automatic registry capture cannot replace an explicit Cargo home or dependency context",
+                )?;
+                cargo.validate_cache_boundary(base)?;
+            }
             roots.push(("workspace".to_owned(), base.to_path_buf()));
             selections.push(("workspace".to_owned(), vec![cargo.manifest().to_owned()]));
+            if let Some(path) = &stdin_file
+                && path != cargo.manifest()
+            {
+                selections[0].1.push(path.clone());
+            }
         } else if closure {
             require(
                 specification.get("source_files").is_none(),
@@ -201,6 +233,7 @@ impl SourcePreparation {
             selections,
             closure,
             cargo,
+            stdin_file,
         })
     }
 
@@ -208,25 +241,79 @@ impl SourcePreparation {
         self.roots.len()
     }
 
-    pub(super) fn capture(&self) -> io::Result<SourceUpload> {
+    pub(super) fn cargo_home_projection(&self) -> Option<Value> {
+        self.cargo
+            .as_ref()
+            .and_then(cargo::CargoSource::cargo_home_projection)
+    }
+
+    pub(super) fn requires_selected_toolchain(&self) -> bool {
+        self.cargo
+            .as_ref()
+            .is_some_and(cargo::CargoSource::requires_selected_toolchain)
+    }
+
+    pub(super) fn capture_controlled(
+        &self,
+        planning_toolchain: Option<&Path>,
+        control: &PreparationControl<'_>,
+    ) -> io::Result<SourceUpload> {
+        control.checkpoint()?;
         // Never capture roots independently and merge them afterward. The scanner
         // compares a complete first closure pass with a complete second pass and
         // retries the ENTIRE closure on mutation. Its byte budget is global.
         let image = Arc::new(
-            capture_sealed_source(&self.roots, false, 2, MAX_SOURCE_BYTES)
-                .map_err(|error| invalid(&format!("source closure capture refused: {error:?}")))?,
+            capture_sealed_source_cancellable(&self.roots, false, 2, MAX_SOURCE_BYTES, || {
+                control.is_cancelled()
+            })
+            .map_err(|error| capture_error("source closure capture refused", error))?,
         );
+        control.checkpoint()?;
+        if let Some(path) = &self.stdin_file {
+            let (root, relative) = if self.closure {
+                path.split_once('/')
+                    .ok_or_else(|| invalid("captured stdin closure member lacks its root"))?
+            } else {
+                ("workspace", path.as_str())
+            };
+            let bytes = image
+                .file_bytes(root, relative)
+                .ok_or_else(|| invalid("captured stdin is not an ordinary captured source file"))?;
+            require(
+                bytes.len() as u64 <= rabs_sandbox::captured_stdin::MAX_CAPTURED_STDIN_BYTES,
+                "captured worker stdin exceeds the 16 MiB byte bound",
+            )?;
+        }
         if let Some(cargo) = &self.cargo {
-            cargo.prepare(image)
+            let (image, mut files) =
+                cargo.prepare_controlled(image, planning_toolchain, control)?;
+            // Runtime input comes from the same coherent snapshot as Cargo's
+            // selected sources, including an otherwise unselected member.
+            // The snapshot upload constructor verifies ordinary membership,
+            // content identity and the aggregate source byte/file bounds.
+            if let Some(path) = &self.stdin_file
+                && !files.contains(path)
+            {
+                files.push(path.clone());
+            }
+            SourceUpload::from_snapshot_controlled(image, "workspace", &files, control)
         } else if self.closure {
-            SourceUpload::from_snapshot_closure(image, &self.selections)
+            SourceUpload::from_snapshot_closure_controlled(image, &self.selections, control)
         } else {
             let (root, files) = self
                 .selections
                 .first()
                 .ok_or_else(|| invalid("source preparation has no selection"))?;
-            SourceUpload::from_snapshot(image, root, files)
+            SourceUpload::from_snapshot_controlled(image, root, files, control)
         }
+    }
+}
+
+fn capture_error(context: &str, error: CaptureError) -> io::Error {
+    if matches!(error, CaptureError::Cancelled) {
+        PreparationControl::cancelled()
+    } else {
+        invalid(&format!("{context}: {error:?}"))
     }
 }
 
@@ -234,8 +321,83 @@ impl SourcePreparation {
 mod tests {
     use super::*;
     use crate::coord::source_delivery::{prepare_source_bundle, request_manifest};
+    use rabs_sandbox::snapshot_capture::capture_sealed_source;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn nextest_worker_preparation_admits_runtime_bound_before_opening_source() {
+        use rabs_sandbox::cargo_artifacts::nextest::{NextestTree, PROGRAM};
+        use rabs_sandbox::cargo_check::CompilationSelection;
+
+        let base = Path::new("/unopened/nextest-source");
+        for no_run in [false, true] {
+            let contract = NextestTree::new(
+                "Cargo.toml".into(),
+                CompilationSelection {
+                    no_run,
+                    ..Default::default()
+                },
+                2,
+            )
+            .unwrap();
+            let request = json!({
+                "kind":"canonical-exec", "request_id":71, "program":PROGRAM,
+                "args":contract.arguments().unwrap(), "jobserver_grant":2,
+                "toolchain_backing":"/tc", "source_files":["Cargo.toml"],
+                "command_context":{"version":"env-cwd-v1", "cwd":"/__rabs/workspace",
+                    "env":{"CARGO":"/__rabs/toolchain/bin/cargo",
+                        "RUSTC":"/__rabs/toolchain/bin/rustc", "CARGO_INCREMENTAL":"0"}},
+                "artifacts":{"unit":"cargo", "files":[], "tree":"tree-files-v1",
+                    "cargo":contract},
+            });
+            let result =
+                SourcePreparation::parse(base, &request, PreparationContext::RemoteRequest);
+            if no_run {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("test-threads"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_test_controls_are_admitted_before_source_preparation() {
+        let base = Path::new("/unopened/test-source");
+        for command in ["test", "bench"] {
+            let mut request = json!({
+                "kind":"canonical-exec", "request_id":71,
+                "program":"/__rabs/toolchain/bin/cargo",
+                "args":[command, "--message-format=json", "--target-dir=/__rabs/out/cargo",
+                    "--", "--test-threads=0"],
+                "jobserver_grant":2, "toolchain_backing":"/tc",
+                "source_files":["Cargo.toml"],
+                "artifacts":{"unit":"cargo", "files":[], "tree":"tree-files-v1",
+                    "cargo":format!("cargo-{command}-json-v1")},
+            });
+            let error = SourcePreparation::parse(base, &request, PreparationContext::RemoteRequest)
+                .unwrap_err();
+            assert!(error.to_string().contains("concurrency"), "{error}");
+            request["args"][4] = json!("--test-threads=8");
+            SourcePreparation::parse(base, &request, PreparationContext::RemoteRequest).unwrap();
+            request["args"]
+                .as_array_mut()
+                .unwrap()
+                .insert(1, json!("--no-run"));
+            request["args"][5] = json!("--test-threads=0");
+            request["artifacts"]["cargo"] =
+                json!(rabs_sandbox::cargo_artifacts::CARGO_ARTIFACTS_VERSION);
+            assert!(
+                SourcePreparation::parse(base, &request, PreparationContext::RemoteRequest)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not compile the selected targets")
+            );
+            request["args"].as_array_mut().unwrap().truncate(4);
+            SourcePreparation::parse(base, &request, PreparationContext::RemoteRequest).unwrap();
+        }
+    }
 
     fn specification(dep: &Path) -> Value {
         json!({"kind":"canonical-exec", "request_id":71, "program":"cargo",
@@ -359,11 +521,14 @@ mod tests {
             bad.push(spec);
         }
         for spec in bad {
-            assert!(SourcePreparation::parse(base, &spec).is_err(), "{spec}");
+            assert!(
+                SourcePreparation::parse(base, &spec, PreparationContext::RemoteRequest).is_err(),
+                "{spec}"
+            );
         }
         let mut spec = good;
         spec["command_context"]["env"]["HOME"] = json!("never-echo-secret-value");
-        let error = SourcePreparation::parse(base, &spec)
+        let error = SourcePreparation::parse(base, &spec, PreparationContext::RemoteRequest)
             .unwrap_err()
             .to_string();
         assert!(error.contains("worker-owned"));
@@ -374,7 +539,8 @@ mod tests {
     fn relative_roots_and_root_and_file_count_limits_are_explicit() {
         let base = Path::new("/source-base");
         let mut spec = specification(Path::new("libs/dep"));
-        let plan = SourcePreparation::parse(base, &spec).unwrap();
+        let plan =
+            SourcePreparation::parse(base, &spec, PreparationContext::RemoteRequest).unwrap();
         assert_eq!(
             plan.roots,
             vec![
@@ -387,22 +553,24 @@ mod tests {
             .collect();
         spec["source_roots"] = Value::Object(roots);
         assert_eq!(
-            SourcePreparation::parse(base, &spec).unwrap().root_count(),
+            SourcePreparation::parse(base, &spec, PreparationContext::RemoteRequest)
+                .unwrap()
+                .root_count(),
             MAX_SOURCE_ROOTS
         );
         spec["source_roots"]["overflow"] = json!({"path":".", "files":["lib.rs"]});
-        assert!(SourcePreparation::parse(base, &spec).is_err());
+        assert!(SourcePreparation::parse(base, &spec, PreparationContext::RemoteRequest).is_err());
         let files: Vec<_> = (0..MAX_SOURCE_FILES / 2)
             .map(|index| format!("f{index}"))
             .collect();
         spec["source_roots"] =
             json!({"app":{"path":".","files":files}, "dep":{"path":"libs/dep","files":files}});
-        SourcePreparation::parse(base, &spec).unwrap();
+        SourcePreparation::parse(base, &spec, PreparationContext::RemoteRequest).unwrap();
         spec["source_roots"]["dep"]["files"]
             .as_array_mut()
             .unwrap()
             .push(json!("one-more"));
-        assert!(SourcePreparation::parse(base, &spec).is_err());
+        assert!(SourcePreparation::parse(base, &spec, PreparationContext::RemoteRequest).is_err());
     }
 
     #[test]
@@ -476,5 +644,245 @@ mod tests {
             fs::read(first.join("source/dep/src/lib.rs")).unwrap(),
             b"pub fn answer() -> u32 { 42 }\n"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod selected_route_tests {
+    use super::*;
+    use crate::coord::source_delivery::{prepare_source_template, request_manifest};
+    use rabs_sandbox::cargo_home::{CargoHomeProjection, ISOLATED_CARGO_HOME_SOURCE_VERSION};
+    use rabs_sandbox::source_transfer::{MAX_SOURCE_CHUNK, SourceReceiver};
+    use serde_json::json;
+    use std::fs;
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[test]
+    fn captured_stdin_cargo_preparation_uses_the_same_sealed_source_snapshot() {
+        let owner = tempfile::tempdir().unwrap();
+        let source = owner.path().join("source");
+        fs::create_dir_all(source.join("app/src")).unwrap();
+        fs::create_dir(source.join("inputs")).unwrap();
+        fs::write(
+            source.join("app/Cargo.toml"),
+            "[package]\nname='stdin-preparation'\nversion='0.1.0'\nedition='2024'\n[workspace]\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("app/Cargo.lock"),
+            "version=4\n[[package]]\nname='stdin-preparation'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        fs::write(source.join("app/src/main.rs"), "fn main() {}\n").unwrap();
+        let bytes = b"\0runtime input\xff\n";
+        fs::write(source.join("inputs/request.bin"), bytes).unwrap();
+        let specification = json!({
+            "kind":"canonical-exec", "request_id":71,
+            "program":"/__rabs/toolchain/bin/cargo", "toolchain_backing":"/captured-sdk",
+            "args":["run", "--locked", "--offline", "--message-format=json",
+                "--manifest-path", "/__rabs/workspace/app/Cargo.toml", "--target-dir", "/__rabs/out/cargo"],
+            "cargo_source":{"manifest":"app/Cargo.toml"},
+            "artifacts":{"unit":"cargo", "tree":"tree-files-v1", "files":[], "cargo":"cargo-run-json-v1"},
+            "captured_stdin":{"version":"source-file-stdin-v1", "path":"inputs/request.bin"},
+        });
+        let plan =
+            SourcePreparation::parse(&source, &specification, PreparationContext::RemoteRequest)
+                .unwrap();
+        let upload = plan
+            .capture_controlled(None, &PreparationControl::uncontrolled())
+            .unwrap();
+        fs::write(source.join("inputs/request.bin"), b"changed after capture").unwrap();
+        assert_eq!(upload.file_bytes("inputs/request.bin").unwrap(), bytes);
+        let mut request = specification.clone();
+        request.as_object_mut().unwrap().remove("cargo_source");
+        request["source_manifest"] = upload.wire_manifest();
+        super::super::validate_request(&request).unwrap();
+        let manifest = request_manifest(&request).unwrap().unwrap();
+        let expected = rabs_sandbox::captured_stdin::validate_request(&request, Some(&manifest))
+            .unwrap()
+            .unwrap();
+        assert_eq!(expected.len, bytes.len() as u64);
+        assert_eq!(expected.sha256, <[u8; 32]>::from(Sha256::digest(bytes)));
+
+        for path in ["../outside", "/dev/stdin", ".git/config", ".env"] {
+            let mut refused = specification.clone();
+            refused["captured_stdin"]["path"] = json!(path);
+            assert!(
+                SourcePreparation::parse(&source, &refused, PreparationContext::RemoteRequest)
+                    .is_err(),
+                "{path}"
+            );
+        }
+        let mut missing = specification;
+        missing["captured_stdin"]["path"] = json!("inputs/absent.bin");
+        let plan =
+            SourcePreparation::parse(&source, &missing, PreparationContext::RemoteRequest).unwrap();
+        assert!(
+            plan.capture_controlled(None, &PreparationControl::uncontrolled())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn allocated_selected_preparation_uses_captured_sdk_and_replays_through_worker_projection() {
+        let owner = crate::test_util::private_tempdir();
+        let root = owner.path();
+        let tools = root.join("tools");
+        let source = root.join("source");
+        let approved = root.join("approved");
+        let namespace = "index.crates.io-1949cf8c6b5b557f";
+        let index = approved.join("registry/index").join(namespace);
+        for directory in [
+            tools.clone(),
+            source.join("src"),
+            index.join(".cache/ro/ut"),
+            root.join("home"),
+        ] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        // Resolve an actually installed compiler; the shipping entrypoint below
+        // must capture this SDK before it runs Cargo's selected source planner.
+        let cargo = cargo::local_tool("cargo", &tools).unwrap();
+        let sdk = cargo.parent().unwrap().parent().unwrap();
+        assert!(sdk.join("bin/rustc").is_file());
+        fs::write(
+            source.join("Cargo.toml"),
+            "[package]\nname='selected-route'\nversion='0.1.0'\nedition='2021'\n\
+             [dependencies]\nroute-unused={version='=1.0.0',optional=true}\n",
+        )
+        .unwrap();
+        fs::write(source.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+        let checksum = "0".repeat(64);
+        fs::write(source.join("Cargo.lock"), format!(
+            "version=4\n[[package]]\nname='selected-route'\nversion='0.1.0'\ndependencies=['route-unused']\n\
+             [[package]]\nname='route-unused'\nversion='1.0.0'\n\
+             source='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{checksum}'\n",
+        )).unwrap();
+        fs::write(
+            index.join("config.json"),
+            br#"{"dl":"https://static.crates.io/crates","api":"https://crates.io"}"#,
+        )
+        .unwrap();
+        let mut record = vec![3, 2, 0, 0, 0];
+        record.extend_from_slice(b"etag: \"selected-route\"\0");
+        record.extend_from_slice(b"1.0.0\0");
+        record.extend_from_slice(&serde_json::to_vec(&json!({
+            "name":"route-unused","vers":"1.0.0","deps":[],"cksum":checksum,"features":{},"yanked":false,
+        })).unwrap());
+        record.push(0);
+        let record_path = index.join(".cache/ro/ut/route-unused");
+        fs::write(&record_path, record).unwrap();
+        // No .crate exists: its checksum is resolution data only because this
+        // package is optional and absent from the requested compilation graph.
+        let specification = json!({
+            "kind":"canonical-exec","request_id":"allocate",
+            "program":"/__rabs/toolchain/bin/cargo",
+            "args":["check","--locked","--offline","--message-format=json",
+                "--manifest-path","/__rabs/workspace/Cargo.toml","--target-dir","/__rabs/out/cargo"],
+            "command_context":{"version":"env-cwd-v1","cwd":"/__rabs/workspace",
+                "env":{"CARGO_INCREMENTAL":"0"}},
+            "toolchain_source":sdk,
+            "cargo_source":{"manifest":"Cargo.toml","cargo_home_source":approved,
+                "selection":"cargo-unit-graph-v1"},
+            "artifacts":{"unit":"cargo","tree":"tree-files-v1","files":[],"cargo":"cargo-json-v1"},
+        });
+        let bundle = root.join("bundle");
+        let prepared = prepare_source_template(&source, &specification, &bundle).unwrap();
+        assert_eq!(prepared["kind"], "prepared-source-template");
+        assert_eq!(prepared["request_id"], "allocate");
+        assert_eq!(prepared["executed"], false);
+        let request: Value =
+            serde_json::from_slice(&fs::read(bundle.join("request.json")).unwrap()).unwrap();
+        assert_eq!(request["args"], specification["args"]);
+        assert_eq!(request["command_context"], specification["command_context"]);
+        assert_eq!(
+            request["cargo_home"]["version"],
+            ISOLATED_CARGO_HOME_SOURCE_VERSION
+        );
+        assert!(request.get("cargo_source").is_none());
+        assert!(request.get("toolchain_source").is_none());
+        assert!(request.get("toolchain_identity").is_some());
+        let manifest = request_manifest(&request).unwrap().unwrap();
+        assert!(
+            manifest
+                .files()
+                .iter()
+                .all(|file| !file.path.ends_with(".crate"))
+        );
+        assert!(
+            manifest
+                .files()
+                .iter()
+                .any(|file| file.path.ends_with(".cache/ro/ut/route-unused"))
+        );
+        let projection = CargoHomeProjection::for_version(
+            request["cargo_home"]["version"].as_str().unwrap(),
+            request["cargo_home"]["prefix"].as_str().unwrap(),
+            &manifest,
+        )
+        .unwrap();
+        let mut receiver =
+            SourceReceiver::create(&root.join("received"), manifest.clone()).unwrap();
+        for file in manifest.files() {
+            let bytes = fs::read(bundle.join("source").join(&file.path)).unwrap();
+            for (index, chunk) in bytes.chunks(MAX_SOURCE_CHUNK).enumerate() {
+                receiver
+                    .write_chunk(
+                        &file.path,
+                        (index * MAX_SOURCE_CHUNK) as u64,
+                        chunk,
+                        Sha256::digest(chunk).into(),
+                    )
+                    .unwrap();
+            }
+        }
+        receiver.seal().unwrap();
+        let projected = projection
+            .prepare(&receiver, &root.join("worker-inputs"), || false)
+            .unwrap();
+        let workspace = projected.projected_workspace().unwrap();
+        assert!(!workspace.join("rabs-cargo-home").exists());
+        assert!(!projected.root().join("registry/cache").exists());
+        // The exact saved selection now owns source and sparse-index bytes.
+        // Replaying it cannot fall through to the original workspace/home.
+        fs::write(
+            source.join("src/lib.rs"),
+            "compile_error!(\"mutable original\");\n",
+        )
+        .unwrap();
+        fs::write(&record_path, b"mutated original index").unwrap();
+        let captured_sdk = PathBuf::from(prepared["toolchain_root"].as_str().unwrap());
+        assert_ne!(captured_sdk, sdk);
+        let mut replay = Command::new(captured_sdk.join("bin/cargo"));
+        replay
+            .env_clear()
+            .current_dir(workspace)
+            .env("HOME", root.join("home"))
+            .env("CARGO_HOME", projected.root())
+            .env("RUSTC", captured_sdk.join("bin/rustc"))
+            .env(
+                "PATH",
+                format!("{}/bin:/usr/bin:/bin", captured_sdk.display()),
+            )
+            .env("LD_LIBRARY_PATH", captured_sdk.join("lib"))
+            .env("CARGO_INCREMENTAL", "0")
+            .args([
+                "check",
+                "--locked",
+                "--offline",
+                "--message-format=json",
+                "--manifest-path",
+            ])
+            .arg(workspace.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(root.join("worker-target"));
+        let output =
+            cargo::bounded_command(replay, root, Duration::from_secs(30), 8 * 1024 * 1024).unwrap();
+        assert!(String::from_utf8_lossy(&output).lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|message| {
+                message["reason"] == "build-finished" && message["success"] == true
+            })
+        }));
     }
 }

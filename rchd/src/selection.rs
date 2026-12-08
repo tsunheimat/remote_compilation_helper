@@ -9,20 +9,35 @@
 
 #![allow(dead_code)] // Scaffold code - methods will be used in future beads
 
-use crate::admission::AdmissionGate;
-use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection, PressureState};
+use crate::admission::{
+    AdmissionGate, ExecutionRequirements, RustTargetRequirement, TOOLCHAIN_PREFLIGHT_TTL,
+};
+#[cfg(test)]
+use crate::admission::{
+    required_component_toolchain, required_rustup_component, required_tool_capability_mismatch,
+    rustup_component_capability_mismatch, toolchain_from_command_text,
+};
+use crate::disk_pressure::{
+    DiskHeadroomAdmission, DiskHeadroomAvailability, DiskHeadroomRejection, PressureState,
+};
 use crate::metrics::{
     self,
     latency::{DecisionTimer, DecisionType},
 };
 use crate::ui::workers::{debug_routing_enabled, log_routing_decision};
-use crate::workers::{WorkerEndpointSnapshot, WorkerPool, WorkerState};
+use crate::workers::{
+    ToolchainPreflightAdmission, WorkerEndpointSnapshot, WorkerPool, WorkerState,
+};
 use rand::RngExt;
+#[cfg(test)]
+use rch_common::WorkerCapabilities;
 use rch_common::mock::{self, MockConfig, MockSshClient};
+use rch_common::timing::{MAX_CONTROL_TIMEOUT, scale_duration};
+use rch_common::types::CircuitSelectionPermit;
 use rch_common::{
-    CircuitBreakerConfig, CircuitState, CommandPriority, CompilationKind, RequiredRuntime,
-    SelectionConfig, SelectionDiagnostics, SelectionReason, SelectionRequest, SelectionStrategy,
-    SelectionWeightConfig, SshClient, SshOptions, ToolchainInfo, WorkerCapabilities, WorkerId,
+    CircuitBreakerConfig, CircuitState, CommandPriority, RequiredRuntime, SelectionConfig,
+    SelectionDiagnostics, SelectionReason, SelectionRequest, SelectionStrategy,
+    SelectionWeightConfig, SshClient, SshOptions, ToolchainInfo, WorkerId,
     WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision, WorkerStatus, classify_command,
 };
 use std::cmp::Ordering;
@@ -39,7 +54,6 @@ const PRIORITY_CACHE_TIEBREAK_SCORE: f64 = 1_000.0;
 const PRIORITY_SPEED_TIEBREAK_SCORE: f64 = 10.0;
 const TEST_CACHE_BOOST: f64 = 1.5;
 const TEST_BUILD_FALLBACK_FACTOR: f64 = 0.4;
-const TOOLCHAIN_PREFLIGHT_TTL: Duration = Duration::from_secs(600);
 /// Reuse window for a probe that failed to reach the worker or timed out:
 /// long enough not to re-probe a sick worker on every request, short enough
 /// that a network blip does not exclude a healthy worker for 10 minutes.
@@ -586,6 +600,9 @@ pub struct WorkerSelector {
     pub admission_gate: Option<Arc<AdmissionGate>>,
     /// Same durable ownership ledger used by final API admission.
     build_history: Option<Arc<crate::history::BuildHistory>>,
+    /// Legacy clients omit a requested mapping. Resolve their default inside
+    /// selection so adding this feature does not change durable queue digests.
+    default_source_topology: rch_common::SourceTopology,
     /// Optional repo convergence service for pre-build freshness checks (bd-vvmd.3.3).
     pub repo_convergence: Option<Arc<crate::repo_convergence::RepoConvergenceService>>,
     /// Optional unified reliability aggregator for multi-signal health (bd-vvmd.5.5).
@@ -600,6 +617,13 @@ pub struct WorkerSelector {
     /// successful choice spends no half-open probe slot, fairness record,
     /// audit entry or selection metric.
     preview: bool,
+    /// Internal round state, never a caller-controlled selection field. An
+    /// existing durable waiter may bridge a just-completed owner's probe gap.
+    queued_disk_wait: bool,
+    /// Workers that passed this round's suitability gates and are waiting
+    /// only for resources. Never shared between selection requests: a queue
+    /// hold must not rely on a diagnostic that stopped at an earlier gate.
+    queue_candidates: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 /// Result of worker selection with reason.
@@ -610,6 +634,9 @@ pub struct SelectionResult {
     pub reason: SelectionReason,
     /// Optional per-worker selector diagnostics for failed selections.
     pub diagnostics: Option<SelectionDiagnostics>,
+    /// Held until the API publishes durable build ownership. An abandoned
+    /// selection releases its half-open probe; previews never hold one.
+    pub(crate) circuit_permit: Option<CircuitSelectionPermit>,
 }
 
 fn cache_use_for_request(request: &SelectionRequest) -> CacheUse {
@@ -643,11 +670,14 @@ impl WorkerSelector {
             audit_log: Arc::new(RwLock::new(SelectionAuditLog::default())),
             admission_gate: None,
             build_history: None,
+            default_source_topology: rch_common::SourceTopology::from_policy(&Default::default()),
             repo_convergence: None,
             reliability: None,
             ssh_pool: None,
             remote_environment: BTreeMap::new(),
             preview: false,
+            queued_disk_wait: false,
+            queue_candidates: Arc::default(),
         }
     }
 
@@ -661,11 +691,14 @@ impl WorkerSelector {
             audit_log: Arc::new(RwLock::new(SelectionAuditLog::default())),
             admission_gate: None,
             build_history: None,
+            default_source_topology: rch_common::SourceTopology::from_policy(&Default::default()),
             repo_convergence: None,
             reliability: None,
             ssh_pool: None,
             remote_environment: BTreeMap::new(),
             preview: false,
+            queued_disk_wait: false,
+            queue_candidates: Arc::default(),
         }
     }
 
@@ -678,84 +711,216 @@ impl WorkerSelector {
         self.build_history = Some(history);
     }
 
+    pub(crate) fn set_default_source_topology(&mut self, topology: rch_common::SourceTopology) {
+        self.default_source_topology = topology;
+    }
+
+    pub(crate) fn source_topology_for<'a>(
+        &'a self,
+        request: &'a SelectionRequest,
+    ) -> &'a rch_common::SourceTopology {
+        request
+            .source_topology
+            .as_ref()
+            .unwrap_or(&self.default_source_topology)
+    }
+
+    /// Resolve an isolated request against this candidate's staging root.
+    /// Mirrored projects retain their explicit or daemon-default namespace.
+    pub(crate) fn source_topology_for_worker(
+        &self,
+        request: &SelectionRequest,
+        config: &rch_common::WorkerConfig,
+    ) -> Result<rch_common::SourceTopology, String> {
+        if request.isolated_source && request.source_topology.is_none() {
+            return Err("isolated source selection requires an explicit source topology".into());
+        }
+        self.source_topology_for(request)
+            .for_worker_remote_base(request.isolated_source, config.remote_base.as_deref())
+    }
+
+    /// Use the same guarded job allowance in placement and authoritative
+    /// admission. A declaration is a minimum, not permission to underfund a
+    /// known large build. Generic worker-list previews have no build budget.
+    pub(crate) fn build_disk_budget(
+        &self,
+        request: &SelectionRequest,
+    ) -> Option<rch_common::BuildDiskBudget> {
+        let cold = request
+            .command
+            .as_deref()
+            .and_then(crate::headroom::cold_build_footprint_gib);
+        if cold.is_none() && request.disk_headroom_gib == 0 && !request.job_mode {
+            return None;
+        }
+        let estimate = request
+            .command
+            .as_deref()
+            .and_then(|command| {
+                self.build_history
+                    .as_ref()?
+                    .learned_footprint_gib(&request.project, command)
+            })
+            .or(cold)
+            .or_else(|| request.job_mode.then_some(16.0));
+        let growth_gib = estimate
+            .map(rch_common::BuildDiskBudget::growth_budget_gib)
+            .unwrap_or(0)
+            .max(request.disk_headroom_gib);
+        let floor_gib = match self.config.min_free_gb {
+            None => 0,
+            Some(floor) if floor.is_finite() && floor >= 0.0 => floor.ceil() as u64,
+            // Invalid configuration cannot silently remove the reserve floor.
+            Some(_) => u64::MAX,
+        };
+        Some(rch_common::BuildDiskBudget {
+            max_growth_bytes: u64::from(growth_gib) * rch_common::BuildDiskBudget::GIB,
+            min_free_bytes: floor_gib.saturating_mul(rch_common::BuildDiskBudget::GIB),
+            warm_policy: None,
+        })
+    }
+
+    /// A warm allowance is specific to this endpoint and remains conditional
+    /// on the worker's exact prelaunch pool scan. Legacy clients, unknown
+    /// endpoints, and explicit cold-funded retries retain the cold allowance.
+    pub(crate) fn build_disk_budget_for_endpoint(
+        &self,
+        request: &SelectionRequest,
+        endpoint: &WorkerEndpointSnapshot,
+    ) -> Option<rch_common::BuildDiskBudget> {
+        let cold = self.build_disk_budget(request)?;
+        if request.disk_observation_version != rch_common::BuildDiskObservation::VERSION
+            || endpoint.source_was_retargeted()
+            || u64::from(request.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB
+                >= cold.max_growth_bytes
+        {
+            return Some(cold);
+        }
+        let Some((growth, pools)) = request.command.as_deref().and_then(|command| {
+            self.build_history.as_ref()?.learned_warm_footprint(
+                &request.project,
+                command,
+                &crate::workers::WorkerEndpointIdentity::from_config(&endpoint.config),
+            )
+        }) else {
+            return Some(cold);
+        };
+        let max_growth_bytes = u64::from(
+            rch_common::BuildDiskBudget::growth_budget_gib(growth).max(request.disk_headroom_gib),
+        ) * rch_common::BuildDiskBudget::GIB;
+        let policy = rch_common::BuildDiskWarmPolicy {
+            cold_growth_bytes: cold.max_growth_bytes,
+            pools,
+        };
+        if !policy.valid_for_budget(max_growth_bytes) {
+            return Some(cold);
+        }
+        Some(rch_common::BuildDiskBudget {
+            max_growth_bytes,
+            warm_policy: Some(policy),
+            ..cold
+        })
+    }
+
     async fn disk_headroom_failure(
         &self,
         worker: &WorkerState,
         worker_id: &str,
         request: &SelectionRequest,
     ) -> Option<DiskHeadroomRejection> {
-        if request.disk_headroom_gib == 0 {
-            return None;
-        }
-        let Some(history) = &self.build_history else {
-            return Some(DiskHeadroomRejection::Unknown);
-        };
-        history
-            .check_disk_headroom(
-                worker_id,
-                &DiskHeadroomAdmission {
-                    requested_gib: request.disk_headroom_gib,
-                    capacity: worker.disk_capacity_observation().await,
-                },
-            )
-            .err()
+        self.disk_headroom_availability(worker, worker_id, request)
+            .await
+            .rejection()
     }
 
-    /// Prefer workers whose free build disk can hold this project's learned
-    /// footprint (bd-wv746). One `cargo test --all-features` grew a pool to
-    /// 64 GiB on a worker admitted with 51 GiB free and filled it. Learned
-    /// growth is evidence, not a declared budget, so this only narrows the
-    /// candidate list when some candidate fits; it never refuses a build.
-    /// A declared `disk_headroom_gib` at least as large wins outright.
-    async fn steer_by_learned_footprint(
+    async fn disk_headroom_availability(
         &self,
-        candidates: Vec<(Arc<WorkerState>, CircuitState)>,
+        worker: &WorkerState,
+        worker_id: &str,
         request: &SelectionRequest,
-    ) -> Vec<(Arc<WorkerState>, CircuitState)> {
-        let (Some(history), Some(command)) = (&self.build_history, request.command.as_deref())
-        else {
-            return candidates;
+    ) -> DiskHeadroomAvailability {
+        let endpoint = worker.endpoint_snapshot().await;
+        let Some(budget) = self.build_disk_budget_for_endpoint(request, &endpoint) else {
+            return DiskHeadroomAvailability::Available;
         };
-        let Some(footprint) = history.learned_footprint_gib(&request.project, command) else {
-            return candidates;
+        let Some(history) = &self.build_history else {
+            return DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Unknown);
         };
-        if footprint <= f64::from(request.disk_headroom_gib) {
-            return candidates;
-        }
-        let required = crate::headroom::footprint_requirement_gib(footprint);
-        let mut fits = Vec::with_capacity(candidates.len());
-        let mut short = Vec::new();
-        for candidate in &candidates {
-            let worker_id = candidate.0.config.read().await.id.to_string();
-            let available = candidate
-                .0
-                .disk_capacity_observation()
-                .await
-                .and_then(|sample| sample.current_free_gib(&worker_id))
-                .map(|free| {
-                    free as f64
-                        - history.reserved_disk_headroom_gib(&worker_id) as f64
-                        - history.pending_footprint_gib(&worker_id)
-                });
-            // No current probe is unknown space, not a full disk.
-            if available.is_none_or(|available| available >= required) {
-                fits.push(candidate.clone());
-            } else {
-                short.push(worker_id);
+        history.disk_headroom_availability(
+            worker_id,
+            &DiskHeadroomAdmission {
+                requested_gib: u32::try_from(
+                    budget
+                        .max_growth_bytes
+                        .div_ceil(rch_common::BuildDiskBudget::GIB),
+                )
+                .unwrap_or(u32::MAX),
+                floor_gib: budget
+                    .min_free_bytes
+                    .div_ceil(rch_common::BuildDiskBudget::GIB),
+                capacity: worker.disk_capacity_observation().await,
+                warm_policy: budget.warm_policy,
+            },
+        )
+    }
+
+    async fn source_topology_mismatch(
+        &self,
+        worker: &WorkerState,
+        topology: &rch_common::SourceTopology,
+    ) -> Option<rch_common::SourceTopologyMismatch> {
+        if let Some(history) = self.build_history.as_ref() {
+            let config = worker.config.read().await;
+            if let Some(fence) = history.source_topology_fences().into_iter().find(|fence| {
+                fence.endpoint.matches_config(&config) && &fence.mismatch.topology == topology
+            }) {
+                return Some(fence.mismatch);
             }
         }
-        if fits.is_empty() || short.is_empty() {
-            return candidates;
+        worker
+            .capabilities()
+            .await
+            .source_topology_mismatch()
+            .filter(|mismatch| &mismatch.topology == topology)
+    }
+
+    async fn all_requested_topologies_incompatible(
+        &self,
+        pool: &WorkerPool,
+        request: &SelectionRequest,
+    ) -> bool {
+        let mut considered = false;
+        let required_os = required_os_for_request(request);
+        for worker in pool.all_workers().await {
+            let (id, declared_os, topology) = {
+                let config = worker.config.read().await;
+                (
+                    config.id.clone(),
+                    rch_common::declared_os(&config.tags),
+                    self.source_topology_for_worker(request, &config),
+                )
+            };
+            if !request.preferred_workers.is_empty() && !request.preferred_workers.contains(&id) {
+                continue;
+            }
+            // A worker configured for another platform cannot become a peer
+            // for this request by draining capacity or recovering transport.
+            // Do not let it hide permanent topology refusal on the entire
+            // platform-appropriate pool. Dynamic health/capacity still count.
+            if !os_gate_admits(declared_os.as_deref(), required_os.as_deref()) {
+                continue;
+            }
+            considered = true;
+            if let Ok(topology) = topology
+                && self
+                    .source_topology_mismatch(&worker, &topology)
+                    .await
+                    .is_none()
+            {
+                return false;
+            }
         }
-        info!(
-            project = %request.project,
-            footprint_gib = footprint,
-            required_gib = required,
-            avoided = ?short,
-            "Steering build away from workers without room for its learned disk footprint"
-        );
-        metrics::inc_reliability_error("selection", "footprint_steered");
-        fits
+        considered
     }
 
     /// Set the repo convergence service for pre-build freshness checks (bd-vvmd.3.3).
@@ -789,26 +954,14 @@ impl WorkerSelector {
     }
 
     pub(crate) fn toolchain_preflight_key(&self, toolchain: &str) -> String {
-        if self.remote_environment.is_empty() {
-            return toolchain.to_owned();
-        }
-        use sha2::{Digest, Sha256};
-        // Length-delimited, sorted pairs: no ambiguous concatenation and no
-        // credentials in cache keys or diagnostics. A different environment
-        // must not inherit either a positive or negative probe result.
-        let mut digest = Sha256::new();
-        for (key, value) in &self.remote_environment {
-            digest.update((key.len() as u64).to_le_bytes());
-            digest.update(key.as_bytes());
-            digest.update((value.len() as u64).to_le_bytes());
-            digest.update(value.as_bytes());
-        }
-        let hash: String = digest
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        format!("{toolchain}:env:{hash}")
+        crate::admission::toolchain_environment_key(toolchain, &self.remote_environment)
+    }
+
+    pub(crate) fn execution_requirements<'a>(
+        &self,
+        request: &'a SelectionRequest,
+    ) -> ExecutionRequirements<'a> {
+        ExecutionRequirements::new(request).with_remote_environment(&self.remote_environment)
     }
 
     /// Get a read-only view of the audit log entries.
@@ -833,23 +986,69 @@ impl WorkerSelector {
     }
 
     /// Select a worker while excluding specific worker IDs from consideration.
-    pub async fn select_with_exclusions(
+    /// Check `Send` here so connection tasks do not recursively prove it through
+    /// the entire eligibility, lifecycle and SSH preflight future chain.
+    pub fn select_with_exclusions<'a>(
+        &'a self,
+        pool: &'a WorkerPool,
+        request: &'a SelectionRequest,
+        excluded_worker_ids: &'a HashSet<String>,
+    ) -> impl std::future::Future<Output = SelectionResult> + Send + 'a {
+        self.select_with_waiter(pool, request, excluded_worker_ids, false)
+    }
+
+    /// Only the API's already-claimed durable queue can enable completion-probe
+    /// waiting. Admission still repeats every authoritative budget check.
+    pub(crate) async fn select_with_waiter(
         &self,
         pool: &WorkerPool,
         request: &SelectionRequest,
         excluded_worker_ids: &HashSet<String>,
+        existing_waiter: bool,
     ) -> SelectionResult {
-        // Scoring, diagnostics, and audit must see this request's verdicts.
-        // A shared cache lets concurrent requests erase one another's disk
-        // decisions. Recovery hysteresis stays shared inside the forked gate.
-        let mut round = self.clone();
-        round.admission_gate = self
-            .admission_gate
-            .as_ref()
-            .map(|gate| Arc::new(gate.for_selection()));
-        round
-            .select_in_round(pool, request, excluded_worker_ids)
+        self.select_with_queue_candidates(pool, request, excluded_worker_ids, existing_waiter)
             .await
+            .0
+    }
+
+    /// Return this request's fully checked wait candidates alongside selection.
+    /// They authorize only a temporary queue hold, never resource admission.
+    pub(crate) fn select_with_queue_candidates<'a>(
+        &'a self,
+        pool: &'a WorkerPool,
+        request: &'a SelectionRequest,
+        excluded_worker_ids: &'a HashSet<String>,
+        existing_waiter: bool,
+    ) -> impl std::future::Future<Output = (SelectionResult, HashSet<String>)> + Send + 'a {
+        async fn select_round(
+            selector: &WorkerSelector,
+            pool: &WorkerPool,
+            request: &SelectionRequest,
+            excluded_worker_ids: &HashSet<String>,
+            existing_waiter: bool,
+        ) -> (SelectionResult, HashSet<String>) {
+            // Scoring, diagnostics, and audit must see this request's verdicts.
+            // A shared cache lets concurrent requests erase one another's disk
+            // decisions. Recovery hysteresis stays shared inside the forked gate.
+            let mut round = selector.clone();
+            round.queued_disk_wait = existing_waiter;
+            round.queue_candidates = Arc::default();
+            round.admission_gate = selector
+                .admission_gate
+                .as_ref()
+                .map(|gate| Arc::new(gate.for_selection()));
+            let result = round
+                .select_in_round(pool, request, excluded_worker_ids)
+                .await;
+            let candidates = round
+                .queue_candidates
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            (result, candidates)
+        }
+
+        select_round(self, pool, request, excluded_worker_ids, existing_waiter)
     }
 
     /// The worker [`Self::select_with_exclusions`] would choose, without
@@ -892,6 +1091,7 @@ impl WorkerSelector {
     fn preview_round(&self) -> Self {
         let mut round = self.clone();
         round.preview = true;
+        round.queue_candidates = Arc::default();
         round.admission_gate = self
             .admission_gate
             .as_ref()
@@ -920,8 +1120,30 @@ impl WorkerSelector {
         );
         let cache_use = cache_use_for_request(request);
 
+        // A fixed namespace refusal cannot turn into "busy" merely because
+        // the same worker's health or capacity also changed. Different layouts
+        // remain independent, and a compatible alternative can still recover.
+        if self
+            .all_requested_topologies_incompatible(pool, request)
+            .await
+        {
+            let reason = SelectionReason::SourceTopologyIncompatible;
+            let diagnostics = self
+                .build_selection_diagnostics(pool, request, excluded_worker_ids)
+                .await;
+            self.record_audit_entry(request, Vec::new(), None, &reason, select_start.elapsed())
+                .await;
+            record_selection_metrics(&reason, select_start.elapsed());
+            return SelectionResult {
+                worker: None,
+                reason,
+                diagnostics: Some(diagnostics),
+                circuit_permit: None,
+            };
+        }
+
         // Get eligible workers
-        let eligible = match self
+        let mut eligible = match self
             .get_eligible_workers(pool, request, excluded_worker_ids)
             .await
         {
@@ -938,6 +1160,7 @@ impl WorkerSelector {
                     worker: None,
                     reason,
                     diagnostics: Some(diagnostics),
+                    circuit_permit: None,
                 };
             }
         };
@@ -951,30 +1174,37 @@ impl WorkerSelector {
                 && let Some(fallback_worker_id) =
                     self.try_fallback(pool, request, excluded_worker_ids).await
             {
-                // Record fallback selection in audit log
-                self.record_audit_entry(
-                    request,
-                    Vec::new(),
-                    Some(fallback_worker_id.clone()),
-                    &SelectionReason::AffinityFallback,
-                    select_start.elapsed(),
-                )
-                .await;
                 let worker_id = WorkerId::new(&fallback_worker_id);
                 if let Some(worker) = pool.get(&worker_id).await {
-                    debug!(
-                        "Using affinity fallback worker {} for project {}",
-                        fallback_worker_id, request.project
-                    );
-                    record_selection_metrics(
-                        &SelectionReason::AffinityFallback,
-                        select_start.elapsed(),
-                    );
-                    return SelectionResult {
-                        worker: Some(worker),
-                        reason: SelectionReason::AffinityFallback,
-                        diagnostics: None,
+                    let circuit_permit = if self.preview {
+                        None
+                    } else {
+                        worker.reserve_circuit_selection(&self.circuit_config).await
                     };
+                    if self.preview || circuit_permit.is_some() {
+                        self.record_audit_entry(
+                            request,
+                            Vec::new(),
+                            Some(fallback_worker_id.clone()),
+                            &SelectionReason::AffinityFallback,
+                            select_start.elapsed(),
+                        )
+                        .await;
+                        debug!(
+                            "Using affinity fallback worker {} for project {}",
+                            fallback_worker_id, request.project
+                        );
+                        record_selection_metrics(
+                            &SelectionReason::AffinityFallback,
+                            select_start.elapsed(),
+                        );
+                        return SelectionResult {
+                            worker: Some(worker),
+                            reason: SelectionReason::AffinityFallback,
+                            diagnostics: None,
+                            circuit_permit,
+                        };
+                    }
                 }
             }
 
@@ -995,6 +1225,7 @@ impl WorkerSelector {
                 worker: None,
                 reason: SelectionReason::AllWorkersBusy,
                 diagnostics: Some(diagnostics),
+                circuit_permit: None,
             };
         }
 
@@ -1002,7 +1233,7 @@ impl WorkerSelector {
         let pinned_selection = self
             .try_pinned_worker(&eligible, request, excluded_worker_ids)
             .await;
-        if let Some((worker, circuit_state)) = pinned_selection {
+        if let Some((worker, _)) = pinned_selection {
             let worker_id = worker.config.read().await.id.as_str().to_string();
             debug!(
                 "Using affinity-pinned worker {} for project {}",
@@ -1013,152 +1244,166 @@ impl WorkerSelector {
                     worker: Some(worker),
                     reason: SelectionReason::AffinityPinned,
                     diagnostics: None,
+                    circuit_permit: None,
                 };
             }
 
-            // Record the selection for fairness tracking
-            let mut history = self.selection_history.write().await;
-            history.record_selection(&worker_id);
+            if let Some(circuit_permit) =
+                worker.reserve_circuit_selection(&self.circuit_config).await
+            {
+                self.selection_history
+                    .write()
+                    .await
+                    .record_selection(&worker_id);
 
-            // Record in audit log
-            let breakdowns = self
-                .build_score_breakdowns(&eligible, request, cache_use, Some(&worker_id))
+                let breakdowns = self
+                    .build_score_breakdowns(&eligible, request, cache_use, Some(&worker_id))
+                    .await;
+                self.record_audit_entry(
+                    request,
+                    breakdowns,
+                    Some(worker_id.clone()),
+                    &SelectionReason::AffinityPinned,
+                    select_start.elapsed(),
+                )
                 .await;
-            self.record_audit_entry(
-                request,
-                breakdowns,
-                Some(worker_id.clone()),
-                &SelectionReason::AffinityPinned,
-                select_start.elapsed(),
-            )
-            .await;
-            record_selection_metrics(&SelectionReason::AffinityPinned, select_start.elapsed());
+                record_selection_metrics(&SelectionReason::AffinityPinned, select_start.elapsed());
 
-            // If selecting a half-open worker, start the probe
-            if circuit_state == CircuitState::HalfOpen {
-                worker.start_probe(&self.circuit_config).await;
+                return SelectionResult {
+                    worker: Some(worker),
+                    reason: SelectionReason::AffinityPinned,
+                    diagnostics: None,
+                    circuit_permit: Some(circuit_permit),
+                };
             }
-
-            return SelectionResult {
-                worker: Some(worker),
-                reason: SelectionReason::AffinityPinned,
-                diagnostics: None,
-            };
+            // Another request spent the probe after eligibility was observed.
+            // Keep independent workers eligible instead of refusing the request.
+            eligible.retain(|(candidate, _)| !Arc::ptr_eq(candidate, &worker));
         }
 
         // Apply the configured selection strategy (with per-command priority hint).
-        let selected = match self.config.strategy {
-            SelectionStrategy::Priority => {
-                self.select_by_priority(&eligible, request, cache_use).await
-            }
-            SelectionStrategy::Fastest => {
-                if matches!(request.command_priority, CommandPriority::Low) {
-                    self.select_fair_fastest(&eligible).await
+        while !eligible.is_empty() {
+            let selected = match self.config.strategy {
+                SelectionStrategy::Priority => {
+                    self.select_by_priority(&eligible, request, cache_use).await
+                }
+                SelectionStrategy::Fastest => {
+                    if matches!(request.command_priority, CommandPriority::Low) {
+                        self.select_fair_fastest(&eligible).await
+                    } else {
+                        self.select_by_fastest(&eligible).await
+                    }
+                }
+                SelectionStrategy::Balanced => {
+                    self.select_balanced(&eligible, request, cache_use).await
+                }
+                SelectionStrategy::CacheAffinity => match request.command_priority {
+                    CommandPriority::High => self.select_by_fastest(&eligible).await,
+                    CommandPriority::Normal | CommandPriority::Low => {
+                        self.select_cache_affinity(&eligible, request, cache_use)
+                            .await
+                    }
+                },
+                SelectionStrategy::FairFastest => {
+                    if matches!(request.command_priority, CommandPriority::High) {
+                        self.select_by_fastest(&eligible).await
+                    } else {
+                        self.select_fair_fastest(&eligible).await
+                    }
+                }
+            };
+
+            if let Some((worker, circuit_state)) = selected {
+                let worker_id = worker.config.read().await.id.as_str().to_string();
+
+                if debug_routing_enabled() {
+                    let scores = self.debug_scores(&eligible, request, cache_use).await;
+                    let circuit_label = format!("{:?}", circuit_state);
+                    log_routing_decision(
+                        self.config.strategy,
+                        &worker_id,
+                        Some(circuit_label.as_str()),
+                        &scores,
+                        eligible.len(),
+                    );
+                }
+
+                // Record in audit log (bd-37hc)
+                if self.preview {
+                    return SelectionResult {
+                        worker: Some(worker),
+                        reason: SelectionReason::Success,
+                        diagnostics: None,
+                        circuit_permit: None,
+                    };
+                }
+                let Some(circuit_permit) =
+                    worker.reserve_circuit_selection(&self.circuit_config).await
+                else {
+                    eligible.retain(|(candidate, _)| !Arc::ptr_eq(candidate, &worker));
+                    continue;
+                };
+                let breakdowns = self
+                    .build_score_breakdowns(&eligible, request, cache_use, Some(&worker_id))
+                    .await;
+                self.record_audit_entry(
+                    request,
+                    breakdowns,
+                    Some(worker_id.clone()),
+                    &SelectionReason::Success,
+                    select_start.elapsed(),
+                )
+                .await;
+
+                if circuit_state == CircuitState::HalfOpen {
+                    debug!(
+                        "Worker {} selected (half-open probe), strategy={:?}",
+                        worker_id, self.config.strategy
+                    );
                 } else {
-                    self.select_by_fastest(&eligible).await
+                    debug!(
+                        "Worker {} selected, strategy={:?}",
+                        worker_id, self.config.strategy
+                    );
                 }
-            }
-            SelectionStrategy::Balanced => {
-                self.select_balanced(&eligible, request, cache_use).await
-            }
-            SelectionStrategy::CacheAffinity => match request.command_priority {
-                CommandPriority::High => self.select_by_fastest(&eligible).await,
-                CommandPriority::Normal | CommandPriority::Low => {
-                    self.select_cache_affinity(&eligible, request, cache_use)
-                        .await
-                }
-            },
-            SelectionStrategy::FairFastest => {
-                if matches!(request.command_priority, CommandPriority::High) {
-                    self.select_by_fastest(&eligible).await
-                } else {
-                    self.select_fair_fastest(&eligible).await
-                }
-            }
-        };
 
-        if let Some((worker, circuit_state)) = selected {
-            let worker_id = worker.config.read().await.id.as_str().to_string();
+                // Record the selection for fairness tracking
+                let mut history = self.selection_history.write().await;
+                history.record_selection(&worker_id);
+                record_selection_metrics(&SelectionReason::Success, select_start.elapsed());
 
-            if debug_routing_enabled() {
-                let scores = self.debug_scores(&eligible, request, cache_use).await;
-                let circuit_label = format!("{:?}", circuit_state);
-                log_routing_decision(
-                    self.config.strategy,
-                    &worker_id,
-                    Some(circuit_label.as_str()),
-                    &scores,
-                    eligible.len(),
-                );
-            }
-
-            // Record in audit log (bd-37hc)
-            if self.preview {
                 return SelectionResult {
                     worker: Some(worker),
                     reason: SelectionReason::Success,
                     diagnostics: None,
+                    circuit_permit: Some(circuit_permit),
                 };
-            }
-            let breakdowns = self
-                .build_score_breakdowns(&eligible, request, cache_use, Some(&worker_id))
-                .await;
-            self.record_audit_entry(
-                request,
-                breakdowns,
-                Some(worker_id.clone()),
-                &SelectionReason::Success,
-                select_start.elapsed(),
-            )
-            .await;
-
-            // If selecting a half-open worker, start the probe
-            if circuit_state == CircuitState::HalfOpen {
-                worker.start_probe(&self.circuit_config).await;
-                debug!(
-                    "Worker {} selected (half-open probe), strategy={:?}",
-                    worker_id, self.config.strategy
-                );
             } else {
-                debug!(
-                    "Worker {} selected, strategy={:?}",
-                    worker_id, self.config.strategy
-                );
+                break;
             }
-
-            // Record the selection for fairness tracking
-            let mut history = self.selection_history.write().await;
-            history.record_selection(&worker_id);
-            record_selection_metrics(&SelectionReason::Success, select_start.elapsed());
-
-            SelectionResult {
-                worker: Some(worker),
-                reason: SelectionReason::Success,
-                diagnostics: None,
-            }
-        } else {
-            let diagnostics = self
-                .build_selection_diagnostics(pool, request, excluded_worker_ids)
-                .await;
-            // Record failed selection in audit log (bd-37hc)
-            let breakdowns = self
-                .build_score_breakdowns(&eligible, request, cache_use, None)
-                .await;
-            self.record_audit_entry(
-                request,
-                breakdowns,
-                None,
-                &SelectionReason::AllWorkersBusy,
-                select_start.elapsed(),
-            )
+        }
+        let diagnostics = self
+            .build_selection_diagnostics(pool, request, excluded_worker_ids)
             .await;
-            record_selection_metrics(&SelectionReason::AllWorkersBusy, select_start.elapsed());
+        // Record failed selection in audit log (bd-37hc)
+        let breakdowns = self
+            .build_score_breakdowns(&eligible, request, cache_use, None)
+            .await;
+        self.record_audit_entry(
+            request,
+            breakdowns,
+            None,
+            &SelectionReason::AllWorkersBusy,
+            select_start.elapsed(),
+        )
+        .await;
+        record_selection_metrics(&SelectionReason::AllWorkersBusy, select_start.elapsed());
 
-            SelectionResult {
-                worker: None,
-                reason: SelectionReason::AllWorkersBusy,
-                diagnostics: Some(diagnostics),
-            }
+        SelectionResult {
+            worker: None,
+            reason: SelectionReason::AllWorkersBusy,
+            diagnostics: Some(diagnostics),
+            circuit_permit: None,
         }
     }
 
@@ -1316,8 +1561,10 @@ impl WorkerSelector {
     /// Returns the last-success worker if:
     /// - Last-success fallback is enabled
     /// - The worker still exists in the pool
+    /// - The worker satisfies the request's runtime, tools, and toolchain
     /// - The worker has available slots
     /// - The worker's circuit is not open
+    /// - Repo convergence and reliability do not impose a hard exclusion
     async fn try_fallback(
         &self,
         pool: &WorkerPool,
@@ -1340,11 +1587,36 @@ impl WorkerSelector {
         // Last-success history is only a preference, never capability evidence.
         // In particular, an exact runtime or named-tool requirement must not
         // disappear when the normal eligibility pass finds no usable worker.
+        let requirements = self.execution_requirements(request);
         let capabilities = worker.capabilities().await;
-        if required_tool_capability_mismatch(request, &capabilities).is_some() {
+        if !requirements.capabilities_satisfied(&capabilities) {
             return None;
         }
-
+        let topology = self
+            .source_topology_for_worker(request, &*worker.config.read().await)
+            .ok()?;
+        if capabilities.is_topology_healthy_for(Some(&topology)) == Some(false)
+            || self
+                .source_topology_mismatch(&worker, &topology)
+                .await
+                .is_some()
+        {
+            return None;
+        }
+        if let Some(convergence) = &self.repo_convergence {
+            let state = convergence.get_drift_state(&worker_id).await;
+            if matches!(
+                state,
+                crate::repo_convergence::ConvergenceDriftState::Converging
+                    | crate::repo_convergence::ConvergenceDriftState::Failed
+            ) {
+                debug!(
+                    "Affinity fallback worker {} skipped: repo convergence is {}",
+                    fallback_id, state
+                );
+                return None;
+            }
+        }
         if self
             .disk_headroom_failure(&worker, &fallback_id, request)
             .await
@@ -1378,7 +1650,9 @@ impl WorkerSelector {
         // round, so the request ends AllWorkersBusy instead of failing open to
         // local execution.
         let status = worker.status().await;
-        if !matches!(status, WorkerStatus::Healthy | WorkerStatus::Degraded) {
+        if !matches!(status, WorkerStatus::Healthy | WorkerStatus::Degraded)
+            || !worker.background_network_allowed().await
+        {
             debug!(
                 "Affinity fallback worker {} skipped: status is {:?}",
                 fallback_id, status
@@ -1395,11 +1669,13 @@ impl WorkerSelector {
             return None;
         }
 
-        // Check circuit state (don't use if open)
-        if let Some(circuit_state) = worker.circuit_state().await
-            && circuit_state == CircuitState::Open
-        {
-            return None;
+        // Last-success affinity cannot bypass the half-open probe budget.
+        match worker.circuit_state().await {
+            Some(CircuitState::Open) => return None,
+            Some(CircuitState::HalfOpen) if !worker.can_probe(&self.circuit_config).await => {
+                return None;
+            }
+            _ => {}
         }
 
         let success_rate = self.health_score(&worker).await;
@@ -1426,6 +1702,34 @@ impl WorkerSelector {
             }
         } else if worker.pressure_assessment().await.state == PressureState::Critical {
             return None;
+        }
+
+        // A previous successful build cannot override a current toolchain
+        // refusal. Reuse the same bounded, cached preflight as normal selection.
+        if self
+            .toolchain_preflight_failure(worker.as_ref(), &requirements)
+            .await
+            .is_some()
+        {
+            return None;
+        }
+
+        // A different worker's transient contention can reach this fallback
+        // even after the last-success worker failed reliability preflight.
+        // Reuse that assessment, as diagnostics do: evaluating twice in one
+        // selection must not consume another quarantine recovery tick.
+        if let Some(reliability) = &self.reliability {
+            let assessment = match reliability.get_assessment(&fallback_id).await {
+                Some(assessment) => assessment,
+                None => reliability.evaluate(worker.as_ref(), &fallback_id).await,
+            };
+            if assessment.hard_exclude {
+                debug!(
+                    "Affinity fallback worker {} skipped: reliability is {}",
+                    fallback_id, assessment.health_state
+                );
+                return None;
+            }
         }
 
         Some(fallback_id)
@@ -1654,11 +1958,12 @@ impl WorkerSelector {
         let mut active_project_exclusion_count = 0usize;
 
         let required_os = required_os_for_request(request);
-
+        let requirements = self.execution_requirements(request);
         for worker in all_workers {
             let config = worker.config.read().await;
             let worker_id = config.id.clone();
             let declared_os = rch_common::declared_os(&config.tags);
+            let topology = self.source_topology_for_worker(request, &config);
             drop(config);
 
             let total_slots = worker.effective_total_slots().await;
@@ -1667,9 +1972,16 @@ impl WorkerSelector {
             let circuit_state = worker.circuit_state().await.unwrap_or(CircuitState::Closed);
             let available_slots = worker.available_slots().await;
             let capabilities = worker.capabilities().await;
+            let source_topology_mismatch = match &topology {
+                Ok(topology) => self.source_topology_mismatch(&worker, topology).await,
+                Err(_) => None,
+            };
+            let topology_healthy = topology.as_ref().map_or(Some(false), |topology| {
+                capabilities.is_topology_healthy_for(Some(topology))
+            });
             let pressure = worker.pressure_assessment().await;
-            let disk_headroom_failure = self
-                .disk_headroom_failure(&worker, worker_id.as_str(), request)
+            let disk_availability = self
+                .disk_headroom_availability(&worker, worker_id.as_str(), request)
                 .await;
             let success_rate = self.health_score(&worker).await;
             let active_project_excluded = excluded_worker_ids.contains(worker_id.as_str());
@@ -1677,29 +1989,19 @@ impl WorkerSelector {
                 active_project_exclusion_count += 1;
             }
 
-            let runtime_available = match request.required_runtime {
-                RequiredRuntime::None => true,
-                RequiredRuntime::Rust => {
-                    capabilities.has_rust() || self.native_environment_requires_probe(request)
-                }
-                RequiredRuntime::Bun => capabilities.has_bun(),
-                RequiredRuntime::Node => capabilities.has_node(),
-                RequiredRuntime::Nix => capabilities.has_nix(),
-                RequiredRuntime::Go => capabilities.has_go(),
-                RequiredRuntime::Zig => capabilities.has_zig(),
-            };
+            let runtime_available = capabilities.has_runtime(requirements.required_runtime())
+                || (requirements.required_runtime() == RequiredRuntime::Rust
+                    && self.native_environment_requires_probe(request));
 
-            let toolchain_mismatch = if self.native_environment_requires_probe(request) {
-                None // The exact-version live probe below is authoritative for this PATH.
-            } else {
-                toolchain_capability_mismatch(request.toolchain.as_ref(), &capabilities)
-            };
-            let component_mismatch = rustup_component_capability_mismatch(request, &capabilities);
-            let tool_mismatch = required_tool_capability_mismatch(request, &capabilities);
-            let cached_toolchain_failure = if let Some(toolchain) = request.toolchain.as_ref() {
-                let toolchain_name = self.toolchain_preflight_key(&toolchain.rustup_toolchain());
+            let component_mismatch = requirements.component_mismatch(&capabilities);
+            let tool_mismatch = requirements.tool_mismatch(&capabilities);
+            let cached_toolchain_failure = if let Some(reason) =
+                requirements.preflight_requirement_error()
+            {
+                Some(reason.to_owned())
+            } else if let Some(cache_key) = requirements.preflight_cache_key() {
                 worker
-                    .toolchain_preflight_status(&toolchain_name)
+                    .toolchain_preflight_status(cache_key)
                     .await
                     .filter(|status| {
                         status
@@ -1736,320 +2038,311 @@ impl WorkerSelector {
                 None
             };
 
-            let (final_decision, final_reason) =
-                if outside_requested_set(request, worker_id.as_str()) {
-                    // `get_eligible_workers` drops these before any other gate.
-                    push_reason_code(&mut reason_codes, "selection.not_requested");
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
-                        "not in the requested worker set".to_string(),
-                    )
-                } else if !matches!(status, WorkerStatus::Healthy | WorkerStatus::Degraded) {
-                    push_reason_code(&mut reason_codes, "worker.status_not_assignable");
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
-                        format!("worker status is {status:?}"),
-                    )
-                } else if circuit_state == CircuitState::Open {
-                    push_reason_code(&mut reason_codes, "worker.circuit_open");
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
-                        "circuit is open".to_string(),
-                    )
-                } else if circuit_state == CircuitState::HalfOpen
-                    && !worker.can_probe(&self.circuit_config).await
-                {
-                    push_reason_code(&mut reason_codes, "worker.half_open_no_probe_budget");
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
-                        "half-open circuit has no probe budget".to_string(),
-                    )
-                } else if active_project_excluded {
-                    push_reason_code(&mut reason_codes, "active_project_exclusion");
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
-                        "worker already has an active build for this project".to_string(),
-                    )
-                } else if let Some(failure) = disk_headroom_failure {
-                    push_reason_code(&mut reason_codes, failure.reason_code());
-                    (WorkerSelectionDiagnosticDecision::Deny, failure.to_string())
-                } else if !os_gate_admits(declared_os.as_deref(), required_os.as_deref()) {
-                    // Must mirror the gate in `get_eligible_workers`, and sit at
-                    // the same point in the ladder (before runtime). Without it
-                    // diagnostics report a worker as eligible that selection
-                    // denies, which is worse than no diagnostic at all.
-                    push_reason_code(&mut reason_codes, "os.declared_mismatch");
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
-                        match (declared_os.as_deref(), required_os.as_deref()) {
-                            (Some(declared), Some(required)) => format!(
-                                "worker declares os={declared}, command requires os={required}"
-                            ),
-                            (Some(declared), None) => format!(
-                                "worker declares os={declared}, so it takes only commands \
-                                 targeting that OS"
-                            ),
-                            (None, Some(required)) => {
-                                format!("command requires os={required}, worker declares no os")
-                            }
-                            // `os_gate_admits` admits (None, None), so this arm
-                            // is unreachable today. Describe it rather than
-                            // `unreachable!()`: a future edit to the gate must
-                            // not be able to panic the daemon from here.
-                            (None, None) => "OS gate denied with no OS on either side".to_string(),
-                        },
-                    )
-                } else if !runtime_available {
-                    push_reason_code(&mut reason_codes, "runtime.unavailable");
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
+            let (final_decision, final_reason) = if outside_requested_set(
+                request,
+                worker_id.as_str(),
+            ) {
+                // `get_eligible_workers` drops these before any other gate.
+                push_reason_code(&mut reason_codes, "selection.not_requested");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    "not in the requested worker set".to_string(),
+                )
+            } else if let Err(error) = topology {
+                push_reason_code(&mut reason_codes, "topology.source_incompatible");
+                (WorkerSelectionDiagnosticDecision::Deny, error)
+            } else if let Some(mismatch) = source_topology_mismatch {
+                push_reason_code(&mut reason_codes, "topology.source_incompatible");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    format!(
+                        "{}; canonical={} alias={}; safely reconcile the mapping after source owners retire, then run rch workers capabilities --refresh",
+                        mismatch.detail,
+                        mismatch.topology.canonical_root,
+                        mismatch.topology.alias_root
+                    ),
+                )
+            } else if !matches!(status, WorkerStatus::Healthy | WorkerStatus::Degraded) {
+                push_reason_code(&mut reason_codes, "worker.status_not_assignable");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    format!("worker status is {status:?}"),
+                )
+            } else if circuit_state == CircuitState::Open {
+                push_reason_code(&mut reason_codes, "worker.circuit_open");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    "circuit is open".to_string(),
+                )
+            } else if circuit_state == CircuitState::HalfOpen
+                && !worker.can_probe(&self.circuit_config).await
+            {
+                push_reason_code(&mut reason_codes, "worker.half_open_no_probe_budget");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    "half-open circuit has no probe budget".to_string(),
+                )
+            } else if active_project_excluded {
+                push_reason_code(&mut reason_codes, "active_project_exclusion");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    "worker already has an active build for this project".to_string(),
+                )
+            } else if let Some(failure) = disk_availability.rejection() {
+                let (reason_code, detail) = match disk_availability {
+                    DiskHeadroomAvailability::Reserved(_) => (
+                        "disk_headroom_reserved",
+                        format!("{failure}; request fits after competing disk reservations retire"),
+                    ),
+                    DiskHeadroomAvailability::AwaitingProbe(_) if self.queued_disk_wait => (
+                        "disk_headroom_awaiting_probe",
                         format!(
-                            "required runtime {:?} is unavailable",
-                            request.required_runtime
+                            "{failure}; queued request is waiting for a post-completion capacity probe"
                         ),
-                    )
-                } else if let Some(reason) = tool_mismatch {
-                    // Sits where the real gate sits (immediately after runtime,
-                    // before components): a diagnostic that reported a worker
-                    // eligible where selection denies it is worse than none.
-                    push_reason_code(&mut reason_codes, "tool.required_missing");
-                    (WorkerSelectionDiagnosticDecision::Deny, reason)
-                } else if let Some(reason) = component_mismatch {
-                    push_reason_code(&mut reason_codes, "toolchain.component_missing");
-                    (WorkerSelectionDiagnosticDecision::Deny, reason)
-                } else if let Some(reason) = toolchain_mismatch {
-                    push_reason_code(&mut reason_codes, "toolchain.version_mismatch");
-                    (WorkerSelectionDiagnosticDecision::Deny, reason)
-                } else if let Some(reason) = cached_toolchain_failure {
-                    push_reason_code(&mut reason_codes, "toolchain.preflight_failed");
-                    (WorkerSelectionDiagnosticDecision::Deny, reason)
-                } else if let Some((code, reason)) = hard_admission {
-                    push_reason_code(
-                        &mut reason_codes,
-                        if code == "admission_disk_floor" {
-                            "pressure.disk_floor"
-                        } else {
-                            "pressure.critical"
-                        },
-                    );
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
-                        format!("admission rejected: {reason}"),
-                    )
+                    ),
+                    _ => (failure.reason_code(), failure.to_string()),
+                };
+                push_reason_code(&mut reason_codes, reason_code);
+                (WorkerSelectionDiagnosticDecision::Deny, detail)
+            } else if !os_gate_admits(declared_os.as_deref(), required_os.as_deref()) {
+                // Must mirror the gate in `get_eligible_workers`, and sit at
+                // the same point in the ladder (before runtime). Without it
+                // diagnostics report a worker as eligible that selection
+                // denies, which is worse than no diagnostic at all.
+                push_reason_code(&mut reason_codes, "os.declared_mismatch");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    match (declared_os.as_deref(), required_os.as_deref()) {
+                        (Some(declared), Some(required)) => {
+                            format!("worker declares os={declared}, command requires os={required}")
+                        }
+                        (Some(declared), None) => format!(
+                            "worker declares os={declared}, so it takes only commands \
+                                 targeting that OS"
+                        ),
+                        (None, Some(required)) => {
+                            format!("command requires os={required}, worker declares no os")
+                        }
+                        // `os_gate_admits` admits (None, None), so this arm
+                        // is unreachable today. Describe it rather than
+                        // `unreachable!()`: a future edit to the gate must
+                        // not be able to panic the daemon from here.
+                        (None, None) => "OS gate denied with no OS on either side".to_string(),
+                    },
+                )
+            } else if !runtime_available {
+                push_reason_code(&mut reason_codes, "runtime.unavailable");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    format!(
+                        "required runtime {:?} is unavailable",
+                        request.required_runtime
+                    ),
+                )
+            } else if let Some(reason) = tool_mismatch {
+                // Sits where the real gate sits (immediately after runtime,
+                // before components): a diagnostic that reported a worker
+                // eligible where selection denies it is worse than none.
+                push_reason_code(&mut reason_codes, "tool.required_missing");
+                (WorkerSelectionDiagnosticDecision::Deny, reason)
+            } else if let Some(reason) = component_mismatch {
+                push_reason_code(&mut reason_codes, "toolchain.component_missing");
+                (WorkerSelectionDiagnosticDecision::Deny, reason)
+            } else if let Some(reason) = cached_toolchain_failure {
+                push_reason_code(&mut reason_codes, "toolchain.preflight_failed");
+                (WorkerSelectionDiagnosticDecision::Deny, reason)
+            } else if let Some((code, reason)) = hard_admission {
+                push_reason_code(
+                    &mut reason_codes,
+                    if code == "admission_disk_floor" {
+                        "pressure.disk_floor"
+                    } else {
+                        "pressure.critical"
+                    },
+                );
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    format!("admission rejected: {reason}"),
+                )
+            } else if pressure.state == PressureState::Critical {
+                push_reason_code(&mut reason_codes, "pressure.critical");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    format!("critical pressure: {}", pressure.reason_code),
+                )
+            } else if total_slots < request.estimated_cores {
+                push_reason_code(&mut reason_codes, "slots.request_exceeds_capacity");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    format!(
+                        "requested cores {} exceed total slots {total_slots}",
+                        request.estimated_cores
+                    ),
+                )
+            } else if available_slots < request.estimated_cores {
+                push_reason_code(&mut reason_codes, "slots.insufficient");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    format!(
+                        "available slots {available_slots} < {}",
+                        request.estimated_cores
+                    ),
+                )
+            } else if let Some(false) = topology_healthy {
+                push_reason_code(&mut reason_codes, "topology.preflight_failed");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    capabilities
+                        .projects_root_issue
+                        .clone()
+                        .unwrap_or_else(|| "topology preflight failed".to_string()),
+                )
+            } else {
+                let mut hard_decision = None;
+                if let Some(ref convergence_svc) = self.repo_convergence {
+                    let drift_state = convergence_svc.get_drift_state(&worker_id).await;
+                    match drift_state {
+                        crate::repo_convergence::ConvergenceDriftState::Ready => {}
+                        crate::repo_convergence::ConvergenceDriftState::Drifting => {
+                            push_reason_code(&mut reason_codes, "convergence.drifting");
+                        }
+                        crate::repo_convergence::ConvergenceDriftState::Stale => {
+                            push_reason_code(&mut reason_codes, "convergence.stale");
+                        }
+                        crate::repo_convergence::ConvergenceDriftState::Converging => {
+                            push_reason_code(&mut reason_codes, "convergence.in_progress");
+                            hard_decision = Some((
+                                WorkerSelectionDiagnosticDecision::Deny,
+                                "repo convergence is in progress".to_string(),
+                            ));
+                        }
+                        crate::repo_convergence::ConvergenceDriftState::Failed => {
+                            push_reason_code(&mut reason_codes, "convergence.failed");
+                            hard_decision = Some((
+                                WorkerSelectionDiagnosticDecision::Deny,
+                                "repo convergence failed".to_string(),
+                            ));
+                        }
+                    }
+                }
+
+                if hard_decision.is_none()
+                    && let Some(max_load) = self.config.max_load_per_core
+                    && let Some(true) = capabilities.is_high_load(max_load)
+                {
+                    let load_per_core = capabilities.load_per_core().unwrap_or(0.0);
+                    push_reason_code(&mut reason_codes, "preflight.high_load");
+                    soft_reason = Some(format!(
+                        "high load {:.2} > {:.2} per core",
+                        load_per_core, max_load
+                    ));
+                }
+
+                if let Some(min_disk) = self.config.min_free_gb
+                    && let Some(true) = capabilities.is_low_disk(min_disk)
+                {
+                    let free_gb = capabilities.build_disk_gb().0.unwrap_or(0.0);
+                    push_reason_code(&mut reason_codes, "preflight.low_disk");
+                    soft_reason = Some(format!("low disk {:.1} GB < {:.1} GB", free_gb, min_disk));
+                }
+
+                // Mirror get_eligible_workers: when an admission gate is wired
+                // it REPLACES the raw pressure-state check, so the diagnostic
+                // decision must come from the gate verdict too. Otherwise a
+                // gate-REJECTED worker is reported here as Allow — misleading
+                // exactly the "why was nothing selected" output operators rely
+                // on (bd-review-selection-diag-gate). `None` means admitted, not
+                // evaluated this round, or no critical pressure — letting the
+                // chain fall through to the reliability/health checks.
+                //
+                // Use the CACHED verdict (recorded by get_eligible_workers
+                // during this selection round), never `evaluate()`: evaluate()
+                // mutates gate state (record_rejection/cache_verdict, hysteresis
+                // recovery), and diagnostics must be read-only — exactly the
+                // reason the reliability check above reuses `get_assessment`
+                // rather than re-evaluating.
+                let admission_decision: Option<(
+                    WorkerSelectionDiagnosticDecision,
+                    String,
+                    &'static str,
+                )> = if let Some(ref gate) = self.admission_gate {
+                    use crate::admission::AdmissionVerdict;
+                    match gate.cached_verdict(worker_id.as_str()).await {
+                        Some(AdmissionVerdict::Reject {
+                            reason_code,
+                            reason,
+                        }) => {
+                            if matches!(
+                                reason_code.as_str(),
+                                "admission_critical_pressure" | "admission_disk_floor"
+                            ) {
+                                // Hard exclusion (not even fail-open fallback).
+                                Some((
+                                    WorkerSelectionDiagnosticDecision::Deny,
+                                    format!("disk admission rejected: {reason}"),
+                                    if reason_code == "admission_disk_floor" {
+                                        "pressure.disk_floor"
+                                    } else {
+                                        "pressure.critical"
+                                    },
+                                ))
+                            } else {
+                                // Non-critical reject: excluded from primary
+                                // selection but kept for fail-open fallback,
+                                // exactly as get_eligible_workers does.
+                                Some((
+                                    WorkerSelectionDiagnosticDecision::FallbackCandidate,
+                                    format!("admission rejected: {reason}"),
+                                    "admission.rejected",
+                                ))
+                            }
+                        }
+                        // Gate admitted this worker → authoritative (it already
+                        // weighed pressure/headroom/hysteresis); no denial.
+                        Some(AdmissionVerdict::Admit { .. }) => None,
+                        // Not evaluated by the gate this round (excluded by an
+                        // earlier check): fall back to the raw critical-pressure
+                        // check so a pressured worker isn't reported as Allow.
+                        None => {
+                            if pressure.state == PressureState::Critical {
+                                Some((
+                                    WorkerSelectionDiagnosticDecision::Deny,
+                                    format!("critical pressure: {}", pressure.reason_code),
+                                    "pressure.critical",
+                                ))
+                            } else {
+                                None
+                            }
+                        }
+                    }
                 } else if pressure.state == PressureState::Critical {
-                    push_reason_code(&mut reason_codes, "pressure.critical");
-                    (
+                    Some((
                         WorkerSelectionDiagnosticDecision::Deny,
                         format!("critical pressure: {}", pressure.reason_code),
-                    )
-                } else if total_slots < request.estimated_cores {
-                    push_reason_code(&mut reason_codes, "slots.request_exceeds_capacity");
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
-                        format!(
-                            "requested cores {} exceed total slots {total_slots}",
-                            request.estimated_cores
-                        ),
-                    )
-                } else if available_slots < request.estimated_cores {
-                    push_reason_code(&mut reason_codes, "slots.insufficient");
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
-                        format!(
-                            "available slots {available_slots} < {}",
-                            request.estimated_cores
-                        ),
-                    )
-                } else if let Some(false) = capabilities.is_topology_healthy() {
-                    push_reason_code(&mut reason_codes, "topology.preflight_failed");
-                    (
-                        WorkerSelectionDiagnosticDecision::Deny,
-                        capabilities
-                            .projects_root_issue
-                            .clone()
-                            .unwrap_or_else(|| "topology preflight failed".to_string()),
-                    )
+                        "pressure.critical",
+                    ))
                 } else {
-                    let mut hard_decision = None;
-                    if let Some(ref convergence_svc) = self.repo_convergence {
-                        let drift_state = convergence_svc.get_drift_state(&worker_id).await;
-                        match drift_state {
-                            crate::repo_convergence::ConvergenceDriftState::Ready => {}
-                            crate::repo_convergence::ConvergenceDriftState::Drifting => {
-                                push_reason_code(&mut reason_codes, "convergence.drifting");
-                            }
-                            crate::repo_convergence::ConvergenceDriftState::Stale => {
-                                push_reason_code(&mut reason_codes, "convergence.stale");
-                            }
-                            crate::repo_convergence::ConvergenceDriftState::Converging => {
-                                push_reason_code(&mut reason_codes, "convergence.in_progress");
-                                hard_decision = Some((
-                                    WorkerSelectionDiagnosticDecision::Deny,
-                                    "repo convergence is in progress".to_string(),
-                                ));
-                            }
-                            crate::repo_convergence::ConvergenceDriftState::Failed => {
-                                push_reason_code(&mut reason_codes, "convergence.failed");
-                                hard_decision = Some((
-                                    WorkerSelectionDiagnosticDecision::Deny,
-                                    "repo convergence failed".to_string(),
-                                ));
-                            }
-                        }
-                    }
+                    None
+                };
 
-                    if hard_decision.is_none()
-                        && let Some(max_load) = self.config.max_load_per_core
-                        && let Some(true) = capabilities.is_high_load(max_load)
-                    {
-                        let load_per_core = capabilities.load_per_core().unwrap_or(0.0);
-                        push_reason_code(&mut reason_codes, "preflight.high_load");
-                        soft_reason = Some(format!(
-                            "high load {:.2} > {:.2} per core",
-                            load_per_core, max_load
-                        ));
-                    }
-
-                    if let Some(min_disk) = self.config.min_free_gb
-                        && let Some(true) = capabilities.is_low_disk(min_disk)
-                    {
-                        let free_gb = capabilities.build_disk_gb().0.unwrap_or(0.0);
-                        push_reason_code(&mut reason_codes, "preflight.low_disk");
-                        soft_reason =
-                            Some(format!("low disk {:.1} GB < {:.1} GB", free_gb, min_disk));
-                    }
-
-                    // Mirror get_eligible_workers: when an admission gate is wired
-                    // it REPLACES the raw pressure-state check, so the diagnostic
-                    // decision must come from the gate verdict too. Otherwise a
-                    // gate-REJECTED worker is reported here as Allow — misleading
-                    // exactly the "why was nothing selected" output operators rely
-                    // on (bd-review-selection-diag-gate). `None` means admitted, not
-                    // evaluated this round, or no critical pressure — letting the
-                    // chain fall through to the reliability/health checks.
-                    //
-                    // Use the CACHED verdict (recorded by get_eligible_workers
-                    // during this selection round), never `evaluate()`: evaluate()
-                    // mutates gate state (record_rejection/cache_verdict, hysteresis
-                    // recovery), and diagnostics must be read-only — exactly the
-                    // reason the reliability check above reuses `get_assessment`
-                    // rather than re-evaluating.
-                    let admission_decision: Option<(
-                        WorkerSelectionDiagnosticDecision,
-                        String,
-                        &'static str,
-                    )> = if let Some(ref gate) = self.admission_gate {
-                        use crate::admission::AdmissionVerdict;
-                        match gate.cached_verdict(worker_id.as_str()).await {
-                            Some(AdmissionVerdict::Reject {
-                                reason_code,
-                                reason,
-                            }) => {
-                                if matches!(
-                                    reason_code.as_str(),
-                                    "admission_critical_pressure" | "admission_disk_floor"
-                                ) {
-                                    // Hard exclusion (not even fail-open fallback).
-                                    Some((
-                                        WorkerSelectionDiagnosticDecision::Deny,
-                                        format!("disk admission rejected: {reason}"),
-                                        if reason_code == "admission_disk_floor" {
-                                            "pressure.disk_floor"
-                                        } else {
-                                            "pressure.critical"
-                                        },
-                                    ))
-                                } else {
-                                    // Non-critical reject: excluded from primary
-                                    // selection but kept for fail-open fallback,
-                                    // exactly as get_eligible_workers does.
-                                    Some((
-                                        WorkerSelectionDiagnosticDecision::FallbackCandidate,
-                                        format!("admission rejected: {reason}"),
-                                        "admission.rejected",
-                                    ))
-                                }
-                            }
-                            // Gate admitted this worker → authoritative (it already
-                            // weighed pressure/headroom/hysteresis); no denial.
-                            Some(AdmissionVerdict::Admit { .. }) => None,
-                            // Not evaluated by the gate this round (excluded by an
-                            // earlier check): fall back to the raw critical-pressure
-                            // check so a pressured worker isn't reported as Allow.
-                            None => {
-                                if pressure.state == PressureState::Critical {
-                                    Some((
-                                        WorkerSelectionDiagnosticDecision::Deny,
-                                        format!("critical pressure: {}", pressure.reason_code),
-                                        "pressure.critical",
-                                    ))
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    } else if pressure.state == PressureState::Critical {
-                        Some((
-                            WorkerSelectionDiagnosticDecision::Deny,
-                            format!("critical pressure: {}", pressure.reason_code),
-                            "pressure.critical",
-                        ))
-                    } else {
-                        None
+                if let Some(decision) = hard_decision {
+                    decision
+                } else if let Some((decision, reason, code)) = admission_decision {
+                    push_reason_code(&mut reason_codes, code);
+                    (decision, reason)
+                } else if let Some(ref agg) = self.reliability {
+                    // Diagnostics run after preflight in failed-selection paths. Reusing the
+                    // cached assessment keeps the report from consuming a recovery tick.
+                    let assessment = match agg.get_assessment(worker_id.as_str()).await {
+                        Some(assessment) => assessment,
+                        None => agg.evaluate(worker.as_ref(), worker_id.as_str()).await,
                     };
-
-                    if let Some(decision) = hard_decision {
-                        decision
-                    } else if let Some((decision, reason, code)) = admission_decision {
-                        push_reason_code(&mut reason_codes, code);
-                        (decision, reason)
-                    } else if let Some(ref agg) = self.reliability {
-                        // Diagnostics run after preflight in failed-selection paths. Reusing the
-                        // cached assessment keeps the report from consuming a recovery tick.
-                        let assessment = match agg.get_assessment(worker_id.as_str()).await {
-                            Some(assessment) => assessment,
-                            None => agg.evaluate(worker.as_ref(), worker_id.as_str()).await,
-                        };
-                        if assessment.hard_exclude {
-                            push_reason_code(&mut reason_codes, "reliability.quarantined");
-                            (
-                                WorkerSelectionDiagnosticDecision::Deny,
-                                format!("reliability quarantined: {}", assessment.health_state),
-                            )
-                        } else if success_rate < self.config.min_success_rate {
-                            push_reason_code(&mut reason_codes, "health.below_min_success_rate");
-                            if success_rate >= self.config.affinity.fallback_min_success_rate {
-                                (
-                                    WorkerSelectionDiagnosticDecision::FallbackCandidate,
-                                    format!(
-                                        "success_rate {:.2} < min {:.2} but >= fallback {:.2}",
-                                        success_rate,
-                                        self.config.min_success_rate,
-                                        self.config.affinity.fallback_min_success_rate
-                                    ),
-                                )
-                            } else {
-                                push_reason_code(
-                                    &mut reason_codes,
-                                    "health.below_fallback_min_success_rate",
-                                );
-                                (
-                                    WorkerSelectionDiagnosticDecision::Deny,
-                                    format!(
-                                        "success_rate {:.2} < fallback {:.2}",
-                                        success_rate,
-                                        self.config.affinity.fallback_min_success_rate
-                                    ),
-                                )
-                            }
-                        } else if let Some(reason) = soft_reason {
-                            (WorkerSelectionDiagnosticDecision::FallbackCandidate, reason)
-                        } else {
-                            (
-                                WorkerSelectionDiagnosticDecision::Allow,
-                                "eligible".to_string(),
-                            )
-                        }
+                    if assessment.hard_exclude {
+                        push_reason_code(&mut reason_codes, "reliability.quarantined");
+                        (
+                            WorkerSelectionDiagnosticDecision::Deny,
+                            format!("reliability quarantined: {}", assessment.health_state),
+                        )
                     } else if success_rate < self.config.min_success_rate {
                         push_reason_code(&mut reason_codes, "health.below_min_success_rate");
                         if success_rate >= self.config.affinity.fallback_min_success_rate {
@@ -2083,7 +2376,40 @@ impl WorkerSelector {
                             "eligible".to_string(),
                         )
                     }
-                };
+                } else if success_rate < self.config.min_success_rate {
+                    push_reason_code(&mut reason_codes, "health.below_min_success_rate");
+                    if success_rate >= self.config.affinity.fallback_min_success_rate {
+                        (
+                            WorkerSelectionDiagnosticDecision::FallbackCandidate,
+                            format!(
+                                "success_rate {:.2} < min {:.2} but >= fallback {:.2}",
+                                success_rate,
+                                self.config.min_success_rate,
+                                self.config.affinity.fallback_min_success_rate
+                            ),
+                        )
+                    } else {
+                        push_reason_code(
+                            &mut reason_codes,
+                            "health.below_fallback_min_success_rate",
+                        );
+                        (
+                            WorkerSelectionDiagnosticDecision::Deny,
+                            format!(
+                                "success_rate {:.2} < fallback {:.2}",
+                                success_rate, self.config.affinity.fallback_min_success_rate
+                            ),
+                        )
+                    }
+                } else if let Some(reason) = soft_reason {
+                    (WorkerSelectionDiagnosticDecision::FallbackCandidate, reason)
+                } else {
+                    (
+                        WorkerSelectionDiagnosticDecision::Allow,
+                        "eligible".to_string(),
+                    )
+                }
+            };
 
             diagnostics.push(WorkerSelectionDiagnostic {
                 worker_id,
@@ -2127,17 +2453,16 @@ impl WorkerSelector {
             .await
     }
 
-    /// One-shot stale-inventory recovery for the rustup-component gate
-    /// (issue #63(b)): when component filtering is about to exclude EVERY
-    /// candidate, live-probe the excluded workers' capabilities once
-    /// (`rch-wkr capabilities`, the same probe the periodic health loop
-    /// runs), store the fresh snapshots, and — if any worker now has the
-    /// component — re-run admission once. Returns whether a re-run is
-    /// warranted.
-    async fn refresh_component_capabilities(
+    /// Refresh stale disk capacity or missing rustup-component inventory once
+    /// through the same generation-fenced live probe as the health loop.
+    /// Component recovery additionally requires the requested component;
+    /// disk recovery always reruns the original accounting/freshness guard.
+    /// A successful probe warrants a complete admission rerun, never admission
+    /// by itself. Callers share one refresh allowance per eligibility round.
+    async fn refresh_capabilities_for_admission(
         &self,
-        request: &SelectionRequest,
-        component_excluded: &[Arc<WorkerState>],
+        component_request: Option<&SelectionRequest>,
+        excluded: &[Arc<WorkerState>],
     ) -> bool {
         // Probe only over the daemon's shared SSH pool (production always sets
         // one; see main.rs `set_ssh_pool`). A pool-less selector — unit tests,
@@ -2146,14 +2471,14 @@ impl WorkerSelector {
         if self.ssh_pool.is_none() {
             return false;
         }
-        let mut handles = Vec::with_capacity(component_excluded.len());
-        for worker in component_excluded {
+        let mut handles = Vec::with_capacity(excluded.len());
+        for worker in excluded {
             let worker = Arc::clone(worker);
             let ssh_pool = self.ssh_pool.clone();
             handles.push(tokio::spawn(async move {
                 let capabilities = crate::health::probe_worker_capabilities(
                     &worker,
-                    TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT,
+                    scale_duration(TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT),
                     ssh_pool.as_ref(),
                 )
                 .await?;
@@ -2161,17 +2486,25 @@ impl WorkerSelector {
             }));
         }
 
+        let requirements = component_request.map(|request| self.execution_requirements(request));
         let mut any_recovered = false;
         for handle in handles {
             let Ok(Some((worker, capabilities))) = handle.await else {
                 continue;
             };
-            if rustup_component_capability_mismatch(request, &capabilities).is_none() {
+            if requirements
+                .as_ref()
+                .is_none_or(|requirements| requirements.component_mismatch(&capabilities).is_none())
+            {
                 let worker_id = worker.config.read().await.id.clone();
                 info!(
-                    "Worker {} capability inventory was stale: live probe shows the required \
-                     rustup component installed; re-running admission (issue #63)",
-                    worker_id
+                    "Worker {} capabilities refreshed after {}; re-running full admission",
+                    worker_id,
+                    if component_request.is_some() {
+                        "missing rustup component"
+                    } else {
+                        "stale build disk capacity"
+                    }
                 );
                 any_recovered = true;
             }
@@ -2184,8 +2517,14 @@ impl WorkerSelector {
         pool: &WorkerPool,
         request: &SelectionRequest,
         excluded_worker_ids: &HashSet<String>,
-        allow_component_refresh: bool,
+        allow_capability_refresh: bool,
     ) -> Result<Vec<(Arc<WorkerState>, CircuitState)>, SelectionReason> {
+        // A capability refresh reruns eligibility; discard the earlier pass's
+        // evidence before considering changed topology, health or capacity.
+        self.queue_candidates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         // Clear per-round admission verdict cache (bd-vvmd.4.4).
         if let Some(ref gate) = self.admission_gate {
             gate.begin_round().await;
@@ -2247,10 +2586,12 @@ impl WorkerSelector {
         let mut filtered_by_health = 0usize;
         let mut filtered_by_hard_preflight = 0usize;
         let mut filtered_by_disk_headroom = 0usize;
+        let mut filtered_by_disk_contention = 0usize;
         let mut filtered_by_component = 0usize;
         // Workers excluded ONLY by the rustup-component gate, kept for the
         // one-shot stale-inventory capability refresh (issue #63(b)).
         let mut component_excluded: Vec<Arc<WorkerState>> = Vec::new();
+        let mut stale_disk_excluded: Vec<Arc<WorkerState>> = Vec::new();
         let mut filtered_by_convergence = 0usize;
         let mut filtered_by_pressure = 0usize;
         let mut filtered_by_os_gate = 0usize;
@@ -2260,12 +2601,17 @@ impl WorkerSelector {
         let mut any_has_runtime = false;
 
         let required_os = required_os_for_request(request);
+        let requirements = self.execution_requirements(request);
 
         for worker in workers {
             let circuit_state = worker.circuit_state().await.unwrap_or(CircuitState::Closed);
-            let (worker_id, declared_os) = {
+            let (worker_id, declared_os, topology) = {
                 let config = worker.config.read().await;
-                (config.id.clone(), rch_common::declared_os(&config.tags))
+                (
+                    config.id.clone(),
+                    rch_common::declared_os(&config.tags),
+                    self.source_topology_for_worker(request, &config),
+                )
             };
 
             // An explicit worker request is an allow-set, not a scoring hint.
@@ -2276,6 +2622,19 @@ impl WorkerSelector {
                 continue;
             }
             matched_preferred_worker = true;
+
+            let Ok(topology) = topology else {
+                filtered_by_hard_preflight += 1;
+                continue;
+            };
+            if self
+                .source_topology_mismatch(&worker, &topology)
+                .await
+                .is_some()
+            {
+                filtered_by_hard_preflight += 1;
+                continue;
+            }
 
             // Applied after the allow-set check so `matched_preferred_worker`
             // keeps meaning "the requested worker exists" — an OS-incompatible
@@ -2301,17 +2660,9 @@ impl WorkerSelector {
             }
 
             // Filter by required runtime
-            let has_required_runtime = match &request.required_runtime {
-                RequiredRuntime::None => true,
-                RequiredRuntime::Rust => {
-                    worker.has_rust().await || self.native_environment_requires_probe(request)
-                }
-                RequiredRuntime::Bun => worker.has_bun().await,
-                RequiredRuntime::Node => worker.has_node().await,
-                RequiredRuntime::Nix => worker.has_nix().await,
-                RequiredRuntime::Go => worker.has_go().await,
-                RequiredRuntime::Zig => worker.has_zig().await,
-            };
+            let has_required_runtime = worker.has_runtime(requirements.required_runtime()).await
+                || (requirements.required_runtime() == RequiredRuntime::Rust
+                    && self.native_environment_requires_probe(request));
 
             if excluded_worker_ids.contains(worker_id.as_str()) {
                 debug!(
@@ -2331,26 +2682,36 @@ impl WorkerSelector {
 
             any_has_runtime = true;
 
-            // An explicit disk budget is a hard resource constraint, including
-            // for undersized CPU candidates and every health fail-open list.
-            if let Some(failure) = self
-                .disk_headroom_failure(&worker, worker_id.as_str(), request)
-                .await
-            {
-                debug!("Worker {} excluded: {}", worker_id, failure);
-                filtered_by_disk_headroom += 1;
-                filtered_by_hard_preflight += 1;
-                continue;
+            // Never select a worker whose build budget is unavailable. A
+            // fresh, individually feasible request can wait for competing
+            // owners, but it must clear all remaining hard gates first.
+            let disk_availability = self
+                .disk_headroom_availability(&worker, worker_id.as_str(), request)
+                .await;
+            let disk_waiting = disk_availability.can_wait(self.queued_disk_wait);
+            if let Some(failure) = disk_availability.rejection() {
+                if failure == DiskHeadroomRejection::Stale {
+                    // Waiting across a completion fence must also drive the
+                    // bounded refresh below. Otherwise only newcomers probe,
+                    // while an existing waiter can starve on the same sample.
+                    stale_disk_excluded.push(Arc::clone(&worker));
+                }
+                if !disk_waiting {
+                    debug!("Worker {} excluded: {}", worker_id, failure);
+                    filtered_by_disk_headroom += 1;
+                    filtered_by_hard_preflight += 1;
+                    continue;
+                }
             }
 
             let capabilities = worker.capabilities().await;
-            if let Some(reason) = required_tool_capability_mismatch(request, &capabilities) {
+            if let Some(reason) = requirements.tool_mismatch(&capabilities) {
                 debug!("Worker {} excluded: {}", worker_id, reason);
                 metrics::inc_reliability_error("selection", "required_tool_missing");
                 filtered_by_hard_preflight += 1;
                 continue;
             }
-            if let Some(reason) = rustup_component_capability_mismatch(request, &capabilities) {
+            if let Some(reason) = requirements.component_mismatch(&capabilities) {
                 debug!("Worker {} excluded: {}", worker_id, reason);
                 metrics::inc_reliability_error("selection", "toolchain_component_missing");
                 filtered_by_hard_preflight += 1;
@@ -2358,21 +2719,8 @@ impl WorkerSelector {
                 component_excluded.push(Arc::clone(&worker));
                 continue;
             }
-            // The health inventory describes the worker's ordinary PATH. A
-            // configured native PATH still must pass the exact-version probe;
-            // its compiler cannot be judged using a different environment.
-            if !self.native_environment_requires_probe(request)
-                && let Some(reason) =
-                    toolchain_capability_mismatch(request.toolchain.as_ref(), &capabilities)
-            {
-                debug!("Worker {} excluded: {}", worker_id, reason);
-                metrics::inc_reliability_error("selection", "toolchain_version_mismatch");
-                filtered_by_hard_preflight += 1;
-                continue;
-            }
-
             if let Some(reason) = self
-                .toolchain_preflight_failure(worker.as_ref(), request)
+                .toolchain_preflight_failure(worker.as_ref(), &requirements)
                 .await
             {
                 debug!(
@@ -2394,6 +2742,7 @@ impl WorkerSelector {
             // hard exclusion that must not reach even the fail-open lists. A
             // degraded candidate has to earn its place like any other.
             let mut undersized_but_free = false;
+            let mut waiting_for_slots = false;
             let total_slots = worker.effective_total_slots().await;
             let available_slots = worker.available_slots().await;
             // Preserve the disk-specific gate/audit reason when derating has
@@ -2415,7 +2764,7 @@ impl WorkerSelector {
                     continue;
                 }
             }
-            if available_slots < request.estimated_cores {
+            if !disk_waiting && available_slots < request.estimated_cores {
                 if total_slots < request.estimated_cores {
                     // `estimated_cores` is an ESTIMATE (see
                     // `estimate_cores_for_command`), not a hard requirement: it
@@ -2449,17 +2798,16 @@ impl WorkerSelector {
                         continue;
                     }
                 } else {
-                    filtered_by_slots += 1;
-                    debug!(
-                        "Worker {} excluded: insufficient free slots (available={}, total={}, requested={})",
-                        worker_id, available_slots, total_slots, request.estimated_cores
-                    );
-                    continue;
+                    // A busy worker is worth waiting for only if it can run
+                    // this request once its slots free. Check the remaining
+                    // hard gates before letting it suppress a usable smaller
+                    // worker or make an explicitly pinned request queue.
+                    waiting_for_slots = true;
                 }
             }
 
             // Filter by load-per-core threshold (bd-3eaa)
-            if let Some(false) = capabilities.is_topology_healthy() {
+            if let Some(false) = capabilities.is_topology_healthy_for(Some(&topology)) {
                 let reason = capabilities
                     .projects_root_issue
                     .clone()
@@ -2712,6 +3060,48 @@ impl WorkerSelector {
                 continue;
             }
 
+            if waiting_for_slots {
+                if passes_preflight
+                    && self.health_score(&worker).await >= self.config.min_success_rate
+                {
+                    self.queue_candidates
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(worker_id.as_str().to_owned());
+                }
+                filtered_by_slots += 1;
+                debug!(
+                    "Worker {} excluded: insufficient free slots (available={}, total={}, requested={})",
+                    worker_id, available_slots, total_slots, request.estimated_cores
+                );
+                continue;
+            }
+
+            if disk_waiting {
+                // Disk contention cannot bypass toolchain, pressure, topology
+                // or reliability checks, nor enter any fail-open candidate
+                // list. Structural slot insufficiency remains terminal for
+                // explicit pins, just as it is without a disk reservation.
+                if total_slots == 0
+                    || (total_slots < request.estimated_cores
+                        && (has_preferred || available_slots == 0))
+                {
+                    filtered_by_capacity += 1;
+                } else if !passes_preflight {
+                    filtered_by_disk_headroom += 1;
+                    filtered_by_hard_preflight += 1;
+                } else if self.health_score(&worker).await < self.config.min_success_rate {
+                    filtered_by_health += 1;
+                } else {
+                    filtered_by_disk_contention += 1;
+                    self.queue_candidates
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(worker_id.as_str().to_owned());
+                }
+                continue;
+            }
+
             // Skip workers failing preflight checks (but keep for fail-open)
             if !passes_preflight {
                 // Fail-open is for workers that CAN satisfy the request but look
@@ -2795,6 +3185,7 @@ impl WorkerSelector {
         // contributing filter.
         let filtered_by_anything_else = filtered_by_health
             + filtered_by_hard_preflight
+            + filtered_by_disk_contention
             + filtered_by_pressure
             + filtered_by_slots
             + filtered_by_capacity
@@ -2833,6 +3224,37 @@ impl WorkerSelector {
             )));
         }
 
+        let can_degrade_capacity = !has_preferred
+            && filtered_by_slots == 0
+            && filtered_by_disk_contention == 0
+            && !capacity_degraded.is_empty();
+
+        // A peer's busy slots or active project must not hide a free worker
+        // whose disk observation was invalidated by a completed build. Probe
+        // stale capacity ONCE before deciding the fleet must queue or refuse,
+        // but use already-admissible candidates without an extra round trip.
+        // Refreshes remain generation-fenced and every admission gate runs
+        // again; unknown/insufficient capacity never triggers a probe here.
+        if allow_capability_refresh
+            && !stale_disk_excluded.is_empty()
+            && eligible.is_empty()
+            && preferred.is_empty()
+            && eligible_without_health.is_empty()
+            && preferred_without_health.is_empty()
+            && !can_degrade_capacity
+            && self
+                .refresh_capabilities_for_admission(None, &stale_disk_excluded)
+                .await
+        {
+            return Box::pin(self.get_eligible_workers_with_refresh(
+                pool,
+                request,
+                excluded_worker_ids,
+                false,
+            ))
+            .await;
+        }
+
         // Explicit requests are already enforced as an allow-set above. Keep
         // the separate vectors so requested workers retain the existing
         // below-health-threshold fallback behavior.
@@ -2842,7 +3264,11 @@ impl WorkerSelector {
         if has_preferred && !preferred_without_health.is_empty() {
             return Ok(preferred_without_health);
         }
-        if has_preferred && (filtered_by_slots > 0 || filtered_by_active_project > 0) {
+        if has_preferred
+            && (filtered_by_slots > 0
+                || filtered_by_disk_contention > 0
+                || filtered_by_active_project > 0)
+        {
             // Returning an empty eligible set maps to AllWorkersBusy in
             // select_with_exclusions. That keeps RCH_QUEUE_WHEN_BUSY polling
             // the same requested allow-set instead of selecting an unrelated
@@ -2878,7 +3304,7 @@ impl WorkerSelector {
         // (the `!matched_preferred_worker` return above) or refused for a
         // cause no specific branch names (e.g. an open circuit).
         if !eligible.is_empty() {
-            return Ok(self.steer_by_learned_footprint(eligible, request).await);
+            return Ok(eligible);
         }
 
         // Degrade rather than fall local when the ONLY thing standing between
@@ -2901,13 +3327,11 @@ impl WorkerSelector {
         // candidates. A concurrent build on one worker must not prevent using
         // another safe, free worker (bd-d2jav). Check this before job-mode
         // queueing as well, since useful capacity is already available.
-        if !has_preferred
-            && filtered_by_slots == 0
+        if can_degrade_capacity
             && eligible.is_empty()
             && preferred.is_empty()
             && eligible_without_health.is_empty()
             && preferred_without_health.is_empty()
-            && !capacity_degraded.is_empty()
         {
             debug!(
                 "No available candidate can satisfy estimated_cores={}; degrading to {} worker(s) \
@@ -2947,16 +3371,16 @@ impl WorkerSelector {
         // Each queue poll re-runs full selection, so a busy worker that turns
         // critical or unhealthy while we wait is re-filtered, not trusted.
         if !has_preferred
-            && filtered_by_slots > 0
+            && (filtered_by_slots > 0 || filtered_by_disk_contention > 0)
             && eligible.is_empty()
             && preferred.is_empty()
             && eligible_without_health.is_empty()
             && preferred_without_health.is_empty()
         {
             debug!(
-                "No worker admissible now but {} capable worker(s) are busy; \
+                "No worker admissible now but {} worker(s) have slot contention and {} have disk contention; \
                  reporting the pool as busy so the request can queue",
-                filtered_by_slots
+                filtered_by_slots, filtered_by_disk_contention
             );
             return Ok(Vec::new());
         }
@@ -3005,10 +3429,10 @@ impl WorkerSelector {
                 // installed after the last periodic poll) otherwise
                 // fail-closes every worker and silently pushes an explicitly
                 // remote request into a local build.
-                if allow_component_refresh
+                if allow_capability_refresh
                     && !component_excluded.is_empty()
                     && self
-                        .refresh_component_capabilities(request, &component_excluded)
+                        .refresh_capabilities_for_admission(Some(request), &component_excluded)
                         .await
                 {
                     return Box::pin(self.get_eligible_workers_with_refresh(
@@ -3082,18 +3506,22 @@ impl WorkerSelector {
     async fn toolchain_preflight_failure(
         &self,
         worker: &WorkerState,
-        request: &SelectionRequest,
+        requirements: &ExecutionRequirements<'_>,
     ) -> Option<String> {
-        let toolchain = request.toolchain.as_ref()?;
-        let toolchain_name = toolchain.rustup_toolchain();
-        let cache_key = self.toolchain_preflight_key(&toolchain_name);
+        if let Some(reason) = requirements.preflight_requirement_error() {
+            return Some(reason.to_owned());
+        }
+        let toolchain_name = requirements.preflight_toolchain()?;
+        let cache_key = requirements.preflight_cache_key()?;
 
-        toolchain_preflight_with(worker, &cache_key, |endpoint| {
+        coalesced_toolchain_preflight_with(worker, cache_key, |endpoint, deadline| {
             probe_worker_toolchain(
                 endpoint,
-                &toolchain_name,
+                toolchain_name,
+                requirements.preflight_targets(),
                 &self.remote_environment,
                 self.ssh_pool.as_ref(),
+                deadline,
             )
         })
         .await
@@ -3511,9 +3939,13 @@ pub async fn select_worker(
     weights: &SelectionWeights,
 ) -> Option<Arc<WorkerState>> {
     let config = CircuitBreakerConfig::default();
-    select_worker_with_config(pool, request, weights, &config)
-        .await
-        .worker
+    let result = select_worker_with_config(pool, request, weights, &config).await;
+    // This legacy API has no reservation handoff: returning the worker starts
+    // its operation. Modern callers retain the permit through durable admission.
+    if let Some(permit) = result.circuit_permit {
+        permit.commit();
+    }
+    result.worker
 }
 
 /// The host OS a request's command demands of a worker, if any.
@@ -3568,6 +4000,7 @@ pub async fn select_worker_with_config(
                 worker: None,
                 reason: SelectionReason::NoWorkersConfigured,
                 diagnostics: None,
+                circuit_permit: None,
             };
         }
 
@@ -3597,6 +4030,7 @@ pub async fn select_worker_with_config(
                 worker: None,
                 reason: SelectionReason::AllCircuitsOpen,
                 diagnostics: None,
+                circuit_permit: None,
             };
         }
 
@@ -3605,6 +4039,7 @@ pub async fn select_worker_with_config(
                 worker: None,
                 reason: SelectionReason::AllWorkersUnreachable,
                 diagnostics: None,
+                circuit_permit: None,
             };
         }
 
@@ -3612,6 +4047,7 @@ pub async fn select_worker_with_config(
             worker: None,
             reason: SelectionReason::AllWorkersUnreachable,
             diagnostics: None,
+            circuit_permit: None,
         };
     }
 
@@ -3624,6 +4060,7 @@ pub async fn select_worker_with_config(
     let mut matched_preferred_worker = false;
 
     let required_os = required_os_for_request(request);
+    let requirements = ExecutionRequirements::new(request);
 
     // Filter workers by circuit state and slot availability
     let mut eligible: Vec<(Arc<WorkerState>, CircuitState)> = Vec::new();
@@ -3677,15 +4114,7 @@ pub async fn select_worker_with_config(
         }
 
         // Check required runtime capability
-        let has_required_runtime = match &request.required_runtime {
-            RequiredRuntime::None => true,
-            RequiredRuntime::Rust => worker.has_rust().await,
-            RequiredRuntime::Bun => worker.has_bun().await,
-            RequiredRuntime::Node => worker.has_node().await,
-            RequiredRuntime::Nix => worker.has_nix().await,
-            RequiredRuntime::Go => worker.has_go().await,
-            RequiredRuntime::Zig => worker.has_zig().await,
-        };
+        let has_required_runtime = worker.has_runtime(requirements.required_runtime()).await;
 
         if !has_required_runtime {
             debug!(
@@ -3698,11 +4127,11 @@ pub async fn select_worker_with_config(
         any_has_runtime = true;
 
         let capabilities = worker.capabilities().await;
-        if let Some(reason) = required_tool_capability_mismatch(request, &capabilities) {
+        if let Some(reason) = requirements.tool_mismatch(&capabilities) {
             debug!("Worker {} excluded: {}", worker_id, reason);
             continue;
         }
-        if let Some(reason) = rustup_component_capability_mismatch(request, &capabilities) {
+        if let Some(reason) = requirements.component_mismatch(&capabilities) {
             filtered_by_component += 1;
             debug!("Worker {} excluded: {}", worker_id, reason);
             continue;
@@ -3747,6 +4176,7 @@ pub async fn select_worker_with_config(
                 worker: None,
                 reason: SelectionReason::NoMatchingWorkers,
                 diagnostics: None,
+                circuit_permit: None,
             };
         }
 
@@ -3759,6 +4189,7 @@ pub async fn select_worker_with_config(
                     request.required_runtime
                 )),
                 diagnostics: None,
+                circuit_permit: None,
             };
         }
 
@@ -3767,6 +4198,7 @@ pub async fn select_worker_with_config(
                 worker: None,
                 reason: SelectionReason::AllCircuitsOpen,
                 diagnostics: None,
+                circuit_permit: None,
             };
         }
 
@@ -3777,6 +4209,7 @@ pub async fn select_worker_with_config(
                     "insufficient_total_slots={filtered_by_capacity}"
                 )),
                 diagnostics: None,
+                circuit_permit: None,
             };
         }
 
@@ -3787,6 +4220,7 @@ pub async fn select_worker_with_config(
                     "missing_toolchain_component={filtered_by_component}"
                 )),
                 diagnostics: None,
+                circuit_permit: None,
             };
         }
 
@@ -3795,6 +4229,7 @@ pub async fn select_worker_with_config(
                 worker: None,
                 reason: SelectionReason::AllWorkersBusy,
                 diagnostics: None,
+                circuit_permit: None,
             };
         }
 
@@ -3802,6 +4237,7 @@ pub async fn select_worker_with_config(
             worker: None,
             reason: SelectionReason::AllWorkersBusy,
             diagnostics: None,
+            circuit_permit: None,
         };
     }
 
@@ -3829,37 +4265,34 @@ pub async fn select_worker_with_config(
     // Select worker with highest score
     scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(Ordering::Equal));
 
-    // Defensive check: scored should never be empty since candidates was non-empty
-    // and every candidate was pushed to scored. But handle gracefully just in case.
-    let Some((selected_worker, circuit_state, score)) = scored.into_iter().next() else {
-        warn!("Bug: scored list empty despite non-empty candidates - this should not happen");
-        return SelectionResult {
-            worker: None,
-            reason: SelectionReason::AllWorkersBusy,
-            diagnostics: None,
+    // Eligibility is a snapshot. Reserve the probe atomically and keep trying
+    // independent candidates when another request claimed the preferred one.
+    for (selected_worker, circuit_state, score) in scored {
+        let Some(circuit_permit) = selected_worker
+            .reserve_circuit_selection(circuit_config)
+            .await
+        else {
+            continue;
         };
-    };
-
-    // If selecting a half-open worker, start the probe
-    if circuit_state == CircuitState::HalfOpen {
-        selected_worker.start_probe(circuit_config).await;
         debug!(
-            "Worker {} selected (half-open probe started), score={:.3}",
+            "Worker {} selected, circuit={:?}, score={:.3}",
             selected_worker.config.read().await.id,
+            circuit_state,
             score
         );
-    } else {
-        debug!(
-            "Worker {} selected, score={:.3}",
-            selected_worker.config.read().await.id,
-            score
-        );
+        return SelectionResult {
+            worker: Some(selected_worker),
+            reason: SelectionReason::Success,
+            diagnostics: None,
+            circuit_permit: Some(circuit_permit),
+        };
     }
 
     SelectionResult {
-        worker: Some(selected_worker),
-        reason: SelectionReason::Success,
+        worker: None,
+        reason: SelectionReason::AllWorkersBusy,
         diagnostics: None,
+        circuit_permit: None,
     }
 }
 
@@ -3943,6 +4376,7 @@ fn selection_reason_label(reason: &SelectionReason) -> &'static str {
         SelectionReason::AllWorkersBusy => "all_workers_busy",
         SelectionReason::NoWorkersPassedHealth => "no_workers_passed_health",
         SelectionReason::AllWorkersFailedPreflight => "all_workers_failed_preflight",
+        SelectionReason::SourceTopologyIncompatible => "source_topology_incompatible",
         SelectionReason::AllWorkersFailedConvergence => "all_workers_failed_convergence",
         SelectionReason::NoAdmissibleWorkers(_) => "no_admissible_workers",
         SelectionReason::NoMatchingWorkers => "no_matching_workers",
@@ -4163,289 +4597,236 @@ fn record_selection_metrics(reason: &SelectionReason, duration: Duration) {
     }
 }
 
-fn toolchain_capability_mismatch(
-    toolchain: Option<&ToolchainInfo>,
-    capabilities: &WorkerCapabilities,
-) -> Option<String> {
-    let toolchain = toolchain?;
-    if toolchain.date.is_some()
-        || toolchain.full_version.trim().is_empty()
-        || toolchain.full_version.trim().eq(toolchain.channel.as_str())
-    {
-        return None;
-    }
-
-    let worker_raw = capabilities.rustc_version.as_deref()?;
-    let channel = toolchain.channel.trim();
-    if is_floating_rust_channel(channel) {
-        return (!worker_rustc_matches_channel(worker_raw, channel)).then(|| {
-            format!(
-                "rustc_channel_mismatch:local={channel}:worker={}",
-                rustc_version_key(worker_raw).unwrap_or_else(|| worker_raw.to_string())
-            )
-        });
-    }
-
-    let local = rustc_version_key(&toolchain.full_version)?;
-    let worker = rustc_version_key(worker_raw)?;
-    (local != worker).then(|| format!("rustc_version_mismatch:local={local}:worker={worker}"))
-}
-
-fn required_rustup_component(request: &SelectionRequest) -> Option<&'static str> {
-    let command = request.command.as_deref()?;
-    let classification = classify_command(command);
-    if matches!(classification.kind, Some(CompilationKind::CargoClippy)) {
-        return Some("clippy");
-    }
-
-    // Ordinary `cargo fmt` stays local. The one remotely admitted form is the
-    // exact clean-overlay `cargo fmt --check` lane, whose project identity is
-    // deliberately tagged by the hook. Keep this guard so prose or an unrelated
-    // command containing the words `cargo fmt` cannot create a capability gate.
-    if request.project.contains("::clean-overlay::") && direct_cargo_fmt_check(command) {
-        return Some("rustfmt");
-    }
-    None
-}
-
-fn direct_cargo_fmt_check(command: &str) -> bool {
-    let tokens = command
-        .split_whitespace()
-        .map(|token| token.trim_matches(['\'', '"']))
-        .collect::<Vec<_>>();
-    let Some(cargo_index) = tokens.iter().position(|token| {
-        *token == "cargo"
-            || token
-                .rsplit_once('/')
-                .is_some_and(|(_, name)| name == "cargo")
-    }) else {
-        return false;
-    };
-    let mut subcommand_index = cargo_index + 1;
-    if tokens
-        .get(subcommand_index)
-        .is_some_and(|token| token.starts_with('+'))
-    {
-        subcommand_index += 1;
-    }
-    tokens.get(subcommand_index) == Some(&"fmt")
-        && tokens[subcommand_index + 1..].contains(&"--check")
-}
-
-/// The rustup toolchain the command itself pins: an env-style
-/// `RUSTUP_TOOLCHAIN=<name>` assignment token (bare or behind `env`) or a
-/// `cargo +<name>` selector. Rustup gives the env assignment precedence over
-/// a project's rust-toolchain.toml, so for capability gating the command's
-/// own pin is authoritative when present (issue #63).
-fn toolchain_from_command_text(command: &str) -> Option<String> {
-    let mut prev_is_cargo = false;
-    for raw in command.split_whitespace() {
-        let token = raw.trim_matches(['\'', '"']);
-        if let Some(value) = token.strip_prefix("RUSTUP_TOOLCHAIN=") {
-            let value = value.trim_matches(['\'', '"']);
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-        if prev_is_cargo
-            && let Some(value) = token.strip_prefix('+')
-            && !value.is_empty()
-        {
-            return Some(value.to_string());
-        }
-        prev_is_cargo = token == "cargo"
-            || token
-                .rsplit_once('/')
-                .is_some_and(|(_, name)| name == "cargo");
-    }
-    None
-}
-
-/// The toolchain governing `request`'s component requirements: the command's
-/// own `RUSTUP_TOOLCHAIN=`/`+<tc>` pin first (rustup precedence), then the
-/// request-carried project toolchain. Issue #63: `rch exec --job` requests
-/// used to carry NO toolchain at all, and the previous fail-closed `<unknown>`
-/// branch excluded EVERY worker (`missing_toolchain_component=14`) although
-/// the pinned clippy was installed fleet-wide — followed by a silent local
-/// build.
-fn required_component_toolchain(request: &SelectionRequest) -> Option<String> {
-    request
-        .command
-        .as_deref()
-        .and_then(toolchain_from_command_text)
-        .or_else(|| {
-            request
-                .toolchain
-                .as_ref()
-                .map(ToolchainInfo::rustup_toolchain)
-        })
-}
-
-/// The first required named tool this worker has not VERIFIED, as a selection
-/// reason — or `None` when the request requires none (no requirement, no gate).
-///
-/// Mirrors [`rustup_component_capability_mismatch`] deliberately, including its
-/// position in every eligibility ladder: the decision must happen BEFORE a slot
-/// is reserved. A job admitted onto a worker that lacks its tool would hold a
-/// reservation only to fail on the worker, and job mode surfaces the remote
-/// status verbatim — so that failure would be indistinguishable from the job's
-/// own nonzero exit.
-///
-/// "Declared but the probe failed" and "no worker ever declared this name" are
-/// reported distinctly: the first is a broken worker, the second is usually a
-/// typo or a fleet that was never configured for the tool.
-fn required_tool_capability_mismatch(
-    request: &SelectionRequest,
-    capabilities: &WorkerCapabilities,
-) -> Option<String> {
-    request.required_tools.iter().find_map(|tool| {
-        if let Some(check) = rch_common::tool_requirement::check_exact_runtime(
-            tool,
-            capabilities.node_version.as_deref(),
-            capabilities.bun_version.as_deref(),
-        ) {
-            return check.err();
-        }
-        (!capabilities.tools_present.iter().any(|t| t == tool)).then(|| {
-            if capabilities.tools_absent.iter().any(|t| t == tool) {
-                format!("capability_missing:tool:{tool}:probe_failed")
-            } else {
-                format!("capability_missing:tool:{tool}:not_declared")
-            }
-        })
-    })
-}
-
 #[cfg(test)]
 mod exact_runtime_tests;
 
-fn rustup_component_capability_mismatch(
-    request: &SelectionRequest,
-    capabilities: &WorkerCapabilities,
-) -> Option<String> {
-    if request
-        .toolchain
-        .as_ref()
-        .is_some_and(|t| t.native_version().is_some())
-    {
-        // The native toolchain preflight verifies Cargo and clippy together.
-        // Never reinterpret an explicit command pin as a native installation.
-        if required_rustup_component(request) == Some("rustfmt") {
-            return Some("native_toolchain_rustfmt_not_verified".into());
-        }
-        return request
-            .command
-            .as_deref()
-            .and_then(toolchain_from_command_text)
-            .map(|pin| format!("native_toolchain_conflicts_with_command_pin:{pin}"));
-    }
-    let component = required_rustup_component(request)?;
-    let Some(toolchain) = required_component_toolchain(request) else {
-        return Some(format!(
-            "capability_missing:rustup_component:<unknown>:{component}"
-        ));
-    };
-    (!capabilities.has_rustup_component(&toolchain, component))
-        .then(|| format!("capability_missing:rustup_component:{toolchain}:{component}"))
+fn toolchain_preflight_deadline() -> Option<tokio::time::Instant> {
+    // Keep the connect and command allowances, plus a fixed local teardown
+    // allowance. The same elapsed budget covers admission, SSH and cache
+    // publication, so a stalled local lock cannot extend remote evidence.
+    let budget = scale_duration(
+        TOOLCHAIN_PREFLIGHT_CONNECT_TIMEOUT.saturating_add(TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT),
+    )
+    .saturating_add(Duration::from_secs(1))
+    .min(MAX_CONTROL_TIMEOUT);
+    tokio::time::Instant::now().checked_add(budget)
 }
 
-fn is_floating_rust_channel(channel: &str) -> bool {
-    matches!(channel, "stable" | "beta" | "nightly")
-}
-
-fn worker_rustc_matches_channel(worker_raw: &str, channel: &str) -> bool {
-    let Some(worker) = rustc_version_key(worker_raw) else {
-        return false;
-    };
-    match channel {
-        "nightly" => worker.contains("-nightly"),
-        "beta" => worker.contains("-beta"),
-        "stable" => !worker.contains("-nightly") && !worker.contains("-beta"),
-        _ => false,
-    }
-}
-
-fn rustc_version_key(value: &str) -> Option<String> {
-    let mut parts = value.split_whitespace();
-    let first = parts.next()?;
-    let version = if first.eq("rustc") {
-        parts.next()?
-    } else {
-        first
-    };
-    let version = version.trim();
-    (!version.is_empty()).then(|| version.to_string())
-}
-
-async fn toolchain_preflight_with<F, Fut>(
+async fn coalesced_toolchain_preflight_with<F, Fut>(
     worker: &WorkerState,
     toolchain_name: &str,
+    probe: F,
+) -> Option<String>
+where
+    F: FnOnce(rch_common::WorkerConfig, tokio::time::Instant) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let Some(deadline) = toolchain_preflight_deadline() else {
+        return Some("toolchain_preflight_timeout".to_string());
+    };
+    coalesced_toolchain_preflight_until(worker, toolchain_name, deadline, |endpoint| {
+        probe(endpoint, deadline)
+    })
+    .await
+}
+
+/// A cold cache is one shared observation, not one mutually superseding SSH
+/// probe per waiting build. Every caller retains its own original deadline;
+/// cancellation of the current owner wakes a successor without detached work.
+async fn coalesced_toolchain_preflight_until<F, Fut>(
+    worker: &WorkerState,
+    toolchain_name: &str,
+    deadline: tokio::time::Instant,
     probe: F,
 ) -> Option<String>
 where
     F: FnOnce(rch_common::WorkerConfig) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    let endpoint = worker.endpoint_snapshot().await;
-    {
+    if tokio::time::Instant::now() >= deadline {
+        return Some("toolchain_preflight_timeout".to_string());
+    }
+    let result = tokio::time::timeout_at(deadline, async {
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Some("toolchain_preflight_timeout".to_string());
+            }
+            match worker.claim_toolchain_preflight(toolchain_name).await {
+                ToolchainPreflightAdmission::Waiting(mut changed) => {
+                    let running = *changed.borrow();
+                    if running {
+                        let _ = changed.changed().await;
+                    }
+                    // A wakeup is not a successful verdict. Claim again and
+                    // check the original endpoint/lifecycle-bound cache before
+                    // deciding whether another concrete probe is necessary.
+                }
+                ToolchainPreflightAdmission::Owner(mut owner) => {
+                    return owner
+                        .run(toolchain_preflight_until(
+                            worker,
+                            toolchain_name,
+                            deadline,
+                            probe,
+                        ))
+                        .await
+                        .unwrap_or_else(|| Some("toolchain_preflight_superseded".to_string()));
+                }
+            }
+        }
+    })
+    .await;
+    match result {
+        Ok(result) if tokio::time::Instant::now() < deadline => result,
+        _ => Some("toolchain_preflight_timeout".to_string()),
+    }
+}
+
+/// Exercise publication fencing independently of production coalescing.
+#[cfg(test)]
+async fn toolchain_preflight_with<F, Fut>(
+    worker: &WorkerState,
+    toolchain_name: &str,
+    probe: F,
+) -> Option<String>
+where
+    F: FnOnce(rch_common::WorkerConfig, tokio::time::Instant) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let Some(deadline) = toolchain_preflight_deadline() else {
+        return Some("toolchain_preflight_timeout".to_string());
+    };
+    toolchain_preflight_until(worker, toolchain_name, deadline, |endpoint| {
+        probe(endpoint, deadline)
+    })
+    .await
+}
+
+async fn toolchain_preflight_until<F, Fut>(
+    worker: &WorkerState,
+    toolchain_name: &str,
+    deadline: tokio::time::Instant,
+    probe: F,
+) -> Option<String>
+where
+    F: FnOnce(rch_common::WorkerConfig) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if tokio::time::Instant::now() >= deadline {
+        return Some("toolchain_preflight_timeout".to_string());
+    }
+    let result = tokio::time::timeout_at(deadline, async {
+        let endpoint = worker.endpoint_snapshot().await;
+        let Some(mut admission) = worker.background_probe().await else {
+            return Some("toolchain_preflight_lifecycle_changed".to_string());
+        };
+        let attempt = {
+            let Some(_endpoint_guard) = worker.lock_current_endpoint(&endpoint).await else {
+                return Some("toolchain_preflight_endpoint_changed".to_string());
+            };
+            let Some(_publication) = worker.lock_network_publication(&admission).await else {
+                return Some("toolchain_preflight_lifecycle_changed".to_string());
+            };
+            if let Some(cached) = worker.toolchain_preflight_status(toolchain_name).await
+                && cached.is_reusable(TOOLCHAIN_PREFLIGHT_TTL, TOOLCHAIN_PREFLIGHT_TRANSIENT_TTL)
+            {
+                return (!cached.usable).then(|| {
+                    cached
+                        .reason
+                        .unwrap_or_else(|| "cached_toolchain_unusable".to_string())
+                });
+            }
+            worker.begin_toolchain_preflight(toolchain_name).await
+        };
+
+        // Keep toolchain probes concurrent and reloadable: the configuration guard
+        // covers only cache access/publication, never connect or remote execution.
+        if tokio::time::Instant::now() >= deadline {
+            return Some("toolchain_preflight_timeout".to_string());
+        }
+        let result = admission.run(probe(endpoint.config.clone())).await;
         let Some(_endpoint_guard) = worker.lock_current_endpoint(&endpoint).await else {
+            // A late success cannot authorize the replacement, and a late failure
+            // cannot poison its cache. A later selection obtains fresh evidence.
             return Some("toolchain_preflight_endpoint_changed".to_string());
         };
-        if let Some(cached) = worker.toolchain_preflight_status(toolchain_name).await
-            && cached.is_reusable(TOOLCHAIN_PREFLIGHT_TTL, TOOLCHAIN_PREFLIGHT_TRANSIENT_TTL)
+        let Some(_publication) = worker.lock_network_publication(&admission).await else {
+            return Some("toolchain_preflight_lifecycle_changed".to_string());
+        };
+        let Some(result) = result else {
+            return Some("toolchain_preflight_lifecycle_changed".to_string());
+        };
+        let reason = result.err();
+        if !worker
+            .record_toolchain_preflight_before(
+                &attempt,
+                reason.is_none(),
+                reason.clone(),
+                &admission,
+                deadline,
+            )
+            .await
         {
-            return (!cached.usable).then(|| {
-                cached
-                    .reason
-                    .unwrap_or_else(|| "cached_toolchain_unusable".to_string())
-            });
+            if !admission.is_current() {
+                return Some("toolchain_preflight_lifecycle_changed".to_string());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Some("toolchain_preflight_timeout".to_string());
+            }
+            // Another attempt or inventory refresh revoked this ticket. Its
+            // result proves nothing, but a newer completed verdict can serve
+            // this request too. Retain the endpoint/network guards while
+            // checking it; reservation revalidates again before spending slots.
+            if let Some(cached) = worker.toolchain_preflight_status(toolchain_name).await
+                && cached.is_reusable(TOOLCHAIN_PREFLIGHT_TTL, TOOLCHAIN_PREFLIGHT_TRANSIENT_TTL)
+            {
+                return (!cached.usable).then(|| {
+                    cached
+                        .reason
+                        .unwrap_or_else(|| "cached_toolchain_unusable".to_string())
+                });
+            }
+            return Some("toolchain_preflight_superseded".to_string());
         }
-    }
-
-    // Keep toolchain probes concurrent and reloadable: the configuration guard
-    // covers only cache access/publication, never connect or remote execution.
-    let result = probe(endpoint.config.clone()).await;
-    let Some(_endpoint_guard) = worker.lock_current_endpoint(&endpoint).await else {
-        // A late success cannot authorize the replacement, and a late failure
-        // cannot poison its cache. A later selection obtains fresh evidence.
-        return Some("toolchain_preflight_endpoint_changed".to_string());
-    };
-    match result {
-        Ok(()) => {
-            worker
-                .record_toolchain_preflight(toolchain_name.to_string(), true, None)
-                .await;
-            None
-        }
-        Err(reason) => {
+        if let Some(reason) = &reason {
             warn!(
                 worker = %endpoint.config.id,
                 toolchain = %toolchain_name,
                 reason = %reason,
                 "Worker toolchain preflight failed"
             );
-            worker
-                .record_toolchain_preflight(toolchain_name.to_string(), false, Some(reason.clone()))
-                .await;
-            Some(reason)
         }
+        reason
+    })
+    .await;
+    // Tokio polls the inner future before its timer. A ready result may still
+    // be late after scheduler starvation; it cannot authorize this selection.
+    match result {
+        Ok(result) if tokio::time::Instant::now() < deadline => result,
+        _ => Some("toolchain_preflight_timeout".to_string()),
     }
 }
 
 async fn probe_worker_toolchain(
     worker_config: rch_common::WorkerConfig,
     toolchain_name: &str,
+    targets: &[RustTargetRequirement],
     remote_environment: &BTreeMap<String, String>,
     ssh_pool: Option<&Arc<rch_common::SshPool>>,
+    deadline: tokio::time::Instant,
 ) -> Result<(), String> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err("toolchain_preflight_timeout".to_string());
+    }
+    let command_timeout = scale_duration(TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT);
     let ssh_options = SshOptions {
-        connect_timeout: TOOLCHAIN_PREFLIGHT_CONNECT_TIMEOUT,
-        command_timeout: TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT,
+        connect_timeout: scale_duration(TOOLCHAIN_PREFLIGHT_CONNECT_TIMEOUT),
+        command_timeout,
         control_master: false,
         ..Default::default()
     };
 
-    let command = toolchain_preflight_command(toolchain_name, remote_environment)?;
+    let command = toolchain_preflight_command(toolchain_name, targets, remote_environment)?;
 
     // Match the health monitor's transport choice while executing the same
     // preflight command and retaining its failure classifications.
@@ -4461,54 +4842,154 @@ async fn probe_worker_toolchain(
     } else if let Some(pool) = ssh_pool {
         // Run over the warm shared ControlMaster (no per-probe master
         // spawn/leak). The pool distinguishes connect failures internally.
-        pool.run_with_timeout(
-            &worker_config,
-            &command,
-            TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT,
-        )
-        .await
-        .map_err(|err| format!("toolchain_preflight_connect_failed:{err}"))
+        pool.run_with_timeout_until(&worker_config, &command, command_timeout, deadline)
+            .await
+            .map_err(|err| format!("toolchain_preflight_connect_failed:{err}"))
     } else {
         let mut client = SshClient::new(worker_config, ssh_options);
+        if tokio::time::Instant::now() >= deadline {
+            return Err("toolchain_preflight_timeout".to_string());
+        }
         client
-            .connect()
+            .connect_until(deadline)
             .await
             .map_err(|err| format!("toolchain_preflight_connect_failed:{err}"))?;
-        let result = client.execute(&command).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Err("toolchain_preflight_timeout".to_string());
+        }
+        let result = client
+            .execute_with_timeout_until(&command, command_timeout, deadline)
+            .await;
         let _ = client.disconnect().await;
         result.map_err(|err| format!("toolchain_preflight_command_error:{err}"))
     };
 
-    match result {
-        Ok(output) if output.success() => Ok(()),
-        Ok(output) => Err(format!(
-            "toolchain_preflight_command_failed:{}:{}",
-            output.exit_code,
-            short_preflight_error(&output.stderr)
-        )),
-        Err(reason) => Err(reason),
+    result.and_then(toolchain_preflight_command_result)
+}
+
+fn toolchain_preflight_command_result(output: rch_common::CommandResult) -> Result<(), String> {
+    if output.success() {
+        return Ok(());
     }
+    // SSH reports transport loss as a completed command with status 255, not
+    // necessarily an I/O error. A killed probe likewise cannot establish that
+    // an installed toolchain is broken. Keep these refusals transient instead
+    // of excluding the worker for the ten-minute missing-toolchain TTL.
+    let reason = match output.exit_code {
+        255 => "toolchain_preflight_transport_failed",
+        1..=123 | 126..=127 => "toolchain_preflight_command_failed",
+        // Include timeout/wrapper failures (124/125), shell signal statuses,
+        // and missing/invalid exit statuses. Every case still fails admission.
+        _ => "toolchain_preflight_inconclusive",
+    };
+    Err(format!(
+        "{reason}:{}:{}",
+        output.exit_code,
+        short_preflight_error(&output.stderr)
+    ))
+}
+
+/// Test both Cargo entry points in the managed environment used by real jobs.
+/// A healthy rustc alone cannot establish that a dual-role worker's shims will
+/// permit Cargo. Keep the requested toolchain active for the PATH shim too.
+fn worker_toolchain_probe_command(toolchain_name: &str) -> String {
+    let managed_environment = rch_common::exec_policy::managed_cargo_shell_exports();
+    if let Some(version) = toolchain_name.strip_prefix("native:") {
+        return format!(
+            "{managed_environment}{}",
+            ToolchainInfo::native_preflight(version)
+        );
+    }
+    let escaped_toolchain = shell_escape::escape(std::borrow::Cow::from(toolchain_name));
+    format!(
+        "{managed_environment}export RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN={escaped_toolchain}; \
+rustup run {escaped_toolchain} rustc --version >/dev/null && \
+cargo --version >/dev/null && \
+rustup run {escaped_toolchain} cargo --version >/dev/null"
+    )
+}
+
+/// A target-specific proof is one read-only transaction across all command
+/// owners. A successful compiler-only probe cannot stand in for this check.
+/// Linked custom toolchains lack rustup component manifests; if inventory is
+/// unavailable, require the selected compiler's actual target core library.
+fn worker_toolchain_and_targets_probe_command(
+    toolchain_name: &str,
+    requirements: &[RustTargetRequirement],
+) -> String {
+    if requirements.is_empty() {
+        return worker_toolchain_probe_command(toolchain_name);
+    }
+    let mut command = String::new();
+    for requirement in requirements {
+        command.push_str(&format!(
+            "({}) || exit $?;\n",
+            worker_toolchain_probe_command(&requirement.toolchain)
+        ));
+        if requirement.targets.is_empty() {
+            continue;
+        }
+        let toolchain = shell_escape::escape(std::borrow::Cow::from(&requirement.toolchain));
+        let rustc = if requirement.toolchain.starts_with("native:") {
+            command.push_str("rch_target_inventory=0\n");
+            "rustc".to_string()
+        } else {
+            command.push_str(&format!(
+            "if rch_installed_targets=$(RUSTUP_AUTO_INSTALL=0 rustup target list --installed --toolchain {toolchain}); then\n\
+  rch_target_inventory=1;\n\
+else\n\
+  rch_target_inventory=0;\n\
+fi\n"
+            ));
+            format!("RUSTUP_AUTO_INSTALL=0 rustup run {toolchain} rustc")
+        };
+        for target in &requirement.targets {
+            let reason = format!("missing_rustup_target:{}:{}", requirement.toolchain, target);
+            let reason = shell_escape::escape(std::borrow::Cow::from(reason));
+            let target = shell_escape::escape(std::borrow::Cow::from(target));
+            command.push_str(&format!(
+                "rch_required_target={target};\n\
+if [ \"$rch_target_inventory\" = 1 ]; then\n\
+case \"\n$rch_installed_targets\n\" in\n\
+  *\"\n$rch_required_target\n\"*) ;;\n\
+  *) printf '%s\\n' {reason} >&2; exit 3 ;;\n\
+esac\n\
+else\n\
+  rch_target_libdir=$({rustc} --print target-libdir --target {target}) || exit $?;\n\
+  rch_target_present=0;\n\
+  if [ -n \"$rch_target_libdir\" ]; then\n\
+    for rch_core in \"$rch_target_libdir\"/libcore-*.rlib; do\n\
+      if [ -f \"$rch_core\" ]; then rch_target_present=1; break; fi;\n\
+    done;\n\
+  fi;\n\
+  [ \"$rch_target_present\" = 1 ] || {{ printf '%s\\n' {reason} >&2; exit 3; }};\n\
+fi\n"
+            ));
+        }
+    }
+    command
 }
 
 fn toolchain_preflight_command(
     toolchain_name: &str,
+    targets: &[RustTargetRequirement],
     remote_environment: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     rch_common::execution_storage::validate_remote_environment(remote_environment)?;
-    let escaped_toolchain = shell_escape::escape(std::borrow::Cow::from(toolchain_name));
-    let command = if let Some(version) = toolchain_name.strip_prefix("native:") {
+    for name in std::iter::once(toolchain_name)
+        .chain(targets.iter().map(|target| target.toolchain.as_str()))
+    {
+        let Some(version) = name.strip_prefix("native:") else {
+            continue;
+        };
         if ToolchainInfo::native(version).is_none() {
             return Err("invalid_native_toolchain_version".into());
         }
         if remote_environment.contains_key("RUSTUP_TOOLCHAIN") {
             return Err("native_toolchain_refuses_rustup_pin".into());
         }
-        ToolchainInfo::native_preflight(version)
-    } else {
-        format!(
-            "rustup run {escaped_toolchain} rustc --version >/dev/null && rustup run {escaped_toolchain} cargo --version >/dev/null"
-        )
-    };
+    }
+    let command = worker_toolchain_and_targets_probe_command(toolchain_name, targets);
     if remote_environment.is_empty() {
         return Ok(command);
     }
@@ -4559,6 +5040,341 @@ mod tests {
     };
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
+
+    /// Execute the production preflight shell with inert tool executables.
+    /// The doubles record environment and routing; these are not live Cargo,
+    /// rustup or SSH checks. Real shim behavior is exercised in the CLI tests.
+    #[cfg(unix)]
+    fn run_toolchain_probe_fixture(
+        toolchain: &str,
+        fail: &str,
+    ) -> (std::process::Output, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("path bin");
+        let toolchain_bin = root.path().join("toolchain bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&toolchain_bin).unwrap();
+        let log = root.path().join("invocations");
+        for (path, name, failure) in [
+            (toolchain_bin.join("rustc"), "rustc", 16),
+            (bin.join("cargo"), "path-cargo", 17),
+            (toolchain_bin.join("cargo"), "toolchain-cargo", 18),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n\
+                     printf '%s\\0' '{name}' \"${{RCH_CARGO_WRAPPER_BYPASS-unset}}\" \
+\"${{RCH_CARGO_WRAPPER_ORIGIN-unset}}\" \"${{RUSTUP_TOOLCHAIN-unset}}\" \
+\"$*\" >> \"$RCH_TEST_PROBE_LOG\"\n\
+                     [ \"$RCH_CARGO_WRAPPER_BYPASS\" = 1 ] && \
+[ \"$RCH_CARGO_WRAPPER_ORIGIN\" = rch ] && \
+[ \"$RUSTUP_TOOLCHAIN\" = \"$RCH_TEST_TOOLCHAIN\" ] || exit 92\n\
+                     [ \"$#\" = 1 ] && [ \"$1\" = --version ] || exit 93\n\
+                     if [ \"$RCH_TEST_FAIL\" = '{name}' ]; then\n\
+                       printf 'fixture {name} failed\\n' >&2\n\
+                       exit {failure}\n\
+                     fi\n\
+                     printf '{name} fixture-version\\n'\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rustup = bin.join("rustup");
+        std::fs::write(
+            &rustup,
+            "#!/bin/sh\n\
+             [ \"$#\" = 4 ] && [ \"$1\" = run ] && \
+[ \"$2\" = \"$RCH_TEST_TOOLCHAIN\" ] && [ \"$4\" = --version ] || exit 94\n\
+             case \"$3\" in rustc|cargo) exec \"$RCH_TEST_TOOLCHAIN_BIN/$3\" \"$4\";; \
+*) exit 95;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &worker_toolchain_probe_command(toolchain)])
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", &bin)
+            .env("RCH_CARGO_WRAPPER_BYPASS", "0")
+            .env("RCH_CARGO_WRAPPER_ORIGIN", "caller")
+            .env("RCH_REQUIRE_REMOTE", "1")
+            .env("RUSTUP_TOOLCHAIN", "inherited-other-toolchain")
+            .env("RCH_TEST_TOOLCHAIN", toolchain)
+            .env("RCH_TEST_TOOLCHAIN_BIN", &toolchain_bin)
+            .env("RCH_TEST_PROBE_LOG", &log)
+            .env("RCH_TEST_FAIL", fail)
+            .output()
+            .unwrap();
+        let invocations = std::fs::read_to_string(&log)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
+        (output, invocations)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_toolchain_probe_checks_both_cargo_routes_with_managed_environment() {
+        // The last value also verifies that a toolchain name remains data
+        // through every shell invocation, including the environment export.
+        for toolchain in [
+            "stable",
+            "1.97.0",
+            "1.97.0-x86_64-unknown-linux-gnu",
+            "nightly-2026-08-31",
+            "nightly with spaces'$(printf INJECTED)",
+        ] {
+            let (output, invocations) = run_toolchain_probe_fixture(toolchain, "");
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                output.stdout.is_empty(),
+                "probe output must stay suppressed"
+            );
+            assert!(output.stderr.is_empty(), "{output:?}");
+            let expected: Vec<_> = ["rustc", "path-cargo", "toolchain-cargo"]
+                .into_iter()
+                .flat_map(|name| [name, "1", "rch", toolchain, "--version"])
+                .collect();
+            assert_eq!(invocations, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_toolchain_probe_fails_when_either_cargo_route_is_broken() {
+        for (fail, status, expected_calls) in [
+            ("path-cargo", 17, vec!["rustc", "path-cargo"]),
+            (
+                "toolchain-cargo",
+                18,
+                vec!["rustc", "path-cargo", "toolchain-cargo"],
+            ),
+        ] {
+            let (output, invocations) = run_toolchain_probe_fixture("nightly-fixture", fail);
+            assert_eq!(output.status.code(), Some(status), "{output:?}");
+            assert!(output.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                format!("fixture {fail} failed\n")
+            );
+            let expected: Vec<_> = expected_calls
+                .into_iter()
+                .flat_map(|name| [name, "1", "rch", "nightly-fixture", "--version"])
+                .collect();
+            assert_eq!(invocations, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_target_probe_fixture(
+        requirements: &[RustTargetRequirement],
+        inventories: &[(&str, &str)],
+        failing_inventory: &str,
+        core_libraries: &[(&str, &str)],
+    ) -> (std::process::Output, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("path bin");
+        let inventory = root.path().join("inventories");
+        let libraries = root.path().join("target libraries");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&inventory).unwrap();
+        for (toolchain, targets) in inventories {
+            std::fs::write(inventory.join(toolchain), targets).unwrap();
+        }
+        for (toolchain, target) in core_libraries {
+            let directory = libraries.join(toolchain).join(target);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("libcore-fixture.rlib"), b"fixture").unwrap();
+        }
+        let log = root.path().join("invocations");
+        let rustup = r#"#!/bin/sh
+[ "$RUSTUP_AUTO_INSTALL" = 0 ] || exit 91
+case "$1" in
+  run)
+    owner=$2
+    shift 2
+    printf '%s\0' run "$owner" "$@" >> "$RCH_TEST_PROBE_LOG"
+    case "$1:$2" in
+      rustc:--version|cargo:--version)
+        [ "$#" = 2 ] && [ "$RUSTUP_TOOLCHAIN" = "$owner" ] &&
+        [ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] && [ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ] || exit 92
+        ;;
+      rustc:--print)
+        [ "$#" = 5 ] && [ "$3" = target-libdir ] && [ "$4" = --target ] || exit 93
+        printf '%s/%s/%s\n' "$RCH_TEST_CORE" "$owner" "$5"
+        ;;
+      *) exit 94 ;;
+    esac
+    ;;
+  target)
+    [ "$#" = 5 ] && [ "$2" = list ] && [ "$3" = --installed ] && [ "$4" = --toolchain ] || exit 95
+    printf '%s\0' target "$5" >> "$RCH_TEST_PROBE_LOG"
+    if [ -f "$RCH_TEST_INVENTORY/$5" ]; then
+      while IFS= read -r target; do printf '%s\n' "$target"; done < "$RCH_TEST_INVENTORY/$5"
+    fi
+    [ "$5" != "$RCH_TEST_FAIL_INVENTORY" ] || exit 71
+    ;;
+  *) exit 96 ;;
+esac
+"#;
+        let cargo = r#"#!/bin/sh
+[ "$RUSTUP_AUTO_INSTALL" = 0 ] && [ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] &&
+[ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ] && [ "$#" = 1 ] && [ "$1" = --version ] || exit 97
+printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
+"#;
+        for (name, script) in [("rustup", rustup), ("cargo", cargo)] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                &worker_toolchain_and_targets_probe_command("unused-project-pin", requirements),
+            ])
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", &bin)
+            .env("RUSTUP_AUTO_INSTALL", "1")
+            .env("RUSTUP_TOOLCHAIN", "unrelated-default")
+            .env("RCH_TEST_PROBE_LOG", &log)
+            .env("RCH_TEST_INVENTORY", &inventory)
+            .env("RCH_TEST_CORE", &libraries)
+            .env("RCH_TEST_FAIL_INVENTORY", failing_inventory)
+            .output()
+            .unwrap();
+        let invocations = std::fs::read_to_string(log)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
+        (output, invocations)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_target_probe_checks_each_exact_owner_and_target() {
+        let requirements = [
+            RustTargetRequirement {
+                toolchain: "stable".into(),
+                targets: vec!["wasm32-wasip1".into()],
+            },
+            RustTargetRequirement {
+                toolchain: "nightly".into(),
+                targets: vec!["thumbv7em-none-eabi".into()],
+            },
+            RustTargetRequirement {
+                toolchain: "targetless-owner".into(),
+                targets: Vec::new(),
+            },
+        ];
+        let (output, calls) = run_target_probe_fixture(
+            &requirements,
+            &[
+                ("stable", "wasm32-wasip1\n"),
+                ("nightly", "thumbv7em-none-eabi\n"),
+            ],
+            "",
+            &[],
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        for owner in ["stable", "nightly", "targetless-owner"] {
+            assert!(calls.windows(2).any(|call| call == ["run", owner]));
+            assert!(calls.windows(2).any(|call| call == ["path-cargo", owner]));
+        }
+        assert!(
+            !calls
+                .windows(2)
+                .any(|call| call == ["target", "targetless-owner"])
+        );
+        let (output, _) = run_target_probe_fixture(
+            &requirements,
+            &[
+                ("stable", "thumbv7em-none-eabi\n"),
+                ("nightly", "wasm32-wasip1\n"),
+            ],
+            "",
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("missing_rustup_target:stable:wasm32-wasip1")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_target_probe_requires_complete_successful_inventory() {
+        let requirements = [RustTargetRequirement {
+            toolchain: "nightly".into(),
+            targets: vec!["wasm32-wasip1".into(), "thumbv7em-none-eabi".into()],
+        }];
+        for inventory in [
+            "wasm32-wasip1-extra\nthumbv7em-none-eabi\n",
+            "wasm32-wasip1\n",
+            "",
+        ] {
+            let (output, _) =
+                run_target_probe_fixture(&requirements, &[("nightly", inventory)], "", &[]);
+            assert_eq!(output.status.code(), Some(3), "{inventory:?}: {output:?}");
+        }
+        let (output, _) = run_target_probe_fixture(
+            &requirements,
+            &[("nightly", "wasm32-wasip1\nthumbv7em-none-eabi\n")],
+            "nightly",
+            &[],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "failed inventory stdout must not authorize: {output:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_target_probe_supports_linked_toolchains_with_physical_std_libraries() {
+        let owner = "custom'$(false)";
+        let requirements = [RustTargetRequirement {
+            toolchain: owner.into(),
+            targets: vec!["wasm32-wasip1".into()],
+        }];
+        let (output, _) =
+            run_target_probe_fixture(&requirements, &[], owner, &[(owner, "wasm32-wasip1")]);
+        assert!(output.status.success(), "{output:?}");
+        let (output, _) = run_target_probe_fixture(
+            &requirements,
+            &[],
+            owner,
+            &[("unrelated-default", "wasm32-wasip1")],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "another toolchain's library cannot authorize: {output:?}"
+        );
+        let (output, _) = run_target_probe_fixture(
+            &requirements,
+            &[(owner, "")],
+            "",
+            &[(owner, "wasm32-wasip1")],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "successful inventory explicitly lacking the target stays authoritative: {output:?}"
+        );
+    }
 
     fn assert_golden_json(
         actual: serde_json::Value,
@@ -4614,6 +5430,7 @@ mod tests {
             priority: 100,
             tags: os.map(rch_common::os_tag).into_iter().collect(),
             tools: Vec::new(),
+            remote_base: None,
         };
         let state = WorkerState::new(config);
         state.set_speed_score(speed);
@@ -4632,6 +5449,8 @@ mod tests {
                 num_cpus: Some(8),
                 disk_free_gb: Some(100.0),
                 disk_total_gb: Some(200.0),
+                build_disk_free_gb: Some(100.0),
+                build_disk_total_gb: Some(200.0),
                 projects_root_ok: Some(true),
                 ..Default::default()
             })
@@ -4651,9 +5470,31 @@ mod tests {
                 memory_pressure: None,
                 telemetry_age_secs: Some(0),
                 telemetry_fresh: true,
+                telemetry_received_at_unix_ms: None,
                 evaluated_at_unix_ms: 0,
             })
             .await;
+    }
+
+    /// Scheduling fixtures model a healthy, separately measured build volume.
+    /// Preserve their explicit pressure assessment (which may model another
+    /// mount); tests for missing build telemetry construct their own samples.
+    async fn budgeted_fixture_selector(
+        pool: &WorkerPool,
+        mut selector: WorkerSelector,
+    ) -> WorkerSelector {
+        selector.set_build_history(Arc::new(crate::history::BuildHistory::new(100)));
+        for worker in pool.all_workers().await {
+            let mut caps = worker.capabilities().await;
+            if caps.build_disk_free_gb.is_none() || caps.build_disk_total_gb.is_none() {
+                let pressure = worker.pressure_assessment().await;
+                caps.build_disk_free_gb.get_or_insert(100.0);
+                caps.build_disk_total_gb.get_or_insert(200.0);
+                worker.set_capabilities(caps).await;
+                worker.set_pressure_assessment(pressure).await;
+            }
+        }
+        selector
     }
 
     fn process_only_weights() -> SignalWeights {
@@ -4738,6 +5579,9 @@ mod tests {
         rt.block_on(async {
             let worker = make_worker("test", 16, 80.0);
             let request = SelectionRequest {
+                source_topology: None,
+                isolated_source: false,
+                disk_observation_version: 0,
                 job_mode: false,
                 project: "myproject".to_string(),
                 command: None,
@@ -4775,6 +5619,9 @@ mod tests {
             pool.add_worker_state(worker).await;
         }
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "disk-ranking".to_string(),
             command: None,
@@ -4837,6 +5684,9 @@ mod tests {
                 .await;
         }
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "disk-legacy".to_string(),
             command: None,
@@ -4892,6 +5742,9 @@ mod tests {
         rt.block_on(async {
             let worker = make_worker("zero", 0, 80.0);
             let request = SelectionRequest {
+                source_topology: None,
+                isolated_source: false,
+                disk_observation_version: 0,
                 job_mode: false,
                 project: "myproject".to_string(),
                 command: None,
@@ -4932,6 +5785,9 @@ mod tests {
             .await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -4958,6 +5814,9 @@ mod tests {
         let pool = WorkerPool::new();
         let selector = WorkerSelector::new();
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "metrics-fallback-project".to_string(),
             command: Some("cargo test".to_string()),
@@ -5027,6 +5886,9 @@ mod tests {
         assert_eq!(full_worker.available_slots().await, 0);
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5060,6 +5922,9 @@ mod tests {
         open_worker.open_circuit().await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5097,6 +5962,9 @@ mod tests {
         worker2.open_circuit().await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5138,6 +6006,9 @@ mod tests {
         };
         let selector = WorkerSelector::with_config(SelectionConfig::default(), circuit.clone());
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5190,6 +6061,195 @@ mod tests {
         );
     }
 
+    async fn probe_selection_fixture(
+        pinned: bool,
+        alternative: bool,
+    ) -> (
+        WorkerPool,
+        WorkerSelector,
+        Arc<WorkerState>,
+        SelectionRequest,
+    ) {
+        let pool = WorkerPool::new();
+        let mut config = make_worker("recovering", 8, 90.0)
+            .config
+            .read()
+            .await
+            .clone();
+        config.priority = 200;
+        pool.add_worker(config).await;
+        if alternative {
+            let mut config = make_worker("alternative", 8, 50.0)
+                .config
+                .read()
+                .await
+                .clone();
+            config.priority = 100;
+            pool.add_worker(config).await;
+        }
+        let worker = pool.get(&WorkerId::new("recovering")).await.unwrap();
+        worker.open_circuit().await;
+        worker.half_open_circuit().await;
+        let mut config = SelectionConfig {
+            strategy: SelectionStrategy::Priority,
+            ..Default::default()
+        };
+        config.affinity.enabled = pinned;
+        config.affinity.enable_last_success_fallback = true;
+        config.affinity.pin_minutes = 60;
+        let selector = WorkerSelector::with_config(
+            config,
+            CircuitBreakerConfig {
+                half_open_max_probes: 1,
+                ..Default::default()
+            },
+        );
+        selector.record_success("recovering", "probe-race").await;
+        let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
+            job_mode: false,
+            project: "probe-race".into(),
+            command: None,
+            command_priority: CommandPriority::Normal,
+            estimated_cores: 1,
+            disk_headroom_gib: 0,
+            preferred_workers: vec![],
+            toolchain: None,
+            required_runtime: RequiredRuntime::None,
+            classification_duration_us: None,
+            hook_pid: None,
+            required_tools: Vec::new(),
+        };
+        (pool, selector, worker, request)
+    }
+
+    #[tokio::test]
+    async fn concurrent_selection_claims_one_probe_and_keeps_independent_workers() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        for pinned in [false, true] {
+            for alternative in [false, true] {
+                let (pool, selector, worker, request) =
+                    probe_selection_fixture(pinned, alternative).await;
+                // Both calls finish eligibility before either can choose and
+                // claim a worker. This deterministically exercises the stale
+                // can_probe snapshot, without sleeps or scheduling assumptions.
+                let cache = selector.cache_tracker.write().await;
+                let first = selector.select(&pool, &request);
+                let second = selector.select(&pool, &request);
+                tokio::pin!(first, second);
+                tokio::task::unconstrained(poll_fn(|cx| {
+                    assert!(first.as_mut().poll(cx).is_pending());
+                    assert!(second.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                }))
+                .await;
+                assert!(worker.can_probe(&selector.circuit_config).await);
+                drop(cache);
+                let first = first.await;
+                let second = second.await;
+                assert_eq!(
+                    first
+                        .worker
+                        .as_ref()
+                        .unwrap()
+                        .config
+                        .read()
+                        .await
+                        .id
+                        .as_str(),
+                    "recovering"
+                );
+                assert_eq!(
+                    first.reason,
+                    if pinned {
+                        SelectionReason::AffinityPinned
+                    } else {
+                        SelectionReason::Success
+                    }
+                );
+                if alternative {
+                    assert_eq!(
+                        second
+                            .worker
+                            .as_ref()
+                            .unwrap()
+                            .config
+                            .read()
+                            .await
+                            .id
+                            .as_str(),
+                        "alternative"
+                    );
+                } else {
+                    assert!(second.worker.is_none());
+                    assert_eq!(second.reason, SelectionReason::AllWorkersBusy);
+                }
+                assert!(!worker.can_probe(&selector.circuit_config).await);
+                drop(first);
+                drop(second);
+                assert!(worker.can_probe(&selector.circuit_config).await);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_selection_returns_probe_without_async_cleanup() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let (pool, selector, worker, request) = probe_selection_fixture(false, false).await;
+        let audit = selector.audit_log.write().await;
+        {
+            let selecting = selector.select(&pool, &request);
+            tokio::pin!(selecting);
+            tokio::task::unconstrained(poll_fn(|cx| {
+                assert!(selecting.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }))
+            .await;
+            assert!(!worker.can_probe(&selector.circuit_config).await);
+        }
+        // Still hold the audit lock: cleanup must not depend on a spawned task
+        // making progress or on another lock acquisition.
+        assert!(worker.can_probe(&selector.circuit_config).await);
+        assert_eq!(worker.used_slots(), 0);
+        drop(audit);
+        assert!(selector.select(&pool, &request).await.worker.is_some());
+    }
+
+    #[tokio::test]
+    async fn affinity_fallback_respects_half_open_probe_budget() {
+        let (pool, selector, worker, request) = probe_selection_fixture(false, false).await;
+        let excluded = HashSet::new();
+        assert!(worker.start_probe(&selector.circuit_config).await);
+        assert!(
+            selector
+                .try_fallback(&pool, &request, &excluded)
+                .await
+                .is_none()
+        );
+        assert!(
+            selector
+                .preview_round()
+                .try_fallback(&pool, &request, &excluded)
+                .await
+                .is_none()
+        );
+        worker.record_success().await;
+        assert_eq!(
+            selector
+                .try_fallback(&pool, &request, &excluded)
+                .await
+                .as_deref(),
+            Some("recovering")
+        );
+        assert!(worker.can_probe(&selector.circuit_config).await);
+    }
+
     #[tokio::test]
     async fn test_select_worker_allows_half_open_with_probe_budget() {
         let pool = WorkerPool::new();
@@ -5208,6 +6268,9 @@ mod tests {
         worker.half_open_circuit().await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5263,6 +6326,9 @@ mod tests {
         half_open_worker.start_probe(&config).await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5307,6 +6373,9 @@ mod tests {
         half_open_worker.half_open_circuit().await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5345,6 +6414,9 @@ mod tests {
             .await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5379,6 +6451,9 @@ mod tests {
         .await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5418,6 +6493,9 @@ mod tests {
         pool.add_worker(low.config.read().await.clone()).await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5472,6 +6550,9 @@ mod tests {
         half_open_worker.half_open_circuit().await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "myproject".to_string(),
             command: None,
@@ -5633,6 +6714,9 @@ mod tests {
         );
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -5671,8 +6755,12 @@ mod tests {
             SelectionConfig::default(),
             CircuitBreakerConfig::default(),
         );
+        let selector = budgeted_fixture_selector(&pool, selector).await;
 
-        let request = SelectionRequest {
+        let mut request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: Some(command.to_string()),
@@ -5686,6 +6774,26 @@ mod tests {
             hook_pid: None,
             required_tools: Vec::new(),
         };
+
+        if !rch_common::admit_preflight::preflight(command, false)
+            .required
+            .needs_targets
+            .is_empty()
+        {
+            // OS placement is tested with an independently admitted compiler
+            // and target. Missing toolchain evidence has its own refusal tests.
+            request.toolchain = Some(ToolchainInfo::new("nightly", None, "nightly"));
+            let requirements = ExecutionRequirements::new(&request);
+            assert!(requirements.preflight_requirement_error().is_none());
+            let cache_key = requirements.preflight_cache_key().unwrap();
+            for worker in pool.all_workers().await {
+                assert!(
+                    toolchain_preflight_with(&worker, cache_key, |_, _| std::future::ready(Ok(())))
+                        .await
+                        .is_none()
+                );
+            }
+        }
 
         (pool, selector, request)
     }
@@ -5726,6 +6834,7 @@ mod tests {
             );
             pool.add_worker_state(make_worker_with_os("mac-worker", 8, 50.0, Some("darwin")))
                 .await;
+            let selector = budgeted_fixture_selector(&pool, selector).await;
             let result = selector.select(&pool, &request).await;
             let selected = result
                 .worker
@@ -5765,6 +6874,7 @@ mod tests {
             request.job_mode = true;
             pool.add_worker_state(make_worker_with_os("mac-worker", 8, 50.0, Some("darwin")))
                 .await;
+            let selector = budgeted_fixture_selector(&pool, selector).await;
             let selected = selector
                 .select(&pool, &request)
                 .await
@@ -5790,8 +6900,12 @@ mod tests {
             SelectionConfig::default(),
             CircuitBreakerConfig::default(),
         );
+        let selector = budgeted_fixture_selector(&pool, selector).await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: Some("cargo build --target x86_64-pc-windows-msvc".to_string()),
@@ -5903,9 +7017,13 @@ mod tests {
             },
             CircuitBreakerConfig::default(),
         );
+        let selector = budgeted_fixture_selector(&pool, selector).await;
         selector.record_success("warm-worker", "test-project").await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: Some("cargo check".to_string()),
@@ -5953,6 +7071,9 @@ mod tests {
         );
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -5998,6 +7119,9 @@ mod tests {
         );
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -6035,6 +7159,9 @@ mod tests {
         );
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -6101,6 +7228,9 @@ mod tests {
         );
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -6140,6 +7270,9 @@ mod tests {
 
     fn tool_gate_request() -> SelectionRequest {
         SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             project: "tool-gate".to_string(),
             command: None,
             command_priority: CommandPriority::Normal,
@@ -6153,6 +7286,90 @@ mod tests {
             job_mode: true,
             required_tools: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn native_build_selection_ignores_fast_unverified_workers_and_refreshes() {
+        let pool = WorkerPool::new();
+        let fast = make_worker("fast-rust-only", 8, 100.0);
+        fast.set_capabilities(WorkerCapabilities {
+            tools_present: vec!["gcc".into()],
+            ..WorkerCapabilities::mock_with_rust()
+        })
+        .await;
+        pool.add_worker_state(fast).await;
+
+        let native = make_worker("native-builder", 8, 50.0);
+        native
+            .set_capabilities(WorkerCapabilities {
+                native_tools: rch_common::types::NativeToolCapabilities {
+                    present: vec!["gcc".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await;
+        pool.add_worker_state(native).await;
+        let selector = budgeted_fixture_selector(
+            &pool,
+            WorkerSelector::with_config(
+                SelectionConfig {
+                    strategy: SelectionStrategy::Fastest,
+                    ..Default::default()
+                },
+                CircuitBreakerConfig::default(),
+            ),
+        )
+        .await;
+        let mut request = tool_gate_request();
+        request.job_mode = false;
+        request.command = Some("gcc -c source.c".into());
+        assert!(request.required_tools.is_empty());
+
+        let selected = selector.select(&pool, &request).await.worker.unwrap();
+        assert_eq!(selected.config.read().await.id.as_str(), "native-builder");
+        let diagnostics = selector
+            .build_selection_diagnostics(&pool, &request, &HashSet::new())
+            .await;
+        let unverified = diagnostics
+            .workers
+            .iter()
+            .find(|worker| worker.worker_id.as_str() == "fast-rust-only")
+            .unwrap();
+        assert_eq!(
+            unverified.final_decision,
+            WorkerSelectionDiagnosticDecision::Deny
+        );
+        assert!(
+            unverified
+                .reason_codes
+                .iter()
+                .any(|code| code == "tool.required_missing")
+        );
+
+        let native = pool.get(&WorkerId::new("native-builder")).await.unwrap();
+        let mut pending = native.capabilities().await;
+        pending.native_tools.pending.push("gcc".into());
+        native.set_capabilities(pending.clone()).await;
+        assert!(
+            selector.select(&pool, &request).await.worker.is_none(),
+            "stale positive cannot override a pending refresh"
+        );
+        pending.native_tools.pending.clear();
+        native.set_capabilities(pending).await;
+        let refreshed = selector.select(&pool, &request).await.worker.unwrap();
+        assert_eq!(refreshed.config.read().await.id.as_str(), "native-builder");
+
+        request.command = Some("cc -c source.c".into());
+        assert!(
+            selector.select(&pool, &request).await.worker.is_none(),
+            "gcc evidence cannot qualify cc"
+        );
+        assert_eq!(
+            native.used_slots(),
+            0,
+            "selection has not spent a reservation"
+        );
     }
 
     #[test]
@@ -6200,30 +7417,114 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_toolchain_capability_mismatch_for_floating_channels() {
-        let local = ToolchainInfo {
-            channel: "nightly".to_string(),
-            date: None,
-            full_version: "rustc 1.97.0-nightly (abcdef 2026-05-01)".to_string(),
-        };
-        let caps = WorkerCapabilities {
-            rustc_version: Some("rustc 1.95.0-nightly (abcdef 2026-03-01)".to_string()),
-            ..Default::default()
-        };
-        assert!(toolchain_capability_mismatch(Some(&local), &caps).is_none());
+    #[tokio::test]
+    async fn selected_toolchain_preflight_governs_nondefault_toolchain_admission() {
+        let _guard = test_guard!();
+        for toolchain in [
+            ToolchainInfo::new("stable", None, "rustc 1.97.0 (fixture)"),
+            ToolchainInfo::new("beta", None, "rustc 1.98.0-beta.1 (fixture)"),
+            ToolchainInfo::new("1.97.0", None, "rustc 1.97.0 (fixture)"),
+            ToolchainInfo::new(
+                "1.97.0-x86_64-unknown-linux-gnu",
+                None,
+                "rustc 1.97.0 (fixture)",
+            ),
+            ToolchainInfo::new(
+                "nightly",
+                Some("2026-10-01".into()),
+                "rustc 1.99.0-nightly (fixture 2026-10-01)",
+            ),
+        ] {
+            let name = toolchain.rustup_toolchain();
+            let pool = WorkerPool::new();
+            let worker = make_worker("multi-toolchain", 8, 50.0);
+            worker
+                .set_capabilities(WorkerCapabilities {
+                    rustc_version: Some("rustc 1.98.0-nightly (worker default)".into()),
+                    rustup_toolchains: vec![name.clone()],
+                    ..Default::default()
+                })
+                .await;
+            pool.add_worker_state(worker).await;
+            let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+            let worker = pool.get(&WorkerId::new("multi-toolchain")).await.unwrap();
+            let mut request = pinned_component_request("toolchain-project", "cargo build");
+            request.command = Some(format!("cargo +{name} build"));
+            request.toolchain = Some(toolchain);
+            let requirements = ExecutionRequirements::new(&request);
+            let endpoint = worker.endpoint_snapshot().await;
 
-        let stable = ToolchainInfo {
-            channel: "stable".to_string(),
-            ..local.clone()
-        };
-        assert!(toolchain_capability_mismatch(Some(&stable), &caps).is_some());
+            // These are execution-evidence doubles, not live installed tools.
+            // An inventory name and another toolchain's positive verdict must
+            // never authorize reservation for this exact compiler selection.
+            worker
+                .record_toolchain_preflight("nightly".into(), true, None)
+                .await;
+            assert!(
+                worker
+                    .reserve_slots_for_selection(1, &endpoint, &requirements, None)
+                    .await
+                    .is_none(),
+                "unprobed toolchain {name} must not reserve slots"
+            );
+            assert!(
+                toolchain_preflight_with(&worker, &name, |_, _| std::future::ready(Ok(())))
+                    .await
+                    .is_none()
+            );
 
-        let dated = ToolchainInfo {
-            date: Some("2026-05-01".to_string()),
-            ..local
-        };
-        assert!(toolchain_capability_mismatch(Some(&dated), &caps).is_none());
+            let selected = selector.select(&pool, &request).await;
+            assert_eq!(selected.reason, SelectionReason::Success, "{name}");
+            assert!(Arc::ptr_eq(&worker, selected.worker.as_ref().unwrap()));
+            let diagnostics = selector
+                .build_selection_diagnostics(&pool, &request, &HashSet::new())
+                .await;
+            assert_eq!(
+                diagnostics.workers[0].final_decision,
+                WorkerSelectionDiagnosticDecision::Allow,
+                "{name}: {:?}",
+                diagnostics.workers[0]
+            );
+            assert!(
+                worker
+                    .reserve_slots_for_selection(
+                        1,
+                        &endpoint,
+                        &requirements,
+                        selected.circuit_permit.as_ref(),
+                    )
+                    .await
+                    .is_some(),
+                "successful exact preflight must admit {name} despite the unrelated default"
+            );
+            worker.release_slots(1).await;
+
+            // The next reservation and selection must reject a new negative
+            // verdict even though default Rust and the inventory remain healthy.
+            worker
+                .record_toolchain_preflight(
+                    name.clone(),
+                    false,
+                    Some("toolchain_preflight_command_failed:1:selected toolchain missing".into()),
+                )
+                .await;
+            assert!(
+                worker
+                    .reserve_slots_for_selection(1, &endpoint, &requirements, None)
+                    .await
+                    .is_none()
+            );
+            let rejected = selector.select(&pool, &request).await;
+            assert!(rejected.worker.is_none(), "{name}");
+            assert_eq!(rejected.reason, SelectionReason::AllWorkersFailedPreflight);
+            assert!(
+                rejected.diagnostics.unwrap().workers[0]
+                    .reason_codes
+                    .iter()
+                    .any(|code| code == "toolchain.preflight_failed")
+            );
+            assert_eq!(worker.used_slots(), 0);
+        }
     }
 
     #[test]
@@ -6234,34 +7535,135 @@ mod tests {
             rustc_version: Some("rustc 1.93.1 (native)".into()),
             ..Default::default()
         };
-        assert!(toolchain_capability_mismatch(request.toolchain.as_ref(), &capabilities).is_none());
+        assert_eq!(
+            ExecutionRequirements::new(&request).preflight_toolchain(),
+            Some("native:1.93.1")
+        );
         // Native admission has a live compiler/Cargo/clippy preflight; it does
         // not fabricate a rustup component inventory for an unmanaged worker.
         assert!(capabilities.rustup_components.is_empty());
         assert!(rustup_component_capability_mismatch(&request, &capabilities).is_none());
         capabilities.rustc_version = Some("rustc 1.92.0 (native)".into());
-        assert!(toolchain_capability_mismatch(request.toolchain.as_ref(), &capabilities).is_some());
+        // Inventory changes cannot substitute for the required native probe.
+        assert_eq!(
+            ExecutionRequirements::new(&request).preflight_toolchain(),
+            Some("native:1.93.1")
+        );
         request.command = Some("cargo +nightly clippy".into());
         assert!(rustup_component_capability_mismatch(&request, &capabilities).is_some());
     }
 
-    #[test]
-    fn test_toolchain_capability_mismatch_skips_channel_only_toolchain_file() {
-        let local = ToolchainInfo {
-            channel: "nightly".to_string(),
-            date: None,
-            full_version: "nightly".to_string(),
-        };
-        let caps = WorkerCapabilities {
-            rustc_version: Some("rustc 1.95.0-nightly (abcdef 2026-03-01)".to_string()),
-            ..Default::default()
-        };
+    #[tokio::test]
+    async fn nondefault_toolchain_preflight_does_not_replace_component_admission() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        let worker = make_worker("missing-clippy", 8, 50.0);
+        worker
+            .set_capabilities(WorkerCapabilities {
+                rustc_version: Some("rustc 1.98.0-nightly (worker default)".into()),
+                rustup_toolchains: vec!["stable-x86_64-unknown-linux-gnu".into()],
+                rustup_components: vec!["nightly-x86_64-unknown-linux-gnu:clippy".into()],
+                ..Default::default()
+            })
+            .await;
+        pool.add_worker_state(worker).await;
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+        let worker = pool.get(&WorkerId::new("missing-clippy")).await.unwrap();
+        let mut request = pinned_component_request("toolchain-project", "cargo +stable clippy");
+        request.toolchain = Some(ToolchainInfo::new("stable", None, "rustc 1.97.0 (fixture)"));
+        worker
+            .record_toolchain_preflight("stable".into(), true, None)
+            .await;
 
-        assert!(toolchain_capability_mismatch(Some(&local), &caps).is_none());
+        let rejected = selector.select(&pool, &request).await;
+        assert!(rejected.worker.is_none());
+        assert_eq!(
+            rejected.reason,
+            SelectionReason::NoAdmissibleWorkers("missing_toolchain_component=1".into())
+        );
+        assert!(
+            rejected.diagnostics.unwrap().workers[0]
+                .reason_codes
+                .iter()
+                .any(|code| code == "toolchain.component_missing")
+        );
+        assert!(
+            worker
+                .reserve_slots_for_selection(
+                    1,
+                    &worker.endpoint_snapshot().await,
+                    &ExecutionRequirements::new(&request),
+                    None,
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(worker.used_slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn native_environment_preflight_remains_bound_through_slot_reservation() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        let state = make_worker("native-environment", 4, 50.0);
+        prepare_fixture_worker(&state, None, PressureState::Healthy, "test_healthy").await;
+        pool.add_worker_state(state).await;
+        let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+        selector.set_remote_environment(BTreeMap::from([("PATH".into(), "/native/bin".into())]));
+        let mut request = pinned_component_request("native-environment", "cargo clippy");
+        request.toolchain = Some(ToolchainInfo::native("1.93.1").unwrap());
+        let worker = pool
+            .get(&WorkerId::new("native-environment"))
+            .await
+            .unwrap();
+        let original = selector.execution_requirements(&request);
+        let key = original.preflight_cache_key().unwrap().to_owned();
+        assert_ne!(key, "native:1.93.1");
+        worker
+            .record_toolchain_preflight(key.clone(), true, None)
+            .await;
+
+        let selected = selector.select(&pool, &request).await;
+        assert_eq!(selected.reason, SelectionReason::Success);
+        let endpoint = worker.endpoint_snapshot().await;
+        assert!(
+            worker
+                .reserve_slots_for_selection(
+                    1,
+                    &endpoint,
+                    &original,
+                    selected.circuit_permit.as_ref()
+                )
+                .await
+                .is_some()
+        );
+        worker.release_slots(1).await;
+
+        selector.set_remote_environment(BTreeMap::from([("PATH".into(), "/different/bin".into())]));
+        let changed = selector.execution_requirements(&request);
+        assert_ne!(changed.preflight_cache_key(), Some(key.as_str()));
+        assert!(changed.capabilities_satisfied(&worker.capabilities().await));
+        assert!(
+            worker
+                .reserve_slots_for_selection(1, &endpoint, &changed, None)
+                .await
+                .is_none()
+        );
+        assert_eq!(worker.used_slots(), 0);
+        assert!(
+            worker
+                .toolchain_preflight_status(&key)
+                .await
+                .unwrap()
+                .usable
+        );
     }
 
     fn pinned_component_request(project: &str, command: &str) -> SelectionRequest {
         SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: project.to_string(),
             command: Some(command.to_string()),
@@ -6323,7 +7725,9 @@ mod tests {
         request.toolchain = None;
 
         assert_eq!(
-            toolchain_from_command_text(request.command.as_deref().unwrap()).as_deref(),
+            toolchain_from_command_text(request.command.as_deref().unwrap())
+                .unwrap()
+                .as_deref(),
             Some("nightly-2026-08-25")
         );
         assert_eq!(
@@ -6369,13 +7773,15 @@ mod tests {
 
         // `cargo +<tc>` selector form.
         assert_eq!(
-            toolchain_from_command_text("cargo +nightly-2026-08-25 clippy --workspace").as_deref(),
+            toolchain_from_command_text("cargo +nightly-2026-08-25 clippy --workspace")
+                .unwrap()
+                .as_deref(),
             Some("nightly-2026-08-25")
         );
         // A `+` token that does not follow cargo is not a selector.
         assert_eq!(
             toolchain_from_command_text("cargo build --features +weird"),
-            None
+            Ok(None)
         );
 
         // Completely underived toolchain still fails closed as before.
@@ -6405,7 +7811,8 @@ mod tests {
         pool.add_worker_state(worker).await;
 
         let request = pinned_component_request("asupersync", "cargo clippy --workspace");
-        let result = WorkerSelector::default().select(&pool, &request).await;
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+        let result = selector.select(&pool, &request).await;
         assert!(result.worker.is_none());
         assert_eq!(
             result.reason,
@@ -6437,6 +7844,9 @@ mod tests {
         );
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -6475,6 +7885,9 @@ mod tests {
         selector.record_build("cached", "proj", false).await;
 
         let base_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "proj".to_string(),
             command: None,
@@ -6534,6 +7947,9 @@ mod tests {
         );
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -6571,8 +7987,11 @@ mod tests {
 
         pool.add_worker_state(worker).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -6625,8 +8044,11 @@ mod tests {
         .await;
         pool.add_worker_state(v3).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -6692,8 +8114,11 @@ mod tests {
         .await;
         pool.add_worker_state(free).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -6746,8 +8171,11 @@ mod tests {
             .await;
         pool.add_worker_state(rust_only).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let nix_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: Some("nix build .#foo".to_string()),
@@ -6779,6 +8207,8 @@ mod tests {
             .set_capabilities(rch_common::WorkerCapabilities {
                 rustc_version: Some("1.87.0".to_string()),
                 nix_version: Some("nix (Nix) 2.24.9".to_string()),
+                build_disk_free_gb: Some(100.0),
+                build_disk_total_gb: Some(200.0),
                 ..Default::default()
             })
             .await;
@@ -6806,8 +8236,11 @@ mod tests {
             .await;
         pool.add_worker_state(pinned).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "frankenterm".to_string(),
             command: Some("cargo test".to_string()),
@@ -6859,8 +8292,11 @@ mod tests {
         let non_rust = make_worker("non-rust", 4, 70.0);
         pool.add_worker_state(non_rust).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "frankenterm".to_string(),
             command: Some("cargo build".to_string()),
@@ -6944,7 +8380,7 @@ mod tests {
             .await;
         pool.add_worker_state(busy_b).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let mut excluded_worker_ids = HashSet::new();
         excluded_worker_ids.insert("busy-a".to_string());
         excluded_worker_ids.insert("busy-b".to_string());
@@ -6953,6 +8389,9 @@ mod tests {
         // transient — the empty eligible set maps to AllWorkersBusy so
         // RCH_QUEUE_WHEN_BUSY polling queues instead of failing to local.
         let job_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: true,
             project: "sharded".to_string(),
             command: Some("./run_shards.sh".to_string()),
@@ -6974,6 +8413,9 @@ mod tests {
 
         // Compilation requests keep the immediate NoAdmissibleWorkers verdict.
         let compile_request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "sharded".to_string(),
             command: Some("cargo build".to_string()),
@@ -7058,10 +8500,9 @@ mod tests {
         .await;
         pool.add_worker_state(pressure_critical).await;
 
-        // A floating `nightly` channel deliberately matches ANY worker nightly
-        // (see test_toolchain_capability_mismatch_for_floating_channels), so
-        // the mismatch row must come from a worker on a different CHANNEL for
-        // the golden to keep exercising the toolchain.version_mismatch deny.
+        // A working default compiler does not prove the requested toolchain
+        // works. Preserve the rejected row using its exact failed preflight,
+        // rather than inferring failure from a different default channel.
         let toolchain_mismatch = make_worker("toolchain-mismatch", 4, 55.0);
         prepare_fixture_worker(
             &toolchain_mismatch,
@@ -7070,10 +8511,20 @@ mod tests {
             "pressure.ok",
         )
         .await;
+        toolchain_mismatch
+            .record_toolchain_preflight(
+                "nightly".to_string(),
+                false,
+                Some("toolchain_preflight_command_failed:1:nightly not installed".to_string()),
+            )
+            .await;
         pool.add_worker_state(toolchain_mismatch).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "frankenterm".to_string(),
             command: Some("cargo test -p rchd --lib".to_string()),
@@ -7135,8 +8586,11 @@ mod tests {
             .await;
         pool.add_worker_state(healthy).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "topology-project".to_string(),
             command: Some("cargo test --no-run".to_string()),
@@ -7173,8 +8627,11 @@ mod tests {
             .await;
         pool.add_worker_state(wrong_target).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "topology-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -7192,6 +8649,318 @@ mod tests {
         let result = selector.select(&pool, &request).await;
         assert!(result.worker.is_none());
         assert_eq!(result.reason, SelectionReason::AllWorkersFailedPreflight);
+    }
+
+    #[tokio::test]
+    async fn worker_remote_base_selection_scopes_capabilities_and_durable_fences() {
+        let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+        request.estimated_cores = 1;
+        request.command = None;
+        request.isolated_source = true;
+        request.source_topology = Some(rch_common::SourceTopology {
+            canonical_root: "/fallback/staging".into(),
+            alias_root: "/fallback/staging".into(),
+        });
+        let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
+        let peer = pool.get(&WorkerId::new("free-small")).await.unwrap();
+        worker.config.write().await.remote_base = Some("/mnt/storage-a/rch".into());
+        peer.config.write().await.remote_base = Some("/mnt/storage-b/rch".into());
+        for candidate in [&worker, &peer] {
+            let root = candidate.config.read().await.remote_base.clone().unwrap();
+            let mut caps = candidate.capabilities().await;
+            caps.staging_disk = Some(rch_common::types::StagingDiskProbe {
+                root,
+                free_gb: Some(100.0),
+                total_gb: Some(200.0),
+            });
+            candidate.set_capabilities(caps).await;
+        }
+        let resolved = rch_common::SourceTopology {
+            canonical_root: "/mnt/storage-a/rch".into(),
+            alias_root: "/mnt/storage-a/rch".into(),
+        };
+        let mut caps = worker.capabilities().await;
+        caps.projects_root_ok = Some(false);
+        caps.projects_root_topology = Some(resolved.clone());
+        caps.projects_root_issue = Some("canonical_not_directory".into());
+        worker.set_capabilities(caps.clone()).await;
+        request.preferred_workers = vec![WorkerId::new("active-project")];
+        assert_eq!(
+            selector.select(&pool, &request).await.reason,
+            SelectionReason::SourceTopologyIncompatible,
+            "health must inspect the worker override, not the client's fallback"
+        );
+        assert!(
+            selector
+                .try_fallback(&pool, &request, &HashSet::new())
+                .await
+                .is_none()
+        );
+        request.preferred_workers.clear();
+        assert_eq!(
+            selector
+                .select(&pool, &request)
+                .await
+                .worker
+                .unwrap()
+                .config
+                .read()
+                .await
+                .id
+                .as_str(),
+            "free-small"
+        );
+
+        // A refusal under the worker's mirrored namespace cannot condemn an
+        // unrelated isolated volume. Conversely the exact staged refusal must
+        // survive inventory edits and continue excluding its original roots.
+        caps.projects_root_topology = Some(rch_common::SourceTopology {
+            canonical_root: "/data/projects".into(),
+            alias_root: "/dp".into(),
+        });
+        worker.set_capabilities(caps).await;
+        request.preferred_workers = vec![WorkerId::new("active-project")];
+        assert!(selector.select(&pool, &request).await.worker.is_some());
+        let history = Arc::new(crate::history::BuildHistory::new(10));
+        let admission = history
+            .try_start_active_build_in_lanes(
+                "old-staging-owner".into(),
+                "active-project".into(),
+                "cargo check".into(),
+                std::process::id(),
+                Some("old-staging-owner".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                crate::disk_pressure::DiskHeadroomAdmission::default(),
+                Some(worker.endpoint_snapshot().await),
+                Some(resolved.clone()),
+                1,
+            )
+            .unwrap();
+        let crate::history::ActiveBuildAdmission::Admitted(admitted) = admission else {
+            panic!("staging owner must be admitted");
+        };
+        history
+            .record_source_topology_mismatch(
+                admitted.id,
+                "active-project",
+                Some("old-staging-owner"),
+                &rch_common::SourceTopologyMismatch {
+                    topology: resolved.clone(),
+                    detail: "staging root is not a directory".into(),
+                },
+            )
+            .unwrap();
+        selector.set_build_history(Arc::clone(&history));
+        let refused = selector.select(&pool, &request).await;
+        assert_eq!(refused.reason, SelectionReason::SourceTopologyIncompatible);
+        assert!(
+            refused
+                .diagnostics
+                .unwrap()
+                .workers
+                .iter()
+                .any(|diagnostic| { diagnostic.final_reason.contains("/mnt/storage-a/rch") })
+        );
+        let original = worker.config.read().await.clone();
+        let mut replacement = original.clone();
+        replacement.remote_base = Some("/mnt/repaired/rch".into());
+        worker.update_config(replacement).await;
+        assert!(
+            !worker.reserve_slots(1).await,
+            "replacement storage is unmeasured"
+        );
+        let mut refreshed = worker.capabilities().await;
+        let staging = refreshed.staging_disk.as_mut().unwrap();
+        staging.free_gb = Some(100.0);
+        staging.total_gb = Some(200.0);
+        worker.set_capabilities(refreshed).await;
+        assert!(selector.select(&pool, &request).await.worker.is_some());
+        assert_eq!(history.source_topology_fences().len(), 1);
+        assert_eq!(
+            history.source_topology_fences()[0].mismatch.topology,
+            resolved
+        );
+        worker.update_config(original).await;
+        let mut refreshed = worker.capabilities().await;
+        let staging = refreshed.staging_disk.as_mut().unwrap();
+        staging.free_gb = Some(100.0);
+        staging.total_gb = Some(200.0);
+        worker.set_capabilities(refreshed).await;
+        assert_eq!(
+            selector.select(&pool, &request).await.reason,
+            SelectionReason::SourceTopologyIncompatible,
+            "restoring a configured root must not erase its existing refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn staging_only_evidence_cannot_admit_an_unrelated_explicit_namespace() {
+        let (pool, selector, mut request) = active_project_capacity_fixture().await;
+        request.estimated_cores = 1;
+        request.command = None;
+        request.preferred_workers = vec![WorkerId::new("active-project")];
+        request.source_topology = Some(rch_common::SourceTopology {
+            canonical_root: "/other/projects".into(),
+            alias_root: "/other/alias".into(),
+        });
+        let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
+        worker.config.write().await.remote_base = Some("/mnt/staging/rch".into());
+        let mut caps = worker.capabilities().await;
+        caps.build_disk_free_gb = None;
+        caps.build_disk_total_gb = None;
+        caps.projects_root_ok = Some(false);
+        caps.projects_root_topology = Some(rch_common::SourceTopology {
+            canonical_root: "/data/projects".into(),
+            alias_root: "/dp".into(),
+        });
+        caps.staging_disk = Some(rch_common::types::StagingDiskProbe {
+            root: "/mnt/staging/rch".into(),
+            free_gb: Some(1000.0),
+            total_gb: Some(2000.0),
+        });
+        worker.set_capabilities(caps).await;
+
+        for isolated in [false, true] {
+            request.isolated_source = isolated;
+            assert!(selector.select(&pool, &request).await.worker.is_none());
+            assert!(
+                selector
+                    .try_fallback(&pool, &request, &HashSet::new())
+                    .await
+                    .is_none()
+            );
+            assert!(!worker.reserve_slots(1).await);
+        }
+        assert_eq!(worker.used_slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn source_topology_capability_scope_and_affinity_obey_requested_mapping() {
+        let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+        request.estimated_cores = 1;
+        request.preferred_workers = vec![WorkerId::new("active-project")];
+        let topology = rch_common::SourceTopology {
+            canonical_root: "/data/projects".into(),
+            alias_root: "/dp".into(),
+        };
+        request.source_topology = Some(topology.clone());
+        let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
+        let mut caps = worker.capabilities().await;
+        caps.projects_root_ok = Some(false);
+        caps.projects_root_topology = Some(topology);
+        caps.projects_root_issue = Some("alias_wrong_target:/other".into());
+        worker.set_capabilities(caps).await;
+        let scoped_refusal = selector.select(&pool, &request).await;
+        assert!(scoped_refusal.worker.is_none());
+        assert_eq!(
+            scoped_refusal.reason,
+            SelectionReason::SourceTopologyIncompatible
+        );
+        assert!(
+            selector
+                .try_fallback(&pool, &request, &HashSet::new())
+                .await
+                .is_none()
+        );
+        let windows = make_worker("windows-peer", 8, 80.0);
+        windows.config.write().await.tags.push("os:windows".into());
+        pool.add_worker_state(windows).await;
+        request.preferred_workers = vec![
+            WorkerId::new("active-project"),
+            WorkerId::new("windows-peer"),
+        ];
+        let platform_refusal = selector.select(&pool, &request).await;
+        assert_eq!(
+            platform_refusal.reason,
+            SelectionReason::SourceTopologyIncompatible,
+            "an unrelated OS cannot make the Linux topology refusal retryable"
+        );
+        assert!(platform_refusal.worker.is_none());
+        request.preferred_workers.clear();
+        let compatible = pool.get(&WorkerId::new("free-small")).await.unwrap();
+        assert!(compatible.reserve_slots(3).await);
+        let busy = selector.select(&pool, &request).await;
+        assert!(busy.worker.is_none());
+        assert_ne!(busy.reason, SelectionReason::SourceTopologyIncompatible);
+        compatible.release_slots(3).await;
+        request.preferred_workers = vec![WorkerId::new("active-project")];
+
+        // A failed worker-default mapping does not establish failure of a
+        // different requested namespace. It must still run source admission.
+        let requested = request.source_topology.as_mut().unwrap();
+        requested.canonical_root = "/isolated/builds".into();
+        requested.alias_root = "/isolated/builds".into();
+        assert_eq!(
+            selector
+                .select(&pool, &request)
+                .await
+                .worker
+                .unwrap()
+                .config
+                .read()
+                .await
+                .id
+                .as_str(),
+            "active-project"
+        );
+        assert_eq!(
+            selector
+                .try_fallback(&pool, &request, &HashSet::new())
+                .await
+                .as_deref(),
+            Some("active-project")
+        );
+
+        let history = Arc::new(crate::history::BuildHistory::new(10));
+        let admission = history
+            .try_start_active_build_in_lanes(
+                "namespace-attempt".into(),
+                "active-project".into(),
+                "cargo check".into(),
+                std::process::id(),
+                Some("source-owner".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                crate::disk_pressure::DiskHeadroomAdmission::default(),
+                Some(worker.endpoint_snapshot().await),
+                request.source_topology.clone(),
+                1,
+            )
+            .unwrap();
+        let crate::history::ActiveBuildAdmission::Admitted(admitted) = admission else {
+            panic!("namespace fixture must be admitted: {admission:?}");
+        };
+        history
+            .record_source_topology_mismatch(
+                admitted.id,
+                "active-project",
+                Some("source-owner"),
+                &rch_common::SourceTopologyMismatch {
+                    topology: request.source_topology.clone().unwrap(),
+                    detail: "canonical root is not a directory".into(),
+                },
+            )
+            .unwrap();
+        selector.set_build_history(history);
+        assert!(
+            selector
+                .try_fallback(&pool, &request, &HashSet::new())
+                .await
+                .is_none()
+        );
+        let refused = selector.select(&pool, &request).await;
+        assert_eq!(refused.reason, SelectionReason::SourceTopologyIncompatible);
+        assert!(refused.worker.is_none());
+        assert!(refused.diagnostics.unwrap().workers.iter().any(|worker| {
+            worker.worker_id.as_str() == "active-project"
+                && worker
+                    .reason_codes
+                    .iter()
+                    .any(|code| code == "topology.source_incompatible")
+        }));
     }
 
     /// bd-141zu: one critical worker plus one capable-but-busy worker must
@@ -7226,6 +8995,7 @@ mod tests {
                 memory_pressure: Some(15.0),
                 telemetry_age_secs: Some(8),
                 telemetry_fresh: true,
+                telemetry_received_at_unix_ms: None,
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
@@ -7244,8 +9014,11 @@ mod tests {
         assert!(busy.reserve_slots(8).await);
         pool.add_worker_state(busy).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "pressure-plus-busy".to_string(),
             command: Some("cargo test".to_string()),
@@ -7293,8 +9066,11 @@ mod tests {
             pool.add_worker_state(worker).await;
         }
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "derated-fleet".to_string(),
             command: Some("cargo build --release".to_string()),
@@ -7346,6 +9122,9 @@ mod tests {
             .record_success("active-project", "concurrent-project")
             .await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "concurrent-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -7405,19 +9184,115 @@ mod tests {
         request.disk_headroom_gib = 0;
         assert!(
             selector.select(&pool, &request).await.worker.is_some(),
-            "undeclared jobs preserve existing admission"
+            "an ordinary build's cold budget still fits with the worker floor"
         );
     }
 
-    /// bd-wv746: a project whose last unshared build grew a worker's build
-    /// disk by 64 GiB is steered to a worker with room, even against
-    /// affinity, but a fleet where nobody has room still gets a worker.
     #[tokio::test]
-    async fn learned_footprint_steers_without_ever_refusing() {
+    async fn disk_contention_selection_preserves_pressure_and_suitability_refusals() {
+        for scenario in [
+            "reservation",
+            "too-small-disk",
+            "unknown-disk",
+            "critical",
+            "busy-and-critical",
+            "topology",
+            "missing-tool",
+            "undersized-pin",
+        ] {
+            let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+            let history = Arc::new(crate::history::BuildHistory::new(10));
+            selector.set_build_history(Arc::clone(&history));
+            request.estimated_cores = 1;
+            request.disk_headroom_gib = 64;
+            request.preferred_workers = vec![WorkerId::new("active-project")];
+            let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
+            history
+                .try_start_active_build_with_waiter(
+                    "other-owner".into(),
+                    "active-project".into(),
+                    "cargo check".into(),
+                    0,
+                    Some("disk-contention-owner".into()),
+                    1,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    DiskHeadroomAdmission {
+                        requested_gib: 64,
+                        floor_gib: 10,
+                        capacity: worker.disk_capacity_observation().await,
+                        warm_policy: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            match scenario {
+                "too-small-disk" | "unknown-disk" | "topology" => {
+                    let mut caps = worker.capabilities().await;
+                    match scenario {
+                        "too-small-disk" => caps.build_disk_free_gb = Some(51.0),
+                        "unknown-disk" => caps.build_disk_free_gb = None,
+                        "topology" => caps.projects_root_ok = Some(false),
+                        _ => unreachable!(),
+                    }
+                    worker.set_capabilities(caps).await;
+                }
+                "critical" | "busy-and-critical" => {
+                    if scenario == "busy-and-critical" {
+                        assert!(worker.reserve_slots(3).await);
+                    }
+                    let mut pressure = worker.pressure_assessment().await;
+                    pressure.state = PressureState::Critical;
+                    worker.set_pressure_assessment(pressure).await;
+                }
+                "missing-tool" => request.required_tools = vec!["missing-tool".into()],
+                "undersized-pin" => request.estimated_cores = 4,
+                "reservation" => {}
+                _ => unreachable!(),
+            }
+            let exclusions = HashSet::new();
+            let (waiting, queue_candidates) = selector
+                .select_with_queue_candidates(&pool, &request, &exclusions, true)
+                .await;
+            assert_eq!(
+                queue_candidates.contains("active-project"),
+                scenario == "reservation",
+                "only resource contention may justify a queue hold: {scenario}"
+            );
+            for result in [
+                selector
+                    .preview_with_exclusions(&pool, &request, &exclusions)
+                    .await,
+                waiting,
+            ] {
+                assert!(result.worker.is_none(), "{scenario}");
+                if scenario == "reservation" {
+                    assert_eq!(result.reason, SelectionReason::AllWorkersBusy);
+                    assert!(result.diagnostics.unwrap().workers.iter().any(|worker| {
+                        worker.worker_id.as_str() == "active-project"
+                            && worker
+                                .reason_codes
+                                .iter()
+                                .any(|code| code == "disk_headroom_reserved")
+                    }));
+                } else {
+                    assert_ne!(result.reason, SelectionReason::AllWorkersBusy, "{scenario}");
+                }
+            }
+            assert_eq!(history.reserved_disk_headroom_gib("active-project"), 64);
+            assert_eq!(history.active_builds().len(), 1);
+        }
+    }
+
+    /// Learned output is a hard condition across affinity and CPU degradation.
+    #[tokio::test]
+    async fn learned_footprint_is_a_hard_constraint_across_affinity_and_fallback() {
         let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
         let history = Arc::new(crate::history::BuildHistory::new(10));
         selector.set_build_history(Arc::clone(&history));
         request.estimated_cores = 1;
+        request.command = Some("cargo build --workspace".into());
         let seed = history
             .try_start_active_build_with_waiter(
                 request.project.clone(),
@@ -7430,6 +9305,8 @@ mod tests {
                 None,
                 crate::disk_pressure::DiskHeadroomAdmission {
                     requested_gib: 0,
+                    floor_gib: 0,
+                    warm_policy: None,
                     capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
                         "seed-worker",
                         120.0,
@@ -7440,6 +9317,19 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+        history
+            .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                build_id: seed.id,
+                worker_id: WorkerId::new("seed-worker"),
+                hook_pid: None,
+                local_wrapper_id: seed.local_wrapper_id.clone(),
+                remote_pgid_file: None,
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .expect("footprint seed entered execution");
         history.observe_build_disk("seed-worker", 56, Instant::now());
         history
             .complete_durable(
@@ -7450,14 +9340,22 @@ mod tests {
                     exit_code: 0,
                     duration_ms: None,
                     bytes_transferred: None,
+                    disk_peak_output_bytes: Some(64 * rch_common::BuildDiskBudget::GIB),
+                    disk_peak_growth_bytes: None,
+                    disk_observation: Some(crate::headroom::cold_footprint_observation(64)),
                     timing: None,
                     cancellation: None,
                 },
             )
             .unwrap();
         assert_eq!(
-            history.learned_footprint_gib(&request.project, "cargo build"),
+            history.learned_footprint_gib(&request.project, "cargo build --workspace"),
             Some(64.0)
+        );
+        assert_eq!(
+            history.learned_footprint_gib(&request.project, "cargo build"),
+            None,
+            "wide build evidence must not be attributed to a new narrow command"
         );
 
         let set_free = |id: &'static str, free: f64| {
@@ -7487,9 +9385,26 @@ mod tests {
             );
         }
 
-        // Nobody has room: steering steps aside rather than refusing.
+        // A fleet with no room must not resurrect a worker through a different
+        // route, even when the requested CPU count could otherwise degrade.
         set_free("free-small", 40.0).await;
-        assert!(selector.select(&pool, &request).await.worker.is_some());
+        for cores in [1, 4] {
+            request.estimated_cores = cores;
+            assert!(selector.select(&pool, &request).await.worker.is_none());
+            assert!(
+                selector
+                    .preview_with_exclusions(&pool, &request, &HashSet::new(),)
+                    .await
+                    .worker
+                    .is_none()
+            );
+            assert!(
+                selector
+                    .try_fallback(&pool, &request, &HashSet::new())
+                    .await
+                    .is_none()
+            );
+        }
 
         // A different command class has no footprint and is not steered.
         assert_eq!(
@@ -7499,7 +9414,209 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reported_21_gib_test_moves_to_safe_worker_and_small_control_still_runs() {
+        let pool = WorkerPool::new();
+        for (id, free) in [("hz3", 33.0), ("spare", 80.0)] {
+            let worker = make_worker(id, 8, 80.0);
+            prepare_fixture_worker(
+                &worker,
+                Some("1.97.0-nightly"),
+                PressureState::Healthy,
+                "healthy",
+            )
+            .await;
+            let mut caps = worker.capabilities().await;
+            caps.build_disk_free_gb = Some(free);
+            worker.set_capabilities(caps).await;
+            pool.add_worker_state(worker).await;
+        }
+        let history = Arc::new(crate::history::BuildHistory::new(10));
+        for (project, gib) in [("frankennumpy", 21), ("small", 2)] {
+            let seed = history.start_active_build_with_wrapper(
+                project.into(),
+                "seed".into(),
+                "cargo test --workspace".into(),
+                0,
+                Some(format!("owner-{project}")),
+                1,
+                rch_common::BuildLocation::Remote,
+            );
+            history
+                .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                    build_id: seed.id,
+                    worker_id: WorkerId::new("seed"),
+                    hook_pid: None,
+                    local_wrapper_id: seed.local_wrapper_id.clone(),
+                    remote_pgid_file: None,
+                    phase: rch_common::BuildHeartbeatPhase::Execute,
+                    detail: None,
+                    progress_counter: Some(1),
+                    progress_percent: None,
+                })
+                .expect("footprint seed entered execution");
+            history
+                .complete_durable(
+                    seed.id,
+                    "seed",
+                    seed.local_wrapper_id.as_deref(),
+                    crate::history::BuildCompletion {
+                        exit_code: 0,
+                        duration_ms: None,
+                        bytes_transferred: None,
+                        disk_peak_output_bytes: Some(gib * rch_common::BuildDiskBudget::GIB),
+                        disk_peak_growth_bytes: None,
+                        disk_observation: Some(crate::headroom::cold_footprint_observation(gib)),
+                        timing: None,
+                        cancellation: None,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+        }
+        let mut selector = WorkerSelector::with_config(
+            SelectionConfig {
+                min_free_gb: Some(13.0),
+                ..Default::default()
+            },
+            CircuitBreakerConfig::default(),
+        );
+        selector.set_build_history(history);
+        selector.record_success("hz3", "frankennumpy").await;
+        let mut request = tool_gate_request();
+        request.job_mode = false;
+        request.project = "frankennumpy".into();
+        request.command = Some("cargo test --workspace".into());
+        request.required_runtime = RequiredRuntime::Rust;
+        assert_eq!(
+            selector
+                .build_disk_budget(&request)
+                .unwrap()
+                .max_growth_bytes,
+            27 * rch_common::BuildDiskBudget::GIB
+        );
+        assert_eq!(
+            selector
+                .select(&pool, &request)
+                .await
+                .worker
+                .unwrap()
+                .config
+                .read()
+                .await
+                .id
+                .as_str(),
+            "spare"
+        );
+        request.preferred_workers = vec![WorkerId::new("hz3")];
+        assert!(selector.select(&pool, &request).await.worker.is_none());
+
+        // 33 free minus the 13 GiB floor cannot fund the 21 GiB workload,
+        // but the measured 2 GiB workload has a guarded 4 GiB budget and fits.
+        request.project = "small".into();
+        assert_eq!(
+            selector
+                .build_disk_budget(&request)
+                .unwrap()
+                .max_growth_bytes,
+            4 * rch_common::BuildDiskBudget::GIB
+        );
+        assert_eq!(
+            selector
+                .select(&pool, &request)
+                .await
+                .worker
+                .unwrap()
+                .config
+                .read()
+                .await
+                .id
+                .as_str(),
+            "hz3"
+        );
+        request.command = Some("cargo test --workspace --profile release".into());
+        assert!(
+            selector.select(&pool, &request).await.worker.is_none(),
+            "new profiles retain the cold prior"
+        );
+        request.command = Some("cargo test --workspace".into());
+        request.project = "unmeasured".into();
+        assert!(
+            selector.select(&pool, &request).await.worker.is_none(),
+            "a new workspace test is conservatively sized"
+        );
+    }
+
+    #[test]
+    fn automatic_disk_budget_respects_valid_floors_and_explicit_minima() {
+        let mut selector = WorkerSelector::new();
+        let mut request = tool_gate_request();
+        request.job_mode = false;
+        assert_eq!(selector.build_disk_budget(&request), None);
+        request.disk_headroom_gib = 3;
+        assert_eq!(
+            selector
+                .build_disk_budget(&request)
+                .unwrap()
+                .max_growth_bytes,
+            3 * rch_common::BuildDiskBudget::GIB
+        );
+        request.command = Some("cargo check".into());
+        assert_eq!(
+            selector
+                .build_disk_budget(&request)
+                .unwrap()
+                .max_growth_bytes,
+            4 * rch_common::BuildDiskBudget::GIB
+        );
+        request.disk_headroom_gib = 12;
+        assert_eq!(
+            selector
+                .build_disk_budget(&request)
+                .unwrap()
+                .max_growth_bytes,
+            12 * rch_common::BuildDiskBudget::GIB
+        );
+        for (floor, expected) in [(None, 0), (Some(0.0), 0), (Some(0.25), 1), (Some(13.0), 13)] {
+            selector.config.min_free_gb = floor;
+            assert_eq!(
+                selector.build_disk_budget(&request).unwrap().min_free_bytes,
+                expected * rch_common::BuildDiskBudget::GIB
+            );
+        }
+        for invalid in [f64::NAN, f64::INFINITY, -1.0] {
+            selector.config.min_free_gb = Some(invalid);
+            assert_eq!(
+                selector.build_disk_budget(&request).unwrap().min_free_bytes,
+                u64::MAX
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn declared_disk_budget_counts_other_projects_before_capacity_degrading() {
+        const CHILD_ENV: &str = "RCH_DISK_REFRESH_REAL_TRANSPORT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // The failed-refresh case requires a real, zero-timeout pool.
+            // Isolate it from the suite's mock transport and global overrides,
+            // which otherwise publish a successful 1024-GiB capacity probe.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "selection::tests::declared_disk_budget_counts_other_projects_before_capacity_degrading",
+                    "--nocapture",
+                ])
+                .env("RCH_MOCK_SSH", "0")
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("real transport disk refresh refusal exercised"),
+                "child must execute the failed-refresh assertions: {output:?}"
+            );
+            return;
+        }
         let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
         let history = Arc::new(crate::history::BuildHistory::new(10));
         selector.set_build_history(Arc::clone(&history));
@@ -7516,6 +9633,8 @@ mod tests {
                 None,
                 DiskHeadroomAdmission {
                     requested_gib: 64,
+                    floor_gib: 0,
+                    warm_policy: None,
                     capacity: worker.disk_capacity_observation().await,
                 },
                 Some(worker.endpoint_snapshot().await),
@@ -7523,7 +9642,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let excluded = HashSet::from(["active-project".into()]);
-        request.disk_headroom_gib = 37;
+        request.disk_headroom_gib = 27;
         assert!(
             selector
                 .select_with_exclusions(&pool, &request, &excluded)
@@ -7531,7 +9650,7 @@ mod tests {
                 .worker
                 .is_none()
         );
-        request.disk_headroom_gib = 36;
+        request.disk_headroom_gib = 26;
         assert_eq!(
             selector
                 .select_with_exclusions(&pool, &request, &excluded)
@@ -7551,7 +9670,7 @@ mod tests {
             .await;
         let mut fallback_request = request.clone();
         fallback_request.estimated_cores = 1;
-        fallback_request.disk_headroom_gib = 36;
+        fallback_request.disk_headroom_gib = 26;
         assert_eq!(
             selector
                 .try_fallback(&pool, &fallback_request, &excluded)
@@ -7573,6 +9692,9 @@ mod tests {
                     exit_code: 0,
                     duration_ms: None,
                     bytes_transferred: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                     timing: None,
                     cancellation: None,
                 },
@@ -7623,6 +9745,35 @@ mod tests {
                     .is_none()
             );
         }
+        // A real pool with no connection time left fails before dialing.
+        // Enter the automatic-refresh branch and prove an unsuccessful probe
+        // cannot turn released accounting into fresh free-space evidence.
+        selector.set_ssh_pool(Some(Arc::new(rch_common::SshPool::new(
+            rch_common::SshOptions {
+                connect_timeout: Duration::ZERO,
+                ..Default::default()
+            },
+        ))));
+        let refused = tokio::time::timeout(
+            Duration::from_secs(1),
+            selector.preview_with_exclusions(&pool, &request, &excluded),
+        )
+        .await
+        .expect("a failed capacity refresh must stay bounded");
+        assert!(refused.worker.is_none());
+        assert!(
+            refused
+                .diagnostics
+                .unwrap()
+                .workers
+                .iter()
+                .find(|entry| entry.worker_id.as_str() == "free-small")
+                .unwrap()
+                .reason_codes
+                .iter()
+                .any(|reason| reason == "disk_headroom_stale")
+        );
+        selector.set_ssh_pool(None);
         // Completion releases accounting, not the files. A fresh real sample
         // still has to prove the requested free bytes actually remain.
         let mut current_capacity = old_capacity.clone();
@@ -7650,6 +9801,155 @@ mod tests {
                 .as_deref(),
             Some("free-small")
         );
+        println!("real transport disk refresh refusal exercised");
+    }
+
+    /// A peer's source fence or occupied slots must not hide usable capacity
+    /// on another worker whose last build invalidated its disk sample. An
+    /// existing waiter must drive the same refresh as a newcomer (GH #155).
+    /// The capability transport is mocked; selection, durable budget release
+    /// and generation-fenced publication are the production paths.
+    #[tokio::test]
+    async fn stale_disk_capacity_refresh_precedes_mixed_fleet_contention() {
+        struct MockProbeGuard;
+        impl Drop for MockProbeGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        rch_common::mock::set_thread_mock_override(Some(true));
+        let _mock = MockProbeGuard;
+
+        for peer_busy in [false, true] {
+            for pinned in [false, true] {
+                for (job_mode, existing_waiter) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+                    request.estimated_cores = 1;
+                    request.job_mode = job_mode;
+                    if pinned {
+                        request.preferred_workers =
+                            vec![WorkerId::new("active-project"), WorkerId::new("free-small")];
+                    }
+                    let history = Arc::new(crate::history::BuildHistory::new(10));
+                    selector.set_build_history(Arc::clone(&history));
+                    selector.set_ssh_pool(Some(Arc::new(rch_common::SshPool::new(
+                        rch_common::SshOptions::default(),
+                    ))));
+                    let peer = pool.get(&WorkerId::new("active-project")).await.unwrap();
+                    let free = pool.get(&WorkerId::new("free-small")).await.unwrap();
+                    let excluded = if peer_busy {
+                        assert!(peer.reserve_slots(3).await);
+                        HashSet::new()
+                    } else {
+                        HashSet::from(["active-project".to_string()])
+                    };
+                    let active = history
+                        .try_start_active_build_with_waiter(
+                            "finished-project".into(),
+                            "free-small".into(),
+                            "cargo check".into(),
+                            0,
+                            Some("finished-disk-owner".into()),
+                            1,
+                            rch_common::BuildLocation::Remote,
+                            None,
+                            DiskHeadroomAdmission {
+                                requested_gib: 4,
+                                floor_gib: 10,
+                                capacity: free.disk_capacity_observation().await,
+                                warm_policy: None,
+                            },
+                            Some(free.endpoint_snapshot().await),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let in_flight_probe = free.capability_probe_context().await;
+                    let old_capacity = free.capabilities().await;
+                    history
+                        .complete_durable(
+                            active.id,
+                            "free-small",
+                            Some("finished-disk-owner"),
+                            crate::history::BuildCompletion {
+                                exit_code: 0,
+                                duration_ms: None,
+                                bytes_transferred: None,
+                                disk_peak_output_bytes: None,
+                                disk_peak_growth_bytes: None,
+                                disk_observation: None,
+                                timing: None,
+                                cancellation: None,
+                            },
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        selector
+                            .disk_headroom_failure(&free, "free-small", &request)
+                            .await,
+                        Some(DiskHeadroomRejection::Stale),
+                        "completion must invalidate the old free-space sample"
+                    );
+
+                    if existing_waiter {
+                        let probe_guard = free.try_capability_probe().unwrap();
+                        let (waiting, candidates) = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            selector.select_with_queue_candidates(&pool, &request, &excluded, true),
+                        )
+                        .await
+                        .expect("an overlapping probe must not block the queue poll");
+                        assert!(waiting.worker.is_none());
+                        assert_eq!(waiting.reason, SelectionReason::AllWorkersBusy);
+                        assert!(candidates.contains("free-small"));
+                        assert!(waiting.diagnostics.unwrap().workers.iter().any(|worker| {
+                            worker.worker_id.as_str() == "free-small"
+                                && worker
+                                    .reason_codes
+                                    .iter()
+                                    .any(|code| code == "disk_headroom_awaiting_probe")
+                        }));
+                        // A pre-completion probe can finish while the request
+                        // waits, but its publication cannot fund admission.
+                        assert!(
+                            free.publish_capabilities(in_flight_probe, old_capacity)
+                                .await
+                        );
+                        assert_eq!(
+                            selector
+                                .disk_headroom_failure(&free, "free-small", &request)
+                                .await,
+                            Some(DiskHeadroomRejection::Stale),
+                        );
+                        assert_eq!(free.used_slots(), 0);
+                        assert_eq!(history.reserved_disk_headroom_gib("free-small"), 0);
+                        drop(probe_guard);
+                    }
+
+                    let result = selector
+                        .select_with_waiter(&pool, &request, &excluded, existing_waiter)
+                        .await;
+                    let selected = result.worker.unwrap_or_else(|| {
+                        panic!(
+                            "peer_busy={peer_busy}, pinned={pinned}, job_mode={job_mode}, \
+                             existing_waiter={existing_waiter}: {:?}",
+                            result.reason
+                        )
+                    });
+                    assert_eq!(selected.config.read().await.id.as_str(), "free-small");
+                    assert_eq!(
+                        free.capabilities().await.build_disk_free_gb,
+                        Some(1024.0),
+                        "selection must obtain the mock probe's new sample, not waive freshness"
+                    );
+                    assert_eq!(peer.used_slots(), if peer_busy { 3 } else { 0 });
+                    assert_eq!(free.used_slots(), 0, "selection does not reserve slots");
+                    assert_eq!(history.reserved_disk_headroom_gib("free-small"), 0);
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -7846,13 +10146,17 @@ mod tests {
                 memory_pressure: Some(10.0),
                 telemetry_age_secs: Some(5),
                 telemetry_fresh: true,
+                telemetry_received_at_unix_ms: None,
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
         pool.add_worker_state(small_critical).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "degraded-must-respect-pressure".to_string(),
             command: Some("cargo build --release".to_string()),
@@ -7911,8 +10215,11 @@ mod tests {
         assert!(busy.reserve_slots(8).await);
         pool.add_worker_state(busy).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "os-gate-hijack".to_string(),
             command: Some("cargo build --release".to_string()),
@@ -7986,13 +10293,17 @@ mod tests {
                 memory_pressure: Some(15.0),
                 telemetry_age_secs: Some(8),
                 telemetry_fresh: true,
+                telemetry_received_at_unix_ms: None,
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
         pool.add_worker_state(critical).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "os-gate-plus-pressure".to_string(),
             command: Some("cargo build --release".to_string()),
@@ -8032,8 +10343,11 @@ mod tests {
             .await;
         pool.add_worker_state(flapping).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "topology-flap".to_string(),
             command: Some("cargo check".to_string()),
@@ -8059,6 +10373,8 @@ mod tests {
                 rustc_version: Some("1.87.0".to_string()),
                 projects_root_ok: Some(true),
                 projects_root_checked_at_unix_ms: Some(1_700_000_100_000),
+                build_disk_free_gb: Some(100.0),
+                build_disk_total_gb: Some(200.0),
                 ..Default::default()
             })
             .await;
@@ -8069,6 +10385,885 @@ mod tests {
             .expect("expected worker to recover after explicit revalidation");
         assert_eq!(selected.config.read().await.id.as_str(), "flapping");
         assert_eq!(second.reason, SelectionReason::Success);
+    }
+
+    async fn assert_toolchain_probe_pending<F: std::future::Future>(
+        mut probe: std::pin::Pin<&mut F>,
+    ) {
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(probe.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn coalesced_toolchain_preflight_burst_shares_one_current_verdict() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for usable in [false, true] {
+            let worker = Arc::new(make_worker("shared-toolchain", 8, 50.0));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed_calls = Arc::clone(&calls);
+            let (release, completion) = tokio::sync::oneshot::channel();
+            let mut owner = Box::pin(coalesced_toolchain_preflight_with(
+                &worker,
+                "nightly",
+                |_, _| async move {
+                    observed_calls.fetch_add(1, Ordering::SeqCst);
+                    completion.await.unwrap()
+                },
+            ));
+            assert_toolchain_probe_pending(owner.as_mut()).await;
+
+            let mut callers = tokio::task::JoinSet::new();
+            let mut started = Vec::new();
+            for _ in 0..15 {
+                let worker = Arc::clone(&worker);
+                let (polled, started_rx) = tokio::sync::oneshot::channel();
+                started.push(started_rx);
+                callers.spawn(async move {
+                    let mut waiter = Box::pin(coalesced_toolchain_preflight_with(
+                        &worker,
+                        "nightly",
+                        |_, _| async {
+                            panic!("a follower must reuse the current completed verdict")
+                        },
+                    ));
+                    assert_toolchain_probe_pending(waiter.as_mut()).await;
+                    polled.send(()).unwrap();
+                    waiter.await
+                });
+            }
+            for started in started {
+                started.await.unwrap();
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // Sharing is scoped to one toolchain on one worker. Independent
+            // useful capacity stays available while this concrete probe waits.
+            let independent = make_worker("independent-toolchain", 8, 50.0);
+            for (worker, toolchain) in [(&*worker, "stable"), (&independent, "nightly")] {
+                assert!(
+                    coalesced_toolchain_preflight_with(worker, toolchain, |_, _| async { Ok(()) })
+                        .await
+                        .is_none()
+                );
+            }
+
+            let verdict = if usable {
+                Ok(())
+            } else {
+                Err("toolchain_preflight_command_failed:1:not installed".to_owned())
+            };
+            let expected = verdict.clone().err();
+            release.send(verdict).unwrap();
+            assert_eq!(owner.await, expected);
+            let mut completed = 0;
+            while let Some(result) = callers.join_next().await {
+                assert_eq!(result.unwrap(), expected);
+                completed += 1;
+            }
+            assert_eq!(completed, 15);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let cached = worker.toolchain_preflight_status("nightly").await.unwrap();
+            assert_eq!(cached.usable, usable);
+            assert_eq!(cached.reason, expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coalesced_toolchain_waiter_deadline_does_not_cancel_the_owner() {
+        let worker = make_worker("toolchain-waiter-deadline", 8, 50.0);
+        let now = tokio::time::Instant::now();
+        let (release, completion) = tokio::sync::oneshot::channel();
+        let mut owner = Box::pin(coalesced_toolchain_preflight_until(
+            &worker,
+            "nightly",
+            now + Duration::from_secs(30),
+            |_| async { completion.await.unwrap() },
+        ));
+        assert_toolchain_probe_pending(owner.as_mut()).await;
+        let mut waiter = Box::pin(coalesced_toolchain_preflight_until(
+            &worker,
+            "nightly",
+            now + Duration::from_secs(1),
+            |_| async { panic!("an expired follower must not start remote I/O") },
+        ));
+        assert_toolchain_probe_pending(waiter.as_mut()).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(waiter.await.as_deref(), Some("toolchain_preflight_timeout"));
+        assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+        release.send(Ok(())).unwrap();
+        assert!(owner.await.is_none());
+        assert!(
+            worker
+                .toolchain_preflight_status("nightly")
+                .await
+                .unwrap()
+                .usable
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coalesced_toolchain_cancelled_owner_yields_without_renewing_waiter_deadline() {
+        for finish_in_time in [false, true] {
+            let worker = make_worker("toolchain-cancelled-owner", 8, 50.0);
+            let now = tokio::time::Instant::now();
+            let (release_old, old_completion) = tokio::sync::oneshot::channel();
+            let mut owner = Box::pin(coalesced_toolchain_preflight_until(
+                &worker,
+                "nightly",
+                now + Duration::from_secs(30),
+                |_| async { old_completion.await.unwrap() },
+            ));
+            assert_toolchain_probe_pending(owner.as_mut()).await;
+            let started = std::cell::Cell::new(false);
+            let (release_new, new_completion) = tokio::sync::oneshot::channel();
+            let mut waiter = Box::pin(coalesced_toolchain_preflight_until(
+                &worker,
+                "nightly",
+                now + Duration::from_secs(3),
+                |_| async {
+                    started.set(true);
+                    new_completion.await.unwrap()
+                },
+            ));
+            assert_toolchain_probe_pending(waiter.as_mut()).await;
+            assert!(!started.get());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            drop(owner);
+            assert!(
+                release_old.send(Ok(())).is_err(),
+                "cancelled probe must be dropped"
+            );
+            assert_toolchain_probe_pending(waiter.as_mut()).await;
+            assert!(
+                started.get(),
+                "a waiting build takes over the cancelled probe"
+            );
+
+            if finish_in_time {
+                release_new.send(Ok(())).unwrap();
+                assert!(waiter.await.is_none());
+                assert!(
+                    worker
+                        .toolchain_preflight_status("nightly")
+                        .await
+                        .unwrap()
+                        .usable
+                );
+            } else {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert_eq!(waiter.await.as_deref(), Some("toolchain_preflight_timeout"));
+                assert!(
+                    release_new.send(Ok(())).is_err(),
+                    "expired successor must be dropped"
+                );
+                assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+                assert!(
+                    coalesced_toolchain_preflight_until(
+                        &worker,
+                        "nightly",
+                        tokio::time::Instant::now() + Duration::from_secs(1),
+                        |_| async { Ok(()) },
+                    )
+                    .await
+                    .is_none(),
+                    "a later request must not inherit an abandoned flight"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coalesced_toolchain_refresh_wakes_waiters_and_fences_old_owners() {
+        for reload in [false, true] {
+            let worker = make_worker("toolchain-flight-refresh", 8, 50.0);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let (release_old, old_completion) = tokio::sync::oneshot::channel();
+            let mut old = Box::pin(coalesced_toolchain_preflight_until(
+                &worker,
+                "nightly",
+                deadline,
+                |_| async { old_completion.await.unwrap() },
+            ));
+            assert_toolchain_probe_pending(old.as_mut()).await;
+            let started = std::cell::Cell::new(false);
+            let (release_new, new_completion) = tokio::sync::oneshot::channel();
+            let mut fresh = Box::pin(coalesced_toolchain_preflight_until(
+                &worker,
+                "nightly",
+                deadline,
+                |_| async {
+                    started.set(true);
+                    new_completion.await.unwrap()
+                },
+            ));
+            assert_toolchain_probe_pending(fresh.as_mut()).await;
+            if reload {
+                worker.invalidate_toolchain_preflight().await;
+            } else {
+                worker
+                    .set_capabilities(WorkerCapabilities::mock_with_rust())
+                    .await;
+            }
+            // The new generation can start before the obsolete probe is even
+            // polled again. Refresh does not wait for its network allowance.
+            assert_toolchain_probe_pending(fresh.as_mut()).await;
+            assert!(started.get());
+            release_old.send(Ok(())).unwrap();
+            assert_eq!(old.await.as_deref(), Some("toolchain_preflight_superseded"));
+            assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+
+            // Dropping the revoked owner must not erase the replacement's
+            // flight and let a third selection supersede the fresh probe.
+            let mut follower = Box::pin(coalesced_toolchain_preflight_until(
+                &worker,
+                "nightly",
+                deadline,
+                |_| async { panic!("a revoked owner cannot release its replacement") },
+            ));
+            assert_toolchain_probe_pending(follower.as_mut()).await;
+            let reason = "toolchain_preflight_command_failed:1:removed after refresh";
+            release_new.send(Err(reason.to_owned())).unwrap();
+            assert_eq!(fresh.await.as_deref(), Some(reason));
+            assert_eq!(follower.await.as_deref(), Some(reason));
+            let cached = worker.toolchain_preflight_status("nightly").await.unwrap();
+            assert!(!cached.usable);
+            assert_eq!(cached.reason.as_deref(), Some(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_toolchain_disable_revokes_owner_and_never_probes_for_waiters() {
+        let worker = make_worker("toolchain-flight-disabled", 8, 50.0);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (release, completion) = tokio::sync::oneshot::channel();
+        let mut owner = Box::pin(coalesced_toolchain_preflight_until(
+            &worker,
+            "nightly",
+            deadline,
+            |_| async { completion.await.unwrap() },
+        ));
+        assert_toolchain_probe_pending(owner.as_mut()).await;
+        let mut waiter = Box::pin(coalesced_toolchain_preflight_until(
+            &worker,
+            "nightly",
+            deadline,
+            |_| async { panic!("a disabled worker cannot start a successor probe") },
+        ));
+        assert_toolchain_probe_pending(waiter.as_mut()).await;
+        worker.disable(Some("operator request".to_owned())).await;
+        assert_eq!(
+            owner.await.as_deref(),
+            Some("toolchain_preflight_lifecycle_changed")
+        );
+        assert!(
+            release.send(Ok(())).is_err(),
+            "revoked remote work must be dropped"
+        );
+        assert_eq!(
+            waiter.await.as_deref(),
+            Some("toolchain_preflight_lifecycle_changed")
+        );
+        assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+        assert!(worker.is_disabled().await);
+    }
+
+    #[test]
+    fn toolchain_preflight_classifies_command_transport_and_interrupted_exits() {
+        for (exit_code, reason) in [
+            (0, None),
+            (1, Some("toolchain_preflight_command_failed")),
+            (101, Some("toolchain_preflight_command_failed")),
+            (123, Some("toolchain_preflight_command_failed")),
+            (124, Some("toolchain_preflight_inconclusive")),
+            (125, Some("toolchain_preflight_inconclusive")),
+            (126, Some("toolchain_preflight_command_failed")),
+            (127, Some("toolchain_preflight_command_failed")),
+            (128, Some("toolchain_preflight_inconclusive")),
+            (130, Some("toolchain_preflight_inconclusive")),
+            (137, Some("toolchain_preflight_inconclusive")),
+            (143, Some("toolchain_preflight_inconclusive")),
+            (255, Some("toolchain_preflight_transport_failed")),
+            (-1, Some("toolchain_preflight_inconclusive")),
+            (256, Some("toolchain_preflight_inconclusive")),
+        ] {
+            let result = toolchain_preflight_command_result(rch_common::CommandResult {
+                exit_code,
+                stdout: String::new(),
+                stderr: " probe failed\nsecond line\r\n".into(),
+                duration_ms: 10,
+            });
+            assert_eq!(
+                result.err(),
+                reason.map(|reason| format!("{reason}:{exit_code}:probe failed second line")),
+                "exit {exit_code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn toolchain_preflight_transient_exits_reprobe_without_authorizing_failed_commands() {
+        let _guard = test_guard!();
+        for exit_code in [255, 137, -1, 124, 125, 1, 126, 127] {
+            let pool = WorkerPool::new();
+            let worker = make_worker("recovering-probe", 8, 50.0);
+            worker
+                .set_capabilities(WorkerCapabilities::mock_with_rust())
+                .await;
+            pool.add_worker_state(worker).await;
+            let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+            let worker = pool.get(&WorkerId::new("recovering-probe")).await.unwrap();
+            let mut request = tool_gate_request();
+            request.job_mode = false;
+            request.command = Some("cargo check".into());
+            request.required_runtime = RequiredRuntime::Rust;
+            request.toolchain = Some(ToolchainInfo::new(
+                "nightly",
+                Some("2026-11-11".into()),
+                "nightly-2026-11-11",
+            ));
+            let requirements = ExecutionRequirements::new(&request);
+            let toolchain = requirements.preflight_toolchain().unwrap();
+            let failure = toolchain_preflight_with(&worker, toolchain, |_, _| {
+                std::future::ready(toolchain_preflight_command_result(
+                    rch_common::CommandResult {
+                        exit_code,
+                        stdout: String::new(),
+                        stderr: "probe did not establish a working toolchain".into(),
+                        duration_ms: 1,
+                    },
+                ))
+            })
+            .await
+            .expect("all nonzero statuses refuse the current request");
+            let selected = selector.select(&pool, &request).await;
+            assert!(selected.worker.is_none(), "exit {exit_code}");
+            assert_eq!(selected.reason, SelectionReason::AllWorkersFailedPreflight);
+            assert_eq!(worker.used_slots(), 0);
+            assert_eq!(
+                toolchain_preflight_with(&worker, toolchain, |_, _| async {
+                    panic!("fresh failures must retain the transient backoff");
+                })
+                .await
+                .as_deref(),
+                Some(failure.as_str())
+            );
+
+            // Advance only this verdict's age. No sleep, global clock change,
+            // refresh or daemon restart is needed to retry transient failures.
+            worker
+                .record_toolchain_preflight_at(
+                    toolchain.into(),
+                    false,
+                    Some(failure.clone()),
+                    chrono::Utc::now().timestamp_millis() - 120_000,
+                )
+                .await;
+            assert!(
+                worker
+                    .reserve_slots_for_selection(
+                        1,
+                        &worker.endpoint_snapshot().await,
+                        &requirements,
+                        None,
+                    )
+                    .await
+                    .is_none(),
+                "expiry alone cannot authorize a build"
+            );
+            let probed = std::cell::Cell::new(false);
+            let result = toolchain_preflight_with(&worker, toolchain, |_, _| {
+                probed.set(true);
+                std::future::ready(toolchain_preflight_command_result(
+                    rch_common::CommandResult {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: 1,
+                    },
+                ))
+            })
+            .await;
+            if matches!(exit_code, 1 | 126 | 127) {
+                assert!(!probed.get(), "a real command failure retains the full TTL");
+                assert_eq!(result.as_deref(), Some(failure.as_str()));
+                assert!(selector.select(&pool, &request).await.worker.is_none());
+            } else {
+                assert!(
+                    probed.get(),
+                    "exit {exit_code} must be reprobed after backoff"
+                );
+                assert!(result.is_none());
+                let selected = selector.select(&pool, &request).await;
+                assert_eq!(selected.reason, SelectionReason::Success);
+                assert!(Arc::ptr_eq(&worker, selected.worker.as_ref().unwrap()));
+                assert!(
+                    worker
+                        .reserve_slots_for_selection(
+                            1,
+                            &worker.endpoint_snapshot().await,
+                            &requirements,
+                            selected.circuit_permit.as_ref(),
+                        )
+                        .await
+                        .is_some()
+                );
+                assert_eq!(worker.used_slots(), 1);
+                worker.release_slots(1).await;
+            }
+            assert_eq!(worker.used_slots(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn toolchain_preflight_refresh_restores_selection_and_repeated_reservation() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        let worker = make_worker("installed-toolchain", 8, 50.0);
+        worker
+            .set_capabilities(WorkerCapabilities::mock_with_rust())
+            .await;
+        pool.add_worker_state(worker).await;
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+        let worker = pool
+            .get(&WorkerId::new("installed-toolchain"))
+            .await
+            .unwrap();
+        let mut request = tool_gate_request();
+        request.job_mode = false;
+        request.command = Some("cargo build".into());
+        request.required_runtime = RequiredRuntime::Rust;
+        request.toolchain = Some(ToolchainInfo::new(
+            "nightly",
+            Some("2026-11-11".into()),
+            "nightly-2026-11-11",
+        ));
+        let requirements = ExecutionRequirements::new(&request);
+        let toolchain = requirements.preflight_toolchain().unwrap();
+        let missing = "toolchain_preflight_command_failed:1:not installed";
+        assert_eq!(
+            toolchain_preflight_with(&worker, toolchain, |_, _| {
+                std::future::ready(Err(missing.to_owned()))
+            })
+            .await
+            .as_deref(),
+            Some(missing)
+        );
+        for _ in 0..3 {
+            let result = selector.select(&pool, &request).await;
+            assert!(result.worker.is_none());
+            assert_eq!(result.reason, SelectionReason::AllWorkersFailedPreflight);
+            assert_eq!(worker.used_slots(), 0);
+        }
+
+        // A successful inventory refresh cannot manufacture execution proof.
+        // A genuinely missing toolchain still fails its new concrete probe.
+        let caps = worker.capabilities().await;
+        worker.set_capabilities(caps.clone()).await;
+        let probed = std::cell::Cell::new(false);
+        assert_eq!(
+            toolchain_preflight_with(&worker, toolchain, |_, _| {
+                probed.set(true);
+                std::future::ready(Err(missing.to_owned()))
+            })
+            .await
+            .as_deref(),
+            Some(missing)
+        );
+        assert!(probed.get());
+        assert!(selector.select(&pool, &request).await.worker.is_none());
+
+        // Installation followed by a published refresh makes the next build
+        // re-execute preflight immediately, without TTL expiry or a restart.
+        worker.set_capabilities(caps.clone()).await;
+        let probed = std::cell::Cell::new(false);
+        assert!(
+            toolchain_preflight_with(&worker, toolchain, |_, _| {
+                probed.set(true);
+                std::future::ready(Ok(()))
+            })
+            .await
+            .is_none()
+        );
+        assert!(probed.get());
+        for _ in 0..3 {
+            let selected = selector.select(&pool, &request).await;
+            assert_eq!(selected.reason, SelectionReason::Success);
+            let selected_worker = selected.worker.unwrap();
+            assert!(Arc::ptr_eq(&worker, &selected_worker));
+            assert!(
+                worker
+                    .reserve_slots_for_selection(
+                        1,
+                        &worker.endpoint_snapshot().await,
+                        &requirements,
+                        selected.circuit_permit.as_ref(),
+                    )
+                    .await
+                    .is_some()
+            );
+            assert_eq!(worker.used_slots(), 1);
+            worker.release_slots(1).await;
+        }
+
+        // Removal or a broken entry point after success cannot inherit that
+        // success through a later inventory refresh, even if facts look alike.
+        worker.set_capabilities(caps).await;
+        assert_eq!(
+            toolchain_preflight_with(&worker, toolchain, |_, _| {
+                std::future::ready(Err(missing.to_owned()))
+            })
+            .await
+            .as_deref(),
+            Some(missing)
+        );
+        assert!(selector.select(&pool, &request).await.worker.is_none());
+        assert_eq!(worker.used_slots(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn toolchain_preflight_refresh_and_reload_reject_in_flight_old_verdicts() {
+        for reload in [false, true] {
+            for old_success in [false, true] {
+                let worker = make_worker("inventory-preflight-race", 8, 50.0);
+                worker
+                    .set_capabilities(WorkerCapabilities::mock_with_rust())
+                    .await;
+                let (release, waiting) = tokio::sync::oneshot::channel();
+                let old = toolchain_preflight_with(&worker, "nightly", |_, _| async {
+                    waiting.await.unwrap();
+                    if old_success {
+                        Ok(())
+                    } else {
+                        Err("toolchain_preflight_command_failed:1:old failure".into())
+                    }
+                });
+                tokio::pin!(old);
+                assert_toolchain_probe_pending(old.as_mut()).await;
+                if reload {
+                    worker.invalidate_toolchain_preflight().await;
+                } else {
+                    worker
+                        .set_capabilities(WorkerCapabilities::mock_with_rust())
+                        .await;
+                }
+                let fresh = toolchain_preflight_with(&worker, "nightly", |_, _| {
+                    std::future::ready(if old_success {
+                        Err("toolchain_preflight_command_failed:1:new failure".into())
+                    } else {
+                        Ok(())
+                    })
+                })
+                .await;
+                assert_eq!(fresh.is_none(), !old_success);
+                release.send(()).unwrap();
+                assert_eq!(
+                    old.await,
+                    fresh,
+                    "only the newer verdict can serve this build"
+                );
+                let cached = worker.toolchain_preflight_status("nightly").await.unwrap();
+                assert_eq!(cached.usable, !old_success);
+                assert_eq!(cached.reason, fresh);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_toolchain_preflight_latest_attempt_wins_in_either_completion_order() {
+        for old_finishes_first in [false, true] {
+            for old_success in [false, true] {
+                let worker = make_worker("concurrent-toolchain", 8, 50.0);
+                let (release_old, waiting_old) = tokio::sync::oneshot::channel();
+                let (release_new, waiting_new) = tokio::sync::oneshot::channel();
+                let old = toolchain_preflight_with(&worker, "nightly", |_, _| async {
+                    waiting_old.await.unwrap();
+                    if old_success {
+                        Ok(())
+                    } else {
+                        Err("toolchain_preflight_command_failed:1:old failure".into())
+                    }
+                });
+                let new = toolchain_preflight_with(&worker, "nightly", |_, _| async {
+                    waiting_new.await.unwrap();
+                    if old_success {
+                        Err("toolchain_preflight_command_failed:1:new failure".into())
+                    } else {
+                        Ok(())
+                    }
+                });
+                tokio::pin!(old, new);
+                assert_toolchain_probe_pending(old.as_mut()).await;
+                assert_toolchain_probe_pending(new.as_mut()).await;
+                let fresh;
+                if old_finishes_first {
+                    release_old.send(()).unwrap();
+                    assert_eq!(old.await.as_deref(), Some("toolchain_preflight_superseded"));
+                    assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+                    release_new.send(()).unwrap();
+                    fresh = new.await;
+                } else {
+                    release_new.send(()).unwrap();
+                    fresh = new.await;
+                    release_old.send(()).unwrap();
+                    assert_eq!(old.await, fresh, "reuse only the newer completed verdict");
+                }
+                assert_eq!(fresh.is_none(), !old_success);
+                let cached = worker.toolchain_preflight_status("nightly").await.unwrap();
+                assert_eq!(cached.usable, !old_success);
+                assert_eq!(cached.reason, fresh);
+                assert_eq!(
+                    toolchain_preflight_with(&worker, "nightly", |_, _| async {
+                        panic!("the winning current verdict must be reused");
+                    })
+                    .await,
+                    fresh
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn toolchain_preflight_supersession_without_new_evidence_stays_fail_closed() {
+        for boundary in ["refresh", "reload", "cancelled-newer-probe"] {
+            for old_success in [false, true] {
+                let worker = make_worker("unproved-toolchain", 8, 50.0);
+                let (release, waiting) = tokio::sync::oneshot::channel();
+                let mut old =
+                    Box::pin(toolchain_preflight_with(&worker, "nightly", |_, _| async {
+                        waiting.await.unwrap();
+                        if old_success {
+                            Ok(())
+                        } else {
+                            Err("toolchain_preflight_command_failed:1:old failure".into())
+                        }
+                    }));
+                assert_toolchain_probe_pending(old.as_mut()).await;
+                match boundary {
+                    "refresh" => {
+                        worker
+                            .set_capabilities(WorkerCapabilities::mock_with_rust())
+                            .await
+                    }
+                    "reload" => worker.invalidate_toolchain_preflight().await,
+                    "cancelled-newer-probe" => {
+                        let mut newer =
+                            Box::pin(toolchain_preflight_with(&worker, "nightly", |_, _| {
+                                std::future::pending::<Result<(), String>>()
+                            }));
+                        assert_toolchain_probe_pending(newer.as_mut()).await;
+                        drop(newer);
+                    }
+                    _ => unreachable!(),
+                }
+                release.send(()).unwrap();
+                assert_eq!(
+                    old.await.as_deref(),
+                    Some("toolchain_preflight_superseded"),
+                    "{boundary}"
+                );
+                assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+                assert!(
+                    toolchain_preflight_with(&worker, "nightly", |_, _| {
+                        std::future::ready(Ok(()))
+                    })
+                    .await
+                    .is_none(),
+                    "a new attempt may still recover without restarting"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_or_future_toolchain_preflight_reprobes_instead_of_reusing_verdict() {
+        for checked_at in [0, i64::MAX] {
+            for old_usable in [false, true] {
+                let worker = make_worker("expired-verdict", 8, 50.0);
+                worker
+                    .record_toolchain_preflight_at(
+                        "nightly".into(),
+                        old_usable,
+                        (!old_usable)
+                            .then(|| "toolchain_preflight_command_failed:1:old failure".into()),
+                        checked_at,
+                    )
+                    .await;
+                let probed = std::cell::Cell::new(false);
+                let result = toolchain_preflight_with(&worker, "nightly", |_, _| {
+                    probed.set(true);
+                    std::future::ready(if old_usable {
+                        Err("toolchain_preflight_command_failed:1:current failure".into())
+                    } else {
+                        Ok(())
+                    })
+                })
+                .await;
+                assert!(
+                    probed.get(),
+                    "old success and failure both require a new probe"
+                );
+                assert_eq!(result.is_none(), !old_usable);
+                let current = worker.toolchain_preflight_status("nightly").await.unwrap();
+                assert_eq!(current.usable, !old_usable);
+                assert_eq!(current.reason, result);
+                assert!(current.is_fresh(TOOLCHAIN_PREFLIGHT_TTL));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn toolchain_preflight_accepts_loaded_worker_only_within_scaled_budget() {
+        for (scale, expected_usable) in [(1.0, false), (2.0, true)] {
+            let worker = make_worker("loaded-toolchain", 8, 50.0);
+            let budget = rch_common::timing::TimingScale::try_from(scale)
+                .unwrap()
+                .duration(
+                    TOOLCHAIN_PREFLIGHT_CONNECT_TIMEOUT + TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT,
+                )
+                + Duration::from_secs(1);
+            let result = toolchain_preflight_until(
+                &worker,
+                "nightly",
+                tokio::time::Instant::now() + budget,
+                |_| async {
+                    tokio::time::sleep(Duration::from_secs(25)).await;
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result.is_none(), expected_usable, "scale={scale}");
+            assert_eq!(
+                worker.toolchain_preflight_status("nightly").await.is_some(),
+                expected_usable,
+                "an elapsed probe must not install a verdict"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn toolchain_preflight_late_ready_results_do_not_poison_recovery() {
+        for success in [false, true] {
+            for lateness in [Duration::ZERO, Duration::from_millis(1)] {
+                let worker = make_worker("late-toolchain", 8, 50.0);
+                let budget = Duration::from_secs(20);
+                let deadline = tokio::time::Instant::now() + budget;
+                let probe = toolchain_preflight_until(&worker, "nightly", deadline, |_| async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    if success {
+                        Ok(())
+                    } else {
+                        Err("toolchain_preflight_command_failed:1:old_failure".to_string())
+                    }
+                });
+                tokio::pin!(probe);
+                assert_toolchain_probe_pending(probe.as_mut()).await;
+                // The result becomes ready earlier, but the dispatcher does
+                // not poll it until the enclosing control budget has expired.
+                tokio::time::advance(budget + lateness).await;
+                assert_eq!(probe.await.as_deref(), Some("toolchain_preflight_timeout"));
+                assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+
+                // In particular, a late failure must not exclude a healthy
+                // worker for the 60-second transient or ten-minute real TTL.
+                assert!(
+                    toolchain_preflight_with(&worker, "nightly", |_, _| std::future::ready(Ok(())))
+                        .await
+                        .is_none()
+                );
+                assert!(
+                    worker
+                        .toolchain_preflight_status("nightly")
+                        .await
+                        .unwrap()
+                        .usable
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn toolchain_preflight_deadline_covers_publication_lock_wait() {
+        let worker = make_worker("publication-delayed-toolchain", 8, 50.0);
+        let (ready, release) = tokio::sync::oneshot::channel::<()>();
+        let budget = Duration::from_secs(20);
+        let probe = toolchain_preflight_until(
+            &worker,
+            "nightly",
+            tokio::time::Instant::now() + budget,
+            |_| async {
+                release.await.unwrap();
+                Ok(())
+            },
+        );
+        tokio::pin!(probe);
+        assert_toolchain_probe_pending(probe.as_mut()).await;
+        let admission = worker.background_probe().await.unwrap();
+        let publication = worker.lock_network_publication(&admission).await.unwrap();
+        ready.send(()).unwrap();
+        assert_toolchain_probe_pending(probe.as_mut()).await;
+        tokio::time::advance(budget).await;
+        drop(publication);
+        assert_eq!(probe.await.as_deref(), Some("toolchain_preflight_timeout"));
+        assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_toolchain_preflight_cannot_start_after_deadline() {
+        let worker = make_worker("queued-toolchain", 8, 50.0);
+        let admission = worker.background_probe().await.unwrap();
+        let publication = worker.lock_network_publication(&admission).await.unwrap();
+        let started = std::cell::Cell::new(false);
+        let budget = Duration::from_secs(20);
+        let probe = toolchain_preflight_until(
+            &worker,
+            "nightly",
+            tokio::time::Instant::now() + budget,
+            |_| {
+                started.set(true);
+                std::future::ready(Ok(()))
+            },
+        );
+        tokio::pin!(probe);
+        assert_toolchain_probe_pending(probe.as_mut()).await;
+        tokio::time::advance(budget).await;
+        drop(publication);
+        assert_eq!(probe.await.as_deref(), Some("toolchain_preflight_timeout"));
+        assert!(!started.get(), "an expired lock waiter must not connect");
+        assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_toolchain_preflight_never_starts_remote_work() {
+        let worker = make_worker("expired-toolchain", 8, 50.0);
+        let result = toolchain_preflight_until(
+            &worker,
+            "nightly",
+            tokio::time::Instant::now(),
+            |_| -> std::future::Ready<Result<(), String>> {
+                panic!("an expired preflight must not connect");
+            },
+        )
+        .await;
+        assert_eq!(result.as_deref(), Some("toolchain_preflight_timeout"));
+        assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+        let endpoint = worker.endpoint_snapshot().await;
+        assert_eq!(
+            probe_worker_toolchain(
+                endpoint.config,
+                "nightly",
+                &[],
+                &BTreeMap::new(),
+                None,
+                tokio::time::Instant::now(),
+            )
+            .await
+            .unwrap_err(),
+            "toolchain_preflight_timeout"
+        );
     }
 
     #[tokio::test]
@@ -8098,7 +11293,7 @@ mod tests {
         let version = version.split_whitespace().nth(1).unwrap();
         let toolchain = ToolchainInfo::native(version).unwrap().rustup_toolchain();
         let run = |environment: &BTreeMap<String, String>, identity: &str| {
-            let command = toolchain_preflight_command(identity, environment).unwrap();
+            let command = toolchain_preflight_command(identity, &[], environment).unwrap();
             let output = std::process::Command::new("/bin/sh")
                 .args(["-c", &command])
                 .env_clear()
@@ -8129,14 +11324,14 @@ mod tests {
         let baseline_key = baseline.toolchain_preflight_key(&toolchain);
         let configured_key = selector.toolchain_preflight_key(&toolchain);
         assert_ne!(baseline_key, configured_key);
-        let failed = toolchain_preflight_with(&worker, &baseline_key, |_| async {
+        let failed = toolchain_preflight_with(&worker, &baseline_key, |_, _| async {
             run(&BTreeMap::new(), &toolchain)
         })
         .await
         .unwrap();
         assert!(failed.contains("no such command: `clippy`"), "{failed}");
         assert_eq!(
-            toolchain_preflight_with(&worker, &configured_key, |_| async {
+            toolchain_preflight_with(&worker, &configured_key, |_, _| async {
                 run(&selector.remote_environment, &toolchain)
             })
             .await,
@@ -8144,14 +11339,14 @@ mod tests {
         );
         // Reusing the same evidence does not execute a second probe.
         assert_eq!(
-            toolchain_preflight_with(&worker, &configured_key, |_| async {
+            toolchain_preflight_with(&worker, &configured_key, |_, _| async {
                 panic!("same environment should reuse successful preflight")
             })
             .await,
             None
         );
         assert_eq!(
-            toolchain_preflight_with(&worker, &baseline_key, |_| async {
+            toolchain_preflight_with(&worker, &baseline_key, |_, _| async {
                 panic!("configured success must not replace the missing-tool refusal")
             })
             .await,
@@ -8161,12 +11356,43 @@ mod tests {
             run(&selector.remote_environment, "native:0.0.0").is_err(),
             "wrong exact version must refuse"
         );
+        let host_output = std::process::Command::new(native.join("rustc"))
+            .arg("-vV")
+            .output()
+            .unwrap();
+        assert!(host_output.status.success());
+        let host = String::from_utf8(host_output.stdout).unwrap();
+        let host = host
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .unwrap();
+        let command = toolchain_preflight_command(
+            &toolchain,
+            &[RustTargetRequirement {
+                toolchain: toolchain.clone(),
+                targets: vec![host.to_owned()],
+            }],
+            &selector.remote_environment,
+        )
+        .unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &command])
+            .env_clear()
+            .env("HOME", root.path())
+            .env("CARGO_HOME", root.path().join("cargo-home"))
+            .env("PATH", &ordinary)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "native target preflight: {output:?}"
+        );
         let invalid = BTreeMap::from([("PATH".into(), "bad\npath".into())]);
-        assert!(toolchain_preflight_command(&toolchain, &invalid).is_err());
+        assert!(toolchain_preflight_command(&toolchain, &[], &invalid).is_err());
         let mut pinned = selector.remote_environment.clone();
         pinned.insert("RUSTUP_TOOLCHAIN".into(), "nightly".into());
         assert_eq!(
-            toolchain_preflight_command(&toolchain, &pinned).unwrap_err(),
+            toolchain_preflight_command(&toolchain, &[], &pinned).unwrap_err(),
             "native_toolchain_refuses_rustup_pin"
         );
         let request: SelectionRequest = serde_json::from_value(serde_json::json!({
@@ -8184,16 +11410,38 @@ mod tests {
                 .set_capabilities(WorkerCapabilities {
                     rustc_version: observed,
                     projects_root_ok: Some(true),
+                    build_disk_free_gb: Some(100.0),
+                    build_disk_total_gb: Some(200.0),
                     ..Default::default()
                 })
                 .await;
+            assert_eq!(
+                toolchain_preflight_with(&worker, &configured_key, |_, _| async {
+                    run(&selector.remote_environment, &toolchain)
+                })
+                .await,
+                None,
+                "a capability refresh requires fresh execution evidence"
+            );
             let selected = selector.select(&pool, &request).await;
             assert!(selected.worker.is_some(), "{:?}", selected.reason);
+            assert!(
+                worker
+                    .reserve_slots_for_selection(
+                        1,
+                        &worker.endpoint_snapshot().await,
+                        &selector.execution_requirements(&request),
+                        selected.circuit_permit.as_ref(),
+                    )
+                    .await
+                    .is_some()
+            );
+            worker.release_slots(1).await;
         }
         let wrong = "native:0.0.0";
         let wrong_key = selector.toolchain_preflight_key(wrong);
         assert!(
-            toolchain_preflight_with(&worker, &wrong_key, |_| async {
+            toolchain_preflight_with(&worker, &wrong_key, |_, _| async {
                 run(&selector.remote_environment, wrong)
             })
             .await
@@ -8224,8 +11472,10 @@ mod tests {
             let result = probe_worker_toolchain(
                 endpoint,
                 "nightly-2026-04-30",
+                &[],
                 &BTreeMap::new(),
                 Some(&ssh_pool),
+                tokio::time::Instant::now() + Duration::from_secs(30),
             )
             .await;
             match case.as_str() {
@@ -8265,7 +11515,7 @@ mod tests {
                 assert_eq!(
                     commands,
                     [
-                        "rustup run nightly-2026-04-30 rustc --version >/dev/null && rustup run nightly-2026-04-30 cargo --version >/dev/null"
+                        "export RCH_CARGO_WRAPPER_BYPASS=1; export RCH_CARGO_WRAPPER_ORIGIN=rch; export RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN=nightly-2026-04-30; rustup run nightly-2026-04-30 rustc --version >/dev/null && cargo --version >/dev/null && rustup run nightly-2026-04-30 cargo --version >/dev/null"
                     ]
                 );
             }
@@ -8318,17 +11568,17 @@ mod tests {
             let worker = Arc::new(make_worker("retargeted-toolchains", 8, 50.0));
             let original = worker.endpoint_snapshot().await.config;
             let started = Arc::new(tokio::sync::Barrier::new(3));
-            let release = Arc::new(tokio::sync::Barrier::new(3));
+            let release = Arc::new(tokio::sync::Notify::new());
             let mut tasks = Vec::new();
             for (toolchain, old_success) in [("stable", true), ("nightly", false)] {
                 let worker = worker.clone();
                 let started = started.clone();
                 let release = release.clone();
                 tasks.push(tokio::spawn(async move {
-                    toolchain_preflight_with(&worker, toolchain, |endpoint| async move {
+                    toolchain_preflight_with(&worker, toolchain, |endpoint, _| async move {
                         assert_eq!(endpoint.host, "localhost");
                         started.wait().await;
-                        release.wait().await;
+                        release.notified().await;
                         if old_success {
                             Ok(())
                         } else {
@@ -8351,7 +11601,7 @@ mod tests {
             })
             .await
             .expect("preflight I/O must not block endpoint reload");
-            release.wait().await;
+            release.notify_waiters();
             for task in tasks {
                 assert_eq!(
                     tokio::time::timeout(Duration::from_secs(1), task)
@@ -8363,11 +11613,21 @@ mod tests {
                 );
             }
 
+            // Retargeting requires fresh transport evidence before any
+            // background toolchain checks can run against the replacement.
+            assert!(!worker.background_network_allowed().await);
+            worker
+                .record_transport_result(
+                    true,
+                    Duration::from_secs(30),
+                    &CircuitBreakerConfig::default(),
+                )
+                .await;
             // Neither success nor failure was installed in the replacement's
             // cache. Fresh evidence can reach the opposite verdict for each.
             for (toolchain, fresh_success) in [("stable", false), ("nightly", true)] {
                 assert!(worker.toolchain_preflight_status(toolchain).await.is_none());
-                let fresh = toolchain_preflight_with(&worker, toolchain, |endpoint| {
+                let fresh = toolchain_preflight_with(&worker, toolchain, |endpoint, _| {
                     assert_eq!(
                         endpoint.host,
                         if return_to_original {
@@ -8395,12 +11655,157 @@ mod tests {
                 let cached = toolchain_preflight_with(
                     &worker,
                     toolchain,
-                    |_| -> std::future::Ready<Result<(), String>> {
+                    |_, _| -> std::future::Ready<Result<(), String>> {
                         panic!("current endpoint verdict must be reusable");
                     },
                 )
                 .await;
                 assert_eq!(cached, fresh);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_worker_disable_cancels_toolchain_preflight_and_rejects_stale_cache() {
+        struct DropSignal(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let worker = Arc::new(make_worker("disabled-preflight", 8, 50.0));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let probe_worker = worker.clone();
+        let dropped = cancelled.clone();
+        let task = tokio::spawn(async move {
+            toolchain_preflight_with(&probe_worker, "nightly", |_, _| async move {
+                let _owned_child = DropSignal(dropped);
+                let _ = started.send(());
+                std::future::pending::<Result<(), String>>().await
+            })
+            .await
+        });
+        ready.await.unwrap();
+        worker.disable(Some("maintenance".into())).await;
+        worker.enable().await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("disable must cancel the in-flight preflight")
+                .unwrap()
+                .as_deref(),
+            Some("toolchain_preflight_lifecycle_changed")
+        );
+        assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+        assert_eq!(
+            toolchain_preflight_with(&worker, "nightly", |_, _| async {
+                panic!("explicit enable must still wait for a successful health probe");
+            })
+            .await
+            .as_deref(),
+            Some("toolchain_preflight_lifecycle_changed")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completed_toolchain_preflight_reprobes_after_worker_recovery() {
+        for disable_enable in [false, true] {
+            for old_usable in [false, true] {
+                let worker = make_worker("recovered-toolchain", 8, 50.0);
+                let initial = toolchain_preflight_with(&worker, "nightly", |_, _| {
+                    std::future::ready(if old_usable {
+                        Ok(())
+                    } else {
+                        Err("toolchain_preflight_command_failed:1:old failure".to_string())
+                    })
+                })
+                .await;
+                assert_eq!(initial.is_none(), old_usable);
+                assert_eq!(
+                    toolchain_preflight_with(
+                        &worker,
+                        "nightly",
+                        |_, _| -> std::future::Ready<Result<(), String>> {
+                            panic!("a current completed verdict must be reused");
+                        },
+                    )
+                    .await,
+                    initial
+                );
+
+                let heartbeat = Duration::from_secs(30);
+                let circuit = CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                };
+                if disable_enable {
+                    worker.disable(Some("maintenance".into())).await;
+                    worker.enable().await;
+                } else {
+                    worker
+                        .record_transport_result(false, heartbeat, &circuit)
+                        .await;
+                }
+                assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+                assert_eq!(
+                    toolchain_preflight_with(&worker, "nightly", |_, _| async {
+                        panic!("recovery still requires a successful health probe");
+                    })
+                    .await
+                    .as_deref(),
+                    Some("toolchain_preflight_lifecycle_changed")
+                );
+                tokio::time::advance(worker.next_health_probe_in().await.unwrap()).await;
+                let health = worker
+                    .health_probe_permit(heartbeat, &circuit)
+                    .await
+                    .unwrap();
+                assert!(health.isolated);
+                assert!(
+                    worker
+                        .record_health_transport_result(&health, true, heartbeat, &circuit)
+                        .await
+                        .is_some()
+                );
+                drop(health);
+
+                let probed = std::cell::Cell::new(false);
+                let fresh = toolchain_preflight_with(&worker, "nightly", |_, _| {
+                    probed.set(true);
+                    std::future::ready(if old_usable {
+                        Err("toolchain_preflight_command_failed:1:fresh failure".to_string())
+                    } else {
+                        Ok(())
+                    })
+                })
+                .await;
+                assert!(
+                    probed.get(),
+                    "recovery must probe even a fresh completed cache entry"
+                );
+                assert_eq!(fresh.is_none(), !old_usable);
+                assert_eq!(
+                    worker
+                        .toolchain_preflight_status("nightly")
+                        .await
+                        .unwrap()
+                        .usable,
+                    !old_usable
+                );
+                assert_eq!(
+                    toolchain_preflight_with(
+                        &worker,
+                        "nightly",
+                        |_, _| -> std::future::Ready<Result<(), String>> {
+                            panic!("new evidence must be reusable in the recovered epoch");
+                        },
+                    )
+                    .await,
+                    fresh
+                );
             }
         }
     }
@@ -8415,6 +11820,8 @@ mod tests {
                 projects_root_ok: Some(true),
                 disk_free_gb: Some(60.0),
                 disk_total_gb: Some(120.0),
+                build_disk_free_gb: Some(100.0),
+                build_disk_total_gb: Some(200.0),
                 ..Default::default()
             })
             .await;
@@ -8427,8 +11834,11 @@ mod tests {
             .await;
         pool.add_worker_state(broken).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "toolchain-project".to_string(),
             command: Some("cargo check".to_string()),
@@ -8463,6 +11873,8 @@ mod tests {
                 projects_root_ok: Some(true),
                 disk_free_gb: Some(60.0),
                 disk_total_gb: Some(120.0),
+                build_disk_free_gb: Some(100.0),
+                build_disk_total_gb: Some(200.0),
                 ..Default::default()
             })
             .await;
@@ -8482,6 +11894,8 @@ mod tests {
                 projects_root_ok: Some(true),
                 disk_free_gb: Some(60.0),
                 disk_total_gb: Some(120.0),
+                build_disk_free_gb: Some(100.0),
+                build_disk_total_gb: Some(200.0),
                 ..Default::default()
             })
             .await;
@@ -8490,8 +11904,11 @@ mod tests {
             .await;
         pool.add_worker_state(usable_slow).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "toolchain-project".to_string(),
             command: Some("cargo test".to_string()),
@@ -8545,13 +11962,17 @@ mod tests {
                 memory_pressure: Some(55.0),
                 telemetry_age_secs: Some(8),
                 telemetry_fresh: true,
+                telemetry_received_at_unix_ms: None,
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
         pool.add_worker_state(critical).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "pressure-critical".to_string(),
             command: Some("cargo build".to_string()),
@@ -8599,8 +12020,11 @@ mod tests {
         unhealthy.record_failure(None).await;
         pool.add_worker_state(unhealthy).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "pressure-and-health".to_string(),
             command: Some("cargo test".to_string()),
@@ -8649,8 +12073,11 @@ mod tests {
         .await;
         pool.add_worker_state(telemetry_gap).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "pressure-mixed".to_string(),
             command: Some("cargo test".to_string()),
@@ -8705,13 +12132,17 @@ mod tests {
                 memory_pressure: None,
                 telemetry_age_secs: Some(600),
                 telemetry_fresh: false,
+                telemetry_received_at_unix_ms: None,
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
         pool.add_worker_state(telemetry_gap).await;
 
-        let selector = WorkerSelector::default();
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "pressure-gap".to_string(),
             command: Some("cargo build".to_string()),
@@ -8766,6 +12197,9 @@ mod tests {
         );
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -8819,6 +12253,9 @@ mod tests {
             .await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -8854,10 +12291,14 @@ mod tests {
             CircuitBreakerConfig::default(),
         );
 
+        let selector = budgeted_fixture_selector(&pool, selector).await;
         // Record only build cache first (no test binaries yet).
         selector.record_build("test-warm", "proj", false).await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "proj".to_string(),
             command: Some("cargo test".to_string()),
@@ -8902,6 +12343,9 @@ mod tests {
 
         // No cache warmth recorded for either worker
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "new-project".to_string(),
             command: None,
@@ -8939,6 +12383,9 @@ mod tests {
         );
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -8999,6 +12446,9 @@ mod tests {
         let selector = WorkerSelector::new();
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -9041,6 +12491,9 @@ mod tests {
         );
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -9075,6 +12528,9 @@ mod tests {
 
         let selector = WorkerSelector::new();
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -9114,6 +12570,9 @@ mod tests {
         let selector = WorkerSelector::new();
         selector.record_success("fallback", "test-project").await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -9156,6 +12615,9 @@ mod tests {
 
         let selector = WorkerSelector::new();
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -9207,6 +12669,9 @@ mod tests {
 
         let selector = WorkerSelector::new();
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -9260,6 +12725,9 @@ mod tests {
 
         let selector = WorkerSelector::new();
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -9277,6 +12745,122 @@ mod tests {
         let result = selector.select(&pool, &request).await;
         assert!(result.worker.is_none());
         assert_eq!(result.reason, SelectionReason::AllWorkersBusy);
+    }
+
+    #[tokio::test]
+    async fn busy_worker_with_hard_failure_does_not_strand_usable_capacity() {
+        let _guard = test_guard!();
+        for job_mode in [false, true] {
+            for blocker in ["topology", "critical", "reliability"] {
+                let pool = WorkerPool::new();
+                for (id, slots) in [("busy", 8), ("small", 2)] {
+                    let worker = make_worker(id, slots, 80.0);
+                    prepare_fixture_worker(
+                        &worker,
+                        Some("1.97.0-nightly"),
+                        PressureState::Healthy,
+                        "healthy",
+                    )
+                    .await;
+                    pool.add_worker_state(worker).await;
+                }
+                let busy = pool.get(&WorkerId::new("busy")).await.unwrap();
+                assert!(busy.reserve_slots(8).await);
+                let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
+                let mut request = SelectionRequest {
+                    source_topology: None,
+                    isolated_source: false,
+                    disk_observation_version: 0,
+                    job_mode,
+                    project: "busy-hard-failure".to_string(),
+                    command: Some("cargo build".to_string()),
+                    command_priority: CommandPriority::Normal,
+                    estimated_cores: 4,
+                    disk_headroom_gib: 0,
+                    preferred_workers: vec![],
+                    toolchain: None,
+                    required_runtime: RequiredRuntime::Rust,
+                    classification_duration_us: None,
+                    hook_pid: None,
+                    required_tools: Vec::new(),
+                };
+
+                // Waiting is useful while the full-size worker can run this
+                // build after its existing owner finishes.
+                let (waiting, queue_candidates) = selector
+                    .select_with_queue_candidates(&pool, &request, &HashSet::new(), true)
+                    .await;
+                assert_eq!(waiting.reason, SelectionReason::AllWorkersBusy);
+                assert!(queue_candidates.contains("busy"));
+                match blocker {
+                    "topology" => {
+                        let mut capabilities = busy.capabilities().await;
+                        capabilities.projects_root_ok = Some(false);
+                        busy.set_capabilities(capabilities).await;
+                    }
+                    "critical" => {
+                        // Another pressure signal can be critical even with
+                        // ample build-disk space and a nonzero slot ceiling.
+                        let mut pressure = busy.pressure_assessment().await;
+                        pressure.state = PressureState::Critical;
+                        pressure.memory_pressure = Some(95.0);
+                        busy.set_pressure_assessment(pressure).await;
+                    }
+                    "reliability" => {
+                        let mut reliability = ReliabilityAggregator::new(ReliabilityConfig {
+                            weights: process_only_weights(),
+                            quarantine_threshold: 0.05,
+                            ..ReliabilityConfig::default()
+                        });
+                        reliability.set_remediation(
+                            seeded_remediation_pipeline("busy", &[2001, 2002]).await,
+                        );
+                        selector.set_reliability(Arc::new(reliability));
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(busy.effective_total_slots().await, 8);
+
+                // Releasing CPU slots cannot repair these hard failures. The
+                // healthy smaller worker must remain usable in both previews
+                // and live hook/job selection, without changing ownership.
+                let (selected, queue_candidates) = selector
+                    .select_with_queue_candidates(&pool, &request, &HashSet::new(), true)
+                    .await;
+                assert!(
+                    !queue_candidates.contains("busy"),
+                    "a new round must discard its predecessor's hold evidence: {blocker}"
+                );
+                for result in [
+                    selector
+                        .preview_with_exclusions(&pool, &request, &HashSet::new())
+                        .await,
+                    selected,
+                ] {
+                    let worker = result.worker.unwrap_or_else(|| {
+                        panic!(
+                            "job_mode={job_mode}, blocker={blocker}: {:?}",
+                            result.reason
+                        )
+                    });
+                    assert_eq!(worker.config.read().await.id.as_str(), "small");
+                    assert_eq!(worker.used_slots(), 0);
+                }
+                assert_eq!(busy.used_slots(), 8);
+
+                // An explicit pin cannot escape to the smaller worker, but
+                // must report the hard refusal instead of queueing for slots
+                // that would still leave the requested worker inadmissible.
+                request.preferred_workers = vec![WorkerId::new("busy")];
+                let result = selector.select(&pool, &request).await;
+                assert!(result.worker.is_none());
+                assert_ne!(
+                    result.reason,
+                    SelectionReason::AllWorkersBusy,
+                    "job_mode={job_mode}, blocker={blocker}"
+                );
+            }
+        }
     }
 
     // =========================================================================
@@ -9483,11 +13067,16 @@ mod tests {
             priority: 1,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(worker_config).await;
+        let selector = budgeted_fixture_selector(&pool, selector).await;
 
         // Make a selection request
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "audit-test-project".to_string(),
             command: Some("cargo test".to_string()),
@@ -9541,7 +13130,11 @@ mod tests {
             },
             CircuitBreakerConfig::default(),
         );
+        let selector = budgeted_fixture_selector(&pool, selector).await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "poolrepro".to_string(),
             command: Some("cargo build -j 2".to_string()),
@@ -9887,6 +13480,9 @@ mod tests {
         selector.record_success("worker1", "project-a").await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "project-a".to_string(),
             command: None,
@@ -9906,6 +13502,417 @@ mod tests {
         assert_eq!(result.reason, SelectionReason::NoWorkersPassedHealth);
     }
 
+    async fn last_success_contention_fixture() -> (
+        WorkerPool,
+        WorkerSelector,
+        Arc<WorkerState>,
+        SelectionRequest,
+    ) {
+        let pool = WorkerPool::new();
+        for id in ["last-success", "busy-rust"] {
+            let worker = make_worker(id, 4, 80.0);
+            worker
+                .set_capabilities(WorkerCapabilities {
+                    rustc_version: Some("rustc 1.88.0-nightly".to_string()),
+                    node_version: Some("v22.0.0".to_string()),
+                    zig_version: Some("0.14.1".to_string()),
+                    cargo_zigbuild_version: Some("cargo-zigbuild 0.23.0".to_string()),
+                    rustup_toolchains: vec![
+                        "nightly-2026-07-05-x86_64-unknown-linux-gnu".to_string(),
+                    ],
+                    rustup_components: vec![
+                        "nightly-2026-07-05-x86_64-unknown-linux-gnu:clippy".to_string(),
+                    ],
+                    projects_root_ok: Some(true),
+                    build_disk_free_gb: Some(100.0),
+                    build_disk_total_gb: Some(200.0),
+                    ..Default::default()
+                })
+                .await;
+            worker
+                .record_toolchain_preflight("nightly-2026-07-05".to_string(), true, None)
+                .await;
+            pool.add_worker_state(worker).await;
+        }
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+        let busy = pool.get(&WorkerId::new("busy-rust")).await.unwrap();
+        assert!(busy.reserve_slots(4).await);
+        let request = pinned_component_request("cargo-probe-project", "cargo test");
+        selector
+            .record_success("last-success", &request.project)
+            .await;
+        let last_success = pool.get(&WorkerId::new("last-success")).await.unwrap();
+        (pool, selector, last_success, request)
+    }
+
+    fn assert_last_success_contention_refused(result: SelectionResult, reason_code: &str) {
+        assert!(
+            result.worker.is_none(),
+            "last-success history must not resurrect a worker rejected for {reason_code}"
+        );
+        assert_eq!(result.reason, SelectionReason::AllWorkersBusy);
+        let diagnostics = result.diagnostics.expect("contention refusal diagnostics");
+        for (id, code) in [
+            ("last-success", reason_code),
+            ("busy-rust", "slots.insufficient"),
+        ] {
+            let worker = diagnostics
+                .workers
+                .iter()
+                .find(|worker| worker.worker_id.as_str() == id)
+                .unwrap();
+            assert!(
+                worker.reason_codes.iter().any(|reason| reason == code),
+                "expected {code} for {id}: {worker:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_last_success_fallback_respects_negative_cargo_probe_during_contention() {
+        let _guard = test_guard!();
+        for pinned_toolchain in [false, true] {
+            let (pool, selector, last_success, mut request) =
+                last_success_contention_fixture().await;
+            if !pinned_toolchain {
+                request.toolchain = None;
+            }
+            let selected = selector
+                .select(&pool, &request)
+                .await
+                .worker
+                .expect("healthy last-success worker is initially selectable");
+            assert_eq!(selected.config.read().await.id.as_str(), "last-success");
+
+            // A successful capability refresh can report healthy transport and
+            // a broken Cargo shim. Keep the worker healthy and its Node runtime
+            // intact, just as the worker-side Cargo execution check does.
+            let mut capabilities = last_success.capabilities().await;
+            capabilities.rustc_version = None;
+            capabilities.probe_warnings =
+                vec!["worker Cargo execution check failed: shim refused bypass".to_string()];
+            last_success.set_capabilities(capabilities).await;
+            assert_eq!(last_success.status().await, WorkerStatus::Healthy);
+            if pinned_toolchain {
+                // Even a new successful toolchain probe published after
+                // the negative capability report cannot authorize this worker.
+                last_success
+                    .record_toolchain_preflight("nightly-2026-07-05".to_string(), true, None)
+                    .await;
+            }
+
+            assert_last_success_contention_refused(
+                selector.select(&pool, &request).await,
+                "runtime.unavailable",
+            );
+
+            // A Cargo failure is not a global worker quarantine. Explicit Node
+            // work and opaque jobs without a runtime requirement remain usable.
+            for (runtime, command) in [
+                (RequiredRuntime::Node, "node --version"),
+                (RequiredRuntime::None, "sh job.sh"),
+            ] {
+                let mut unrelated = request.clone();
+                unrelated.required_runtime = runtime;
+                unrelated.toolchain = None;
+                unrelated.command = Some(command.to_string());
+                unrelated.job_mode = runtime == RequiredRuntime::None;
+                let selected = selector
+                    .select(&pool, &unrelated)
+                    .await
+                    .worker
+                    .expect("Cargo failure must not exclude unrelated work");
+                assert_eq!(selected.config.read().await.id.as_str(), "last-success");
+            }
+
+            let mut recovered = last_success.capabilities().await;
+            recovered.rustc_version = Some("rustc 1.88.0-nightly".to_string());
+            recovered.probe_warnings.clear();
+            last_success.set_capabilities(recovered).await;
+            if pinned_toolchain {
+                assert!(
+                    toolchain_preflight_with(&last_success, "nightly-2026-07-05", |_, _| {
+                        std::future::ready(Ok(()))
+                    })
+                    .await
+                    .is_none(),
+                    "recovered inventory still requires new concrete execution evidence"
+                );
+            }
+            let selected = selector
+                .select(&pool, &request)
+                .await
+                .worker
+                .expect("a successful capability refresh restores Rust eligibility");
+            assert_eq!(selected.config.read().await.id.as_str(), "last-success");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_last_success_fallback_rejects_zig_after_cargo_probe_failure() {
+        let _guard = test_guard!();
+        let (pool, selector, last_success, mut request) = last_success_contention_fixture().await;
+        request.required_runtime = RequiredRuntime::Zig;
+        request.command = Some("cargo zigbuild".to_string());
+        let selected = selector
+            .select(&pool, &request)
+            .await
+            .worker
+            .expect("usable Cargo and both Zig binaries permit cross-compilation");
+        assert_eq!(selected.config.read().await.id.as_str(), "last-success");
+
+        let mut capabilities = last_success.capabilities().await;
+        capabilities.rustc_version = None;
+        assert!(capabilities.has_zig(), "both Zig binaries remain installed");
+        last_success.set_capabilities(capabilities).await;
+
+        assert_last_success_contention_refused(
+            selector.select(&pool, &request).await,
+            "runtime.unavailable",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_last_success_fallback_rechecks_components_during_contention() {
+        let _guard = test_guard!();
+        let (pool, selector, last_success, mut request) = last_success_contention_fixture().await;
+        request.command = Some("cargo clippy --workspace".to_string());
+        let mut capabilities = last_success.capabilities().await;
+        capabilities.rustup_components.clear();
+        last_success.set_capabilities(capabilities).await;
+
+        assert_last_success_contention_refused(
+            selector.select(&pool, &request).await,
+            "toolchain.component_missing",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_last_success_fallback_admits_probed_nondefault_toolchain_during_contention() {
+        let _guard = test_guard!();
+        let (pool, selector, _last_success, mut request) = last_success_contention_fixture().await;
+        request.toolchain = Some(ToolchainInfo {
+            channel: "stable".to_string(),
+            date: None,
+            full_version: "rustc 1.88.0".to_string(),
+        });
+        let busy = pool.get(&WorkerId::new("busy-rust")).await.unwrap();
+        let mut capabilities = busy.capabilities().await;
+        capabilities.rustc_version = Some("rustc 1.88.0".to_string());
+        busy.set_capabilities(capabilities).await;
+        for worker in pool.all_workers().await {
+            worker
+                .record_toolchain_preflight("stable".to_string(), true, None)
+                .await;
+        }
+
+        let selected = selector
+            .select(&pool, &request)
+            .await
+            .worker
+            .expect("the exact stable toolchain is usable on the nightly-default worker");
+        assert_eq!(selected.config.read().await.id.as_str(), "last-success");
+    }
+
+    #[tokio::test]
+    async fn test_last_success_fallback_rechecks_toolchain_preflight_during_contention() {
+        let _guard = test_guard!();
+        let (pool, selector, last_success, request) = last_success_contention_fixture().await;
+        last_success
+            .record_toolchain_preflight(
+                "nightly-2026-07-05".to_string(),
+                false,
+                Some("toolchain Cargo execution check failed".to_string()),
+            )
+            .await;
+
+        assert_last_success_contention_refused(
+            selector.select(&pool, &request).await,
+            "toolchain.preflight_failed",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_last_success_fallback_rechecks_convergence_during_contention() {
+        let _guard = test_guard!();
+        for state in ["converging", "failed", "ready", "drifting", "stale"] {
+            let (pool, mut selector, _last_success, request) =
+                last_success_contention_fixture().await;
+            let convergence = Arc::new(crate::repo_convergence::RepoConvergenceService::new(
+                crate::events::EventBus::new(64),
+            ));
+            let worker_id = WorkerId::new("last-success");
+            match state {
+                "converging" => convergence.mark_converging(&worker_id).await,
+                "ready" => {
+                    convergence
+                        .update_required_repos(&worker_id, vec!["repo".into()], vec!["repo".into()])
+                        .await;
+                }
+                "failed" | "drifting" => {
+                    convergence
+                        .update_required_repos(&worker_id, vec!["repo".into()], vec![])
+                        .await;
+                    if state == "failed" {
+                        for _ in 0..3 {
+                            let _ = convergence
+                                .record_convergence_attempt(
+                                    &worker_id,
+                                    0,
+                                    1,
+                                    0,
+                                    10_000,
+                                    Some("fixture failure".into()),
+                                )
+                                .await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            assert_eq!(
+                convergence.get_drift_state(&worker_id).await.to_string(),
+                state
+            );
+            selector.set_repo_convergence(convergence);
+
+            if let Some(code) = match state {
+                "converging" => Some("convergence.in_progress"),
+                "failed" => Some("convergence.failed"),
+                _ => None,
+            } {
+                // The healthy full worker makes the pool queueable. That must
+                // not revive the idle last-success worker's hard refusal.
+                assert_last_success_contention_refused(
+                    selector.select(&pool, &request).await,
+                    code,
+                );
+            } else {
+                assert_eq!(
+                    selector
+                        .try_fallback(&pool, &request, &HashSet::new())
+                        .await,
+                    Some("last-success".to_string()),
+                    "non-blocking convergence state {state} must preserve fallback"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_last_success_fallback_rechecks_quarantine_during_contention() {
+        let _guard = test_guard!();
+        let (pool, mut selector, last_success, request) = last_success_contention_fixture().await;
+        let mut reliability = ReliabilityAggregator::new(ReliabilityConfig {
+            weights: process_only_weights(),
+            quarantine_threshold: 0.05,
+            ..ReliabilityConfig::default()
+        });
+        reliability
+            .set_remediation(seeded_remediation_pipeline("last-success", &[2001, 2002]).await);
+        let reliability = Arc::new(reliability);
+        selector.set_reliability(reliability.clone());
+
+        assert_last_success_contention_refused(
+            selector.select(&pool, &request).await,
+            "reliability.quarantined",
+        );
+        assert_eq!(last_success.used_slots(), 0);
+        assert!(
+            reliability
+                .get_assessment("last-success")
+                .await
+                .unwrap()
+                .hard_exclude
+        );
+
+        // A direct fallback with no prior assessment must evaluate the same
+        // live debt rather than treating missing cached evidence as healthy.
+        reliability.reset("last-success").await;
+        assert_eq!(
+            selector
+                .try_fallback(&pool, &request, &HashSet::new())
+                .await,
+            None
+        );
+        assert!(
+            reliability
+                .get_assessment("last-success")
+                .await
+                .unwrap()
+                .hard_exclude
+        );
+    }
+
+    #[tokio::test]
+    async fn test_last_success_fallback_does_not_advance_quarantine_recovery() {
+        let _guard = test_guard!();
+        let (pool, mut selector, last_success, request) = last_success_contention_fixture().await;
+        let reliability = Arc::new(ReliabilityAggregator::new(ReliabilityConfig {
+            weights: SignalWeights {
+                circuit: 1.0,
+                convergence: 0.0,
+                pressure: 0.0,
+                process: 0.0,
+                cancellation: 0.0,
+            },
+            quarantine_threshold: 0.9,
+            recovery_threshold: 0.1,
+            recovery_ticks: 2,
+            min_quarantine_duration: Duration::ZERO,
+            ..ReliabilityConfig::default()
+        }));
+        for _ in 0..10 {
+            last_success
+                .record_failure(Some("fixture failure".into()))
+                .await;
+        }
+        assert!(
+            reliability
+                .evaluate(last_success.as_ref(), "last-success")
+                .await
+                .hard_exclude
+        );
+        for _ in 0..500 {
+            last_success.record_success().await;
+        }
+        selector.set_reliability(reliability.clone());
+
+        // This selection supplies only the first of two recovery ticks. Its
+        // fallback and diagnostics must not count as additional observations.
+        assert_last_success_contention_refused(
+            selector.select(&pool, &request).await,
+            "reliability.quarantined",
+        );
+        assert_eq!(
+            reliability
+                .get_assessment("last-success")
+                .await
+                .unwrap()
+                .health_state,
+            WorkerHealthState::Quarantined
+        );
+
+        let selected = selector.select(&pool, &request).await.worker.unwrap();
+        assert_eq!(selected.config.read().await.id.as_str(), "last-success");
+        assert_eq!(
+            selector
+                .try_fallback(&pool, &request, &HashSet::new())
+                .await,
+            Some("last-success".to_string()),
+            "a permitted recovery probe remains eligible for fallback"
+        );
+        assert_eq!(
+            reliability
+                .get_assessment("last-success")
+                .await
+                .unwrap()
+                .health_state,
+            WorkerHealthState::ProbingRecovery,
+            "fallback must not advance a recovery probe to fully healthy"
+        );
+    }
+
     #[tokio::test]
     async fn test_daemon_admission_fallback_rechecks_disk_floor() {
         let _guard = test_guard!();
@@ -9920,6 +13927,9 @@ mod tests {
         );
         selector.record_success("worker1", "project-a").await;
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             project: "project-a".to_string(),
             estimated_cores: 1,
             disk_headroom_gib: 0,
@@ -9970,6 +13980,9 @@ mod tests {
         selector.record_success("worker1", "project-a").await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "project-a".to_string(),
             command: None,
@@ -10018,6 +14031,9 @@ mod tests {
         selector.record_success("worker1", "project-a").await;
 
         let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
             job_mode: false,
             project: "project-a".to_string(),
             command: None,
@@ -10104,6 +14120,9 @@ mod tests {
                     }
 
                     let request = SelectionRequest {
+                        source_topology: None,
+            isolated_source: false,
+                        disk_observation_version: 0,
                         project: "worker-status-proptest".to_string(),
                         command: None,
                         command_priority: CommandPriority::Normal,
@@ -10704,7 +14723,7 @@ mod tests {
             let mut reliability = ReliabilityAggregator::new(reliability_cfg);
             reliability.set_remediation(remediation);
 
-            let mut selector = WorkerSelector::with_config(
+            let selector = WorkerSelector::with_config(
                 SelectionConfig {
                     strategy: SelectionStrategy::Balanced,
                     weights: SelectionWeightConfig {
@@ -10720,9 +14739,13 @@ mod tests {
                 },
                 CircuitBreakerConfig::default(),
             );
+            let mut selector = budgeted_fixture_selector(&pool, selector).await;
             selector.set_reliability(Arc::new(reliability));
 
             let request = SelectionRequest {
+                source_topology: None,
+                isolated_source: false,
+                disk_observation_version: 0,
                 job_mode: false,
                 project: "reliability-penalty".to_string(),
                 command: Some("cargo build --workspace".to_string()),
@@ -10784,10 +14807,13 @@ mod tests {
             let mut reliability = ReliabilityAggregator::new(reliability_cfg);
             reliability.set_remediation(remediation);
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_reliability(Arc::new(reliability));
 
             let request = SelectionRequest {
+                source_topology: None,
+                isolated_source: false,
+                disk_observation_version: 0,
                 job_mode: false,
                 project: "reliability-quarantine".to_string(),
                 command: Some("cargo test".to_string()),
@@ -10859,7 +14885,7 @@ mod tests {
 
             pool.add_worker_state(worker).await;
 
-            let mut selector = WorkerSelector::with_config(
+            let selector = WorkerSelector::with_config(
                 SelectionConfig {
                     strategy: SelectionStrategy::Balanced,
                     weights: SelectionWeightConfig {
@@ -10875,9 +14901,13 @@ mod tests {
                 },
                 CircuitBreakerConfig::default(),
             );
+            let mut selector = budgeted_fixture_selector(&pool, selector).await;
             selector.set_reliability(reliability.clone());
 
             let request = SelectionRequest {
+                source_topology: None,
+                isolated_source: false,
+                disk_observation_version: 0,
                 job_mode: false,
                 project: "reliability-recovery".to_string(),
                 command: Some("cargo test".to_string()),
@@ -10928,6 +14958,9 @@ mod tests {
 
         fn make_selection_request(project: &str) -> SelectionRequest {
             SelectionRequest {
+                source_topology: None,
+                isolated_source: false,
+                disk_observation_version: 0,
                 job_mode: false,
                 project: project.to_string(),
                 command: Some("cargo build".to_string()),
@@ -10957,7 +14990,7 @@ mod tests {
                 .update_required_repos(&wid, vec!["repo-a".into()], vec!["repo-a".into()])
                 .await;
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
 
             let request = make_selection_request("test-project");
@@ -10984,7 +15017,7 @@ mod tests {
                 )
                 .await;
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
 
             let request = make_selection_request("test-project");
@@ -11029,7 +15062,7 @@ mod tests {
                 crate::repo_convergence::ConvergenceDriftState::Failed
             );
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
 
             let request = make_selection_request("test-project");
@@ -11058,7 +15091,7 @@ mod tests {
                 crate::repo_convergence::ConvergenceDriftState::Converging
             );
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
 
             let request = make_selection_request("test-project");
@@ -11090,7 +15123,7 @@ mod tests {
             let wid = WorkerId::new("converging");
             convergence.mark_converging(&wid).await;
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
 
             let request = make_selection_request("test-project");
@@ -11114,7 +15147,7 @@ mod tests {
             let drift = convergence.get_drift_state(&wid).await;
             assert_eq!(drift, crate::repo_convergence::ConvergenceDriftState::Stale);
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
 
             let request = make_selection_request("test-project");
@@ -11167,7 +15200,7 @@ mod tests {
                     .await;
             }
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
 
             let request = make_selection_request("test-project");
@@ -11197,7 +15230,7 @@ mod tests {
             pool.add_worker(make_worker("w2", 8, 80.0).config.read().await.clone())
                 .await;
 
-            let selector = WorkerSelector::new();
+            let selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             // No convergence service set.
 
             let request = make_selection_request("test-project");
@@ -11222,7 +15255,7 @@ mod tests {
                 .update_required_repos(&wid, vec!["repo-a".into()], vec!["repo-a".into()])
                 .await;
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
 
             let request = make_selection_request("test-project");
@@ -11263,7 +15296,7 @@ mod tests {
             );
 
             // Step 2: Drifting workers are allowed (warn only).
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence.clone());
             let request = make_selection_request("test-project");
             let result = selector.select(&pool, &request).await;
@@ -11274,7 +15307,7 @@ mod tests {
 
             // Step 3: Worker enters Converging → excluded.
             convergence.mark_converging(&wid).await;
-            let mut selector2 = WorkerSelector::new();
+            let mut selector2 = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector2.set_repo_convergence(convergence.clone());
             let result2 = selector2.select(&pool, &request).await;
             assert!(
@@ -11292,7 +15325,7 @@ mod tests {
                 crate::repo_convergence::ConvergenceDriftState::Ready
             );
 
-            let mut selector3 = WorkerSelector::new();
+            let mut selector3 = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector3.set_repo_convergence(convergence);
             let result3 = selector3.select(&pool, &request).await;
             assert!(
@@ -11337,7 +15370,7 @@ mod tests {
                 );
             }
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
             let request = make_selection_request("test-project");
             let result = selector.select(&pool, &request).await;
@@ -11371,7 +15404,7 @@ mod tests {
                 .update_required_repos(&wid_ready, vec!["repo-a".into()], vec!["repo-a".into()])
                 .await;
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
             let request = make_selection_request("test-project");
             let result = selector.select(&pool, &request).await;
@@ -11421,7 +15454,7 @@ mod tests {
                 .update_required_repos(&wid_fresh, vec!["repo-x".into()], vec!["repo-x".into()])
                 .await;
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
             let request = make_selection_request("test-project");
             let result = selector.select(&pool, &request).await;
@@ -11456,7 +15489,7 @@ mod tests {
             let convergence = make_convergence_svc();
             // Neither worker registered → both Stale (fail-open).
 
-            let mut selector = WorkerSelector::new();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
             selector.set_repo_convergence(convergence);
             let request = make_selection_request("test-project");
             let result = selector.select(&pool, &request).await;

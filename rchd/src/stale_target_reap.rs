@@ -34,13 +34,15 @@
 //! - The `remote_base` is validated against
 //!   [`rch_common::stale_target_reap::is_safe_reap_base`] before being embedded in
 //!   the generated shell (the security boundary).
-//! - Only `WorkerStatus::Healthy` workers with a closed circuit are swept; SSH and
-//!   reap failures are swallowed (best-effort, never load-bearing).
+//! - Workers must have a closed circuit and current background permission.
+//!   Confirmed registry pressure also permits recovery on an otherwise excluded
+//!   worker; ordinary network failures and administrative exclusions do not.
 
 use crate::config::StaleTargetReapConfig;
-use crate::workers::{WorkerPool, WorkerState};
+use crate::workers::{WorkerPool, WorkerState, ensure_posix_gc_worker};
+use rch_common::gc_roots::{self, GcRootSet};
 use rch_common::stale_target_reap;
-use rch_common::{CommandResult, SshClient, SshOptions, WorkerId, WorkerStatus};
+use rch_common::{CommandResult, SshClient, SshOptions, WorkerId};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::interval;
@@ -112,6 +114,7 @@ pub struct ReapCycleStats {
 /// periodic sweep passes rchd's placement line, so the repo-mirror targets it
 /// owns, most of what a zeroed worker can still reclaim, are evicted until the
 /// worker is back above it.
+#[cfg(test)]
 fn build_sweep_command(
     escaped_base: &str,
     idle_minutes: u64,
@@ -159,9 +162,12 @@ fn sweep_timeout(interval_mins: u64) -> Duration {
 /// builds it shares the disk with. `ionice` is Linux-only; fall back to `nice`.
 fn deprioritized(cmd: &str) -> String {
     let quoted = shell_single_quote(cmd);
+    // Embed the safety wrapper once to preserve shell argument headroom as
+    // discovered roots grow. Select the priority argv before invoking it.
     format!(
-        "if command -v ionice >/dev/null 2>&1; then nice -n 19 ionice -c3 sh -c {quoted}; \
-         else nice -n 19 sh -c {quoted}; fi"
+        "set -- nice -n 19; \
+         if command -v ionice >/dev/null 2>&1; then set -- \"$@\" ionice -c3; fi; \
+         \"$@\" sh -c {quoted}"
     )
 }
 
@@ -192,6 +198,27 @@ fn ensure_sweep_command_success(result: &CommandResult) -> anyhow::Result<()> {
         result.exit_code,
         stderr
     )
+}
+
+/// Extend a configured root set only after the complete successful worker
+/// reply has passed the shared wire and path validation. A failed command's
+/// stdout cannot grant supplemental scan scope, even if it contains valid JSON.
+fn merge_source_inventory_roots(
+    mut roots: GcRootSet,
+    result: &CommandResult,
+) -> anyhow::Result<GcRootSet> {
+    anyhow::ensure!(
+        result.success(),
+        "source-claim root inventory exited with code {}: {}",
+        result.exit_code,
+        result.stderr.trim()
+    );
+    let inventory =
+        gc_roots::parse_source_claim_roots_inventory(&result.stdout).map_err(anyhow::Error::msg)?;
+    roots
+        .extend_source_claim_roots(&inventory)
+        .map_err(anyhow::Error::msg)?;
+    Ok(roots)
 }
 
 /// Periodic worker-side stale-target reaper.
@@ -245,14 +272,9 @@ impl StaleTargetReaper {
                 info!("Worker stale-target reaper disabled");
                 return;
             }
-            // Validate the base once up-front; a bad base disables the whole sweep
-            // rather than risking an unsafe embedded path.
-            if let Some(unsafe_base) = reaper
-                .scan_bases()
-                .into_iter()
-                .find(|base| !stale_target_reap::is_safe_reap_base(base))
-            {
-                warn!("Worker stale-target reaper disabled: unsafe reap base {unsafe_base:?}");
+            // Validate every configured root before starting the sweep loop.
+            if let Err(error) = reaper.scan_bases() {
+                warn!(%error, "Worker stale-target reaper disabled: invalid scan roots");
                 return;
             }
             info!(
@@ -332,32 +354,50 @@ impl StaleTargetReaper {
 
     /// Whether a worker is in a state where SSH-based sweeping is sensible.
     async fn is_worker_sweepable(&self, worker_state: &WorkerState, worker_id: &WorkerId) -> bool {
-        let status = worker_state.status().await;
-        if status != WorkerStatus::Healthy {
-            debug!(worker = %worker_id, ?status, "Skipping non-healthy worker for stale-target sweep");
-            return false;
-        }
-        let circuit_state = worker_state.circuit_state().await;
-        if circuit_state != Some(rch_common::CircuitState::Closed) {
-            debug!(worker = %worker_id, ?circuit_state, "Skipping worker with non-closed circuit for stale-target sweep");
+        if !worker_state.background_disk_recovery_allowed().await {
+            debug!(worker = %worker_id, "Skipping worker without current background disk recovery eligibility");
             return false;
         }
         true
     }
 
-    /// Every root this sweep must walk: the repo mirror tree, plus the pooled
-    /// `store_base` when pooled stores are placed off that tree (issue #64).
-    /// De-duplicated, so the common `store_base == remote_base` case sweeps
-    /// once.
-    fn scan_bases(&self) -> Vec<String> {
-        let normalize = |base: &str| base.trim_end_matches('/').to_string();
-        let mut bases = vec![normalize(&self.config.remote_base)];
-        if let Some(store_base) = self.config.store_base.as_deref().map(normalize)
-            && !bases.contains(&store_base)
-        {
-            bases.push(store_base);
-        }
-        bases
+    /// Scan configured mirror, pool, and extra roots using the same validation
+    /// and normalization as `rch gc`. Reject the complete set on any invalid
+    /// root before a caller can dispatch a partially configured sweep.
+    fn scan_roots(&self) -> anyhow::Result<GcRootSet> {
+        self.scan_roots_for(None)
+    }
+
+    fn scan_roots_for(
+        &self,
+        worker: Option<&rch_common::WorkerConfig>,
+    ) -> anyhow::Result<GcRootSet> {
+        let pooled = rch_common::remediation_config::PooledTargetConfig {
+            remote_base: self.config.remote_base.clone(),
+            store_base: self.config.store_base.clone(),
+            gc_extra_roots: self.config.gc_extra_roots.clone(),
+            ..Default::default()
+        };
+        let roots = rch_common::gc_roots::derive_gc_roots(&pooled, &[]);
+        let roots = match worker {
+            Some(worker) => roots.with_worker_remote_base(worker),
+            None => roots,
+        };
+        anyhow::ensure!(
+            roots.rejected.is_empty(),
+            "invalid stale-target sweep roots: {}",
+            roots
+                .rejected
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        Ok(roots)
+    }
+
+    fn scan_bases(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self.scan_roots()?.scan_bases())
     }
 
     /// Run the sweep script on a single worker and return its metrics.
@@ -366,46 +406,76 @@ impl StaleTargetReaper {
         worker_state: &WorkerState,
         idle_minutes: u64,
     ) -> anyhow::Result<ReapMetrics> {
+        let mut admission = worker_state
+            .background_probe()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("worker background connections are suspended"))?;
         let start = Instant::now();
         let config = worker_state.config.read().await.clone();
+        ensure_posix_gc_worker(&config)?;
         let worker_id = config.id.clone();
 
-        let mut metrics = ReapMetrics::default();
-        for base in self.scan_bases() {
-            // Bases were validated once in `start()`, but re-check
-            // defensively: config can be hot-reloaded between cycles.
-            if !stale_target_reap::is_safe_reap_base(&base) {
-                anyhow::bail!("unsafe reap base {base:?}");
-            }
-            let cmd = build_sweep_command(
-                &base,
+        // Validate the complete configured-only command before any network
+        // request. Supplemental discovery can fail on an older or busy worker;
+        // that must not disable the configured roots or produce a partial set.
+        let configured_roots = self.scan_roots_for(Some(&config))?;
+        let configured_bases = configured_roots.scan_bases();
+        let build_command = |bases: &[String]| {
+            stale_target_reap::worker_sweep_command_for_roots_under_pressure(
+                bases,
                 idle_minutes,
                 pooled_idle_minutes_from_hours(self.config.pooled_idle_hours),
                 max_cache_kb_from_gb(self.config.max_cache_gb),
-                // The same line the cache sweep evicts to: critical placement
-                // ratio plus headroom.
                 crate::cache_cleanup::placement_low_disk_permille(),
-            );
-
-            debug!(worker = %worker_id, idle_minutes, base = %base, "Starting stale-target sweep");
-
-            let result = self.run_remote(&config, &deprioritized(&cmd)).await;
-            let result = result?;
-            ensure_sweep_command_success(&result)?;
-
-            let base_metrics = parse_reap_metrics(&result.stdout).unwrap_or_default();
-            metrics.removed += base_metrics.removed;
-            metrics.freed_bytes += base_metrics.freed_bytes;
-            log_reap_audit(&worker_id, &result.stdout);
-            debug!(
-                worker = %worker_id,
-                base = %base,
-                removed = base_metrics.removed,
-                freed_bytes = base_metrics.freed_bytes,
-                exit = result.exit_code,
-                "Stale-target sweep finished for base"
-            );
-        }
+            )
+            .map_err(anyhow::Error::msg)
+        };
+        let configured_command = build_command(&configured_bases)?;
+        let inventory_command = gc_roots::source_claim_roots_command();
+        let discovery = admission
+            .run(self.run_remote(&config, &inventory_command))
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("source-claim root discovery cancelled by worker state change")
+            })?;
+        let combined = discovery.and_then(|result| {
+            let roots = merge_source_inventory_roots(configured_roots, &result)?;
+            let bases = roots.scan_bases();
+            let command = build_command(&bases)?;
+            Ok((command, bases.len()))
+        });
+        let (command, root_count) = match combined {
+            Ok(combined) => combined,
+            Err(error) => {
+                warn!(
+                    worker = %worker_id,
+                    %error,
+                    configured_roots = configured_bases.len(),
+                    "Source-claim root discovery unavailable; sweeping configured roots only"
+                );
+                (configured_command, configured_bases.len())
+            }
+        };
+        let command = stale_target_reap::with_gc_recovery_reserve(
+            stale_target_reap::SOURCE_CLAIM_REGISTRY,
+            &command,
+        );
+        debug!(
+            worker = %worker_id,
+            idle_minutes,
+            root_count,
+            "Starting combined stale-target sweep"
+        );
+        let result = admission
+            .run(self.run_remote(&config, &deprioritized(&command)))
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("stale-target sweep cancelled by worker state change")
+            })??;
+        ensure_sweep_command_success(&result)?;
+        let metrics = parse_reap_metrics(&result.stdout)
+            .ok_or_else(|| anyhow::anyhow!("stale-target sweep did not report complete metrics"))?;
+        log_reap_audit(&worker_id, &result.stdout);
 
         debug!(
             worker = %worker_id,
@@ -448,6 +518,7 @@ fn log_reap_audit(worker_id: &WorkerId, stdout: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rch_common::WorkerStatus;
 
     #[test]
     fn sweep_timeout_outlasts_default_ssh_timeout_and_never_overlaps_next_cycle() {
@@ -476,6 +547,52 @@ mod tests {
             "M removed=it's\ndone\n"
         );
         assert!(deprioritized(cmd).contains("nice -n 19"));
+    }
+
+    #[test]
+    fn deprioritized_combined_sweep_fits_one_shell_argument_at_root_budget() {
+        // 256 * (125 path bytes + 3 quote/separator bytes) fills the complete
+        // 32 KiB root budget. Include every sweep policy and the recovery
+        // reserve so this checks the actual dispatch payload, not a toy body.
+        // Distinct high-entropy safe names keep the reserve's zlib transport
+        // from hiding growth behind a repeated compressible path prefix.
+        const ALPHABET: &[u8; 64] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let bases = (0..256)
+            .map(|index| {
+                let mut name = String::with_capacity(115);
+                for _ in 0..115 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    name.push(char::from(ALPHABET[(state & 63) as usize]));
+                }
+                format!("/data/{name}/{index:03}")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            bases.iter().map(|base| base.len() + 3).sum::<usize>(),
+            32 * 1024
+        );
+        let sweep = stale_target_reap::worker_sweep_command_for_roots_under_pressure(
+            &bases,
+            720,
+            Some(7 * 24 * 60),
+            Some(250 * 1024 * 1024),
+            150,
+        )
+        .unwrap();
+        let reserved = stale_target_reap::with_gc_recovery_reserve(
+            stale_target_reap::SOURCE_CLAIM_REGISTRY,
+            &sweep,
+        );
+        let command = deprioritized(&reserved);
+        assert!(
+            command.len() < 128 * 1024,
+            "combined dispatch exceeds the Linux per-argument limit: {} bytes",
+            command.len()
+        );
     }
 
     /// The production sweep bound to an empty registry under the fixture.
@@ -532,21 +649,36 @@ mod tests {
             "find \"$__rt\" -maxdepth 8 -type d \\( -name \".rch-target-*-job-*\" -o -name \".rch-target-*-pid-*\" \\) -prune"
         ));
         assert!(!cmd.contains("for proj in \"$base\"/*"));
-        // Base is canonicalized with `cd … && pwd -P` (defensive vs symlinks).
-        assert!(cmd.contains("__rt=$(cd \"$base\" 2>/dev/null && pwd -P)"));
+        // Preserve trailing newlines while canonicalizing, then reject them
+        // rather than silently turning an unsafe pathname into a safe one.
+        assert!(cmd.contains("__rt=$(cd \"$base\" 2>/dev/null && pwd -P && printf '.')"));
+        assert!(cmd.contains("__rt=${__rt%.}; __rt=${__rt%\"$__lf\"}"));
+        assert!(cmd.contains("case \"$__rt\" in *\"$__lf\"*|*\"$__cr\"*) __gc_discovery_failed"));
         // Defense-in-depth: the RESOLVED base must still be >=2 segments deep, so a
         // base that symlinks to `/` or a shallow root can never be swept (mirrors
         // the orchestrator-side guard; is_safe_reap_base alone permits 1 segment).
         assert!(cmd.contains("case \"$__rt\" in */*/*) ;; *)"));
         // The validated sync-root base is embedded.
-        assert!(cmd.contains("base=\"/data/projects\""));
+        assert!(cmd.contains("for base in /data/projects; do"));
         // Only the per-job globs are matched.
         assert!(cmd.contains(".rch-target-*-job-*"));
         assert!(cmd.contains(".rch-target-*-pid-*"));
         // Shared, checked idle predicate (no -type f) is present (13da097f).
         assert!(cmd.contains("if __gc_source_recent_activity \"$d\" 720; then"));
         assert!(cmd.contains("find \"$1\" -mmin -\"$2\" -print -quit"));
-        assert!(!cmd.contains("-type f"));
+        let idle_predicate = cmd
+            .split_once("__gc_source_recent_activity() {")
+            .unwrap()
+            .1
+            .split_once("\n};")
+            .unwrap()
+            .0;
+        assert!(!idle_predicate.contains("-type f"));
+        // Claim-receipt housekeeping selects files independently of the
+        // directory-only target discovery asserted above. It must not narrow
+        // the source-activity predicate to files and miss directory writes.
+        // GC retires only its own fc- receipts (62d085da).
+        assert!(cmd.contains("find \"$__gc_tdir\" -maxdepth 1 -type f -name 'fc-*.claim'"));
         // Never a bare `target` glob.
         assert!(!cmd.contains("/target "));
         // Metrics counters survive the loop: the `while read` is fed from a temp
@@ -558,7 +690,10 @@ mod tests {
         assert!(cmd.contains(&rch_common::gc_roots::remote_cargo_home_base_prelude()));
         assert!(cmd.contains("__tmpbase=\"${RCH_CH_BASE}\""));
         assert!(!cmd.contains("__tmpbase=\"${TMPDIR:-}\""));
-        assert!(cmd.contains("mktemp -p \"$__tmpbase\""));
+        // Temporary lists come from the shared GC helper (62d085da), which
+        // uses the recovery scratch when set and otherwise this tmp base.
+        assert!(cmd.contains("__tmpf=$(rch_gc_mktemp)"));
+        assert!(cmd.contains("mktemp -p \"${__tmpbase:-${TMPDIR:-/tmp}}\""));
         assert!(!cmd.contains("mktemp -p \"${TMPDIR:-/data/tmp}\""));
         // 6dj11: the legacy /data/tmp/rch_target_* trees (the css
         // incident class) are swept too — -maxdepth 1, name-anchored.
@@ -569,11 +704,15 @@ mod tests {
         // one resolving to macOS `/private/tmp`) is never scanned, and every
         // tmp-base find is gated on that resolved root being non-empty.
         assert!(cmd.contains(
-            "case \"$__tmpbase\" in /*/*) __tmpscan=$(cd \"$__tmpbase\" 2>/dev/null && pwd -P)"
+            "case \"$__tmpbase\" in /*/*) if __tmpscan=$(cd \"$__tmpbase\" 2>/dev/null && pwd -P && printf '.')"
         ));
+        assert!(cmd.contains("__tmpscan=${__tmpscan%.}; __tmpscan=${__tmpscan%\"$__lf\"}"));
         assert!(cmd.contains("case \"$__tmpscan\" in /*/*) ;; *) __tmpscan=\"\";; esac"));
         assert!(cmd.contains(
-            "if [ -n \"$__tmpscan\" ]; then find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune"
+            "if [ -n \"$__tmpscan\" ]; then if ! find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune"
+        ));
+        assert!(cmd.contains(
+            "-exec sh -c \"$__discover\" RCH_GC_DISCOVERY_INVALID_PATH {} + >> \"$__all\"; then __gc_discovery_failed; fi"
         ));
         // The staged per-job/per-pid trees below the tmp base are scanned
         // through the same resolved root (a second, deeper find).
@@ -925,6 +1064,7 @@ mod tests {
         // where rch actually places per-job target dirs — NOT `/tmp/rch`.
         assert_eq!(c.remote_base, rch_common::DEFAULT_CANONICAL_PROJECT_ROOT);
         assert_eq!(c.remote_base, "/data/projects");
+        assert!(c.gc_extra_roots.is_empty());
     }
 
     #[tokio::test]
@@ -941,6 +1081,7 @@ mod tests {
             priority: 50,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         })
         .await;
         // Newly-added workers default to `Healthy` (see `WorkerState::new`), so
@@ -953,6 +1094,436 @@ mod tests {
         assert_eq!(stats.workers_skipped, 1);
         assert_eq!(stats.workers_swept, 0);
         assert_eq!(stats.errors, 0);
+    }
+
+    #[tokio::test]
+    async fn windows_workers_are_skipped_and_refused_at_sweep_dispatch() {
+        let pool = WorkerPool::new();
+        let worker_id = WorkerId::new("windows-sweep");
+        pool.add_worker(rch_common::WorkerConfig {
+            id: worker_id.clone(),
+            tags: vec!["os:WiNdOwS".into()],
+            ..Default::default()
+        })
+        .await;
+        let worker = pool.get(&worker_id).await.unwrap();
+        let reaper = StaleTargetReaper::new(
+            pool,
+            StaleTargetReapConfig {
+                // The invalid base prevents SSH even if the regression
+                // returns. Platform refusal must occur before base handling.
+                remote_base: "/".into(),
+                ..Default::default()
+            },
+        );
+        let stats = reaper.run_cycle().await;
+        assert_eq!(stats.workers_checked, 1);
+        assert_eq!(stats.workers_skipped, 1);
+        assert_eq!(stats.workers_swept, 0);
+        assert_eq!(stats.errors, 0);
+        let error = reaper.sweep_worker(&worker, 720).await.unwrap_err();
+        assert!(error.to_string().contains("Windows collection"), "{error}");
+        assert!(worker.background_probe().await.is_some());
+        assert_eq!(worker.status().await, WorkerStatus::Healthy);
+    }
+
+    #[tokio::test]
+    async fn sweep_reaches_confirmed_storage_failure_without_bypassing_circuit() {
+        use crate::workers::RegistryStoragePressure;
+
+        let worker = WorkerState::new(rch_common::WorkerConfig::default());
+        let worker_id = worker.config.read().await.id.clone();
+        let reaper = StaleTargetReaper::new(WorkerPool::new(), StaleTargetReapConfig::default());
+        let endpoint = worker.endpoint_snapshot().await;
+        let network = worker.background_probe().await.unwrap();
+        worker.apply_health_status(WorkerStatus::Unreachable).await;
+        assert!(!reaper.is_worker_sweepable(&worker, &worker_id).await);
+        assert!(
+            worker
+                .record_registry_storage_pressure(
+                    &endpoint,
+                    &network,
+                    Some(RegistryStoragePressure::NoSpace),
+                )
+                .await
+        );
+        assert!(reaper.is_worker_sweepable(&worker, &worker_id).await);
+        assert!(!worker.reserve_slots(1).await);
+        worker.open_circuit().await;
+        assert!(!reaper.is_worker_sweepable(&worker, &worker_id).await);
+    }
+
+    #[test]
+    fn worker_staging_roots_are_included_before_optional_registry_discovery() {
+        let reaper = StaleTargetReaper::new(
+            WorkerPool::new(),
+            StaleTargetReapConfig {
+                remote_base: "/data/projects".into(),
+                store_base: Some("/mnt/pools".into()),
+                ..Default::default()
+            },
+        );
+        let mut worker = rch_common::WorkerConfig {
+            remote_base: Some("/mnt/worker-staging/rch".into()),
+            ..Default::default()
+        };
+        let roots = reaper.scan_roots_for(Some(&worker)).unwrap();
+        assert_eq!(
+            roots.scan_bases(),
+            ["/data/projects", "/mnt/pools", "/mnt/worker-staging/rch"]
+        );
+        let command = stale_target_reap::worker_sweep_command_for_roots_under_pressure(
+            &roots.scan_bases(),
+            720,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(command.contains("/mnt/worker-staging/rch"));
+        assert_eq!(
+            reaper.scan_bases().unwrap(),
+            ["/data/projects", "/mnt/pools"],
+            "one worker's staging base must not mutate the shared sweep policy"
+        );
+        // Literal roots may contain spaces; the shared builder must preserve
+        // this worker's complete path as one quoted shell operand.
+        worker.remote_base = Some("/mnt/worker staging/rch".into());
+        let roots = reaper.scan_roots_for(Some(&worker)).unwrap();
+        assert_eq!(
+            roots.scan_bases(),
+            ["/data/projects", "/mnt/pools", "/mnt/worker staging/rch"]
+        );
+        let command = stale_target_reap::worker_sweep_command_for_roots_under_pressure(
+            &roots.scan_bases(),
+            720,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(
+            command.contains("for base in /data/projects /mnt/pools '/mnt/worker staging/rch'; do")
+        );
+        for invalid in ["/mnt/line\nbreak/rch", "/mnt/staging/../rch"] {
+            worker.remote_base = Some(invalid.into());
+            let error = reaper.scan_roots_for(Some(&worker)).unwrap_err();
+            assert!(error.to_string().contains("worker_remote_base"));
+        }
+        assert_eq!(
+            reaper.scan_bases().unwrap(),
+            ["/data/projects", "/mnt/pools"]
+        );
+    }
+
+    #[test]
+    fn scan_bases_preserve_configured_extra_roots() {
+        let remediation: rch_common::remediation_config::RemediationConfig = toml::from_str(
+            r#"
+            [pooled_target]
+            remote_base = "/data/projects/"
+            store_base = "/mnt/pools/"
+            gc_extra_roots = ["/srv/old-rch/", "/mnt/pools", "/srv/old-rch", "/data/projects", "/opt/rch"]
+            "#,
+        )
+        .unwrap();
+        let projected = StaleTargetReapConfig::from_remediation(&remediation);
+        let round_trip: StaleTargetReapConfig =
+            toml::from_str(&toml::to_string(&projected).unwrap()).unwrap();
+        let reaper = StaleTargetReaper::new(WorkerPool::new(), round_trip);
+        assert_eq!(
+            reaper.scan_bases().unwrap(),
+            vec!["/data/projects", "/mnt/pools", "/srv/old-rch", "/opt/rch"],
+            "preserve explicit roots in order, normalize and deduplicate without inventing roots"
+        );
+    }
+
+    fn source_inventory_result(stdout: &str, exit_code: i32) -> CommandResult {
+        CommandResult {
+            exit_code,
+            stdout: stdout.to_string(),
+            stderr: if exit_code == 0 {
+                String::new()
+            } else {
+                "worker inventory unavailable".to_string()
+            },
+            duration_ms: 1,
+        }
+    }
+
+    #[test]
+    fn source_inventory_preserves_configured_roots_and_exact_discovered_scope() {
+        let reaper = StaleTargetReaper::new(
+            WorkerPool::new(),
+            StaleTargetReapConfig {
+                remote_base: "/data/projects".into(),
+                store_base: Some("/mnt/rch-pools".into()),
+                gc_extra_roots: vec!["/srv/old-rch".into()],
+                ..Default::default()
+            },
+        );
+        let configured = reaper.scan_roots().unwrap();
+        let result = source_inventory_result(
+            r#"{"schema_version":1,"roots":["/data/projects","/private/tmp/rch-work/mirror-a","/data/projects/a/b/c/d/e/f/g/h/i/mirror-b","/private/tmp/rch-work/mirror-a"]}"#,
+            0,
+        );
+        let combined = merge_source_inventory_roots(configured.clone(), &result).unwrap();
+        assert_eq!(
+            combined.scan_bases(),
+            vec![
+                "/data/projects",
+                "/mnt/rch-pools",
+                "/srv/old-rch",
+                "/private/tmp/rch-work/mirror-a",
+                "/data/projects/a/b/c/d/e/f/g/h/i/mirror-b",
+            ],
+            "keep explicit order, exact mirrors and deep roots; deduplicate only equal paths"
+        );
+        assert_eq!(
+            configured.scan_bases(),
+            vec!["/data/projects", "/mnt/rch-pools", "/srv/old-rch"],
+            "the complete configured set remains available for fallback"
+        );
+        assert_eq!(
+            combined
+                .attribute("/private/tmp/rch-work/mirror-a/.rch-target-w-pool-a")
+                .unwrap()
+                .source,
+            gc_roots::GcRootSource::SourceClaimRegistry
+        );
+        assert_eq!(
+            combined
+                .attribute("/data/projects/a/b/c/d/e/f/g/h/i/mirror-b/.rch-target-w-pool-b")
+                .unwrap()
+                .source,
+            gc_roots::GcRootSource::SourceClaimRegistry,
+            "a configured ancestor must not erase a deeper registered mirror"
+        );
+        assert!(combined.attribute("/private/tmp/unrelated").is_none());
+        assert_eq!(
+            combined.roots.last().unwrap().source,
+            gc_roots::GcRootSource::WorkerTempBase
+        );
+        let empty = source_inventory_result(r#"{"schema_version":1,"roots":[]}"#, 0);
+        assert_eq!(
+            merge_source_inventory_roots(configured.clone(), &empty).unwrap(),
+            configured
+        );
+    }
+
+    #[test]
+    fn source_inventory_errors_never_grant_partial_supplemental_scope() {
+        let configured =
+            StaleTargetReaper::new(WorkerPool::new(), StaleTargetReapConfig::default())
+                .scan_roots()
+                .unwrap();
+        let valid = r#"{"schema_version":1,"roots":["/private/tmp/rch-work/mirror-a"]}"#;
+        let failed = source_inventory_result(valid, 2);
+        let error = merge_source_inventory_roots(configured.clone(), &failed).unwrap_err();
+        assert!(error.to_string().contains("exited with code 2"));
+        assert!(error.to_string().contains("worker inventory unavailable"));
+
+        let responses = [
+            (
+                "truncated",
+                r#"{"schema_version":1,"roots":["/private/tmp/rch-work/mirror-a"]"#,
+            ),
+            (
+                "unsafe later root",
+                r#"{"schema_version":1,"roots":["/private/tmp/rch-work/mirror-a","/private/tmp/../etc"]}"#,
+            ),
+            (
+                "unknown version",
+                r#"{"schema_version":2,"roots":["/private/tmp/rch-work/mirror-a"]}"#,
+            ),
+            (
+                "unknown field",
+                r#"{"schema_version":1,"roots":["/private/tmp/rch-work/mirror-a"],"partial":true}"#,
+            ),
+            (
+                "extra output",
+                r#"{"schema_version":1,"roots":[]}{"schema_version":1,"roots":[]}"#,
+            ),
+        ];
+        for (case, stdout) in responses {
+            let result = source_inventory_result(stdout, 0);
+            assert!(
+                merge_source_inventory_roots(configured.clone(), &result).is_err(),
+                "{case}"
+            );
+        }
+        let oversized = format!(
+            "{}{}",
+            valid,
+            " ".repeat(gc_roots::SOURCE_CLAIM_ROOTS_MAX_BYTES)
+        );
+        assert!(
+            merge_source_inventory_roots(
+                configured.clone(),
+                &source_inventory_result(&oversized, 0)
+            )
+            .is_err(),
+            "even otherwise valid JSON must respect the complete response bound"
+        );
+        assert!(
+            stale_target_reap::worker_sweep_command_for_roots_under_pressure(
+                &configured.scan_bases(),
+                720,
+                Some(1440),
+                Some(1024),
+                0,
+            )
+            .is_ok(),
+            "rejected supplemental roots must leave a complete configured sweep available"
+        );
+    }
+
+    #[test]
+    fn source_inventory_command_bound_refuses_all_supplemental_roots_together() {
+        let configured = StaleTargetReaper::new(
+            WorkerPool::new(),
+            StaleTargetReapConfig {
+                remote_base: "/data/projects".into(),
+                store_base: Some("/mnt/rch-pools".into()),
+                ..Default::default()
+            },
+        )
+        .scan_roots()
+        .unwrap();
+        let inventory = gc_roots::SourceClaimRootsInventory {
+            schema_version: gc_roots::SOURCE_CLAIM_ROOTS_SCHEMA_VERSION,
+            roots: (0..400)
+                .map(|index| format!("/private/tmp/{}/mirror-{index}", "a".repeat(96)))
+                .collect(),
+        };
+        let stdout = serde_json::to_string(&inventory).unwrap();
+        assert!(stdout.len() < gc_roots::SOURCE_CLAIM_ROOTS_MAX_BYTES);
+        let combined =
+            merge_source_inventory_roots(configured.clone(), &source_inventory_result(&stdout, 0))
+                .unwrap();
+        assert_eq!(combined.scan_bases().len(), 402);
+        let build = |roots: &GcRootSet| {
+            stale_target_reap::worker_sweep_command_for_roots_under_pressure(
+                &roots.scan_bases(),
+                720,
+                Some(1440),
+                Some(1024),
+                0,
+            )
+        };
+        assert!(
+            build(&combined).is_err(),
+            "a valid inventory can exceed the smaller SSH command budget; never truncate it"
+        );
+        assert!(
+            build(&configured).is_ok(),
+            "the configured mirror and relocated pool remain sweepable together"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_later_root_refuses_the_sweep_before_ssh() {
+        let pool = WorkerPool::new();
+        let worker_id = WorkerId::new("invalid-reap-roots");
+        pool.add_worker(rch_common::WorkerConfig {
+            id: worker_id.clone(),
+            ..Default::default()
+        })
+        .await;
+        let worker = pool.get(&worker_id).await.unwrap();
+        let mut reaper = StaleTargetReaper::new(
+            pool,
+            StaleTargetReapConfig {
+                remote_base: "/data/projects".into(),
+                store_base: Some("/mnt/rch-pools".into()),
+                gc_extra_roots: vec!["/srv/old-rch".into(), "/tmp/../etc".into()],
+                ..Default::default()
+            },
+        );
+        // If validation regresses to a per-root loop, an earlier valid root
+        // must fail locally before SSH spawn, never contact a real worker.
+        reaper.ssh_options.connect_timeout = Duration::ZERO;
+        let error = reaper.sweep_worker(&worker, 720).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("invalid stale-target sweep roots"),
+            "{message}"
+        );
+        assert!(message.contains("gc_extra_roots"), "{message}");
+        assert!(message.contains("/tmp/../etc"), "{message}");
+        let stats = reaper.run_cycle().await;
+        assert_eq!(stats.workers_checked, 1);
+        assert_eq!(stats.workers_swept, 0);
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.total_removed, 0);
+        assert!(worker.background_probe().await.is_some());
+        assert_eq!(worker.status().await, WorkerStatus::Healthy);
+    }
+
+    #[test]
+    fn sweep_configured_extra_root_reaps_only_stale_targets() {
+        use std::fs;
+        use std::path::Path;
+        use std::time::SystemTime;
+
+        let fixture = tempfile::tempdir().unwrap().keep();
+        let mirror = fixture.join("projects");
+        let extra = fixture.join("old-worker-root");
+        fs::create_dir_all(&mirror).unwrap();
+        let aged = |path: &Path| {
+            fs::create_dir_all(path).unwrap();
+            let artifact = path.join("artifact.o");
+            fs::write(&artifact, b"stale artifact").unwrap();
+            let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+            for entry in [artifact.as_path(), path] {
+                fs::File::open(entry)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(old))
+                    .unwrap();
+            }
+        };
+        let stale = extra.join("repo/.rch-target-w-job-old-1-0");
+        let bystander = extra.join("repo/target");
+        aged(&stale);
+        aged(&bystander);
+        let fresh = extra.join("repo/.rch-target-w-job-fresh-1-0");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::write(fresh.join("artifact.o"), b"active artifact").unwrap();
+
+        let reaper = StaleTargetReaper::new(
+            WorkerPool::new(),
+            StaleTargetReapConfig {
+                remote_base: mirror.to_str().unwrap().to_string(),
+                gc_extra_roots: vec![extra.to_str().unwrap().to_string()],
+                ..Default::default()
+            },
+        );
+        let mut removed = 0;
+        for base in reaper.scan_bases().unwrap() {
+            let command = isolated_sweep_command(&fixture, Path::new(&base), None, None);
+            let result = run_sweep(&command, &fixture);
+            assert!(
+                result.status.success(),
+                "sweep failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            removed += parse_reap_metrics(&String::from_utf8_lossy(&result.stdout))
+                .expect("sweep metrics")
+                .removed;
+        }
+        assert!(
+            !stale.exists(),
+            "explicit extra roots must actually be swept"
+        );
+        assert!(
+            fresh.exists(),
+            "the existing idle floor must protect fresh targets"
+        );
+        assert!(
+            bystander.exists(),
+            "ordinary target directories must remain untouched"
+        );
+        assert_eq!(removed, 1);
     }
 
     /// Issue #64: pooled stores placed off the mirror tree must still be
@@ -970,6 +1541,7 @@ mod tests {
                 },
             )
             .scan_bases()
+            .unwrap()
         };
 
         assert_eq!(reaper(None), vec!["/data/projects".to_string()]);

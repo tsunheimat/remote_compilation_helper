@@ -12,6 +12,7 @@ mod remote_scoped_launch;
 /// Shared Linux launch and cancellation protocol; callers select their receipt.
 pub use remote_scoped_launch::REMOTE_PROCESS_IDENTITY_SCRIPT;
 
+pub mod admission_preview;
 pub mod admission_recommendation;
 pub mod admission_rejection;
 pub mod admit_preflight;
@@ -23,9 +24,11 @@ pub mod binary_hash;
 pub mod bypass_record;
 pub mod bypass_recovery;
 pub mod capability_probe;
+pub mod cargo_args;
 pub mod cargo_path_deps;
 pub mod classifier_drift;
 pub mod closure_explain;
+pub mod cmake_outputs;
 pub mod config;
 pub mod dependency_closure_planner;
 pub mod discovery;
@@ -41,6 +44,7 @@ pub mod fleet_diff;
 pub mod fleet_provenance;
 pub mod fleet_smoke_profile;
 pub mod fleet_status;
+pub mod footprints;
 pub mod force_resync;
 pub mod gc_roots;
 pub mod hooks;
@@ -51,10 +55,15 @@ pub mod isolated_staging;
 pub use types::JobsConfig;
 pub mod job_identity;
 pub mod job_recovery;
+pub mod job_results;
+pub mod job_rules;
 pub mod log_retention;
 pub mod logging;
 pub mod mock;
 pub mod mock_worker;
+pub mod native_build_jobs;
+pub mod node_workspace;
+pub mod node_workspace_fs;
 pub mod orphan_quarantine;
 pub mod path_topology;
 pub mod patterns;
@@ -63,6 +72,7 @@ mod patterns_security_test;
 pub mod placement;
 pub mod pnpm_workspace;
 pub mod pooled_target_key;
+pub mod prepared_dependencies;
 pub mod process_identity;
 pub mod proof_handoff;
 pub mod proof_intent;
@@ -73,6 +83,7 @@ mod proptest_tests;
 pub mod protocol;
 pub mod queue_contract;
 pub mod readiness;
+pub mod recovery_reserve;
 pub mod redaction;
 pub mod remediation_config;
 pub mod remediation_view;
@@ -81,12 +92,16 @@ pub mod remote_compilation;
 #[cfg(unix)]
 pub mod remote_verification;
 pub mod repo_updater_contract;
+pub mod restart_admission;
+pub use restart_admission::{MaintenanceOwner, MaintenanceRecovery, RestartAdmissionResponse};
 pub mod rsync_flavor;
 pub mod schema_versions;
+pub mod source_namespace_paths;
 #[cfg(unix)]
 pub mod ssh;
 #[cfg(all(test, unix))]
 mod ssh_timeout_test;
+pub mod ssh_transport_lease;
 pub mod ssh_utils;
 pub mod stale_target_reap;
 pub mod storm_control;
@@ -94,12 +109,27 @@ pub mod telemetry_explain;
 pub mod telemetry_freshness;
 pub mod test_change;
 pub mod testing;
+pub mod timing;
 pub mod tool_requirement;
 pub mod toolchain;
 pub mod transfer_hardening;
 pub mod types;
+
+/// Paired loop-break markers for an RCH-managed Cargo child process.
+///
+/// Install both only after execution has been admitted: on a worker command,
+/// a worker-owned benchmark, or an allowed local fallback. Never promote a
+/// caller's bypass flag into permission to run locally, or set these on the
+/// dispatcher process itself. Shim v9 rejects a bare bypass under remote-required
+/// policy; the origin is a cooperative provenance marker, not authentication.
+pub const MANAGED_CARGO_ENV: [(&str, &str); 2] = [
+    ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+    ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+];
+
 pub mod ui;
 pub mod util;
+pub mod wkr_locate;
 pub mod worker_config_validation;
 pub mod worker_facts;
 #[cfg(unix)]
@@ -278,14 +308,18 @@ pub use ssh_utils::{
 #[cfg(unix)]
 pub use ssh::{KnownHostsPolicy, SshClient, SshOptions, SshPool};
 pub use test_change::{TestChangeGuard, TestCodeChange};
-pub use toolchain::{ToolchainInfo, wrap_command_with_color, wrap_command_with_toolchain};
+pub use toolchain::{
+    ToolchainInfo, UnresolvedCommandToolchain, rustup_toolchain_from_command,
+    wrap_command_with_color, wrap_command_with_toolchain,
+};
 pub use transfer_hardening::{
     FirstFailure, RetryDecision, RsyncFailureClass, classify_rsync_outcome, is_ephemeral_path,
 };
 pub use types::{
     AffinityConfig, ApiConfig, BoxRole, BuildCancellationMetadata, BuildCancellationWorkerHealth,
-    BuildHeartbeatPhase, BuildHeartbeatRequest, BuildLocation, BuildRecord, BuildStats,
-    CircuitBreakerConfig, CircuitState, CircuitStats, ColorMode, CommandPriority,
+    BuildDiskBudget, BuildDiskObservation, BuildDiskPool, BuildDiskWarmPolicy, BuildHeartbeatPhase,
+    BuildHeartbeatRequest, BuildLocation, BuildRecord, BuildStats, CircuitBreakerConfig,
+    CircuitEventCounts, CircuitState, CircuitStats, ColorMode, CommandPriority,
     CommandTimingBreakdown, CompilationConfig, CompilationMetrics, CompilationTimer,
     CompilationTimingBreakdown, DashboardConfig, DoctorConfig, DoctorWebhookEndpoint,
     DoctorWebhookFormat, DoctorWebhooksConfig, EnvironmentConfig, ExecutionConfig, FairnessConfig,
@@ -294,10 +328,10 @@ pub use types::{
     SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats, SelectedWorker, SelectionConfig,
     SelectionDiagnostics, SelectionReason, SelectionRequest, SelectionResponse, SelectionStrategy,
     SelectionWeightConfig, SelfHealingConfig, SelfHealingLogLevel, SelfTestConfig,
-    SelfTestFailureAction, SelfTestWorkers, TransferConfig, WorkerCapabilities, WorkerConfig,
-    WorkerId, WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision, WorkerStatus,
-    declared_os, default_socket_path, os_tag, validate_remote_base,
-    x86_64_microarch_level_from_flags,
+    SelfTestFailureAction, SelfTestWorkers, SourceTopology, SourceTopologyMismatch, TransferConfig,
+    WorkerCapabilities, WorkerConfig, WorkerId, WorkerSelectionDiagnostic,
+    WorkerSelectionDiagnosticDecision, WorkerStatus, declared_os, default_socket_path, os_tag,
+    validate_remote_base, x86_64_microarch_level_from_flags,
 };
 
 // Testing module re-exports
@@ -326,7 +360,7 @@ pub use ui::{
 pub use capability_probe::{
     CapabilityRequirement, CapabilityVerdict, EligibilityVerdict, ProbeSpec, ProbedFacts,
     WorkerLiveness, assess_admissibility, assess_worker_eligibility, build_capability_probe_script,
-    parse_capability_probe, remote_worker_binary_path,
+    parse_capability_probe, remote_worker_binary_paths,
 };
 pub use incident::{
     ControlState, IncidentEvent, IncidentEventType, IncidentReasonCode, IncidentSource,

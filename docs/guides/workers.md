@@ -108,15 +108,18 @@ total_slots = 32
 priority = 100
 
 # Optional settings
-port = 22                # SSH port (default: 22)
-tags = ["fast", "ssd"]   # Tags for filtering
+tags = ["fast", "ssd"]   # Descriptive labels; worker selection ignores them
 enabled = true           # Enable/disable without removing
-
-# Environment overrides on this worker
-[workers.environment]
-CARGO_BUILD_JOBS = "16"
-RUSTFLAGS = "-C target-cpu=native"
 ```
+
+A worker entry has no SSH port or per-worker environment keys: a `port = ...`
+key or a `[workers.environment]` table under `[[workers]]` loads and does
+nothing. RCH runs the system `ssh`, so put a non-default port (and any
+`ProxyJump`) in `~/.ssh/config` for that host, as in the bastion example
+below. Environment variables reach workers from the caller's environment
+through `[environment] allowlist` in `config.toml`, the same for every worker.
+See the [configuration guide](configuration.md#workers-config-workerstoml) for
+the keys `workers.toml` reads.
 
 ### SSH via Bastion/Jump Host
 
@@ -213,6 +216,89 @@ rch workers probe --all
 rch workers probe worker1 --verbose
 ```
 
+### Cargo on Dual-Role Workers
+
+A worker can also run its own agents with `rch shim install` enabled. Once RCH
+has placed a command on that worker, its child environment supplies both
+`RCH_CARGO_WRAPPER_BYPASS=1` and `RCH_CARGO_WRAPPER_ORIGIN=rch`. This applies to
+SSH jobs, nested scripts and `rch-wkr execute`, including disk-supervised jobs.
+The shim continues to reject a caller-set bypass without the managed origin
+when remote execution is required.
+
+An explicit Cargo selector such as `cargo +nightly build` takes precedence over
+leading `RUSTUP_TOOLCHAIN` assignments. RCH consumes that selector when it
+constructs the selected Rustup runner, preserving the remaining Cargo arguments
+so direct toolchain Cargo does not receive a proxy-only `+nightly` argument.
+Cargo Zig builds use the same Rust toolchain admission checks. If environment
+files, split strings or nested command wrappers make the toolchain unresolved,
+RCH refuses Rust admission instead of choosing an ambient toolchain. Clearing
+`RUSTUP_TOOLCHAIN` also requires a later explicit pin for this admission path.
+
+Refresh the worker execution checks before sending builds:
+
+```bash
+rch --json workers capabilities --refresh --command 'cargo test'
+```
+
+On the worker, `rch-wkr capabilities` runs `cargo --version` through PATH and,
+when rustup is available, directly invokes the Cargo reported by
+`rustup which cargo`. Both use the same managed child environment as worker
+execution. The checks share a five-second deadline and a 16 KiB output limit.
+A failed check clears the Rust capability and reports its cause in
+`probe_warnings`; other runtimes and worker connectivity remain independently
+usable. Pinned-toolchain admission also checks both Cargo entry points.
+
+Selection and slot reservation use the same execution requirements. Before
+creating a build owner, the daemon rechecks runtime availability, required
+named tools, exact Node/Bun versions, Rust components and toolchain versions
+against the current capability snapshot. A requested toolchain also requires
+a fresh successful preflight. A refresh that invalidates one of these facts
+causes selection to retry before it spends slots; existing builds retain their
+ownership, and jobs without the failed requirement remain eligible.
+
+Completed toolchain checks belong to the worker connection and lifecycle that
+produced them. Disabling a worker, replacing its endpoint or losing its shared
+transport invalidates both successful and failed checks. After recovery, RCH
+checks the requested toolchain again before reserving slots; reconnecting alone
+cannot reuse a pre-outage success or keep a repaired toolchain excluded.
+
+### Installing or Repairing a Named Toolchain
+
+After installing the exact toolchain requested by a project, refresh the
+daemon's evidence before retrying the build:
+
+```bash
+rch workers probe worker1
+# Or refresh the entire fleet:
+rch workers capabilities --refresh
+```
+
+A successful capability publication invalidates that worker's cached
+toolchain verdicts, including both missing-toolchain refusals and earlier
+successes. The next build runs the concrete Cargo/rustc preflight again;
+listing a toolchain or its components alone does not authorize execution.
+Repeated builds may reuse the new definitive verdict for up to ten minutes,
+unless another refresh or lifecycle change invalidates it first.
+
+`workers probe` collects its direct report and asks the running daemon to
+refresh the same worker independently. JSON output reports that separate
+result in `daemon_refresh`: `live: true` means the daemon accepted fresh
+inventory. `live: false` means a matching daemon refresh was not confirmed;
+the accompanying message explains the failure or mismatch. A successful
+direct probe with an unavailable daemon is not an admission check.
+
+`rch daemon reload` also invalidates toolchain verdicts after a successful
+configuration reload, even when the workers file is unchanged. It preserves
+running build ownership and disk observations. A daemon restart is not needed
+to discard a repaired toolchain's cached refusal. Probes started before the
+refresh or reload cannot restore old verdicts, and a genuinely unavailable
+toolchain continues to fail its new preflight.
+
+For `worker Cargo execution check failed`, inspect the reported PATH or
+toolchain failure, update the dispatcher and worker binaries together, and
+repair the worker's Cargo/shim installation as needed. Re-run the capability
+refresh afterward. Do not export bypass markers globally in an agent shell.
+
 ### Updating Workers
 
 ```bash
@@ -279,43 +365,51 @@ This leaves headroom for system processes and rsync.
 
 ### Network Optimization
 
-For workers on slow networks:
+There are no per-worker SSH or transfer settings: a `[workers.ssh]` or
+`[workers.transfer]` table under a `[[workers]]` entry is ignored. For slow or
+distant workers, tune the global settings in `~/.config/rch/config.toml`
+instead; they apply to every worker:
 
 ```toml
-[[workers]]
-id = "remote-worker"
-# ... other config ...
+[transfer]
+compression_level = 9                  # rsync zstd level for transfers (default 3)
+ssh_control_persist_secs = 300         # reuse one SSH connection per dispatch (unset by default)
+ssh_server_alive_interval_secs = 30    # ssh ServerAliveInterval (15 when unset)
+source_sync_silence_timeout_secs = 300 # abort an upload silent this long (default 120)
+# sync_timeout_ms = 1200000            # per-attempt upload cap (default: 30 s + 1 s/MiB, max 1 h)
 
-# Increase timeouts
-[workers.ssh]
-connect_timeout_secs = 30
-command_timeout_secs = 600
-
-# Higher compression for slow links
-[workers.transfer]
-compression_level = 9
+[timeouts]
+scale = 2.0                            # stretches SSH connect (10 s) and other slow-path deadlines (default 1.0, max 10.0)
 ```
+
+Remote command limits are `[compilation] build_timeout_sec` (default 300) and
+`test_timeout_sec` (default 1800). The daemon's health probes allow
+`worker_timeout_secs` (default 10, in `daemon.toml`), also scaled by
+`[timeouts] scale`. Each key is described in the
+[configuration guide](configuration.md#transfer).
 
 ### SSD vs HDD
 
-Workers with SSDs are significantly faster. Mark them with tags:
+Workers with SSDs are significantly faster. Tags such as `tags = ["ssd"]` are
+descriptive only; selection ignores them. To send more work to the fast
+workers, give them a higher `priority` (the default balanced strategy weighs
+it, and the `priority` strategy orders by it), and let benchmarks raise their
+SpeedScore:
 
 ```toml
 [[workers]]
 id = "fast-worker"
+priority = 200
 tags = ["ssd", "nvme"]
 
 [[workers]]
 id = "slow-worker"
+priority = 50
 tags = ["hdd"]
 ```
 
-Then prefer SSD workers:
-```toml
-# ~/.config/rch/config.toml
-[selection]
-preferred_tags = ["ssd"]
-```
+See [Worker Selection](../extending/custom-worker-selection.md) for the
+strategies and weights.
 
 ## Monitoring Workers
 
@@ -324,11 +418,8 @@ preferred_tags = ["ssd"]
 The daemon automatically checks worker health every 30 seconds.
 
 ```bash
-# View health status
+# View health status and circuit breaker states
 rch status --workers
-
-# View circuit breaker states
-rch status --circuits
 ```
 
 ### Logs
@@ -344,11 +435,14 @@ rch daemon logs | grep worker1
 ### Statistics
 
 ```bash
-# View build statistics per worker
-rch status --stats
+# Build totals and success rate
+rch status
 
-# Detailed worker stats
-rch workers stats worker1
+# SpeedScore per worker
+rch workers list --speedscore
+
+# Side-by-side SpeedScore breakdown for two or more workers
+rch workers compare worker1 worker2
 ```
 
 ## Troubleshooting

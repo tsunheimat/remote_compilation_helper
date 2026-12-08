@@ -6,7 +6,7 @@
 pub(crate) use crate::config::configured_incident_ledger;
 use crate::config::load_config;
 use crate::error::{ArtifactRetrievalWarning, DaemonError, TransferError};
-use crate::state::primitives::atomic_write;
+use crate::state::primitives::atomic_write_private;
 use crate::status_types::format_bytes;
 use crate::toolchain::{detect_toolchain, parse_channel_string};
 use crate::transfer::{
@@ -77,6 +77,8 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 use which::which;
 
+mod fresh_job_results;
+
 #[cfg(all(feature = "rich-ui", unix))]
 use rich_rust::renderables::Panel;
 
@@ -108,7 +110,7 @@ const EXIT_BUILD_ERROR: i32 = 1;
 
 /// Exit code for cargo test when tests ran but some failed.
 #[allow(dead_code)] // Used in run_exec
-const EXIT_TEST_FAILURES: i32 = 101;
+pub(crate) const EXIT_TEST_FAILURES: i32 = 101;
 
 /// Minimum exit code indicating the process was killed by a signal.
 /// Exit code = 128 + signal number (e.g., 137 = 128 + 9 = SIGKILL).
@@ -122,7 +124,7 @@ const EXIT_SIGNAL_BASE: i32 = 128;
 /// code rather than the remote command's exit 0 — re-running locally is the right
 /// recovery, exactly like the AGENTS.md "Build failed (remote compilation)" case.
 /// Pairs with the `RCH-E309 BuildArtifactMissing` diagnostic on stderr.
-const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
+pub(crate) const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
 
 /// Exit code for a fail-closed refusal that is *retryable* — the build did not run
 /// because no worker could be assigned right now (all slots busy) or the daemon was
@@ -131,9 +133,8 @@ const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
 /// treating a transient refusal as a real failure (rch#31). Refusals that are
 /// *permanent* for the current invocation (a non-compilation command, unreadable
 /// config) keep [`EXIT_BUILD_ERROR`].
-const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
+pub(crate) const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
 
-const RCH_CARGO_WRAPPER_BYPASS_ENV: &str = "RCH_CARGO_WRAPPER_BYPASS";
 const RCH_REQUIRE_REMOTE_ENV: &str = "RCH_REQUIRE_REMOTE";
 
 /// Opt-out knob for remote target-dir REUSE. When set to a truthy value the hook
@@ -149,21 +150,65 @@ const RCH_DISABLE_TARGET_REUSE_ENV: &str = "RCH_DISABLE_TARGET_REUSE";
 /// can therefore materialize an immutable base and upload only these paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CleanOverlaySpec {
+    repository_root: PathBuf,
+    invocation_directory: PathBuf,
     base_commit: String,
     tree_object: String,
     overlay_paths: Vec<PathBuf>,
+    /// Absent tracked files or absent subtrees within an explicitly selected
+    /// directory. Admission seals this inventory; later missing files cannot
+    /// acquire deletion authority.
+    overlay_deletions: Vec<PathBuf>,
     overlay_fingerprint: String,
+    submodules: Vec<CleanOverlaySubmodule>,
     dependencies: Vec<(PathBuf, CleanOverlaySpec)>,
     primary_directory: Option<PathBuf>,
 }
 
+/// One gitlink selected by the immutable superproject tree. Paths are relative
+/// to the primary repository, including for recursively nested submodules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CleanOverlaySubmodule {
+    path: PathBuf,
+    base_commit: String,
+    tree_object: String,
+}
+
 impl CleanOverlaySpec {
+    fn invocation_root(&self) -> PathBuf {
+        self.repository_root.join(&self.invocation_directory)
+    }
+
+    fn remote_invocation_root(&self, repository_root: &str) -> String {
+        if self.invocation_directory.as_os_str().is_empty() {
+            repository_root.to_owned()
+        } else {
+            format!(
+                "{}/{}",
+                repository_root.trim_end_matches('/'),
+                self.invocation_directory.display()
+            )
+        }
+    }
+
     pub(super) fn base_commit(&self) -> &str {
         &self.base_commit
     }
 
     pub(super) fn overlay_paths(&self) -> &[PathBuf] {
         &self.overlay_paths
+    }
+
+    pub(super) fn is_deleted(&self, path: &Path) -> bool {
+        crate::transfer::clean_overlay_path_is_deleted(&self.overlay_deletions, path)
+    }
+
+    pub(super) fn live_overlay_paths(&self) -> Vec<PathBuf> {
+        self.overlay_paths
+            .iter()
+            .filter(|path| !self.is_deleted(path))
+            .cloned()
+            .collect()
     }
 
     pub(super) fn is_base_only(&self) -> bool {
@@ -181,6 +226,20 @@ impl CleanOverlaySpec {
             "[RCH] clean-overlay receipt: base={} overlay-fingerprint={} tree={}",
             self.base_commit, self.overlay_fingerprint, self.tree_object
         );
+        if !self.invocation_directory.as_os_str().is_empty() {
+            receipt.push_str(&format!(
+                " invocation-directory={}",
+                self.invocation_directory.display()
+            ));
+        }
+        for submodule in &self.submodules {
+            receipt.push_str(&format!(
+                " submodule={}@{} submodule-tree={}",
+                submodule.path.display(),
+                submodule.base_commit,
+                submodule.tree_object
+            ));
+        }
         for (root, spec) in &self.dependencies {
             receipt.push_str(&format!(
                 " dependency-root={} commit={} tree={} overlay-fingerprint={}",
@@ -189,6 +248,14 @@ impl CleanOverlaySpec {
                 spec.tree_object,
                 spec.overlay_fingerprint
             ));
+            for submodule in &spec.submodules {
+                receipt.push_str(&format!(
+                    " dependency-submodule={}@{} submodule-tree={}",
+                    root.join(&submodule.path).display(),
+                    submodule.base_commit,
+                    submodule.tree_object
+                ));
+            }
         }
         receipt
     }
@@ -197,11 +264,21 @@ impl CleanOverlaySpec {
         &self,
         project_root: &Path,
     ) -> anyhow::Result<()> {
-        validate_clean_overlay_archive_attributes(project_root, &self.base_commit).await
+        validate_clean_overlay_archive_attributes(project_root, &self.base_commit).await?;
+        for submodule in &self.submodules {
+            let root = clean_overlay_submodule_root(project_root, &submodule.path).await?;
+            validate_clean_overlay_archive_attributes(&root, &submodule.base_commit).await?;
+        }
+        Ok(())
     }
 
     pub(super) fn verify_overlay_unchanged(&self, project_root: &Path) -> anyhow::Result<()> {
-        let current = clean_overlay_fingerprint(project_root, &self.overlay_paths)?;
+        let current = clean_overlay_selected_fingerprint(
+            project_root,
+            &self.overlay_paths,
+            &self.overlay_deletions,
+            &self.submodules,
+        )?;
         if current != self.overlay_fingerprint {
             anyhow::bail!(
                 "clean-overlay input changed after admission (expected {}, found {}); refusing remote execution",
@@ -236,12 +313,31 @@ fn selection_project_for_execution(
     hasher.update(spec.base_commit().as_bytes());
     hasher.update(b"\0");
     hasher.update(spec.overlay_fingerprint().as_bytes());
+    hasher.update(b"\0invocation-directory\0");
+    hasher.update(spec.invocation_directory.as_os_str().as_encoded_bytes());
     for (root, dependency) in &spec.dependencies {
         hasher.update(b"\0dependency\0");
         hasher.update(root.as_os_str().as_encoded_bytes());
         hasher.update(b"\0");
         hasher.update(dependency.base_commit.as_bytes());
     }
+    hasher.update(b"\0");
+    hasher.update(job_nonce.as_bytes());
+    let suffix = hasher.finalize().to_hex();
+    format!("{project}::clean-overlay::{}", &suffix[..16])
+}
+
+/// Return a per-job selection identity for a `--source-content-receipt`
+/// read-only `cargo fmt --check` run (bd-k90ud).
+///
+/// Like `--clean-overlay`, a receipt-backed `cargo fmt --check` materializes an
+/// isolated remote source container (`source-content-<build_id>-<hash>`) rather
+/// than mutating the shared mirror, and requires the worker's `rustfmt`
+/// component gate in `rchd`.
+fn selection_project_for_source_content_fmt_check(project: &str, job_nonce: uuid::Uuid) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rch-source-content-fmt-selection-project-v1\0");
+    hasher.update(project.as_bytes());
     hasher.update(b"\0");
     hasher.update(job_nonce.as_bytes());
     let suffix = hasher.finalize().to_hex();
@@ -259,8 +355,107 @@ enum RemotePipelineFailurePolicy {
     FailClosedNoLocalFallback,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceNamespacePreflightStage {
+    NamespaceInitialization,
+}
+
+/// Issued only after the exact admitted journal durably records a failed
+/// namespace preflight phase with no source intent or observed outcome. The
+/// original transport error stays in the chain; it must not be confused with
+/// a timeout after admission. A daemon terminal receipt determines the outcome.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED worker={worker_id} build={build_id} stage={stage:?}: no source or execution grant was issued"
+)]
+struct SourceNamespacePreflightFailure {
+    local_wrapper_id: String,
+    worker_id: WorkerId,
+    build_id: u64,
+    stage: SourceNamespacePreflightStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceNamespacePreflightCompletion {
+    Failed,
+    Cancelled,
+}
+
+impl SourceNamespacePreflightCompletion {
+    fn exit_code(self) -> i32 {
+        match self {
+            Self::Failed => EXIT_BUILD_ERROR,
+            Self::Cancelled => 130,
+        }
+    }
+}
+
+/// A release ACK proves that the reservation is retired, but a cancellation
+/// may already have supplied its terminal result. Read the exact receipt
+/// before recording an outcome or retrying. A missing reply leaves exit=None
+/// so owner-verified restart recovery can reconcile that same daemon receipt.
+async fn confirm_source_namespace_preflight_release(
+    writer: &DurableLeaseWriter,
+    failure: &SourceNamespacePreflightFailure,
+    release_acknowledged: bool,
+    socket_path: &str,
+) -> anyhow::Result<SourceNamespacePreflightCompletion> {
+    let result = async {
+        anyhow::ensure!(
+            release_acknowledged,
+            "namespace preflight reservation release is unconfirmed"
+        );
+        let observed = writer.snapshot();
+        writer.validate_source_namespace_preflight_identity(&observed, failure)?;
+        let completion =
+            daemon_ipc::query_source_namespace_preflight_completion(socket_path, &observed).await?;
+        writer.record_source_namespace_preflight_completion(failure, completion)?;
+        Ok(completion)
+    }
+    .await;
+    result.map_err(|error: anyhow::Error| {
+        error
+            .context("namespace preflight terminal receipt could not be reconciled")
+            .context(crate::transfer::RemoteExecutionUnconfirmed)
+    })
+}
+
+/// A typed pre-execution refusal proves that this attempt never launched its
+/// command, but its release can race a daemon cancellation. Confirm the terminal
+/// receipt before recording either disposition or permitting a local run.
+async fn confirm_pre_execution_release(
+    writer: &DurableLeaseWriter,
+    release_acknowledged: bool,
+    socket_path: &str,
+) -> anyhow::Result<SourceNamespacePreflightCompletion> {
+    let result = async {
+        anyhow::ensure!(
+            release_acknowledged,
+            "pre-execution reservation release is unconfirmed"
+        );
+        let observed = writer.snapshot();
+        // This is the same pre-execution refusal/cancellation receipt used by
+        // namespace preflight. An ACK alone does not establish which won.
+        let completion =
+            daemon_ipc::query_source_namespace_preflight_completion(socket_path, &observed).await?;
+        writer.acknowledge_observed_completion(&observed, completion.exit_code())?;
+        Ok(completion)
+    }
+    .await;
+    result.map_err(|error: anyhow::Error| {
+        error
+            .context("pre-execution terminal receipt could not be reconciled")
+            .context(crate::transfer::RemoteExecutionUnconfirmed)
+    })
+}
+
 fn classify_remote_pipeline_failure(error: &anyhow::Error) -> RemotePipelineFailurePolicy {
-    if is_remote_execution_unconfirmed(error) || is_ssh_command_timeout_error(error) {
+    if requires_recovery_before_release(error)
+        || (is_ssh_command_timeout_error(error) && !error.is::<SourceNamespacePreflightFailure>())
+        || error
+            .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
+            .is_some_and(|failure| failure.started)
+    {
         RemotePipelineFailurePolicy::FailClosedNoLocalFallback
     } else {
         RemotePipelineFailurePolicy::AllowLocalFallback
@@ -282,6 +477,78 @@ fn is_remote_execution_unconfirmed(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
+fn requires_recovery_before_release(error: &anyhow::Error) -> bool {
+    is_remote_execution_unconfirmed(error)
+        || error.is::<transfer_orchestration::recovery::LocalRetirementPending>()
+}
+
+fn is_remote_process_observation_failure(error: &anyhow::Error) -> bool {
+    // A verified setup refusal proves this workload never started, but still
+    // demonstrates that the worker cannot safely admit another workload.
+    // Health eligibility must not change its independent release/replay proof.
+    is_remote_execution_unconfirmed(error)
+        || error.is::<crate::transfer::RemoteProcessSetupUnavailable>()
+}
+
+fn remote_failure_exit_code(error: &anyhow::Error) -> i32 {
+    if is_remote_execution_unconfirmed(error) {
+        return EXIT_BUILD_ERROR;
+    }
+    if error.is::<crate::transfer::RemoteBuildCpuBudgetExceeded>() {
+        return 120;
+    }
+    error
+        .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
+        .map_or(
+            EXIT_BUILD_ERROR,
+            |failure| if failure.started { 137 } else { 120 },
+        )
+}
+
+/// Only an exact prelaunch refusal, followed by acknowledged ownership release,
+/// may spend one cold retry. A started or uncertain execution is never replayed.
+fn cold_disk_retry_gib(
+    error: &anyhow::Error,
+    worker: &rch_common::SelectedWorker,
+    release_acknowledged: bool,
+    already_retried: bool,
+) -> Option<u32> {
+    if !release_acknowledged || already_retried || requires_recovery_before_release(error) {
+        return None;
+    }
+    let budget = worker.disk_budget?;
+    let policy = budget.warm_policy?;
+    let failure = error.downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()?;
+    if !policy.valid_for_budget(budget.max_growth_bytes)
+        || failure.reason != "cold_required"
+        || failure.started
+        || failure.growth_bytes != 0
+        || failure.worker_id != worker.id.as_str()
+        || failure.max_growth_bytes != budget.max_growth_bytes
+        || failure.required_growth_bytes != Some(policy.cold_growth_bytes)
+    {
+        return None;
+    }
+    u32::try_from(
+        policy
+            .cold_growth_bytes
+            .div_ceil(rch_common::BuildDiskBudget::GIB),
+    )
+    .ok()
+}
+
+fn source_topology_preflight_failure<'a>(
+    error: &'a anyhow::Error,
+    worker_id: &WorkerId,
+) -> Option<&'a transfer_orchestration::SourceTopologyIncompatible> {
+    if requires_recovery_before_release(error) || !error.is::<SourceNamespacePreflightFailure>() {
+        return None;
+    }
+    error
+        .downcast_ref::<transfer_orchestration::SourceTopologyIncompatible>()
+        .filter(|failure| &failure.worker_id == worker_id)
+}
+
 /// Keep failure evidence tied to the selected worker and the transfer's
 /// direction. An unresolved source/execution owner still takes precedence:
 /// its reservation cannot be completed merely because disk exhaustion was
@@ -297,10 +564,50 @@ fn remote_release_faults<'a>(
             worker_disk_roots: &result.disk_roots,
             live_checkout_refused: false,
             source_busy: false,
+            source_topology_mismatch: None,
+            disk_peak_output_bytes: result.disk_peak_output_bytes,
+            disk_peak_growth_bytes: None,
+            disk_observation: result.disk_observation,
         },
-        Err(error) if !is_remote_execution_unconfirmed(error) => {
+        Err(error) if !requires_recovery_before_release(error) => {
             let live_checkout_refused = crate::transfer::sync_refused_by_live_checkout(error);
             let source_busy = crate::transfer::source_authority_busy(error);
+            if let Some(failure) = source_topology_preflight_failure(error, worker_id) {
+                return daemon_ipc::ReleaseFaults {
+                    worker_fault: true,
+                    source_topology_mismatch: Some(failure.mismatch()),
+                    ..Default::default()
+                };
+            }
+            if let Some(failure) = error
+                .downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+                .filter(|failure| failure.worker_id == worker_id.as_str())
+            {
+                return daemon_ipc::ReleaseFaults {
+                    // Another dispatcher's live reservation is normal load,
+                    // not a broken worker or evidence of disk pressure.
+                    worker_fault: failure.reason != "capacity_busy",
+                    ..Default::default()
+                };
+            }
+            if let Some(failure) = error
+                .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
+                .filter(|failure| failure.worker_id == worker_id.as_str())
+            {
+                return daemon_ipc::ReleaseFaults {
+                    worker_fault: failure.reason != "cold_required",
+                    worker_disk_full: failure.reason == "free_floor",
+                    worker_disk_roots: &failure.roots,
+                    // A refusal before launch only inspected retained output;
+                    // it did not measure this command's allocation demand.
+                    disk_peak_output_bytes: failure.peak_output_bytes.filter(|_| failure.started),
+                    disk_peak_growth_bytes: failure
+                        .peak_output_bytes
+                        .filter(|_| failure.started)
+                        .map(|_| failure.growth_bytes),
+                    ..Default::default()
+                };
+            }
             match crate::transfer::find_remote_upload_disk_full(error)
                 .filter(|fault| fault.worker_id == worker_id.as_str())
             {
@@ -310,6 +617,10 @@ fn remote_release_faults<'a>(
                     worker_disk_roots: &fault.roots,
                     live_checkout_refused,
                     source_busy,
+                    source_topology_mismatch: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                 },
                 None => daemon_ipc::ReleaseFaults {
                     live_checkout_refused,
@@ -331,11 +642,25 @@ fn is_ssh_command_timeout_error(error: &anyhow::Error) -> bool {
 }
 
 fn remote_pipeline_failure_summary(worker_id: &WorkerId, error: &anyhow::Error) -> String {
+    if let Some(pending) =
+        error.downcast_ref::<transfer_orchestration::recovery::LocalRetirementPending>()
+    {
+        return format!("[RCH] remote {worker_id} completed; {pending}");
+    }
     if is_remote_execution_unconfirmed(error) {
         return format!(
             "[RCH] remote {} completion unconfirmed; ownership retained for recovery (no local fallback)",
             worker_id
         );
+    }
+    if let Some(failure) = error.downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>() {
+        return format!(
+            "[RCH] remote {worker_id} stopped [{}]: {failure}",
+            ErrorCode::BuildDiskBudgetExceeded.code_string()
+        );
+    }
+    if let Some(failure) = error.downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>() {
+        return format!("[RCH] remote {worker_id} did not start: {failure}");
     }
     format!(
         "[RCH] remote {} failed [{}] SSH command timed out (no local fallback)",
@@ -357,8 +682,8 @@ fn ssh_timeout_with_unverified_cleanup(
 }
 
 /// Issue #62: after an E104 SSH-timeout failure whose remote cleanup could not
-/// be verified, quarantine the worker at the daemon (the same
-/// `POST /workers/{id}/disable` mechanism as the SIGILL CPU-fault path). The
+/// be verified, quarantine the worker at the daemon using the legacy
+/// `POST /workers/{id}/disable` orphan-recovery mechanism. The
 /// orphaned remote cargo may still hold the project's Cargo build-directory
 /// lock; without this flag the next job is immediately re-admitted onto the
 /// held lock and blocks on `Blocking waiting for file lock on build directory`.
@@ -441,16 +766,65 @@ fn fast_passthrough_allows(input: &str) -> bool {
     if input.is_empty() {
         return true;
     }
-    let Ok(hook_input) = serde_json::from_str::<HookInput>(input) else {
+    let Ok(request) = serde_json::from_str::<HookRequest>(input) else {
         return false;
     };
+    let hook_input = request.input;
     if hook_input.tool_name != "Bash" {
         return true;
     }
     let command = &hook_input.tool_input.command;
-    !crate::cache::classify_hook_command(command, classify_command).is_compilation
-        && !semantic::is_candidate(command)
-        && declined_compilation_due_to_structure(command).is_none()
+    if crate::cache::classify_hook_command(command, classify_command).is_compilation
+        || semantic::is_candidate(command)
+        || declined_compilation_due_to_structure(command).is_some()
+        || hook_requires_remote_build(command)
+    {
+        return false;
+    }
+    // Configured prefixes can name any executable. Consult the existing
+    // source-fingerprinted config cache before taking the runtime-free allow
+    // path; a second independent rule cache could silently miss new rules.
+    request
+        .cwd
+        .as_deref()
+        .map_or_else(load_config, crate::config::load_config_for_cwd)
+        .ok()
+        .and_then(|config| configured_job_command(command, &config).ok().flatten())
+        .is_none()
+}
+
+/// Resolve explicitly configured job interception without executing anything.
+/// The ordinary compilation classifier keeps precedence. Both the startup
+/// fast path and the full hook call this helper so an opted-in command cannot
+/// disappear into a compilation-only early return.
+fn configured_job_command(
+    command: &str,
+    config: &rch_common::RchConfig,
+) -> Result<Option<String>, String> {
+    if config_local_policy(config, Some(CompilationKind::Job)).is_some() {
+        return Ok(None);
+    }
+    let Some(matched) = rch_common::job_rules::match_command(&config.jobs, command)? else {
+        return Ok(None);
+    };
+    let mut argv = vec!["rch".to_string(), "exec".to_string(), "--job".to_string()];
+    for directory in &matched.result_dirs {
+        let directory = directory
+            .to_str()
+            .ok_or_else(|| "jobs.rules result directory is not UTF-8".to_string())?;
+        argv.push(format!("--result-dir={directory}"));
+    }
+    if matched.fresh_result_dirs {
+        argv.push("--fresh-result-dirs".to_string());
+    }
+    for tool in &matched.rule.require_tools {
+        argv.push(format!("--require-tool={tool}"));
+    }
+    argv.push("--".to_string());
+    argv.extend(matched.argv);
+    // Re-encode the literal argv, including empty/quoted arguments. Concatenating
+    // the original shell text would reintroduce shell interpretation.
+    Ok(Some(shell_words::join(argv)))
 }
 
 /// Keep per-request context separate from the shared command-only protocol
@@ -633,7 +1007,7 @@ fn hook_mode_panic_fail_open_enabled() -> bool {
 /// `sh -c` is a no-op. Some callers pass `rch exec -- "<whole shell command>"`
 /// as a single argv entry; split that shell command once before re-quoting so
 /// `sh -c` sees `env VAR=... cargo ...` instead of one quoted command name.
-fn join_exec_command(command_parts: &[String]) -> String {
+pub(crate) fn join_exec_command(command_parts: &[String]) -> String {
     let mut normalized_parts = normalize_exec_command_parts(command_parts);
     // `shell_words::join` quotes `FOO=1` as a whole word, and a quoted
     // assignment is no longer an assignment: `'FOO=1' cargo test` runs a
@@ -713,29 +1087,35 @@ fn env_flag_enabled(value: &str) -> bool {
 
 /// The rustup toolchain explicitly requested inside a delegated command: an
 /// env-style `RUSTUP_TOOLCHAIN=<name>` assignment token (bare or behind
-/// `env`) or a `cargo +<name>` selector (issue #63). Returns the first match.
-fn rustup_toolchain_from_command_tokens(tokens: &[String]) -> Option<String> {
-    let mut prev_is_cargo = false;
-    for token in tokens {
-        let token = token.trim_matches(['\'', '"']);
-        if let Some(value) = token.strip_prefix("RUSTUP_TOOLCHAIN=") {
-            let value = value.trim_matches(['\'', '"']);
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-        if prev_is_cargo
-            && let Some(value) = token.strip_prefix('+')
-            && !value.is_empty()
-        {
-            return Some(value.to_string());
-        }
-        prev_is_cargo = token == "cargo"
-            || token
-                .rsplit_once('/')
-                .is_some_and(|(_, name)| name == "cargo");
+/// `env`) or a higher-priority `cargo +<name>` selector (issues #63, #133).
+#[cfg(test)]
+fn rustup_toolchain_from_command_tokens(
+    tokens: &[String],
+) -> Result<Option<String>, rch_common::UnresolvedCommandToolchain> {
+    rch_common::rustup_toolchain_from_command(&join_exec_command(tokens))
+}
+
+/// Keep execution and admission previews on the same Rustup identity. An
+/// explicit command pin outranks the selected source tree, which in turn
+/// outranks the ambient worktree. An opaque command is not evidence that the
+/// ambient toolchain will run, and non-Rust jobs need no Rust preflight.
+pub(crate) async fn resolve_command_toolchain(
+    command: &str,
+    required_runtime: RequiredRuntime,
+    project_root: Option<&Path>,
+    clean_overlay: Option<&CleanOverlaySpec>,
+) -> anyhow::Result<Option<ToolchainInfo>> {
+    if !required_runtime.needs_rust_toolchain() {
+        return Ok(None);
     }
-    None
+    match rch_common::rustup_toolchain_from_command(command) {
+        Ok(Some(name)) => Ok(parse_channel_string(&name).ok()),
+        Ok(None) => match clean_overlay {
+            Some(spec) => detect_clean_overlay_toolchain(&spec.repository_root, spec).await,
+            None => Ok(project_root.and_then(|root| detect_toolchain(root).ok())),
+        },
+        Err(_) => Ok(None),
+    }
 }
 
 /// rchd's select-worker refusal while a restart holds admission closed.
@@ -753,30 +1133,65 @@ async fn await_restart_admission(
     socket_path: &str,
     durable_lease: &DurableLeaseWriter,
     reporter: &HookReporter,
-) -> RestartAdmissionWait {
+) -> anyhow::Result<RestartAdmissionWait> {
+    // Publish before the first probe: a concurrent drain must be able to
+    // distinguish this never-dispatched wrapper from work it needs to drain,
+    // even when the wait bound is zero or this future is interrupted.
+    durable_lease.begin_restart_admission_wait()?;
     let mut polls: u32 = 0;
     let outcome = wait_for_restart_admission(
-        async || restart_admission_is_closed(socket_path).await,
+        || restart_admission_is_closed(socket_path),
         restart_admission_wait_bound(),
         std::time::Duration::from_secs(1),
         || {
             if polls == 0 {
-                reporter.summary("[RCH] waiting: daemon restart in progress (admission paused)");
+                reporter.summary("[RCH] waiting: daemon admission paused; inspect `rch daemon admission status --json` for the cause and recovery deadline");
             }
             if polls.is_multiple_of(10) {
-                let _ = durable_lease.heartbeat("restart_admission_wait");
+                durable_lease.heartbeat("restart_admission_wait")?;
             }
             polls = polls.saturating_add(1);
+            Ok(())
         },
     )
-    .await;
+    .await?;
     // Hand the lease back to admission. The selection query that follows can
     // sit in the daemon queue for a long time without heartbeating, and a
     // frozen "restart_admission_wait" would misdescribe a queued wrapper.
-    if outcome == RestartAdmissionWait::Open && polls > 0 {
-        let _ = durable_lease.heartbeat("admission");
+    if outcome == RestartAdmissionWait::Open {
+        durable_lease.heartbeat("admission")?;
     }
-    outcome
+    Ok(outcome)
+}
+
+/// A hook rewrite places the command's environment assignments after `rch exec --`.
+/// Read their policy before choosing a fallback and keep the entire command intact.
+fn inline_remote_program(command: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let (program, value) =
+        rch_common::toolchain::explicit_command_env(command, RCH_REQUIRE_REMOTE_ENV)?;
+    env_flag_enabled(&value).then_some(program)
+}
+
+fn hook_requires_remote_build(command: &str) -> bool {
+    command.contains(RCH_REQUIRE_REMOTE_ENV)
+        && rch_common::split_shell_commands(command)
+            .iter()
+            .any(|segment| {
+                inline_remote_program(segment).is_some_and(|program| {
+                    let executable = program.rsplit('/').next().unwrap_or(&program);
+                    rch_common::patterns::COMPILATION_KEYWORDS.contains(&executable)
+                })
+            })
+}
+
+fn hook_local_fallback(command: &str) -> HookOutput {
+    if hook_requires_remote_build(command) {
+        HookOutput::deny(
+            "RCH_REQUIRE_REMOTE requested for this build; refusing local fallback [RCH-E301]",
+        )
+    } else {
+        HookOutput::allow()
+    }
 }
 
 fn exec_requires_remote() -> bool {
@@ -960,7 +1375,7 @@ fn exec_worker_preferences(
 fn local_fallback_command(command: &str) -> std::process::Command {
     let mut child = std::process::Command::new("sh");
     child
-        .env(RCH_CARGO_WRAPPER_BYPASS_ENV, "1")
+        .envs(rch_common::MANAGED_CARGO_ENV)
         .arg("-c")
         .arg(command);
     child
@@ -1005,6 +1420,39 @@ fn remote_required_refusal_summary(reason: &str) -> String {
     } else {
         format!("[RCH] remote required; refusing local fallback ({reason})")
     }
+}
+
+/// A stored mapping refusal is permanent for this worker/topology pair. Keep
+/// its diagnostics through requested-worker handling and never route it into
+/// the generic local-fallback classifier, which describes transient capacity.
+fn source_topology_selection_refusal(response: &SelectionResponse) -> Option<String> {
+    if response.worker.is_some() || response.reason != SelectionReason::SourceTopologyIncompatible {
+        return None;
+    }
+    let details = response
+        .diagnostics
+        .as_ref()
+        .into_iter()
+        .flat_map(|diagnostics| &diagnostics.workers)
+        .filter(|worker| {
+            worker
+                .reason_codes
+                .iter()
+                .any(|reason| reason == "topology.source_incompatible")
+        })
+        .map(|worker| format!("{}: {}", worker.worker_id, worker.final_reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!(
+        "[RCH] source topology incompatible; no command was executed. {} \
+         Choose a compatible worker or correct the worker mapping without replacing existing \
+         source roots, then run `rch workers capabilities --refresh` to revalidate.",
+        if details.is_empty() {
+            "Inspect `rch status --workers --json` for the rejected mappings."
+        } else {
+            &details
+        },
+    ))
 }
 
 fn exit_with_local_fallback(
@@ -1063,6 +1511,47 @@ fn layer0_env_for_lane(
         })
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
+}
+
+/// Snapshot the effective artifact settings into the command sent to admission
+/// and execution. A small debug-free build must not fund a larger debug build.
+/// Command-local assignments and `env -u`/`env -i` retain shell precedence.
+fn bind_cargo_profile_command(
+    command: &str,
+    environment: &rch_common::types::EnvironmentConfig,
+    layer0_env: &[(String, String)],
+    inherited: impl IntoIterator<Item = (String, String)>,
+) -> String {
+    use rch_common::config::env::cargo_profile_env_is_safe;
+
+    // Job/Make/Ninja wrappers can run Cargo too: match the forwarding policy
+    // for every command, rather than only directly classified Cargo commands.
+    let mut settings = std::collections::BTreeMap::new();
+    for (key, value) in layer0_env {
+        if cargo_profile_env_is_safe(key, value) {
+            settings.insert(key.clone(), value.clone());
+        }
+    }
+    for (key, value) in inherited {
+        if (environment.forward_cargo_profile_settings
+            || environment
+                .allowlist
+                .iter()
+                .any(|allowed| allowed.trim() == key))
+            && cargo_profile_env_is_safe(&key, &value)
+        {
+            settings.insert(key, value);
+        }
+    }
+    if settings.is_empty() {
+        return command.to_owned();
+    }
+    let prefix = settings
+        .into_iter()
+        .map(|(key, value)| format!("{key}={}", shell_escape::escape(value.into())))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{prefix} {command}")
 }
 
 /// `CARGO_PROFILE_RELEASE_CODEGEN_UNITS` -> ("release", "codegen-units").
@@ -1258,8 +1747,9 @@ fn exit_with_local_run(
 // `compilation.allow_local_fallback` so the orchestrator is not flooded.
 // ---------------------------------------------------------------------------
 
-/// Env override for the maximum number of remote workers to try for one build
-/// (the first attempt plus capacity-ranked retries). Clamped to at least 1.
+/// Env override for the maximum number of remote build attempts
+/// (the first attempt plus capacity-ranked retries). Confirmed topology-only
+/// refusals do not consume an attempt. Clamped to at least 1.
 const RCH_MAX_REMOTE_ATTEMPTS_ENV: &str = "RCH_MAX_REMOTE_ATTEMPTS";
 /// Default cap on remote attempts per build (first worker + up to two retries).
 const DEFAULT_MAX_REMOTE_ATTEMPTS: u32 = 3;
@@ -1403,12 +1893,48 @@ struct RetryableRemoteFault {
     on_exhaust: RemoteFaultExhaustAction,
 }
 
+/// Topology preflight can reject a worker without granting source ownership or
+/// starting the command. Keep that execution attempt available for another
+/// worker; `tried_workers` still bounds relocation to distinct eligible workers.
+struct RemoteRetryBudget {
+    attempt: u32,
+    max_attempts: u32,
+    source_content_receipt: bool,
+}
+
+impl RemoteRetryBudget {
+    fn next_attempt(&self, fault: &RetryableRemoteFault) -> Option<u32> {
+        // Receipt mode is tied to one worker and root set, independently of
+        // whether that worker reached command execution.
+        if self.source_content_receipt {
+            return None;
+        }
+        if matches!(
+            &fault.on_exhaust,
+            RemoteFaultExhaustAction::RefuseSourceTopology { .. }
+        ) {
+            return Some(self.attempt);
+        }
+        self.attempt
+            .checked_add(1)
+            .filter(|attempt| *attempt <= self.max_attempts)
+    }
+}
+
 /// Terminal action taken once capacity-aware retries are exhausted.
 enum RemoteFaultExhaustAction {
+    /// No source or execution grant was issued, and this worker cannot satisfy
+    /// the requested mapping. Another eligible worker may serve the request;
+    /// repeating this topology on the same worker or running locally may not.
+    RefuseSourceTopology { summary: String },
     /// Surface the remote failure by exiting with this code. Used for OOM /
     /// signal kills: a crate that OOMs every worker must NOT then be run on (and
     /// likely OOM) the orchestrator, so this never falls back to local.
-    ExitWithCode { code: i32, summary: String },
+    ExitWithCode {
+        code: i32,
+        summary: String,
+        error_code: Option<&'static str>,
+    },
     /// Exit with a code after emitting worker-system-dependency remediation.
     ExitWithEnvRemediation {
         code: i32,
@@ -1424,12 +1950,25 @@ enum RemoteFaultExhaustAction {
     },
 }
 
+enum RetryWorkerSelection {
+    Selected {
+        response: Box<SelectionResponse>,
+        worker_id: WorkerId,
+    },
+    TemporarilyUnavailable {
+        worker_ids: Vec<WorkerId>,
+    },
+    Exhausted,
+}
+
 /// Fetch daemon status, rank the remaining workers by capacity, and re-query the
 /// daemon pinned to each untried worker, biggest first, until one is admitted.
-/// Returns the fresh selection response plus the chosen worker id, or `None`
-/// when no untried worker can serve.
+/// Keep a confirmed capacity refusal separate from incompatible layouts so a
+/// permanent refusal on one worker cannot hide a recoverable alternative.
 #[allow(clippy::too_many_arguments)]
 async fn try_retry_on_bigger_worker(
+    budget: &mut RemoteRetryBudget,
+    fault: &RetryableRemoteFault,
     socket_path: &str,
     project: &str,
     estimated_cores: u32,
@@ -1443,10 +1982,15 @@ async fn try_retry_on_bigger_worker(
     job_mode: bool,
     required_tools: &[String],
     remote_environment: &std::collections::BTreeMap<String, String>,
+    source_topology: &rch_common::SourceTopology,
+    isolated_source: bool,
     durable_lease: &DurableLeaseWriter,
     release_acknowledged: bool,
     reporter: &HookReporter,
-) -> anyhow::Result<Option<(SelectionResponse, WorkerId)>> {
+) -> anyhow::Result<RetryWorkerSelection> {
+    let Some(next_attempt) = budget.next_attempt(fault) else {
+        return Ok(RetryWorkerSelection::Exhausted);
+    };
     let status = match crate::status_display::query_daemon_full_status_at_socket(socket_path).await
     {
         Ok(status) => status,
@@ -1454,13 +1998,14 @@ async fn try_retry_on_bigger_worker(
             reporter.verbose(&format!(
                 "[RCH] retry: could not fetch worker status ({e}); no bigger worker to try"
             ));
-            return Ok(None);
+            return Ok(RetryWorkerSelection::Exhausted);
         }
     };
     let snapshots = build_capacity_snapshots(&status);
     // The biggest candidate may be full right now. Walk down the capacity
     // order rather than ending retries while smaller workers sit idle.
     let mut passed_over = tried_workers.to_vec();
+    let mut busy_workers = Vec::new();
     while let Some(chosen) = pick_bigger_worker(snapshots.as_slice(), &passed_over, worker_pin) {
         let preferred = vec![chosen.clone()];
         let wrapper_id = durable_lease.wrapper_id();
@@ -1482,6 +2027,8 @@ async fn try_retry_on_bigger_worker(
                 job_mode,
                 required_tools,
                 Some(remote_environment),
+                Some(source_topology),
+                isolated_source,
             )
             .await
         })
@@ -1490,9 +2037,16 @@ async fn try_retry_on_bigger_worker(
             Some(response)
                 if response.worker.is_some() || selection_cancelled_before_start(&response) =>
             {
-                return Ok(Some((response, chosen)));
+                budget.attempt = next_attempt;
+                return Ok(RetryWorkerSelection::Selected {
+                    response: Box::new(response),
+                    worker_id: chosen,
+                });
             }
-            Some(_) => {
+            Some(response) => {
+                if response.reason == SelectionReason::AllWorkersBusy {
+                    busy_workers.push(chosen.clone());
+                }
                 reporter.verbose(&format!(
                     "[RCH] retry: worker {chosen} is not currently admissible; trying the next"
                 ));
@@ -1502,11 +2056,17 @@ async fn try_retry_on_bigger_worker(
                 reporter.verbose(&format!(
                     "[RCH] retry: re-query for {chosen} failed before dispatch; ending retries"
                 ));
-                return Ok(None);
+                break;
             }
         }
     }
-    Ok(None)
+    Ok(if busy_workers.is_empty() {
+        RetryWorkerSelection::Exhausted
+    } else {
+        RetryWorkerSelection::TemporarilyUnavailable {
+            worker_ids: busy_workers,
+        }
+    })
 }
 
 /// Persist the new admission intent before the actual query can be polled.
@@ -1805,9 +2365,13 @@ impl DurableLeaseWriter {
         Ok(lease)
     }
 
+    /// Claim only the journal for terminal reconciliation. Artifact overrides
+    /// apply to output recovery, never to a daemon receipt or an absence proof.
+    /// A recipe discovered by the reload must remain untouched until the caller
+    /// validates whether this terminal path still applies.
     #[cfg(unix)]
-    pub(crate) async fn claim_recovery(&self) -> anyhow::Result<Self> {
-        transfer_orchestration::recovery::recovery_owner::claim(self).await
+    pub(crate) async fn claim_terminal_recovery(&self) -> anyhow::Result<Self> {
+        transfer_orchestration::recovery::recovery_owner::claim_journal(self).await
     }
 
     pub(crate) fn snapshot(&self) -> DurableJobLease {
@@ -1958,6 +2522,105 @@ impl DurableLeaseWriter {
         next.exit_code = Some(exit_code);
         self.publish_transition(&mut lease, next)
     }
+
+    /// The combined namespace preflight RPC runs before RecoverySession::begin,
+    /// source/pair acquisition, transfer or execution. Record its failed
+    /// phase before daemon release, without inventing source cleanup or a
+    /// terminal result that could conflict with a concurrent daemon cancellation.
+    /// Only this durable, identity-checked transition permits the typed retry
+    /// classification; uncertain journal publication retains ownership instead.
+    fn source_namespace_preflight_failed(
+        &self,
+        worker_id: &WorkerId,
+        build_id: Option<u64>,
+        local_wrapper_id: Option<&str>,
+        stage: SourceNamespacePreflightStage,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        if is_remote_execution_unconfirmed(&error) {
+            return error;
+        }
+        let checkpoint = (|| -> anyhow::Result<(u64, String)> {
+            let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
+            let build_id =
+                build_id.context("namespace preflight failure has no admitted build identity")?;
+            let wrapper_id =
+                local_wrapper_id.context("namespace preflight failure has no wrapper identity")?;
+            self.admission_reference_from_lease(&lease, wrapper_id, build_id, worker_id)?;
+            anyhow::ensure!(
+                !lease.terminal_acknowledged
+                    && lease.exit_code.is_none()
+                    && lease.recovery.is_none(),
+                "namespace preflight failure cannot replace source ownership or an observed outcome"
+            );
+            let mut next = lease.clone();
+            next.heartbeat("source_namespace_preflight_failed", now_unix_ms());
+            self.publish_transition(&mut lease, next)?;
+            Ok((build_id, wrapper_id.to_owned()))
+        })();
+        match checkpoint {
+            Ok((build_id, local_wrapper_id)) => error.context(SourceNamespacePreflightFailure {
+                local_wrapper_id,
+                worker_id: worker_id.clone(),
+                build_id,
+                stage,
+            }),
+            Err(checkpoint) => error
+                .context(format!(
+                    "namespace preflight failure could not be durably recorded: {checkpoint:#}"
+                ))
+                .context(crate::transfer::RemoteExecutionUnconfirmed),
+        }
+    }
+
+    fn validate_source_namespace_preflight_identity(
+        &self,
+        lease: &DurableJobLease,
+        failure: &SourceNamespacePreflightFailure,
+    ) -> anyhow::Result<()> {
+        self.admission_reference_from_lease(
+            lease,
+            &failure.local_wrapper_id,
+            failure.build_id,
+            &failure.worker_id,
+        )?;
+        anyhow::ensure!(
+            lease.recovery.is_none(),
+            "namespace preflight completion cannot replace source ownership"
+        );
+        Ok(())
+    }
+
+    /// Publish only the exact admitted attempt's validated daemon outcome.
+    /// Heartbeats may change phase during the query; admission, source evidence
+    /// and observed outcomes must still agree under this same journal mutex.
+    fn record_source_namespace_preflight_completion(
+        &self,
+        failure: &SourceNamespacePreflightFailure,
+        completion: SourceNamespacePreflightCompletion,
+    ) -> anyhow::Result<()> {
+        let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
+        self.validate_source_namespace_preflight_identity(&lease, failure)?;
+        let exit_code = completion.exit_code();
+        anyhow::ensure!(
+            lease.exit_code.is_none_or(|observed| observed == exit_code),
+            "namespace preflight daemon completion contradicts the observed outcome"
+        );
+        if lease.terminal_acknowledged {
+            anyhow::ensure!(
+                lease.exit_code == Some(exit_code),
+                "namespace preflight terminal journal has no matching outcome"
+            );
+            return Ok(());
+        }
+        let mut next = lease.clone();
+        next.exit_code = Some(exit_code);
+        if completion == SourceNamespacePreflightCompletion::Cancelled {
+            next.acknowledge_terminal(now_unix_ms());
+        }
+        self.publish_transition(&mut lease, next)
+    }
+
     fn create(
         command: &str,
         strict_remote: bool,
@@ -1971,7 +2634,7 @@ impl DurableLeaseWriter {
         )
     }
 
-    fn create_in(
+    pub(crate) fn create_in(
         directory: &Path,
         command: &str,
         strict_remote: bool,
@@ -2030,7 +2693,7 @@ impl DurableLeaseWriter {
             .clone()
     }
 
-    fn admit(&self, remote_build_id: u64, worker_id: &WorkerId) -> anyhow::Result<()> {
+    pub(crate) fn admit(&self, remote_build_id: u64, worker_id: &WorkerId) -> anyhow::Result<()> {
         anyhow::ensure!(
             remote_build_id > 0
                 && remote_build_id < (1_u64 << 63)
@@ -2043,10 +2706,15 @@ impl DurableLeaseWriter {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(recovery) = lease.recovery.as_ref() {
             anyhow::ensure!(
-                recovery.get("retired").and_then(serde_json::Value::as_bool) == Some(true),
+                recovery.get("retired").and_then(serde_json::Value::as_bool) == Some(true)
+                    && Self::cancellation_allows_retirement(recovery),
                 "previous remote source ownership is unresolved; recover this wrapper before another admission"
             );
         }
+        transfer_orchestration::recovery::ensure_local_retirement_complete(
+            &lease,
+            self.recovery_ownership.as_deref(),
+        )?;
         let mut next = lease.clone();
         next.recovery = None;
         next.exit_code = None;
@@ -2063,11 +2731,16 @@ impl DurableLeaseWriter {
         let lease = self.snapshot();
         if let Some(recovery) = lease.recovery.as_ref() {
             anyhow::ensure!(
-                recovery.get("retired").and_then(serde_json::Value::as_bool) == Some(true),
+                recovery.get("retired").and_then(serde_json::Value::as_bool) == Some(true)
+                    && Self::cancellation_allows_retirement(recovery),
                 "remote source ownership is unresolved; run rch jobs recover {} before retrying",
                 lease.identity.local_wrapper_id
             );
         }
+        transfer_orchestration::recovery::ensure_local_retirement_complete(
+            &lease,
+            self.recovery_ownership.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -2092,10 +2765,15 @@ impl DurableLeaseWriter {
         );
         if let Some(recovery) = lease.recovery.as_ref() {
             anyhow::ensure!(
-                recovery.get("retired").and_then(serde_json::Value::as_bool) == Some(true),
+                recovery.get("retired").and_then(serde_json::Value::as_bool) == Some(true)
+                    && Self::cancellation_allows_retirement(recovery),
                 "previous remote source ownership is unresolved; retry refused"
             );
         }
+        transfer_orchestration::recovery::ensure_local_retirement_complete(
+            &lease,
+            self.recovery_ownership.as_deref(),
+        )?;
         let previous = lease.clone();
         let mut pending = previous.clone();
         pending.identity.remote_build_id = None;
@@ -2164,10 +2842,10 @@ impl DurableLeaseWriter {
         self.publish_transition(&mut lease, next).map(|()| true)
     }
 
-    /// The daemon answered this attempt's selection without a worker or build
-    /// id (queue timeout, no admissible worker, restart barrier still closed).
-    /// Every such reply is sent after the daemon dropped any queued row for
-    /// this wrapper, so no remote build can start for it. Record that before
+    /// Selection either failed before dispatch or answered without a worker or
+    /// build id (queue timeout, no admissible worker, restart barrier closed).
+    /// A pre-dispatch failure cannot own a queued row; definitive refusals are
+    /// sent after the daemon dropped that row. Record this no-start proof before
     /// the local run or refusal: a nonterminal lease of a live wrapper blocks
     /// daemon restart for the whole local fallback, and stays `queued` in
     /// `rch jobs` forever once the wrapper exits. No exit code is recorded,
@@ -2187,6 +2865,59 @@ impl DurableLeaseWriter {
         next.state = rch_common::job_identity::JobLifecycleState::FailedBeforeAdmission;
         next.heartbeat("failed_before_admission", now_unix_ms());
         next.terminal_acknowledged = true;
+        self.publish_transition(&mut lease, next)
+    }
+
+    /// Settle a pre-admission lease whose owner process is gone after the 24h
+    /// daemon-absence window (`bd-7e3bt`). Unlike `confirm_failed_before_admission`,
+    /// which requires immediate no-start proof on the live path, this requires
+    /// `daemon_absence_is_conclusive` and also settles abandoned `selection_pending`
+    /// or `selection_unconfirmed` journals.
+    pub(crate) fn settle_abandoned_pre_admission(&self, now_unix_ms: u64) -> anyhow::Result<()> {
+        let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
+        anyhow::ensure!(
+            daemon_absence_is_conclusive(&lease, now_unix_ms),
+            "original wrapper is absent before daemon admission; acknowledgement waits until the lease is 24h old"
+        );
+        anyhow::ensure!(
+            rch_common::job_identity::pre_admission_settlement_candidate(&lease, now_unix_ms),
+            "pre-admission recovery requires an unfinished queued journal without execution or recovery evidence; journal retained"
+        );
+        #[cfg(unix)]
+        {
+            let owner = self
+                .recovery_ownership
+                .as_ref()
+                .context("pre-admission recovery requires exclusive journal ownership")?;
+            anyhow::ensure!(
+                owner.read_fully_modeled(&lease.identity.local_wrapper_id)? == *lease,
+                "pre-admission journal changed under its recovery owner; journal retained"
+            );
+        }
+        let mut next = lease.clone();
+        next.state = rch_common::job_identity::JobLifecycleState::FailedBeforeAdmission;
+        next.heartbeat("failed_before_admission", now_unix_ms);
+        next.terminal_acknowledged = true;
+        self.publish_transition(&mut lease, next)
+    }
+
+    /// Only a wrapper with no outstanding selection or remote ownership may
+    /// advertise that it is waiting outside restart admission. This phase is
+    /// used by the daemon to exclude new arrivals from the work being drained.
+    fn begin_restart_admission_wait(&self) -> anyhow::Result<()> {
+        let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
+        anyhow::ensure!(
+            !selection_is_pending(&lease)
+                && lease.state == rch_common::job_identity::JobLifecycleState::Queued
+                && lease.identity.remote_build_id.is_none()
+                && lease.worker_id.is_none()
+                && lease.recovery.is_none()
+                && lease.exit_code.is_none()
+                && !lease.terminal_acknowledged,
+            "restart admission wait cannot hide pending selection or remote ownership"
+        );
+        let mut next = lease.clone();
+        next.heartbeat("restart_admission_wait", now_unix_ms());
         self.publish_transition(&mut lease, next)
     }
 
@@ -2228,7 +2959,7 @@ impl DurableLeaseWriter {
                     .and_then(|returned| i32::try_from(returned).ok())
             })
             .context("terminal command exit is not observed; acknowledgement refused")?;
-        Self::ensure_terminal_evidence(&lease, exit_code)?;
+        Self::ensure_terminal_evidence(&lease, exit_code, self.recovery_ownership.as_deref())?;
         let mut next = lease.clone();
         // A retired delivery receipt is an observed result too. Publish its
         // exact finite exit and acknowledgement in the same transition.
@@ -2256,7 +2987,7 @@ impl DurableLeaseWriter {
                 && lease.worker_id == observed.worker_id,
             "observed completion belongs to another admission; acknowledgement refused"
         );
-        Self::ensure_terminal_evidence(&lease, exit_code)?;
+        Self::ensure_terminal_evidence(&lease, exit_code, self.recovery_ownership.as_deref())?;
         if lease.terminal_acknowledged {
             anyhow::ensure!(
                 lease.exit_code == Some(exit_code),
@@ -2270,7 +3001,43 @@ impl DurableLeaseWriter {
         self.publish_transition(&mut lease, next)
     }
 
-    fn ensure_terminal_evidence(lease: &DurableJobLease, exit_code: i32) -> anyhow::Result<()> {
+    fn cancellation_allows_retirement(recovery: &serde_json::Value) -> bool {
+        match recovery.get("source_cancellation_settled") {
+            Some(serde_json::Value::Bool(true)) => {
+                // A settlement receipt is valid only after the failed result
+                // and every cancellation resource were durably retired.
+                // Raw readmission/acknowledgement paths must enforce the
+                // same invariant as the typed recovery loader.
+                recovery
+                    .get("returned")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|exit| i32::try_from(exit).ok())
+                    .is_some_and(|exit| exit != 0)
+                    && rch_common::job_identity::source_recovery_resources_retired(recovery)
+            }
+            None | Some(serde_json::Value::Null) => {
+                // Existing acknowledged journals remain readable, but a
+                // known legacy source cancellation cannot get a NEW ack or
+                // lose its current recovery authority through readmission.
+                recovery
+                    .get("preparation_cancelled")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+                    || recovery
+                        .get("source_roots")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(Vec::is_empty)
+            }
+            // Explicitly pending and malformed evidence both fail closed.
+            _ => false,
+        }
+    }
+
+    fn ensure_terminal_evidence(
+        lease: &DurableJobLease,
+        exit_code: i32,
+        ownership: Option<&transfer_orchestration::recovery::recovery_owner::RecoveryOwnership>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !selection_is_pending(lease),
             "selection is pending; terminal acknowledgement refused"
@@ -2292,11 +3059,16 @@ impl DurableLeaseWriter {
         }
         if let Some(recovery) = lease.recovery.as_ref() {
             anyhow::ensure!(
+                Self::cancellation_allows_retirement(recovery),
+                "worker source cancellation settlement is incomplete; terminal acknowledgement refused"
+            );
+            anyhow::ensure!(
                 recovery.get("returned").and_then(serde_json::Value::as_i64)
                     == Some(i64::from(exit_code)),
                 "terminal command result contradicts durable delivery; acknowledgement refused"
             );
         }
+        transfer_orchestration::recovery::ensure_local_retirement_complete(lease, ownership)?;
         Ok(())
     }
 
@@ -2306,16 +3078,71 @@ impl DurableLeaseWriter {
     fn publish_transition(
         &self,
         lease: &mut DurableJobLease,
-        next: DurableJobLease,
+        mut next: DurableJobLease,
     ) -> anyhow::Result<()> {
+        if let Some(release) = &lease.custody_release {
+            // Once payload deletion is authorized, this epoch cannot acquire
+            // another recovery obligation or relinquish its final receipt.
+            release.validate_for(&next)?;
+            anyhow::ensure!(
+                next.custody_release.as_ref() == Some(release)
+                    && next.identity == lease.identity
+                    && next.worker_id == lease.worker_id,
+                "final custody release cannot be superseded"
+            );
+        }
+        #[cfg(unix)]
+        if !lease.terminal_acknowledged
+            && next.terminal_acknowledged
+            && next.custody_release.is_none()
+            && let Some(owner) = self.recovery_ownership.as_deref()
+        {
+            match transfer_orchestration::recovery::completed_custody_release(
+                &next, &self.path, owner,
+            ) {
+                Ok(Some(release)) if owner.reserve_custody_release() => {
+                    next.custody_release = Some(release);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    // Reclamation is optional; an uncertain payload must not
+                    // turn a completed command into another execution attempt.
+                    tracing::debug!(%error, "retaining completed job recovery custody");
+                }
+            }
+        }
         let bytes = serde_json::to_vec_pretty(&next)?;
+        let supersedes_recovery = lease.recovery.is_some() && next.recovery.is_none();
         #[cfg(unix)]
         if let Some(ownership) = &self.recovery_ownership {
+            if supersedes_recovery {
+                ownership.retain_snapshot(lease)?;
+            }
             ownership.publish(&bytes)?;
             *lease = next;
             return Ok(());
         }
-        atomic_write(&self.path, &bytes)?;
+        #[cfg(unix)]
+        if supersedes_recovery {
+            // Loaded observations and older fixtures may not already own the
+            // gate. Preserve the same exact current epoch and publish its
+            // successor while holding one temporary exclusive owner, never
+            // skip custody preservation on this path.
+            let ownership =
+                transfer_orchestration::recovery::recovery_owner::acquire_gate(&self.path)?;
+            ownership.retain_snapshot(lease)?;
+            ownership.publish(&bytes)?;
+            *lease = next;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        anyhow::ensure!(
+            !supersedes_recovery,
+            "cannot supersede recovery custody without descriptor-bound journal snapshots on this platform"
+        );
+        // A loaded (ownerless) writer still publishes a private journal:
+        // recovery refuses one that grants group or other write.
+        atomic_write_private(&self.path, &bytes)?;
         // Unix atomic_write already synchronizes and verifies its held parent;
         // reopening the pathname here adds no durability to that publication.
         #[cfg(not(unix))]
@@ -2343,7 +3170,7 @@ impl DurableLeaseWriter {
         if let Some(ownership) = &self.recovery_ownership {
             return self.persist_snapshot(|_, bytes| ownership.publish(bytes));
         }
-        self.persist_snapshot(atomic_write)
+        self.persist_snapshot(atomic_write_private)
     }
 
     #[cfg(any(not(unix), test))]
@@ -2617,6 +3444,26 @@ fn validate_job_result_dirs(dirs: Vec<PathBuf>) -> anyhow::Result<Vec<PathBuf>> 
     Ok(validated)
 }
 
+fn exit_invalid_job_results(command: &str, duration_ms: u64, error: &anyhow::Error) -> ! {
+    let reporter = HookReporter::new(OutputVisibility::Summary);
+    reporter.summary_critical(&format!("[RCH-E001] {error}"));
+    emit_exec_envelope(&ExecResultEnvelope {
+        api_version: "1.0",
+        command,
+        outcome: "collection_error",
+        location: "local",
+        fallback_reason: None,
+        worker_id: None,
+        remote_exit_code: None,
+        duration_ms: Some(duration_ms),
+        timing: None,
+        result_dirs: None,
+        error_code: Some("RCH-E001"),
+        admission: None,
+    });
+    std::process::exit(2);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CleanBaseTreeEntry {
     mode: u32,
@@ -2702,7 +3549,7 @@ fn validate_clean_overlay_live_path(project_root: &Path, relative: &Path) -> any
         absolute.push(component.as_os_str());
         let metadata = std::fs::symlink_metadata(&absolute).with_context(|| {
             format!(
-                "clean-overlay path does not exist and deletions are unsupported: {}",
+                "clean-overlay live input is missing and was not an admitted deletion: {}",
                 relative.display()
             )
         })?;
@@ -2716,11 +3563,61 @@ fn validate_clean_overlay_live_path(project_root: &Path, relative: &Path) -> any
     Ok(())
 }
 
+/// Prove absence without following a symlink or treating a case-only rename as
+/// a deletion. The first missing component also identifies removed directories
+/// inside a selected directory overlay.
+fn clean_overlay_missing_prefix(
+    project_root: &Path,
+    relative: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    let mut parent = project_root.to_path_buf();
+    let mut prefix = PathBuf::new();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let requested = component.as_os_str();
+        prefix.push(requested);
+        let mut exact = false;
+        let mut alias = false;
+        for entry in std::fs::read_dir(&parent)
+            .with_context(|| format!("read clean-overlay path parent {}", parent.display()))?
+        {
+            let name = entry?.file_name();
+            exact |= name == requested;
+            alias |= name
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&requested.to_string_lossy());
+        }
+        if !exact {
+            anyhow::ensure!(
+                !alias,
+                "clean-overlay path spelling does not exactly match the filesystem entry; case-only overlays are unsupported: {}",
+                relative.display()
+            );
+            return Ok(Some(prefix));
+        }
+        parent.push(requested);
+        let metadata = std::fs::symlink_metadata(&parent)
+            .with_context(|| format!("inspect clean-overlay path {}", relative.display()))?;
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink(),
+            "clean-overlay overlays do not support symlinks: {}",
+            relative.display()
+        );
+        anyhow::ensure!(
+            components.peek().is_none() || metadata.is_dir(),
+            "clean-overlay parent changes a base directory into a file: {}",
+            prefix.display()
+        );
+    }
+    Ok(None)
+}
+
 fn validate_clean_overlay_against_base(
     project_root: &Path,
     overlay_paths: &[PathBuf],
     base_entries: &[CleanBaseTreeEntry],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut deletions = BTreeSet::new();
     for overlay in overlay_paths {
         let overlay_label = overlay
             .to_str()
@@ -2747,8 +3644,6 @@ fn validate_clean_overlay_against_base(
             }
         }
         let overlay_prefix = format!("{overlay_label}/");
-        let metadata = std::fs::symlink_metadata(project_root.join(overlay))
-            .with_context(|| format!("inspect clean-overlay path {}", overlay.display()))?;
         let exact = base_entries
             .iter()
             .find(|entry| entry.path == overlay.as_path());
@@ -2762,6 +3657,28 @@ fn validate_clean_overlay_against_base(
             })
             .collect::<Vec<_>>();
 
+        if clean_overlay_missing_prefix(project_root, overlay)?.is_some() {
+            anyhow::ensure!(
+                exact.is_some_and(|entry| matches!(entry.mode, 0o100644 | 0o100755))
+                    || (exact.is_none()
+                        && !descendants.is_empty()
+                        && descendants
+                            .iter()
+                            .all(|entry| matches!(entry.mode, 0o100644 | 0o100755))),
+                "missing clean-overlay path must select a tracked regular file or directory of regular files in the base: {}",
+                overlay.display()
+            );
+            // A selected file does not grant authority over its absent parent
+            // or over unselected siblings within that directory.
+            deletions.insert(overlay.clone());
+            anyhow::ensure!(
+                deletions.len() <= crate::transfer::MAX_CLEAN_OVERLAY_DELETIONS,
+                "clean-overlay deletion inventory exceeds its admission bound"
+            );
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(project_root.join(overlay))
+            .with_context(|| format!("inspect clean-overlay path {}", overlay.display()))?;
         if metadata.is_dir() {
             if exact.is_some() {
                 anyhow::bail!(
@@ -2770,11 +3687,24 @@ fn validate_clean_overlay_against_base(
                 );
             }
             for entry in descendants {
-                if !clean_overlay_path_has_exact_spelling(project_root, &entry.path)? {
-                    anyhow::bail!(
-                        "clean-overlay directory omits or renames base path {}; selected deletions are unsupported",
+                if let Some(missing) = clean_overlay_missing_prefix(project_root, &entry.path)? {
+                    anyhow::ensure!(
+                        matches!(entry.mode, 0o100644 | 0o100755),
+                        "clean-overlay deletion cannot remove a base symlink or submodule: {}",
                         entry.path.display()
                     );
+                    anyhow::ensure!(
+                        missing.starts_with(overlay) && missing != *overlay,
+                        "clean-overlay selected directory disappeared during admission"
+                    );
+                    // All base descendants are visited, so a removed subtree
+                    // containing a symlink cannot hide behind a regular file.
+                    deletions.insert(missing);
+                    anyhow::ensure!(
+                        deletions.len() <= crate::transfer::MAX_CLEAN_OVERLAY_DELETIONS,
+                        "clean-overlay deletion inventory exceeds its admission bound"
+                    );
+                    continue;
                 }
                 let local = std::fs::symlink_metadata(project_root.join(&entry.path))
                     .with_context(|| {
@@ -2810,12 +3740,24 @@ fn validate_clean_overlay_against_base(
             }
         }
     }
-    Ok(())
+    let mut minimal = BTreeSet::new();
+    for deletion in deletions {
+        normalize_clean_overlay_path(&deletion)?;
+        if !deletion
+            .ancestors()
+            .skip(1)
+            .any(|parent| minimal.contains(parent))
+        {
+            minimal.insert(deletion);
+        }
+    }
+    Ok(minimal.into_iter().collect())
 }
 
 fn hash_clean_overlay_path(
     project_root: &Path,
     relative: &Path,
+    deletions: &[PathBuf],
     hasher: &mut blake3::Hasher,
 ) -> anyhow::Result<()> {
     let relative_label = relative.to_str().ok_or_else(|| {
@@ -2866,14 +3808,14 @@ fn hash_clean_overlay_path(
             .map(|entry| entry.map(|entry| relative.join(entry.file_name())))
             .collect::<Result<Vec<_>, _>>()?;
         children.sort();
-        if children.is_empty() {
+        if children.is_empty() && !deletions.iter().any(|path| path.starts_with(relative)) {
             anyhow::bail!(
                 "clean-overlay overlays do not support empty directories: {}",
                 relative.display()
             );
         }
         for child in children {
-            hash_clean_overlay_path(project_root, &child, hasher)?;
+            hash_clean_overlay_path(project_root, &child, deletions, hasher)?;
         }
     } else if metadata.is_file() {
         hasher.update(b"file\0");
@@ -2902,15 +3844,185 @@ fn hash_clean_overlay_path(
 fn clean_overlay_fingerprint(
     project_root: &Path,
     overlay_paths: &[PathBuf],
+    deletions: &[PathBuf],
 ) -> anyhow::Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"rch-clean-overlay-input-v1\0");
     for path in overlay_paths {
+        if crate::transfer::clean_overlay_path_is_deleted(deletions, path) {
+            continue;
+        }
         validate_clean_overlay_live_path(project_root, path)?;
-        hash_clean_overlay_path(project_root, path, &mut hasher)?;
+        hash_clean_overlay_path(project_root, path, deletions, &mut hasher)?;
         validate_clean_overlay_live_path(project_root, path)?;
     }
+    let overlay = hasher.finalize().to_hex().to_string();
+    if deletions.is_empty() {
+        return Ok(overlay);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rch-clean-overlay-deletions-v1\0");
+    hasher.update(overlay.as_bytes());
+    for deletion in deletions {
+        anyhow::ensure!(
+            clean_overlay_missing_prefix(project_root, deletion)?.is_some(),
+            "clean-overlay deleted input reappeared after admission: {}",
+            deletion.display()
+        );
+        let bytes = deletion.as_os_str().as_encoded_bytes();
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn clean_overlay_selected_fingerprint(
+    project_root: &Path,
+    overlay_paths: &[PathBuf],
+    deletions: &[PathBuf],
+    submodules: &[CleanOverlaySubmodule],
+) -> anyhow::Result<String> {
+    let overlay = clean_overlay_fingerprint(project_root, overlay_paths, deletions)?;
+    if submodules.is_empty() {
+        return Ok(overlay);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rch-clean-overlay-submodules-v1\0");
+    for bytes in
+        std::iter::once(overlay.as_bytes()).chain(submodules.iter().flat_map(|submodule| {
+            [
+                submodule.path.as_os_str().as_encoded_bytes(),
+                submodule.base_commit.as_bytes(),
+                submodule.tree_object.as_bytes(),
+            ]
+        }))
+    {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// An empty/uninitialized gitlink directory makes `git -C` discover its parent
+/// repository. Require its own worktree and reject aliasing before reading any
+/// object, otherwise the selected pin could be resolved in the wrong database.
+async fn clean_overlay_submodule_root(project_root: &Path, path: &Path) -> anyhow::Result<PathBuf> {
+    validate_clean_overlay_live_path(project_root, path).with_context(|| {
+        format!(
+            "clean-overlay submodule {} must be initialized at its selected path",
+            path.display()
+        )
+    })?;
+    let root = project_root.join(path);
+    let toplevel = git_output(&root, &["rev-parse", "--show-toplevel"])
+        .await
+        .with_context(|| format!("inspect initialized submodule {}", path.display()))?;
+    anyhow::ensure!(
+        std::fs::canonicalize(&root)? == std::fs::canonicalize(&toplevel)?,
+        "clean-overlay submodule {} is not initialized as its own Git worktree",
+        path.display()
+    );
+    Ok(root)
+}
+
+/// Traverse gitlinks from selected objects, never from the working index or a
+/// submodule's current HEAD. No fetch/update is performed: missing pins refuse
+/// admission, while dirty and newer checkouts remain completely untouched.
+async fn select_clean_overlay_submodules(
+    project_root: &Path,
+    base_entries: &[CleanBaseTreeEntry],
+) -> anyhow::Result<Vec<CleanOverlaySubmodule>> {
+    let mut pending = Vec::new();
+    queue_clean_overlay_submodules(base_entries, Path::new(""), 1, 0, &mut pending)?;
+    let mut selected = Vec::new();
+    let mut prefixes = std::collections::BTreeMap::new();
+    while let Some((path, base_commit, depth)) = pending.pop() {
+        let path = normalize_clean_overlay_path(&path)?;
+        anyhow::ensure!(
+            !path.components().any(|component| component
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(".git"))),
+            "clean-overlay submodule path contains Git metadata: {}",
+            path.display()
+        );
+        let mut prefix = PathBuf::new();
+        for component in path.components() {
+            prefix.push(component.as_os_str());
+            if let Some(existing) = prefixes.insert(
+                prefix.to_string_lossy().to_ascii_lowercase(),
+                prefix.clone(),
+            ) {
+                anyhow::ensure!(
+                    existing == prefix,
+                    "clean-overlay submodules have case-aliased paths: {} and {}",
+                    existing.display(),
+                    prefix.display()
+                );
+            }
+        }
+        let root = clean_overlay_submodule_root(project_root, &path).await?;
+        let commit = git_output(
+            &root,
+            &["rev-parse", "--verify", &format!("{base_commit}^{{commit}}")],
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "clean-overlay submodule {} is missing pinned commit {base_commit}; initialize/fetch it before execution",
+                path.display()
+            )
+        })?;
+        anyhow::ensure!(
+            commit == base_commit,
+            "submodule pin did not resolve exactly"
+        );
+        validate_clean_overlay_archive_attributes(&root, &base_commit).await?;
+        let tree_object = git_output(
+            &root,
+            &["rev-parse", "--verify", &format!("{base_commit}^{{tree}}")],
+        )
+        .await?;
+        let tree =
+            git_output_bytes(&root, &["ls-tree", "-rz", "--full-tree", &base_commit]).await?;
+        queue_clean_overlay_submodules(
+            &parse_clean_base_tree(&tree)?,
+            &path,
+            depth + 1,
+            selected.len() + 1,
+            &mut pending,
+        )?;
+        selected.push(CleanOverlaySubmodule {
+            path,
+            base_commit,
+            tree_object,
+        });
+    }
+    selected.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(selected)
+}
+
+const MAX_CLEAN_OVERLAY_SUBMODULES: usize = 1_024;
+const MAX_CLEAN_OVERLAY_SUBMODULE_DEPTH: usize = 32;
+
+fn queue_clean_overlay_submodules(
+    entries: &[CleanBaseTreeEntry],
+    prefix: &Path,
+    depth: usize,
+    selected_count: usize,
+    pending: &mut Vec<(PathBuf, String, usize)>,
+) -> anyhow::Result<()> {
+    for entry in entries.iter().filter(|entry| entry.mode == 0o160000) {
+        anyhow::ensure!(
+            depth <= MAX_CLEAN_OVERLAY_SUBMODULE_DEPTH
+                && selected_count + pending.len() < MAX_CLEAN_OVERLAY_SUBMODULES,
+            "clean-overlay submodule inventory exceeds the limit of {} repositories or {} nested submodules",
+            MAX_CLEAN_OVERLAY_SUBMODULES,
+            MAX_CLEAN_OVERLAY_SUBMODULE_DEPTH
+        );
+        pending.push((prefix.join(&entry.path), entry.object_id.clone(), depth));
+    }
+    Ok(())
 }
 
 async fn git_output_bytes(project_root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
@@ -2938,7 +4050,179 @@ async fn git_output(project_root: &Path, args: &[&str]) -> anyhow::Result<String
     )
 }
 
-fn contains_git_archive_transform_attribute(contents: &str) -> bool {
+// Match source_fidelity's 8 GiB bound without a smaller per-manifest limit.
+const MAX_CLEAN_OVERLAY_GIT_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const CLEAN_OVERLAY_GIT_BATCH_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Validate ordinary --batch framing and exact object identities; preserve raw bytes.
+async fn read_git_blob_batch<R>(
+    stdout: R,
+    object_ids: &[String],
+    max_bytes: u64,
+) -> anyhow::Result<std::collections::BTreeMap<String, Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(stdout);
+    let mut blobs = std::collections::BTreeMap::new();
+    let mut remaining = max_bytes;
+    for object_id in object_ids {
+        // Bound the header before reading any declared payload.
+        let mut header = Vec::with_capacity(128);
+        loop {
+            let byte = reader
+                .read_u8()
+                .await
+                .with_context(|| format!("read Git batch header for {object_id}"))?;
+            anyhow::ensure!(header.len() < 128, "oversized Git batch header");
+            if byte == b'\n' {
+                break;
+            }
+            header.push(byte);
+        }
+        let header = std::str::from_utf8(&header).context("non-UTF-8 Git batch header")?;
+        let mut fields = header.split(' ');
+        anyhow::ensure!(
+            fields.next() == Some(object_id.as_str()) && fields.next() == Some("blob"),
+            "Git batch did not return requested blob {object_id}: {header:?}"
+        );
+        let declared = fields.next().context("Git batch blob has no byte length")?;
+        let size = declared
+            .parse::<u64>()
+            .context("invalid Git batch blob byte length")?;
+        anyhow::ensure!(
+            fields.next().is_none() && declared == size.to_string(),
+            "noncanonical Git batch header: {header:?}"
+        );
+        anyhow::ensure!(
+            size <= remaining,
+            "selected Git blobs exceed the {max_bytes}-byte source-content bound"
+        );
+        usize::try_from(size).context("Git batch blob does not fit address space")?;
+        let mut bytes = Vec::new();
+        // Allocate only as bytes arrive, never from an untrusted declaration.
+        (&mut reader)
+            .take(size)
+            .read_to_end(&mut bytes)
+            .await
+            .with_context(|| format!("read Git batch blob {object_id}"))?;
+        anyhow::ensure!(
+            bytes.len() as u64 == size,
+            "truncated Git batch blob {object_id}"
+        );
+        anyhow::ensure!(
+            reader
+                .read_u8()
+                .await
+                .context("read Git batch blob delimiter")?
+                == b'\n',
+            "invalid Git batch blob delimiter"
+        );
+        remaining -= size;
+        anyhow::ensure!(
+            blobs.insert(object_id.clone(), bytes).is_none(),
+            "duplicate requested Git batch blob"
+        );
+    }
+    let mut extra = [0_u8; 1];
+    anyhow::ensure!(
+        reader.read(&mut extra).await? == 0,
+        "unexpected trailing Git batch output"
+    );
+    Ok(blobs)
+}
+
+/// Batch pinned ls-tree object IDs within one repository and selection phase.
+async fn git_blob_batch(
+    project_root: &Path,
+    object_ids: &[String],
+) -> anyhow::Result<std::collections::BTreeMap<String, Vec<u8>>> {
+    for object_id in object_ids {
+        anyhow::ensure!(
+            matches!(object_id.len(), 40 | 64)
+                && object_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "Git batch request must be a full canonical hexadecimal object ID"
+        );
+    }
+    let object_ids = object_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if object_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut command = Command::new("git");
+    configure_clean_git_command(&mut command);
+    let mut child = command
+        .current_dir(project_root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("start pinned Git blob batch in {}", project_root.display()))?;
+    let mut stdin =
+        tokio::io::BufWriter::new(child.stdin.take().context("Git batch stdin is not piped")?);
+    let stdout = child
+        .stdout
+        .take()
+        .context("Git batch stdout is not piped")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("Git batch stderr is not piped")?;
+    let result = timeout(CLEAN_OVERLAY_GIT_BATCH_TIMEOUT, async {
+        // Drain both outputs while writing to avoid pipe-buffer deadlocks.
+        let (_, blobs, stderr, status) = tokio::try_join!(
+            async {
+                for object_id in &object_ids {
+                    stdin.write_all(object_id.as_bytes()).await?;
+                    stdin.write_all(b"\n").await?;
+                }
+                stdin.shutdown().await?;
+                drop(stdin);
+                Ok::<_, anyhow::Error>(())
+            },
+            read_git_blob_batch(stdout, &object_ids, MAX_CLEAN_OVERLAY_GIT_BLOB_BYTES),
+            async {
+                crate::transfer::read_bounded_output_stream(stderr, 64 * 1024)
+                    .await
+                    .context("read bounded Git batch diagnostics")
+            },
+            async { child.wait().await.context("wait for Git blob batch") },
+        )?;
+        anyhow::ensure!(
+            status.success(),
+            "Git blob batch failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+        Ok::<_, anyhow::Error>(blobs)
+    })
+    .await;
+    let error = match result {
+        Ok(Ok(blobs)) => return Ok(blobs),
+        Ok(Err(error)) => error.context("read selected pinned Git blobs"),
+        Err(error) => anyhow::Error::new(error).context("pinned Git blob batch timed out"),
+    };
+    // Pipe futures are dropped; reap this exact child. Cancellation kills on drop.
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    Err(error)
+}
+
+fn git_archive_attributes_require_refusal(contents: &str) -> bool {
+    // Git parses attribute lines as C strings. A NUL can terminate an active
+    // attribute name before suffix bytes that this text scanner would retain,
+    // e.g. `export-ignore\0hidden`. Refuse binary attribute input rather than
+    // accepting an archive whose selected paths or bytes Git may transform.
+    if contents.contains('\0') {
+        return true;
+    }
     contents.lines().any(|line| {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -2958,30 +4242,34 @@ async fn validate_clean_overlay_archive_attributes(
     project_root: &Path,
     commit: &str,
 ) -> anyhow::Result<()> {
-    let paths = git_output_bytes(
-        project_root,
-        &["ls-tree", "-rz", "--full-tree", "--name-only", commit],
-    )
-    .await?;
-    for path in paths
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-    {
-        let path = std::str::from_utf8(path)
-            .context("clean-overlay base contains a non-UTF-8 Git path")?;
-        if path != ".gitattributes" && !path.ends_with("/.gitattributes") {
-            continue;
-        }
-        let contents = git_show_optional(project_root, commit, path)
-            .await?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "failed to read known .gitattributes path {path} from clean-overlay base {commit}"
-                )
-            })?;
-        if contains_git_archive_transform_attribute(&contents) {
+    let tree = git_output_bytes(project_root, &["ls-tree", "-rz", "--full-tree", commit]).await?;
+    // Parse the complete inventory, retaining the existing non-UTF-8-path
+    // refusal even when the offending path is not an attributes file.
+    let attributes = parse_clean_base_tree(&tree)?
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .path
+                .file_name()
+                .is_some_and(|name| name == ".gitattributes")
+        })
+        .collect::<Vec<_>>();
+    let object_ids = attributes
+        .iter()
+        .map(|entry| entry.object_id.clone())
+        .collect::<Vec<_>>();
+    let blobs = git_blob_batch(project_root, &object_ids).await?;
+    for entry in attributes {
+        let path = entry.path.display();
+        let contents = std::str::from_utf8(
+            blobs
+                .get(&entry.object_id)
+                .context("selected attributes blob is missing")?,
+        )
+        .with_context(|| format!("{path} in clean-overlay base is not UTF-8"))?;
+        if git_archive_attributes_require_refusal(contents) {
             anyhow::bail!(
-                "clean-overlay base uses export-ignore/export-subst in {path}; refusing a non-checkout-equivalent Git archive"
+                "clean-overlay base has NUL bytes or export-ignore/export-subst in {path}; refusing a non-checkout-equivalent Git archive"
             );
         }
     }
@@ -2997,9 +4285,9 @@ async fn validate_clean_overlay_archive_attributes(
         project_root.join(info_attributes)
     };
     match std::fs::read_to_string(&info_attributes) {
-        Ok(contents) if contains_git_archive_transform_attribute(&contents) => {
+        Ok(contents) if git_archive_attributes_require_refusal(&contents) => {
             anyhow::bail!(
-                "clean-overlay repository info/attributes uses export-ignore/export-subst; refusing a non-checkout-equivalent Git archive"
+                "clean-overlay repository info/attributes has NUL bytes or export-ignore/export-subst; refusing a non-checkout-equivalent Git archive"
             );
         }
         Ok(_) => {}
@@ -3016,6 +4304,7 @@ async fn validate_clean_overlay_archive_attributes(
     Ok(())
 }
 
+#[cfg(test)]
 async fn git_show_optional(
     project_root: &Path,
     commit: &str,
@@ -3039,14 +4328,15 @@ async fn git_show_optional(
 }
 
 fn is_selected_cargo_metadata(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == "Cargo.toml")
-        || (path
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == ".cargo")
-            && path
-                .file_name()
-                .is_some_and(|name| name == "config" || name == "config.toml"))
+    path.file_name().is_some_and(|name| {
+        name == "Cargo.toml" || name == "rust-toolchain" || name == "rust-toolchain.toml"
+    }) || (path
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == ".cargo")
+        && path
+            .file_name()
+            .is_some_and(|name| name == "config" || name == "config.toml"))
 }
 
 /// Inventory only the immutable base and explicitly selected overlays. Never
@@ -3054,17 +4344,22 @@ fn is_selected_cargo_metadata(path: &Path) -> bool {
 async fn selected_clean_overlay_cargo_tree(
     project_root: &Path,
     spec: &CleanOverlaySpec,
+    retain_cargo_metadata: bool,
 ) -> anyhow::Result<
     std::collections::BTreeMap<PathBuf, rch_common::cargo_path_deps::SelectedCargoEntry>,
 > {
-    use rch_common::cargo_path_deps::{SelectedCargoEntry, validate_selected_cargo_path};
+    use rch_common::cargo_path_deps::{SelectedCargoEntry, SelectedCargoPathResolver};
     use std::collections::BTreeMap;
 
     fn add_overlay(
         root: &Path,
         relative: &Path,
+        deletions: &[PathBuf],
         entries: &mut BTreeMap<PathBuf, SelectedCargoEntry>,
     ) -> anyhow::Result<()> {
+        if crate::transfer::clean_overlay_path_is_deleted(deletions, relative) {
+            return Ok(());
+        }
         let metadata = std::fs::symlink_metadata(root.join(relative))?;
         if metadata.file_type().is_symlink() {
             anyhow::bail!(
@@ -3074,7 +4369,7 @@ async fn selected_clean_overlay_cargo_tree(
         }
         if metadata.is_dir() {
             for child in std::fs::read_dir(root.join(relative))? {
-                add_overlay(root, &relative.join(child?.file_name()), entries)?;
+                add_overlay(root, &relative.join(child?.file_name()), deletions, entries)?;
             }
         } else if metadata.is_file() {
             entries.insert(relative.to_path_buf(), SelectedCargoEntry::File(None));
@@ -3088,75 +4383,185 @@ async fn selected_clean_overlay_cargo_tree(
     }
 
     spec.verify_overlay_unchanged(project_root)?;
-    let tree = git_output_bytes(
-        project_root,
-        &["ls-tree", "-rz", "--full-tree", spec.base_commit()],
-    )
-    .await?;
-    let base = parse_clean_base_tree(&tree)?;
     let mut entries = BTreeMap::new();
-    for entry in &base {
-        let selected = match entry.mode {
-            0o100644 | 0o100755 => SelectedCargoEntry::File(None),
-            0o120000 => SelectedCargoEntry::Symlink(
-                String::from_utf8(
-                    git_output_bytes(project_root, &["cat-file", "blob", &entry.object_id]).await?,
-                )
-                .with_context(|| format!("non-UTF-8 selected symlink {}", entry.path.display()))?,
-            ),
-            _ => anyhow::bail!("unsupported selected Git mode for {}", entry.path.display()),
+    let mut base_objects = BTreeMap::new();
+    let repositories = std::iter::once((Path::new(""), spec.base_commit())).chain(
+        spec.submodules
+            .iter()
+            .map(|submodule| (submodule.path.as_path(), submodule.base_commit.as_str())),
+    );
+    for (prefix, commit) in repositories {
+        let root = if prefix.as_os_str().is_empty() {
+            project_root.to_path_buf()
+        } else {
+            clean_overlay_submodule_root(project_root, prefix).await?
         };
-        entries.insert(entry.path.clone(), selected);
+        let tree = git_output_bytes(&root, &["ls-tree", "-rz", "--full-tree", commit]).await?;
+        let tree = parse_clean_base_tree(&tree)?;
+        let symlink_ids = tree
+            .iter()
+            .filter(|entry| entry.mode == 0o120000)
+            .map(|entry| entry.object_id.clone())
+            .collect::<Vec<_>>();
+        let symlinks = git_blob_batch(&root, &symlink_ids).await?;
+        for entry in tree {
+            let path = prefix.join(&entry.path);
+            if spec.is_deleted(&path) {
+                continue;
+            }
+            if entry.mode == 0o160000 {
+                anyhow::ensure!(
+                    spec.submodules.iter().any(|submodule| {
+                        submodule.path == path && submodule.base_commit == entry.object_id
+                    }),
+                    "selected Git tree contains an unbound submodule: {}",
+                    path.display()
+                );
+                continue;
+            }
+            let selected = match entry.mode {
+                0o100644 | 0o100755 => SelectedCargoEntry::File(None),
+                0o120000 => SelectedCargoEntry::Symlink(
+                    String::from_utf8(
+                        symlinks
+                            .get(&entry.object_id)
+                            .context("selected symlink blob is missing")?
+                            .clone(),
+                    )
+                    .with_context(|| format!("non-UTF-8 selected symlink {}", path.display()))?,
+                ),
+                _ => anyhow::bail!("unsupported selected Git mode for {}", path.display()),
+            };
+            anyhow::ensure!(
+                entries.insert(path.clone(), selected).is_none(),
+                "overlapping selected submodule inventory: {}",
+                path.display()
+            );
+            base_objects.insert(path, (root.clone(), entry.object_id));
+        }
     }
     for overlay in spec.overlay_paths() {
-        add_overlay(project_root, overlay, &mut entries)?;
+        if !spec.is_deleted(overlay) {
+            add_overlay(project_root, overlay, &spec.overlay_deletions, &mut entries)?;
+        }
     }
-    let mut metadata_paths: Vec<_> = entries
-        .keys()
-        .filter(|path| is_selected_cargo_metadata(path))
-        .cloned()
-        .collect();
-    for (path, entry) in &entries {
-        if path.file_name().is_some_and(|name| name == ".cargo")
-            && matches!(entry, SelectedCargoEntry::Symlink(_))
-        {
-            for name in ["config", "config.toml"] {
-                let candidate = path.join(name);
-                if validate_selected_cargo_path(&entries, &candidate).is_ok() {
-                    metadata_paths.push(candidate);
+    if !retain_cargo_metadata {
+        spec.verify_overlay_unchanged(project_root)?;
+        return Ok(entries);
+    }
+    let metadata_paths = {
+        let resolver = SelectedCargoPathResolver::new(&entries)?;
+        let mut paths: Vec<_> = entries
+            .keys()
+            .filter(|path| is_selected_cargo_metadata(path))
+            .cloned()
+            .collect();
+        for (path, entry) in &entries {
+            if path.file_name().is_some_and(|name| name == ".cargo")
+                && matches!(entry, SelectedCargoEntry::Symlink(_))
+            {
+                for name in ["config", "config.toml"] {
+                    let candidate = path.join(name);
+                    if resolver.resolve(&candidate).is_ok() {
+                        paths.push(candidate);
+                    }
                 }
             }
         }
-    }
-    for path in metadata_paths {
-        let target = validate_selected_cargo_path(&entries, &path)?;
-        let bytes = if spec
+        paths
+            .iter()
+            .map(|path| resolver.resolve(path))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut selected_objects: BTreeMap<PathBuf, BTreeMap<String, BTreeSet<PathBuf>>> =
+        BTreeMap::new();
+    for target in metadata_paths {
+        if spec
             .overlay_paths()
             .iter()
             .any(|overlay| target.starts_with(overlay))
         {
-            std::fs::read(project_root.join(&target))
-                .with_context(|| format!("read selected Cargo metadata {}", target.display()))?
+            let bytes = std::fs::read(project_root.join(&target))
+                .with_context(|| format!("read selected Cargo metadata {}", target.display()))?;
+            entries.insert(
+                target,
+                SelectedCargoEntry::File(String::from_utf8(bytes).ok()),
+            );
         } else {
-            let entry = base
-                .iter()
-                .find(|entry| entry.path == target)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "selected Cargo metadata has no base object: {}",
-                        target.display()
-                    )
-                })?;
-            git_output_bytes(project_root, &["cat-file", "blob", &entry.object_id]).await?
-        };
-        entries.insert(
-            target.clone(),
-            SelectedCargoEntry::File(Some(String::from_utf8(bytes).with_context(|| {
-                format!("selected Cargo metadata is not UTF-8: {}", target.display())
-            })?)),
-        );
+            let (root, object_id) = base_objects.get(&target).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "selected Cargo metadata has no base object: {}",
+                    target.display()
+                )
+            })?;
+            selected_objects
+                .entry(root.clone())
+                .or_default()
+                .entry(object_id.clone())
+                .or_default()
+                .insert(target);
+        }
+    }
+    // Resolve metadata symlinks only after the complete selected namespace is
+    // known. A Cargo.toml or .cargo/config link may target an arbitrary blob
+    // name in another selected repository; paths alone cannot select this batch.
+    for (root, objects) in selected_objects {
+        let object_ids = objects.keys().cloned().collect::<Vec<_>>();
+        let mut blobs = git_blob_batch(&root, &object_ids).await?;
+        for (object_id, mut targets) in objects {
+            let bytes = blobs
+                .remove(&object_id)
+                .context("selected Cargo metadata blob is missing")?;
+            // Unreferenced Cargo.toml files may be arbitrary fixture bytes.
+            // Reachable manifests and all selected configs still require text
+            // when the inventory-only semantic traversal admits them. Consume
+            // each unique blob without duplicating its potentially large bytes;
+            // only distinct selected paths sharing one object require clones.
+            let text = String::from_utf8(bytes).ok();
+            let last = targets
+                .pop_last()
+                .context("selected metadata blob has no path")?;
+            for target in targets {
+                entries.insert(target, SelectedCargoEntry::File(text.clone()));
+            }
+            entries.insert(last, SelectedCargoEntry::File(text));
+        }
     }
     spec.verify_overlay_unchanged(project_root)?;
+    Ok(entries)
+}
+
+/// Combine the selected repositories in their actual remote layout. Source
+/// containment is a property of this complete inventory, not of one archive:
+/// explicitly selected sibling roots may refer to one another through symlinks.
+async fn selected_clean_overlay_source_tree(
+    project_root: &Path,
+    spec: &CleanOverlaySpec,
+    retain_cargo_metadata: bool,
+) -> anyhow::Result<
+    std::collections::BTreeMap<PathBuf, rch_common::cargo_path_deps::SelectedCargoEntry>,
+> {
+    let primary_directory = spec.primary_directory.as_deref().unwrap_or(Path::new(""));
+    let mut entries = selected_clean_overlay_cargo_tree(project_root, spec, retain_cargo_metadata)
+        .await?
+        .into_iter()
+        .map(|(path, entry)| (primary_directory.join(path), entry))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for (root, selected) in &spec.dependencies {
+        let directory = root
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("missing dependency directory"))?;
+        for (path, entry) in
+            selected_clean_overlay_cargo_tree(root, selected, retain_cargo_metadata).await?
+        {
+            anyhow::ensure!(
+                entries
+                    .insert(Path::new(directory).join(path), entry)
+                    .is_none(),
+                "overlapping selected dependency inventory"
+            );
+        }
+    }
     Ok(entries)
 }
 
@@ -3171,26 +4576,11 @@ async fn validate_clean_overlay_cargo_sources(
     };
 
     let primary_directory = spec.primary_directory.as_deref().unwrap_or(Path::new(""));
-    let mut entries = selected_clean_overlay_cargo_tree(project_root, spec)
-        .await?
-        .into_iter()
-        .map(|(path, entry)| (primary_directory.join(path), entry))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    for (root, selected) in &spec.dependencies {
-        let directory = root
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("missing dependency directory"))?;
-        for (path, entry) in selected_clean_overlay_cargo_tree(root, selected).await? {
-            anyhow::ensure!(
-                entries
-                    .insert(Path::new(directory).join(path), entry)
-                    .is_none(),
-                "overlapping selected dependency inventory"
-            );
-        }
-    }
-    let primary_manifest = primary_directory.join("Cargo.toml");
-    validate_selected_cargo_tree_at(&entries, &primary_manifest)?;
+    let entries = selected_clean_overlay_source_tree(project_root, spec, true).await?;
+    let invocation_directory = primary_directory.join(&spec.invocation_directory);
+    let mut primary_manifest = None;
+    let mut manifest_selected = false;
+    let mut inline_configs = Vec::new();
     let (tokens, cargo_index) = cargo_target_dir::managed_clean_overlay_cargo_tokens(command)?;
     // Changing cwd also changes Cargo's configuration search. Until that
     // search is represented in the selected-source plan, do not guess.
@@ -3232,12 +4622,22 @@ async fn validate_clean_overlay_cargo_sources(
                     !Path::new(value).is_absolute(),
                     "absolute manifest path is not selected"
                 );
-                let path = validate_selected_cargo_path(&entries, &primary_directory.join(value))?;
+                let path =
+                    validate_selected_cargo_path(&entries, &invocation_directory.join(value))?;
                 anyhow::ensure!(
                     matches!(entries.get(&path), Some(SelectedCargoEntry::File(Some(_)))),
                     "Cargo manifest argument is not selected Cargo metadata: {}",
                     path.display()
                 );
+                anyhow::ensure!(
+                    !manifest_selected,
+                    "multiple Cargo manifest selectors are not admitted"
+                );
+                manifest_selected = true;
+                // Retain the selected logical manifest location. The common
+                // validator refuses file aliases whose Cargo-relative source
+                // base would differ from the resolved metadata location.
+                primary_manifest = Some(invocation_directory.join(value));
             } else {
                 // Inline TOML is parsed by the same dependency-path validator.
                 // File-based --config needs an explicit selected-file mapping;
@@ -3245,71 +4645,95 @@ async fn validate_clean_overlay_cargo_sources(
                 let _: toml::Value = toml::from_str(value).context(
                     "clean-overlay supports inline TOML --config only; config files are not admitted",
                 )?;
-                validate_selected_cargo_config_at(
-                    &entries,
-                    &primary_manifest,
-                    primary_directory,
-                    value,
-                )?;
+                inline_configs.push(value);
             }
         }
         index += 1;
     }
+    let primary_manifest = match primary_manifest {
+        Some(path) => path,
+        None => {
+            selected_clean_overlay_manifest(&entries, &invocation_directory, primary_directory)?
+        }
+    };
+    validate_selected_cargo_tree_at(&entries, &primary_manifest)?;
+    for value in inline_configs {
+        validate_selected_cargo_config_at(
+            &entries,
+            &primary_manifest,
+            &invocation_directory,
+            value,
+        )?;
+    }
     spec.verify_overlay_unchanged(project_root)?;
     Ok(())
+}
+
+/// Match Cargo's upward manifest search within the selected primary Git root.
+/// A dirty or untracked nearer manifest cannot alter this search.
+fn selected_clean_overlay_manifest(
+    entries: &std::collections::BTreeMap<PathBuf, rch_common::cargo_path_deps::SelectedCargoEntry>,
+    invocation_directory: &Path,
+    repository_directory: &Path,
+) -> anyhow::Result<PathBuf> {
+    for directory in invocation_directory.ancestors() {
+        anyhow::ensure!(
+            directory.starts_with(repository_directory),
+            "clean-overlay Cargo manifest search escaped the selected Git root"
+        );
+        let candidate = directory.join("Cargo.toml");
+        if entries.contains_key(&candidate) {
+            return Ok(candidate);
+        }
+        if directory == repository_directory {
+            break;
+        }
+    }
+    anyhow::bail!(
+        "no selected Cargo.toml in invocation directory {} or its selected ancestors",
+        invocation_directory.display()
+    )
 }
 
 async fn detect_clean_overlay_toolchain(
     project_root: &Path,
     spec: &CleanOverlaySpec,
 ) -> anyhow::Result<Option<ToolchainInfo>> {
-    let toml_path = Path::new("rust-toolchain.toml");
-    let legacy_path = Path::new("rust-toolchain");
-    let toml_contents = if spec.overlay_paths().iter().any(|path| path == toml_path) {
-        Some(
-            std::fs::read_to_string(project_root.join(toml_path))
-                .context("read overlaid rust-toolchain.toml")?,
-        )
-    } else {
-        git_show_optional(project_root, spec.base_commit(), "rust-toolchain.toml").await?
-    };
-    if let Some(contents) = toml_contents {
-        let document = toml::from_str::<toml::Value>(&contents)
-            .context("parse rust-toolchain.toml from clean-overlay base")?;
-        let channel = document
-            .get("toolchain")
-            .and_then(|toolchain| toolchain.get("channel"))
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "rust-toolchain.toml in clean-overlay base has no toolchain.channel"
-                )
-            })?;
-        return Ok(Some(parse_channel_string(channel)?));
-    }
+    use rch_common::cargo_path_deps::{SelectedCargoEntry, validate_selected_cargo_path};
 
-    let legacy_contents = if spec.overlay_paths().iter().any(|path| path == legacy_path) {
-        Some(
-            std::fs::read_to_string(project_root.join(legacy_path))
-                .context("read overlaid rust-toolchain")?,
-        )
-    } else {
-        git_show_optional(project_root, spec.base_commit(), "rust-toolchain").await?
-    };
-    if let Some(contents) = legacy_contents {
-        if let Ok(document) = toml::from_str::<toml::Value>(&contents)
-            && let Some(channel) = document
-                .get("toolchain")
-                .and_then(|toolchain| toolchain.get("channel"))
-                .and_then(toml::Value::as_str)
-        {
+    let entries = selected_clean_overlay_cargo_tree(project_root, spec, true).await?;
+    for directory in spec.invocation_directory.ancestors() {
+        for name in ["rust-toolchain", "rust-toolchain.toml"] {
+            let path = directory.join(name);
+            if !entries.contains_key(&path) {
+                continue;
+            }
+            let resolved = validate_selected_cargo_path(&entries, &path)?;
+            anyhow::ensure!(
+                resolved == path,
+                "selected toolchain file may not be a symlink: {}",
+                path.display()
+            );
+            let Some(SelectedCargoEntry::File(Some(contents))) = entries.get(&path) else {
+                anyhow::bail!("selected toolchain file is not UTF-8: {}", path.display());
+            };
+            if let Ok(document) = toml::from_str::<toml::Value>(contents)
+                && let Some(channel) = document
+                    .get("toolchain")
+                    .and_then(|toolchain| toolchain.get("channel"))
+                    .and_then(toml::Value::as_str)
+            {
+                return Ok(Some(parse_channel_string(channel)?));
+            }
+            anyhow::ensure!(
+                name != "rust-toolchain.toml",
+                "selected rust-toolchain.toml has no valid toolchain.channel: {}",
+                path.display()
+            );
+            let channel = contents.trim();
+            anyhow::ensure!(!channel.is_empty(), "selected rust-toolchain is empty");
             return Ok(Some(parse_channel_string(channel)?));
         }
-        let channel = contents.trim();
-        if channel.is_empty() {
-            anyhow::bail!("rust-toolchain in clean-overlay base is empty");
-        }
-        return Ok(Some(parse_channel_string(channel)?));
     }
 
     // No committed override means the remote worker's default toolchain is the
@@ -3345,15 +4769,25 @@ async fn prepare_clean_overlay_spec(
     let git_toplevel = git_output(project_root, &["rev-parse", "--show-toplevel"]).await?;
     let git_toplevel = std::fs::canonicalize(&git_toplevel)
         .with_context(|| format!("canonicalize Git toplevel {git_toplevel}"))?;
-    let canonical_project_root = std::fs::canonicalize(project_root)
+    let canonical_invocation_root = std::fs::canonicalize(project_root)
         .with_context(|| format!("canonicalize project root {}", project_root.display()))?;
-    if git_toplevel != canonical_project_root {
-        anyhow::bail!(
-            "clean-overlay exec must run from the Git toplevel (current: {}, toplevel: {})",
-            canonical_project_root.display(),
-            git_toplevel.display()
+    let relative_invocation = canonical_invocation_root
+        .strip_prefix(&git_toplevel)
+        .context("clean-overlay invocation is outside its Git toplevel")?;
+    let invocation_directory = if relative_invocation.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        let relative = normalize_repository_relative_path(
+            "clean-overlay invocation directory",
+            relative_invocation,
+        )?;
+        anyhow::ensure!(
+            !relative.to_string_lossy().ends_with(' '),
+            "clean-overlay invocation directory may not end in whitespace"
         );
-    }
+        relative
+    };
+    let canonical_project_root = git_toplevel;
 
     let commit_expression = format!("{base}^{{commit}}");
     let base_commit = git_output(
@@ -3381,12 +4815,8 @@ async fn prepare_clean_overlay_spec(
     )
     .await?;
     let base_entries = parse_clean_base_tree(&base_tree)?;
-    if let Some(gitlink) = base_entries.iter().find(|entry| entry.mode == 0o160000) {
-        anyhow::bail!(
-            "clean-overlay does not support Git submodules yet (found {})",
-            gitlink.path.display()
-        );
-    }
+    let submodules =
+        select_clean_overlay_submodules(&canonical_project_root, &base_entries).await?;
 
     let mut normalized_paths = BTreeSet::new();
     for path in overlay_paths {
@@ -3402,36 +4832,126 @@ async fn prepare_clean_overlay_spec(
                 normalized.display()
             );
         }
-        validate_clean_overlay_live_path(&canonical_project_root, &normalized)?;
+        if let Some(submodule) = submodules.iter().find(|submodule| {
+            normalized.starts_with(&submodule.path) || submodule.path.starts_with(&normalized)
+        }) {
+            anyhow::bail!(
+                "clean-overlay path {} overlaps pinned submodule {}; submodule overlays are unsupported",
+                normalized.display(),
+                submodule.path.display()
+            );
+        }
         normalized_paths.insert(normalized);
     }
 
     let overlay_paths = normalized_paths.into_iter().collect::<Vec<_>>();
-    validate_clean_overlay_against_base(&canonical_project_root, &overlay_paths, &base_entries)?;
-    let overlay_fingerprint = clean_overlay_fingerprint(&canonical_project_root, &overlay_paths)?;
+    let overlay_deletions = validate_clean_overlay_against_base(
+        &canonical_project_root,
+        &overlay_paths,
+        &base_entries,
+    )?;
+    let overlay_fingerprint = clean_overlay_selected_fingerprint(
+        &canonical_project_root,
+        &overlay_paths,
+        &overlay_deletions,
+        &submodules,
+    )?;
+    validate_clean_overlay_invocation_directory(
+        &canonical_project_root,
+        &invocation_directory,
+        &base_entries,
+        &overlay_paths,
+    )?;
 
     Ok(Some(CleanOverlaySpec {
+        repository_root: canonical_project_root,
+        invocation_directory,
         base_commit,
         tree_object,
         overlay_paths,
+        overlay_deletions,
         overlay_fingerprint,
+        submodules,
         dependencies: Vec::new(),
         primary_directory: None,
     }))
+}
+
+/// The command's cwd must exist in the selected snapshot, with the same exact
+/// directory spelling. An unselected local directory or a selected symlink
+/// cannot silently redirect execution into different source bytes.
+fn validate_clean_overlay_invocation_directory(
+    repository_root: &Path,
+    relative: &Path,
+    base_entries: &[CleanBaseTreeEntry],
+    overlays: &[PathBuf],
+) -> anyhow::Result<()> {
+    if relative.as_os_str().is_empty() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !relative.components().any(|component| component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))),
+        "clean-overlay invocation may not enter Git metadata"
+    );
+    validate_clean_overlay_live_path(repository_root, relative)?;
+    anyhow::ensure!(
+        repository_root.join(relative).is_dir(),
+        "clean-overlay invocation must be a directory"
+    );
+    for entry in base_entries {
+        anyhow::ensure!(
+            !relative.starts_with(&entry.path),
+            "clean-overlay invocation directory crosses a selected file or symlink: {}",
+            entry.path.display()
+        );
+        for (selected, requested) in entry.path.components().zip(relative.components()) {
+            if selected == requested {
+                continue;
+            }
+            anyhow::ensure!(
+                !selected
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&requested.as_os_str().to_string_lossy()),
+                "clean-overlay invocation aliases differently spelled selected path: {}",
+                entry.path.display()
+            );
+            break;
+        }
+    }
+    anyhow::ensure!(
+        base_entries
+            .iter()
+            .any(|entry| entry.path.starts_with(relative))
+            || overlays
+                .iter()
+                .any(|overlay| { overlay.starts_with(relative) || relative.starts_with(overlay) }),
+        "clean-overlay invocation directory is absent from the selected base and overlays: {}",
+        relative.display()
+    );
+    Ok(())
 }
 
 /// Bind every external repository explicitly; never infer a sibling revision
 /// from ambient working-tree bytes. The first supported layout is sibling Git
 /// roots, materialized together under one leased container.
 async fn bind_clean_overlay_dependencies(
-    primary: &Path,
+    invocation_root: &Path,
     spec: &mut CleanOverlaySpec,
     bindings: &[String],
 ) -> anyhow::Result<()> {
     if bindings.is_empty() {
         return Ok(());
     }
-    let primary = std::fs::canonicalize(primary)?;
+    let invocation_root = std::fs::canonicalize(invocation_root)?;
+    anyhow::ensure!(
+        invocation_root == spec.invocation_root(),
+        "clean-overlay invocation directory changed before dependency selection"
+    );
+    let primary = &spec.repository_root;
     let parent = primary
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing primary parent"))?;
@@ -3450,10 +4970,10 @@ async fn bind_clean_overlay_dependencies(
             !path.is_empty() && !revision.is_empty(),
             "empty dependency path or revision"
         );
-        let root = std::fs::canonicalize(primary.join(path))
+        let root = std::fs::canonicalize(invocation_root.join(path))
             .with_context(|| format!("resolve selected dependency root {path}"))?;
         anyhow::ensure!(
-            root != primary && root.parent() == Some(parent),
+            &root != primary && root.parent() == Some(parent),
             "--dependency-base currently requires sibling Git roots: {}",
             root.display()
         );
@@ -3592,6 +5112,14 @@ async fn guarded_verification_fallback(
 #[error("{0}")]
 pub(crate) struct ExecErrorReported(#[source] pub anyhow::Error);
 
+fn is_isolated_source_cargo_fmt_check(
+    clean_overlay: bool,
+    source_content_receipt: bool,
+    command_parts: &[String],
+) -> bool {
+    (clean_overlay || source_content_receipt) && is_clean_overlay_cargo_fmt_check(command_parts)
+}
+
 #[allow(clippy::too_many_arguments)] // Pipeline wiring favors explicit params
 pub async fn run_exec(
     base: Option<String>,
@@ -3600,8 +5128,11 @@ pub async fn run_exec(
     overlay_paths: Vec<PathBuf>,
     no_overlay: bool,
     source_content_receipt: bool,
+    sync_only: bool,
     job: bool,
     result_dirs: Vec<PathBuf>,
+    result_dest: Option<PathBuf>,
+    fresh_result_dirs: bool,
     required_tools: Vec<String>,
     exact_worker: Option<WorkerId>,
     caller_requires_remote: bool,
@@ -3663,7 +5194,8 @@ pub async fn run_exec(
             std::process::exit(2);
         }
         let result = run_exec_inner(base, dependency_bases, clean_overlay, overlay_paths,
-            no_overlay, source_content_receipt, job, result_dirs, required_tools,
+            no_overlay, source_content_receipt, sync_only, job, result_dirs, result_dest,
+            fresh_result_dirs, required_tools,
             exact_worker, caller_requires_remote, command_parts, invocation).await;
         if let Err(error) = &result
             && !remote_result::exec_envelope_emitted()
@@ -3694,8 +5226,11 @@ async fn run_exec_inner(
     overlay_paths: Vec<PathBuf>,
     no_overlay: bool,
     source_content_receipt: bool,
+    sync_only: bool,
     job: bool,
     result_dirs: Vec<PathBuf>,
+    result_dest: Option<PathBuf>,
+    fresh_result_dirs: bool,
     required_tools: Vec<String>,
     exact_worker: Option<WorkerId>,
     caller_requires_remote: bool,
@@ -3705,6 +5240,10 @@ async fn run_exec_inner(
     let exec_start = std::time::Instant::now();
     if let Some(options) = &invocation {
         options.validate().map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            !sync_only && result_dest.is_none() && !fresh_result_dirs,
+            "shared invocations cannot use --sync-only, --result-dest or --fresh-result-dirs"
+        );
         anyhow::ensure!(
             options.workspace == WorkspaceMode::Shared,
             "typed argv/shell, cwd, environment, timeout and native byte streams require --workspace shared; mirror transport does not support this invocation contract"
@@ -3731,6 +5270,20 @@ async fn run_exec_inner(
     if command.is_empty() {
         anyhow::bail!("No command provided to exec");
     }
+    anyhow::ensure!(
+        !sync_only
+            || (!job
+                && result_dirs.is_empty()
+                && result_dest.is_none()
+                && !fresh_result_dirs
+                && !clean_overlay
+                && !source_content_receipt
+                && base.is_none()
+                && dependency_bases.is_empty()
+                && overlay_paths.is_empty()
+                && !no_overlay),
+        "--sync-only requires ordinary working-tree sources and conflicts with jobs, result collection, clean overlays, and source-content receipts"
+    );
     if !shared && shell_wrapped_cargo_command(&command_parts) {
         let reporter = HookReporter::new(OutputVisibility::Summary);
         reporter.summary_critical(
@@ -3761,60 +5314,86 @@ async fn run_exec_inner(
         std::env::var("RCH_CARGO_JSON_STDOUT").is_ok_and(|value| env_flag_enabled(&value));
     if cargo_json_stdout {
         anyhow::ensure!(
-            !remote_result::machine_output() && !job,
-            "RCH_CARGO_JSON_STDOUT conflicts with machine envelopes and arbitrary jobs"
+            !remote_result::machine_output() && !job && !sync_only,
+            "RCH_CARGO_JSON_STDOUT conflicts with machine envelopes, arbitrary jobs, and --sync-only"
         );
         let classified = classify_command(&command);
         anyhow::ensure!(
             cargo_output_contract::CargoOutputCapture::for_command(classified.kind, &command)
                 .is_some_and(|capture| capture.caller_json_supported()),
-            "RCH_CARGO_JSON_STDOUT requires cargo build --bin, cargo test --no-run --test, or cargo bench --no-run --bench with literal named targets and an explicit JSON message format"
+            "RCH_CARGO_JSON_STDOUT requires cargo build --bin/--example, cargo test --no-run --test, or cargo bench --no-run --bench with literal named targets and an explicit JSON message format"
         );
     }
     let exact_worker_requested = exact_worker.is_some();
     // A per-call requirement never mutates inherited environment and cannot
     // be cancelled by local-only project configuration. Unlike the general
     // shared transport guard, it also forbids the authorized no-start fallback.
+    let caller_requires_remote =
+        caller_requires_remote || inline_remote_program(&command).is_some();
     let require_remote = exec_requires_remote()
         || caller_requires_remote
         || clean_overlay
         || source_content_receipt
+        || sync_only
         || cargo_json_stdout
         || exact_worker_requested
+        || result_dest.is_some()
+        || fresh_result_dirs
         || !required_tools.is_empty()
         // Legacy fallback cannot preserve typed cwd/argv/environment. Shared
         // invocations use only the explicit guarded no-start fallback below.
         || shared;
 
-    // Classify the command. In explicit job-admission mode (`rch exec --job`,
-    // bd-bu3fb) the classifier is bypassed entirely and the command is admitted
-    // as a `CompilationKind::Job`: the hook can never produce this kind, so
-    // auto-delegation of non-compilation workloads remains impossible.
+    // Job admission (`rch exec --job`, bd-bu3fb) bypasses the compilation
+    // classifier. The hook can delegate this mode only through an explicitly
+    // enabled, validated jobs.rules match; the default remains compilation-only.
 
     // Declared job result directories (bd-p0yoo) are validated up front so an
     // unsafe path fails before any worker selection or transfer happens.
-    let result_dirs = match validate_job_result_dirs(result_dirs) {
+    let (result_dirs, result_destination) = match (|| -> anyhow::Result<_> {
+        let dirs = validate_job_result_dirs(result_dirs)?;
+        if fresh_result_dirs {
+            anyhow::ensure!(
+                job && !clean_overlay && !source_content_receipt,
+                "--fresh-result-dirs requires an ordinary working-tree --job"
+            );
+            fresh_job_results::validate_directories(&dirs)?;
+            rch_common::admit_preflight::validate_fresh_result_command(&command)
+                .map_err(anyhow::Error::msg)?;
+        }
+        anyhow::ensure!(
+            result_dest.is_none() || (job && !dirs.is_empty()),
+            "--result-dest requires --job and at least one --result-dir"
+        );
+        let destination = result_dest
+            .as_deref()
+            .map(transfer_orchestration::recovery::JobResultDestination::resolve)
+            .transpose()?;
+        if let Some(destination) = destination.as_ref() {
+            destination.verify_separate_from(&std::env::current_dir()?)?;
+            destination.verify_separate_from(&default_job_lease_directory())?;
+            for (index, directory) in dirs.iter().enumerate() {
+                anyhow::ensure!(
+                    dirs[..index].iter().all(|prior| {
+                        !directory.starts_with(prior) && !prior.starts_with(directory)
+                    }),
+                    "mapped result directories must not overlap"
+                );
+            }
+        }
+        Ok((dirs, destination))
+    })() {
         Ok(validated) => validated,
-        Err(e) => {
-            let reporter = HookReporter::new(OutputVisibility::Summary);
-            reporter.summary_critical(&format!("[RCH-E001] {e}"));
-            emit_exec_envelope(&ExecResultEnvelope {
-                api_version: "1.0",
-                command: &command,
-                outcome: "collection_error",
-                location: "local",
-                fallback_reason: None,
-                worker_id: None,
-                remote_exit_code: None,
-                duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                timing: None,
-                result_dirs: None,
-                error_code: Some("RCH-E001"),
-                admission: None,
-            });
-            std::process::exit(2);
+        Err(error) => {
+            exit_invalid_job_results(&command, exec_start.elapsed().as_millis() as u64, &error)
         }
     };
+    if fresh_result_dirs
+        && let Err(error) =
+            fresh_job_results::validate_local_sources(&std::env::current_dir()?, &result_dirs).await
+    {
+        exit_invalid_job_results(&command, exec_start.elapsed().as_millis() as u64, &error);
+    }
     let classification = if job {
         Classification::compilation(
             CompilationKind::Job,
@@ -3824,7 +5403,8 @@ async fn run_exec_inner(
     } else {
         classify_command(&command)
     };
-    let clean_overlay_fmt_check = clean_overlay && is_clean_overlay_cargo_fmt_check(&command_parts);
+    let clean_overlay_fmt_check =
+        is_isolated_source_cargo_fmt_check(clean_overlay, source_content_receipt, &command_parts);
     if !classification.is_compilation && !clean_overlay_fmt_check {
         // This should not normally happen because the hook only rewrites
         // compilations. Preserve the ordinary local behavior, but honor
@@ -3943,8 +5523,11 @@ async fn run_exec_inner(
             caller_requires_remote
                 || clean_overlay
                 || source_content_receipt
+                || sync_only
                 || cargo_json_stdout
                 || exact_worker_requested
+                || result_destination.is_some()
+                || fresh_result_dirs
                 || required_tools_requested
         } else {
             require_remote || role_requires_remote(config.general.role)
@@ -3972,6 +5555,13 @@ async fn run_exec_inner(
     // Build path topology policy from loaded config so that any normalization
     // warnings reference the configured roots rather than compiled-in defaults.
     let topology_policy = config.path_topology.to_policy();
+    let isolated_source = clean_overlay || source_content_receipt || topology_policy.is_off_root();
+    let source_topology = rch_common::SourceTopology::for_worker_namespace(
+        &topology_policy,
+        isolated_source,
+        &config.transfer.remote_base,
+    )
+    .map_err(anyhow::Error::msg)?;
 
     // bd-raobv: transfer cannot mirror a project outside the canonical root.
     // Decide that before a worker slot is reserved, with a reason an operator
@@ -4017,6 +5607,7 @@ async fn run_exec_inner(
             strict_remote_mode: caller_requires_remote
                 || clean_overlay
                 || source_content_receipt
+                || sync_only
                 || cargo_json_stdout
                 || exact_worker_requested
                 || required_tools_requested,
@@ -4090,72 +5681,81 @@ async fn run_exec_inner(
         )
         .await?;
     }
-    let selection_project = selection_project_for_execution(
-        &project,
-        clean_overlay_spec.as_ref(),
-        uuid::Uuid::new_v4(),
-    );
+    if let Some(destination) = result_destination.as_ref() {
+        // Ordinary jobs also transfer enclosing Cargo workspace metadata,
+        // including an explicit package.workspace outside the invocation tree.
+        // Validate with the transfer planner before creating a lease or asking
+        // the daemon to select a worker; cwd alone is not the source boundary.
+        let validation = (|| -> anyhow::Result<()> {
+            let normalized = normalize_project_path_with_policy(
+                project_root.as_deref().unwrap_or_else(|| Path::new(".")),
+                &topology_policy,
+            )?;
+            let primary = normalized.canonical_path().to_path_buf();
+            // This check consumes only local roots, not the remote identity.
+            let plan = dependency_closure::build_sync_closure_plan(
+                std::slice::from_ref(&primary),
+                &primary,
+                "",
+                &topology_policy,
+            );
+            destination.verify_source_roots(plan.iter().map(|entry| entry.local_root.as_path()))
+        })();
+        if let Err(error) = validation {
+            exit_invalid_job_results(&command, exec_start.elapsed().as_millis() as u64, &error);
+        }
+    }
+    let selection_project = if clean_overlay_spec.is_none() && clean_overlay_fmt_check {
+        selection_project_for_source_content_fmt_check(&project, uuid::Uuid::new_v4())
+    } else {
+        selection_project_for_execution(&project, clean_overlay_spec.as_ref(), uuid::Uuid::new_v4())
+    };
     // Issue #63: `--job` bypasses classification (kind = Job), so the request
     // used to carry NO toolchain even for a delegated `cargo clippy` — and the
     // daemon's clippy component gate then fail-closed EVERY worker as
     // `capability_missing:rustup_component:<unknown>:clippy` and the build
     // silently ran locally. Derive the toolchain for Rust-shaped job commands
     // exactly like the classified rail does.
-    let job_needs_rust_toolchain = job
-        && matches!(
-            required_runtime_for_kind(classify_command(&command).kind),
-            RequiredRuntime::Rust
-        );
-    let needs_rust_toolchain = clean_overlay_fmt_check
-        || matches!(
-            required_runtime_for_kind(classification.kind),
-            RequiredRuntime::Rust
-        )
-        || job_needs_rust_toolchain;
+    let required_runtime = if clean_overlay_fmt_check {
+        RequiredRuntime::Rust
+    } else if job {
+        required_runtime_for_job(&command)
+    } else {
+        required_runtime_for_kind(classification.kind)
+    };
     let toolchain_environment = rch_common::execution_storage::toolchain_environment(
         &config.environment,
         &config.execution.storage,
         |key| std::env::var(key).ok(),
     )
     .map_err(anyhow::Error::msg)?;
-    let toolchain = if needs_rust_toolchain {
-        if let Some(version) = config
-            .compilation
-            .native_toolchain
-            .as_deref()
-            .filter(|_| !shared)
-        {
-            anyhow::ensure!(
-                clean_overlay_spec.is_none(),
-                "native toolchain selection does not override clean-overlay toolchain proofs"
-            );
-            let pin = rustup_toolchain_from_command_tokens(&command_parts)
-                .or_else(|| std::env::var("RUSTUP_TOOLCHAIN").ok())
-                .or_else(|| toolchain_environment.get("RUSTUP_TOOLCHAIN").cloned());
-            Some(crate::toolchain::configured_native_toolchain(
-                project_root
-                    .as_deref()
-                    .context("native toolchain requires project cwd")?,
-                version,
-                pin.as_deref(),
-            )?)
-        } else if let (Some(root), Some(spec)) =
-            (project_root.as_deref(), clean_overlay_spec.as_ref())
-        {
-            detect_clean_overlay_toolchain(root, spec).await?
-        } else if let Some(name) = rustup_toolchain_from_command_tokens(&command_parts) {
-            // An explicit `RUSTUP_TOOLCHAIN=…` / `cargo +…` in the delegated
-            // command outranks the ambient project toolchain (rustup's own
-            // precedence), so preflight and the component gate must check the
-            // toolchain the remote cargo will actually use (issue #63).
-            parse_channel_string(&name).ok()
-        } else {
+    let toolchain = if required_runtime.needs_rust_toolchain()
+        && !shared
+        && let Some(version) = config.compilation.native_toolchain.as_deref()
+    {
+        anyhow::ensure!(
+            clean_overlay_spec.is_none(),
+            "native toolchain selection does not override clean-overlay toolchain proofs"
+        );
+        let pin = rch_common::rustup_toolchain_from_command(&command)
+            .map_err(|_| anyhow::anyhow!("cannot resolve explicit native toolchain command"))?
+            .or_else(|| std::env::var("RUSTUP_TOOLCHAIN").ok())
+            .or_else(|| toolchain_environment.get("RUSTUP_TOOLCHAIN").cloned());
+        Some(crate::toolchain::configured_native_toolchain(
             project_root
-                .as_ref()
-                .and_then(|root| detect_toolchain(root).ok())
-        }
+                .as_deref()
+                .context("native toolchain requires project cwd")?,
+            version,
+            pin.as_deref(),
+        )?)
     } else {
-        None
+        resolve_command_toolchain(
+            &command,
+            required_runtime,
+            project_root.as_deref(),
+            clean_overlay_spec.as_ref(),
+        )
+        .await?
     };
     let forwarded_cargo_target_dir = resolve_forwarded_cargo_target_dir(
         classification.kind,
@@ -4166,20 +5766,22 @@ async fn run_exec_inner(
     let remote_command = if shared {
         command.clone()
     } else {
-        rewrite_cargo_target_dir_command_for_remote(
+        let rewritten = rewrite_cargo_target_dir_command_for_remote(
             &command,
             Some(&command_parts),
             forwarded_cargo_target_dir.as_ref(),
             &reporter,
+        );
+        bind_cargo_profile_command(
+            &rewritten,
+            &config.environment,
+            &layer0_env,
+            std::env::vars_os().filter_map(|(key, value)| {
+                Some((key.into_string().ok()?, value.into_string().ok()?))
+            }),
         )
     };
 
-    // Determine required runtime
-    let required_runtime = if clean_overlay_fmt_check {
-        RequiredRuntime::Rust
-    } else {
-        required_runtime_for_kind(classification.kind)
-    };
     let command_priority = command_priority_from_env(&reporter);
     let wait_for_worker = queue_when_busy_enabled();
     // A CLI pin is a singleton admission constraint, never the environment /
@@ -4206,12 +5808,12 @@ async fn run_exec_inner(
 
     // A daemon restart closes admission for its drain window. Wait for it
     // (bounded) instead of failing every build that arrives meanwhile.
-    if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await
+    if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await?
         == RestartAdmissionWait::StillClosed
     {
-        durable_lease.heartbeat("restart_admission_blocked")?;
+        durable_lease.confirm_failed_before_admission()?;
         return Err(anyhow::anyhow!(
-            "remote build admission is paused while daemon restart remediation is active"
+            "remote build admission could not be verified open before the wait expired; inspect `rch daemon admission status --json` for maintenance ownership, recovery deadline, or durable ownership failure"
         ));
     }
 
@@ -4233,6 +5835,8 @@ async fn run_exec_inner(
         classification.kind == Some(CompilationKind::Job),
         &required_tools,
         Some(&toolchain_environment),
+        Some(&source_topology),
+        isolated_source,
     )
     .await
     {
@@ -4275,12 +5879,12 @@ async fn run_exec_inner(
                 // The original endpoint's restart gate says nothing about
                 // a daemon discovered in another runtime-directory context.
                 if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter)
-                    .await
+                    .await?
                     == RestartAdmissionWait::StillClosed
                 {
-                    durable_lease.heartbeat("restart_admission_blocked")?;
+                    durable_lease.confirm_failed_before_admission()?;
                     anyhow::bail!(
-                        "remote build admission is paused while daemon restart remediation is active"
+                        "remote build admission could not be verified open before the wait expired; inspect `rch daemon admission status --json` for maintenance ownership, recovery deadline, or durable ownership failure"
                     );
                 }
                 match query_daemon(
@@ -4300,6 +5904,8 @@ async fn run_exec_inner(
                     classification.kind == Some(CompilationKind::Job),
                     &required_tools,
                     Some(&toolchain_environment),
+                    Some(&source_topology),
+                    isolated_source,
                 )
                 .await
                 {
@@ -4312,6 +5918,14 @@ async fn run_exec_inner(
             } else {
                 None
             };
+
+            if retry.is_none() {
+                // Every selection failure passed the unconfirmed-outcome gate
+                // above, so no admission request was dispatched. Retire
+                // this wrapper before the terminal policy can run locally or
+                // exit: process::exit does not run lease cleanup.
+                durable_lease.confirm_failed_before_admission()?;
+            }
 
             match decide_recovery_action(retry.is_some(), strict_remote) {
                 // Daemon came back after autostart + retry — proceed remotely.
@@ -4371,17 +5985,21 @@ async fn run_exec_inner(
     // A source-content receipt is bound to one selected worker and one remote
     // root set. Retrying on another worker would emit multiple competing proof
     // envelopes for one invocation, so proof mode is deliberately single-shot.
-    let max_attempts = if source_content_receipt {
-        1
-    } else {
-        max_remote_attempts()
+    let mut retry_budget = RemoteRetryBudget {
+        attempt: 1,
+        max_attempts: if source_content_receipt {
+            1
+        } else {
+            max_remote_attempts()
+        },
+        source_content_receipt,
     };
     let mut tried_workers: Vec<WorkerId> = Vec::new();
+    let mut cold_disk_retried = false;
     // The worker set requested for the CURRENT `response`. Attempt 1 uses the
     // operator's env pin (`RCH_WORKER(S)`); each retry pins the chosen bigger
     // worker so the daemon reserves exactly it.
     let mut current_query_preferred = preferred_workers.clone();
-    let mut attempt: u32 = 1;
     let mut response = response;
 
     // bd-5pmwm: the barrier can close after the pre-check, or while this build
@@ -4392,7 +6010,7 @@ async fn run_exec_inner(
         if !is_restart_barrier_refusal(&response) {
             break;
         }
-        if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await
+        if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await?
             == RestartAdmissionWait::StillClosed
         {
             break;
@@ -4414,11 +6032,17 @@ async fn run_exec_inner(
             classification.kind == Some(CompilationKind::Job),
             &required_tools,
             Some(&toolchain_environment),
+            Some(&source_topology),
+            isolated_source,
         )
         .await
         {
             Ok(response) => response,
-            Err(error) => return Err(selection_error_for_recovery(error, &durable_lease)?),
+            Err(error) => {
+                let error = selection_error_for_recovery(error, &durable_lease)?;
+                durable_lease.confirm_failed_before_admission()?;
+                return Err(error);
+            }
         };
     }
 
@@ -4444,6 +6068,36 @@ async fn run_exec_inner(
             std::process::exit(130);
         }
         let Some(worker) = response.worker.clone() else {
+            if let Some(summary) = source_topology_selection_refusal(&response) {
+                durable_lease.confirm_failed_before_admission()?;
+                reporter.summary_critical(&summary);
+                emit_exec_envelope(&ExecResultEnvelope {
+                    api_version: "1.0",
+                    command: &remote_command,
+                    outcome: "refused",
+                    location: "remote",
+                    fallback_reason: Some("source_topology_incompatible"),
+                    worker_id: None,
+                    remote_exit_code: None,
+                    duration_ms: None,
+                    timing: None,
+                    result_dirs: None,
+                    error_code: Some("RCH_SOURCE_TOPOLOGY_INCOMPATIBLE"),
+                    admission: None,
+                });
+                std::process::exit(EXIT_BUILD_ERROR);
+            }
+            if let Some(hold) = response.diagnostics.as_ref().and_then(|diagnostics| {
+                diagnostics.workers.iter().find(|worker| {
+                    worker
+                        .reason_codes
+                        .iter()
+                        .any(|code| code == "project.source_fenced")
+                })
+            }) {
+                reporter
+                    .summary_critical(&format!("[RCH] {}: {}", hold.worker_id, hold.final_reason));
+            }
             let requested_refusal = requested_worker_refusal(&preferred_workers, &response);
             // A pin that could not be honored is the exact failure the allow-set fix
             // exists for; record a durable incident row so postmortems have a trace
@@ -4472,9 +6126,7 @@ async fn run_exec_inner(
             if job && !require_remote {
                 reason = format!("job admission exhausted: {reason}");
             }
-            if let Err(error) = durable_lease.confirm_failed_before_admission() {
-                debug!("Durable lease left open after selection refusal: {error:#}");
-            }
+            durable_lease.confirm_failed_before_admission()?;
             exit_with_gated_local_fallback(
                 &command,
                 &reporter,
@@ -4601,8 +6253,11 @@ async fn run_exec_inner(
             worker.host,
             worker.slots_available,
             worker.speed_score,
-            if attempt > 1 {
-                format!(" [remote retry {attempt}/{max_attempts}]")
+            if retry_budget.attempt > 1 {
+                format!(
+                    " [remote retry {}/{}]",
+                    retry_budget.attempt, retry_budget.max_attempts
+                )
             } else {
                 String::new()
             }
@@ -4632,7 +6287,10 @@ async fn run_exec_inner(
             &topology_policy,
             clean_overlay_spec.as_ref(),
             source_content_receipt,
+            sync_only,
             &result_dirs,
+            result_destination.as_ref(),
+            fresh_result_dirs,
             &layer0_env,
             config.remediation.pooled_target.reaper_pooled_idle_hours,
             config.remediation.pooled_target.store_base.as_deref(),
@@ -4652,27 +6310,71 @@ async fn run_exec_inner(
                 error
             );
         }
-        // An unconfirmed execution still owns its reservation. A generic
-        // failure release would fabricate completion and permit another job.
-        let retain_unconfirmed_ownership = result
+        // Execution uncertainty and pending local retirement both retain this
+        // reservation. Generic failure release must not authorize replay of a
+        // completed command whose original cleanup receipt is still needed.
+        let retain_recovery_ownership = result
             .as_ref()
             .err()
-            .is_some_and(is_remote_execution_unconfirmed);
+            .is_some_and(requires_recovery_before_release);
         let release_exit_code = result
             .as_ref()
             .map(|ok| ok.exit_code)
-            .unwrap_or(EXIT_BUILD_ERROR);
-        let release_timing = result.as_ref().ok().map(|ok| {
-            let mut timing = ok.timing.clone();
-            timing.total = Some(remote_elapsed);
-            timing
-        });
+            .unwrap_or_else(remote_failure_exit_code);
+        let release_timing = result
+            .as_ref()
+            .ok()
+            .filter(|ok| ok.source_sync.is_none())
+            .map(|ok| {
+                let mut timing = ok.timing.clone();
+                timing.total = Some(remote_elapsed);
+                timing
+            });
         // A worker-caused failure must not warm that worker's cache for the
         // project (review of GH #81), or the next build is routed back to it.
         let release_faults = remote_release_faults(&result, &worker.id);
-        let release_acknowledged = if retain_unconfirmed_ownership {
+        // Report while this build still authenticates the worker association.
+        // A proven, gated setup refusal can then release normally; its worker
+        // remains ineligible until an actual lifecycle probe succeeds.
+        // Windows has native Job Object ownership and no POSIX recovery probe.
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(is_remote_process_observation_failure)
+            && !worker
+                .declared_os
+                .as_deref()
+                .is_some_and(|os| os.eq_ignore_ascii_case("windows"))
+            && let Err(error) = daemon_ipc::report_process_observation_failure(
+                &config.general.socket_path,
+                &worker.id,
+                remote_build_id,
+                Some(&wrapper_id),
+            )
+            .await
+        {
+            warn!(worker = %worker.id, %error, "Could not persist process-observation bypass");
+        }
+        // Authenticate automatic SIGILL health reports before release retires
+        // this admitted owner. Recovery is a temporary health obligation;
+        // administrative disable and the workload's release proof stay separate.
+        let needs_runtime_recovery = result.as_ref().is_ok_and(|result| {
+            remote_result_requires_runtime_recovery(result, classification.kind)
+        });
+        if needs_runtime_recovery
+            && let Err(error) = daemon_ipc::report_runtime_execution_failure(
+                &config.general.socket_path,
+                &worker.id,
+                remote_build_id,
+                Some(&wrapper_id),
+            )
+            .await
+        {
+            warn!(worker = %worker.id, %error, "Could not persist SIGILL runtime bypass");
+        }
+        let release_acknowledged = if retain_recovery_ownership {
             warn!(
-                "Remote completion unconfirmed; retaining build {} ownership",
+                "Invocation requires recovery before release; retaining build {} ownership",
                 remote_build_id
             );
             false
@@ -4703,8 +6405,14 @@ async fn run_exec_inner(
             // acknowledgement is lost. Recovery then knows the command outcome
             // without pretending its reservation/ownership was retired.
             durable_lease.record_exit(result.exit_code)?;
+        } else if let Err(error) = result.as_ref()
+            && !retain_recovery_ownership
+            && (error.is::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
+                || error.is::<crate::transfer::RemoteBuildCpuBudgetExceeded>())
+        {
+            durable_lease.record_exit(release_exit_code)?;
         }
-        if !retain_unconfirmed_ownership && !release_acknowledged {
+        if !retain_recovery_ownership && !release_acknowledged {
             if let Err(persist_error) = durable_lease.heartbeat("release_unconfirmed") {
                 return Err(release_unconfirmed_error(&worker.id, remote_build_id).context(
                     format!("could not persist release uncertainty in the durable lease: {persist_error}"),
@@ -4713,11 +6421,156 @@ async fn run_exec_inner(
             return Err(release_unconfirmed_error(&worker.id, remote_build_id));
         }
 
+        if !retain_recovery_ownership
+            && let Err(error) = result.as_ref()
+            && let Some(failure) = error.downcast_ref::<SourceNamespacePreflightFailure>()
+        {
+            let completion = confirm_source_namespace_preflight_release(
+                &durable_lease,
+                failure,
+                release_acknowledged,
+                &config.general.socket_path,
+            )
+            .await?;
+            if completion == SourceNamespacePreflightCompletion::Cancelled {
+                reporter.summary("[RCH] cancelled during source namespace initialization");
+                emit_exec_envelope(&ExecResultEnvelope {
+                    api_version: "1.0",
+                    command: &remote_command,
+                    outcome: "completed",
+                    location: "remote",
+                    fallback_reason: None,
+                    worker_id: Some(worker.id.as_str()),
+                    remote_exit_code: Some(130),
+                    duration_ms: Some(exec_start.elapsed().as_millis() as u64),
+                    timing: exec_timing.as_ref(),
+                    result_dirs: exec_dir_stats.as_deref(),
+                    error_code: None,
+                    admission: durable_lease.machine_admission_reference(
+                        &wrapper_id,
+                        remote_build_id,
+                        &worker.id,
+                    )?,
+                });
+                std::process::exit(130);
+            }
+        }
+
+        // Pool state is verified by the supervisor before starting the command.
+        // If it changed since learning, obtain a NEW, fully funded reservation;
+        // never increase the worker's allowance behind durable admission's back.
+        if let Err(error) = result.as_ref()
+            && (!source_content_receipt
+                || error.is::<transfer_orchestration::ColdDiskPreparationRequired>())
+            && let Some(cold_gib) =
+                cold_disk_retry_gib(error, &worker, release_acknowledged, cold_disk_retried)
+        {
+            cold_disk_retried = true;
+            durable_lease.ensure_released_for_retry()?;
+            reporter.verbose(&format!(
+                "[RCH] target pool changed on {}; requesting a cold disk reservation",
+                worker.id
+            ));
+            // Completion fences the old capacity sample even for a prelaunch
+            // refusal. Use the existing daemon probe path; an unsuccessful
+            // refresh cannot waive the selector's strict freshness check.
+            if let Err(error) = crate::commands::send_daemon_command_to_socket(
+                Path::new(&config.general.socket_path),
+                "GET /workers/capabilities?refresh=true\n",
+            )
+            .await
+            {
+                warn!(%error, "Could not refresh capacity before cold disk admission");
+            }
+            let preferred = vec![worker.id.clone()];
+            if let Some(next_response) =
+                dispatch_retry_selection(&durable_lease, release_acknowledged, async || {
+                    daemon_ipc::query_daemon_cold(
+                        &config.general.socket_path,
+                        &selection_project,
+                        estimated_cores,
+                        cold_gib.max(config.compilation.disk_headroom_gib),
+                        &remote_command,
+                        toolchain.as_ref(),
+                        required_runtime,
+                        command_priority,
+                        0,
+                        Some(std::process::id()),
+                        Some(&wrapper_id),
+                        wait_for_worker,
+                        &preferred,
+                        classification.kind == Some(CompilationKind::Job),
+                        &required_tools,
+                        Some(&toolchain_environment),
+                        Some(&source_topology),
+                        isolated_source,
+                    )
+                    .await
+                })
+                .await?
+                && (next_response.worker.is_some()
+                    || selection_cancelled_before_start(&next_response))
+            {
+                current_query_preferred = preferred;
+                response = next_response;
+                continue;
+            }
+        }
+
         // Classify the outcome. Terminal cases (success, real build/test failure,
         // preflight/transfer-skip decisions, SSH-timeout fail-closed) exit here;
         // worker-fault cases yield a `RetryableRemoteFault` handled below.
         let fault: RetryableRemoteFault = match result {
             Ok(result) => {
+                if let Some(source_sync) = result.source_sync.as_ref() {
+                    anyhow::ensure!(
+                        sync_only && result.exit_code == 0,
+                        "unexpected source-only completion for this invocation"
+                    );
+                    durable_lease.acknowledge_terminal().context(
+                        "source upload completed but durable terminal acknowledgment failed",
+                    )?;
+                    reporter.summary_critical(&format!(
+                        "[RCH] synchronized {} source root(s) on {} ({}); command was not executed",
+                        source_sync.roots.len(),
+                        worker.id,
+                        format_duration_ms(remote_elapsed)
+                    ));
+                    for root in &source_sync.roots {
+                        reporter.summary_critical(&format!(
+                            "[RCH] {} -> {} ({})",
+                            root.local_root.display(),
+                            root.remote_root,
+                            root.mode
+                        ));
+                    }
+                    emit_source_sync_envelope(
+                        &ExecResultEnvelope {
+                            api_version: "1.0",
+                            command: &remote_command,
+                            outcome: "synced",
+                            location: "remote",
+                            fallback_reason: None,
+                            worker_id: Some(worker.id.as_str()),
+                            remote_exit_code: None,
+                            duration_ms: Some(exec_start.elapsed().as_millis() as u64),
+                            timing: Some(&result.timing),
+                            result_dirs: None,
+                            error_code: None,
+                            admission: durable_lease.machine_admission_reference(
+                                &wrapper_id,
+                                remote_build_id,
+                                &worker.id,
+                            )?,
+                        },
+                        source_sync,
+                    );
+                    std::process::exit(0);
+                }
+                anyhow::ensure!(
+                    !sync_only,
+                    "source-only invocation returned without a completed source upload report"
+                );
                 // RABS B002: completed exec-path invocations join the
                 // corpus too (off the latency path; fail-open inside).
                 {
@@ -4825,15 +6678,12 @@ async fn run_exec_inner(
                         )?,
                     });
                     std::process::exit(0);
-                // bd-bu3fb: a job's completed remote command is terminal truth.
-                // The toolchain and worker-system-dependency heuristics
-                // reinterpret the command's own stderr as a WORKER fault and
-                // re-execute the workload (remotely, then possibly locally via
-                // GatedLocalFallback). A non-compilation job must surface its
-                // remote exit status verbatim instead — so both heuristics are
-                // skipped for jobs and control falls through to the signal /
-                // genuine-failure arms below (which never rerun the command
-                // locally).
+                // A completed job's exit status is terminal truth. Build-specific
+                // toolchain, dependency and signal heuristics must neither rerun
+                // an arbitrary workload nor quarantine its worker from that
+                // workload's diagnostic text. Jobs retain the deadline outcome
+                // before ordinary failure reporting and otherwise finish below
+                // with their exact exit status and already-collected outputs.
                 } else if result.deadline_triggered {
                     reporter.summary(&format!(
                         "[RCH] remote {} exceeded its configured deadline (exit {}); not retrying",
@@ -4938,83 +6788,63 @@ async fn run_exec_inner(
                             ),
                         },
                     }
-                } else if let Some(signal) = is_signal_killed(result.exit_code)
-                    && is_cpu_capability_signal(signal)
+                } else if !job
+                    && let Some(signal) = is_signal_killed(result.exit_code)
+                    && is_runtime_fault_signal(signal)
                 {
-                    // SIGILL = worker CPU-capability fault (bd-68hon), NOT
-                    // resource exhaustion: the worker's CPU cannot execute
-                    // the build's codegen (e.g. AVX2 on a pre-x86-64-v3
-                    // box). The build is fine; the WORKER is incompatible.
-                    // Quarantine it at the daemon so the first SIGILL
-                    // auto-routes every later build around it, then retry
-                    // this build on any other worker.
+                    // The pre-release report requests temporary bypass with
+                    // fresh runtime recovery. The signal alone does not say
+                    // whether the worker, toolchain or workload is at fault.
                     warn!(
-                        "Remote build killed by SIGILL (exit {}) on {} — worker CPU cannot execute build (likely missing ISA, e.g. AVX2); quarantining worker and retrying elsewhere",
+                        "Remote build killed by SIGILL (exit {}) on {}; cause unverified, runtime bypass requested; retrying elsewhere",
                         result.exit_code, worker.id
                     );
-                    if let Err(e) = disable_worker_for_fault(
-                        &config.general.socket_path,
-                        &worker.id,
-                        "cpu-capability-fault (SIGILL) — likely missing ISA (e.g. AVX2)",
-                    )
-                    .await
-                    {
-                        warn!("Failed to quarantine SIGILL worker {}: {}", worker.id, e);
-                    }
                     RetryableRemoteFault {
                         log_reason: format!(
-                            "worker CPU cannot execute build (SIGILL, exit {}) — quarantined",
+                            "SIGILL observed (exit {}); runtime cause unverified",
                             result.exit_code
                         ),
                         failed_worker: worker.id.clone(),
                         on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
                             code: result.exit_code,
+                            error_code: None,
                             summary: format!(
-                                "[RCH] remote {} killed (SIGILL — CPU capability)",
+                                "[RCH] remote {} killed (SIGILL; cause unverified)",
                                 worker.id
                             ),
                         },
                     }
-                } else if let Some(signal) =
-                    wrapped_cpu_capability_signal(result.exit_code, &result.stderr)
+                } else if !job
+                    && let Some(signal) =
+                        wrapped_runtime_fault_signal(result.exit_code, &result.stderr)
                 {
-                    // bd-68hon (wrapped shape): a build-script/proc-macro
-                    // SIGILL is reported by cargo as exit 101 with the signal
-                    // named only in its diagnostics — the exit-code arm above
-                    // never sees it. Same fault, same handling: quarantine
-                    // the worker, retry this build on any other worker.
+                    // Cargo wraps a child's SIGILL as exit 101. Its typed
+                    // health report was sent while this build still owned the
+                    // endpoint; preserve the existing bounded retry behavior.
                     warn!(
-                        "Remote build's build-script/proc-macro killed by {} on {} (cargo exit {}) — worker CPU cannot execute build (likely missing ISA, e.g. AVX2); quarantining worker and retrying elsewhere",
+                        "Remote build child killed by {} on {} (cargo exit {}); cause unverified, runtime bypass requested; retrying elsewhere",
                         signal_name(signal),
                         worker.id,
                         result.exit_code
                     );
-                    if let Err(e) = disable_worker_for_fault(
-                        &config.general.socket_path,
-                        &worker.id,
-                        "cpu-capability-fault (build-script SIGILL) — likely missing ISA (e.g. AVX2)",
-                    )
-                    .await
-                    {
-                        warn!("Failed to quarantine SIGILL worker {}: {}", worker.id, e);
-                    }
                     RetryableRemoteFault {
                         log_reason: format!(
-                            "worker CPU cannot execute build ({} in build script, cargo exit {}) — quarantined",
+                            "{} observed in Cargo child (exit {}); runtime cause unverified",
                             signal_name(signal),
                             result.exit_code
                         ),
                         failed_worker: worker.id.clone(),
                         on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
                             code: result.exit_code,
+                            error_code: None,
                             summary: format!(
-                                "[RCH] remote {} build script killed ({} — CPU capability)",
+                                "[RCH] remote {} build child killed ({}; cause unverified)",
                                 worker.id,
                                 signal_name(signal)
                             ),
                         },
                     }
-                } else if let Some(signal) = is_signal_killed(result.exit_code) {
+                } else if !job && let Some(signal) = is_signal_killed(result.exit_code) {
                     // The exit code cannot distinguish OOM from an external
                     // kill or SSH/session cleanup. Preserve the retry policy.
                     warn!(
@@ -5032,6 +6862,7 @@ async fn run_exec_inner(
                         failed_worker: worker.id.clone(),
                         on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
                             code: result.exit_code,
+                            error_code: None,
                             summary: format!(
                                 "[RCH] remote {} killed ({}) — cause unconfirmed; inspect worker OOM and SSH/session logs",
                                 worker.id,
@@ -5076,7 +6907,7 @@ async fn run_exec_inner(
             }
             Err(e) => {
                 if shared {
-                    if release_acknowledged && !retain_unconfirmed_ownership {
+                    if release_acknowledged && !retain_recovery_ownership {
                         durable_lease.record_exit(EXIT_BUILD_ERROR)?;
                         durable_lease.acknowledge_terminal()?;
                     }
@@ -5106,6 +6937,45 @@ async fn run_exec_inner(
                 }
                 if classify_remote_pipeline_failure(&e)
                     == RemotePipelineFailurePolicy::AllowLocalFallback
+                    && (e.is::<DependencyPreflightFailure>()
+                        || matches!(
+                            e.downcast_ref::<TransferError>(),
+                            Some(TransferError::TransferSkipped { .. })
+                        ))
+                {
+                    let completion = confirm_pre_execution_release(
+                        &durable_lease,
+                        release_acknowledged,
+                        &config.general.socket_path,
+                    )
+                    .await
+                    .with_context(|| format!("pre-execution refusal: {e:#}"))?;
+                    if completion == SourceNamespacePreflightCompletion::Cancelled {
+                        reporter.summary("[RCH] cancelled before remote execution");
+                        emit_exec_envelope(&ExecResultEnvelope {
+                            api_version: "1.0",
+                            command: &remote_command,
+                            outcome: "completed",
+                            location: "remote",
+                            fallback_reason: None,
+                            worker_id: Some(worker.id.as_str()),
+                            remote_exit_code: Some(130),
+                            duration_ms: Some(exec_start.elapsed().as_millis() as u64),
+                            timing: exec_timing.as_ref(),
+                            result_dirs: exec_dir_stats.as_deref(),
+                            error_code: None,
+                            admission: durable_lease.machine_admission_reference(
+                                &wrapper_id,
+                                remote_build_id,
+                                &worker.id,
+                            )?,
+                        });
+                        std::process::exit(130);
+                    }
+                }
+
+                if classify_remote_pipeline_failure(&e)
+                    == RemotePipelineFailurePolicy::AllowLocalFallback
                     && let Some(preflight_err) = e.downcast_ref::<DependencyPreflightFailure>()
                 {
                     // Project-specific: retrying a different worker cannot help.
@@ -5127,18 +6997,6 @@ async fn run_exec_inner(
                     ));
                     let fallback_reason =
                         format!("dependency preflight failed: {evidence_summary}");
-                    if release_acknowledged
-                        && let Err(error) = durable_lease
-                            // This typed planner refusal precedes execution and
-                            // uses the same failure outcome sent with release.
-                            .record_exit(EXIT_BUILD_ERROR)
-                            .and_then(|_| durable_lease.acknowledge_terminal())
-                    {
-                        warn!(
-                            "Failed to persist acknowledged durable lease terminal state: {}",
-                            error
-                        );
-                    }
                     exit_with_gated_local_fallback(
                         &command,
                         &reporter,
@@ -5155,13 +7013,6 @@ async fn run_exec_inner(
                     && let Some(skip_err) = e.downcast_ref::<TransferError>()
                     && let TransferError::TransferSkipped { reason } = skip_err
                 {
-                    if release_acknowledged && let Err(error) = durable_lease.acknowledge_terminal()
-                    {
-                        warn!(
-                            "Failed to persist acknowledged durable lease terminal state: {}",
-                            error
-                        );
-                    }
                     exit_with_gated_local_fallback(
                         &command,
                         &reporter,
@@ -5192,6 +7043,8 @@ async fn run_exec_inner(
                     // Fail-closed refusal: the line explaining the non-zero exit must
                     // reach the agent even at stock visibility (rch#31).
                     reporter.summary_critical(&remote_pipeline_failure_summary(&worker.id, &e));
+                    let disk_failure = !is_remote_execution_unconfirmed(&e)
+                        && e.is::<crate::transfer::RemoteBuildDiskBudgetExceeded>();
                     if release_acknowledged && let Err(error) = durable_lease.acknowledge_terminal()
                     {
                         warn!(
@@ -5202,22 +7055,26 @@ async fn run_exec_inner(
                     emit_exec_envelope(&ExecResultEnvelope {
                         api_version: "1.0",
                         command: &remote_command,
-                        outcome: "transport_error",
+                        outcome: if disk_failure {
+                            "disk_budget_exceeded"
+                        } else {
+                            "transport_error"
+                        },
                         location: "remote",
                         fallback_reason: Some("fail_closed_no_local_fallback"),
                         worker_id: Some(worker.id.as_str()),
                         timing: exec_timing.as_ref(),
                         result_dirs: exec_dir_stats.as_deref(),
-                        remote_exit_code: None,
+                        remote_exit_code: disk_failure.then_some(release_exit_code),
                         duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                        error_code: None,
+                        error_code: disk_failure.then_some("RCH-E330"),
                         admission: durable_lease.machine_admission_reference(
                             &wrapper_id,
                             remote_build_id,
                             &worker.id,
                         )?,
                     });
-                    std::process::exit(EXIT_BUILD_ERROR);
+                    std::process::exit(remote_failure_exit_code(&e));
                 }
 
                 // Issue #59: a silence-detected source-sync stall is a typed
@@ -5228,7 +7085,45 @@ async fn run_exec_inner(
                 // (tried_workers), mirroring the E104 failover semantics
                 // instead of dying inside the sync leg or falling straight to
                 // local.
-                if let Some(stall) = crate::transfer::find_source_sync_stall(&e) {
+                if let Some(failure) = source_topology_preflight_failure(&e, &worker.id) {
+                    let summary = format!("[RCH] {failure}");
+                    reporter.summary_critical(&summary);
+                    RetryableRemoteFault {
+                        log_reason: "source topology incompatible".to_string(),
+                        failed_worker: worker.id.clone(),
+                        on_exhaust: RemoteFaultExhaustAction::RefuseSourceTopology { summary },
+                    }
+                } else if let Some(failure) =
+                    e.downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+                {
+                    // Exact prelaunch refusal was checked against completion
+                    // and source ownership. The shared retry path below also
+                    // requires acknowledged daemon release, excludes this
+                    // worker, and consumes the ordinary bounded retry budget.
+                    RetryableRemoteFault {
+                        log_reason: format!("worker CPU admission refused: {}", failure.reason),
+                        failed_worker: worker.id.clone(),
+                        on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
+                            code: release_exit_code,
+                            summary: remote_pipeline_failure_summary(&worker.id, &e),
+                            error_code: None,
+                        },
+                    }
+                } else if let Some(failure) =
+                    e.downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
+                {
+                    // Only a confirmed pre-start refusal reaches this branch.
+                    // It may relocate; exhausting workers surfaces E330.
+                    RetryableRemoteFault {
+                        log_reason: format!("disk admission refused: {}", failure.reason),
+                        failed_worker: worker.id.clone(),
+                        on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
+                            code: release_exit_code,
+                            summary: remote_pipeline_failure_summary(&worker.id, &e),
+                            error_code: Some("RCH-E330"),
+                        },
+                    }
+                } else if let Some(stall) = crate::transfer::find_source_sync_stall(&e) {
                     warn!(
                         "Source sync stalled on {} (phase {}, no output for {}s); failing over to another worker",
                         worker.id,
@@ -5283,48 +7178,124 @@ async fn run_exec_inner(
             .ensure_released_for_retry()
             .context(crate::transfer::RemoteExecutionUnconfirmed)?;
         // Worker-fault failure: try a bigger/different worker before going terminal.
-        if attempt < max_attempts
-            && let Some((next_response, next_worker)) = try_retry_on_bigger_worker(
-                &config.general.socket_path,
-                &selection_project,
-                estimated_cores,
-                config.compilation.disk_headroom_gib,
-                &remote_command,
-                toolchain.as_ref(),
-                required_runtime,
-                command_priority,
-                &tried_workers,
-                &preferred_workers,
-                classification.kind == Some(CompilationKind::Job),
-                &required_tools,
-                &toolchain_environment,
-                &durable_lease,
-                release_acknowledged,
-                &reporter,
-            )
-            .await?
-        {
-            attempt += 1;
-            warn!(
-                "Remote build {} on {}; retrying on higher-capacity worker {} (attempt {}/{})",
-                fault.log_reason, fault.failed_worker, next_worker, attempt, max_attempts
-            );
-            reporter.summary(&format!(
-                "[RCH] retry on bigger worker {} (attempt {}/{}) after {} on {}",
-                next_worker, attempt, max_attempts, fault.log_reason, fault.failed_worker
-            ));
-            current_query_preferred = vec![next_worker];
-            response = next_response;
-            continue;
+        let retry_selection = try_retry_on_bigger_worker(
+            &mut retry_budget,
+            &fault,
+            &config.general.socket_path,
+            &selection_project,
+            estimated_cores,
+            config.compilation.disk_headroom_gib,
+            &remote_command,
+            toolchain.as_ref(),
+            required_runtime,
+            command_priority,
+            &tried_workers,
+            &preferred_workers,
+            classification.kind == Some(CompilationKind::Job),
+            &required_tools,
+            &toolchain_environment,
+            &source_topology,
+            isolated_source,
+            &durable_lease,
+            release_acknowledged,
+            &reporter,
+        )
+        .await?;
+        match retry_selection {
+            RetryWorkerSelection::Selected {
+                response: next_response,
+                worker_id: next_worker,
+            } => {
+                warn!(
+                    "Remote build {} on {}; retrying on higher-capacity worker {} (attempt {}/{})",
+                    fault.log_reason,
+                    fault.failed_worker,
+                    next_worker,
+                    retry_budget.attempt,
+                    retry_budget.max_attempts
+                );
+                reporter.summary(&format!(
+                    "[RCH] retry on bigger worker {} (attempt {}/{}) after {} on {}",
+                    next_worker,
+                    retry_budget.attempt,
+                    retry_budget.max_attempts,
+                    fault.log_reason,
+                    fault.failed_worker
+                ));
+                current_query_preferred = vec![next_worker];
+                response = *next_response;
+                continue;
+            }
+            RetryWorkerSelection::TemporarilyUnavailable { worker_ids }
+                if matches!(
+                    &fault.on_exhaust,
+                    RemoteFaultExhaustAction::RefuseSourceTopology { .. }
+                ) =>
+            {
+                durable_lease.acknowledge_terminal()?;
+                let workers = worker_ids
+                    .iter()
+                    .map(WorkerId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                reporter.summary_critical(&format!(
+                    "[RCH] incompatible worker {} remains excluded for this mapping; \
+                     other workers are temporarily busy ({workers}); remote admission is retryable",
+                    fault.failed_worker
+                ));
+                emit_exec_envelope(&ExecResultEnvelope {
+                    api_version: "1.0",
+                    command: &remote_command,
+                    outcome: "refused",
+                    location: "remote",
+                    fallback_reason: Some("compatible_workers_busy"),
+                    worker_id: None,
+                    remote_exit_code: None,
+                    duration_ms: Some(exec_start.elapsed().as_millis() as u64),
+                    timing: exec_timing.as_ref(),
+                    result_dirs: exec_dir_stats.as_deref(),
+                    error_code: None,
+                    admission: None,
+                });
+                std::process::exit(EXIT_REMOTE_REQUIRED_REFUSED);
+            }
+            RetryWorkerSelection::TemporarilyUnavailable { .. }
+            | RetryWorkerSelection::Exhausted => {}
         }
 
         // Retries exhausted (or no bigger worker available): terminal action.
         match fault.on_exhaust {
-            RemoteFaultExhaustAction::ExitWithCode { code, summary } => {
+            RemoteFaultExhaustAction::RefuseSourceTopology { summary } => {
+                reporter.summary_critical(&summary);
+                durable_lease.acknowledge_terminal()?;
+                emit_exec_envelope(&ExecResultEnvelope {
+                    api_version: "1.0",
+                    command: &remote_command,
+                    outcome: "refused",
+                    location: "remote",
+                    fallback_reason: Some("source_topology_incompatible"),
+                    worker_id: Some(fault.failed_worker.as_str()),
+                    remote_exit_code: None,
+                    duration_ms: Some(exec_start.elapsed().as_millis() as u64),
+                    timing: exec_timing.as_ref(),
+                    result_dirs: exec_dir_stats.as_deref(),
+                    error_code: Some("RCH_SOURCE_TOPOLOGY_INCOMPATIBLE"),
+                    admission: durable_lease.machine_admission_reference(
+                        &wrapper_id,
+                        remote_build_id,
+                        &fault.failed_worker,
+                    )?,
+                });
+                std::process::exit(EXIT_BUILD_ERROR);
+            }
+            RemoteFaultExhaustAction::ExitWithCode {
+                code,
+                summary,
+                error_code,
+            } => {
                 warn!(
                     "Remote build failed and no higher-capacity worker was available after {} attempt(s); surfacing exit {}",
-                    tried_workers.len(),
-                    code
+                    retry_budget.attempt, code
                 );
                 // Terminal non-zero exit: the line explaining it must reach the
                 // agent even at stock visibility (rch#31).
@@ -5346,7 +7317,7 @@ async fn run_exec_inner(
                     duration_ms: Some(exec_start.elapsed().as_millis() as u64),
                     timing: exec_timing.as_ref(),
                     result_dirs: exec_dir_stats.as_deref(),
-                    error_code: None,
+                    error_code,
                     admission: durable_lease.machine_admission_reference(
                         &wrapper_id,
                         remote_build_id,
@@ -5362,8 +7333,7 @@ async fn run_exec_inner(
             } => {
                 warn!(
                     "Remote build failed (worker environment) and no other worker was available after {} attempt(s); surfacing exit {}",
-                    tried_workers.len(),
-                    code
+                    retry_budget.attempt, code
                 );
                 // Terminal non-zero exit: the line explaining it must reach the
                 // agent even at stock visibility (rch#31).
@@ -5496,9 +7466,14 @@ mod progress_reporting;
 // telemetry-forwarding helpers) lives in the `transfer_orchestration` submodule.
 // `execute_remote_compilation` is imported so `run_hook` / `run_exec` call it
 // unqualified.
+mod go_workspace;
+mod node_workspace;
 mod transfer_orchestration;
 use transfer_orchestration::execute_remote_compilation;
-pub(crate) use transfer_orchestration::recovery::{recover_job, recover_job_cargo_json};
+pub(crate) use transfer_orchestration::recovery::{
+    daemon_absence_is_conclusive, recover_job, recover_job_cargo_json, recover_job_locally,
+    unix_ms_now,
+};
 
 // Exact source-byte manifest construction and worker-side re-verification for
 // `rch exec --source-content-receipt` proof runs.
@@ -5512,7 +7487,7 @@ mod repo_updater;
 // consumes the same items via `crate::hook::ssh`, so the module stays
 // crate-internal (`pub(crate)`) rather than fully private.
 pub(crate) mod ssh;
-pub(crate) use ssh::{source_authority_activity_prefix, source_authority_cleanup_prefix};
+pub(crate) use ssh::SourceAuthorityNamespace;
 
 /// Worker setup can change a shared ancestor of many source trees. Give each
 /// explicit mutation the same durable exclusion and activity draining as a
@@ -5550,9 +7525,21 @@ pub(crate) async fn run_owned_worker_topology_command(
             // its kernel locks. Fence that exact intent before reporting that
             // setup failed; a missing acknowledgment is not absent ownership.
             let cancellation = async {
-                if ssh::cancel_remote_source_authority_intent(worker, &roots, &identity).await? {
-                    ssh::finish_cancel_remote_source_authority_intent(worker, &roots, &identity)
-                        .await?;
+                if ssh::cancel_remote_source_authority_intent(
+                    worker,
+                    &roots,
+                    &identity,
+                    SourceAuthorityNamespace::Current,
+                )
+                .await?
+                {
+                    ssh::finish_cancel_remote_source_authority_intent(
+                        worker,
+                        &roots,
+                        &identity,
+                        SourceAuthorityNamespace::Current,
+                    )
+                    .await?;
                 }
                 Ok::<(), anyhow::Error>(())
             }
@@ -5617,11 +7604,12 @@ pub(crate) async fn semantic_plan(command: &str) -> anyhow::Result<Option<String
 }
 
 use remote_result::{
-    ExecAdmissionReference, ExecResultDirStat, ExecResultEnvelope,
-    detect_cargo_workspace_inheritance_failure, detect_worker_system_dependency_failure,
-    emit_exec_envelope, is_cpu_capability_signal, is_signal_killed, is_toolchain_failure,
-    remote_failure_is_disk_full, remote_failure_is_worker_fault, signal_name,
-    wrapped_cpu_capability_signal,
+    ExecAdmissionReference, ExecResultDirStat, ExecResultEnvelope, SourceSyncReport,
+    SourceSyncRoot, detect_cargo_workspace_inheritance_failure,
+    detect_worker_system_dependency_failure, emit_exec_envelope, emit_source_sync_envelope,
+    is_runtime_fault_signal, is_signal_killed, is_toolchain_failure, remote_failure_is_disk_full,
+    remote_failure_is_worker_fault, remote_result_requires_runtime_recovery, signal_name,
+    wrapped_runtime_fault_signal,
 };
 
 // The remote cargo target-dir resolution / naming / command-rewrite cluster
@@ -5633,9 +7621,12 @@ use remote_result::{
 // imported here; the sibling `transfer_orchestration` imports the dir-naming / env
 // overrides directly from `super::cargo_target_dir`.
 mod cargo_target_dir;
+pub(crate) use cargo_target_dir::{
+    cargo_disk_home_override, compiler_disk_home_override, job_disk_home_override,
+    sanitize_cargo_home_token,
+};
 use cargo_target_dir::{
     resolve_forwarded_cargo_target_dir, rewrite_cargo_target_dir_command_for_remote,
-    sanitize_cargo_home_token,
 };
 
 // The remote artifact-pattern selection cluster (which files travel back from a
@@ -5695,8 +7686,9 @@ use rabs_recorder::record_invocation;
 // path. The timeout helpers and `urlencoding_encode` stay `pub(super)` for tests.
 mod daemon_ipc;
 pub(crate) use daemon_ipc::{
-    RestartAdmissionWait, query_daemon, query_daemon_dry_run, release_worker,
-    restart_admission_is_closed, restart_admission_wait_bound, wait_for_restart_admission,
+    RestartAdmissionWait, query_admission_preview, query_daemon, query_daemon_dry_run,
+    release_worker, restart_admission_is_closed, restart_admission_wait_bound,
+    wait_for_restart_admission,
 };
 use daemon_ipc::{
     disable_worker_for_fault, queue_when_busy_enabled, record_build, release_worker_with_fault,
@@ -5829,23 +7821,27 @@ async fn process_hook_with_cwd(input: HookInput, cwd: Option<&Path>) -> HookOutp
             Ok(config) => config,
             Err(error) => {
                 warn!("Failed to load compound hook policy: {error}");
-                return HookOutput::allow();
+                return hook_local_fallback(command);
             }
         };
         if !config.general.enabled || config.general.force_local {
-            return HookOutput::allow();
+            return hook_local_fallback(command);
         }
         match semantic::plan_for_hook(command, &config).await {
             Ok(Some(rewritten)) => {
+                if hook_requires_remote_build(&rewritten) {
+                    return hook_local_fallback(&rewritten);
+                }
                 return HookOutput::rewrite_with_permission_check(rewritten);
             }
             Ok(None) => debug!("No structurally safe hook components to delegate"),
+            Err(_) if hook_requires_remote_build(command) => return hook_local_fallback(command),
             Err(error) => return planner_failure_output(&config, &error),
         }
         if let Some(reason) = declined_compilation_due_to_structure(command) {
             HookReporter::new(config.output.visibility).summary(&format!("[RCH] local ({reason})"));
         }
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
 
     // Classify a bare command using the 5-tier system.
@@ -5875,8 +7871,25 @@ async fn process_hook_with_cwd(input: HookInput, cwd: Option<&Path>) -> HookOutp
                 }
             }
         }
+        if let Ok(config) = load_request_config() {
+            match configured_job_command(command, &config) {
+                Ok(Some(modified)) => {
+                    HookReporter::new(config.output.visibility)
+                        .verbose("[RCH] delegating configured job to rch exec --job");
+                    // Arbitrary configured executables retain the user's normal
+                    // tool permission checks; a project rule is not permission
+                    // to auto-approve a command.
+                    return HookOutput::rewrite_with_permission_check(modified);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!("Configured job interception declined: {error}");
+                }
+            }
+        }
+
         // Log non-compilation decision latency (budget: <1ms per AGENTS.md)
-        let duration_ms = classification_duration_us as f64 / 1000.0;
+        let duration_ms = classify_start.elapsed().as_secs_f64() * 1000.0;
         if duration_ms > 1.0 {
             warn!(
                 "Non-compilation decision exceeded 1ms budget: {:.3}ms for '{}'",
@@ -5893,8 +7906,8 @@ async fn process_hook_with_cwd(input: HookInput, cwd: Option<&Path>) -> HookOutp
         // compilation command in disguise but whose pipe/redirect/background/
         // subshell structure we can't safely offload. On an orchestrator with
         // force_remote=true this would otherwise be an *invisible* local
-        // fallback (a silent rustc/cc storm). Only loads config on this rare
-        // path to avoid touching the hot non-compilation path.
+        // fallback (a silent rustc/cc storm). Reuse the source-fingerprinted
+        // configuration loader for this diagnostic decision.
         if let Some(structure_reason) = declined_compilation_due_to_structure(command) {
             let config = load_request_config().ok();
             let force_remote = config
@@ -5923,14 +7936,14 @@ async fn process_hook_with_cwd(input: HookInput, cwd: Option<&Path>) -> HookOutp
                 );
             }
         }
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
 
     let config = match load_request_config() {
         Ok(cfg) => cfg,
         Err(e) => {
             warn!("Failed to load config: {}, allowing local execution", e);
-            return HookOutput::allow();
+            return hook_local_fallback(command);
         }
     };
 
@@ -5938,7 +7951,7 @@ async fn process_hook_with_cwd(input: HookInput, cwd: Option<&Path>) -> HookOutp
 
     if !config.general.enabled {
         debug!("RCH disabled via config, allowing local execution");
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
 
     // Per-project overrides (bd-1vzb)
@@ -5952,12 +7965,12 @@ async fn process_hook_with_cwd(input: HookInput, cwd: Option<&Path>) -> HookOutp
             "Invalid config: both general.force_local and general.force_remote are set; allowing local execution"
         );
         reporter.summary("[RCH] local (invalid config: force_local+force_remote)");
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
     if config.general.force_local {
         debug!("RCH force_local enabled, allowing local execution");
         reporter.summary("[RCH] local (force_local)");
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
 
     // Log compilation decision latency (budget: <5ms per AGENTS.md)
@@ -5991,7 +8004,7 @@ async fn process_hook_with_cwd(input: HookInput, cwd: Option<&Path>) -> HookOutp
             classification.confidence, confidence_threshold
         );
         reporter.summary("[RCH] local (confidence below threshold)");
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
 
     // Check execution allowlist (bd-785w)
@@ -6007,7 +8020,7 @@ async fn process_hook_with_cwd(input: HookInput, cwd: Option<&Path>) -> HookOutp
                 "[RCH] local (command '{}' not in execution.allowlist)",
                 command_base
             ));
-            return HookOutput::allow();
+            return hook_local_fallback(command);
         }
     }
 
@@ -6046,6 +8059,9 @@ async fn process_hook_with_cwd(input: HookInput, cwd: Option<&Path>) -> HookOutp
         // compilation segment inside `prefix` (issue #50); wrap the final one.
         // Build-looking segments it could NOT offload stay local — say so.
         for segment in rch_common::compound_local_compilation_segments(command) {
+            if hook_requires_remote_build(&segment) {
+                return hook_local_fallback(&segment);
+            }
             reporter.summary(&format!(
                 "[RCH] local (compound segment not offloadable: '{segment}')"
             ));
@@ -6087,6 +8103,10 @@ async fn handle_selection_response(
     if selection_cancelled_before_start(&response) {
         reporter.summary("[RCH] cancelled before remote admission");
         return HookOutput::allow_with_modified_command("exit 130".to_owned());
+    }
+    if let Some(summary) = source_topology_selection_refusal(&response) {
+        reporter.summary_critical(&summary);
+        return HookOutput::allow_with_modified_command(format!("exit {EXIT_BUILD_ERROR}"));
     }
     // Check if a worker was assigned
     let Some(worker) = response.worker else {
@@ -6144,7 +8164,10 @@ async fn handle_selection_response(
         &topology_policy,
         None,
         false,
+        false,
         &[],
+        None,
+        false,
         &[],
         config.remediation.pooled_target.reaper_pooled_idle_hours,
         config.remediation.pooled_target.store_base.as_deref(),
@@ -6154,15 +8177,16 @@ async fn handle_selection_response(
     .await;
     let remote_elapsed = remote_start.elapsed();
 
-    // Ownership/receipt loss after execution is not a terminal completion.
-    let retain_unconfirmed_ownership = result
+    // Neither ownership uncertainty nor pending local retirement authorizes
+    // a terminal release or another execution of the same invocation.
+    let retain_recovery_ownership = result
         .as_ref()
         .err()
-        .is_some_and(is_remote_execution_unconfirmed);
+        .is_some_and(requires_recovery_before_release);
     let release_exit_code = result
         .as_ref()
         .map(|ok| ok.exit_code)
-        .unwrap_or(EXIT_BUILD_ERROR);
+        .unwrap_or_else(remote_failure_exit_code);
     // Add total elapsed time to the timing breakdown
     let release_timing = result.as_ref().ok().map(|ok| {
         let mut timing = ok.timing.clone();
@@ -6170,9 +8194,49 @@ async fn handle_selection_response(
         timing
     });
     let release_faults = remote_release_faults(&result, &worker.id);
-    if retain_unconfirmed_ownership {
+    // Keep the active owner available to authenticate this health report even
+    // when a verified pre-execution refusal permits the following release.
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(is_remote_process_observation_failure)
+        && !worker
+            .declared_os
+            .as_deref()
+            .is_some_and(|os| os.eq_ignore_ascii_case("windows"))
+        && let Some(build_id) = response.build_id
+        && let Err(error) = daemon_ipc::report_process_observation_failure(
+            &config.general.socket_path,
+            &worker.id,
+            build_id,
+            None,
+        )
+        .await
+    {
+        warn!(worker = %worker.id, %error, "Could not persist process-observation bypass");
+    }
+    if result
+        .as_ref()
+        .is_ok_and(|result| remote_result_requires_runtime_recovery(result, classification_kind))
+    {
+        if let Some(build_id) = response.build_id {
+            if let Err(error) = daemon_ipc::report_runtime_execution_failure(
+                &config.general.socket_path,
+                &worker.id,
+                build_id,
+                None,
+            )
+            .await
+            {
+                warn!(worker = %worker.id, %error, "Could not persist SIGILL runtime bypass");
+            }
+        } else {
+            warn!(worker = %worker.id, "Cannot authenticate SIGILL runtime report without a build owner");
+        }
+    }
+    if retain_recovery_ownership {
         warn!(
-            "Remote completion unconfirmed; retaining worker {} ownership",
+            "Invocation requires recovery before release; retaining worker {} ownership",
             worker.id
         );
     } else if let Err(e) = release_worker_with_fault(
@@ -6302,25 +8366,13 @@ async fn handle_selection_response(
                         workspace_failure.remediation()
                     ));
                 } else if let Some(signal) = is_signal_killed(exit_code) {
-                    if is_cpu_capability_signal(signal) {
-                        // bd-68hon: SIGILL on the hook path — the worker's
-                        // CPU cannot execute this build's codegen. Quarantine
-                        // it so later builds auto-route around it (the hook
-                        // path has no retry loop; transparency still returns
-                        // the exit code to the agent for THIS build).
+                    if is_runtime_fault_signal(signal) {
+                        // Health was reported before release. This hook has
+                        // no retry loop; preserve the original exit code.
                         warn!(
-                            "Remote command killed by SIGILL on {} — worker CPU cannot execute build (likely missing ISA, e.g. AVX2); quarantining worker",
+                            "Remote command killed by SIGILL on {}; cause unverified, runtime bypass requested",
                             worker.id
                         );
-                        if let Err(e) = disable_worker_for_fault(
-                            &config.general.socket_path,
-                            &worker.id,
-                            "cpu-capability-fault (SIGILL) — likely missing ISA (e.g. AVX2)",
-                        )
-                        .await
-                        {
-                            warn!("Failed to quarantine SIGILL worker {}: {}", worker.id, e);
-                        }
                     } else {
                         warn!(
                             "Remote command killed by signal {} ({}) on {}, replacing with exit code for transparency",
@@ -6334,33 +8386,18 @@ async fn handle_selection_response(
                         worker.id,
                         signal_name(signal)
                     ));
-                } else if let Some(signal) =
-                    wrapped_cpu_capability_signal(exit_code, &result.stderr)
+                } else if let Some(signal) = wrapped_runtime_fault_signal(exit_code, &result.stderr)
                 {
-                    // bd-68hon (wrapped shape): a build-script/proc-macro
-                    // SIGILL surfaces from cargo as exit 101 with the signal
-                    // named only in the diagnostics, so it must be sniffed
-                    // BEFORE the generic exit-101 arm below. Quarantine the
-                    // worker so later builds route around it; exit-code
-                    // transparency for THIS build is preserved (no retry loop
-                    // on the hook path).
+                    // Distinguish Cargo's child signal from an ordinary test
+                    // failure without guessing the hardware cause.
                     warn!(
-                        "Remote command's build-script/proc-macro killed by {} on {} (cargo exit {}) — worker CPU cannot execute build (likely missing ISA, e.g. AVX2); quarantining worker",
+                        "Remote command's child killed by {} on {} (cargo exit {}); cause unverified, runtime bypass requested",
                         signal_name(signal),
                         worker.id,
                         exit_code
                     );
-                    if let Err(e) = disable_worker_for_fault(
-                        &config.general.socket_path,
-                        &worker.id,
-                        "cpu-capability-fault (build-script SIGILL) — likely missing ISA (e.g. AVX2)",
-                    )
-                    .await
-                    {
-                        warn!("Failed to quarantine SIGILL worker {}: {}", worker.id, e);
-                    }
                     reporter.summary(&format!(
-                        "[RCH] remote {} build script killed ({} — CPU capability)",
+                        "[RCH] remote {} build child killed ({}; cause unverified)",
                         worker.id,
                         signal_name(signal)
                     ));
@@ -6404,6 +8441,16 @@ async fn handle_selection_response(
             }
         }
         Err(e) => {
+            if !is_remote_execution_unconfirmed(&e)
+                && (e.is::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
+                    || e.is::<crate::transfer::RemoteBuildCpuBudgetExceeded>())
+            {
+                reporter.summary_critical(&remote_pipeline_failure_summary(&worker.id, &e));
+                return HookOutput::allow_with_modified_command(format!(
+                    "exit {}",
+                    remote_failure_exit_code(&e)
+                ));
+            }
             if let Some(preflight_err) = e.downcast_ref::<DependencyPreflightFailure>() {
                 let evidence_summary = preflight_err.evidence_summary();
                 info!(
@@ -6455,6 +8502,11 @@ async fn handle_selection_response(
                     "exit {}",
                     EXIT_BUILD_ERROR
                 ));
+            }
+
+            if let Some(failure) = source_topology_preflight_failure(&e, &worker.id) {
+                reporter.summary_critical(&format!("[RCH] {failure}"));
+                return HookOutput::allow_with_modified_command(format!("exit {EXIT_BUILD_ERROR}"));
             }
 
             // Pipeline failed - fall back to local execution
@@ -6512,6 +8564,7 @@ fn selected_worker_to_config(worker: &SelectedWorker) -> WorkerConfig {
         host: worker.host.clone(),
         user: worker.user.clone(),
         identity_file: worker.identity_file.clone(),
+        remote_base: worker.remote_base.clone(),
         total_slots: worker.slots_available,
         priority: 100,
         tags,
@@ -6759,6 +8812,16 @@ fn parse_command_tokens(command: &str, reporter: &HookReporter) -> Option<Vec<St
     }
 }
 
+/// Directly classified jobs retain their runtime capability requirements.
+/// Opaque jobs retain their explicit-tool requirements and original command.
+pub(crate) fn required_runtime_for_job(command: &str) -> RequiredRuntime {
+    let classification = classify_command(command);
+    if classification.command_prefix.is_some() {
+        return RequiredRuntime::None;
+    }
+    required_runtime_for_kind(classification.kind)
+}
+
 /// Map a classification kind to required runtime.
 pub(crate) fn required_runtime_for_kind(kind: Option<CompilationKind>) -> RequiredRuntime {
     match kind {
@@ -6780,7 +8843,7 @@ pub(crate) fn required_runtime_for_kind(kind: Option<CompilationKind>) -> Requir
             // with `error: no such command: 'zigbuild'` — which is not a rustup
             // message, so `is_toolchain_failure` doesn't recognize it and the
             // nonzero exit is surfaced to the user verbatim instead of falling open
-            // to local. Zig gets its own runtime so selection gates on `has_zig()`.
+            // to local. Zig's runtime requires usable Rust/Cargo plus both helpers.
             CompilationKind::CargoZigbuild => RequiredRuntime::Zig,
 
             CompilationKind::BunTest | CompilationKind::BunTypecheck => RequiredRuntime::Bun,
@@ -6804,18 +8867,17 @@ pub(crate) fn required_runtime_for_kind(kind: Option<CompilationKind>) -> Requir
     }
 }
 
-/// Add per-worker CARGO_HOME isolation to prevent cache lock contention.
+/// Configure the durable Cargo cache for a workload admitted with managed caching.
 pub(crate) fn add_cargo_isolation(
     command: &str,
     worker_id: &WorkerId,
+    enabled: bool,
     configured_home: bool,
     private_tmp: bool,
 ) -> String {
-    // Check if this is a cargo command that could benefit from isolation
-    if !command.contains("cargo") {
-        return command.to_string();
+    if !enabled {
+        return command.to_owned();
     }
-
     // Durable per-worker CARGO_HOME (issue #42). The old scheme created a
     // unique CARGO_HOME per job and deleted it afterwards, which forced every
     // job to re-download the registry and — far worse — re-clone and re-pack
@@ -6872,7 +8934,11 @@ exit 125;; esac; "
         String::new()
     };
 
-    let escaped_command = shell_escape::escape(command.into());
+    // Select the opt-in worker preparer before this command becomes opaque
+    // inside the Cargo-home shell. Configuration guards prepare their own
+    // inner Cargo invocation; the matcher leaves those shells unchanged.
+    let prepared_command = rch_common::wrap_command_with_toolchain(command, None);
+    let escaped_command = shell_escape::escape(prepared_command.into());
     let script = format!(
         "{base_var}=\"${{1:-}}\"; if [ -z \"${{{base_var}}}\" ]; then {base_prelude}; fi; mkdir -p {cargo_home} || exit $?; {private_cache_guard}touch {cargo_home} 2>/dev/null || true; for rch_cache_dir in registry git; do if [ -L {cargo_home}/$rch_cache_dir ] && [ ! -e {cargo_home}/$rch_cache_dir ]; then (cd {cargo_home} && mkdir -p -- \"$(readlink -- \"$rch_cache_dir\")\") || exit $?; fi; done; export CARGO_HOME={cargo_home}; if command -v git >/dev/null 2>&1; then export CARGO_NET_GIT_FETCH_WITH_CLI=true; fi; sh -c {command}",
         base_prelude = base_prelude,
@@ -6892,5 +8958,153 @@ exit 125;; esac; "
 
 #[cfg(test)]
 mod fallback_policy_tests;
+
+#[cfg(test)]
+mod source_cancellation_retirement_tests {
+    use super::*;
+
+    fn settled_recipe() -> serde_json::Value {
+        serde_json::json!({
+            "returned": 137, "retired": true,
+            "source_roots": ["/source"], "sources_released": true,
+            "source_cancellation_settled": true,
+            "future_custody": {"keep": "original"},
+        })
+    }
+
+    fn lease(recipe: serde_json::Value) -> DurableJobLease {
+        let mut lease = DurableJobLease::new(
+            JobIdentity::new_local(),
+            11,
+            None,
+            None,
+            1,
+            false,
+            true,
+            "test".into(),
+        );
+        lease.admit(7, "worker1".into(), 1);
+        lease.exit_code = Some(137);
+        lease.recovery = Some(recipe);
+        lease
+    }
+
+    #[test]
+    fn settled_cancellation_preserves_absent_resource_defaults() {
+        for explicit_defaults in [false, true] {
+            let mut recipe = settled_recipe();
+            if explicit_defaults {
+                recipe["pair"] = serde_json::Value::Null;
+                recipe["retire_root"] = serde_json::Value::Null;
+                recipe["pair_released"] = serde_json::json!(false);
+                recipe["tree_retired"] = serde_json::json!(false);
+            }
+            let before = recipe.clone();
+            assert!(DurableLeaseWriter::cancellation_allows_retirement(&recipe));
+            let lease = lease(recipe);
+            DurableLeaseWriter::ensure_terminal_evidence(&lease, 137, None).unwrap();
+            assert_eq!(lease.recovery.as_ref(), Some(&before));
+
+            let mut no_source = before;
+            no_source["source_roots"] = serde_json::json!([]);
+            no_source
+                .as_object_mut()
+                .unwrap()
+                .remove("sources_released");
+            assert!(DurableLeaseWriter::cancellation_allows_retirement(
+                &no_source
+            ));
+        }
+    }
+
+    #[test]
+    fn cancellation_retirement_refuses_live_or_malformed_resource_evidence() {
+        for (key, value) in [
+            ("sources_released", serde_json::json!(false)),
+            ("sources_released", serde_json::Value::Null),
+            ("source_roots", serde_json::Value::Null),
+            ("source_roots", serde_json::json!("/source")),
+            ("source_roots", serde_json::json!([null])),
+            ("source_roots", serde_json::json!([""])),
+            ("source_roots", serde_json::json!(["/source\nother"])),
+            ("pair", serde_json::json!(["/source", "aa"])),
+            ("pair", serde_json::json!(["/source"])),
+            ("pair", serde_json::json!(["/source", 1])),
+            ("pair_released", serde_json::Value::Null),
+            ("pair_released", serde_json::json!("true")),
+            ("retire_root", serde_json::json!("/source")),
+            ("retire_root", serde_json::json!(false)),
+            ("tree_retired", serde_json::Value::Null),
+            ("returned", serde_json::json!(0)),
+            ("source_cancellation_settled", serde_json::json!(false)),
+            ("source_cancellation_settled", serde_json::json!("true")),
+        ] {
+            let mut recipe = settled_recipe();
+            recipe[key] = value;
+            let before = recipe.clone();
+            assert!(
+                !DurableLeaseWriter::cancellation_allows_retirement(&recipe),
+                "{key}"
+            );
+            let lease = lease(recipe);
+            assert!(
+                DurableLeaseWriter::ensure_terminal_evidence(&lease, 137, None).is_err(),
+                "{key}"
+            );
+            assert_eq!(lease.recovery.as_ref(), Some(&before));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovered_pending_cancellation_blocks_acknowledgement_and_readmission() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let mut recipe = settled_recipe();
+        recipe["source_cancellation_settled"] = serde_json::json!(false);
+        let writer = DurableLeaseWriter {
+            path: directory.path().join("lease.json"),
+            recovery_ownership: None,
+            lease: Arc::new(Mutex::new(lease(recipe))),
+        };
+        writer.persist().unwrap();
+        let before = writer.snapshot();
+        let bytes = std::fs::read(&writer.path).unwrap();
+        assert!(writer.acknowledge_terminal().is_err());
+        assert!(writer.ensure_released_for_retry().is_err());
+        assert!(writer.begin_retry_selection(true).is_err());
+        assert!(writer.admit(8, &WorkerId::new("worker2")).is_err());
+        assert_eq!(writer.snapshot(), before);
+        assert_eq!(std::fs::read(&writer.path).unwrap(), bytes);
+
+        let mut settled = before.recovery.unwrap();
+        settled["source_cancellation_settled"] = serde_json::json!(true);
+        writer.set_recovery(settled.clone()).unwrap();
+        writer.acknowledge_terminal().unwrap();
+        writer.ensure_released_for_retry().unwrap();
+        assert!(writer.snapshot().terminal_acknowledged);
+        assert_eq!(writer.snapshot().recovery.as_ref(), Some(&settled));
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn guarded_go_build_for_test(
+    command: &str,
+    invocation_root: &Path,
+    source_root: &Path,
+    runtime: Option<&std::collections::BTreeMap<String, String>>,
+) -> anyhow::Result<String> {
+    let environment = artifact_patterns::direct_compiler::validate_go_build_output(
+        command,
+        invocation_root,
+        source_root,
+    )
+    .await?;
+    artifact_patterns::direct_compiler::go_build_execution_command(command, &environment, runtime)
+        .ok_or_else(|| anyhow::anyhow!("Go build lost its validated output contract"))
+}
+
 #[cfg(test)]
 mod tests;

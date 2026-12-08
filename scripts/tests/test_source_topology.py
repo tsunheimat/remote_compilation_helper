@@ -21,6 +21,8 @@ import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
+WORKER = os.environ.get("RCH_WKR_BIN", str(REPO / "target/debug/rch-wkr"))
+LOCATOR = (REPO / "rch-common/src/wkr_locate.sh").read_text()
 REGISTRY = Path(os.environ.get("RCH_TEST_SOURCE_TOPOLOGY_SCRIPT",
                               REPO / "rch/src/hook/source_claim_registry.sh"))
 RETRY = Path(os.environ.get("RCH_TEST_SOURCE_TOPOLOGY_RETRY",
@@ -55,8 +57,8 @@ class SourceTopologyTests(unittest.TestCase):
         self.canonical = self.base / "projects with spaces"
         self.alias = self.base / "dp"
         self.scope = [self.canonical, self.alias]
-        self.script = production_helpers() + "\n" + REGISTRY.read_text(encoding="utf-8")
-        self.env = {**os.environ, "LC_ALL": "C"}
+        self.script = LOCATOR + "\n" + production_helpers() + "\n" + REGISTRY.read_text(encoding="utf-8")
+        self.env = {**os.environ, "LC_ALL": "C", "RCH_WKR_BIN": WORKER}
 
     @staticmethod
     def root_bytes(roots):
@@ -111,40 +113,48 @@ class SourceTopologyTests(unittest.TestCase):
             tool = directory / name
             tool.write_text("#!/bin/sh\n" + body + "\n")
             tool.chmod(0o700)
-        return {**self.env, "PATH": str(directory) + os.pathsep + self.env["PATH"]}
+        env = {**self.env, "PATH": str(directory) + os.pathsep + self.env["PATH"]}
+        if "rch-wkr" in tools:
+            env["RCH_WKR_BIN"] = str(directory / "rch-wkr")
+        return env
+
+    def barrier_tools(self, program):
+        # Topology barriers fsync the resolved root and its parent through the
+        # native worker adapter, never the sync utility. `program`
+        # sees the barrier path as $1 and fails the barrier by exiting nonzero;
+        # otherwise the real fsync runs. The utility itself always fails here.
+        return self.fault_tools({
+            "rch-wkr": ('if [ "${1-}" = file-sync ] && [ "${2-}" = sync ]; then\n'
+                        "  barrier() {\n" + program + "\n  }\n"
+                        '  barrier "$3" || exit\n'
+                        "fi\nexec " + shlex.quote(self.env["RCH_WKR_BIN"]) + ' "$@"'),
+            "sync": "exit 97",
+        })
 
     def fsync_tools(self, *, fail=False, fail_index=None, trace=None, entered=None, gate=None):
-        """Observe the production Python barrier, not the obsolete sync utility.
+        """Trace named native barriers, forwarding successful calls to the worker.
 
-        Only os.fsync is intercepted. The production code still opens and checks
-        its actual objects, and successful observations execute the real fsync.
-        Faults/waits are explicit test inputs, never evidence of power loss.
+        Refusals and waits are injected at the adapter boundary. Native syscall
+        and no-follow behavior is covered by the worker's file-sync tests.
         """
         real_python = str(Path(sys.executable).resolve())
         env = self.fault_tools({"sync": "echo unexpected-global-sync >&2; exit 97"})
         directory = Path(env["PATH"].split(os.pathsep)[0])
         probe = directory / "fsync_probe.py"
         probe.write_text(r'''
-import json, os, stat, sys, time
+import json, os, stat, subprocess, sys, time
 args = sys.argv[1:]
-real_python = os.environ['TOPOLOGY_REAL_PYTHON']
-if len(args) < 4 or args[:3] != ['-I', '-S', '-c'] or 'os.fsync(' not in args[3]:
-    os.execv(real_python, [real_python] + args)
-real_open, real_fsync = os.open, os.fsync
-opened = {}
-def observe_open(path, flags, *rest, **keywords):
-    fd = real_open(path, flags, *rest, **keywords)
-    opened[fd] = os.fsdecode(path)
-    return fd
-def observe_fsync(fd):
+worker = os.environ['TOPOLOGY_REAL_WORKER']
+if args[:2] != ['file-sync', 'sync']:
+    os.execv(worker, [worker] + args)
+for path in args[2:]:
     trace = os.environ['TOPOLOGY_FSYNC_TRACE']
     try:
         with open(trace) as stream:
             index = sum(json.loads(line)['phase'] == 'entered' for line in stream)
     except FileNotFoundError:
         index = 0
-    path = opened[fd]
-    info = os.fstat(fd)
+    info = os.stat(path, follow_symlinks=False)
     record = {'index': index, 'path': path, 'directory': stat.S_ISDIR(info.st_mode),
               'inode': info.st_ino, 'phase': 'entered'}
     with open(trace, 'a') as stream:
@@ -158,20 +168,19 @@ def observe_fsync(fd):
             time.sleep(0.01)
     if (os.environ.get('TOPOLOGY_FAIL') == '1' or
             os.environ.get('TOPOLOGY_FAIL_INDEX') == str(index)):
-        raise OSError('injected exact topology fsync failure')
-    real_fsync(fd)
+        print('injected exact topology fsync failure', file=sys.stderr)
+        sys.exit(91)
+    subprocess.run([worker, 'file-sync', 'sync', path], check=True)
     record['phase'] = 'confirmed'
     with open(trace, 'a') as stream:
         stream.write(json.dumps(record) + '\n')
-os.open, os.fsync = observe_open, observe_fsync
-sys.argv = ['-c'] + args[4:]
-exec(compile(args[3], '<production-topology-fsync>', 'exec'))
 ''')
-        tool = directory / "python3"
+        tool = directory / "rch-wkr"
         tool.write_text("#!/bin/sh\nexec " + shlex.quote(real_python)
                         + " -I -S " + shlex.quote(str(probe)) + ' "$@"\n')
         tool.chmod(0o700)
-        env["TOPOLOGY_REAL_PYTHON"] = real_python
+        env["TOPOLOGY_REAL_WORKER"] = self.env["RCH_WKR_BIN"]
+        env["RCH_WKR_BIN"] = str(tool)
         env["TOPOLOGY_FSYNC_TRACE"] = str(trace or directory / "fsync.jsonl")
         for name, value in (("TOPOLOGY_FAIL", "1" if fail else None),
                             ("TOPOLOGY_FAIL_INDEX", fail_index),
@@ -379,19 +388,20 @@ exec(compile(args[3], '<production-topology-fsync>', 'exec'))
                         child.terminate()
                     child.communicate(timeout=5)
 
-    def start_retry(self, attempts):
+    def start_retry(self, retry_seconds):
         roots = [self.canonical / "repo"]
         self.accepted(self.run_op("acquire", "a1", roots))
         command, data = self.command("try-acquire", "b1", roots)
         lock, counter = self.base / "source.lock", self.base / "attempts"
-        script = ("rch_source_attempt() { (\nset -eu\n"
+        script = (LOCATOR + "\nrch_source_attempt() { (\nset -eu\n"
                   + 'exec 9<>' + shlex.quote(str(lock)) + '\nflock -x 9\n'
                   + "printf 'attempt\\n' >> " + shlex.quote(str(counter)) + "\n"
                   + "exec " + shlex.join(command) + " <<'RCH_RETRY_ROOTS'\n"
                   + data.decode() + "RCH_RETRY_ROOTS\n); }\n"
-                  + f"rch_admission_attempts={attempts}\n" + RETRY.read_text())
+                  + f"rch_admission_retry_seconds={retry_seconds}\n" + RETRY.read_text())
         child = subprocess.Popen([SHELL, "-c", script], stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, env=self.env)
+                                 stderr=subprocess.PIPE,
+                                 env={**self.env, "RCH_TIMING_SCALE": "1"})
         self.addCleanup(self.reap, child)
         deadline = time.monotonic() + 5
         while not counter.exists() and child.poll() is None and time.monotonic() < deadline:
@@ -419,14 +429,17 @@ exec(compile(args[3], '<production-topology-fsync>', 'exec'))
         self.assertEqual(len(list(self.registry.glob("*.claim"))), 1)
         self.assertEqual(len(list((self.registry / "released").glob("*.claim"))), 1)
 
-    def test_persistent_active_owner_exhausts_retry_without_stealing_it(self):
+    def test_persistent_active_owner_expires_retry_without_stealing_it(self):
         self.initialize()
+        started = time.monotonic()
         child, roots, _, counter = self.start_retry(2)
         before = self.inventory()
         stdout, stderr = child.communicate(timeout=5)
         self.assertEqual(child.returncode, 75, stderr)
         self.assertEqual(stdout, b"")
-        self.assertEqual(len(counter.read_text().splitlines()), 2)
+        self.assertGreaterEqual(time.monotonic() - started, 2)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertGreaterEqual(len(counter.read_text().splitlines()), 1)
         self.assertEqual(before, self.inventory())
 
 

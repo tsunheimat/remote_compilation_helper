@@ -1,13 +1,10 @@
 //! Daemon preparation shared by the real-wrapper integration fixtures.
 //!
-//! A workspace test run has a different unified dependency graph from a
-//! single-package production build. The runner can pass its package/feature
-//! selection in `RABS_TEST_WORKSPACE_ARGS` so Cargo verifies the already-built
-//! test graph instead of rebuilding a second graph inside the first fixture.
-//! Cargo still runs once per fixture process; an existing file is never proof
-//! of freshness. Standalone fixtures retain the production daemon build.
+//! Native prepared-artifact manifests and profile-matched Cargo output select
+//! the daemon. The enclosing workspace feature selection is retained when the
+//! runner supplies `RABS_TEST_WORKSPACE_ARGS`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard};
 
@@ -26,43 +23,9 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
     command.spawn()
 }
 
-mod workspace_selection;
-pub(super) use workspace_selection::workspace_args;
+pub(super) use rabsd::workspace_selection::workspace_args;
+mod rabsd;
 
 pub fn rabsd_bin() -> PathBuf {
-    static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    BUILT.get_or_init(|| {
-        let mut build = Command::new(env!("CARGO"));
-        match std::env::var("RABS_TEST_WORKSPACE_ARGS") {
-            Ok(value) => {
-                let args = workspace_args(&value).expect("invalid RABS_TEST_WORKSPACE_ARGS");
-                build.args(["test", "--no-run"]).args(args);
-            }
-            Err(std::env::VarError::NotPresent) => {
-                build.args(["build", "-p", "rabsd", "--bin", "rabsd"]);
-            }
-            Err(error) => panic!("invalid RABS_TEST_WORKSPACE_ARGS: {error}"),
-        }
-        build.arg("--locked");
-        if !cfg!(debug_assertions) {
-            build.arg("--release");
-        }
-        // Parent-package metadata must not invalidate dependency build scripts.
-        // Preserve compiler/instrumentation flags and the target directory.
-        for (name, _) in std::env::vars_os() {
-            if name.to_str().is_some_and(|name| {
-                name.starts_with("CARGO_PKG_")
-                    || name.starts_with("CARGO_BIN_EXE_")
-                    || matches!(name, "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH")
-            }) {
-                build.env_remove(name);
-            }
-        }
-        let status = spawn(&mut build)
-            .expect("spawn daemon preparation")
-            .wait()
-            .expect("wait for daemon preparation");
-        assert!(status.success(), "rabsd preparation failed");
-    });
-    Path::new(env!("CARGO_BIN_EXE_rabs-wrap")).with_file_name("rabsd")
+    rabsd::binary(env!("CARGO_BIN_EXE_rabs-wrap"))
 }

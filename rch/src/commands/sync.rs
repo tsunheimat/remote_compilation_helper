@@ -10,23 +10,25 @@
 //!    ([`build_dependency_closure_plan`]). The closure is fail-open: a
 //!    non-Cargo or unresolvable project degrades to invalidating just the
 //!    target root, never an error.
-//! 2. Map every closure root to its RCH-managed worker cache path under the
-//!    configured `transfer.remote_base` (`<remote_base>/<project_id>`), the
-//!    same id the transfer pipeline uses (`project_id_from_path`).
+//! 2. Resolve each selected worker's staging base from its configured override
+//!    or the global transfer fallback. Map every closure root below that base
+//!    using the same project id as the transfer pipeline. Each worker's report
+//!    includes its exact plan; an untargeted preview uses only the default base.
 //! 3. Plan a safety-checked invalidation ([`plan_force_resync`]): every target
 //!    must live strictly under the managed base, never the base itself, never
 //!    an escaping `..` path. Canonical source mirrors (e.g. `/data/projects/x`)
 //!    are therefore *refused*, never wiped — only RCH-managed cache is touched.
 //! 4. Only when `--force` is given without `--dry-run` and the worker is
-//!    reachable, apply a safety-**re-checked** recursive remove over SSH
-//!    ([`apply_force_resync`] decides; `is_safe_invalidation_target` re-gates
-//!    each path at the SSH boundary), then trigger a daemon-driven convergence
-//!    repair so the closure re-syncs. Default (no `--force`, or `--dry-run`) is
-//!    a safe preview that takes no destructive action.
+//!    reachable, invalidate under the worker's durable source transaction and
+//!    retention/liveness gates. The managed directory is pinned as the shell's
+//!    CWD, and only its verified immediate child can be removed. Confirm the
+//!    removal and retirement receipt before requesting convergence repair.
+//!    Default (no force, or dry-run) previews the lexical plan only.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use rch_common::force_resync::remote_invalidation_command;
 use rch_common::{
     ApiResponse, ForceResyncPlan, StaleRoot, WorkerConfig, apply_force_resync,
     build_dependency_closure_plan, is_safe_invalidation_target, plan_force_resync,
@@ -39,24 +41,18 @@ use crate::ui::context::OutputContext;
 
 use super::load_workers_from_config;
 use super::send_daemon_command;
-use super::workers_setup::run_setup_ssh_command;
-
-/// A refused invalidation surfaced to the agent (cache path escaped the base).
-#[derive(Debug, Clone, Serialize)]
-struct RefusedEntry {
-    local_root: String,
-    worker_cache_path: String,
-    reason: String,
-}
 
 /// Per-worker outcome of a force-resync.
 #[derive(Debug, Clone, Serialize)]
 struct SyncForceWorkerResult {
     worker_id: String,
+    /// Exact staging namespace and paths selected for this worker.
+    plan: ForceResyncPlan,
     reachable: bool,
-    /// `applied`, `deferred_worker_unavailable`, or `preview`.
+    /// Applied, partially applied, refused, deferred, or preview.
     outcome: String,
     removed_ok: usize,
+    already_absent: usize,
     remove_failures: Vec<String>,
     repair_triggered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,15 +63,15 @@ struct SyncForceWorkerResult {
 #[derive(Debug, Clone, Serialize)]
 struct SyncForceResult {
     project: String,
-    managed_base: String,
     force: bool,
     dry_run: bool,
-    /// True only when `force && !dry_run` — i.e. destructive action was taken.
+    /// True only when at least one worker confirmed a completed removal.
     applied: bool,
     closure_roots: Vec<String>,
-    /// RCH-managed cache paths that were (or, in preview, would be) invalidated.
-    planned_invalidations: Vec<String>,
-    refused: Vec<RefusedEntry>,
+    /// A default-root lexical preview when no worker was selected. A selected
+    /// worker always carries its own exact plan instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_plan: Option<ForceResyncPlan>,
     workers: Vec<SyncForceWorkerResult>,
 }
 
@@ -100,9 +96,8 @@ pub async fn sync_force(
     let project_root = project.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let project_root = std::fs::canonicalize(&project_root).unwrap_or(project_root);
 
-    // 2. Managed base from config (the only root under which we ever delete).
+    // 2. Worker staging overrides resolve against this configured fallback.
     let config = load_config()?;
-    let managed_base = PathBuf::from(config.transfer.remote_base.trim_end_matches('/'));
 
     // 3. Select target workers and validate the request *before* doing any
     //    (potentially expensive) closure resolution.
@@ -129,52 +124,72 @@ pub async fn sync_force(
         anyhow::bail!("force-resync requires an explicit target: pass --worker <id> or --all");
     }
 
-    // 4. Closure roots -> stale roots -> safety-checked plan.
+    // 4. Resolve and validate every selected namespace before the first SSH
+    // operation. A worker override replaces its fallback; it never adds roots.
     let closure_roots = closure_roots_for(&project_root);
-    let stale_roots = stale_roots_for(&closure_roots, &managed_base);
-    let plan = plan_force_resync(&stale_roots, &managed_base);
+    let worker_plans = target_workers
+        .iter()
+        .map(|worker| plan_for_worker(worker, &closure_roots, &config.transfer))
+        .collect::<Result<Vec<_>>>()?;
+    let default_plan = if target_workers.is_empty() {
+        let base =
+            rch_common::types::validate_worker_remote_base(&config.transfer.remote_base, None)
+                .map_err(anyhow::Error::msg)?;
+        let base = PathBuf::from(base);
+        Some(plan_force_resync(
+            &stale_roots_for(&closure_roots, &base),
+            &base,
+        ))
+    } else {
+        None
+    };
 
-    // 5. Apply (or preview) per worker.
+    // 5. Apply (or preview) each worker's independently resolved plan.
     let mut worker_results = Vec::with_capacity(target_workers.len());
-    for w in &target_workers {
-        worker_results.push(apply_on_worker(w, &plan, &managed_base, is_apply).await);
+    for (worker, plan) in target_workers.iter().zip(worker_plans) {
+        worker_results.push(apply_on_worker(worker, plan, is_apply).await);
     }
 
     // 6. Assemble + render.
     let result = SyncForceResult {
         project: project_root.display().to_string(),
-        managed_base: managed_base.display().to_string(),
         force,
         dry_run,
-        applied: is_apply,
+        applied: worker_results.iter().any(|worker| worker.removed_ok > 0),
         closure_roots: closure_roots
             .iter()
-            .map(|r| r.display().to_string())
+            .map(|root| root.display().to_string())
             .collect(),
-        planned_invalidations: plan
-            .invalidations
-            .iter()
-            .map(|a| a.worker_cache_path.display().to_string())
-            .collect(),
-        refused: plan
-            .refused
-            .iter()
-            .map(|r| RefusedEntry {
-                local_root: r.local_root.display().to_string(),
-                worker_cache_path: r.worker_cache_path.display().to_string(),
-                reason: r.reason.clone(),
-            })
-            .collect(),
+        default_plan,
         workers: worker_results,
     };
 
-    let _ = ctx.json(&ApiResponse::ok("sync", &result));
-    if ctx.is_json() {
-        return Ok(());
+    if !ctx.is_json() {
+        render_human(&result, ctx);
     }
-
-    render_human(&result, ctx);
+    if apply_failed(&result) {
+        return Err(crate::GcFailure {
+            command: "sync",
+            data: serde_json::to_value(&result)?,
+            api_error: rch_common::ApiError::from_code(rch_common::ErrorCode::WorkerReclaimFailed)
+                .with_details(
+                    "force-resync incomplete; inspect per-worker refusals and confirmed removals",
+                ),
+            format: ctx.format(),
+        }
+        .into());
+    }
+    ctx.json(&ApiResponse::ok("sync", &result))?;
     Ok(())
+}
+
+fn apply_failed(result: &SyncForceResult) -> bool {
+    result.force
+        && !result.dry_run
+        && result
+            .workers
+            .iter()
+            .any(|worker| worker.outcome != "applied" || worker.plan.has_refusals())
 }
 
 /// Resolve the path-dependency closure roots for `project_root`. Fail-open: an
@@ -205,52 +220,78 @@ fn stale_roots_for(roots: &[PathBuf], managed_base: &Path) -> Vec<StaleRoot> {
         .collect()
 }
 
-/// Single-quote a string for safe interpolation into a remote shell command.
-fn shell_single_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
+#[derive(Debug, PartialEq, Eq)]
+enum InvalidationReceipt {
+    Removed,
+    Absent,
 }
 
-/// The remote command that removes a safety-checked cache path. `--` guards
-/// against any leading-dash interpretation; the path is single-quoted.
-fn remote_rm_command(path: &Path) -> String {
-    format!("rm -rf -- {}", shell_single_quote(&path.to_string_lossy()))
+fn invalidation_receipt(stdout: &str) -> Result<InvalidationReceipt> {
+    let receipts: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.starts_with("RCH_SYNC_INVALIDATED "))
+        .collect();
+    anyhow::ensure!(
+        receipts.len() == 1 && stdout.ends_with(&format!("{}\n", receipts[0])),
+        "worker did not confirm one completed invalidation and retirement"
+    );
+    match receipts[0] {
+        "RCH_SYNC_INVALIDATED removed" => Ok(InvalidationReceipt::Removed),
+        "RCH_SYNC_INVALIDATED absent" => Ok(InvalidationReceipt::Absent),
+        _ => anyhow::bail!("worker returned an unrecognized invalidation receipt"),
+    }
+}
+
+fn plan_for_worker(
+    worker: &WorkerConfig,
+    roots: &[PathBuf],
+    configured: &rch_common::TransferConfig,
+) -> Result<ForceResyncPlan> {
+    let selected = crate::staging_transfer_config_for_worker(worker, configured)?;
+    let base = PathBuf::from(selected.remote_base);
+    Ok(plan_force_resync(&stale_roots_for(roots, &base), &base))
 }
 
 /// Probe + (optionally) apply the invalidation on one worker.
 async fn apply_on_worker(
     worker: &WorkerConfig,
-    plan: &ForceResyncPlan,
-    managed_base: &Path,
+    plan: ForceResyncPlan,
     is_apply: bool,
 ) -> SyncForceWorkerResult {
-    // Reachability probe (also gates apply_force_resync's deferral decision).
-    let reachable = match run_setup_ssh_command(worker, "true").await {
-        Ok(out) => out.status.success(),
-        Err(_) => false,
-    };
-
-    // The pure module decides what (if anything) is safe to invalidate.
-    let report = apply_force_resync(plan, reachable);
-
+    if is_apply && crate::transfer::WorkerPlatform::from_worker(worker).is_windows() {
+        return SyncForceWorkerResult {
+            worker_id: worker.id.0.clone(),
+            plan,
+            reachable: false,
+            outcome: "refused".into(),
+            removed_ok: 0,
+            already_absent: 0,
+            remove_failures: vec![
+                "force-resync requires the POSIX source-ownership protocol; Windows invalidation is unsupported".into(),
+            ],
+            repair_triggered: false,
+            repair_status: None,
+        };
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut output_budget = crate::GC_OUTPUT_LIMIT;
+    // One worker budget covers reachability and every invalidation. Streaming
+    // SSH retains local child custody and a bounded stdout/stderr aggregate.
+    let reachable =
+        match crate::run_gc_surface_command(worker, "true", deadline, &mut output_budget).await {
+            Ok(out) => out.success(),
+            Err(_) => false,
+        };
+    let managed_base = &plan.managed_base;
+    let report = apply_force_resync(&plan, reachable);
     let mut removed_ok = 0usize;
+    let mut already_absent = 0usize;
     let mut remove_failures = Vec::new();
     let mut repair_triggered = false;
     let mut repair_status = None;
 
     if is_apply && reachable {
         for path in &report.invalidated {
-            // Defense-in-depth: never rm a path that is not strictly under the
-            // managed base, even though plan_force_resync already gated it.
             if !is_safe_invalidation_target(path, managed_base) {
                 remove_failures.push(format!(
                     "{} (refused at SSH boundary: not strictly under managed base)",
@@ -258,44 +299,65 @@ async fn apply_on_worker(
                 ));
                 continue;
             }
-            let cmd = remote_rm_command(path);
-            match run_setup_ssh_command(worker, &cmd).await {
-                Ok(out) if out.status.success() => removed_ok += 1,
+            let command = match remote_invalidation_command(path, managed_base) {
+                Ok(command) => command,
+                Err(error) => {
+                    remove_failures.push(format!("{} ({error})", path.display()));
+                    continue;
+                }
+            };
+            match crate::run_gc_surface_command(worker, &command, deadline, &mut output_budget)
+                .await
+            {
+                Ok(out) if out.success() => match invalidation_receipt(&out.stdout) {
+                    Ok(InvalidationReceipt::Removed) => removed_ok += 1,
+                    Ok(InvalidationReceipt::Absent) => already_absent += 1,
+                    Err(error) => {
+                        remove_failures.push(format!("{} ({error})", path.display()));
+                    }
+                },
                 Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
                     remove_failures.push(format!(
                         "{} (exit {}: {})",
                         path.display(),
-                        out.status.code().unwrap_or(-1),
-                        stderr.trim()
+                        out.exit_code,
+                        out.stderr.trim()
                     ));
                 }
-                Err(e) => {
-                    remove_failures.push(format!("{} (ssh error: {e})", path.display()));
+                Err(error) => {
+                    remove_failures.push(format!("{} (ssh error: {error})", path.display()));
                 }
             }
         }
 
-        // Trigger a daemon-driven convergence repair so the closure re-syncs.
-        // Best-effort: the next build re-syncs naturally even if this fails.
-        let (triggered, status) = trigger_repair(worker).await;
-        repair_triggered = triggered;
-        repair_status = status;
+        // The next build also resyncs naturally. Never claim this repair step
+        // after any selected cache failed its guarded invalidation.
+        if remove_failures.is_empty() && !plan.has_refusals() {
+            let (triggered, status) = trigger_repair(worker).await;
+            repair_triggered = triggered;
+            repair_status = status;
+        }
     }
 
     let outcome = if !is_apply {
         "preview"
-    } else if reachable {
+    } else if reachable && remove_failures.is_empty() && !plan.has_refusals() {
         "applied"
+    } else if removed_ok > 0 {
+        "partially_applied"
+    } else if reachable {
+        "refused"
     } else {
         "deferred_worker_unavailable"
     };
 
     SyncForceWorkerResult {
         worker_id: worker.id.0.clone(),
+        plan,
         reachable,
         outcome: outcome.to_string(),
         removed_ok,
+        already_absent,
         remove_failures,
         repair_triggered,
         repair_status,
@@ -330,38 +392,52 @@ fn render_human(result: &SyncForceResult, ctx: &OutputContext) {
         style.key("project:"),
         style.value(&result.project)
     );
-    println!(
-        "  {} {}",
-        style.key("managed base:"),
-        style.value(&result.managed_base)
-    );
-    let mode = if result.applied {
+    let mode = if result.force && !result.dry_run {
         style.warning("APPLY (destructive)")
     } else {
         style.info("preview (no destructive action)")
     };
     println!("  {} {}", style.key("mode:"), mode);
-
     println!(
-        "  {} {} closure root(s), {} planned invalidation(s), {} refused",
-        style.key("plan:"),
+        "  {} {}",
+        style.key("closure roots:"),
         style.value(&result.closure_roots.len().to_string()),
-        style.value(&result.planned_invalidations.len().to_string()),
-        style.value(&result.refused.len().to_string()),
     );
-    for path in &result.planned_invalidations {
-        println!("    {} {}", style.muted("invalidate:"), path);
-    }
-    for refused in &result.refused {
+
+    let render_plan = |plan: &ForceResyncPlan| {
         println!(
-            "    {} {} ({})",
-            style.error("REFUSED:"),
-            refused.worker_cache_path,
-            style.muted(&refused.reason)
+            "    {} {}",
+            style.key("managed base:"),
+            style.value(&plan.managed_base.display().to_string())
         );
-    }
+        println!(
+            "    {} {} planned invalidation(s), {} refused",
+            style.key("plan:"),
+            style.value(&plan.invalidations.len().to_string()),
+            style.value(&plan.refused.len().to_string()),
+        );
+        for action in &plan.invalidations {
+            println!(
+                "      {} {}",
+                style.muted("invalidate:"),
+                action.worker_cache_path.display()
+            );
+        }
+        for refused in &plan.refused {
+            println!(
+                "      {} {} ({})",
+                style.error("REFUSED:"),
+                refused.worker_cache_path.display(),
+                style.muted(&refused.reason)
+            );
+        }
+    };
 
     if result.workers.is_empty() {
+        if let Some(plan) = &result.default_plan {
+            println!("  {}", style.key("default staging preview:"));
+            render_plan(plan);
+        }
         println!(
             "  {}",
             style.muted("no target worker selected (use --worker <id> or --all to act)")
@@ -369,21 +445,31 @@ fn render_human(result: &SyncForceResult, ctx: &OutputContext) {
         return;
     }
 
-    for w in &result.workers {
-        let status = match w.outcome.as_str() {
+    for worker in &result.workers {
+        let status = match worker.outcome.as_str() {
             "applied" => style.success(&format!(
-                "applied ({} removed, {} failed)",
-                w.removed_ok,
-                w.remove_failures.len()
+                "applied ({} removed, {} already absent)",
+                worker.removed_ok, worker.already_absent
             )),
+            "partially_applied" => style.warning(&format!(
+                "partially applied ({} removed, {} failed)",
+                worker.removed_ok,
+                worker.remove_failures.len()
+            )),
+            "refused" => style.error("refused (no confirmed removal)"),
             "deferred_worker_unavailable" => style.warning("deferred (worker unreachable)"),
             _ => style.info("preview"),
         };
-        println!("  {} {}", style.key(&format!("{}:", w.worker_id)), status);
-        for failure in &w.remove_failures {
+        println!(
+            "  {} {}",
+            style.key(&format!("{}:", worker.worker_id)),
+            status
+        );
+        render_plan(&worker.plan);
+        for failure in &worker.remove_failures {
             println!("      {} {}", style.error("remove failed:"), failure);
         }
-        if let Some(repair) = &w.repair_status {
+        if let Some(repair) = &worker.repair_status {
             println!("      {} {}", style.muted("convergence repair:"), repair);
         }
     }
@@ -434,23 +520,146 @@ mod tests {
         assert!(!plan.has_refusals());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn shell_single_quote_escapes_embedded_quote() {
-        assert_eq!(shell_single_quote("abc"), "'abc'");
-        assert_eq!(shell_single_quote("a b"), "'a b'");
-        // The classic single-quote escape: ' -> '\''
-        assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+    fn worker_plans_match_the_real_cache_warm_destinations() {
+        let roots = vec![
+            PathBuf::from("/data/projects/primary"),
+            PathBuf::from("/data/projects/dependency"),
+        ];
+        let configured = rch_common::TransferConfig {
+            remote_base: "/var/cache/rch-default".into(),
+            ..Default::default()
+        };
+        let mut plans = Vec::new();
+        for (id, root, expected) in [
+            ("default", None, "/var/cache/rch-default"),
+            ("first", Some("/mnt/worker-one/rch"), "/mnt/worker-one/rch"),
+            (
+                "second",
+                Some("/Volumes/Build Disk/$HOME/'quoted/rch///"),
+                "/Volumes/Build Disk/$HOME/'quoted/rch",
+            ),
+        ] {
+            let worker = WorkerConfig {
+                id: rch_common::WorkerId::new(id),
+                remote_base: root.map(str::to_owned),
+                ..Default::default()
+            };
+            let plan = plan_for_worker(&worker, &roots, &configured).unwrap();
+            assert_eq!(plan.managed_base, Path::new(expected));
+            assert!(!plan.has_refusals());
+            assert_eq!(plan.invalidations.len(), roots.len());
+            for (root, action) in roots.iter().zip(&plan.invalidations) {
+                let pipeline = crate::cache_warm_pipeline(
+                    root,
+                    &project_id_from_path(root),
+                    "0123456789abcdef",
+                    &configured,
+                    &worker,
+                    0,
+                )
+                .unwrap();
+                let destination = PathBuf::from(pipeline.remote_path());
+                assert_eq!(
+                    destination.parent().unwrap(),
+                    action.worker_cache_path.as_path(),
+                    "force-resync must invalidate the parent containing this worker's warmed hash"
+                );
+                assert!(
+                    remote_invalidation_command(&action.worker_cache_path, &plan.managed_base)
+                        .is_ok(),
+                    "the exact selected literal scope must pass the guarded command builder"
+                );
+            }
+            plans.push(plan);
+        }
+        assert_ne!(
+            plans[1].invalidations[0].worker_cache_path,
+            plans[2].invalidations[0].worker_cache_path
+        );
+        assert_eq!(configured.remote_base, "/var/cache/rch-default");
     }
 
     #[test]
-    fn remote_rm_command_is_quoted_and_guarded() {
-        let cmd = remote_rm_command(Path::new("/tmp/rch/myproj"));
-        assert_eq!(cmd, "rm -rf -- '/tmp/rch/myproj'");
-        // A path with a space stays a single shell token.
-        let cmd = remote_rm_command(Path::new("/tmp/rch/my proj"));
-        assert_eq!(cmd, "rm -rf -- '/tmp/rch/my proj'");
-        // Always has the -- option terminator before the path.
-        assert!(cmd.contains(" -- '"));
+    fn worker_plans_reject_invalid_roots_before_dispatch() {
+        let roots = [PathBuf::from("/data/projects/demo")];
+        for root in ["~/rch", "/tmp", "/mnt/rch/../outside", "/mnt/build\nrch"] {
+            let worker = WorkerConfig {
+                id: rch_common::WorkerId::new("invalid-root"),
+                remote_base: Some(root.into()),
+                ..Default::default()
+            };
+            assert!(
+                plan_for_worker(&worker, &roots, &Default::default()).is_err(),
+                "{root:?}"
+            );
+        }
+        let invalid_fallback = rch_common::TransferConfig {
+            remote_base: "/".into(),
+            ..Default::default()
+        };
+        assert!(plan_for_worker(&Default::default(), &roots, &invalid_fallback).is_err());
+    }
+
+    #[tokio::test]
+    async fn windows_apply_preserves_the_native_preview_scope_and_refuses_before_transport() {
+        let worker = WorkerConfig {
+            id: rch_common::WorkerId::new("windows"),
+            host: "must-not-contact.invalid".into(),
+            tags: vec!["os:windows".into()],
+            ..Default::default()
+        };
+        let roots = [PathBuf::from("/data/projects/demo")];
+        let plan = plan_for_worker(&worker, &roots, &Default::default()).unwrap();
+        assert_eq!(plan.managed_base, Path::new("C:/rch"));
+        let result = apply_on_worker(&worker, plan, true).await;
+        assert_eq!(result.outcome, "refused");
+        assert_eq!(result.plan.managed_base, Path::new("C:/rch"));
+        assert_eq!(result.removed_ok, 0);
+        assert_eq!(result.already_absent, 0);
+        assert!(!result.repair_triggered);
+        assert!(!result.reachable);
+        assert!(result.remove_failures[0].contains("Windows invalidation is unsupported"));
+    }
+
+    #[test]
+    fn invalidation_rejects_scope_changes_before_worker_dispatch() {
+        for (base, target) in [
+            ("/", "/project"),
+            ("relative/base", "relative/base/project"),
+            ("/tmp/rch", "/tmp/rch"),
+            ("/tmp/rch", "/tmp/rch/project/nested"),
+            ("/tmp/rch", "/tmp/rch/../outside"),
+            ("/tmp/rch", "/tmp/other/project"),
+        ] {
+            assert!(
+                remote_invalidation_command(Path::new(target), Path::new(base)).is_err(),
+                "{base:?} {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalidation_requires_one_final_retirement_receipt() {
+        assert_eq!(
+            invalidation_receipt("RCH_GC_GATES handles=1 procs=1\nRCH_SYNC_INVALIDATED removed\n")
+                .unwrap(),
+            InvalidationReceipt::Removed
+        );
+        assert_eq!(
+            invalidation_receipt("RCH_SYNC_INVALIDATED absent\n").unwrap(),
+            InvalidationReceipt::Absent
+        );
+        for output in [
+            "",
+            "RCH_SYNC_INVALIDATED removed",
+            "RCH_SYNC_INVALIDATED removed\npartial\n",
+            "RCH_SYNC_INVALIDATED removed\nRCH_SYNC_INVALIDATED removed\n",
+            "RCH_SYNC_INVALIDATED unknown\n",
+        ] {
+            assert!(invalidation_receipt(output).is_err(), "{output:?}");
+        }
     }
 
     #[test]
@@ -477,31 +686,89 @@ mod tests {
     }
 
     #[test]
-    fn result_serializes_with_expected_shape() {
+    fn result_serializes_worker_scopes_and_preserves_guarded_apply_failures() {
+        let roots = [PathBuf::from("/data/projects/x")];
+        let first_plan =
+            plan_force_resync(&stale_roots_for(&roots, Path::new(BASE)), Path::new(BASE));
+        let second_base = Path::new("/mnt/second/rch");
+        let second_plan = plan_force_resync(&stale_roots_for(&roots, second_base), second_base);
+        let mut second = SyncForceWorkerResult {
+            worker_id: "second".into(),
+            plan: second_plan,
+            reachable: true,
+            outcome: "applied".into(),
+            removed_ok: 1,
+            already_absent: 0,
+            remove_failures: vec![],
+            repair_triggered: true,
+            repair_status: Some("ok".into()),
+        };
+        let first = SyncForceWorkerResult {
+            worker_id: "first".into(),
+            plan: first_plan.clone(),
+            ..second.clone()
+        };
+        second.removed_ok = 0;
+        second.already_absent = 1;
         let result = SyncForceResult {
-            project: "/data/projects/x".to_string(),
-            managed_base: BASE.to_string(),
+            project: "/data/projects/x".into(),
             force: true,
             dry_run: false,
             applied: true,
-            closure_roots: vec!["/data/projects/x".to_string()],
-            planned_invalidations: vec!["/tmp/rch/x".to_string()],
-            refused: vec![],
-            workers: vec![SyncForceWorkerResult {
-                worker_id: "css".to_string(),
-                reachable: true,
-                outcome: "applied".to_string(),
-                removed_ok: 1,
-                remove_failures: vec![],
-                repair_triggered: true,
-                repair_status: Some("ok".to_string()),
-            }],
+            closure_roots: vec!["/data/projects/x".into()],
+            default_plan: None,
+            workers: vec![first, second],
         };
         let json = serde_json::to_value(&result).expect("serializes");
         assert_eq!(json["applied"], true);
-        assert_eq!(json["managed_base"], BASE);
+        assert!(json.get("managed_base").is_none());
+        assert!(json.get("default_plan").is_none());
+        assert_eq!(json["workers"][0]["plan"]["managed_base"], BASE);
+        assert_eq!(
+            json["workers"][1]["plan"]["managed_base"],
+            "/mnt/second/rch"
+        );
+        assert_ne!(
+            json["workers"][0]["plan"]["invalidations"][0]["worker_cache_path"],
+            json["workers"][1]["plan"]["invalidations"][0]["worker_cache_path"]
+        );
         assert_eq!(json["workers"][0]["outcome"], "applied");
         assert_eq!(json["workers"][0]["removed_ok"], 1);
         assert_eq!(json["workers"][0]["repair_status"], "ok");
+        assert_eq!(json["workers"][1]["already_absent"], 1);
+        assert!(!apply_failed(&result));
+
+        // The live output boundary uses this same decision before emitting a
+        // JSON success envelope, retaining all partial per-worker evidence.
+        let mut result = result;
+        for outcome in [
+            "refused",
+            "partially_applied",
+            "deferred_worker_unavailable",
+        ] {
+            result.workers[0].outcome = outcome.into();
+            assert!(apply_failed(&result), "{outcome}");
+        }
+        result.workers[0].outcome = "applied".into();
+        result.workers[0]
+            .plan
+            .refused
+            .push(rch_common::force_resync::RefusedInvalidation {
+                local_root: "/data/projects/y".into(),
+                worker_cache_path: "/outside".into(),
+                reason: "outside managed base".into(),
+            });
+        assert!(apply_failed(&result));
+        result.dry_run = true;
+        assert!(!apply_failed(&result));
+
+        result.force = false;
+        result.applied = false;
+        result.workers.clear();
+        result.default_plan = Some(first_plan);
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["default_plan"]["managed_base"], BASE);
+        assert_eq!(json["workers"], serde_json::json!([]));
+        assert!(!apply_failed(&result));
     }
 }

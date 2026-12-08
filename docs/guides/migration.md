@@ -42,13 +42,13 @@ result envelope on stdout and workload output on stderr. Do not alias the old
 executable blindly: legacy SSH target flags migrate to configured RCH workers,
 and result records use RCH's schema, not remote-test's.
 
-The embedded structural planner needs controller `python3` (stdlib only, launched
-with `-I`; no installed remote-test imports). Explicit shell execution needs Bash
-on the executing host; guarded local shell execution uses `/bin/bash`. Local PTY
-execution also needs `/usr/bin/python3`; remote PTY execution needs the worker's
-`script` utility. Provision worker language runtimes, toolchains, SSH, and package
-credentials separately. Planner failure or unsupported grammar can leave a
-command local: this mechanism is not a security or permission boundary.
+The structural planner runs inside `rch` using its bounded Rust shell parser.
+Explicit shell execution needs Bash on the executing host; guarded local shell
+execution uses `/bin/bash`. The Linux local PTY broker also runs inside `rch`.
+Remote PTY execution needs the worker's `script` utility. Provision worker
+language runtimes, toolchains, SSH, and package credentials separately. Planner
+failure or unsupported grammar follows the resolved execution policy, including
+strict-remote refusal.
 
 ### Shared workspace configuration
 
@@ -379,7 +379,7 @@ cargo test && pytest -q
 ```
 
 A standalone native compiler command keeps the existing fast path. Compound
-planning uses the bounded embedded Python 3 helper; native configuration
+planning uses the bounded in-process Rust parser; native configuration
 confidence/allowlist exclusions are not retried as verification bypasses.
 Ordinary local components, authored quoting, `cd`, conditional operators and
 redirections are retained. Agent permission checking remains required for the
@@ -569,7 +569,8 @@ it fails the job explicitly; incomplete output is never reported as a full log.
 RTK tracking defaults are placed under the job output directory too. These
 retained directories are not automatically deleted; the operator owns retention.
 Do not pass `--env RTK_TEE_DIR=...` or embed your own tee-directory override.
-Python 3 and the requested RTK/tools must be available on the worker.
+The matching `rch-wkr` binary and requested RTK/tools must be available on the
+worker. Native worker operations own RTK capture and result-directory probes.
 
 Raw shared execution uploads its generated shell program on a separate,
 source-fenced preparation channel to `<completion>.launch` beneath
@@ -711,10 +712,11 @@ spawning `kill(1)` during cancellation, but cannot force blocked filesystem I/O
 to finish or make a D-state process immediately reapable.
 
 Source admission, namespace setup, reusable source-pair ownership and durable
-execution completion now flush the named records/directories with isolated
-Python `os.fsync`, not utility-dependent filesystem-wide `sync`. Python must be
-available on the worker. Missing Python, unsupported objects or any failed
-barrier refuses confirmation; there is no broader-flush fallback. Private record
+execution completion flush named records and directories through native worker
+operations and the retained source-registry helper. The retained helper uses
+isolated Python `os.fsync`, so that path still requires Python on the worker.
+Unavailable helpers, unsupported objects or failed barriers refuse confirmation.
+Private record
 bytes, quarantine evidence, rename source/destination directories and newly
 created ancestors remain explicitly covered. No-follow opens reject record
 symlinks, while validated topology aliases and ordinary ancestor aliases retain
@@ -984,13 +986,23 @@ During migration, mixed states are expected temporarily. Treat them explicitly:
 |---|---|---|
 | `projects_root_ok=true` | Topology healthy | Keep worker eligible |
 | `alias_missing` | `/dp` missing | Re-run setup, verify symlink creation |
-| `alias_wrong_target:*` | `/dp` points elsewhere | Repoint alias, re-run probe |
-| `alias_not_symlink` | `/dp` exists but wrong type | Manual repair (safe remove/recreate symlink) |
+| `alias_wrong_target:*` | `/dp` points elsewhere | Preserve both roots; select a compatible worker or have the operator reconcile the mapping after inspecting source owners |
+| `alias_not_symlink` | `/dp` exists but wrong type | Preserve the existing directory and its data; investigate its intended ownership before any operator repair |
+| `alias_not_directory` | The alias resolves to a file or another non-directory object | Preserve the existing object; select a compatible worker or have the operator correct the mapping safely |
 | `canonical_not_directory` | `/data/projects` exists but invalid type | Manual integrity remediation before retry |
 | `canonical_missing` | canonical root absent | Re-run setup, confirm directory creation |
+| `source_topology_incompatible` | This worker rejected the dispatcher's requested physical mapping | Select a compatible worker; after safe operator correction, run `rch workers capabilities --refresh` to revalidate the exact mapping |
 
 Workers with topology failures must remain excluded from remote scheduling until
 explicit revalidation confirms recovery.
+
+The worker's default `projects_root_ok` check does not prove compatibility with
+every dispatcher layout. A persisted `source_topology_mismatches` entry remains
+ineligible for its exact mapping even if the worker's default topology is healthy.
+Such permanent refusals exit 1; temporary source ownership contention retains
+the bounded retry policy and retryable exit 103. See the [configuration
+guide](configuration.md#worker-compatibility-and-permanent-namespace-refusals)
+for diagnostics and recovery without replacing existing aliases or source roots.
 
 ## Validation Checklist (Per Phase Gate)
 

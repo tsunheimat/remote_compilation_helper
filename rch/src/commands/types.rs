@@ -11,7 +11,7 @@ use rch_common::{
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::status_types::WorkerCapabilitiesFromApi;
+use crate::status_types::{WorkerCapabilitiesFromApi, WorkerCapabilitiesRefreshFromApi};
 
 // =============================================================================
 // Worker Response Types
@@ -47,6 +47,12 @@ pub struct WorkerInfo {
     pub speedscore: Option<f64>,
     #[serde(flatten)]
     pub disk: WorkerDiskInfo,
+    /// Source-root pairs this worker has refused; not a global health failure.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source_topology_mismatches: Vec<rch_common::SourceTopologyMismatch>,
+    /// Current durable administrative intent, independent of worker health.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_disable: Option<rch_common::bypass_record::AdminDisableRecord>,
 }
 
 impl From<&WorkerConfig> for WorkerInfo {
@@ -60,6 +66,8 @@ impl From<&WorkerConfig> for WorkerInfo {
             tags: w.tags.clone(),
             speedscore: None,
             disk: WorkerDiskInfo::default(),
+            source_topology_mismatches: Vec::new(),
+            admin_disable: None,
         }
     }
 }
@@ -69,6 +77,38 @@ impl From<&WorkerConfig> for WorkerInfo {
 pub struct WorkersListResponse {
     pub workers: Vec<WorkerInfo>,
     pub count: usize,
+}
+
+/// An explicit observation requested by the operator, never inferred from prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum DisabledWorkerCheck {
+    /// Check that SSH and the worker health command answer now.
+    Connectivity,
+    /// Check the complete x86-64-v3 CPU baseline, including AVX2.
+    CpuV3,
+    /// Check fresh build, temporary, and tightest-filesystem free space.
+    Disk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisableReviewOutcome {
+    ConditionPresent,
+    ConditionCleared,
+    Unknown,
+    NotDisabled,
+}
+
+/// Fresh evidence for one chosen criterion. This never changes admission intent.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkerDisableReview {
+    pub check: DisabledWorkerCheck,
+    pub outcome: DisableReviewOutcome,
+    pub reviewed_unix_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_free_gib: Option<f64>,
+    pub detail: String,
 }
 
 /// Worker probe result.
@@ -90,11 +130,26 @@ pub struct WorkerProbeResult {
     /// Exact runtime/toolchain capability inventory returned by `rch-wkr`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<WorkerCapabilities>,
+    /// Separate daemon-owned refresh after a successful direct probe. A live
+    /// refresh invalidates old preflight verdicts; it never authorizes a build
+    /// without the daemon's subsequent concrete-toolchain execution check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_refresh: Option<WorkerCapabilitiesRefreshFromApi>,
+    /// Fresh check of this dispatcher's canonical/alias roots, independent of
+    /// the worker-default topology in its capability inventory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_topology: Option<crate::source_topology_probe::SourceTopologyProbe>,
     /// Project-declared rustup components absent from this worker's matching
     /// toolchain. Non-empty means connectivity succeeded but command admission
     /// must not report the worker as ready.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_components: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_disable: Option<rch_common::bypass_record::AdminDisableRecord>,
+    /// A matching daemon snapshot was obtained after the direct probe.
+    pub admin_disable_status_known: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_review: Option<WorkerDisableReview>,
     #[serde(flatten)]
     pub disk: WorkerDiskInfo,
 }
@@ -104,9 +159,13 @@ pub struct WorkerProbeResult {
 pub struct WorkerProbeSummary {
     /// Total workers probed.
     pub total: usize,
-    /// Workers that answered the health check successfully.
+    /// Workers that passed connectivity, runtime and applicable namespace checks.
     pub healthy: usize,
-    /// Workers that reachable but failed the health check.
+    /// Workers that pass direct checks but remain administratively held.
+    pub admin_disabled: usize,
+    /// Workers that pass direct checks without a current administrative snapshot.
+    pub admin_unknown: usize,
+    /// Reachable workers that failed health or dispatcher namespace checks.
     pub unhealthy: usize,
     /// Reachable workers missing a project-declared toolchain component.
     pub capability_missing: usize,
@@ -156,6 +215,9 @@ pub struct WorkerActionResponse {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Confirmed durable deadline for a timed worker disable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_unix_ms: Option<u64>,
 }
 
 // =============================================================================
@@ -169,6 +231,8 @@ pub struct DaemonStatusResponse {
     pub socket_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uptime_seconds: Option<u64>,
+    /// Complete fenced admission snapshot; null when it could not be queried.
+    pub admission: Option<serde_json::Value>,
 }
 
 /// System overview response.
@@ -201,6 +265,7 @@ pub struct DaemonReloadResponse {
     pub added: usize,
     pub updated: usize,
     pub removed: usize,
+    pub disk_policy_changed: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -224,6 +289,7 @@ pub struct DaemonLogsResponse {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ConfigShowResponse {
     pub general: ConfigGeneralSection,
+    pub timeouts: ConfigTimeoutsSection,
     pub compilation: ConfigCompilationSection,
     pub transfer: ConfigTransferSection,
     pub environment: ConfigEnvironmentSection,
@@ -273,6 +339,12 @@ pub struct ConfigGeneralSection {
     pub socket_path: String,
 }
 
+/// Bounded slow-path timeout policy.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ConfigTimeoutsSection {
+    pub scale: f64,
+}
+
 /// Compilation configuration section.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ConfigCompilationSection {
@@ -299,6 +371,7 @@ pub struct ConfigTransferSection {
     pub retrieval_min_free_bytes: u64,
     pub compression_level: u32,
     pub exclude_patterns: Vec<String>,
+    pub cargo_retrieval_exclude_dirs: Vec<String>,
     pub remote_base: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_timeout_ms: Option<u64>,
@@ -335,6 +408,7 @@ pub struct ConfigEnvironmentSection {
     pub allowlist: Vec<String>,
     /// Key names only: registry/proxy defaults may contain credentials.
     pub remote_keys: Vec<String>,
+    pub forward_cargo_profile_settings: bool,
 }
 
 /// Circuit breaker configuration section.
@@ -346,6 +420,9 @@ pub struct ConfigCircuitSection {
     pub window_secs: u64,
     pub open_cooldown_secs: u64,
     pub half_open_max_probes: u32,
+    pub command_failure_threshold: u32,
+    pub open_cooldown_max_secs: u64,
+    pub recovery_probe_interval_secs: u64,
 }
 
 /// Output configuration section.
@@ -482,10 +559,23 @@ pub struct SpeedGateDiagnosis {
     pub resources_allow_local: bool,
 }
 
+/// The resolved contract of one explicitly configured automatic job rule.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ConfiguredJobRule {
+    pub name: String,
+    pub result_dirs: Vec<std::path::PathBuf>,
+    /// Retain previous worker outputs and create empty replacements before launch.
+    pub fresh_result_dirs: bool,
+    /// Effective named-tool requirements, including project-wide job policy.
+    pub required_tools: Vec<String>,
+}
+
 /// Diagnose command response for JSON output.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DiagnoseResponse {
     pub classification: Classification,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_rule: Option<ConfiguredJobRule>,
     pub tiers: Vec<ClassificationTier>,
     pub command: String,
     pub normalized_command: String,
@@ -742,4 +832,6 @@ pub struct DoctorResponse {
     pub checks: Vec<DoctorCheck>,
     pub summary: DoctorSummary,
     pub fixes_applied: Vec<DoctorFixApplied>,
+    /// Complete admission state, including owner identity and recovery deadline.
+    pub admission: Option<serde_json::Value>,
 }

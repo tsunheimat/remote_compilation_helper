@@ -22,8 +22,13 @@ mod backpressure;
 mod endpoint;
 mod frame_read;
 mod liveness;
+mod metadata_delivery;
+mod remote_dependency;
 mod rustc_outputs;
 mod rustc_request;
+mod speculation;
+
+pub use speculation::CiPrewarmAuthority;
 
 use asupersync::cx::Cx;
 use asupersync::io::{AsyncWriteExt, BufReader};
@@ -38,6 +43,7 @@ use rabs_protocol::socket_admission::{
 };
 use rabs_protocol::version_negotiation::{Negotiation, VersionHello, VersionRange, negotiate};
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Frame size bound (one JSON line).
@@ -52,11 +58,16 @@ const FRAME_READ_BUFFER_BYTES: usize = 16 * 1024;
 type EdgeStream = BufReader<UnixStream>;
 const CONTROL_WORKERS: usize = 2;
 const SHADOW_WORKERS: usize = 4;
+/// Artifact installs, including accepted live hits. Reserve before asking a
+/// subscriber to wait, so fresh decisions cannot steal its installation slot.
+/// Initial consent retains capacity without a thread. A negotiated metadata
+/// prefix uses one finite ACK on the already-owned installer thread; control
+/// work and all metadata-store locks remain independent of that wait.
 const MATERIALIZATION_WORKERS: usize = 2;
 const PREPARED_ADMISSION_WORKERS: usize = 2;
-/// Live dependency decisions and hit installs: a compiler is waiting on
-/// each. Pre-decision saturation may carry a bounded wrapper retry hint;
-/// no work is queued or capacity retained while that wrapper backs off.
+/// Live dependency decisions: a compiler is waiting on each. Saturation
+/// before a decision may carry a bounded wrapper retry hint; no work is queued
+/// or capacity retained while that wrapper backs off.
 const LIVE_DECISION_WORKERS: usize = 8;
 /// Live dependency completions (capture, durable uploads, publication).
 /// Wrappers retain their outputs until capture is acknowledged, but do not
@@ -76,9 +87,10 @@ struct EdgeLimits {
     prepared_admission: Limit,
     live: Limit,
     live_completion: Limit,
+    remote_execution: Limit,
 }
 impl EdgeLimits {
-    fn new() -> Self {
+    fn new(remote_workers: usize) -> Self {
         Self {
             sessions: Limit::new(MAX_CONNECTIONS),
             control: Limit::new(CONTROL_WORKERS),
@@ -87,6 +99,11 @@ impl EdgeLimits {
             prepared_admission: Limit::new(PREPARED_ADMISSION_WORKERS),
             live: Limit::new(LIVE_DECISION_WORKERS),
             live_completion: Limit::new(LIVE_COMPLETION_WORKERS),
+            // One owned execution lane per configured worker. Long compiler
+            // and transfer waits never occupy decisions or cache-hit installs.
+            remote_execution: Limit::new(
+                remote_workers.min(crate::coord::live_dependency::remote::MAX_DEPENDENCY_WORKERS),
+            ),
         }
     }
 }
@@ -98,6 +115,132 @@ struct EdgeServices {
     prepared_operations:
         Option<std::sync::Arc<crate::coord::prepared_operation::PreparedOperationStore>>,
     live: Option<std::sync::Arc<rustc_request::LiveEdge>>,
+    speculation: std::sync::Arc<std::sync::Mutex<speculation::SpeculationEdge>>,
+    ci_prewarm: Option<std::sync::Arc<CiPrewarmAuthority>>,
+    /// A prepared canonical Cargo operation can consult only its rustc lane.
+    /// It never receives the normal daemon's status, prepared-job, or generic
+    /// cache-serving capabilities.
+    canonical_only: bool,
+    canonical_activity: Option<Arc<CanonicalActivity>>,
+}
+
+/// Completion barrier for one prepared canonical Cargo operation. Cargo can
+/// exit after its wrapper acknowledges captured outputs but before the edge
+/// publishes them. Keep the coordinator alive until those sessions finish.
+/// Admission is sealed only after Cargo's entire process group has stopped.
+#[derive(Debug)]
+pub(crate) struct CanonicalActivity {
+    state: Mutex<CanonicalActivityState>,
+    changed: Condvar,
+}
+
+#[derive(Debug)]
+struct CanonicalActivityState {
+    accepting: bool,
+    active: usize,
+}
+
+impl CanonicalActivity {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(CanonicalActivityState {
+                accepting: true,
+                active: 0,
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn admit(self: &Arc<Self>) -> Option<CanonicalSession> {
+        let mut state = self.state.lock().ok()?;
+        if !state.accepting {
+            return None;
+        }
+        state.active = state.active.checked_add(1)?;
+        Some(CanonicalSession(Arc::clone(self)))
+    }
+
+    /// Seal before testing the counter: an accepted-but-not-yet-counted socket
+    /// must be refused before hello or request handling rather than racing a
+    /// transient zero. A live wrapper that already received a capture receipt
+    /// necessarily owns a counted session, including a queued final ACK.
+    pub(crate) fn seal_and_wait(
+        &self,
+        budget: Duration,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let deadline = std::time::Instant::now()
+            .checked_add(budget)
+            .ok_or("canonical publication drain deadline overflow")?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "canonical activity lock poisoned")?;
+        state.accepting = false;
+        loop {
+            if stopped() {
+                return Err("canonical coordinator stopped before publication drain".into());
+            }
+            if state.active == 0 {
+                return Ok(());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "canonical publication drain timed out with {} active sessions",
+                    state.active
+                ));
+            }
+            let wait = deadline.duration_since(now).min(Duration::from_millis(50));
+            (state, _) = self
+                .changed
+                .wait_timeout(state, wait)
+                .map_err(|_| "canonical activity lock poisoned during drain")?;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_sessions(&self) -> usize {
+        self.state.lock().unwrap().active
+    }
+}
+
+struct CanonicalSession(Arc<CanonicalActivity>);
+impl Drop for CanonicalSession {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active = state.active.saturating_sub(1);
+        self.0.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod canonical_activity_tests {
+    use super::*;
+
+    #[test]
+    fn sealing_covers_admitted_sessions_and_refuses_late_registration() {
+        let activity = CanonicalActivity::new();
+        let session = activity.admit().unwrap();
+        assert_eq!(activity.active_sessions(), 1);
+        // A zero budget is a deterministic deadline, not a sleep-based claim
+        // that a captured-but-unpublished session has finished.
+        let error = activity
+            .seal_and_wait(Duration::ZERO, || false)
+            .unwrap_err();
+        assert!(error.contains("1 active sessions"), "{error}");
+        assert!(
+            activity.admit().is_none(),
+            "late accepted sockets must not gain authority"
+        );
+        assert_eq!(activity.active_sessions(), 1);
+        drop(session);
+        assert!(activity.seal_and_wait(Duration::ZERO, || false).is_ok());
+    }
 }
 
 /// The daemon's own hello (transport v1..=1, application v1..=1).
@@ -130,13 +273,92 @@ pub struct EdgeServerConfig {
     /// The live registry/Git dependency lane (opt-in). `None` keeps every
     /// `rustc-request` in shadow mode.
     pub live_dependency: Option<crate::coord::live_dependency::LiveDependencyLane>,
+    /// Coordinator-configured S011 CI canonical prewarm trust-promotion
+    /// authority (opt-in, fail-closed when `None`).
+    pub ci_prewarm: Option<std::sync::Arc<CiPrewarmAuthority>>,
 }
 
 /// One NDJSON event on stderr. Values are JSON-encoded, so a reason that
 /// quotes a path or an OS error with backslashes or newlines stays one
 /// parseable line instead of silently dropping out of the decision trail.
-fn log_line(kind: &str, fields: &[(&str, &str)]) {
-    eprintln!("{}", render_log_line(kind, fields));
+pub(crate) fn log_line(kind: &str, fields: &[(&str, &str)]) {
+    report_log_line(&render_log_line(kind, fields));
+}
+
+fn log_json_line(value: &serde_json::Value) {
+    report_log_line(&value.to_string());
+}
+
+#[cfg(target_os = "linux")]
+static DIAGNOSTIC_OUTPUT: Mutex<()> = Mutex::new(());
+#[cfg(target_os = "linux")]
+const DIAGNOSTIC_BUDGET: Duration = Duration::from_millis(100);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn write_bounded_log_line(
+    output: &impl std::os::fd::AsFd,
+    line: &str,
+) -> std::io::Result<()> {
+    write_log_line_until(
+        output,
+        line,
+        &DIAGNOSTIC_OUTPUT,
+        std::time::Instant::now() + DIAGNOSTIC_BUDGET,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn write_log_line_until(
+    output: &impl std::os::fd::AsFd,
+    line: &str,
+    writers: &Mutex<()>,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    let _writer = loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "diagnostic writer admission deadline exceeded",
+            ));
+        }
+        match writers.try_lock() {
+            Ok(writer) => break writer,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(std::io::Error::other("diagnostic writer lock poisoned"));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+        }
+    };
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let output = crate::controlled_output::ControlledOutput::new(output, &stopped, deadline)?;
+    write_log_line(output, line)
+}
+
+/// On Linux, a stopped pipe/socket log consumer cannot retain an admission,
+/// endpoint lease or runtime worker. Writer admission and output share one
+/// deadline, so brief contention can retain a complete framed record without
+/// extending the budget behind a stopped consumer.
+pub(crate) fn report_log_line(line: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = write_bounded_log_line(&std::io::stderr(), line);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = write_log_line(std::io::stderr().lock(), line);
+    }
+}
+
+pub(crate) fn write_log_line(mut output: impl std::io::Write, line: &str) -> std::io::Result<()> {
+    // Cargo can share this descriptor and stop partway through a diagnostic.
+    // Render before writing, including both delimiters: bounded control events
+    // fit PIPE_BUF and cannot absorb or be split by another writer's text.
+    // Each caller retains its existing policy for stderr write failures.
+    let frame = format!("\n{line}\n");
+    std::io::Write::write_all(&mut output, frame.as_bytes())
 }
 
 /// Field order is preserved (a `Map` would sort it) for human readers.
@@ -157,13 +379,86 @@ fn render_log_line(kind: &str, fields: &[(&str, &str)]) -> String {
 ///
 /// [`DaemonRunOptions`]: rabs_asupersync::daemon_runtime::DaemonRunOptions
 pub fn edge_work(config: EdgeServerConfig) -> SubsystemWork {
-    Box::new(move |cx, shutdown| Box::pin(serve(cx, shutdown, config)))
+    Box::new(move |cx, shutdown| Box::pin(serve(cx, shutdown, config, None)))
+}
+
+/// A build-scoped endpoint for a coordinator-owned canonical Cargo driver.
+/// The retained path capability is constructed only after source/toolchain
+/// capture and graph admission; request JSON cannot create or replace it.
+pub(crate) fn canonical_edge_work(
+    config: EdgeServerConfig,
+    paths: std::sync::Arc<crate::coord::live_dependency::canonical::CanonicalPaths>,
+    activity: Arc<CanonicalActivity>,
+) -> SubsystemWork {
+    let binding = CanonicalBinding {
+        paths,
+        activity,
+        remote: CanonicalRemote::FromEnvironment,
+    };
+    Box::new(move |cx, shutdown| Box::pin(serve(cx, shutdown, config, Some(binding))))
+}
+
+/// Bind one canonical operation to the persistent service's immutable worker
+/// pool. `None` is an explicit local-only choice made by that service, never a
+/// request to read process environment again when this endpoint starts.
+/// Sharing the exact pool preserves pending-action claims, worker occupancy,
+/// cooldown and durable admission ownership across simultaneous operations.
+pub(crate) fn canonical_edge_work_shared(
+    config: EdgeServerConfig,
+    paths: Arc<crate::coord::live_dependency::canonical::CanonicalPaths>,
+    activity: Arc<CanonicalActivity>,
+    remote: Option<Arc<crate::coord::live_dependency::remote::RemoteDependencies>>,
+    executions: Option<Arc<crate::coord::live_dependency::remote::SharedRemoteExecutions>>,
+) -> SubsystemWork {
+    let binding = CanonicalBinding {
+        paths,
+        activity,
+        remote: CanonicalRemote::Shared { remote, executions },
+    };
+    Box::new(move |cx, shutdown| Box::pin(serve(cx, shutdown, config, Some(binding))))
+}
+
+enum CanonicalRemote {
+    FromEnvironment,
+    Shared {
+        remote: Option<Arc<crate::coord::live_dependency::remote::RemoteDependencies>>,
+        executions: Option<Arc<crate::coord::live_dependency::remote::SharedRemoteExecutions>>,
+    },
+}
+
+struct CanonicalBinding {
+    paths: Arc<crate::coord::live_dependency::canonical::CanonicalPaths>,
+    activity: Arc<CanonicalActivity>,
+    remote: CanonicalRemote,
+}
+
+impl CanonicalBinding {
+    fn live_edge(
+        &self,
+        lane: crate::coord::live_dependency::LiveDependencyLane,
+        state: &std::path::Path,
+    ) -> Result<rustc_request::LiveEdge, String> {
+        match &self.remote {
+            CanonicalRemote::FromEnvironment => {
+                rustc_request::LiveEdge::canonical_configured(lane, Arc::clone(&self.paths), state)
+            }
+            CanonicalRemote::Shared { remote, executions } => {
+                Ok(rustc_request::LiveEdge::canonical_shared(
+                    lane,
+                    Arc::clone(&self.paths),
+                    remote.clone(),
+                    executions.clone(),
+                ))
+            }
+        }
+    }
 }
 
 async fn serve(
     cx: Cx,
     mut shutdown: ShutdownReceiver,
     config: EdgeServerConfig,
+    canonical: Option<CanonicalBinding>,
 ) -> Result<(), String> {
     let listener = endpoint::bind(&config.socket_path, FRAME_IO_BUDGET).await?;
     // The endpoint owner just checked the exact bound inode, kernel UID and
@@ -192,6 +487,7 @@ async fn serve(
     // Acceptor and connections remain region-owned. Each admitted blocking
     // operation also owns a join guard; abort cannot leave a detached writer.
     let acceptor_cx = cx.clone();
+    let canonical_only = canonical.is_some();
     let services = EdgeServices {
         shadow,
         coord: config.coord.clone(),
@@ -199,9 +495,29 @@ async fn serve(
         live: config
             .live_dependency
             .clone()
-            .map(|lane| std::sync::Arc::new(rustc_request::LiveEdge::new(lane))),
+            .map(|lane| {
+                match &canonical {
+                    Some(binding) => binding.live_edge(lane, &config.state_dir),
+                    None => rustc_request::LiveEdge::configured(lane, &config.state_dir),
+                }
+                .map(std::sync::Arc::new)
+            })
+            .transpose()?,
+        speculation: std::sync::Arc::new(std::sync::Mutex::new(
+            speculation::SpeculationEdge::default(),
+        )),
+        ci_prewarm: config.ci_prewarm.clone(),
+        canonical_only,
+        canonical_activity: canonical
+            .as_ref()
+            .map(|binding| Arc::clone(&binding.activity)),
     };
-    let limits = EdgeLimits::new();
+    let limits = EdgeLimits::new(
+        services
+            .live
+            .as_ref()
+            .map_or(0, |live| live.remote_worker_count()),
+    );
     let acceptor = cx
         .spawn(move |cx| accept_loop(cx, listener, policy, socket_evidence, services, limits))
         .map_err(|e| format!("acceptor spawn: {e:?}"))?;
@@ -239,10 +555,23 @@ async fn accept_loop(
                     return;
                 };
                 connection_id = id;
+                let session = if let Some(activity) = &services.canonical_activity {
+                    let Some(session) = activity.admit() else {
+                        drop(stream);
+                        continue;
+                    };
+                    Some(session)
+                } else {
+                    None
+                };
                 let services = services.clone();
                 let limits = limits.clone();
                 let endpoint_owner = std::sync::Arc::clone(&listener.owner);
                 let spawned = cx.spawn(move |cx| async move {
+                    // This guard is captured BEFORE spawn and outlives the
+                    // complete connection future, including joined publication
+                    // work on cancellation. No zero-counter scheduling gap.
+                    let _canonical_session = session;
                     // Outlives handle_connection, including cancellation that
                     // drops its joined blocking-work owners. A replacement
                     // daemon cannot acquire this endpoint during that cleanup.
@@ -347,6 +676,10 @@ async fn handle_connection(
         coord,
         prepared_operations,
         live,
+        speculation,
+        ci_prewarm,
+        canonical_only,
+        canonical_activity: _,
     } = services;
     let trace = format!("edge-conn-{id}");
     // Admission: kernel peer credentials against the policy.
@@ -424,14 +757,39 @@ async fn handle_connection(
             break;
         };
         let reply = match serde_json::from_slice::<serde_json::Value>(&frame) {
+            Ok(value)
+                if canonical_only
+                    && !matches!(
+                        value.get("kind").and_then(|kind| kind.as_str()),
+                        Some("rustc-request" | "native-request")
+                    ) =>
+            {
+                refusal(
+                    "canonical-build-socket",
+                    "this operation grants only canonical compiler and selected native requests",
+                )
+            }
             Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("status") => {
-                status_on_lane(&limits.control, coord.clone()).await
+                let remote = live
+                    .as_ref()
+                    .and_then(|edge| edge.remote_configuration())
+                    .cloned();
+                status_on_lane(
+                    &limits.control,
+                    coord.clone(),
+                    live.is_some(),
+                    remote,
+                    prepared_operations.clone(),
+                )
+                .await
             }
             Ok(value)
                 if matches!(
                     value.get("kind").and_then(|k| k.as_str()),
                     Some(
                         "prepared-submit"
+                            | "prepared-submit-allocated"
+                            | "prepared-submit-pool"
                             | "prepared-status"
                             | "prepared-cancel"
                             | "prepared-resume"
@@ -446,7 +804,12 @@ async fn handle_connection(
                 // filesystem work. Neither may occupy the cancellation/status
                 // lane or the reactor while hashing a large delivered tree.
                 let lane = match value["kind"].as_str() {
-                    Some("prepared-submit" | "prepared-resume") => &limits.prepared_admission,
+                    Some(
+                        "prepared-submit"
+                        | "prepared-submit-allocated"
+                        | "prepared-submit-pool"
+                        | "prepared-resume",
+                    ) => &limits.prepared_admission,
                     Some("prepared-completion" | "prepared-recover-local") => {
                         &limits.materialization
                     }
@@ -491,11 +854,36 @@ async fn handle_connection(
             Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("serve") => {
                 serve_on_lane(&limits.materialization, coord.clone(), value).await
             }
-            Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("rustc-request") => {
+            Ok(value)
+                if speculation::is_speculation_kind(value.get("kind").and_then(|k| k.as_str())) =>
+            {
+                speculation::handle_on_lane(
+                    &limits.control,
+                    &limits.shadow,
+                    std::sync::Arc::clone(&speculation),
+                    coord.clone(),
+                    live.clone(),
+                    ci_prewarm.clone(),
+                    value,
+                )
+                .await
+            }
+            Ok(value)
+                if matches!(
+                    value.get("kind").and_then(|k| k.as_str()),
+                    Some("rustc-request" | "native-request")
+                ) =>
+            {
+                let may_wait = value
+                    .get("wait_for_inflight")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
                 let decided = match &live {
                     Some(live) => {
                         backpressure::decide(&limits.live, std::sync::Arc::clone(live), value).await
                     }
+                    None if value.get("kind").and_then(|kind| kind.as_str()) == Some("native-request") =>
+                        Ok(rustc_request::Decided::Reply("{\"kind\":\"rustc-decision\",\"decision\":\"pass-through\",\"reason\":\"native lane unavailable\",\"compiler_skip_authorized\":false}".into())),
                     None => Ok(rustc_request::shadow_observation(&value).map_or_else(
                         || {
                             rustc_request::Decided::Reply(
@@ -532,12 +920,78 @@ async fn handle_connection(
                                 .to_owned(),
                         }
                     }
-                    Ok(rustc_request::Decided::Hit { reply, pending }) => {
+                    Ok(rustc_request::Decided::Remote { reply, pending }) => {
+                        let Some(live) = live.clone() else {
+                            break;
+                        };
+                        match remote_dependency::complete_on_connection(
+                            &limits.remote_execution,
+                            &limits.materialization,
+                            live,
+                            pending,
+                            reply,
+                            may_wait,
+                            &mut stream,
+                        )
+                        .await
+                        {
+                            Some(reply) => reply,
+                            None => break,
+                        }
+                    }
+                    Ok(rustc_request::Decided::SharedRemote { reply, pending }) => {
+                        let Some(live) = live.clone() else {
+                            break;
+                        };
+                        match remote_dependency::complete_shared_on_connection(
+                            &limits.materialization,
+                            live,
+                            pending,
+                            reply,
+                            &mut stream,
+                        )
+                        .await
+                        {
+                            Some(reply) => reply,
+                            None => break,
+                        }
+                    }
+                    Ok(rustc_request::Decided::Hit {
+                        reply,
+                        pending,
+                        metadata,
+                    }) => {
+                        // Reserve the independent installation lane BEFORE
+                        // offering a hit. Once Cargo accepts, a fresh decision
+                        // burst cannot force a verified hit back to compilation.
+                        let Some(installation) = limits.materialization.acquire() else {
+                            // This preview owns no writer or compiler attempt.
+                            // Drop it before advertising a non-owning retry.
+                            drop(pending);
+                            if !write_frame(
+                                &mut stream,
+                                &backpressure::capacity_reply(may_wait, "materialization"),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        };
                         // Nothing is written unless the subscriber commits to
                         // waiting for the install. A subscriber that already
                         // gave up (timeout, crash) never sees a late writer.
+                        let metadata = metadata.then(|| {
+                            metadata_delivery::Identity::cached(
+                                rabs_cas::metadata_store::digest_key(pending.action_key()),
+                                pending.manifest_key().to_owned(),
+                            )
+                        });
                         let accepted = write_frame(&mut stream, &reply).await
                             && read_frame(&mut stream).await.is_some_and(|frame| {
+                                if let Some(identity) = &metadata {
+                                    return identity.accepts(&frame);
+                                }
                                 serde_json::from_slice::<serde_json::Value>(&frame)
                                     .ok()
                                     .and_then(|value| {
@@ -552,28 +1006,20 @@ async fn handle_connection(
                             drop(pending);
                             break;
                         }
-                        let live = live.clone();
-                        let installed = match live {
-                            Some(live) => limits
-                                .live
-                                .spawn(move || rustc_request::install(&live, pending)),
-                            None => break,
+                        let Some(live) = live.clone() else {
+                            break;
                         };
-                        match installed {
-                            Ok(mut work) => work.wait().await.unwrap_or_else(|error| {
-                                // A panic may have interrupted a rename; the
-                                // thread has been joined, so no writer remains.
-                                format!(
-                                    "{{\"kind\":\"rustc-decision\",\"decision\":\"serve-failed\",\
-                                     \"reason\":\"{}\",\"writer_returned\":true}}",
-                                    error.to_string().replace('"', "'")
-                                )
-                            }),
-                            Err(error) => format!(
-                                "{{\"kind\":\"rustc-decision\",\"decision\":\"serve-failed\",\
-                                 \"reason\":\"{}\",\"writer_returned\":true}}",
-                                error.to_string().replace('"', "'")
-                            ),
+                        match metadata_delivery::install(
+                            installation,
+                            live,
+                            pending,
+                            metadata,
+                            &mut stream,
+                        )
+                        .await
+                        {
+                            Some(reply) => reply,
+                            None => break,
                         }
                     }
                     Ok(rustc_request::Decided::Execute { reply, attempt }) => {
@@ -693,10 +1139,53 @@ fn shadow_reply(
     (reply, joined)
 }
 
-async fn status_on_lane(lane: &Limit, coord: crate::coord::live::EdgeSubscriber) -> String {
+async fn status_on_lane(
+    lane: &Limit,
+    coord: crate::coord::live::EdgeSubscriber,
+    live_dependency: bool,
+    remote_dependency: Option<serde_json::Value>,
+    prepared_operations: Option<
+        std::sync::Arc<crate::coord::prepared_operation::PreparedOperationStore>,
+    >,
+) -> String {
     // Status can consult release-policy storage and coordinator locks too.
     // Its own lane prevents both inline I/O and bulk-work admission starvation.
-    let result = match lane.spawn(move || coord.status_json()) {
+    // Report the attached edge's actual capability, not the configuration a
+    // new `rabsd --check-config` process would use. A healthy shadow daemon
+    // shares this socket protocol but cannot serve Cargo dependency hits.
+    let result = match lane.spawn(move || {
+        match serde_json::from_str::<serde_json::Value>(&coord.status_json()) {
+            Ok(serde_json::Value::Object(mut status)) => {
+                status.insert("live_dependency".to_owned(), live_dependency.into());
+                status.insert(
+                    "remote_dependency".to_owned(),
+                    remote_dependency.unwrap_or(serde_json::Value::Null),
+                );
+                status.insert(
+                    "prepared_jobs".to_owned(),
+                    prepared_operations.map_or(serde_json::Value::Null, |store| {
+                        match store.capacity_status() {
+                            Ok(capacity) => serde_json::json!({
+                                "available":true,
+                                "concurrency":capacity.concurrency,
+                                "active":capacity.active,
+                                "queued":capacity.queued,
+                                "accepting":capacity.accepting,
+                                "persistence_uncertain":capacity.persistence_uncertain,
+                            }),
+                            Err(error) => serde_json::json!({
+                                "available":false,
+                                "concurrency":store.concurrency().get(),
+                                "detail":error.to_string(),
+                            }),
+                        }
+                    }),
+                );
+                serde_json::Value::Object(status).to_string()
+            }
+            _ => refusal("status-unavailable", "invalid coordinator status"),
+        }
+    }) {
         Ok(mut work) => work.wait().await,
         Err(error) => Err(error),
     };
@@ -738,7 +1227,7 @@ fn prepared_reply(
     operations: Option<&std::sync::Arc<crate::coord::prepared_operation::PreparedOperationStore>>,
     request: &serde_json::Value,
 ) -> String {
-    use crate::coord::prepared_operation::PreparedOperationSpec;
+    use crate::coord::prepared_operation::{PreparedOperationSpec, PreparedPoolOperationSpec};
     use std::io;
     let operation_id = request.get("operation_id").or_else(|| {
         request
@@ -753,7 +1242,9 @@ fn prepared_reply(
             .as_str()
             .ok_or_else(|| invalid("missing request kind"))?;
         let fields: &[&str] = match kind {
-            "prepared-submit" => &["kind", "operation"],
+            "prepared-submit" | "prepared-submit-allocated" | "prepared-submit-pool" => {
+                &["kind", "operation"]
+            }
             "prepared-status" | "prepared-cancel" => &["kind", "operation_id"],
             "prepared-completion" => &["kind", "operation_id", "request_sha256"],
             "prepared-preview" => &[
@@ -810,10 +1301,19 @@ fn prepared_reply(
                 "reexecute":false,
             }));
         }
-        let status = if kind == "prepared-submit" {
+        let status = if kind == "prepared-submit-pool" {
+            let spec: PreparedPoolOperationSpec =
+                serde_json::from_value(request["operation"].clone())
+                    .map_err(|error| invalid(&format!("invalid prepared worker pool: {error}")))?;
+            operations.submit_allocated_pool(spec)?
+        } else if matches!(kind, "prepared-submit" | "prepared-submit-allocated") {
             let spec: PreparedOperationSpec = serde_json::from_value(request["operation"].clone())
                 .map_err(|error| invalid(&format!("invalid prepared operation: {error}")))?;
-            operations.submit(spec)?
+            if kind == "prepared-submit-allocated" {
+                operations.submit_allocated(spec)?
+            } else {
+                operations.submit(spec)?
+            }
         } else {
             let id = request["operation_id"]
                 .as_str()
@@ -1076,6 +1576,10 @@ fn serve_error_reply(error: &crate::coord::live::ServeError) -> String {
                 .map(|output| output.destination.as_path())
                 .collect::<Vec<_>>(),
         ),
+        ServeError::MetadataExposed { installed, .. } => (
+            true,
+            installed.iter().map(std::path::PathBuf::as_path).collect(),
+        ),
         _ => (false, Vec::new()),
     };
     serde_json::json!({
@@ -1337,6 +1841,250 @@ mod edge_liveness_tests {
         assert_eq!(value["reason"], reason);
         // Field order is kept for people reading the raw stream.
         assert!(line.find("\"decision\"").unwrap() < line.find("\"reason\"").unwrap());
+    }
+
+    #[test]
+    fn log_records_survive_a_foreign_partial_diagnostic_on_the_same_pipe() {
+        use std::fs::File;
+        use std::io::{Read, Write};
+
+        const RECORDS: usize = 128;
+        fn collect(
+            mut emit: impl FnMut(&mut File, &str) -> std::io::Result<()>,
+        ) -> Vec<serde_json::Value> {
+            let (reader, writer) =
+                rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+            let mut events = File::from(writer);
+            let mut compiler = events.try_clone().unwrap();
+            let drain = std::thread::spawn(move || {
+                let mut text = String::new();
+                File::from(reader).read_to_string(&mut text).unwrap();
+                text
+            });
+            let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+            let (resume_tx, resume_rx) = mpsc::sync_channel(0);
+            let foreign = std::thread::spawn(move || {
+                for _ in 0..RECORDS {
+                    compiler.write_all(b"   Compiling ").unwrap();
+                    ready_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    compiler.write_all(b"fixture\n").unwrap();
+                }
+            });
+            for sequence in 0..RECORDS {
+                ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let event = serde_json::json!({
+                    "kind":"framed-event", "sequence":sequence,
+                    "reason":"quoted \\\"path\\\" and newline\nremain JSON data",
+                });
+                let line = event.to_string();
+                // Exercise the portable atomic pipe-write size, not a larger
+                // host-specific buffer or a substituted in-memory writer.
+                assert!(line.len() + 2 <= 512);
+                emit(&mut events, &line).unwrap();
+                resume_tx.send(()).unwrap();
+            }
+            drop(events);
+            foreign.join().unwrap();
+            drain
+                .join()
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        }
+
+        // The prior newline-at-the-end formatting deterministically loses
+        // these records after a foreign writer's incomplete line.
+        let legacy = collect(|output, line| writeln!(output, "{line}"));
+        assert!(legacy.is_empty());
+        #[cfg(target_os = "linux")]
+        let current = collect(|output, line| write_bounded_log_line(output, line));
+        #[cfg(not(target_os = "linux"))]
+        let current = collect(|output, line| write_log_line(output, line));
+        assert_eq!(current.len(), RECORDS);
+        for (sequence, event) in current.iter().enumerate() {
+            assert_eq!(event["kind"], "framed-event");
+            assert_eq!(event["sequence"], sequence);
+            assert_eq!(
+                event["reason"],
+                "quoted \\\"path\\\" and newline\nremain JSON data"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_diagnostic_writers_keep_every_complete_record() {
+        use std::io::{Read, Seek};
+
+        const WRITERS: usize = 8;
+        const RECORDS: usize = 16;
+        let mut output = tempfile::tempfile().unwrap();
+        let start = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let output = &output;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for sequence in 0..RECORDS {
+                        let line = serde_json::json!({
+                            "kind": "concurrent-diagnostic",
+                            "writer": writer,
+                            "sequence": sequence,
+                        })
+                        .to_string();
+                        write_bounded_log_line(output, &line).unwrap();
+                    }
+                });
+            }
+        });
+        output.rewind().unwrap();
+        let mut text = String::new();
+        output.read_to_string(&mut text).unwrap();
+        let records: std::collections::BTreeSet<_> = text
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(event["kind"], "concurrent-diagnostic");
+                (
+                    event["writer"].as_u64().unwrap(),
+                    event["sequence"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(records.len(), WRITERS * RECORDS);
+        for writer in 0..WRITERS {
+            for sequence in 0..RECORDS {
+                assert!(records.contains(&(writer as u64, sequence as u64)));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn diagnostic_lock_wait_expires_without_writing() {
+        let output = tempfile::tempfile().unwrap();
+        let writers = Mutex::new(());
+        let _held = writers.lock().unwrap();
+        let start = Instant::now();
+        let budget = Duration::from_millis(25);
+        let error =
+            write_log_line_until(&output, "retained", &writers, start + budget).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= budget);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(output.metadata().unwrap().len(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn diagnostic_lock_and_full_pipe_share_the_original_deadline() {
+        use std::os::fd::AsFd;
+
+        let (_reader, output) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        loop {
+            match rustix::io::write(output.as_fd(), &[0_u8; 4096]) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(error) => panic!("fill diagnostic pipe: {error}"),
+            }
+        }
+        let writers = Mutex::new(());
+        let held = writers.lock().unwrap();
+        let (started, start_received) = mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let start = Instant::now();
+                let deadline = start + DIAGNOSTIC_BUDGET;
+                started.send(()).unwrap();
+                let result = write_log_line_until(&output, "pending", &writers, deadline);
+                (result, start.elapsed())
+            });
+            start_received.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(75));
+            drop(held);
+            let (result, elapsed) = writer.join().unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            assert!(error.to_string().contains("delivery deadline"), "{error}");
+            assert!(elapsed >= DIAGNOSTIC_BUDGET);
+            assert!(
+                elapsed < DIAGNOSTIC_BUDGET + Duration::from_millis(50),
+                "lock admission restarted the output budget: {elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn prepared_pool_admission_returns_one_saved_placement_and_rejects_changed_intent() {
+        use crate::coord::prepared_operation::PreparedOperationStore;
+        use crate::coord::source_delivery::prepare_source_template;
+        use serde_json::{Value, json};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let source = root.join("source");
+        let bundle = root.join("bundle");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("lib.rs"), b"pub fn value() {}\n").unwrap();
+        prepare_source_template(
+            &source,
+            &json!({
+                "kind":"canonical-exec", "request_id":"allocate",
+                "program":"/__rabs/toolchain/bin/rustc",
+                "toolchain_backing":"/opt/pool-edge-fixture",
+                "toolchain_identity":{
+                    "version":"toolchain-dataset-v1", "sha256":"ab".repeat(32),
+                    "files":1, "bytes":4,
+                },
+                "source_files":["lib.rs"], "args":["lib.rs"],
+                "artifacts":{"unit":"compile", "files":["libfixture.rmeta"]},
+                "timeout_ms":10000,
+            }),
+            &bundle,
+        )
+        .unwrap();
+        let store = PreparedOperationStore::open(&root.join("operations")).unwrap();
+        let workers = json!([
+            {"address":"127.0.0.1:31001", "worker":"one", "worker_spki_sha256":"ab".repeat(32)},
+            {"address":"127.0.0.1:31002", "worker":"two", "worker_spki_sha256":"cd".repeat(32)},
+        ]);
+        let request = |sequence: u64| {
+            json!({
+                "kind":"prepared-submit-pool", "operation":{
+                    "id":format!("{sequence:032x}"), "workers":workers,
+                    "bundle":bundle, "delivery":root.join(format!("delivery-{sequence}")),
+                    "output":root.join(format!("output-{sequence}")),
+                },
+            })
+        };
+        let query = |request: &Value| -> Value {
+            serde_json::from_str(&prepared_reply(Some(&store), request)).unwrap()
+        };
+        let first = query(&request(1));
+        assert_eq!(first["kind"], "prepared-operation");
+        assert_eq!(first["operation"]["worker"], "one");
+        assert_eq!(first["operation"]["request_id"], Value::Null);
+        assert_eq!(first["publication_authorized"], false);
+        assert_eq!(first["reexecute"], false);
+        assert_eq!(query(&request(2))["operation"]["worker"], "two");
+        assert_eq!(query(&request(1)), first);
+        let mut changed = request(1);
+        changed["operation"]["workers"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        assert_eq!(query(&changed)["kind"], "prepared-operation-error");
+        let mut unknown = request(3);
+        unknown["operation"]["workers"][0]["unapproved"] = json!(true);
+        assert_eq!(query(&unknown)["kind"], "prepared-operation-error");
+        assert!(store.status(&format!("{:032x}", 3)).unwrap().is_none());
     }
 
     #[test]

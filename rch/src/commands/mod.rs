@@ -8,11 +8,13 @@
 //! - Command handlers are implemented directly in this module
 
 // Sub-modules
+pub mod advise;
 pub(crate) mod agents;
 mod config;
 mod config_doctor;
 mod config_init;
-mod daemon;
+pub(crate) mod daemon;
+pub mod footprints;
 mod helpers;
 mod hook;
 mod init;
@@ -43,7 +45,11 @@ pub use hook::{hook_install, hook_status, hook_test, hook_uninstall};
 pub use shim::{shim_install, shim_status, shim_uninstall};
 
 // Re-export status/diagnostics commands for backward compatibility
-pub use status::{admit, check, diagnose, self_test, status_overview};
+pub(crate) use status::query_restart_admission;
+pub use status::{
+    admit, check, daemon_admission_recover, daemon_admission_status, diagnose, self_test,
+    status_overview,
+};
 
 // Re-export queue/cancel commands for backward compatibility
 pub use queue::{cancel_build, queue_status};
@@ -451,6 +457,7 @@ mod tests {
             priority: 50,
             tags: vec!["fast".to_string(), "ssd".to_string()],
             tools: Vec::new(),
+            remote_base: None,
         };
         let info = WorkerInfo::from(&config);
         assert_eq!(info.id, "test-worker");
@@ -473,6 +480,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         let info = WorkerInfo::from(&config);
         assert!(info.tags.is_empty());
@@ -490,6 +498,7 @@ mod tests {
             priority: 75,
             tags: vec!["gpu".to_string()],
             tools: Vec::new(),
+            remote_base: None,
         };
         let info = WorkerInfo::from(&config);
         let json = serde_json::to_value(&info).unwrap();
@@ -520,6 +529,8 @@ mod tests {
         let _guard = test_guard!();
         let workers = vec![
             WorkerInfo {
+                source_topology_mismatches: Vec::new(),
+                admin_disable: None,
                 id: "w1".to_string(),
                 host: "host1".to_string(),
                 user: "u1".to_string(),
@@ -530,6 +541,8 @@ mod tests {
                 disk: Default::default(),
             },
             WorkerInfo {
+                source_topology_mismatches: Vec::new(),
+                admin_disable: None,
                 id: "w2".to_string(),
                 host: "host2".to_string(),
                 user: "u2".to_string(),
@@ -560,7 +573,12 @@ mod tests {
             error: None,
             error_code: None,
             capabilities: None,
+            daemon_refresh: None,
+            source_topology: None,
             missing_components: Vec::new(),
+            admin_disable: None,
+            admin_disable_status_known: false,
+            disable_review: None,
             disk: Default::default(),
         };
         let json = serde_json::to_value(&result).unwrap();
@@ -582,7 +600,12 @@ mod tests {
             error: Some("Connection refused".to_string()),
             error_code: Some("RCH-E108".to_string()),
             capabilities: None,
+            daemon_refresh: None,
+            source_topology: None,
             missing_components: Vec::new(),
+            admin_disable: None,
+            admin_disable_status_known: false,
+            disable_review: None,
             disk: Default::default(),
         };
         let json = serde_json::to_value(&result).unwrap();
@@ -599,6 +622,7 @@ mod tests {
             running: true,
             socket_path: "/tmp/rch.sock".to_string(),
             uptime_seconds: Some(3600),
+            admission: None,
         };
         let json = serde_json::to_value(&response).unwrap();
         assert!(json["running"].as_bool().unwrap());
@@ -613,6 +637,7 @@ mod tests {
             running: false,
             socket_path: "/tmp/rch.sock".to_string(),
             uptime_seconds: None,
+            admission: None,
         };
         let json = serde_json::to_value(&response).unwrap();
         assert!(!json["running"].as_bool().unwrap());
@@ -647,6 +672,7 @@ mod tests {
                 log_level: "info".to_string(),
                 socket_path: "/tmp/rch.sock".to_string(),
             },
+            timeouts: ConfigTimeoutsSection { scale: 2.5 },
             compilation: ConfigCompilationSection {
                 confidence_threshold: 0.85,
                 min_local_time_ms: 2000,
@@ -667,6 +693,7 @@ mod tests {
                 retrieval_min_free_bytes: 0,
                 compression_level: 3,
                 exclude_patterns: vec!["target/".to_string()],
+                cargo_retrieval_exclude_dirs: Vec::new(),
                 remote_base: "/tmp/rch".to_string(),
                 max_transfer_mb: None,
                 max_transfer_time_ms: None,
@@ -683,6 +710,7 @@ mod tests {
             environment: ConfigEnvironmentSection {
                 remote_keys: Vec::new(),
                 allowlist: vec!["RUSTFLAGS".to_string()],
+                forward_cargo_profile_settings: true,
             },
             circuit: ConfigCircuitSection {
                 failure_threshold: 3,
@@ -691,6 +719,9 @@ mod tests {
                 window_secs: 60,
                 open_cooldown_secs: 30,
                 half_open_max_probes: 2,
+                command_failure_threshold: 2,
+                open_cooldown_max_secs: 480,
+                recovery_probe_interval_secs: 300,
             },
             output: ConfigOutputSection {
                 visibility: rch_common::OutputVisibility::None,
@@ -714,6 +745,7 @@ mod tests {
         assert!(json["general"]["enabled"].as_bool().unwrap());
         assert!(json["layer0"]["debug_line_tables_only"].as_bool().unwrap());
         assert!(!json["layer0"]["release_lto_thin"].as_bool().unwrap());
+        assert_eq!(json["timeouts"]["scale"], 2.5);
         assert_eq!(json["compilation"]["confidence_threshold"], 0.85);
         assert_eq!(json["compilation"]["build_timeout_sec"], 300);
         assert_eq!(json["compilation"]["external_timeout_enabled"], true);
@@ -877,6 +909,7 @@ mod tests {
             Classification::compilation(CompilationKind::CargoBuild, 0.95, "cargo build");
         let response = DiagnoseResponse {
             classification,
+            job_rule: None,
             tiers: Vec::new(),
             command: "cargo build".to_string(),
             normalized_command: "cargo build".to_string(),
@@ -982,6 +1015,7 @@ mod tests {
         };
         let workers = vec![
             WorkerCapabilitiesFromApi {
+                source_topology_mismatches: Vec::new(),
                 id: "w-missing".to_string(),
                 host: "host".to_string(),
                 user: "user".to_string(),
@@ -989,6 +1023,7 @@ mod tests {
                 refresh: None,
             },
             WorkerCapabilitiesFromApi {
+                source_topology_mismatches: Vec::new(),
                 id: "w-old".to_string(),
                 host: "host".to_string(),
                 user: "user".to_string(),
@@ -1011,6 +1046,7 @@ mod tests {
     fn refresh_warnings_include_cached_capability_snapshots() {
         let _guard = test_guard!();
         let workers = vec![WorkerCapabilitiesFromApi {
+            source_topology_mismatches: Vec::new(),
             id: "slow-worker".to_string(),
             host: "host".to_string(),
             user: "user".to_string(),
@@ -1222,8 +1258,12 @@ mod tests {
             user: "rch".to_string(),
             identity_file: "~/.ssh/id_rsa".to_string(),
             slots_available: 4,
+            reserved_slots: None,
             speed_score: 1.5,
             declared_os: None,
+            remote_base: None,
+            project_lane: 0,
+            disk_budget: None,
         };
         let worker_selection = DiagnoseWorkerSelection {
             estimated_cores: 4,
@@ -1360,6 +1400,7 @@ mod tests {
                 0.95,
                 "cargo test",
             ),
+            job_rule: None,
             tiers: Vec::new(),
             command: "cargo test -p frankenterm-core --lib agent_mail -- --nocapture".to_string(),
             normalized_command: "cargo test -p frankenterm-core --lib agent_mail -- --nocapture"

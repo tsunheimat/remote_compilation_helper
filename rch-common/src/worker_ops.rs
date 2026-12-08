@@ -116,7 +116,7 @@ fn current_realtime_ns() -> Result<i128> {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("worker system clock precedes UNIX_EPOCH")?;
-    Ok(i128::try_from(duration.as_nanos()).context("timestamp overflow")?)
+    i128::try_from(duration.as_nanos()).context("timestamp overflow")
 }
 
 // ============================================================================
@@ -143,13 +143,16 @@ impl ProbePresence {
     }
 }
 
+/// Observation callback for a child path relative to its opened directory.
+pub type ProbeChildHook<'a> = &'a mut dyn FnMut(&File, &str);
+
 /// Optional deterministic fault-injection hooks for race-condition unit tests.
 #[derive(Default)]
 pub struct ProbeHooks<'a> {
-    pub before_open_child: Option<&'a mut dyn FnMut(&File, &str)>,
-    pub before_stat_child: Option<&'a mut dyn FnMut(&File, &str)>,
-    pub after_stat_miss: Option<&'a mut dyn FnMut(&File, &str)>,
-    pub after_stat_hit: Option<&'a mut dyn FnMut(&File, &str)>,
+    pub before_open_child: Option<ProbeChildHook<'a>>,
+    pub before_stat_child: Option<ProbeChildHook<'a>>,
+    pub after_stat_miss: Option<ProbeChildHook<'a>>,
+    pub after_stat_hit: Option<ProbeChildHook<'a>>,
 }
 
 pub fn probe_result_dir(root: &Path, relative: &str) -> Result<ProbePresence> {
@@ -640,9 +643,12 @@ fn scan_source_inventory(
         .collect()
 }
 
+/// Directory observation callback used by freshness race tests.
+pub type PoolDirectoryHook<'a> = &'a mut dyn FnMut(&Path) -> Result<()>;
+
 fn max_pool_artifact_mtime_ns(
     pool: &Path,
-    mut on_dir: Option<&mut dyn FnMut(&Path) -> Result<()>>,
+    mut on_dir: Option<PoolDirectoryHook<'_>>,
 ) -> Result<i128> {
     let mut max_ns = 0_i128;
     let mut stack = vec![pool.to_path_buf()];
@@ -658,11 +664,7 @@ fn max_pool_artifact_mtime_ns(
             let info = StatInfo::from_stat(&statat(CWD, &path, AtFlags::SYMLINK_NOFOLLOW)?);
             match info.file_type {
                 FileType::Directory => stack.push(path),
-                FileType::RegularFile => {
-                    if info.mtime_ns > max_ns {
-                        max_ns = info.mtime_ns;
-                    }
-                }
+                FileType::RegularFile => max_ns = max_ns.max(info.mtime_ns),
                 _ => {}
             }
         }
@@ -684,7 +686,7 @@ pub fn refresh_clean_overlay_freshness_with_pool_hook(
     pool: &Path,
     epoch: &Path,
     identity: &str,
-    pool_dir_hook: Option<&mut dyn FnMut(&Path) -> Result<()>>,
+    pool_dir_hook: Option<PoolDirectoryHook<'_>>,
 ) -> Result<(usize, usize)> {
     require_freshness(valid_hex_64(identity), "invalid source freshness identity")?;
 
@@ -1236,19 +1238,19 @@ fn rtk_capture_exec(
 
     let stdout_file = File::from(openat(
         dir_fd,
-        &format!("{name}.stdout"),
+        format!("{name}.stdout"),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         MODE_0600,
     )?);
     let stderr_file = File::from(openat(
         dir_fd,
-        &format!("{name}.stderr"),
+        format!("{name}.stderr"),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         MODE_0600,
     )?);
     let mut metadata_file = File::from(openat(
         dir_fd,
-        &format!("{name}.json"),
+        format!("{name}.json"),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         MODE_0600,
     )?);
@@ -1778,7 +1780,7 @@ pub fn run_source_lock_cli(count: usize, ready: &str, terminal_and_args: &[Strin
                 };
                 match flock(fd, op) {
                     Ok(()) => acquired += 1,
-                    Err(err) if matches!(err, Errno::WOULDBLOCK | Errno::ACCESS) => {
+                    Err(Errno::WOULDBLOCK | Errno::ACCESS) => {
                         contended = true;
                         break;
                     }

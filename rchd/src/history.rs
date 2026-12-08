@@ -2,10 +2,17 @@
 //!
 //! Maintains a ring buffer of recent builds for status reporting and analytics.
 
-use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
-use crate::headroom::{FootprintBook, footprint_key};
+use crate::disk_pressure::{
+    DiskHeadroomAdmission, DiskHeadroomAvailability, DiskHeadroomRejection,
+};
+use crate::headroom::{
+    FootprintBook, cold_build_footprint_gib, family_footprint_key, footprint_key,
+    footprint_project, legacy_footprint_key, legacy_scoped_family_footprint_keys,
+    unscoped_family_footprint_key, warm_footprint_key,
+};
 use crate::workers::{WorkerEndpointIdentity, WorkerEndpointSnapshot};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use rch_common::footprints::{FootprintReset, FootprintSnapshot, validate_selection};
 use rch_common::{
     BuildCancellationMetadata, BuildHeartbeatPhase, BuildHeartbeatRequest, BuildLocation,
     BuildRecord, BuildStats, CommandTimingBreakdown, SavedTimeStats,
@@ -32,10 +39,62 @@ struct DurableOwnership {
     cancelled_wrappers: HashSet<String>,
     #[serde(default)]
     next_queue_id: Option<u64>,
-    /// Required in version 2. Absence in version 1 means that the old daemon
-    /// never persisted its queue, not that a version-2 queue may be discarded.
+    /// Required in versions 2 and 3. Absence in version 1 means that the old
+    /// daemon never persisted its queue, not that a newer queue may be discarded.
     #[serde(default)]
     queued: Option<VecDeque<QueuedBuildState>>,
+    /// Deterministic refusals have no time expiry. Only an exact, successful
+    /// read-only revalidation of this endpoint and mapping clears one.
+    #[serde(default)]
+    source_topology_fences: Vec<SourceTopologyFence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceTopologyFence {
+    pub endpoint: WorkerEndpointIdentity,
+    pub mismatch: rch_common::SourceTopologyMismatch,
+    pub build_id: u64,
+}
+
+/// Validate the complete durable topology obligation set independently of
+/// active ownership recovery. Returns the largest originating build ID so a
+/// recovered ledger cannot reuse it after terminal history has been pruned.
+pub(crate) fn validate_source_topology_fences(
+    fences: &[SourceTopologyFence],
+) -> std::io::Result<u64> {
+    if fences.len() > SOURCE_FENCE_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "source topology refusal capacity exceeded",
+        ));
+    }
+    let mut topology_keys = HashSet::new();
+    let mut max_id = 0;
+    for fence in fences {
+        fence
+            .mismatch
+            .validate()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if fence.endpoint.id.as_str().is_empty()
+            || fence.endpoint.host.is_empty()
+            || fence.build_id == 0
+            || fence.build_id >= QUEUE_ID_NAMESPACE
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid source topology fence identity",
+            ));
+        }
+        if !topology_keys.insert((fence.endpoint.clone(), fence.mismatch.topology.clone())) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "duplicate source topology refusal identity",
+            ));
+        }
+        max_id = max_id.max(fence.build_id);
+    }
+    Ok(max_id)
 }
 
 /// Cancellation and admission compete under the same ownership lock.
@@ -62,6 +121,12 @@ const MAX_TERMINAL_RECEIPTS: usize = 500;
 struct TerminalOwnership {
     record: BuildRecord,
     local_wrapper_id: Option<String>,
+    /// This owner finished source preparation without starting its command.
+    /// Keep its release receipt without teaching compiler history a success.
+    #[serde(default)]
+    preparation_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_topology_mismatch: Option<rch_common::SourceTopologyMismatch>,
     /// Completion must not erase an owner-validated infrastructure fault
     /// before its worker quarantine is durable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,19 +170,48 @@ impl Eq for PendingDiskFault {}
 /// Terminal result supplied by completion or cancellation; ownership stays separate.
 /// A failed remote build's slot is released at completion, but its client
 /// lease keeps the worker's source claim until lease recovery retires it
-/// (exit 102 retrieval incomplete, 130 interrupted: 15-21 min on css). The
+/// (for example, exit 102 retrieval incomplete or 130 interrupted). The
 /// worker's source registry refuses the same project meanwhile, so selection
 /// must not keep choosing it (bd-jqhno).
 #[derive(Debug, Clone)]
 struct SourceFence {
+    build_id: u64,
     project_id: String,
     worker_id: String,
     wrapper: String,
     created: Instant,
 }
 
-/// Lease recovery acts after 15 min of heartbeat staleness and scans every
-/// 5 min; a fence never outlives that window by much, whatever the lease says.
+impl SourceFence {
+    fn from_record(record: &BuildRecord, wrapper: Option<&str>, created: Instant) -> Option<Self> {
+        if record.exit_code == 0 || record.location != BuildLocation::Remote {
+            return None;
+        }
+        Some(Self {
+            build_id: record.id,
+            project_id: record.project_id.clone(),
+            worker_id: record.worker_id.clone()?,
+            wrapper: wrapper.filter(|id| canonical_local_wrapper(id))?.to_owned(),
+            created,
+        })
+    }
+}
+
+/// A source fence needs lease reconciliation. A disk refusal needs a fresh
+/// selection using current capacity and reservations. I/O errors travel
+/// separately because the ownership write may already have reached storage.
+#[derive(Debug)]
+pub(crate) enum ActiveBuildAdmission {
+    Admitted(Box<ActiveBuildState>),
+    Rejected,
+    DiskHeadroomRejected(DiskHeadroomRejection),
+    HeldForOlderWaiter,
+    SourceFenceChanged,
+}
+
+/// Bound this scheduling cache independently of the recovery scan interval.
+/// Expiry permits another worker ownership probe; it does not prove settlement
+/// or authorize replacing an unresolved source claim.
 pub(crate) const SOURCE_FENCE_MAX_AGE: Duration = Duration::from_secs(25 * 60);
 const SOURCE_FENCE_LIMIT: usize = 1024;
 
@@ -149,6 +243,14 @@ pub struct BuildCompletion {
     pub exit_code: i32,
     pub duration_ms: Option<u64>,
     pub bytes_transferred: Option<u64>,
+    /// Attributed peak allocated output, including the starting artifact pool.
+    pub disk_peak_output_bytes: Option<u64>,
+    /// Per-job growth from a settled worker-supervisor failure. This is only a
+    /// lower bound and never establishes a successful cold or warm footprint.
+    pub disk_peak_growth_bytes: Option<u64>,
+    /// Complete, versioned allocation and retained-pool observations. These
+    /// never replace cold evidence without a worker-validated pool condition.
+    pub disk_observation: Option<rch_common::BuildDiskObservation>,
     pub timing: Option<CommandTimingBreakdown>,
     pub cancellation: Option<BuildCancellationMetadata>,
 }
@@ -197,6 +299,10 @@ fn build_record_succeeded(record: &BuildRecord) -> bool {
     record.exit_code == 0
 }
 
+fn is_lane_zero(lane: &u32) -> bool {
+    *lane == 0
+}
+
 /// In-flight build state tracked for active build visibility.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveBuildState {
@@ -208,6 +314,15 @@ pub struct ActiveBuildState {
     /// retargeted while the build runs; missing legacy coordinates stay unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) worker_endpoint: Option<WorkerEndpointSnapshot>,
+    /// Exact namespace required at admission, including the resolved default
+    /// for older clients. Missing pre-upgrade scope cannot authorize a new
+    /// fleet-wide topology exclusion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) requested_source_topology: Option<rch_common::SourceTopology>,
+    /// Pre-execution refusal published before release, retained even if an
+    /// explicit revalidation repairs the mapping before completion is retried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_topology_mismatch: Option<rch_common::SourceTopologyMismatch>,
     pub started_at: String,
     #[serde(skip, default = "Instant::now")]
     pub started_at_mono: Instant,
@@ -218,10 +333,26 @@ pub struct ActiveBuildState {
     /// joined with the client-side durable lease without relying on a reusable PID.
     pub local_wrapper_id: Option<String>,
     pub remote_pgid_file: Option<String>,
+    /// Recovery or an operator already retired this owner's cancellation
+    /// incident. Retrying cancellation must still inspect the process but
+    /// cannot put the worker back into bypass for that same incident.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cancel_incident_retired: bool,
     pub slots: u32,
-    /// Declared additional build space retained until this owner completes.
+    /// Which of the worker's project lanes this build holds (bd-sgvod). Lane
+    /// 0 is the canonical mirror; lane k > 0 is `<root>.rch-lane-<k>`.
+    #[serde(default, skip_serializing_if = "is_lane_zero")]
+    pub project_lane: u32,
+    /// Guarded additional build space retained until this owner completes.
     #[serde(default)]
     pub disk_headroom_gib: u32,
+    /// Worker free-space floor admitted for this owner, retained across restart.
+    #[serde(default)]
+    pub disk_floor_gib: u64,
+    /// A conditional warm allowance is part of durable ownership. Recovery
+    /// must re-emit the same proof, never turn it into an unconditional budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_warm_policy: Option<rch_common::BuildDiskWarmPolicy>,
     /// Free build-disk GiB on the worker at admission (bd-wv746 footprint).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_free_start_gib: Option<u64>,
@@ -308,6 +439,11 @@ pub struct QueuedBuildState {
     /// lack this authority and remain inspectable/cancellable, not resumable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_contract: Option<QueueSelectionContract>,
+    /// A later attempt may queue behind the same wrapper's completed attempt.
+    /// Bind that exact receipt so a stale, unconsumed queue beside a terminal
+    /// attempt never becomes replay authority during recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_attempt_id: Option<u64>,
     /// An exclusive waiter exists only in this daemon incarnation.
     #[serde(skip)]
     waiter_claim: Option<u64>,
@@ -365,14 +501,16 @@ pub struct BuildHistory {
     /// never restores capacity observations from disk.
     disk_budget_completed_at: Mutex<HashMap<String, Instant>>,
     /// Failed remote builds whose client lease may still own worker source
-    /// (bd-jqhno). Transient: selection consults them for the same project.
+    /// (bd-jqhno). Rebuilt from recent terminal receipts after a restart.
     source_fences: Mutex<Vec<SourceFence>>,
     /// (project, worker) pairs whose live checkout refused a source sync, and
-    /// when (bd-fbtws). Transient, like `source_fences`.
+    /// when (bd-fbtws). Transient.
     live_checkout_fences: Mutex<HashMap<(String, String), Instant>>,
     /// (project, worker) pairs whose source another owner held past the
     /// admission wait, and when (bd-p3kuz). Transient.
     source_busy_fences: Mutex<HashMap<(String, String), Instant>>,
+    /// Access while holding `active` for writes, like durable ownership.
+    source_topology_fences: Mutex<Vec<SourceTopologyFence>>,
     /// Queued builds (waiting for workers). Membership changes take `active`
     /// first, so queue departure, cancellation and admission share one commit.
     queued: RwLock<VecDeque<QueuedBuildState>>,
@@ -402,6 +540,7 @@ pub struct BuildHistory {
     /// completion's slot release or its quarantine acknowledgment.
     release_lock: tokio::sync::Mutex<()>,
     ownership_failed: std::sync::atomic::AtomicBool,
+    ownership_error: Mutex<Option<String>>,
     #[cfg(test)]
     fail_after_ownership_rename: std::sync::atomic::AtomicBool,
 }
@@ -427,6 +566,7 @@ impl BuildHistory {
             source_fences: Mutex::new(Vec::new()),
             live_checkout_fences: Mutex::new(HashMap::new()),
             source_busy_fences: Mutex::new(HashMap::new()),
+            source_topology_fences: Mutex::new(Vec::new()),
             queued: RwLock::new(VecDeque::new()),
             queue_hold: Mutex::new(None),
             capacity,
@@ -441,6 +581,7 @@ impl BuildHistory {
             footprints: Mutex::new(FootprintBook::default()),
             release_lock: tokio::sync::Mutex::new(()),
             ownership_failed: std::sync::atomic::AtomicBool::new(false),
+            ownership_error: Mutex::new(None),
             #[cfg(test)]
             fail_after_ownership_rename: std::sync::atomic::AtomicBool::new(false),
         }
@@ -464,6 +605,21 @@ impl BuildHistory {
     }
     pub fn ownership_failed(&self) -> bool {
         self.ownership_failed.load(Ordering::SeqCst)
+    }
+
+    /// The original persistence failure stays distinct from maintenance
+    /// ownership. Releasing or recovering a maintenance lease cannot clear it.
+    pub fn ownership_failure_reason(&self) -> Option<String> {
+        if !self.ownership_failed() {
+            return None;
+        }
+        Some(
+            self.ownership_error
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+                .unwrap_or_else(|| "durable ownership uncertain; restart required".into()),
+        )
     }
 
     /// Get the next build ID.
@@ -546,14 +702,20 @@ impl BuildHistory {
             worker_id,
             command,
             worker_endpoint: None,
+            requested_source_topology: None,
+            source_topology_mismatch: None,
             started_at: started_at.clone(),
             hook_process_identity: process_identity(hook_pid),
             started_at_mono,
             hook_pid,
             local_wrapper_id,
             remote_pgid_file: None,
+            cancel_incident_retired: false,
             slots,
+            project_lane: 0,
             disk_headroom_gib: 0,
+            disk_floor_gib: 0,
+            disk_warm_policy: None,
             disk_free_start_gib: None,
             disk_free_min_gib: None,
             disk_shared: false,
@@ -641,6 +803,56 @@ impl BuildHistory {
         disk: DiskHeadroomAdmission,
         worker_endpoint: Option<WorkerEndpointSnapshot>,
     ) -> std::io::Result<Option<ActiveBuildState>> {
+        self.try_start_active_build_in_lanes(
+            project_id,
+            worker_id,
+            command,
+            hook_pid,
+            local_wrapper_id,
+            slots,
+            location,
+            waiter,
+            disk,
+            worker_endpoint,
+            None,
+            1,
+        )
+        .map(|admission| match admission {
+            ActiveBuildAdmission::Admitted(state) => Some(*state),
+            ActiveBuildAdmission::Rejected
+            | ActiveBuildAdmission::DiskHeadroomRejected(_)
+            | ActiveBuildAdmission::HeldForOlderWaiter
+            | ActiveBuildAdmission::SourceFenceChanged => None,
+        })
+    }
+
+    /// Admit a build into the lowest free of the worker's `project_lanes`
+    /// lanes for this project (bd-sgvod). One lane is the historical rule:
+    /// at most one active build of a project per worker.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_start_active_build_in_lanes(
+        &self,
+        project_id: String,
+        worker_id: String,
+        command: String,
+        hook_pid: u32,
+        local_wrapper_id: Option<String>,
+        slots: u32,
+        location: BuildLocation,
+        waiter: Option<&QueuedWaiterClaim>,
+        disk: DiskHeadroomAdmission,
+        worker_endpoint: Option<WorkerEndpointSnapshot>,
+        requested_source_topology: Option<rch_common::SourceTopology>,
+        project_lanes: u32,
+    ) -> std::io::Result<ActiveBuildAdmission> {
+        if disk.warm_policy.is_some()
+            && (location != BuildLocation::Remote || worker_endpoint.is_none())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "warm disk admission requires a remote worker endpoint",
+            ));
+        }
         if worker_endpoint.as_ref().is_some_and(|endpoint| {
             endpoint.config.id.as_str() != worker_id || location != BuildLocation::Remote
         }) {
@@ -648,6 +860,17 @@ impl BuildHistory {
                 std::io::ErrorKind::InvalidInput,
                 "active build endpoint does not match its remote worker",
             ));
+        }
+        if let Some(topology) = &requested_source_topology {
+            topology
+                .validate()
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+            if location != BuildLocation::Remote || worker_endpoint.is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "source topology admission requires the remote worker endpoint",
+                ));
+            }
         }
         let id = self.next_id();
         if id >= QUEUE_ID_NAMESPACE {
@@ -670,14 +893,20 @@ impl BuildHistory {
             worker_id,
             command,
             worker_endpoint,
+            requested_source_topology,
             started_at: started_at.clone(),
+            source_topology_mismatch: None,
             hook_process_identity: process_identity(hook_pid),
             started_at_mono,
             hook_pid,
             local_wrapper_id,
             remote_pgid_file: None,
+            cancel_incident_retired: false,
             slots,
+            project_lane: 0,
             disk_headroom_gib: disk.requested_gib,
+            disk_floor_gib: disk.floor_gib,
+            disk_warm_policy: disk.warm_policy,
             disk_free_start_gib,
             disk_free_min_gib: None,
             disk_shared: false,
@@ -703,7 +932,45 @@ impl BuildHistory {
 
         let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
         if self.ownership_failed() {
-            return Ok(None);
+            return Ok(ActiveBuildAdmission::Rejected);
+        }
+        // Completion publishes a source fence under this same active lock
+        // before removing its old owner. A selector may have taken an empty
+        // exclusion snapshot before awaiting worker admission. Do not commit
+        // a successor against the newly fenced source; let the caller release
+        // its provisional slots and reconcile leases outside these locks.
+        if state.location == BuildLocation::Remote
+            && self
+                .source_fences
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .any(|fence| {
+                    fence.project_id == state.project_id
+                        && fence.worker_id == state.worker_id
+                        && fence.created.elapsed() < SOURCE_FENCE_MAX_AGE
+                })
+        {
+            return Ok(ActiveBuildAdmission::SourceFenceChanged);
+        }
+        // Selection is advisory until this ownership commit. A refusing
+        // attempt may have published a permanent exclusion while this caller
+        // awaited a worker slot. Report publication takes this same active
+        // lock, so a known-incompatible mapping cannot win that race.
+        if let (Some(topology), Some(endpoint)) = (
+            state.requested_source_topology.as_ref(),
+            state.worker_endpoint.as_ref(),
+        ) && self
+            .source_topology_fences
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|fence| {
+                fence.endpoint.matches_config(&endpoint.config)
+                    && &fence.mismatch.topology == topology
+            })
+        {
+            return Ok(ActiveBuildAdmission::Rejected);
         }
         // Completion publishes its terminal disk intent under this same
         // active lock, before it can await the separate bypass-store lock.
@@ -719,15 +986,12 @@ impl BuildHistory {
             },
         );
         if pending_disk_fault {
-            return Ok(None);
+            return Ok(ActiveBuildAdmission::Rejected);
         }
         // This lock also serializes completion. Two selectors may have seen
         // the same free-space sample; only durable admission spends its budget.
-        if self
-            .check_disk_headroom_locked(&active, &state.worker_id, &disk)
-            .is_err()
-        {
-            return Ok(None);
+        if let Err(reason) = self.check_disk_headroom_locked(&active, &state.worker_id, &disk) {
+            return Ok(ActiveBuildAdmission::DiskHeadroomRejected(reason));
         }
         {
             let queue = self.queued.read().unwrap_or_else(|e| e.into_inner());
@@ -736,7 +1000,7 @@ impl BuildHistory {
             });
             if let Some(claim) = waiter {
                 let Some(row) = queue.iter().find(|row| row.id == claim.queue_id) else {
-                    return Ok(None);
+                    return Ok(ActiveBuildAdmission::Rejected);
                 };
                 if row.waiter_claim != Some(claim.nonce)
                     || row.recovered
@@ -746,12 +1010,12 @@ impl BuildHistory {
                     || row.project_id != state.project_id
                     || row.command != state.command
                 {
-                    return Ok(None);
+                    return Ok(ActiveBuildAdmission::Rejected);
                 }
             } else if owned_row.is_some_and(|row| row.selection_contract.is_some()) {
                 // A new request cannot steal a queued request's authority, even
                 // when a worker became free between the two requests.
-                return Ok(None);
+                return Ok(ActiveBuildAdmission::Rejected);
             }
         }
         if state
@@ -759,7 +1023,7 @@ impl BuildHistory {
             .as_deref()
             .is_some_and(|id| self.wrapper_cancelled(id))
         {
-            return Ok(None);
+            return Ok(ActiveBuildAdmission::Rejected);
         }
         if state.local_wrapper_id.as_deref().is_some_and(|wrapper| {
             wrapper.is_empty()
@@ -770,14 +1034,28 @@ impl BuildHistory {
             // A durable wrapper identity is a single live execution authority.
             // Allowing the same wrapper onto two workers makes a lost selection
             // reply or retry indistinguishable from duplicate execution.
-            return Ok(None);
+            return Ok(ActiveBuildAdmission::Rejected);
         }
-        if active.values().any(|existing| {
-            existing.project_id == state.project_id && existing.worker_id == state.worker_id
-        }) {
-            return Ok(None);
+        // Lanes are separate worker mirrors, locks and targets (bd-sgvod), so
+        // a project may hold one active build per lane on a worker.
+        let used_lanes: Vec<u32> = active
+            .values()
+            .filter(|existing| {
+                existing.project_id == state.project_id && existing.worker_id == state.worker_id
+            })
+            .map(|existing| existing.project_lane)
+            .collect();
+        match (0..project_lanes.max(1)).find(|lane| !used_lanes.contains(lane)) {
+            Some(lane) => state.project_lane = lane,
+            None => return Ok(ActiveBuildAdmission::Rejected),
         }
         if state.location == BuildLocation::Remote {
+            // A waiter can claim or move a hold while selection is probing.
+            // claim_queue_hold takes the active lock before publishing, so a
+            // younger request cannot commit ownership across that change.
+            if self.queue_hold_against(waiter).as_deref() == Some(state.worker_id.as_str()) {
+                return Ok(ActiveBuildAdmission::HeldForOlderWaiter);
+            }
             // Overlapping builds on one worker share its free-space drop, so
             // none of them can attribute that growth to itself (bd-wv746).
             for other in active.values_mut().filter(|other| {
@@ -797,9 +1075,10 @@ impl BuildHistory {
         } else {
             self.persist_ownership(&active, None)?;
         }
-        Ok(Some(state))
+        Ok(ActiveBuildAdmission::Admitted(Box::new(state)))
     }
 
+    #[cfg(test)]
     pub(crate) fn reserved_disk_headroom_gib(&self, worker_id: &str) -> u64 {
         let active = self.active.read().unwrap_or_else(|e| e.into_inner());
         reserved_disk_headroom(&active, worker_id)
@@ -823,16 +1102,136 @@ impl BuildHistory {
         }
     }
 
-    /// Learned build-disk growth for this project and command class.
+    /// Exact successful empty-baseline output can establish a small requirement.
+    /// Broader families, warmed runs and legacy df deltas may raise the cold
+    /// prior, never lower it without a separate retained-pool condition.
     pub(crate) fn learned_footprint_gib(&self, project_id: &str, command: &str) -> Option<f64> {
-        self.footprints
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .estimate_gib(&footprint_key(project_id, command), Utc::now().timestamp())
+        let now = Utc::now().timestamp();
+        let book = self.footprints.lock().unwrap_or_else(|e| e.into_inner());
+        Self::learned_footprint_from_book(&book, project_id, command, now)
     }
 
-    /// Learned growth still expected from builds running on this worker: each
-    /// one's footprint minus the growth already visible in its probes.
+    fn learned_footprint_from_book(
+        book: &FootprintBook,
+        project_id: &str,
+        command: &str,
+        now: i64,
+    ) -> Option<f64> {
+        let cold = cold_build_footprint_gib(command).unwrap_or(16.0);
+        let exact_key = footprint_key(project_id, command);
+        let family_key = family_footprint_key(project_id, command);
+        let legacy_key = legacy_footprint_key(project_id, command);
+        let exact = book.admission_estimate_gib(&exact_key, now, cold);
+        let estimate = exact
+            .filter(|_| book.has_complete_observation(&exact_key, now))
+            .or_else(|| {
+                let mut family = book.estimate_gib(&family_key, now);
+                if rch_common::BuildDiskBudget::has_wide_scope(command) {
+                    for key in std::iter::once(unscoped_family_footprint_key(project_id, command))
+                        .chain(legacy_scoped_family_footprint_keys(project_id, command))
+                    {
+                        if let Some(previous) = book.estimate_gib(&key, now) {
+                            family = Some(family.map_or(previous, |growth| growth.max(previous)));
+                        }
+                    }
+                }
+                // A warmed or partial exact observation is only a lower bound.
+                // It cannot overrule larger applicable family evidence.
+                exact
+                    .into_iter()
+                    .chain(family)
+                    .reduce(f64::max)
+                    .map(|growth| growth.max(cold))
+            });
+        let legacy = book
+            .estimate_gib(&legacy_key, now)
+            .map(|growth| growth.max(cold));
+        match (estimate, legacy) {
+            (Some(current), Some(legacy)) => Some(current.max(legacy)),
+            (current, legacy) => current.or(legacy),
+        }
+    }
+
+    /// Inspect learned evidence without touching active reservations or worker
+    /// ownership. Command estimates use the same production admission policy.
+    pub fn footprint_snapshot(&self, project: &str, command: Option<&str>) -> FootprintSnapshot {
+        let cold_prior_gib = command.and_then(cold_build_footprint_gib);
+        let (observed_unix, records, learned_gib) = {
+            let book = self
+                .footprints
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let now = Utc::now().timestamp();
+            (
+                now,
+                book.snapshot_records(project, command, now),
+                command.and_then(|command| {
+                    Self::learned_footprint_from_book(&book, project, command, now)
+                }),
+            )
+        };
+        FootprintSnapshot {
+            project: footprint_project(project).to_owned(),
+            command: command.map(|command| command.trim().to_owned()),
+            observed_unix,
+            persistence_enabled: self.persistence_path.is_some(),
+            cold_prior_gib,
+            learned_gib,
+            growth_budget_gib: learned_gib
+                .or(cold_prior_gib)
+                .map(rch_common::BuildDiskBudget::growth_budget_gib),
+            records,
+        }
+    }
+
+    /// Forget only explicitly selected evidence. A persistent history commits
+    /// its candidate book to disk before publishing the reset in memory.
+    /// Neither success nor failure changes any live or queued reservation.
+    pub fn forget_footprints(
+        &self,
+        project: &str,
+        command: Option<&str>,
+    ) -> std::io::Result<FootprintReset> {
+        validate_selection(project, command)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let mut book = self
+            .footprints
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut candidate = book.clone();
+        let mut reset = candidate.forget_selection(project, command);
+        if reset.removed_entries == 0 {
+            // Do not replace an unreadable on-disk book with an empty no-op.
+            return Ok(reset);
+        }
+        if let Some(path) = self.persistence_path.as_deref().map(footprint_path) {
+            candidate.persist(&path)?;
+            reset.persisted = true;
+        }
+        *book = candidate;
+        Ok(reset)
+    }
+
+    /// Candidate-specific incremental evidence is a conditional alternative
+    /// to cold sizing, not a reduction of the project's cold high-water mark.
+    pub(crate) fn learned_warm_footprint(
+        &self,
+        project_id: &str,
+        command: &str,
+        endpoint: &WorkerEndpointIdentity,
+    ) -> Option<(f64, [Option<rch_common::BuildDiskPool>; 8])> {
+        self.footprints
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .warm_estimate(
+                &warm_footprint_key(project_id, command, endpoint),
+                Utc::now().timestamp(),
+            )
+    }
+
+    /// Diagnostic estimate only: this never releases an active reservation.
+    /// Learned growth minus a worker's observed drop is not admission credit.
+    #[cfg(test)]
     pub(crate) fn pending_footprint_gib(&self, worker_id: &str) -> f64 {
         let builds: Vec<(String, String, f64)> = self
             .active
@@ -857,33 +1256,123 @@ impl BuildHistory {
             .sum()
     }
 
-    /// Learn from a finished remote build that had the worker to itself.
-    fn learn_footprint(&self, state: &ActiveBuildState, exit_code: i32) {
-        // A cancelled build stopped early; its growth says little.
-        if state.location != BuildLocation::Remote || state.disk_shared || exit_code == 130 {
+    /// Attribute allocations to this invocation, never to the retained pool's
+    /// entire history. Only a successful observation with an empty baseline
+    /// establishes complete cold evidence; warmed runs retain the cold prior
+    /// unless a separate, exact retained-pool proof qualifies a warm allowance.
+    /// Total-only receipts cannot establish either kind of evidence. Settled
+    /// supervisor failures and eligible unshared filesystem deltas remain
+    /// incomplete lower bounds; neither can prove a successful cold footprint.
+    fn learn_footprint(
+        &self,
+        state: &ActiveBuildState,
+        exit_code: i32,
+        disk_peak_output_bytes: Option<u64>,
+        disk_peak_growth_bytes: Option<u64>,
+        disk_observation: Option<rch_common::BuildDiskObservation>,
+        cancelled: bool,
+    ) {
+        if !state.remote_command_started() {
             return;
         }
-        let (Some(start), Some(min)) = (state.disk_free_start_gib, state.disk_free_min_gib) else {
-            return;
-        };
-        let growth = start.saturating_sub(min) as f64;
         let now = Utc::now().timestamp();
         let mut book = self.footprints.lock().unwrap_or_else(|e| e.into_inner());
-        if !book.record(
-            &footprint_key(&state.project_id, &state.command),
-            growth,
-            now,
-        ) {
+        let mut changed = false;
+        let observation = disk_observation.filter(|observation| {
+            !cancelled
+                && exit_code != 130
+                && state
+                    .worker_endpoint
+                    .as_ref()
+                    .is_none_or(|endpoint| !endpoint.source_was_retargeted())
+                && disk_peak_output_bytes
+                    .is_some_and(|peak| peak > 0 && observation.valid_for_peak(peak))
+        });
+        if let Some(endpoint) = state.worker_endpoint.as_ref() {
+            let key = warm_footprint_key(
+                &state.project_id,
+                &state.command,
+                &WorkerEndpointIdentity::from_config(&endpoint.config),
+            );
+            if let Some(observation) = observation {
+                book.record_pool(&key, &observation, now, exit_code == 0);
+                changed = true;
+            } else {
+                changed |= book.invalidate_pools(&key);
+            }
+        }
+        // Cancelled output cannot establish a complete cold or warm build.
+        // Its former warm anchor was invalidated before this early return.
+        if cancelled || exit_code == 130 {
+            if changed {
+                self.persist_footprints(&mut book, now);
+            }
             return;
         }
+        let unshared_df = if !state.disk_shared
+            && state
+                .worker_endpoint
+                .as_ref()
+                .is_none_or(|endpoint| !endpoint.source_was_retargeted())
+        {
+            state
+                .disk_free_start_gib
+                .zip(state.disk_free_min_gib)
+                .map(|(start, min)| start.saturating_sub(min) as f64)
+        } else {
+            None
+        };
+        // A worker's free-space counter includes every writer on its filesystem.
+        // Keep that bound for its conditional pool above, but do not export a
+        // known neighbour's possible allocation into the project's cold history.
+        let cold_sample = observation
+            .zip(disk_peak_output_bytes)
+            .map(|(sample, peak)| {
+                if !state.disk_shared {
+                    return (sample.additional_bytes(), sample.baseline_output_bytes == 0);
+                }
+                let output_added = sample
+                    .peak_added_output_bytes
+                    .max(peak - sample.baseline_output_bytes);
+                let non_pool_baseline =
+                    sample.baseline_output_bytes - sample.baseline_pool.retained_bytes;
+                // Concurrent cleanup can mask allocations outside the scanned
+                // roots, even when free space did not fall. This is a lower bound.
+                (non_pool_baseline.saturating_add(output_added), false)
+            });
+        let attributed_growth = cold_sample.map(|(growth, _)| growth).or_else(|| {
+            disk_peak_growth_bytes.filter(|_| {
+                state
+                    .worker_endpoint
+                    .as_ref()
+                    .is_some_and(|endpoint| !endpoint.source_was_retargeted())
+            })
+        });
+        let growth = attributed_growth
+            .map(|bytes| (bytes as f64 / rch_common::BuildDiskBudget::GIB as f64).max(1.0))
+            .or(unshared_df);
+        let complete = exit_code == 0 && cold_sample.is_some_and(|(_, complete)| complete);
+        if let Some(growth) = growth {
+            let exact_key = footprint_key(&state.project_id, &state.command);
+            let family_key = family_footprint_key(&state.project_id, &state.command);
+            changed |= book.record(&exact_key, growth, now, complete);
+            changed |= book.record(&family_key, growth, now, false);
+            debug!(
+                build_id = state.id,
+                project = %state.project_id,
+                worker = %state.worker_id,
+                growth_gib = growth,
+                complete,
+                "learned attributed remote build disk allocation"
+            );
+        }
+        if changed {
+            self.persist_footprints(&mut book, now);
+        }
+    }
+
+    fn persist_footprints(&self, book: &mut FootprintBook, now: i64) {
         book.prune(now);
-        debug!(
-            build_id = state.id,
-            project = %state.project_id,
-            worker = %state.worker_id,
-            growth_gib = growth,
-            "learned remote build disk footprint"
-        );
         if let Some(path) = self.persistence_path.as_deref().map(footprint_path)
             && let Err(error) = book.persist(&path)
         {
@@ -893,6 +1382,7 @@ impl BuildHistory {
 
     /// Advisory selection uses the same budget and completion boundary checked
     /// again by authoritative admission under the same ownership lock.
+    #[cfg(test)]
     pub(crate) fn check_disk_headroom(
         &self,
         worker_id: &str,
@@ -902,19 +1392,64 @@ impl BuildHistory {
         self.check_disk_headroom_locked(&active, worker_id, disk)
     }
 
+    /// Classify a refusal for the durable wait queue without weakening the
+    /// admission check. The ownership lock keeps reservations and completion
+    /// cutoffs consistent while asking whether this request fits on its own.
+    pub(crate) fn disk_headroom_availability(
+        &self,
+        worker_id: &str,
+        disk: &DiskHeadroomAdmission,
+    ) -> DiskHeadroomAvailability {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        let Err(failure) = self.check_disk_headroom_locked(&active, worker_id, disk) else {
+            return DiskHeadroomAvailability::Available;
+        };
+        match failure {
+            DiskHeadroomRejection::Insufficient { .. }
+                if active.values().any(|state| {
+                    state.location == BuildLocation::Remote && state.worker_id == worker_id
+                }) && disk.check_after_completion(worker_id, 0, None).is_ok() =>
+            {
+                // The real check already validated the completion cutoff. Use
+                // this request's floor: a larger competing floor retires with
+                // that owner, just like its whole growth reservation.
+                DiskHeadroomAvailability::Reserved(failure)
+            }
+            DiskHeadroomRejection::Stale
+                if disk.check_after_completion(worker_id, 0, None).is_ok() =>
+            {
+                // Without the completion fence this observation is still
+                // fresh, current-generation and sufficient for one request.
+                // Only an existing durable waiter may bridge the probe gap;
+                // neither new requests nor authoritative admission trust it.
+                DiskHeadroomAvailability::AwaitingProbe(failure)
+            }
+            _ => DiskHeadroomAvailability::Unavailable(failure),
+        }
+    }
+
     fn check_disk_headroom_locked(
         &self,
         active: &HashMap<u64, ActiveBuildState>,
         worker_id: &str,
         disk: &DiskHeadroomAdmission,
     ) -> Result<(), DiskHeadroomRejection> {
-        if disk.requested_gib > 0 && self.ownership_failed() {
+        if (disk.requested_gib > 0 || disk.floor_gib > 0) && self.ownership_failed() {
             return Err(DiskHeadroomRejection::Unknown);
         }
         let completed = self
             .disk_budget_completed_at
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let floor_gib = active
+            .values()
+            .filter(|state| state.location == BuildLocation::Remote && state.worker_id == worker_id)
+            .map(|state| state.disk_floor_gib)
+            .fold(disk.floor_gib, u64::max);
+        let disk = DiskHeadroomAdmission {
+            floor_gib,
+            ..disk.clone()
+        };
         disk.check_after_completion(
             worker_id,
             reserved_disk_headroom(active, worker_id),
@@ -1060,6 +1595,43 @@ impl BuildHistory {
         Some(updated)
     }
 
+    /// Transfer deduplication evidence to the active owner before retiring a
+    /// worker bypass. Both paths take the bypass store lock before this lock.
+    /// Completed and unrelated owners need no entry, including fresh builds
+    /// with the same worker or an ID reused by an imported ownership journal.
+    pub(crate) fn retain_cancel_incidents(
+        &self,
+        record: &rch_common::BypassRecord,
+    ) -> std::io::Result<()> {
+        let Some(json) = record.details.get("process_observation_incidents") else {
+            return Ok(());
+        };
+        let incidents: HashSet<String> = serde_json::from_str(json)?;
+        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        let mut changed = Vec::new();
+        for owner in active.values_mut() {
+            if !owner.cancel_incident_retired
+                && owner.worker_id == record.worker_id
+                && incidents.contains(&format!("cancel:{}:{}", owner.id, owner.started_at))
+            {
+                owner.cancel_incident_retired = true;
+                changed.push(owner.id);
+            }
+        }
+        if !changed.is_empty()
+            && let Err(error) = self.persist_ownership(&active, None)
+        {
+            for id in changed {
+                active
+                    .get_mut(&id)
+                    .expect("active lock is held")
+                    .cancel_incident_retired = false;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Record the latest stuck-detector evidence snapshot for an active build.
     pub fn record_stuck_detector_snapshot(
         &self,
@@ -1099,6 +1671,9 @@ impl BuildHistory {
                 exit_code,
                 duration_ms,
                 bytes_transferred,
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
                 timing,
                 cancellation: None,
             },
@@ -1123,6 +1698,9 @@ impl BuildHistory {
                 exit_code: 130,
                 duration_ms: None,
                 bytes_transferred,
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
                 timing: None,
                 cancellation,
             },
@@ -1163,6 +1741,21 @@ impl BuildHistory {
             .any(|state| state.project_id == project_id && state.worker_id == worker_id)
     }
 
+    /// Active builds of `project_id` per worker (bd-sgvod lane occupancy).
+    pub fn active_build_counts_for_project(&self, project_id: &str) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        for state in self
+            .active
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|state| state.project_id == project_id)
+        {
+            *counts.entry(state.worker_id.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
     /// Return worker IDs currently running an active build for the given project.
     pub fn active_workers_for_project(&self, project_id: &str) -> HashSet<String> {
         self.active
@@ -1182,6 +1775,18 @@ impl BuildHistory {
         project_id: &str,
         owns_source: impl Fn(&str) -> bool,
     ) -> HashSet<String> {
+        self.source_fence_owners(project_id, owns_source)
+            .into_keys()
+            .collect()
+    }
+
+    /// One still-owning wrapper per excluded worker, in fence creation order.
+    /// A recovery command for any one of these wrappers addresses a real hold.
+    pub fn source_fence_owners(
+        &self,
+        project_id: &str,
+        owns_source: impl Fn(&str) -> bool,
+    ) -> HashMap<String, String> {
         let candidates: Vec<SourceFence> = {
             let mut fences = self.source_fences.lock().unwrap_or_else(|e| e.into_inner());
             fences.retain(|fence| fence.created.elapsed() < SOURCE_FENCE_MAX_AGE);
@@ -1192,7 +1797,7 @@ impl BuildHistory {
                 .collect()
         };
         if candidates.is_empty() {
-            return HashSet::new();
+            return HashMap::new();
         }
         // Lease reads happen outside the lock.
         let (held, released): (Vec<_>, Vec<_>) = candidates
@@ -1204,11 +1809,17 @@ impl BuildHistory {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|fence| {
                     !released.iter().any(|gone| {
-                        gone.wrapper == fence.wrapper && gone.worker_id == fence.worker_id
+                        gone.build_id == fence.build_id
+                            && gone.wrapper == fence.wrapper
+                            && gone.worker_id == fence.worker_id
                     })
                 });
         }
-        held.into_iter().map(|fence| fence.worker_id).collect()
+        let mut owners = HashMap::new();
+        for fence in held {
+            owners.entry(fence.worker_id).or_insert(fence.wrapper);
+        }
+        owners
     }
 
     /// Keep `project_id` off `worker_id`: its live checkout refused a sync.
@@ -1269,6 +1880,176 @@ impl BuildHistory {
             .filter(|(project, _)| project == project_id)
             .map(|(_, worker)| worker.clone())
             .collect()
+    }
+
+    /// Publish permanent topology evidence before the refusing attempt can
+    /// release its reservation. Only that attempt's exact pre-execution owner
+    /// may do so; a duplicate release cannot invent a new terminal fault.
+    pub(crate) fn record_source_topology_mismatch(
+        &self,
+        build_id: u64,
+        worker_id: &str,
+        wrapper: Option<&str>,
+        mismatch: &rch_common::SourceTopologyMismatch,
+    ) -> std::io::Result<()> {
+        mismatch
+            .validate()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let mut active = self
+            .active
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(state) = active.get_mut(&build_id) else {
+            let terminal = self
+                .terminal
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if terminal.get(&build_id).is_some_and(|receipt| {
+                receipt.record.worker_id.as_deref() == Some(worker_id)
+                    && receipt.local_wrapper_id.as_deref() == wrapper
+                    && (receipt.source_topology_mismatch.as_ref() == Some(mismatch)
+                        // Cancellation may win the completion race before a
+                        // delayed refusal arrives. Its receipt is authoritative;
+                        // acknowledge it without inventing a new exclusion.
+                        || receipt.record.exit_code == 130
+                        || receipt.record.cancellation.is_some())
+            }) {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "terminal source topology report differs from the original owner-validated refusal",
+            ));
+        };
+        if state.worker_id != worker_id || state.local_wrapper_id.as_deref() != wrapper {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "source topology report ownership mismatch",
+            ));
+        }
+        if state.location != BuildLocation::Remote || state.remote_command_started() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "source topology refusal must precede remote command execution",
+            ));
+        }
+        if self.ownership_failed() {
+            return Err(std::io::Error::other(
+                "durable ownership uncertain; restart required",
+            ));
+        }
+        if state
+            .requested_source_topology
+            .as_ref()
+            .is_some_and(|topology| topology != &mismatch.topology)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "source topology report differs from the admitted namespace",
+            ));
+        }
+        if let Some(original) = &state.source_topology_mismatch {
+            return if original == mismatch {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "source topology refusal changed before release",
+                ))
+            };
+        }
+        if state.requested_source_topology.is_none() {
+            // An older admitted row has no scope proof and may predate saved
+            // endpoint coordinates too. Retain its refusal for truthful
+            // completion and duplicate release, without granting new authority
+            // to exclude any mapping or endpoint.
+            state.source_topology_mismatch = Some(mismatch.clone());
+            return self.persist_ownership(&active, None);
+        }
+        let endpoint = state.worker_endpoint.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "source topology refusal requires the admitted worker endpoint",
+            )
+        })?;
+        if endpoint.source_was_retargeted() {
+            // A known retarget invalidates this runtime observation even if
+            // the coordinates later return (ABA). Retain the refusal before
+            // restart can lose that evidence, so completion and duplicate
+            // release stay truthful without excluding a replacement endpoint.
+            state.source_topology_mismatch = Some(mismatch.clone());
+            return self.persist_ownership(&active, None);
+        }
+        let fence = SourceTopologyFence {
+            endpoint: WorkerEndpointIdentity::from_config(&endpoint.config),
+            mismatch: mismatch.clone(),
+            build_id,
+        };
+        {
+            let mut fences = self
+                .source_topology_fences
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(previous) = fences.iter_mut().find(|previous| {
+                previous.endpoint == fence.endpoint
+                    && previous.mismatch.topology == fence.mismatch.topology
+            }) {
+                *previous = fence;
+            } else {
+                if fences.len() >= SOURCE_FENCE_LIMIT {
+                    self.ownership_failed.store(true, Ordering::SeqCst);
+                    return Err(std::io::Error::other(
+                        "source topology refusal capacity exhausted",
+                    ));
+                }
+                fences.push(fence);
+            }
+        }
+        state.source_topology_mismatch = Some(mismatch.clone());
+        // A failed commit closes admission through ownership_failed. Keeping
+        // the conservative in-memory fence never claims disk publication.
+        self.persist_ownership(&active, None)
+    }
+
+    pub(crate) fn source_topology_fences(&self) -> Vec<SourceTopologyFence> {
+        self.source_topology_fences
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_source_topology_fence(
+        &self,
+        observed: &SourceTopologyFence,
+    ) -> std::io::Result<()> {
+        self.clear_source_topology_fences(std::slice::from_ref(observed))
+    }
+
+    /// Clear only exact records inspected by successful read-only probes.
+    /// A newer refusal arriving during a probe must survive it. Publish once
+    /// per refresh, so a large set cannot cause hundreds of full ledger fsyncs.
+    pub(crate) fn clear_source_topology_fences(
+        &self,
+        observed: &[SourceTopologyFence],
+    ) -> std::io::Result<()> {
+        let active = self
+            .active
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.ownership_failed() {
+            return Err(std::io::Error::other(
+                "durable ownership uncertain; restart required",
+            ));
+        }
+        {
+            let mut fences = self
+                .source_topology_fences
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            fences.retain(|fence| !observed.contains(fence));
+        }
+        self.persist_ownership(&active, None)
     }
 
     // =========================================================================
@@ -1458,13 +2239,7 @@ impl BuildHistory {
                     .any(|state| state.local_wrapper_id.as_deref() == Some(wrapper))
                 || active
                     .values()
-                    .any(|state| state.local_wrapper_id.as_deref() == Some(wrapper))
-                || self
-                    .terminal
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .values()
-                    .any(|receipt| receipt.local_wrapper_id.as_deref() == Some(wrapper)))
+                    .any(|state| state.local_wrapper_id.as_deref() == Some(wrapper)))
         {
             return None;
         }
@@ -1483,6 +2258,15 @@ impl BuildHistory {
         let id = self.next_queue_id()?;
         let nonce = self.next_waiter_claim.fetch_add(1, Ordering::SeqCst);
         let queued_at = Utc::now().to_rfc3339();
+        let previous_attempt_id = local_wrapper_id.as_deref().and_then(|wrapper| {
+            self.terminal
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter(|receipt| receipt.local_wrapper_id.as_deref() == Some(wrapper))
+                .map(|receipt| receipt.record.id)
+                .max()
+        });
         let state = QueuedBuildState {
             id,
             project_id,
@@ -1494,10 +2278,17 @@ impl BuildHistory {
             local_wrapper_id,
             slots_needed,
             selection_contract,
+            previous_attempt_id,
             waiter_claim: Some(nonce),
             estimated_start: None,
             recovered: false,
         };
+        if !queue_predecessor_matches(
+            &state,
+            &self.terminal.read().unwrap_or_else(|e| e.into_inner()),
+        ) {
+            return None;
+        }
 
         // Do not expose queue membership before both it and its ID high-water
         // mark are durable. A post-rename failure may leave the row on disk;
@@ -1636,6 +2427,7 @@ impl BuildHistory {
     /// owned by an older waiter is never displaced; a younger one is. Returns
     /// whether the hold changed hands or workers (a refresh returns false).
     pub fn claim_queue_hold(&self, queue_id: u64, since: Instant, worker_id: String) -> bool {
+        let _active = self.active.read().unwrap_or_else(|e| e.into_inner());
         let mut hold = self.live_queue_hold();
         if let Some(current) = hold.as_ref()
             && current.queue_id != queue_id
@@ -2004,14 +2796,19 @@ impl BuildHistory {
         let mut queued = VecDeque::new();
         let mut cancelled_wrappers = HashSet::new();
         let mut next_queue_id = None;
+        let mut source_topology_fences = Vec::new();
         let mut ownership_existed = false;
         match File::open(&ownership_path) {
             Ok(file) => {
                 ownership_existed = true;
                 let snapshot: DurableOwnership = serde_json::from_reader(file)?;
+                max_id = max_id.max(validate_source_topology_fences(
+                    &snapshot.source_topology_fences,
+                )?);
+                source_topology_fences = snapshot.source_topology_fences;
                 queued = match (snapshot.version, snapshot.queued) {
                     (1, None) => VecDeque::new(),
-                    (2, Some(queue)) if snapshot.next_queue_id.is_some() => queue,
+                    (2 | 3, Some(queue)) if snapshot.next_queue_id.is_some() => queue,
                     _ => {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -2044,6 +2841,53 @@ impl BuildHistory {
                 // contradictory evidence into an apparently valid snapshot.
                 let mut active_wrappers = HashSet::new();
                 for mut state in snapshot.active {
+                    if state.disk_warm_policy.is_some_and(|policy| {
+                        // Pre-warm daemons reject version 3. A conditional
+                        // allowance in an older format would lose its proof
+                        // on downgrade and become an unsafe cold allowance.
+                        snapshot.version < 3
+                            || state.location != BuildLocation::Remote
+                            || state.worker_endpoint.is_none()
+                            || !policy.valid_for_budget(
+                                u64::from(state.disk_headroom_gib)
+                                    * rch_common::BuildDiskBudget::GIB,
+                            )
+                    }) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid active warm disk policy",
+                        ));
+                    }
+                    if let Some(topology) = &state.requested_source_topology {
+                        topology.validate().map_err(|error| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                        })?;
+                        if state.location != BuildLocation::Remote
+                            || state.worker_endpoint.is_none()
+                        {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid source topology admission scope",
+                            ));
+                        }
+                    }
+                    if let Some(mismatch) = &state.source_topology_mismatch {
+                        mismatch.validate().map_err(|error| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                        })?;
+                        if state.location != BuildLocation::Remote
+                            || state.remote_command_started()
+                            || state
+                                .requested_source_topology
+                                .as_ref()
+                                .is_some_and(|topology| topology != &mismatch.topology)
+                        {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid active source topology refusal",
+                            ));
+                        }
+                    }
                     if state.id == 0
                         || state.id >= QUEUE_ID_NAMESPACE
                         || state.worker_id.is_empty()
@@ -2083,6 +2927,26 @@ impl BuildHistory {
                 }
                 for receipt in snapshot.completed {
                     let id = receipt.record.id;
+                    if receipt.preparation_only && receipt.record.location != BuildLocation::Remote
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "source preparation receipt is not a remote operation",
+                        ));
+                    }
+                    if let Some(mismatch) = &receipt.source_topology_mismatch {
+                        mismatch.validate().map_err(|error| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                        })?;
+                        if receipt.record.exit_code == 0
+                            || receipt.record.location != BuildLocation::Remote
+                        {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid terminal source topology refusal",
+                            ));
+                        }
+                    }
                     if receipt.pending_disk_fault.is_some()
                         && receipt.unapplied_disk_fault.is_some()
                     {
@@ -2142,12 +3006,14 @@ impl BuildHistory {
                         ));
                     }
                     max_id = max_id.max(id);
-                    if !records.iter().any(|record| record.id == id) {
+                    if receipt.preparation_only && receipt.record.exit_code == 0 {
+                        records.retain(|record| record.id != id);
+                    } else if !records.iter().any(|record| record.id == id) {
                         records.push_back(receipt.record.clone());
                     }
                     terminal.insert(id, receipt);
                 }
-                let mut occupied = occupied_wrapper_ids(&active, &terminal, &cancelled_wrappers);
+                let mut occupied = occupied_wrapper_ids(&active, &cancelled_wrappers);
                 let wall_now = Utc::now();
                 let mono_now = Instant::now();
                 let mut previous_id = None;
@@ -2158,6 +3024,7 @@ impl BuildHistory {
                         || state.local_wrapper_id.as_ref().is_some_and(|wrapper| {
                             wrapper.is_empty() || !occupied.insert(wrapper.clone())
                         })
+                        || !queue_predecessor_matches(state, &terminal)
                     {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -2199,16 +3066,25 @@ impl BuildHistory {
         let initial_id = std::cmp::max(max_id.saturating_add(1), epoch_id);
         let queue_epoch = QUEUE_ID_NAMESPACE | epoch_id;
         let next_queue_id = next_queue_id.map_or(queue_epoch, |id| id.max(queue_epoch));
+        // The worker's source claim can outlive both its build and this daemon.
+        // Restore candidates before pruning receipts; selection still checks
+        // the wrapper's current lease before excluding a worker.
+        let source_fences = restore_source_fences(&active, &terminal);
         // After max_id counted them: a pruned receipt's id is never reissued.
-        prune_terminal_receipts(&mut terminal, Utc::now());
+        let queue_predecessors = queued
+            .iter()
+            .filter_map(|row| row.previous_attempt_id)
+            .collect();
+        prune_terminal_receipts(&mut terminal, Utc::now(), &queue_predecessors);
 
         let history = Self {
             records: RwLock::new(records),
             active: RwLock::new(active),
             disk_budget_completed_at: Mutex::new(HashMap::new()),
-            source_fences: Mutex::new(Vec::new()),
+            source_fences: Mutex::new(source_fences),
             live_checkout_fences: Mutex::new(HashMap::new()),
             source_busy_fences: Mutex::new(HashMap::new()),
+            source_topology_fences: Mutex::new(source_topology_fences),
             queued: RwLock::new(queued),
             queue_hold: Mutex::new(None),
             capacity,
@@ -2223,6 +3099,7 @@ impl BuildHistory {
             footprints: Mutex::new(FootprintBook::load(&footprint_path(path))),
             release_lock: tokio::sync::Mutex::new(()),
             ownership_failed: std::sync::atomic::AtomicBool::new(false),
+            ownership_error: Mutex::new(None),
             #[cfg(test)]
             fail_after_ownership_rename: std::sync::atomic::AtomicBool::new(false),
         };
@@ -2425,6 +3302,42 @@ impl BuildHistory {
         Ok(())
     }
 
+    /// The wrapper a pre-2.1 client leaves out of its own release (GH #119).
+    ///
+    /// Clients v1.0.56 through v2.0.x send `local_wrapper_id` with
+    /// `select-worker`, so their builds record one, but not with
+    /// `release-worker`, which gained it in 2.1.0. Their release therefore
+    /// fails the exact owner check in [`Self::complete_durable`], and the
+    /// finished build keeps its slots until the stuck detector can confirm a
+    /// remote cancel, which the old watchdog's orphaned timer blocks for the
+    /// build timeout.
+    ///
+    /// Every 2.1+ client presents the wrapper it selected with. A release that
+    /// omits it while the build recorded one is that legacy shape, and it is
+    /// accepted only from the build's own client: the kernel-reported peer of
+    /// the release connection must be the hook process recorded at selection,
+    /// with the same PID and the same birth identity. A build without a
+    /// recorded birth identity, another worker, or any other process gets
+    /// `None` and stays under the exact check.
+    pub(crate) fn legacy_release_wrapper(
+        &self,
+        build_id: u64,
+        worker_id: &str,
+        peer_pid: u32,
+        peer_identity: &rch_common::process_identity::ProcessIdentity,
+    ) -> Option<String> {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        let state = active.get(&build_id)?;
+        let wrapper = state.local_wrapper_id.as_ref()?;
+        let recorded = state.hook_process_identity.as_deref()?;
+        let peer_identity = peer_identity.to_record()?;
+        (state.worker_id == worker_id
+            && state.hook_pid > 1
+            && state.hook_pid == peer_pid
+            && recorded == peer_identity)
+            .then(|| wrapper.clone())
+    }
+
     /// One locked transition owns both the durable terminal receipt and release.
     pub fn complete_durable(
         &self,
@@ -2450,6 +3363,9 @@ impl BuildHistory {
             exit_code,
             duration_ms,
             bytes_transferred,
+            disk_peak_output_bytes,
+            disk_peak_growth_bytes,
+            disk_observation,
             timing,
             cancellation,
         } = completion;
@@ -2471,6 +3387,34 @@ impl BuildHistory {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "build ownership mismatch",
+            ));
+        }
+        if let Some(growth) = disk_peak_growth_bytes {
+            let valid = state.location == BuildLocation::Remote
+                && exit_code == 137
+                && cancellation.is_none()
+                && disk_observation.is_none()
+                && growth <= i64::MAX as u64
+                && disk_peak_output_bytes.is_some_and(|peak| {
+                    let warm = state.disk_warm_policy.is_some_and(|policy| {
+                        policy.valid_for_budget(
+                            u64::from(state.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB,
+                        )
+                    });
+                    peak <= i64::MAX as u64
+                        && growth <= if warm { peak.saturating_mul(2) } else { peak }
+                });
+            if !valid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid worker-supervisor growth observation",
+                ));
+            }
+        }
+        if state.source_topology_mismatch.is_some() && exit_code == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "source topology refusal cannot complete successfully",
             ));
         }
         let record = BuildRecord {
@@ -2534,19 +3478,30 @@ impl BuildHistory {
         let receipt = TerminalOwnership {
             record: record.clone(),
             local_wrapper_id: state.local_wrapper_id.clone(),
+            preparation_only: state.location == BuildLocation::Remote
+                && !state.remote_command_started(),
+            source_topology_mismatch: state.source_topology_mismatch.clone(),
             pending_disk_fault,
             unapplied_disk_fault,
         };
+        let queue_predecessors = self
+            .queued
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|row| row.previous_attempt_id)
+            .collect();
         prune_terminal_receipts(
             &mut self.terminal.write().unwrap_or_else(|e| e.into_inner()),
             Utc::now(),
+            &queue_predecessors,
         );
         self.persist_ownership(&active, Some(&receipt))?;
         self.terminal
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(build_id, receipt);
-        if state.location == BuildLocation::Remote && state.disk_headroom_gib > 0 {
+        if state.location == BuildLocation::Remote && active_disk_reservation_gib(state) > 0 {
             // Keep the old sample fenced before releasing `active`: completed
             // output still occupies disk even though its reservation is gone.
             self.disk_budget_completed_at
@@ -2554,28 +3509,32 @@ impl BuildHistory {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(state.worker_id.clone(), Instant::now());
         }
-        if exit_code != 0
-            && state.location == BuildLocation::Remote
-            && let Some(wrapper) = state
-                .local_wrapper_id
-                .as_deref()
-                .filter(|wrapper| canonical_local_wrapper(wrapper))
-        {
+        if let Some(fence) = SourceFence::from_record(&record, wrapper, Instant::now()) {
             let mut fences = self.source_fences.lock().unwrap_or_else(|e| e.into_inner());
             fences.retain(|fence| fence.created.elapsed() < SOURCE_FENCE_MAX_AGE);
             if fences.len() >= SOURCE_FENCE_LIMIT {
                 fences.remove(0);
             }
-            fences.push(SourceFence {
-                project_id: state.project_id.clone(),
-                worker_id: state.worker_id.clone(),
-                wrapper: wrapper.to_owned(),
-                created: Instant::now(),
-            });
+            fences.push(fence);
         }
         let state = active.remove(&build_id).expect("locked ownership exists");
-        self.learn_footprint(&state, exit_code);
-        self.record(record.clone());
+        self.learn_footprint(
+            &state,
+            exit_code,
+            disk_peak_output_bytes.filter(|_| record.cancellation.is_none()),
+            disk_peak_growth_bytes,
+            disk_observation,
+            record.cancellation.is_some(),
+        );
+        // Failed preparation remains useful diagnostic history. A successful
+        // upload is an operation result retained by its ownership receipt,
+        // not a completed build for duration, saved-time or success statistics.
+        if state.location != BuildLocation::Remote
+            || state.remote_command_started()
+            || exit_code != 0
+        {
+            self.record(record.clone());
+        }
         Ok(Some((state, record)))
     }
 
@@ -2594,7 +3553,6 @@ impl BuildHistory {
         }
         let occupied = occupied_wrapper_ids(
             active,
-            &self.terminal.read().unwrap_or_else(|e| e.into_inner()),
             &self
                 .cancelled_wrappers
                 .read()
@@ -2627,7 +3585,11 @@ impl BuildHistory {
             ));
         }
         let result = self.write_ownership(active, completed, queued);
-        if result.is_err() {
+        if let Err(error) = &result {
+            *self
+                .ownership_error
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(error.to_string());
             self.ownership_failed.store(true, Ordering::SeqCst);
         }
         result
@@ -2645,7 +3607,9 @@ impl BuildHistory {
         let path = path.with_extension("ownership.json");
         let terminal = self.terminal.read().unwrap_or_else(|e| e.into_inner());
         let snapshot = DurableOwnership {
-            version: 2,
+            // Old loaders ignore unknown ActiveBuildState fields, so the
+            // version must fence them before a warm proof can be discarded.
+            version: 3,
             active: active
                 .values()
                 .filter(|state| completed.is_none_or(|receipt| receipt.record.id != state.id))
@@ -2664,6 +3628,11 @@ impl BuildHistory {
                 .clone(),
             next_queue_id: Some(self.next_queue_id.load(Ordering::SeqCst)),
             queued: Some(queued.clone()),
+            source_topology_fences: self
+                .source_topology_fences
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
         };
         let parent = path
             .parent()
@@ -2694,32 +3663,98 @@ impl BuildHistory {
     }
 }
 
-/// Queue visibility and active/terminal/no-start ownership are disjoint for
-/// durable wrapper identities. Anonymous legacy queue rows cannot be joined
-/// to an execution by a reusable PID and are never guessed away here.
+/// Queue visibility is disjoint from live execution and cancellation. Terminal
+/// attempts own no resources: a later queued attempt may explicitly bind its
+/// predecessor without being removed by unrelated ownership publication.
 fn occupied_wrapper_ids(
     active: &HashMap<u64, ActiveBuildState>,
-    terminal: &HashMap<u64, TerminalOwnership>,
     cancelled: &HashSet<String>,
 ) -> HashSet<String> {
     active
         .values()
         .filter_map(|state| state.local_wrapper_id.clone())
-        .chain(
-            terminal
-                .values()
-                .filter_map(|receipt| receipt.local_wrapper_id.clone()),
-        )
         .chain(cancelled.iter().cloned())
         .collect()
 }
 
+/// Only an explicitly bound, identity-consistent later selection may coexist
+/// with an old terminal receipt. Legacy ambiguous overlaps remain invalid.
+fn queue_predecessor_matches(
+    queued: &QueuedBuildState,
+    terminal: &HashMap<u64, TerminalOwnership>,
+) -> bool {
+    let latest = queued.local_wrapper_id.as_deref().and_then(|wrapper| {
+        terminal
+            .values()
+            .filter(|receipt| receipt.local_wrapper_id.as_deref() == Some(wrapper))
+            .max_by_key(|receipt| receipt.record.id)
+    });
+    match (queued.previous_attempt_id, latest) {
+        (None, None) => true,
+        (Some(previous), Some(receipt)) => {
+            queued.selection_contract.is_some()
+                && previous == receipt.record.id
+                && receipt.record.location == BuildLocation::Remote
+                && receipt.record.project_id == queued.project_id
+                && receipt.record.command == queued.command
+                && receipt.record.cancellation.is_none()
+                && receipt.record.exit_code != 130
+        }
+        _ => false,
+    }
+}
+
+/// The wrapper journal describes one attempt. A retry that was admitted on
+/// a different worker must never revive its predecessor's fence on restart.
+fn restore_source_fences(
+    active: &HashMap<u64, ActiveBuildState>,
+    terminal: &HashMap<u64, TerminalOwnership>,
+) -> Vec<SourceFence> {
+    let mut seen: HashSet<&str> = active
+        .values()
+        .filter_map(|build| build.local_wrapper_id.as_deref())
+        .collect();
+    let mut receipts: Vec<_> = terminal.values().collect();
+    receipts.sort_unstable_by_key(|receipt| std::cmp::Reverse(receipt.record.id));
+
+    let now = Utc::now();
+    let mono = Instant::now();
+    let mut fences: Vec<_> = receipts
+        .into_iter()
+        .filter_map(|receipt| {
+            let wrapper = receipt.local_wrapper_id.as_deref()?;
+            if !seen.insert(wrapper) {
+                return None;
+            }
+            let completed = DateTime::parse_from_rfc3339(&receipt.record.completed_at).ok()?;
+            // Clock rollback cannot prove that an owned claim has expired.
+            let age = now
+                .signed_duration_since(completed)
+                .to_std()
+                .unwrap_or_default();
+            if age >= SOURCE_FENCE_MAX_AGE {
+                return None;
+            }
+            SourceFence::from_record(&receipt.record, Some(wrapper), mono.checked_sub(age)?)
+        })
+        .collect();
+    fences.sort_unstable_by_key(|fence| (fence.created, fence.build_id));
+    fences.drain(..fences.len().saturating_sub(SOURCE_FENCE_LIMIT));
+    fences
+}
+
 /// Drop receipts past retention, then the oldest beyond the cap. An
-/// unparseable completion time sorts oldest.
-fn prune_terminal_receipts(terminal: &mut HashMap<u64, TerminalOwnership>, now: DateTime<Utc>) {
+/// unparseable completion time sorts oldest. Queue predecessors are bounded by
+/// the live queue and must survive until its successor leaves or is admitted.
+fn prune_terminal_receipts(
+    terminal: &mut HashMap<u64, TerminalOwnership>,
+    now: DateTime<Utc>,
+    queue_predecessors: &HashSet<u64>,
+) {
     let cutoff = now - ChronoDuration::days(TERMINAL_RECEIPT_RETENTION_DAYS);
-    terminal.retain(|_, receipt| {
-        receipt.pending_disk_fault.is_some()
+    terminal.retain(|id, receipt| {
+        queue_predecessors.contains(id)
+            || receipt.pending_disk_fault.is_some()
             || DateTime::parse_from_rfc3339(&receipt.record.completed_at)
                 .map_or(true, |completed| completed >= cutoff)
     });
@@ -2728,7 +3763,9 @@ fn prune_terminal_receipts(terminal: &mut HashMap<u64, TerminalOwnership>, now: 
     };
     let mut by_age: Vec<_> = terminal
         .iter()
-        .filter(|(_, receipt)| receipt.pending_disk_fault.is_none())
+        .filter(|(id, receipt)| {
+            !queue_predecessors.contains(*id) && receipt.pending_disk_fault.is_none()
+        })
         .map(|(id, receipt)| {
             (
                 DateTime::parse_from_rfc3339(&receipt.record.completed_at).ok(),
@@ -2752,8 +3789,20 @@ fn reserved_disk_headroom(active: &HashMap<u64, ActiveBuildState>, worker_id: &s
         .values()
         .filter(|state| state.worker_id == worker_id && state.location == BuildLocation::Remote)
         .fold(0u64, |sum, state| {
-            sum.saturating_add(u64::from(state.disk_headroom_gib))
+            sum.saturating_add(active_disk_reservation_gib(state))
         })
+}
+
+fn active_disk_reservation_gib(state: &ActiveBuildState) -> u64 {
+    if state.disk_headroom_gib > 0 || !state.recovered {
+        return u64::from(state.disk_headroom_gib);
+    }
+    // A job restored from an older daemon still consumes capacity. Missing
+    // historical budgets must not make live output free to the new scheduler.
+    let cold = rch_common::BuildDiskBudget::cold_growth_gib(&state.command).unwrap_or(16);
+    u64::from(rch_common::BuildDiskBudget::growth_budget_gib(f64::from(
+        cold,
+    )))
 }
 
 impl Default for BuildHistory {
@@ -2765,9 +3814,112 @@ impl Default for BuildHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::headroom::cold_footprint_observation as cold_test_observation;
     use rch_common::{WorkerId, test_guard};
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
+
+    /// GH #119: a pre-2.1 client's wrapper-less release resolves to the
+    /// recorded wrapper only for the build's own hook process.
+    #[test]
+    fn legacy_release_wrapper_requires_the_builds_own_hook_process() {
+        use rch_common::process_identity::{ProcessIdentity, ProcessStart};
+        let history = BuildHistory::new(10);
+        let pid = observable_test_process_id();
+        let wrapper = format!("rchw-{}", uuid::Uuid::new_v4());
+        let build = history.start_active_build_with_wrapper(
+            "legacy-project".into(),
+            "w".into(),
+            "cargo build".into(),
+            pid,
+            Some(wrapper.clone()),
+            2,
+            BuildLocation::Remote,
+        );
+        let identity =
+            ProcessIdentity::from_record(build.hook_process_identity.as_deref().unwrap()).unwrap();
+        let mut reborn = identity.clone();
+        reborn.start = match reborn.start {
+            ProcessStart::Linux { ticks } => ProcessStart::Linux { ticks: ticks + 1 },
+            ProcessStart::Darwin {
+                seconds,
+                microseconds,
+            } => ProcessStart::Darwin {
+                seconds: seconds + 1,
+                microseconds,
+            },
+        };
+
+        assert_eq!(
+            history.legacy_release_wrapper(build.id, "w", pid, &identity),
+            Some(wrapper.clone())
+        );
+        // Another worker, another PID, or the same PID with another birth
+        // (a recycled PID) is not the build's client.
+        assert_eq!(
+            history.legacy_release_wrapper(build.id, "other", pid, &identity),
+            None
+        );
+        assert_eq!(
+            history.legacy_release_wrapper(build.id, "w", pid + 1, &identity),
+            None
+        );
+        assert_eq!(
+            history.legacy_release_wrapper(build.id, "w", pid, &reborn),
+            None
+        );
+        assert_eq!(
+            history.legacy_release_wrapper(build.id + 1000, "w", pid, &identity),
+            None
+        );
+
+        // No recorded wrapper: nothing to resolve; the exact check already
+        // matches a wrapper-less release. No recorded birth: never resolved.
+        let unwrapped = history.start_active_build(
+            "plain".into(),
+            "w".into(),
+            "cargo build".into(),
+            pid,
+            1,
+            BuildLocation::Remote,
+        );
+        assert_eq!(
+            history.legacy_release_wrapper(unwrapped.id, "w", pid, &identity),
+            None
+        );
+        let unidentified = history.start_active_build_with_wrapper(
+            "no-birth".into(),
+            "w".into(),
+            "cargo build".into(),
+            0,
+            Some(format!("rchw-{}", uuid::Uuid::new_v4())),
+            1,
+            BuildLocation::Remote,
+        );
+        assert!(unidentified.hook_process_identity.is_none());
+        assert_eq!(
+            history.legacy_release_wrapper(unidentified.id, "w", 0, &identity),
+            None
+        );
+
+        // The exact owner check itself is unchanged: a wrapper-less release
+        // is still refused, and the resolved wrapper completes the build.
+        let refused = history
+            .complete_durable(build.id, "w", None, disk_budget_completion(0))
+            .unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            history
+                .complete_durable(build.id, "w", Some(&wrapper), disk_budget_completion(0))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            history.legacy_release_wrapper(build.id, "w", pid, &identity),
+            None
+        );
+    }
 
     #[test]
     fn live_checkout_fences_are_per_project_and_expire() {
@@ -2824,6 +3976,264 @@ mod tests {
         );
     }
 
+    async fn source_topology_test_admission(
+        history: &BuildHistory,
+        owner: &str,
+    ) -> ActiveBuildState {
+        source_topology_test_admission_for(
+            history,
+            owner,
+            Some(source_topology_test_mismatch().topology),
+        )
+        .await
+    }
+
+    async fn source_topology_test_admission_for(
+        history: &BuildHistory,
+        owner: &str,
+        topology: Option<rch_common::SourceTopology>,
+    ) -> ActiveBuildState {
+        let worker = crate::workers::WorkerState::new(rch_common::WorkerConfig {
+            id: WorkerId::new("layout-worker"),
+            host: "layout-host".into(),
+            user: "builder".into(),
+            identity_file: "~/.ssh/id_ed25519".into(),
+            total_slots: 8,
+            priority: 100,
+            tags: vec![],
+            tools: vec![],
+            remote_base: None,
+        });
+        let admission = history
+            .try_start_active_build_in_lanes(
+                format!("project-{owner}"),
+                "layout-worker".into(),
+                "cargo check".into(),
+                std::process::id(),
+                Some(owner.into()),
+                1,
+                BuildLocation::Remote,
+                None,
+                DiskHeadroomAdmission::default(),
+                Some(worker.endpoint_snapshot().await),
+                topology,
+                1,
+            )
+            .unwrap();
+        let ActiveBuildAdmission::Admitted(state) = admission else {
+            panic!("source topology fixture must be admitted: {admission:?}");
+        };
+        *state
+    }
+
+    fn source_topology_test_mismatch() -> rch_common::SourceTopologyMismatch {
+        rch_common::SourceTopologyMismatch {
+            topology: rch_common::SourceTopology {
+                canonical_root: "/Users/dispatcher/projects".into(),
+                alias_root: "/dp".into(),
+            },
+            detail: "conflicting alias base: /dp -> /data/projects".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn source_topology_revalidation_cannot_clear_a_newer_owned_refusal() {
+        let temporary = TempDir::new().unwrap();
+        let path = temporary.path().join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let mismatch = source_topology_test_mismatch();
+        let first = source_topology_test_admission(&history, "first").await;
+        // Both attempts were admitted before either reported its refusal.
+        let second = source_topology_test_admission(&history, "second").await;
+        history
+            .record_source_topology_mismatch(first.id, "layout-worker", Some("first"), &mismatch)
+            .unwrap();
+        let observed = history.source_topology_fences().pop().unwrap();
+        history
+            .record_source_topology_mismatch(second.id, "layout-worker", Some("second"), &mismatch)
+            .unwrap();
+        let mut observations = vec![observed];
+        for owner in ["third", "fourth"] {
+            let mut other_mapping = mismatch.clone();
+            other_mapping.topology.alias_root = format!("/alias-{owner}");
+            let admitted = source_topology_test_admission_for(
+                &history,
+                owner,
+                Some(other_mapping.topology.clone()),
+            )
+            .await;
+            history
+                .record_source_topology_mismatch(
+                    admitted.id,
+                    "layout-worker",
+                    Some(owner),
+                    &other_mapping,
+                )
+                .unwrap();
+            observations.push(
+                history
+                    .source_topology_fences()
+                    .into_iter()
+                    .find(|fence| fence.build_id == admitted.id)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(history.source_topology_fences().len(), 3);
+        // Two current mappings clear together; the newer refusal replacing
+        // the first inspected mapping must survive the same atomic commit.
+        history.clear_source_topology_fences(&observations).unwrap();
+        assert_eq!(history.source_topology_fences().len(), 1);
+        assert_eq!(history.source_topology_fences()[0].build_id, second.id);
+        let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert_eq!(
+            restored.source_topology_fences(),
+            history.source_topology_fences()
+        );
+        let current = restored.source_topology_fences().pop().unwrap();
+        restored.clear_source_topology_fence(&current).unwrap();
+        // A repeated release report from a live owner is also idempotent.
+        restored
+            .record_source_topology_mismatch(second.id, "layout-worker", Some("second"), &mismatch)
+            .unwrap();
+        assert!(restored.source_topology_fences().is_empty());
+    }
+
+    #[tokio::test]
+    async fn source_topology_uncertain_publication_closes_admission_until_restart() {
+        let temporary = TempDir::new().unwrap();
+        let path = temporary.path().join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let owner = source_topology_test_admission(&history, "owner").await;
+        let mismatch = source_topology_test_mismatch();
+        history
+            .fail_after_ownership_rename
+            .store(true, Ordering::SeqCst);
+        assert!(
+            history
+                .record_source_topology_mismatch(
+                    owner.id,
+                    "layout-worker",
+                    Some("owner"),
+                    &mismatch
+                )
+                .is_err()
+        );
+        assert!(history.ownership_failed());
+        assert!(history.active_build(owner.id).is_some());
+        assert_eq!(history.source_topology_fences().len(), 1);
+        let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert!(!restored.ownership_failed());
+        assert_eq!(
+            restored.source_topology_fences(),
+            history.source_topology_fences()
+        );
+        assert_eq!(
+            restored
+                .active_build(owner.id)
+                .unwrap()
+                .source_topology_mismatch,
+            Some(mismatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn source_topology_corrupt_or_duplicate_durable_fences_refuse_reload() {
+        let temporary = TempDir::new().unwrap();
+        let path = temporary.path().join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let owner = source_topology_test_admission(&history, "owner").await;
+        history
+            .record_source_topology_mismatch(
+                owner.id,
+                "layout-worker",
+                Some("owner"),
+                &source_topology_test_mismatch(),
+            )
+            .unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_reader(File::open(path.with_extension("ownership.json")).unwrap())
+                .unwrap();
+        let mut corrupted = snapshot.clone();
+        corrupted["active"][0]["requested_source_topology"]["alias_root"] =
+            serde_json::json!("/different-admitted-alias");
+        std::fs::write(
+            path.with_extension("ownership.json"),
+            serde_json::to_vec(&corrupted).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            BuildHistory::load_from_file(&path, 10).is_err(),
+            "refusal must match its durable admission scope"
+        );
+        let mut corrupted = snapshot.clone();
+        corrupted["source_topology_fences"][0]["mismatch"]["topology"]["alias_root"] =
+            serde_json::json!("/dp/../other");
+        std::fs::write(
+            path.with_extension("ownership.json"),
+            serde_json::to_vec(&corrupted).unwrap(),
+        )
+        .unwrap();
+        assert!(BuildHistory::load_from_file(&path, 10).is_err());
+        let mut duplicate = snapshot;
+        let first = duplicate["source_topology_fences"][0].clone();
+        duplicate["source_topology_fences"]
+            .as_array_mut()
+            .unwrap()
+            .push(first);
+        std::fs::write(
+            path.with_extension("ownership.json"),
+            serde_json::to_vec(&duplicate).unwrap(),
+        )
+        .unwrap();
+        assert!(BuildHistory::load_from_file(&path, 10).is_err());
+    }
+
+    #[tokio::test]
+    async fn source_topology_late_refusal_preserves_terminal_cancellation() {
+        let history = BuildHistory::new(10);
+        let owner = source_topology_test_admission(&history, "owner").await;
+        history
+            .complete_durable(
+                owner.id,
+                "layout-worker",
+                Some("owner"),
+                BuildCompletion {
+                    exit_code: 130,
+                    duration_ms: None,
+                    bytes_transferred: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
+                    timing: None,
+                    cancellation: None,
+                },
+            )
+            .unwrap();
+        history
+            .record_source_topology_mismatch(
+                owner.id,
+                "layout-worker",
+                Some("owner"),
+                &source_topology_test_mismatch(),
+            )
+            .unwrap();
+        assert!(history.source_topology_fences().is_empty());
+        assert_eq!(
+            history.terminal_build(owner.id, "owner").unwrap().exit_code,
+            130
+        );
+        assert!(
+            history
+                .record_source_topology_mismatch(
+                    owner.id,
+                    "layout-worker",
+                    Some("wrong-owner"),
+                    &source_topology_test_mismatch()
+                )
+                .is_err()
+        );
+    }
+
     #[test]
     fn a_failed_remote_build_fences_its_worker_until_its_lease_releases_source() {
         let history = BuildHistory::new(10);
@@ -2866,6 +4276,9 @@ mod tests {
                         exit_code,
                         duration_ms: Some(1),
                         bytes_transferred: None,
+                        disk_peak_output_bytes: None,
+                        disk_peak_growth_bytes: None,
+                        disk_observation: None,
                         timing: None,
                         cancellation: None,
                     },
@@ -2896,6 +4309,9 @@ mod tests {
                     exit_code: 130,
                     duration_ms: Some(1),
                     bytes_transferred: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                     timing: None,
                     cancellation: None,
                 },
@@ -2905,6 +4321,206 @@ mod tests {
         history.source_fences.lock().unwrap()[0].created =
             Instant::now().checked_sub(SOURCE_FENCE_MAX_AGE).unwrap();
         assert!(history.source_fenced_workers("music", |_| true).is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_fences_only_current_failed_attempts_within_the_original_window() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let wrapper = rch_common::job_identity::new_local_wrapper_id;
+        let held = wrapper();
+        let failed = complete_retry_attempt(&history, "held-worker", &held);
+        let expired = complete_retry_attempt(&history, "expired-worker", &wrapper());
+        let retried = wrapper();
+        complete_retry_attempt(&history, "original-worker", &retried);
+        let start = |history: &BuildHistory, worker: &str, wrapper: String| {
+            history
+                .try_start_active_build_with_wrapper(
+                    "retry-project".into(),
+                    worker.into(),
+                    "cargo build".into(),
+                    0,
+                    Some(wrapper),
+                    1,
+                    BuildLocation::Remote,
+                )
+                .unwrap()
+        };
+        let success = start(&history, "replacement-worker", retried).unwrap();
+        {
+            let mut receipts = history.terminal.write().unwrap();
+            receipts.get_mut(&expired.id).unwrap().record.completed_at =
+                (Utc::now() - ChronoDuration::hours(1)).to_rfc3339();
+            receipts.get_mut(&failed.id).unwrap().record.completed_at =
+                (Utc::now() - ChronoDuration::minutes(20)).to_rfc3339();
+        }
+        finish_owned(&history, &success, 0);
+        let active = wrapper();
+        complete_retry_attempt(&history, "retried-worker", &active);
+        assert!(start(&history, "current-worker", active).is_some());
+        drop(history);
+
+        let loaded = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert_eq!(
+            loaded.source_fenced_workers("retry-project", |_| true),
+            HashSet::from(["held-worker".to_owned()])
+        );
+        assert!(start(&loaded, "held-worker", wrapper()).is_none());
+        let age = loaded.source_fences.lock().unwrap()[0].created.elapsed();
+        assert!(age >= Duration::from_secs(20 * 60));
+        assert!(
+            loaded
+                .source_fenced_workers("retry-project", |owner| owner != held)
+                .is_empty()
+        );
+        assert!(start(&loaded, "held-worker", wrapper()).is_some());
+    }
+
+    fn source_fence_admission(history: &BuildHistory, wrapper: &str) -> ActiveBuildAdmission {
+        history
+            .try_start_active_build_in_lanes(
+                "fenced-project".into(),
+                "fenced-worker".into(),
+                "cargo check".into(),
+                0,
+                Some(wrapper.into()),
+                1,
+                BuildLocation::Remote,
+                None,
+                DiskHeadroomAdmission::default(),
+                None,
+                None,
+                1,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn atomic_admission_rechecks_source_fence_after_terminal_completion() {
+        let history = BuildHistory::new(10);
+        let wrapper = "rchw-10000000-0000-4000-8000-0000000000f1";
+        let ActiveBuildAdmission::Admitted(owner) = source_fence_admission(&history, wrapper)
+        else {
+            panic!("initial owner must be admitted");
+        };
+        let earlier_source_exclusions = history.source_fenced_workers("fenced-project", |_| true);
+        assert!(earlier_source_exclusions.is_empty());
+
+        history
+            .complete_durable(
+                owner.id,
+                "fenced-worker",
+                Some(wrapper),
+                disk_budget_completion(130),
+            )
+            .unwrap();
+        assert!(history.active_builds().is_empty());
+        let successor = "rchw-10000000-0000-4000-8000-0000000000f2";
+        assert!(matches!(
+            source_fence_admission(&history, successor),
+            ActiveBuildAdmission::SourceFenceChanged
+        ));
+        assert!(history.active_builds().is_empty());
+
+        // Reconciliation retains unresolved ownership, and only the exact
+        // lease's settled-source observation permits a fresh admission.
+        assert_eq!(
+            history.source_fenced_workers("fenced-project", |_| true),
+            HashSet::from(["fenced-worker".into()])
+        );
+        assert!(matches!(
+            source_fence_admission(&history, successor),
+            ActiveBuildAdmission::SourceFenceChanged
+        ));
+        assert!(
+            history
+                .source_fenced_workers("fenced-project", |observed| {
+                    assert_eq!(observed, wrapper);
+                    false
+                })
+                .is_empty()
+        );
+        let ActiveBuildAdmission::Admitted(next) = source_fence_admission(&history, successor)
+        else {
+            panic!("settled source must restore admission");
+        };
+        assert_ne!(next.id, owner.id);
+        assert!(matches!(
+            source_fence_admission(&history, "competing-wrapper"),
+            ActiveBuildAdmission::Rejected
+        ));
+
+        // This is still a bounded scheduling cache: preserve its existing
+        // expiry policy at the atomic check as well as the advisory read.
+        history
+            .complete_durable(
+                next.id,
+                "fenced-worker",
+                Some(successor),
+                disk_budget_completion(130),
+            )
+            .unwrap();
+        history.source_fences.lock().unwrap()[0].created =
+            Instant::now().checked_sub(SOURCE_FENCE_MAX_AGE).unwrap();
+        assert!(matches!(
+            source_fence_admission(&history, "after-cache-expiry"),
+            ActiveBuildAdmission::Admitted(_)
+        ));
+    }
+
+    #[test]
+    fn stale_source_reconciliation_cannot_remove_a_new_attempts_fence() {
+        let history = BuildHistory::new(10);
+        let wrapper = "rchw-10000000-0000-4000-8000-0000000000f1";
+        let ActiveBuildAdmission::Admitted(first) = source_fence_admission(&history, wrapper)
+        else {
+            panic!("initial owner must be admitted");
+        };
+        history
+            .complete_durable(
+                first.id,
+                "fenced-worker",
+                Some(wrapper),
+                disk_budget_completion(130),
+            )
+            .unwrap();
+
+        history.source_fenced_workers("fenced-project", |observed| {
+            assert_eq!(observed, wrapper);
+            // This read observed settlement of the first attempt. Before it
+            // prunes that snapshot, another selector reconciles the old fence
+            // and the same wrapper retries and completes on the same worker.
+            assert!(
+                history
+                    .source_fenced_workers("fenced-project", |_| false)
+                    .is_empty()
+            );
+            let ActiveBuildAdmission::Admitted(next) = source_fence_admission(&history, wrapper)
+            else {
+                panic!("the wrapper may retry after its prior source is settled");
+            };
+            assert_ne!(next.id, first.id);
+            history
+                .complete_durable(
+                    next.id,
+                    "fenced-worker",
+                    Some(wrapper),
+                    disk_budget_completion(130),
+                )
+                .unwrap();
+            false
+        });
+
+        assert_eq!(
+            history.source_fenced_workers("fenced-project", |_| true),
+            HashSet::from(["fenced-worker".into()])
+        );
+        assert!(matches!(
+            source_fence_admission(&history, "competing-wrapper"),
+            ActiveBuildAdmission::SourceFenceChanged
+        ));
+        assert!(history.active_builds().is_empty());
     }
 
     fn disk_budget_admit(
@@ -2920,6 +4536,8 @@ mod tests {
             worker,
             DiskHeadroomAdmission {
                 requested_gib: budget,
+                floor_gib: 0,
+                warm_policy: None,
                 capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
                     worker,
                     free,
@@ -2940,7 +4558,7 @@ mod tests {
                 project.into(),
                 worker.into(),
                 "cargo test".into(),
-                0,
+                std::process::id(),
                 Some(format!("owner-{project}-{worker}")),
                 1,
                 BuildLocation::Remote,
@@ -2951,17 +4569,78 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn project_lanes_admit_one_build_per_lane_and_reuse_freed_lanes() {
+        // bd-sgvod: three lanes on one worker, one project.
+        let history = BuildHistory::new(10);
+        let start = |worker: &str, wrapper: &str, lanes: u32| {
+            let admission = history
+                .try_start_active_build_in_lanes(
+                    "mtdt".into(),
+                    worker.into(),
+                    "bash scripts/gate_of_record_job.sh".into(),
+                    0,
+                    Some(wrapper.into()),
+                    1,
+                    BuildLocation::Remote,
+                    None,
+                    DiskHeadroomAdmission::default(),
+                    None,
+                    None,
+                    lanes,
+                )
+                .unwrap();
+            match admission {
+                ActiveBuildAdmission::Admitted(state) => Some(*state),
+                ActiveBuildAdmission::Rejected => None,
+                ActiveBuildAdmission::DiskHeadroomRejected(reason) => {
+                    panic!("lane fixture has no disk budget: {reason}");
+                }
+                ActiveBuildAdmission::HeldForOlderWaiter => panic!("lane fixture has no waiter"),
+                ActiveBuildAdmission::SourceFenceChanged => {
+                    panic!("lane fixture has no unresolved source fence");
+                }
+            }
+        };
+        let a = start("hz3", "w-a", 3).expect("lane 0");
+        let b = start("hz3", "w-b", 3).expect("lane 1");
+        let c = start("hz3", "w-c", 3).expect("lane 2");
+        assert_eq!((a.project_lane, b.project_lane, c.project_lane), (0, 1, 2));
+        assert!(start("hz3", "w-d", 3).is_none(), "every lane is busy");
+        // Another worker has its own lanes.
+        assert_eq!(start("hz4", "w-e", 3).unwrap().project_lane, 0);
+        // A worker with one lane keeps the historical one-build rule.
+        assert!(start("hz4", "w-f", 1).is_none());
+        assert_eq!(history.active_build_counts_for_project("mtdt")["hz3"], 3);
+
+        // The lowest freed lane is reused.
+        history.finish_active_build(b.id, 0, None, None, None);
+        assert_eq!(start("hz3", "w-g", 3).unwrap().project_lane, 1);
+
+        // The lane survives the durable ownership snapshot.
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["project_lane"], 2);
+        let zero = serde_json::to_value(&a).unwrap();
+        assert!(zero.get("project_lane").is_none(), "lane 0 stays implicit");
+        let restored: ActiveBuildState = serde_json::from_value(zero).unwrap();
+        assert_eq!(restored.project_lane, 0);
+    }
+
     fn disk_budget_completion(exit_code: i32) -> BuildCompletion {
         BuildCompletion {
             exit_code,
             duration_ms: None,
             bytes_transferred: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             timing: None,
             cancellation: None,
         }
     }
 
     fn finish_owned(history: &BuildHistory, active: &ActiveBuildState, exit_code: i32) {
+        record_test_execution(history, active);
         history
             .complete_durable(
                 active.id,
@@ -2971,6 +4650,1374 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+    }
+
+    fn record_test_execution(history: &BuildHistory, active: &ActiveBuildState) {
+        history
+            .record_build_heartbeat(BuildHeartbeatRequest {
+                build_id: active.id,
+                worker_id: WorkerId::new(&active.worker_id),
+                hook_pid: None,
+                local_wrapper_id: active.local_wrapper_id.clone(),
+                remote_pgid_file: None,
+                phase: BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .expect("completed build fixture entered execution");
+    }
+
+    async fn warm_test_endpoint() -> WorkerEndpointSnapshot {
+        crate::workers::WorkerState::new(rch_common::WorkerConfig {
+            id: WorkerId::new("issue132-worker"),
+            host: "issue132-host".into(),
+            user: "builder".into(),
+            identity_file: "test-key".into(),
+            total_slots: 16,
+            priority: 100,
+            tags: vec![],
+            tools: vec![],
+            remote_base: None,
+        })
+        .endpoint_snapshot()
+        .await
+    }
+
+    fn warm_test_request(project: &str, command: &str) -> rch_common::SelectionRequest {
+        serde_json::from_value(serde_json::json!({
+            "project": project,
+            "command": command,
+            "estimated_cores": 1,
+            "disk_observation_version": rch_common::BuildDiskObservation::VERSION,
+        }))
+        .unwrap()
+    }
+
+    fn warm_test_disk(
+        endpoint: &WorkerEndpointSnapshot,
+        budget: rch_common::BuildDiskBudget,
+        free_gib: f64,
+    ) -> DiskHeadroomAdmission {
+        DiskHeadroomAdmission {
+            requested_gib: u32::try_from(
+                budget
+                    .max_growth_bytes
+                    .div_ceil(rch_common::BuildDiskBudget::GIB),
+            )
+            .unwrap(),
+            floor_gib: budget
+                .min_free_bytes
+                .div_ceil(rch_common::BuildDiskBudget::GIB),
+            capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
+                endpoint.config.id.as_str(),
+                free_gib,
+                Duration::ZERO,
+            )),
+            warm_policy: budget.warm_policy,
+        }
+    }
+
+    fn warm_test_admit(
+        history: &BuildHistory,
+        endpoint: &WorkerEndpointSnapshot,
+        request: &rch_common::SelectionRequest,
+        budget: rch_common::BuildDiskBudget,
+        owner: &str,
+        free_gib: f64,
+    ) -> Option<ActiveBuildState> {
+        history
+            .try_start_active_build_with_waiter(
+                request.project.clone(),
+                endpoint.config.id.to_string(),
+                request.command.clone().unwrap(),
+                std::process::id(),
+                Some(owner.to_owned()),
+                1,
+                BuildLocation::Remote,
+                None,
+                warm_test_disk(endpoint, budget, free_gib),
+                Some(endpoint.clone()),
+            )
+            .unwrap()
+    }
+
+    fn warm_test_observation(
+        identity: u8,
+        total_peak_gib: u64,
+    ) -> rch_common::BuildDiskObservation {
+        let added = 300 * 1024 * 1024;
+        // The incremental command briefly allocates 300 MiB and removes its
+        // temporary output, leaving the same retained pool at completion.
+        let pool = rch_common::BuildDiskPool {
+            identity: [identity; 32],
+            state: [42; 32],
+            retained_bytes: total_peak_gib * rch_common::BuildDiskBudget::GIB - added,
+        };
+        rch_common::BuildDiskObservation {
+            version: rch_common::BuildDiskObservation::VERSION,
+            baseline_output_bytes: pool.retained_bytes,
+            peak_added_output_bytes: added,
+            peak_free_drop_bytes: added,
+            baseline_pool: pool,
+            final_pool: pool,
+        }
+    }
+
+    fn warm_test_complete(
+        history: &BuildHistory,
+        state: &ActiveBuildState,
+        peak_gib: u64,
+        observation: Option<rch_common::BuildDiskObservation>,
+        exit_code: i32,
+    ) {
+        record_test_execution(history, state);
+        history
+            .complete_durable(
+                state.id,
+                &state.worker_id,
+                state.local_wrapper_id.as_deref(),
+                BuildCompletion {
+                    disk_peak_output_bytes: Some(peak_gib * rch_common::BuildDiskBudget::GIB),
+                    disk_observation: observation,
+                    ..disk_budget_completion(exit_code)
+                },
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_family_history_keeps_old_pool_totals_out_of_new_narrow_commands() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("history.jsonl");
+        let endpoint = warm_test_endpoint().await;
+        let project = "franken_engine-5d919732";
+        let narrow = warm_test_request(project, "cargo test -p engine --test narrow");
+        let wide = warm_test_request(project, "cargo test --workspace --all-targets");
+        let now = Utc::now().timestamp();
+        {
+            let mut book = FootprintBook::default();
+            // Version 2 did not record scope. A five-day-old retained-pool
+            // total survives even seven newer, smaller observations.
+            let old_key = r#"[2,"franken_engine-5d919732","family","CargoTest"]"#;
+            book.record(old_key, 81.0, now - 5 * 24 * 60 * 60, false);
+            for growth in [2.1, 2.1, 2.1, 17.4, 17.4, 2.1, 17.6] {
+                book.record(old_key, growth, now - 3600, false);
+            }
+            assert_eq!(book.estimate_gib(old_key, now), Some(81.0));
+            // The same exact command already has a misleading "complete"
+            // pooled total, and the first scoped family format accepted these
+            // totals too. Neither may block admission after a daemon restart.
+            let old_exact =
+                serde_json::to_string(&(2_u8, project, narrow.command.as_deref().unwrap()))
+                    .unwrap();
+            let old_scoped = r#"[3,"franken_engine-5d919732","family","CargoTest",false]"#;
+            book.record(&old_exact, 81.0, now - 3600, true);
+            book.record(old_scoped, 82.0, now - 3600, false);
+            book.persist(&footprint_path(&path)).unwrap();
+        }
+        let history = Arc::new(BuildHistory::load_from_file(&path, 20).unwrap());
+        assert_eq!(
+            history.learned_footprint_gib(project, narrow.command.as_deref().unwrap()),
+            None,
+            "ambiguous legacy totals must not require new successful runs to retire"
+        );
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let budget = |request: &rch_common::SelectionRequest| {
+            selector
+                .build_disk_budget_for_endpoint(request, &endpoint)
+                .unwrap()
+        };
+        assert_eq!(budget(&narrow).max_growth_bytes, 30 * GIB);
+        assert!(budget(&narrow).warm_policy.is_none());
+        assert_eq!(budget(&wide).max_growth_bytes, 102 * GIB);
+        let admitted = warm_test_admit(
+            &history,
+            &endpoint,
+            &narrow,
+            budget(&narrow),
+            "legacy-same-command",
+            60.0,
+        )
+        .expect("the same narrow command is admitted before any new successful run");
+        assert_eq!(history.reserved_disk_headroom_gib(&admitted.worker_id), 30);
+        finish_owned(&history, &admitted, 130);
+
+        // A small warmed exact observation does not prove that a wide job
+        // fits cold, so the applicable historical wide bound must survive.
+        history.footprints.lock().unwrap().record(
+            &footprint_key(project, wide.command.as_deref().unwrap()),
+            2.0,
+            now,
+            false,
+        );
+        assert_eq!(budget(&wide).max_growth_bytes, 102 * GIB);
+
+        // Exact successful cold evidence still overrides broad family data;
+        // migration must not introduce starvation for an already known job.
+        history.footprints.lock().unwrap().record(
+            &footprint_key(project, wide.command.as_deref().unwrap()),
+            2.0,
+            now,
+            true,
+        );
+        assert_eq!(budget(&wide).max_growth_bytes, 4 * GIB);
+    }
+
+    #[tokio::test]
+    async fn family_learning_charges_pool_additions_and_preserves_cold_safety() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let history = Arc::new(BuildHistory::new(20));
+        let endpoint = warm_test_endpoint().await;
+        let request = warm_test_request("pooled", "cargo test -p core --test first");
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let budget = selector
+            .build_disk_budget_for_endpoint(&request, &endpoint)
+            .unwrap();
+        let active = warm_test_admit(
+            &history,
+            &endpoint,
+            &request,
+            budget,
+            "pool-observer",
+            220.0,
+        )
+        .unwrap();
+        let before = rch_common::BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: 78 * GIB,
+        };
+        let after = rch_common::BuildDiskPool {
+            identity: before.identity,
+            state: [3; 32],
+            retained_bytes: 80 * GIB,
+        };
+        let observation = rch_common::BuildDiskObservation {
+            version: rch_common::BuildDiskObservation::VERSION,
+            baseline_output_bytes: 78 * GIB,
+            peak_added_output_bytes: 2 * GIB,
+            peak_free_drop_bytes: 2 * GIB,
+            baseline_pool: before,
+            final_pool: after,
+        };
+        warm_test_complete(&history, &active, 80, Some(observation), 0);
+        let now = Utc::now().timestamp();
+        let family = family_footprint_key("pooled", request.command.as_deref().unwrap());
+        assert_eq!(
+            history
+                .footprints
+                .lock()
+                .unwrap()
+                .estimate_gib(&family, now),
+            Some(2.0)
+        );
+        assert_eq!(
+            history.learned_footprint_gib("pooled", request.command.as_deref().unwrap()),
+            Some(24.0),
+            "a nonempty baseline proves growth, not the full cost on an empty worker"
+        );
+        let repeated_budget = selector
+            .build_disk_budget_for_endpoint(&request, &endpoint)
+            .unwrap();
+        assert_eq!(repeated_budget.max_growth_bytes, 30 * GIB);
+        assert!(repeated_budget.warm_policy.is_none());
+        let repeated = warm_test_admit(
+            &history,
+            &endpoint,
+            &request,
+            repeated_budget,
+            "pool-observer-repeated",
+            60.0,
+        )
+        .unwrap();
+        let repeated_observation = rch_common::BuildDiskObservation {
+            baseline_output_bytes: 80 * GIB,
+            baseline_pool: after,
+            final_pool: after,
+            ..observation
+        };
+        warm_test_complete(&history, &repeated, 82, Some(repeated_observation), 0);
+        let qualified = selector
+            .build_disk_budget_for_endpoint(&request, &endpoint)
+            .unwrap();
+        assert_eq!(qualified.max_growth_bytes, 4 * GIB);
+        let condition = qualified.warm_policy.unwrap();
+        assert_eq!(condition.cold_growth_bytes, 30 * GIB);
+        assert_eq!(condition.pools[0], Some(after));
+        let mut empty_worker = endpoint.clone();
+        empty_worker.config.host = "empty-worker".into();
+        let empty_budget = selector
+            .build_disk_budget_for_endpoint(&request, &empty_worker)
+            .unwrap();
+        assert_eq!(empty_budget.max_growth_bytes, 30 * GIB);
+        assert!(empty_budget.warm_policy.is_none());
+
+        let next = warm_test_request("pooled", "cargo test -p core --test second");
+        let next_budget = selector
+            .build_disk_budget_for_endpoint(&next, &endpoint)
+            .unwrap();
+        assert_eq!(next_budget.max_growth_bytes, 30 * GIB);
+        assert!(next_budget.warm_policy.is_none());
+
+        // Larger attributed allocations from a completed failed build still
+        // raise the family's lower bound; its existing pool is not new growth.
+        let mut larger = warm_test_request("pooled", "cargo test -p core --test larger");
+        larger.disk_headroom_gib = 128;
+        let funded = selector
+            .build_disk_budget_for_endpoint(&larger, &endpoint)
+            .unwrap();
+        let active = warm_test_admit(
+            &history,
+            &endpoint,
+            &larger,
+            funded,
+            "larger-failed-build",
+            220.0,
+        )
+        .unwrap();
+        let larger_observation = rch_common::BuildDiskObservation {
+            peak_added_output_bytes: 42 * GIB,
+            peak_free_drop_bytes: 42 * GIB,
+            final_pool: rch_common::BuildDiskPool {
+                state: [4; 32],
+                retained_bytes: 120 * GIB,
+                ..after
+            },
+            ..observation
+        };
+        warm_test_complete(&history, &active, 120, Some(larger_observation), 101);
+        assert_eq!(
+            history
+                .footprints
+                .lock()
+                .unwrap()
+                .estimate_gib(&family, Utc::now().timestamp()),
+            Some(42.0)
+        );
+        assert_eq!(
+            selector
+                .build_disk_budget_for_endpoint(&next, &endpoint)
+                .unwrap()
+                .max_growth_bytes,
+            53 * GIB
+        );
+        assert_eq!(
+            history.learned_footprint_gib("pooled", request.command.as_deref().unwrap()),
+            Some(42.0),
+            "small warmed exact evidence cannot hide larger attributed family growth"
+        );
+        let empty_budget = selector
+            .build_disk_budget_for_endpoint(&request, &empty_worker)
+            .unwrap();
+        assert_eq!(empty_budget.max_growth_bytes, 53 * GIB);
+        assert!(empty_budget.warm_policy.is_none());
+    }
+
+    #[test]
+    fn total_output_without_growth_never_establishes_a_family_footprint() {
+        for exit_code in [0, 101] {
+            let history = BuildHistory::new(10);
+            let active = disk_budget_admit(&history, "total-only", "worker", 0, 220.0).unwrap();
+            warm_test_complete(&history, &active, 80, None, exit_code);
+            assert_eq!(
+                history.learned_footprint_gib("total-only", "cargo test"),
+                None,
+                "a total-only receipt cannot establish attributed exact evidence"
+            );
+            assert_eq!(
+                history.learned_footprint_gib("total-only", "cargo test --test unseen"),
+                None,
+                "a retained pool's total does not describe another command"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn family_df_fallback_is_independent_of_retained_output_totals() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let history = Arc::new(BuildHistory::new(20));
+        let endpoint = warm_test_endpoint().await;
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let first = warm_test_request("df-family", "cargo test --test first");
+        let budget = selector
+            .build_disk_budget_for_endpoint(&first, &endpoint)
+            .unwrap();
+        let active =
+            warm_test_admit(&history, &endpoint, &first, budget, "df-first", 220.0).unwrap();
+        history.observe_build_disk(&active.worker_id, 218, Instant::now());
+        warm_test_complete(&history, &active, 80, None, 0);
+        let family = family_footprint_key("df-family", "cargo test");
+        assert_eq!(
+            history
+                .footprints
+                .lock()
+                .unwrap()
+                .estimate_gib(&family, Utc::now().timestamp()),
+            Some(2.0),
+            "the two-GiB unshared decline remains distinct from the 80-GiB pool"
+        );
+        assert_eq!(
+            history.learned_footprint_gib("df-family", "cargo test --test first"),
+            Some(24.0),
+            "a filesystem decline cannot prove a complete cold footprint"
+        );
+
+        for exit_code in [0, 101] {
+            let request = warm_test_request(
+                "df-family",
+                &format!("cargo test --test no-probe-{exit_code}"),
+            );
+            let budget = selector
+                .build_disk_budget_for_endpoint(&request, &endpoint)
+                .unwrap();
+            let active = warm_test_admit(
+                &history,
+                &endpoint,
+                &request,
+                budget,
+                &format!("df-no-probe-{exit_code}"),
+                220.0,
+            )
+            .unwrap();
+            warm_test_complete(&history, &active, 120, None, exit_code);
+            assert_eq!(
+                history
+                    .footprints
+                    .lock()
+                    .unwrap()
+                    .estimate_gib(&family, Utc::now().timestamp()),
+                Some(2.0),
+                "later total-only receipts cannot reinflate the scoped family"
+            );
+        }
+        let mut request = warm_test_request("df-family", "cargo test --test growing");
+        request.disk_headroom_gib = 128;
+        let budget = selector
+            .build_disk_budget_for_endpoint(&request, &endpoint)
+            .unwrap();
+        let active =
+            warm_test_admit(&history, &endpoint, &request, budget, "df-growth", 220.0).unwrap();
+        history.observe_build_disk(&active.worker_id, 178, Instant::now());
+        warm_test_complete(&history, &active, 80, None, 101);
+        let next = warm_test_request("df-family", "cargo test --test unseen");
+        assert_eq!(
+            selector
+                .build_disk_budget_for_endpoint(&next, &endpoint)
+                .unwrap()
+                .max_growth_bytes,
+            53 * GIB,
+            "an eligible 42-GiB decline still raises the next reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_or_retargeted_df_cannot_turn_pool_totals_into_family_evidence() {
+        for shared in [true, false] {
+            let history = BuildHistory::new(20);
+            let original = warm_test_endpoint().await.config;
+            let pool = crate::workers::WorkerPool::new();
+            pool.add_worker(original.clone()).await;
+            let endpoint = pool
+                .get(&original.id)
+                .await
+                .unwrap()
+                .endpoint_snapshot()
+                .await;
+            let request = warm_test_request("unqualified-family", "cargo test --test first");
+            let budget = rch_common::BuildDiskBudget::cold_for_command("cargo test").unwrap();
+            let active = warm_test_admit(
+                &history,
+                &endpoint,
+                &request,
+                budget,
+                "unqualified-owner",
+                220.0,
+            )
+            .unwrap();
+            let neighbour = if shared {
+                let other = warm_test_request("other-project", "cargo test");
+                let neighbour =
+                    warm_test_admit(&history, &endpoint, &other, budget, "neighbour", 220.0)
+                        .unwrap();
+                assert!(history.active_build(active.id).unwrap().disk_shared);
+                Some(neighbour)
+            } else {
+                pool.add_worker(rch_common::WorkerConfig {
+                    host: "replacement-host".into(),
+                    ..original
+                })
+                .await;
+                assert!(endpoint.source_was_retargeted());
+                None
+            };
+            history.observe_build_disk(&active.worker_id, 100, Instant::now());
+            warm_test_complete(&history, &active, 80, None, 0);
+            assert_eq!(
+                history.learned_footprint_gib("unqualified-family", "cargo test --test unseen"),
+                None
+            );
+            assert_eq!(
+                history.learned_footprint_gib("unqualified-family", "cargo test --test first"),
+                None,
+                "unqualified deltas and pool totals cannot establish exact attribution"
+            );
+            if let Some(neighbour) = neighbour {
+                finish_owned(&history, &neighbour, 130);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_supervisor_growth_sizes_later_cold_jobs_from_their_own_outputs() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let history = Arc::new(BuildHistory::new(20));
+        let endpoint = warm_test_endpoint().await;
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let budget = |request: &rch_common::SelectionRequest| {
+            selector
+                .build_disk_budget_for_endpoint(request, &endpoint)
+                .unwrap()
+        };
+        let small = warm_test_request("small", "cargo test --test one");
+        let masked = warm_test_request("masked", "cargo test --test masked");
+        let mut large = warm_test_request("large", "cargo test --test one");
+        large.disk_headroom_gib = 100;
+        let first =
+            warm_test_admit(&history, &endpoint, &small, budget(&small), "first", 220.0).unwrap();
+        let second =
+            warm_test_admit(&history, &endpoint, &large, budget(&large), "second", 220.0).unwrap();
+        let third = warm_test_admit(
+            &history,
+            &endpoint,
+            &masked,
+            budget(&masked),
+            "third",
+            220.0,
+        )
+        .unwrap();
+        for (active, output_gib, free_drop_gib) in
+            [(&first, 2, 80), (&second, 78, 80), (&third, 2, 0)]
+        {
+            assert!(history.active_build(active.id).unwrap().disk_shared);
+            let receipt = rch_common::BuildDiskObservation {
+                peak_free_drop_bytes: free_drop_gib * GIB,
+                ..cold_test_observation(output_gib)
+            };
+            warm_test_complete(&history, active, output_gib, Some(receipt), 0);
+        }
+        // Both jobs saw the same 80 GiB decline. The small job retains its
+        // cold prior and the large job raises its family's budget from 30 to 98 GiB.
+        assert_eq!(budget(&small).max_growth_bytes, 30 * GIB);
+        assert_eq!(budget(&masked).max_growth_bytes, 30 * GIB);
+        let unseen = warm_test_request("small", "cargo test --test two");
+        assert_eq!(budget(&unseen).max_growth_bytes, 30 * GIB);
+        let unseen_large = warm_test_request("large", "cargo test --test two");
+        assert_eq!(budget(&unseen_large).max_growth_bytes, 98 * GIB);
+
+        // Run the unseen small job alone on 50 GiB. With no known overlap,
+        // the supported filesystem evidence can still raise future budgets.
+        let lone =
+            warm_test_admit(&history, &endpoint, &unseen, budget(&unseen), "lone", 50.0).unwrap();
+        assert!(!lone.disk_shared);
+        let receipt = rch_common::BuildDiskObservation {
+            peak_free_drop_bytes: 32 * GIB,
+            ..cold_test_observation(2)
+        };
+        warm_test_complete(&history, &lone, 2, Some(receipt), 0);
+        assert_eq!(budget(&unseen).max_growth_bytes, 40 * GIB);
+    }
+
+    #[tokio::test]
+    async fn supervisor_growth_failure_preserves_ownership_and_teaches_only_actual_growth() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let history = Arc::new(BuildHistory::new(20));
+        let endpoint = warm_test_endpoint().await;
+        let request = warm_test_request("failed-growth", "cargo test -p core --test first");
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let budget = selector
+            .build_disk_budget_for_endpoint(&request, &endpoint)
+            .unwrap();
+        let active = warm_test_admit(
+            &history,
+            &endpoint,
+            &request,
+            budget,
+            "supervised-growth",
+            220.0,
+        )
+        .unwrap();
+        assert_eq!(budget.max_growth_bytes, 30 * GIB);
+        record_test_execution(&history, &active);
+        let completion = |peak, growth, exit_code| BuildCompletion {
+            disk_peak_output_bytes: peak,
+            disk_peak_growth_bytes: Some(growth),
+            ..disk_budget_completion(exit_code)
+        };
+        let mut contradictory = completion(Some(80 * GIB), 2 * GIB, 137);
+        contradictory.disk_observation = Some(warm_test_observation(1, 80));
+        for invalid in [
+            completion(None, 2 * GIB, 137),
+            completion(Some(80 * GIB), 81 * GIB, 137),
+            completion(Some(i64::MAX as u64 + 1), 2 * GIB, 137),
+            completion(Some(80 * GIB), i64::MAX as u64 + 1, 137),
+            completion(Some(80 * GIB), 2 * GIB, 0),
+            completion(Some(80 * GIB), 2 * GIB, 101),
+            contradictory,
+        ] {
+            let error = history
+                .complete_durable(
+                    active.id,
+                    &active.worker_id,
+                    active.local_wrapper_id.as_deref(),
+                    invalid,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(history.active_build(active.id).is_some());
+            assert_eq!(history.reserved_disk_headroom_gib(&active.worker_id), 30);
+            assert_eq!(
+                history.learned_footprint_gib("failed-growth", request.command.as_deref().unwrap()),
+                None
+            );
+        }
+        history
+            .complete_durable(
+                active.id,
+                &active.worker_id,
+                active.local_wrapper_id.as_deref(),
+                completion(Some(80 * GIB), 31 * GIB, 137),
+            )
+            .unwrap()
+            .unwrap();
+        let next = warm_test_request("failed-growth", "cargo test -p core --test second");
+        let next_budget = selector
+            .build_disk_budget_for_endpoint(&next, &endpoint)
+            .unwrap();
+        assert_eq!(next_budget.max_growth_bytes, 39 * GIB);
+        assert!(next_budget.warm_policy.is_none());
+        assert_eq!(
+            history.learned_footprint_gib("failed-growth", request.command.as_deref().unwrap()),
+            Some(31.0),
+            "a failed invocation teaches its observed allocation, not retained pool totals"
+        );
+        assert!(
+            !history.footprints.lock().unwrap().has_complete_observation(
+                &footprint_key("failed-growth", request.command.as_deref().unwrap()),
+                Utc::now().timestamp(),
+            ),
+            "a failed supervisor receipt is only an incomplete lower bound"
+        );
+        assert!(
+            history
+                .complete_durable(
+                    active.id,
+                    &active.worker_id,
+                    active.local_wrapper_id.as_deref(),
+                    completion(Some(100 * GIB), 50 * GIB, 137),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            selector
+                .build_disk_budget_for_endpoint(&next, &endpoint)
+                .unwrap()
+                .max_growth_bytes,
+            39 * GIB,
+            "a duplicate terminal report cannot rewrite learned growth"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_growth_above_total_output_requires_owned_warm_accounting() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let history = BuildHistory::new(20);
+        let endpoint = warm_test_endpoint().await;
+        let request = warm_test_request("warm-failure", "cargo check -p first");
+        let mut pools = [None; 8];
+        pools[0] = Some(rch_common::BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: GIB,
+        });
+        let budget = rch_common::BuildDiskBudget {
+            max_growth_bytes: 4 * GIB,
+            min_free_bytes: 10 * GIB,
+            warm_policy: Some(rch_common::BuildDiskWarmPolicy {
+                cold_growth_bytes: 20 * GIB,
+                pools,
+            }),
+        };
+        let active = warm_test_admit(
+            &history,
+            &endpoint,
+            &request,
+            budget,
+            "supervised-warm-growth",
+            220.0,
+        )
+        .unwrap();
+        record_test_execution(&history, &active);
+        let completion = |growth| BuildCompletion {
+            disk_peak_output_bytes: Some(3 * GIB),
+            disk_peak_growth_bytes: Some(growth),
+            ..disk_budget_completion(137)
+        };
+        assert_eq!(
+            history
+                .complete_durable(
+                    active.id,
+                    &active.worker_id,
+                    active.local_wrapper_id.as_deref(),
+                    completion(7 * GIB),
+                )
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(history.active_build(active.id).is_some());
+        // Warm accounting can charge an unproven baseline plus its rewrite,
+        // but neither component may exceed the observed total-output peak.
+        history
+            .complete_durable(
+                active.id,
+                &active.worker_id,
+                active.local_wrapper_id.as_deref(),
+                completion(5 * GIB),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            history.learned_footprint_gib("warm-failure", "cargo check -p second"),
+            Some(5.0)
+        );
+        assert_eq!(
+            history.learned_footprint_gib("warm-failure", request.command.as_deref().unwrap()),
+            Some(5.0),
+            "the exact estimate includes the supervisor's owned warm accounting charge"
+        );
+        assert_eq!(
+            history.learned_warm_footprint(
+                "warm-failure",
+                request.command.as_deref().unwrap(),
+                &WorkerEndpointIdentity::from_config(&endpoint.config),
+            ),
+            None,
+            "a failed supervisor receipt grants no warm qualification"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue132_warm_pools_admit_three_concurrent_builds_and_preserve_cold_budget() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let history = Arc::new(BuildHistory::new(100));
+        let endpoint = warm_test_endpoint().await;
+        let mut config = rch_common::RchConfig::default();
+        config.selection.min_free_gb = Some(10.0);
+        let selector = crate::daemon_worker_selector(&config, Arc::clone(&history), None);
+        let requests = [
+            warm_test_request("issue132-a", "cargo check -p a"),
+            warm_test_request("issue132-b", "cargo check -p b"),
+            warm_test_request("issue132-c", "cargo check -p c"),
+        ];
+        let total_peaks = [81, 84, 95];
+        let unguarded_fixture = rch_common::BuildDiskBudget {
+            max_growth_bytes: 0,
+            min_free_bytes: 0,
+            warm_policy: None,
+        };
+        // Seed genuine cold measurements through actual owned completion.
+        // A total-only receipt cannot prove that these bytes were allocated
+        // by this command rather than already retained in a shared pool.
+        for (index, request) in requests.iter().enumerate() {
+            let state = warm_test_admit(
+                &history,
+                &endpoint,
+                request,
+                unguarded_fixture,
+                &format!("cold-measurement-{index}"),
+                220.0,
+            )
+            .unwrap();
+            warm_test_complete(
+                &history,
+                &state,
+                total_peaks[index],
+                Some(cold_test_observation(total_peaks[index])),
+                0,
+            );
+        }
+        let cold_budgets = requests.each_ref().map(|request| {
+            let budget = selector
+                .build_disk_budget_for_endpoint(request, &endpoint)
+                .unwrap();
+            assert_eq!(
+                budget.warm_policy, None,
+                "a cold measurement alone cannot qualify a warm pool"
+            );
+            budget
+        });
+        assert_eq!(
+            cold_budgets.map(|budget| budget.max_growth_bytes / GIB),
+            [102, 105, 119]
+        );
+        let mut cold_states = Vec::new();
+        let mut cold_admitted = [false; 3];
+        for (index, request) in requests.iter().enumerate() {
+            if let Some(state) = warm_test_admit(
+                &history,
+                &endpoint,
+                request,
+                cold_budgets[index],
+                &format!("cold-{index}"),
+                220.0,
+            ) {
+                cold_admitted[index] = true;
+                cold_states.push(state);
+            }
+        }
+        assert_eq!(cold_admitted, [true, true, false]);
+        assert_eq!(history.reserved_disk_headroom_gib("issue132-worker"), 207);
+        assert_eq!(
+            history.check_disk_headroom(
+                "issue132-worker",
+                &warm_test_disk(&endpoint, cold_budgets[2], 220.0)
+            ),
+            Err(DiskHeadroomRejection::Insufficient {
+                free_gib: 220,
+                required_gib: 336
+            }),
+        );
+        for state in &cold_states {
+            finish_owned(&history, state, 130);
+        }
+
+        // Two serial, cold-funded runs qualify each exact pool. The first
+        // establishes an anchor; only the matching second run teaches growth.
+        for (index, request) in requests.iter().enumerate() {
+            for receipt in 0..2 {
+                let before = selector
+                    .build_disk_budget_for_endpoint(request, &endpoint)
+                    .unwrap();
+                assert_eq!(before.warm_policy, None);
+                let state = warm_test_admit(
+                    &history,
+                    &endpoint,
+                    request,
+                    before,
+                    &format!("qualification-{index}-{receipt}"),
+                    220.0,
+                )
+                .unwrap();
+                warm_test_complete(
+                    &history,
+                    &state,
+                    total_peaks[index],
+                    Some(warm_test_observation(index as u8 + 1, total_peaks[index])),
+                    0,
+                );
+            }
+        }
+        let warm_budgets = requests.each_ref().map(|request| {
+            selector
+                .build_disk_budget_for_endpoint(request, &endpoint)
+                .unwrap()
+        });
+        assert_eq!(
+            warm_budgets.map(|budget| budget.max_growth_bytes / GIB),
+            [3, 3, 3]
+        );
+        for (index, request) in requests.iter().enumerate() {
+            let policy = warm_budgets[index].warm_policy.unwrap();
+            assert_eq!(
+                policy.cold_growth_bytes,
+                cold_budgets[index].max_growth_bytes
+            );
+            assert_eq!(
+                policy.pools[0],
+                Some(warm_test_observation(index as u8 + 1, total_peaks[index]).final_pool)
+            );
+            for version in [0, rch_common::BuildDiskObservation::VERSION + 1] {
+                let mut incompatible = request.clone();
+                incompatible.disk_observation_version = version;
+                assert_eq!(
+                    selector.build_disk_budget_for_endpoint(&incompatible, &endpoint),
+                    Some(cold_budgets[index])
+                );
+            }
+            let mut explicit_cold = request.clone();
+            explicit_cold.disk_headroom_gib = (cold_budgets[index].max_growth_bytes / GIB) as u32;
+            assert_eq!(
+                selector.build_disk_budget_for_endpoint(&explicit_cold, &endpoint),
+                Some(cold_budgets[index])
+            );
+            // A retry's earlier cold minimum may be below newer cold history.
+            // Suppressing the warm capability, not just declaring the old
+            // minimum, guarantees a fully funded unconditional retry.
+            explicit_cold.disk_headroom_gib -= 1;
+            assert!(
+                selector
+                    .build_disk_budget_for_endpoint(&explicit_cold, &endpoint)
+                    .unwrap()
+                    .warm_policy
+                    .is_some(),
+                "capable independent callers retain explicit-minimum semantics"
+            );
+            explicit_cold.disk_observation_version = 0;
+            assert_eq!(
+                selector.build_disk_budget_for_endpoint(&explicit_cold, &endpoint),
+                Some(cold_budgets[index]),
+                "a cold retry must remain unconditional after history increases"
+            );
+            let mut changed_endpoint = endpoint.clone();
+            changed_endpoint.config.host = "replacement-host".into();
+            assert_eq!(
+                selector.build_disk_budget_for_endpoint(request, &changed_endpoint),
+                Some(cold_budgets[index])
+            );
+        }
+
+        let mut warm_admitted = [false; 3];
+        for (index, request) in requests.iter().enumerate() {
+            let disk = warm_test_disk(&endpoint, warm_budgets[index], 220.0);
+            assert!(
+                history
+                    .check_disk_headroom("issue132-worker", &disk)
+                    .is_ok(),
+                "preview must agree with locked admission"
+            );
+            warm_admitted[index] = warm_test_admit(
+                &history,
+                &endpoint,
+                request,
+                warm_budgets[index],
+                &format!("warm-{index}"),
+                220.0,
+            )
+            .is_some();
+        }
+        assert_eq!(warm_admitted, [true, true, true]);
+        assert_eq!(history.reserved_disk_headroom_gib("issue132-worker"), 9);
+        assert_eq!(
+            history.check_disk_headroom(
+                "issue132-worker",
+                &warm_test_disk(&endpoint, warm_budgets[0], 21.0)
+            ),
+            Err(DiskHeadroomRejection::Insufficient {
+                free_gib: 21,
+                required_gib: 22
+            }),
+            "warm evidence never bypasses real capacity pressure",
+        );
+        history.observe_build_disk("issue132-worker", 210, Instant::now());
+        assert_eq!(
+            history.reserved_disk_headroom_gib("issue132-worker"),
+            9,
+            "observed growth is never new admission credit"
+        );
+        eprintln!(
+            "issue132 deterministic regression replay; modeled free_gib=220 floor_gib=10 total_peak_gib={total_peaks:?}; cold_budget_gib={:?} cold_admitted={cold_admitted:?}; warm_budget_gib={:?} warm_admitted={warm_admitted:?}; modeled_added_bytes_per_build={}; no live-worker or 220-GiB allocation measurement",
+            cold_budgets.map(|budget| budget.max_growth_bytes / GIB),
+            warm_budgets.map(|budget| budget.max_growth_bytes / GIB),
+            300 * 1024 * 1024,
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_disk_reservation_preserves_its_condition_through_recovery_and_cancellation() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("history.jsonl");
+        let history = Arc::new(BuildHistory::new(20).with_persistence(path.clone()));
+        let endpoint = warm_test_endpoint().await;
+        let request = warm_test_request("recovered-warm", "cargo check");
+        let config = rch_common::RchConfig::default();
+        let selector = crate::daemon_worker_selector(&config, Arc::clone(&history), None);
+        let cold_measurement = warm_test_admit(
+            &history,
+            &endpoint,
+            &request,
+            rch_common::BuildDiskBudget {
+                max_growth_bytes: 102 * rch_common::BuildDiskBudget::GIB,
+                min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
+                warm_policy: None,
+            },
+            "recovery-cold-measurement",
+            220.0,
+        )
+        .unwrap();
+        warm_test_complete(
+            &history,
+            &cold_measurement,
+            81,
+            Some(cold_test_observation(81)),
+            0,
+        );
+        for index in 0..2 {
+            let budget = selector
+                .build_disk_budget_for_endpoint(&request, &endpoint)
+                .unwrap();
+            assert!(budget.warm_policy.is_none());
+            let state = warm_test_admit(
+                &history,
+                &endpoint,
+                &request,
+                budget,
+                &format!("anchor-{index}"),
+                220.0,
+            )
+            .unwrap();
+            warm_test_complete(&history, &state, 81, Some(warm_test_observation(1, 81)), 0);
+        }
+        let warm = selector
+            .build_disk_budget_for_endpoint(&request, &endpoint)
+            .unwrap();
+        assert_eq!(warm.max_growth_bytes, 3 * rch_common::BuildDiskBudget::GIB);
+        let active =
+            warm_test_admit(&history, &endpoint, &request, warm, "recover-me", 14.0).unwrap();
+        assert_eq!(active.disk_warm_policy, warm.warm_policy);
+        drop(selector);
+        drop(history);
+
+        let ownership_path = path.with_extension("ownership.json");
+        let ownership = std::fs::read(&ownership_path).unwrap();
+
+        // Pre-warm ActiveBuildState deserialization ignores the new field.
+        // The outer format version must reject that reader before it can
+        // reinterpret the small reservation as an unconditional allowance.
+        #[derive(Deserialize)]
+        struct LegacyDiskOwner {
+            disk_headroom_gib: u32,
+        }
+        #[derive(Deserialize)]
+        struct LegacyOwnership {
+            version: u32,
+            active: Vec<LegacyDiskOwner>,
+            #[serde(default)]
+            next_queue_id: Option<u64>,
+            #[serde(default)]
+            queued: Option<VecDeque<serde_json::Value>>,
+        }
+        let legacy: LegacyOwnership = serde_json::from_slice(&ownership).unwrap();
+        assert_eq!(legacy.active[0].disk_headroom_gib, 3);
+        assert_eq!(legacy.version, 3);
+        let old_loader_accepts = match (legacy.version, legacy.queued) {
+            (1, None) => true,
+            (2, Some(_)) if legacy.next_queue_id.is_some() => true,
+            _ => false,
+        };
+        assert!(
+            !old_loader_accepts,
+            "downgrade must not discard the warm condition"
+        );
+
+        // Even the new loader must refuse an incorrectly down-versioned
+        // snapshot, retaining the original ownership evidence unchanged.
+        for version in [1, 2] {
+            let mut downgraded: serde_json::Value = serde_json::from_slice(&ownership).unwrap();
+            downgraded["version"] = serde_json::json!(version);
+            if version == 1 {
+                downgraded.as_object_mut().unwrap().remove("queued");
+                downgraded.as_object_mut().unwrap().remove("next_queue_id");
+            }
+            let bytes = serde_json::to_vec(&downgraded).unwrap();
+            std::fs::write(&ownership_path, &bytes).unwrap();
+            let error = match BuildHistory::load_from_file(&path, 20) {
+                Err(error) => error,
+                Ok(_) => panic!("warm ownership accepted in version {version}"),
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read(&ownership_path).unwrap(), bytes);
+        }
+
+        // Corrupted policy must not deserialize into an unconditional small
+        // recovered allowance. Restore the original snapshot after the check.
+        let mut malformed: serde_json::Value = serde_json::from_slice(&ownership).unwrap();
+        malformed["active"][0]["disk_warm_policy"]["cold_growth_bytes"] = serde_json::json!(0);
+        std::fs::write(&ownership_path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        let error = match BuildHistory::load_from_file(&path, 20) {
+            Err(error) => error,
+            Ok(_) => panic!("invalid conditional ownership was accepted"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        std::fs::write(&ownership_path, ownership).unwrap();
+
+        let restored = Arc::new(BuildHistory::load_from_file(&path, 20).unwrap());
+        let recovered = restored.active_build(active.id).unwrap();
+        assert!(recovered.recovered);
+        assert_eq!(recovered.disk_warm_policy, warm.warm_policy);
+        assert_eq!(recovered.disk_headroom_gib, 3);
+        assert_eq!(restored.reserved_disk_headroom_gib("issue132-worker"), 3);
+        let mut no_floor = warm_test_disk(&endpoint, warm, 15.0);
+        no_floor.floor_gib = 0;
+        assert_eq!(
+            restored.check_disk_headroom("issue132-worker", &no_floor),
+            Err(DiskHeadroomRejection::Insufficient {
+                free_gib: 15,
+                required_gib: 16
+            }),
+            "a new request cannot remove the recovered owner's reserve floor",
+        );
+        let before_completion = warm_test_disk(&endpoint, warm, 14.0);
+        assert!(
+            restored
+                .complete_durable(
+                    active.id,
+                    "issue132-worker",
+                    Some("forged"),
+                    disk_budget_completion(130)
+                )
+                .is_err()
+        );
+        assert_eq!(restored.reserved_disk_headroom_gib("issue132-worker"), 3);
+        finish_owned(&restored, &active, 130);
+        assert_eq!(restored.reserved_disk_headroom_gib("issue132-worker"), 0);
+        assert_eq!(
+            restored.check_disk_headroom("issue132-worker", &before_completion),
+            Err(DiskHeadroomRejection::Stale)
+        );
+        let identity = WorkerEndpointIdentity::from_config(&endpoint.config);
+        assert_eq!(
+            restored.learned_warm_footprint(&request.project, "cargo check", &identity),
+            None
+        );
+        let selector = crate::daemon_worker_selector(&config, Arc::clone(&restored), None);
+        let cold = selector
+            .build_disk_budget_for_endpoint(&request, &endpoint)
+            .unwrap();
+        assert_eq!(cold.warm_policy, None);
+        assert_eq!(
+            cold.max_growth_bytes,
+            102 * rch_common::BuildDiskBudget::GIB
+        );
+        assert!(
+            warm_test_admit(&restored, &endpoint, &request, cold, "after-cancel", 14.0).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_cold_ownership_upgrades_without_losing_reservations_or_queue() {
+        for version in [1, 2] {
+            let root = TempDir::new().unwrap();
+            let path = root.path().join("history.jsonl");
+            let history = BuildHistory::new(20).with_persistence(path.clone());
+            let endpoint = warm_test_endpoint().await;
+            let request = warm_test_request("legacy-cold", "cargo check");
+            let cold = rch_common::BuildDiskBudget {
+                max_growth_bytes: 102 * rch_common::BuildDiskBudget::GIB,
+                min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
+                warm_policy: None,
+            };
+            let active =
+                warm_test_admit(&history, &endpoint, &request, cold, "legacy-owner", 220.0)
+                    .unwrap();
+            let queued = (version == 2).then(|| {
+                history
+                    .enqueue_build(
+                        "queued-project".into(),
+                        "cargo check".into(),
+                        0,
+                        1,
+                        Some("queued-owner".into()),
+                    )
+                    .unwrap()
+            });
+            let ownership_path = path.with_extension("ownership.json");
+            let mut legacy: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&ownership_path).unwrap()).unwrap();
+            legacy["version"] = serde_json::json!(version);
+            assert!(legacy["active"][0].get("disk_warm_policy").is_none());
+            if version == 1 {
+                legacy.as_object_mut().unwrap().remove("queued");
+                legacy.as_object_mut().unwrap().remove("next_queue_id");
+            }
+            std::fs::write(&ownership_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            drop(history);
+
+            let restored = BuildHistory::load_from_file(&path, 20).unwrap();
+            let recovered = restored.active_build(active.id).unwrap();
+            assert!(recovered.recovered);
+            assert_eq!(recovered.disk_headroom_gib, 102);
+            assert_eq!(recovered.disk_floor_gib, 10);
+            assert_eq!(recovered.disk_warm_policy, None);
+            assert_eq!(recovered.local_wrapper_id.as_deref(), Some("legacy-owner"));
+            assert_eq!(restored.reserved_disk_headroom_gib("issue132-worker"), 102);
+            if let Some(queued) = queued {
+                let recovered_waiter = restored.queued_build(queued.id).unwrap();
+                assert!(recovered_waiter.recovered);
+                assert_eq!(
+                    recovered_waiter.local_wrapper_id.as_deref(),
+                    Some("queued-owner")
+                );
+            } else {
+                assert_eq!(restored.queue_depth(), 0);
+            }
+            let rewritten: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&ownership_path).unwrap()).unwrap();
+            assert_eq!(rewritten["version"], 3);
+            assert!(rewritten["active"][0].get("disk_warm_policy").is_none());
+            assert!(rewritten["queued"].is_array());
+            assert!(rewritten["next_queue_id"].as_u64().unwrap() >= QUEUE_ID_NAMESPACE);
+        }
+    }
+
+    #[tokio::test]
+    async fn attributed_warm_receipts_allow_overlap_but_failed_or_partial_jobs_remove_eligibility()
+    {
+        let history = Arc::new(BuildHistory::new(30));
+        let endpoint = warm_test_endpoint().await;
+        let requests = [
+            warm_test_request("overlap-a", "cargo check"),
+            warm_test_request("overlap-b", "cargo check"),
+        ];
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let identity = WorkerEndpointIdentity::from_config(&endpoint.config);
+        for round in 0..2 {
+            let states: Vec<_> = requests
+                .iter()
+                .enumerate()
+                .map(|(index, request)| {
+                    let budget = selector
+                        .build_disk_budget_for_endpoint(request, &endpoint)
+                        .unwrap();
+                    warm_test_admit(
+                        &history,
+                        &endpoint,
+                        request,
+                        budget,
+                        &format!("overlap-{round}-{index}"),
+                        220.0,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            assert!(
+                states
+                    .iter()
+                    .all(|state| history.active_build(state.id).unwrap().disk_shared)
+            );
+            // Aggregate probes cannot be attributed to either job. Complete
+            // per-build output observations still qualify their distinct pools.
+            history.observe_build_disk("issue132-worker", 100, Instant::now());
+            for (index, state) in states.iter().enumerate() {
+                let mut observation = warm_test_observation(index as u8 + 1, 81);
+                observation.peak_free_drop_bytes = if index == 0 {
+                    6 * rch_common::BuildDiskBudget::GIB
+                } else {
+                    0
+                };
+                warm_test_complete(&history, state, 81, Some(observation), 0);
+            }
+        }
+        assert_eq!(
+            history
+                .learned_warm_footprint("overlap-a", "cargo check", &identity)
+                .unwrap()
+                .0,
+            6.0
+        );
+        assert_eq!(
+            history
+                .learned_warm_footprint("overlap-b", "cargo check", &identity)
+                .unwrap()
+                .0,
+            1.0
+        );
+
+        let mut funded = requests[0].clone();
+        funded.disk_headroom_gib = 128;
+        let budget = selector
+            .build_disk_budget_for_endpoint(&funded, &endpoint)
+            .unwrap();
+        let failed =
+            warm_test_admit(&history, &endpoint, &funded, budget, "failed", 220.0).unwrap();
+        let mut observation = warm_test_observation(1, 81);
+        observation.peak_added_output_bytes = 20 * rch_common::BuildDiskBudget::GIB;
+        observation.peak_free_drop_bytes = 0;
+        warm_test_complete(&history, &failed, 101, Some(observation), 101);
+        assert_eq!(
+            history.learned_warm_footprint("overlap-a", "cargo check", &identity),
+            None
+        );
+        assert!(
+            selector
+                .build_disk_budget_for_endpoint(&requests[0], &endpoint)
+                .unwrap()
+                .warm_policy
+                .is_none()
+        );
+
+        let small = selector
+            .build_disk_budget_for_endpoint(&requests[1], &endpoint)
+            .unwrap();
+        let partial =
+            warm_test_admit(&history, &endpoint, &requests[1], small, "partial", 220.0).unwrap();
+        warm_test_complete(&history, &partial, 81, None, 0);
+        assert_eq!(
+            history.learned_warm_footprint("overlap-b", "cargo check", &identity),
+            None
+        );
+        for round in 0..2 {
+            let budget = selector
+                .build_disk_budget_for_endpoint(&requests[0], &endpoint)
+                .unwrap();
+            assert!(budget.warm_policy.is_none());
+            let recovered = warm_test_admit(
+                &history,
+                &endpoint,
+                &requests[0],
+                budget,
+                &format!("after-failure-{round}"),
+                220.0,
+            )
+            .unwrap();
+            warm_test_complete(
+                &history,
+                &recovered,
+                81,
+                Some(warm_test_observation(1, 81)),
+                0,
+            );
+        }
+        assert_eq!(
+            history
+                .learned_warm_footprint("overlap-a", "cargo check", &identity)
+                .unwrap()
+                .0,
+            20.0,
+            "later small successes cannot erase the failed job's larger observed allocation"
+        );
+        assert_eq!(
+            history.learned_footprint_gib("overlap-a", "cargo check"),
+            Some(20.0),
+            "failed additional growth survives; the retained pool is not new allocation"
+        );
     }
 
     #[tokio::test]
@@ -3014,6 +6061,314 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn footprint_forget_persists_scoped_reset_without_releasing_live_reservations() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("history.jsonl");
+        let history = Arc::new(BuildHistory::new(10).with_persistence(path.clone()));
+        let command = "cargo test --test stale";
+        let now = Utc::now().timestamp();
+        {
+            let mut book = history.footprints.lock().unwrap();
+            book.record(&footprint_key("engine", command), 81.0, now, false);
+            book.record(&family_footprint_key("engine", command), 17.6, now, false);
+            book.record(
+                &serde_json::to_string(&(2_u8, "engine", command)).unwrap(),
+                999.0,
+                now,
+                true,
+            );
+            book.record(
+                &serde_json::to_string(&(3_u8, "engine", "family", "CargoTest", false)).unwrap(),
+                999.0,
+                now,
+                false,
+            );
+            book.record(
+                &footprint_key("engine", "cargo test --test other"),
+                60.0,
+                now,
+                true,
+            );
+            book.record(&footprint_key("engine-copy", command), 90.0, now, true);
+            book.persist(&footprint_path(&path)).unwrap();
+        }
+        let endpoint = warm_test_endpoint().await;
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let request = warm_test_request("engine", command);
+        let budget = selector
+            .build_disk_budget_for_endpoint(&request, &endpoint)
+            .unwrap();
+        assert_eq!(budget.max_growth_bytes, 102 * GIB);
+        let active = warm_test_admit(
+            &history,
+            &endpoint,
+            &request,
+            budget,
+            "operator-active",
+            220.0,
+        )
+        .unwrap();
+        let queued = history
+            .enqueue_build(
+                "engine".into(),
+                "cargo test --test waiting".into(),
+                0,
+                1,
+                Some("operator-queued".into()),
+            )
+            .unwrap();
+        let ownership_path = path.with_extension("ownership.json");
+        let ownership = std::fs::read(&ownership_path).unwrap();
+        {
+            let mut book = history.footprints.lock().unwrap();
+            let key = warm_footprint_key(
+                "engine",
+                command,
+                &WorkerEndpointIdentity::from_config(&endpoint.config),
+            );
+            let observation = warm_test_observation(1, 81);
+            book.record_pool(&key, &observation, now, true);
+            book.record_pool(&key, &observation, now, true);
+            book.persist(&footprint_path(&path)).unwrap();
+        }
+        let before = history.footprint_snapshot("engine", Some(command));
+        assert_eq!(before.cold_prior_gib, Some(24.0));
+        assert_eq!(before.learned_gib, Some(81.0));
+        assert_eq!(before.growth_budget_gib, Some(102));
+        assert_eq!(before.records.len(), 5);
+        assert_eq!(
+            before
+                .records
+                .iter()
+                .filter(|record| record.retired)
+                .count(),
+            2
+        );
+        let reset = history
+            .forget_footprints("engine", Some(" cargo test --test stale "))
+            .unwrap();
+        assert_eq!(reset.command.as_deref(), Some(command));
+        assert_eq!(reset.removed_entries, 3);
+        assert_eq!(reset.removed_pools, 1);
+        assert_eq!(reset.removed_samples, 3);
+        assert!(reset.persisted);
+        let after = history.footprint_snapshot("engine", Some(command));
+        assert_eq!(
+            after.records.len(),
+            2,
+            "current and retired shared family evidence remains"
+        );
+        assert_eq!(after.learned_gib, Some(24.0));
+        assert_eq!(after.growth_budget_gib, Some(30));
+        assert_eq!(
+            history.learned_footprint_gib("engine", "cargo test --test other"),
+            Some(60.0)
+        );
+
+        let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert_eq!(
+            restored.footprint_snapshot("engine", Some(command)).records,
+            after.records
+        );
+        let full_reset = history.forget_footprints("engine", None).unwrap();
+        assert_eq!(full_reset.removed_entries, 3);
+        assert!(full_reset.persisted);
+        let cold = history.footprint_snapshot("engine", Some(command));
+        assert!(cold.records.is_empty());
+        assert_eq!(cold.learned_gib, None);
+        assert_eq!(cold.growth_budget_gib, Some(30));
+        assert_eq!(
+            history.learned_footprint_gib("engine-copy", command),
+            Some(90.0)
+        );
+        assert_eq!(std::fs::read(&ownership_path).unwrap(), ownership);
+        let retained = history.active_build(active.id).unwrap();
+        assert_eq!(retained.disk_headroom_gib, active.disk_headroom_gib);
+        assert_eq!(retained.disk_floor_gib, active.disk_floor_gib);
+        assert_eq!(retained.disk_warm_policy, active.disk_warm_policy);
+        assert_eq!(
+            active_disk_reservation_gib(&retained),
+            active_disk_reservation_gib(&active)
+        );
+        assert_eq!(
+            history.queued_build(queued.id).unwrap().local_wrapper_id,
+            queued.local_wrapper_id
+        );
+        let restarted = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert!(
+            restarted
+                .footprint_snapshot("engine", None)
+                .records
+                .is_empty()
+        );
+        assert_eq!(
+            restarted.active_build(active.id).unwrap().disk_headroom_gib,
+            102
+        );
+        assert!(restarted.queued_build(queued.id).is_some());
+    }
+
+    #[test]
+    fn footprint_forget_failed_persistence_keeps_memory_and_disk_unchanged() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("history.jsonl");
+        let book_path = footprint_path(&path);
+        let history = BuildHistory::new(10).with_persistence(path);
+        {
+            let mut book = history.footprints.lock().unwrap();
+            book.record(
+                &footprint_key("engine", "cargo test"),
+                81.0,
+                Utc::now().timestamp(),
+                true,
+            );
+            book.persist(&book_path).unwrap();
+        }
+        let bytes = std::fs::read(&book_path).unwrap();
+        let before = history.footprint_snapshot("engine", Some("cargo test"));
+        let staged = book_path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::create_dir(&staged).unwrap();
+        assert!(history.forget_footprints("engine", None).is_err());
+        let after = history.footprint_snapshot("engine", Some("cargo test"));
+        assert_eq!(after.records, before.records);
+        assert_eq!(after.learned_gib, before.learned_gib);
+        assert_eq!(std::fs::read(&book_path).unwrap(), bytes);
+        assert_eq!(
+            history.forget_footprints(" ", None).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let missing = history.forget_footprints("absent", None).unwrap();
+        assert_eq!(missing.removed_entries, 0);
+        assert!(!missing.persisted);
+        assert_eq!(std::fs::read(&book_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn footprint_forget_noop_preserves_unreadable_books_and_reports_memory_only_reset() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("history.jsonl");
+        let book_path = footprint_path(&path);
+        std::fs::write(&book_path, b"unreadable retained evidence").unwrap();
+        let history = BuildHistory::load_from_file(&path, 10).unwrap();
+        let reset = history.forget_footprints("engine", None).unwrap();
+        assert_eq!(reset.removed_entries, 0);
+        assert!(!reset.persisted);
+        assert_eq!(
+            std::fs::read(&book_path).unwrap(),
+            b"unreadable retained evidence"
+        );
+        let memory = BuildHistory::new(10);
+        memory.footprints.lock().unwrap().record(
+            &footprint_key("engine", "cargo test"),
+            81.0,
+            Utc::now().timestamp(),
+            true,
+        );
+        let reset = memory
+            .forget_footprints("engine", Some("cargo test"))
+            .unwrap();
+        assert_eq!(reset.removed_entries, 1);
+        assert!(!reset.persisted);
+        let snapshot = memory.footprint_snapshot("engine", Some("cargo test"));
+        assert!(!snapshot.persistence_enabled);
+        assert_eq!(snapshot.growth_budget_gib, Some(30));
+    }
+
+    #[tokio::test]
+    async fn footprint_scope_migration_keeps_old_attributed_growth_for_wide_jobs_only() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("history.jsonl");
+        let history = Arc::new(BuildHistory::new(10).with_persistence(path.clone()));
+        let narrow = warm_test_request("engine", "cargo test --test focused");
+        let wide = warm_test_request("engine", "cargo test --workspace");
+        let now = Utc::now().timestamp();
+        let old = legacy_scoped_family_footprint_keys("engine", "cargo test");
+        {
+            let mut book = history.footprints.lock().unwrap();
+            // Raw whitespace could misclassify a quoted workspace flag as
+            // narrow. Its genuine attributed high-water must survive for wide
+            // work, while unrelated narrow commands return to their prior.
+            book.record(&old[0], 81.0, now, false);
+            book.record(&old[1], 40.0, now, false);
+            book.record(
+                &unscoped_family_footprint_key("engine", "cargo test"),
+                50.0,
+                now,
+                false,
+            );
+            book.record(
+                &family_footprint_key("engine", narrow.command.as_deref().unwrap()),
+                17.6,
+                now,
+                false,
+            );
+            book.record(
+                &family_footprint_key("engine", wide.command.as_deref().unwrap()),
+                36.0,
+                now,
+                false,
+            );
+            book.persist(&footprint_path(&path)).unwrap();
+        }
+        let endpoint = warm_test_endpoint().await;
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        assert_eq!(
+            selector
+                .build_disk_budget_for_endpoint(&narrow, &endpoint)
+                .unwrap()
+                .max_growth_bytes,
+            30 * GIB
+        );
+        assert_eq!(
+            selector
+                .build_disk_budget_for_endpoint(&wide, &endpoint)
+                .unwrap()
+                .max_growth_bytes,
+            102 * GIB
+        );
+        {
+            let mut book = history.footprints.lock().unwrap();
+            book.record(&old[1], 96.0, now, false);
+            book.record(
+                &footprint_key("engine", wide.command.as_deref().unwrap()),
+                8.0,
+                now,
+                false,
+            );
+            book.persist(&footprint_path(&path)).unwrap();
+        }
+        assert_eq!(
+            selector
+                .build_disk_budget_for_endpoint(&wide, &endpoint)
+                .unwrap()
+                .max_growth_bytes,
+            120 * GIB
+        );
+        let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert_eq!(
+            restored.learned_footprint_gib("engine", narrow.command.as_deref().unwrap()),
+            Some(24.0)
+        );
+        assert_eq!(
+            restored.learned_footprint_gib("engine", wide.command.as_deref().unwrap()),
+            Some(96.0)
+        );
+        let book = restored.footprints.lock().unwrap();
+        assert_eq!(book.estimate_gib(&old[0], now), Some(81.0));
+        assert_eq!(book.estimate_gib(&old[1], now), Some(96.0));
+    }
+
     #[test]
     fn footprint_running_build_reserves_its_remaining_growth() {
         let history = BuildHistory::new(10);
@@ -3034,6 +6389,71 @@ mod tests {
             history.learned_footprint_gib("fgdb", "cargo test"),
             Some(90.0)
         );
+    }
+
+    #[tokio::test]
+    async fn preparation_receipts_do_not_train_build_history_or_disk_budgets() {
+        for exit_code in [0, 101] {
+            let directory = TempDir::new().unwrap();
+            let path = directory.path().join("history.jsonl");
+            let history = BuildHistory::new(10).with_persistence(path.clone());
+            let state = disk_budget_admit(&history, "sources", "worker", 0, 100.0).unwrap();
+            let wrapper = state.local_wrapper_id.as_deref().unwrap();
+            assert!(!state.remote_command_started());
+            history.observe_build_disk("worker", 20, Instant::now());
+            let completion = || BuildCompletion {
+                duration_ms: Some(250),
+                bytes_transferred: Some(1024),
+                // Neither a caller-supplied output observation nor filesystem
+                // growth can turn preparation into a compiler measurement.
+                disk_peak_output_bytes: Some(80 * rch_common::BuildDiskBudget::GIB),
+                disk_observation: Some(cold_test_observation(80)),
+                ..disk_budget_completion(exit_code)
+            };
+            assert!(
+                history
+                    .complete_durable(state.id, "worker", Some("different-owner"), completion())
+                    .is_err()
+            );
+            assert!(history.active_build(state.id).is_some());
+            history
+                .complete_durable(state.id, "worker", Some(wrapper), completion())
+                .unwrap()
+                .unwrap();
+            assert!(history.active_build(state.id).is_none());
+            assert_eq!(history.learned_footprint_gib("sources", "cargo test"), None);
+            assert_eq!(history.stats().success_count, 0);
+            assert_eq!(history.saved_time_stats().builds_counted, 0);
+            assert_eq!(history.recent(10).len(), usize::from(exit_code != 0));
+            assert_eq!(
+                history.terminal_build(state.id, wrapper).unwrap().exit_code,
+                exit_code
+            );
+            assert!(
+                history
+                    .complete_durable(state.id, "worker", Some(wrapper), completion())
+                    .unwrap()
+                    .is_none(),
+                "the exact completed preparation is acknowledged without a second release"
+            );
+
+            let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+            assert_eq!(
+                restored.learned_footprint_gib("sources", "cargo test"),
+                None
+            );
+            assert_eq!(restored.stats().success_count, 0);
+            assert_eq!(restored.saved_time_stats().builds_counted, 0);
+            assert_eq!(restored.recent(10).len(), usize::from(exit_code != 0));
+            assert_eq!(
+                restored
+                    .terminal_build(state.id, wrapper)
+                    .unwrap()
+                    .exit_code,
+                exit_code,
+                "restart preserves the operation receipt separately from compiler success"
+            );
+        }
     }
 
     #[test]
@@ -3069,6 +6489,8 @@ mod tests {
             "w",
             DiskHeadroomAdmission {
                 requested_gib: 0,
+                floor_gib: 0,
+                warm_policy: None,
                 capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
                     "w",
                     200.0,
@@ -3083,6 +6505,420 @@ mod tests {
         assert_eq!(history.learned_footprint_gib("e", "cargo test"), None);
     }
 
+    #[test]
+    fn total_only_or_invalid_receipts_cannot_repopulate_attributed_footprints() {
+        let history = BuildHistory::new(20);
+        let valid = cold_test_observation(80);
+        let invalid_version = rch_common::BuildDiskObservation {
+            version: rch_common::BuildDiskObservation::VERSION + 1,
+            ..valid
+        };
+        let invalid_baseline = rch_common::BuildDiskObservation {
+            baseline_output_bytes: 81 * rch_common::BuildDiskBudget::GIB,
+            ..valid
+        };
+        let invalid_pool = rch_common::BuildDiskObservation {
+            final_pool: rch_common::BuildDiskPool {
+                identity: [9; 32],
+                ..valid.final_pool
+            },
+            ..valid
+        };
+        for (project, observation) in [
+            ("total-only", None),
+            ("invalid-version", Some(invalid_version)),
+            ("invalid-baseline", Some(invalid_baseline)),
+            ("invalid-pool", Some(invalid_pool)),
+        ] {
+            let state = disk_budget_admit(&history, project, "w", 0, 200.0).unwrap();
+            warm_test_complete(&history, &state, 80, observation, 0);
+            assert_eq!(
+                history.learned_footprint_gib(project, "cargo test"),
+                None,
+                "{project} must fall back to the cold prior"
+            );
+            assert_eq!(
+                history.footprints.lock().unwrap().estimate_gib(
+                    &family_footprint_key(project, "cargo test"),
+                    Utc::now().timestamp()
+                ),
+                None,
+                "unattributed totals must not poison related commands either"
+            );
+        }
+    }
+
+    #[test]
+    fn attributed_empty_baseline_is_required_to_lower_cold_build_estimates() {
+        let history = BuildHistory::new(20);
+        let measured = |state: &ActiveBuildState, gib: u64, exit_code| {
+            record_test_execution(&history, state);
+            history
+                .complete_durable(
+                    state.id,
+                    &state.worker_id,
+                    state.local_wrapper_id.as_deref(),
+                    BuildCompletion {
+                        disk_peak_output_bytes: Some(gib * rch_common::BuildDiskBudget::GIB),
+                        disk_observation: Some(cold_test_observation(gib)),
+                        ..disk_budget_completion(exit_code)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+        };
+        let df_only = disk_budget_admit(&history, "df-only", "w", 0, 100.0).unwrap();
+        history.observe_build_disk("w", 98, Instant::now());
+        finish_owned(&history, &df_only, 0);
+        assert_eq!(
+            history.learned_footprint_gib("df-only", "cargo test"),
+            Some(24.0)
+        );
+
+        let first = disk_budget_admit(
+            &history,
+            "numpy::clean-overlay::0123456789abcdef",
+            "w",
+            0,
+            100.0,
+        )
+        .unwrap();
+        // External cleanup hid most of the 21 GiB pool from the df delta.
+        history.observe_build_disk("w", 98, Instant::now());
+        measured(&first, 21, 0);
+        let warm = disk_budget_admit(
+            &history,
+            "numpy::clean-overlay::fedcba9876543210",
+            "w",
+            0,
+            100.0,
+        )
+        .unwrap();
+        measured(&warm, 2, 0);
+        assert_eq!(
+            history.learned_footprint_gib("numpy", "cargo test"),
+            Some(21.0)
+        );
+        assert_eq!(
+            history.learned_footprint_gib("numpy", "cargo test --workspace"),
+            None,
+            "narrow executions cannot establish the wide family's footprint"
+        );
+        assert_eq!(history.learned_footprint_gib("other", "cargo test"), None);
+
+        let small = disk_budget_admit(&history, "small", "shared", 0, 100.0).unwrap();
+        let neighbour = disk_budget_admit(&history, "neighbour", "shared", 0, 100.0).unwrap();
+        history.observe_build_disk("shared", 70, Instant::now());
+        measured(&small, 2, 0);
+        finish_owned(&history, &neighbour, 0);
+        assert_eq!(
+            history.learned_footprint_gib("small", "cargo test"),
+            Some(24.0),
+            "overlapping disk writers leave an incomplete lower bound"
+        );
+        let isolated = disk_budget_admit(&history, "small", "shared", 0, 100.0).unwrap();
+        measured(&isolated, 2, 0);
+        assert_eq!(
+            history.learned_footprint_gib("small", "cargo test"),
+            Some(2.0)
+        );
+        assert_eq!(
+            history.learned_footprint_gib("neighbour", "cargo test"),
+            None
+        );
+        let failed = disk_budget_admit(&history, "failed", "w", 0, 100.0).unwrap();
+        measured(&failed, 2, 101);
+        assert_eq!(
+            history.learned_footprint_gib("failed", "cargo test"),
+            Some(24.0)
+        );
+        let zero = disk_budget_admit(&history, "zero", "w", 0, 100.0).unwrap();
+        measured(&zero, 0, 0);
+        assert_eq!(history.learned_footprint_gib("zero", "cargo test"), None);
+
+        history.footprints.lock().unwrap().record(
+            &legacy_footprint_key("legacy", "cargo test"),
+            2.0,
+            Utc::now().timestamp(),
+            false,
+        );
+        assert_eq!(
+            history.learned_footprint_gib("legacy", "cargo test"),
+            Some(24.0)
+        );
+    }
+
+    #[test]
+    fn output_measurement_requires_the_owner_and_first_terminal_completion() {
+        let history = BuildHistory::new(10);
+        let state = disk_budget_admit(&history, "numpy", "w", 0, 100.0).unwrap();
+        record_test_execution(&history, &state);
+        let completion = |gib| BuildCompletion {
+            disk_peak_output_bytes: Some(gib * rch_common::BuildDiskBudget::GIB),
+            disk_observation: Some(cold_test_observation(gib)),
+            ..disk_budget_completion(0)
+        };
+        assert!(
+            history
+                .complete_durable(state.id, "w", Some("forged"), completion(1))
+                .is_err()
+        );
+        assert_eq!(history.learned_footprint_gib("numpy", "cargo test"), None);
+        assert!(
+            history
+                .complete_durable(
+                    state.id,
+                    "w",
+                    state.local_wrapper_id.as_deref(),
+                    completion(21),
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            history
+                .complete_durable(
+                    state.id,
+                    "w",
+                    state.local_wrapper_id.as_deref(),
+                    completion(1),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            history.learned_footprint_gib("numpy", "cargo test"),
+            Some(21.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_disk_reservation_charges_floor_once_and_survives_restart() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let sample = || DiskHeadroomAdmission {
+            requested_gib: 4,
+            floor_gib: 13,
+            warm_policy: None,
+            capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
+                "hz3",
+                33.0,
+                Duration::ZERO,
+            )),
+        };
+        let first = disk_budget_admit_snapshot(&history, "p0", "hz3", sample()).unwrap();
+        // A lost reply cannot create a second reservation for the same owner,
+        // even though four more independent small builds still fit.
+        assert!(disk_budget_admit_snapshot(&history, "p0", "hz3", sample()).is_none());
+        for index in 1..5 {
+            assert!(
+                disk_budget_admit_snapshot(&history, &format!("p{index}"), "hz3", sample(),)
+                    .is_some()
+            );
+        }
+        assert_eq!(history.reserved_disk_headroom_gib("hz3"), 20);
+        assert!(disk_budget_admit_snapshot(&history, "overflow", "hz3", sample()).is_none());
+        history.observe_build_disk("hz3", 25, Instant::now());
+        assert_eq!(
+            history.reserved_disk_headroom_gib("hz3"),
+            20,
+            "observed growth does not release reservations"
+        );
+        drop(history);
+
+        let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert_eq!(restored.reserved_disk_headroom_gib("hz3"), 20);
+        assert!(
+            restored
+                .active_builds()
+                .iter()
+                .all(|state| state.disk_floor_gib == 13)
+        );
+        let mut lowered_floor = sample();
+        lowered_floor.floor_gib = 0;
+        assert!(
+            disk_budget_admit_snapshot(&restored, "lower-floor", "hz3", lowered_floor,).is_none(),
+            "new configuration cannot erase active jobs' reserve floor"
+        );
+        let old = sample();
+        assert!(
+            restored
+                .complete_durable(first.id, "hz3", Some("forged"), disk_budget_completion(130),)
+                .is_err()
+        );
+        assert!(restored.disk_budget_completed_at.lock().unwrap().is_empty());
+        finish_owned(&restored, &first, 130);
+        assert_eq!(restored.reserved_disk_headroom_gib("hz3"), 16);
+        assert_eq!(
+            restored.check_disk_headroom("hz3", &old),
+            Err(DiskHeadroomRejection::Stale)
+        );
+        assert!(disk_budget_admit_snapshot(&restored, "replacement", "hz3", sample()).is_some());
+    }
+
+    #[tokio::test]
+    async fn recovered_legacy_job_reserves_cold_growth_until_owned_completion_and_new_probe() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let legacy = disk_budget_admit(&history, "old", "w", 0, 100.0).unwrap();
+        drop(history);
+        let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert!(restored.active_build(legacy.id).unwrap().recovered);
+        assert_eq!(restored.reserved_disk_headroom_gib("w"), 30);
+        let sample = || DiskHeadroomAdmission {
+            requested_gib: 4,
+            floor_gib: 10,
+            warm_policy: None,
+            capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
+                "w",
+                40.0,
+                Duration::ZERO,
+            )),
+        };
+        let old = sample();
+        assert!(disk_budget_admit_snapshot(&restored, "new", "w", old.clone()).is_none());
+        finish_owned(&restored, &legacy, 0);
+        assert_eq!(restored.reserved_disk_headroom_gib("w"), 0);
+        assert_eq!(
+            restored.check_disk_headroom("w", &old),
+            Err(DiskHeadroomRejection::Stale)
+        );
+        assert!(disk_budget_admit_snapshot(&restored, "new", "w", sample()).is_some());
+    }
+
+    #[tokio::test]
+    async fn disk_contention_classification_never_relaxes_owned_admission() {
+        let history = BuildHistory::new(10);
+        let request = |worker, free, age| DiskHeadroomAdmission {
+            requested_gib: 64,
+            floor_gib: 10,
+            warm_policy: None,
+            capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
+                worker, free, age,
+            )),
+        };
+        let original = request("worker", 100.0, Duration::ZERO);
+        let owner =
+            disk_budget_admit_snapshot(&history, "owner", "worker", original.clone()).unwrap();
+        assert!(matches!(
+            history.disk_headroom_availability("worker", &original),
+            DiskHeadroomAvailability::Reserved(_)
+        ));
+        assert!(
+            disk_budget_admit_snapshot(&history, "waiter", "worker", original.clone()).is_none()
+        );
+        assert_eq!(history.reserved_disk_headroom_gib("worker"), 64);
+
+        for (disk, expected) in [
+            (
+                request("worker", 51.0, Duration::ZERO),
+                DiskHeadroomRejection::Insufficient {
+                    free_gib: 51,
+                    required_gib: 138,
+                },
+            ),
+            (
+                request("worker", 100.0, Duration::from_secs(91)),
+                DiskHeadroomRejection::Stale,
+            ),
+            (
+                request("wrong-worker", 100.0, Duration::ZERO),
+                DiskHeadroomRejection::Unknown,
+            ),
+            (
+                DiskHeadroomAdmission {
+                    capacity: None,
+                    ..original.clone()
+                },
+                DiskHeadroomRejection::Unknown,
+            ),
+        ] {
+            assert_eq!(
+                history.disk_headroom_availability("worker", &disk),
+                DiskHeadroomAvailability::Unavailable(expected)
+            );
+        }
+
+        // Cancellation/failure releases the owner's reservation, never its
+        // retained bytes. An existing waiter bridges only the fresh-probe gap.
+        finish_owned(&history, &owner, 130);
+        let awaiting = history.disk_headroom_availability("worker", &original);
+        assert_eq!(
+            awaiting,
+            DiskHeadroomAvailability::AwaitingProbe(DiskHeadroomRejection::Stale)
+        );
+        assert!(awaiting.can_wait(true));
+        assert!(!awaiting.can_wait(false));
+        assert_eq!(
+            history.check_disk_headroom("worker", &original),
+            Err(DiskHeadroomRejection::Stale)
+        );
+        assert!(disk_budget_admit_snapshot(&history, "waiter", "worker", original).is_none());
+        let expired = request("worker", 100.0, Duration::from_secs(91));
+        assert_eq!(
+            history.disk_headroom_availability("worker", &expired),
+            DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Stale)
+        );
+        let retained = request("worker", 20.0, Duration::ZERO);
+        assert!(matches!(
+            history.disk_headroom_availability("worker", &retained),
+            DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Insufficient { .. })
+        ));
+        let fresh = request("worker", 100.0, Duration::ZERO);
+        assert_eq!(
+            history.disk_headroom_availability("worker", &fresh),
+            DiskHeadroomAvailability::Available
+        );
+        assert!(disk_budget_admit_snapshot(&history, "waiter", "worker", fresh).is_some());
+        assert_eq!(history.reserved_disk_headroom_gib("worker"), 64);
+    }
+
+    #[tokio::test]
+    async fn disk_contention_probe_wait_never_accepts_superseded_endpoint_evidence() {
+        use crate::disk_pressure::DiskCapacityObservation;
+        let history = BuildHistory::new(10);
+        let generation = std::sync::Arc::new(AtomicU64::new(1));
+        let transport = std::sync::Arc::new(AtomicU64::new(1));
+        let disk = DiskHeadroomAdmission {
+            requested_gib: 64,
+            floor_gib: 10,
+            warm_policy: None,
+            capacity: DiskCapacityObservation::from_capabilities(
+                "worker".into(),
+                &rch_common::WorkerCapabilities {
+                    build_disk_free_gb: Some(100.0),
+                    build_disk_total_gb: Some(200.0),
+                    ..Default::default()
+                },
+                1,
+                generation.clone(),
+                1,
+                transport.clone(),
+                Instant::now(),
+            ),
+        };
+        let owner = disk_budget_admit_snapshot(&history, "owner", "worker", disk.clone()).unwrap();
+        for epoch in [&generation, &transport] {
+            epoch.store(2, Ordering::Release);
+            assert_eq!(
+                history.disk_headroom_availability("worker", &disk),
+                DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Stale)
+            );
+            epoch.store(1, Ordering::Release);
+        }
+        finish_owned(&history, &owner, 0);
+        for epoch in [&generation, &transport] {
+            epoch.store(2, Ordering::Release);
+            assert_eq!(
+                history.disk_headroom_availability("worker", &disk),
+                DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Stale)
+            );
+            epoch.store(1, Ordering::Release);
+        }
+    }
+
     #[tokio::test]
     async fn disk_budget_completion_cannot_spend_the_same_capacity_sample_twice() {
         let root = TempDir::new().unwrap();
@@ -3090,6 +6926,8 @@ mod tests {
         let history = BuildHistory::new(10).with_persistence(path);
         let request = |worker, free| DiskHeadroomAdmission {
             requested_gib: 80,
+            floor_gib: 0,
+            warm_policy: None,
             capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
                 worker,
                 free,
@@ -3189,6 +7027,8 @@ mod tests {
                 Arc::new(BuildHistory::new(10).with_persistence(root.path().join("history.jsonl")));
             let sample = DiskHeadroomAdmission {
                 requested_gib: 80,
+                floor_gib: 0,
+                warm_policy: None,
                 capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
                     "worker",
                     100.0,
@@ -3246,6 +7086,8 @@ mod tests {
         assert!(history.disk_budget_completed_at.lock().unwrap().is_empty());
         let sample = DiskHeadroomAdmission {
             requested_gib: 1,
+            floor_gib: 0,
+            warm_policy: None,
             capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
                 "worker",
                 100.0,
@@ -3267,6 +7109,8 @@ mod tests {
                 "worker",
                 &DiskHeadroomAdmission {
                     requested_gib: 20,
+                    floor_gib: 0,
+                    warm_policy: None,
                     capacity: None
                 }
             ),
@@ -3280,6 +7124,8 @@ mod tests {
         let history = BuildHistory::new(10);
         let sample = DiskHeadroomAdmission {
             requested_gib: 80,
+            floor_gib: 0,
+            warm_policy: None,
             capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
                 "worker",
                 100.0,
@@ -3364,6 +7210,9 @@ mod tests {
             exit_code: 0,
             duration_ms: None,
             bytes_transferred: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             timing: None,
             cancellation: None,
         };
@@ -3407,6 +7256,8 @@ mod tests {
                 None,
                 DiskHeadroomAdmission {
                     requested_gib: 64,
+                    floor_gib: 0,
+                    warm_policy: None,
                     capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
                         "worker",
                         100.0,
@@ -3445,6 +7296,24 @@ mod tests {
         let history = BuildHistory::new(10);
         let (old, old_claim) = queue_resume_enqueue(&history, Some("old"));
         let (young, young_claim) = queue_resume_enqueue(&history, Some("young"));
+        let admit = |row: &QueuedBuildState, claim: &QueuedWaiterClaim, worker: &str| {
+            history
+                .try_start_active_build_in_lanes(
+                    row.project_id.clone(),
+                    worker.into(),
+                    row.command.clone(),
+                    row.hook_pid,
+                    row.local_wrapper_id.clone(),
+                    row.slots_needed,
+                    BuildLocation::Remote,
+                    Some(claim),
+                    DiskHeadroomAdmission::default(),
+                    None,
+                    None,
+                    2,
+                )
+                .unwrap()
+        };
         assert!(old.queued_at_mono <= young.queued_at_mono && old.id < young.id);
         assert_eq!(history.queue_hold_against(None), None);
 
@@ -3456,6 +7325,11 @@ mod tests {
         assert!(history.claim_queue_hold(old.id, old.queued_at_mono, "w2".into()));
         assert_eq!(history.queue_hold_of(young.id), None);
         assert_eq!(history.queue_hold_of(old.id).as_deref(), Some("w2"));
+        assert!(matches!(
+            admit(&young, &young_claim, "w2"),
+            ActiveBuildAdmission::HeldForOlderWaiter
+        ));
+        assert!(history.owns_queued_waiter(&young_claim));
         assert_eq!(
             history.queue_hold_against(Some(&young_claim)).as_deref(),
             Some("w2")
@@ -3484,6 +7358,14 @@ mod tests {
             .refreshed -= QUEUE_HOLD_STALE;
         assert_eq!(history.queue_hold_against(None), None);
         assert!(history.claim_queue_hold(young.id, young.queued_at_mono, "w4".into()));
+        // Both the older waiter and the holder may commit on this worker,
+        // using separate project lanes under the ordinary admission policy.
+        for (row, claim, lane) in [(&old, &old_claim, 0), (&young, &young_claim, 1)] {
+            assert!(matches!(
+                admit(row, claim, "w4"),
+                ActiveBuildAdmission::Admitted(state) if state.project_lane == lane
+            ));
+        }
     }
 
     #[test]
@@ -4865,8 +8747,10 @@ mod tests {
             (
                 id,
                 TerminalOwnership {
+                    source_topology_mismatch: None,
                     record,
                     local_wrapper_id: None,
+                    preparation_only: false,
                     pending_disk_fault: None,
                     unapplied_disk_fault: None,
                 },
@@ -4877,7 +8761,7 @@ mod tests {
             .map(|id| receipt(id, now - ChronoDuration::seconds(id as i64)))
             .collect();
         terminal.extend([receipt(9_999, now - ChronoDuration::days(4))]);
-        prune_terminal_receipts(&mut terminal, now);
+        prune_terminal_receipts(&mut terminal, now, &HashSet::new());
         assert_eq!(terminal.len(), MAX_TERMINAL_RECEIPTS);
         assert!(!terminal.contains_key(&9_999), "expired receipt kept");
         assert!(terminal.contains_key(&1), "newest receipt dropped");
@@ -4885,6 +8769,42 @@ mod tests {
             !terminal.contains_key(&(MAX_TERMINAL_RECEIPTS as u64 + 10)),
             "oldest kept"
         );
+    }
+
+    #[test]
+    fn queued_retry_predecessor_survives_receipt_age_and_count_limits() {
+        let now = Utc::now();
+        let previous_id = MAX_TERMINAL_RECEIPTS as u64 + 10;
+        let mut terminal: HashMap<_, _> = (1..=previous_id)
+            .map(|id| {
+                let mut record = make_build_record(id);
+                record.completed_at = if id == previous_id {
+                    now - ChronoDuration::days(4)
+                } else {
+                    now - ChronoDuration::seconds(id as i64)
+                }
+                .to_rfc3339();
+                (
+                    id,
+                    TerminalOwnership {
+                        record,
+                        local_wrapper_id: None,
+                        preparation_only: false,
+                        source_topology_mismatch: None,
+                        pending_disk_fault: None,
+                        unapplied_disk_fault: None,
+                    },
+                )
+            })
+            .collect();
+        prune_terminal_receipts(&mut terminal, now, &HashSet::from([previous_id]));
+        assert_eq!(terminal.len(), MAX_TERMINAL_RECEIPTS);
+        assert!(terminal.contains_key(&previous_id));
+        assert!(terminal.contains_key(&1));
+        assert!(!terminal.contains_key(&(previous_id - 1)));
+        // Once the successor leaves the bounded queue, normal retention applies.
+        prune_terminal_receipts(&mut terminal, now, &HashSet::new());
+        assert!(!terminal.contains_key(&previous_id));
     }
 
     #[tokio::test]
@@ -4905,6 +8825,9 @@ mod tests {
             exit_code: 101,
             duration_ms: Some(10),
             bytes_transferred: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
             timing: None,
             cancellation: None,
         };
@@ -4994,6 +8917,9 @@ mod tests {
                     exit_code: 1,
                     duration_ms: None,
                     bytes_transferred: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                     timing: None,
                     cancellation: None,
                 },
@@ -5003,7 +8929,11 @@ mod tests {
         // A fault that was never delivered cannot expire as routine history.
         {
             let mut terminal = history.terminal.write().unwrap();
-            prune_terminal_receipts(&mut terminal, Utc::now() + ChronoDuration::days(4));
+            prune_terminal_receipts(
+                &mut terminal,
+                Utc::now() + ChronoDuration::days(4),
+                &HashSet::new(),
+            );
             assert!(terminal.contains_key(&build.id));
         }
         let fault = history.pending_disk_fault(build.id).unwrap();
@@ -5057,6 +8987,9 @@ mod tests {
                     exit_code: 101,
                     duration_ms: None,
                     bytes_transferred: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                     timing: None,
                     cancellation: None,
                 },
@@ -5607,6 +9540,9 @@ mod tests {
                     exit_code: 137,
                     duration_ms: Some(17),
                     bytes_transferred: Some(23),
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                     timing: None,
                     cancellation: None,
                 },
@@ -5614,6 +9550,214 @@ mod tests {
             .unwrap()
             .unwrap()
             .1
+    }
+
+    fn enqueue_retry_attempt(
+        history: &BuildHistory,
+    ) -> Option<(QueuedBuildState, QueuedWaiterClaim)> {
+        history.enqueue_selection_build(
+            "retry-project".into(),
+            "cargo build".into(),
+            observable_test_process_id(),
+            2,
+            Some("retrying".into()),
+            QueueSelectionContract {
+                digest: [7; 32],
+                timeout_secs: 45,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn queued_retry_predecessor_survives_publication_restart_and_owned_admission() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let previous = complete_retry_attempt(&history, "worker", "retrying");
+        let (queued, claim) = enqueue_retry_attempt(&history).unwrap();
+        assert_eq!(queued.previous_attempt_id, Some(previous.id));
+        assert!(
+            enqueue_retry_attempt(&history).is_none(),
+            "duplicate waiter rejected"
+        );
+        assert!(
+            history
+                .try_start_active_build_with_wrapper(
+                    "retry-project".into(),
+                    "worker".into(),
+                    "cargo build".into(),
+                    observable_test_process_id(),
+                    Some("retrying".into()),
+                    2,
+                    BuildLocation::Remote,
+                )
+                .unwrap()
+                .is_none(),
+            "a new request cannot consume the queued retry"
+        );
+        assert!(
+            history
+                .complete_durable(
+                    previous.id,
+                    "worker",
+                    Some("retrying"),
+                    disk_budget_completion(0),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(history.owns_queued_waiter(&claim));
+
+        // A busy fleet can prune hundreds of ordinary receipts while a retry
+        // waits. Neither that pruning nor unrelated ownership writes may erase
+        // the predecessor required to recover this later queue safely.
+        history
+            .terminal
+            .write()
+            .unwrap()
+            .get_mut(&previous.id)
+            .unwrap()
+            .record
+            .completed_at = (Utc::now() - ChronoDuration::days(4)).to_rfc3339();
+        complete_retry_attempt(&history, "other-worker", "other-wrapper");
+        assert!(history.terminal_build(previous.id, "retrying").is_some());
+        assert!(history.queued_build(queued.id).is_some());
+        drop(history);
+        let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert!(restored.terminal_build(previous.id, "retrying").is_some());
+        assert_eq!(
+            restored
+                .queued_build(queued.id)
+                .unwrap()
+                .previous_attempt_id,
+            Some(previous.id)
+        );
+        let (_, resumed) = restored
+            .resume_queued_build("retrying", observable_test_process_id(), &[7; 32])
+            .unwrap();
+        let current = restored
+            .try_start_active_build_with_waiter(
+                "retry-project".into(),
+                "worker".into(),
+                "cargo build".into(),
+                observable_test_process_id(),
+                Some("retrying".into()),
+                2,
+                BuildLocation::Remote,
+                Some(&resumed),
+                DiskHeadroomAdmission::default(),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_ne!(current.id, previous.id);
+        assert_eq!(restored.queue_depth(), 0);
+        assert!(
+            restored
+                .complete_durable(
+                    previous.id,
+                    "worker",
+                    Some("retrying"),
+                    disk_budget_completion(0),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(restored.active_build(current.id).is_some());
+        let restarted = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert!(restarted.active_build(current.id).is_some());
+        assert!(restarted.queued_build(queued.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn queued_retry_predecessor_requires_exact_evidence_and_preserves_cancellation() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let previous = complete_retry_attempt(&history, "worker", "retrying");
+        assert!(
+            history
+                .enqueue_build(
+                    "retry-project".into(),
+                    "cargo build".into(),
+                    0,
+                    2,
+                    Some("retrying".into()),
+                )
+                .is_none(),
+            "legacy queue rows cannot authorize a retry"
+        );
+        let (queued, _) = enqueue_retry_attempt(&history).unwrap();
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.with_extension("ownership.json")).unwrap())
+                .unwrap();
+        for scenario in [
+            "legacy",
+            "wrong-id",
+            "wrong-project",
+            "wrong-command",
+            "no-contract",
+            "missing-receipt",
+        ] {
+            let mut invalid = original.clone();
+            match scenario {
+                "legacy" => {
+                    invalid["queued"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("previous_attempt_id");
+                }
+                "wrong-id" => {
+                    invalid["queued"][0]["previous_attempt_id"] = serde_json::json!(previous.id + 1)
+                }
+                "wrong-project" => {
+                    invalid["queued"][0]["project_id"] = serde_json::json!("different")
+                }
+                "wrong-command" => {
+                    invalid["queued"][0]["command"] = serde_json::json!("cargo test")
+                }
+                "no-contract" => {
+                    invalid["queued"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("selection_contract");
+                }
+                "missing-receipt" => invalid["completed"] = serde_json::json!([]),
+                _ => unreachable!(),
+            }
+            let invalid_path = root.path().join(format!("{scenario}.jsonl"));
+            std::fs::write(
+                invalid_path.with_extension("ownership.json"),
+                serde_json::to_vec(&invalid).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                BuildHistory::load_from_file(&invalid_path, 10).is_err(),
+                "{scenario}"
+            );
+        }
+        assert!(matches!(
+            history.cancel_wrapper("retrying").unwrap(),
+            WrapperCancellation::BeforeStart
+        ));
+        assert!(history.queued_build(queued.id).is_none());
+        assert!(history.terminal_build(previous.id, "retrying").is_some());
+        let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert!(restored.wrapper_cancelled("retrying"));
+        assert!(restored.queued_build(queued.id).is_none());
+        assert!(enqueue_retry_attempt(&restored).is_none());
+        assert!(
+            restored
+                .complete_durable(
+                    previous.id,
+                    "worker",
+                    Some("retrying"),
+                    disk_budget_completion(0),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(restored.wrapper_cancelled("retrying"));
     }
 
     #[tokio::test]
@@ -5666,6 +9810,9 @@ mod tests {
                         exit_code: 0,
                         duration_ms: None,
                         bytes_transferred: None,
+                        disk_peak_output_bytes: None,
+                        disk_peak_growth_bytes: None,
+                        disk_observation: None,
                         timing: None,
                         cancellation: None,
                     }
@@ -6582,6 +10729,9 @@ mod tests {
                     exit_code: 0,
                     duration_ms: None,
                     bytes_transferred: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                     timing: None,
                     cancellation: None,
                 },

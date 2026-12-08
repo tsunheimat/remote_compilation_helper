@@ -196,6 +196,8 @@ impl RtkOutput {
         if self.collected {
             let mut stat = result_stat(&self.local, Path::new("."))?;
             stat.path = self.local.display().to_string();
+            stat.remote_source = self.remote.display().to_string();
+            stat.local_destination = self.local.display().to_string();
             stat.status = "retrieved".into();
             eprintln!("[RCH] full RTK output: {}", self.local.display());
             return Ok(stat);
@@ -337,6 +339,8 @@ impl RtkOutput {
         eprintln!("[RCH] full RTK output: {}", self.local.display());
         Ok(ExecResultDirStat {
             path: self.local.display().to_string(),
+            remote_source: self.remote.display().to_string(),
+            local_destination: self.local.display().to_string(),
             status: "retrieved".into(),
             files: entries.len() as u64,
             bytes: total,
@@ -837,6 +841,8 @@ pub(super) fn result_stat(
     let (files, bytes) = count(directory)?;
     Ok(super::super::remote_result::ExecResultDirStat {
         path: declared.display().to_string(),
+        remote_source: root.join(declared).display().to_string(),
+        local_destination: root.join(declared).display().to_string(),
         files,
         bytes,
         status: "ok".into(),
@@ -1056,7 +1062,10 @@ pub(super) async fn execute_shared_invocation(
     let mut delivery_error = None;
     for declared in result_dirs {
         match result_stat(&cwd, declared) {
-            Ok(stat) => stats.push(stat),
+            Ok(mut stat) => {
+                stat.remote_source = remote_cwd.join(declared).display().to_string();
+                stats.push(stat);
+            }
             Err(error) => {
                 delivery_error.get_or_insert(error);
             }
@@ -1107,7 +1116,10 @@ pub(super) async fn execute_shared_invocation(
         },
         result_dirs: stats,
         disk_roots: vec![remote],
+        disk_peak_output_bytes: None,
+        disk_observation: None,
         cargo_stdout: None,
+        source_sync: None,
     })
 }
 
@@ -1506,6 +1518,11 @@ mod tests {
         std::fs::write(root.join("results/output"), b"\0\xffbytes").unwrap();
         let stat = result_stat(&root, Path::new("results")).unwrap();
         assert_eq!((stat.files, stat.bytes), (1, 7));
+        assert_eq!(
+            stat.local_destination,
+            root.join("results").display().to_string()
+        );
+        assert_eq!(stat.remote_source, stat.local_destination);
         assert_eq!(
             std::fs::read(root.join("results/output")).unwrap(),
             b"\0\xffbytes"

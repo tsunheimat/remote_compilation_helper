@@ -15,6 +15,932 @@ not a certificate. The receipt explicitly records `transport_authenticated:false
 and `publication_authorized:false`. Failed TLS configurations must not be cleared
 or downgraded to make a fleet connection use this operator lane.
 
+## Run the live Cargo dependency worker
+
+The normal Cargo wrapper can send an eligible dependency compilation directly
+to an authenticated worker, publish its verified result, and install that
+current result after the wrapper acknowledges the exact output manifest. Build
+matching binaries from this checkout:
+
+```sh
+cargo build -p rabsd -p rabs-wkr -p rabs-wrap
+```
+
+Provision a mutual-TLS CA, a coordinator certificate valid for the worker's
+configured server name, and a worker client certificate. Obtain the worker's
+SPKI SHA-256 from that trusted certificate:
+
+```sh
+openssl x509 -in /credentials/worker.pem -pubkey -noout |
+  openssl pkey -pubin -outform DER |
+  openssl dgst -sha256
+```
+
+Start the normal daemon with the following environment. Replace the private
+listen address, credential paths and pin with your deployment values; the pin
+is exactly 64 lowercase hexadecimal characters, without the OpenSSL label.
+Use this socket and state directory for the Cargo launcher too.
+
+```sh
+install -d -m 700 "$HOME/.cache/rabs-leaf"
+RABS_STATE_DIR="$HOME/.cache/rabs-leaf" \
+RABS_SOCKET_PATH="$HOME/.cache/rabs-leaf/rabs.sock" \
+RABS_LIVE_DEPENDENCY=1 \
+RABS_COORD_TLS_CA=/credentials/ca.pem \
+RABS_COORD_TLS_CERT=/credentials/coordinator.pem \
+RABS_COORD_TLS_KEY=/credentials/coordinator.key \
+RABS_DEPENDENCY_WORKER_LISTEN=192.0.2.10:7092 \
+RABS_DEPENDENCY_WORKER_ID=leaf-worker \
+RABS_DEPENDENCY_WORKER_SPKI_SHA256=REPLACE_WITH_WORKER_SPKI_SHA256 \
+  ./target/debug/rabsd
+```
+
+On the worker host, run the matching worker continuously. The address must
+reach the coordinator's configured listener, and the TLS server name must
+match its certificate:
+
+```sh
+RABS_WORKER_TLS_CA=/credentials/ca.pem \
+RABS_WORKER_TLS_CERT=/credentials/worker.pem \
+RABS_WORKER_TLS_KEY=/credentials/worker.key \
+RABS_WORKER_TLS_SERVER_NAME=coordinator.example.internal \
+RABS_WORKER_STATE_DIR="$HOME/.cache/rabs-leaf-worker" \
+  ./target/debug/rabs-wkr \
+    --coordinator coordinator.example.internal:7092 --worker-id leaf-worker
+```
+
+The daemon binds this listener when it starts the configured dependency-worker
+pool. It retains one authenticated standby connection for that worker between
+requests, with a bounded heartbeat exchange and fresh admission for each job.
+Keep the worker's reconnect loop running without `--once`; after completing
+one operation it reconnects and can wait for the next assignment. Preserve its
+durable state across reconnects and restarts. Listener startup errors refuse the
+configured pool, and shutdown joins its listener owners before releasing state.
+
+### Authenticated standby negotiation
+
+The worker advertises `worker-standby-v2` in its authenticated hello. A
+coordinator that supports standby can keep this same TLS connection available
+by selecting that version with `standby-ready`, then sending a numbered
+`standby-ping` every 15 seconds. The worker replies with the matching
+`standby-pong`. The sequence starts at one and increases by exactly one;
+replayed, skipped, unknown-version or authority-bearing standby records close
+the connection. Plaintext fixture connections cannot enter standby.
+
+The hello and each pong include `load_x100`, the measured one-minute host load
+multiplied by 100, or `null` when the platform cannot observe it. The coordinator
+compares fresh load per advertised CPU when placing dependency compilations.
+Receipt age is measured only on the coordinator, with a 30-second lifetime;
+unknown or expired load preserves ordinary round-robin placement. These hints
+remain bound to the authenticated connection and do not change execution
+capacity, capabilities or lease authority.
+
+Standby does not admit a session, allocate a request, start an execution lease,
+change the request journal or authorize retained-result access. When work is
+assigned, the normal `session-challenge` and authenticated admission establish
+those permissions. The worker retains its existing frame reader across this
+transition, including any already received bytes. Coordinators can also send
+the session challenge directly without selecting standby.
+
+The initial hello exchange and subsequent request admission each have a
+10-second deadline. During standby the worker requires a complete coordinator
+record within 45 seconds and must write and flush each pong within 10 seconds;
+partial records cannot extend those deadlines. Shutdown interrupts these waits.
+At least 60 seconds of confirmed heartbeat progress resets outage backoff to
+its initial nonzero jitter. Only a newly completed durable result delivery
+permits the existing immediate reconnect behavior.
+
+For a systemd worker, the fleet deployment script can install those same
+identity and journal settings alongside the worker's TLS credentials:
+
+```sh
+RABS_WORKER_TLS_CA=/local/credentials/ca.pem \
+RABS_WORKER_TLS_CERT=/local/credentials/worker.pem \
+RABS_WORKER_TLS_KEY=/local/credentials/worker.key \
+RABS_WORKER_TLS_SERVER_NAME=coordinator.example.internal \
+RABS_WORKER_ID=leaf-worker \
+RABS_WORKER_STATE_DIR=/var/lib/rabs/leaf-worker \
+  ./scripts/rabs_fleet_deploy.sh worker-ssh-alias \
+    coordinator.example.internal:7092 ./target/daemon-release/rabs-wkr
+```
+
+The three PEM paths are **local**; the state directory is on the **remote**
+worker. The worker ID must match `RABS_DEPENDENCY_WORKER_ID` above. After
+activation, the script prints the public certificate SPKI SHA-256 to use for
+`RABS_DEPENDENCY_WORKER_SPKI_SHA256`. Successful service startup does not prove
+that the coordinator has accepted a worker session.
+
+Deployment requires the complete canonical namespace by default. For an
+archive worker on a Linux host that cannot mount private procfs, set
+`RABS_DEPLOY_CAPABILITY=dependency-rlib` on the deployment command above.
+The selector accepts only `canonical` or `dependency-rlib`; an empty or unknown
+value refuses locally before contacting SSH. The archive probe measures the
+same user, PID, IPC, UTS and network isolation as native archive execution,
+with a cleared environment, private `/tmp` and `/__rabs/tmp`, and only the
+nonsymlink Linux null character device (major 1, minor 3). It checks the device
+before and after the no-op and never mounts procfs or a general device tree.
+Trusted read-only host runtime files allow the probe's `/usr/bin/true` to run;
+real dependency compilation still requires the separately retained keyed
+runtime and complete captured inputs.
+
+A successful archive probe reports `dependency-rlib-ok`. It does not claim
+canonical or metadata execution support. Probe failures refuse before any
+credential, binary, service or journal changes. The selector applies only to
+that deployment and is not saved in the managed service: an upgrade without
+it requires canonical capability again. The installed worker independently
+measures and advertises its execution modes, and the coordinator still must
+negotiate the requested mode before admitting a compiler invocation.
+
+`RABS_WORKER_ID` and `RABS_WORKER_STATE_DIR` are optional. On a fresh install,
+omitting them preserves the worker's short-hostname identity and default
+durable state layout. During an upgrade, omitted values are copied from the
+active managed service while holding the deployment lock. Supplied values
+replace only their respective settings. IDs use 1–128 ASCII letters, digits,
+dots, underscores or hyphens and start with a letter or digit. The state path
+must be absolute, printable ASCII and at most 4096 characters; spaces and
+shell punctuation are transferred literally. Keep an existing worker's state
+path and identity stable. Changing its journal directory to retry a build
+abandons the history that prevents a completed or uncertain request from
+executing twice. Missing prior settings refuse an upgrade before replacing
+the binary or restarting the service.
+
+For canonical whole-Cargo jobs, managed deployments also accept
+`RABS_WORKER_TARGET_CACHE_BYTES` (0–8589934592) and
+`RABS_WORKER_TARGET_CACHE_EPOCH`. A positive byte limit enables private target
+reuse. A nonempty epoch additionally retains completed seeds across worker
+restarts on an unchanged host runtime. The epoch is an operator-managed label:
+stop the worker and change the label before updating host tools, libraries or
+other runtime inputs. An omitted setting preserves its active managed value
+during upgrades; explicit `0` bytes disables reuse, and an explicitly empty
+epoch selects process-only retention. See [Cargo target state](rabs-target-state.md)
+for limits, ownership, and the runtime stability requirement.
+
+In another coordinator-side terminal, run ordinary Cargo through the live
+wrapper. Repeat the same worker selection here so launcher readiness verifies
+that the attached daemon has the requested remote capability:
+
+```sh
+RABS_STATE_DIR="$HOME/.cache/rabs-leaf" \
+RABS_SOCKET_PATH="$HOME/.cache/rabs-leaf/rabs.sock" \
+RABS_LIVE_DEPENDENCY=1 \
+RABS_DEPENDENCY_WORKER_LISTEN=192.0.2.10:7092 \
+RABS_DEPENDENCY_WORKER_ID=leaf-worker \
+RABS_DEPENDENCY_WORKER_SPKI_SHA256=REPLACE_WITH_WORKER_SPKI_SHA256 \
+CARGO_RABS_DAEMON="$PWD/target/debug/rabsd" \
+CARGO_RABS_WRAP="$PWD/target/debug/rabs-wrap" \
+  ./scripts/cargo-rabs --rabs-no-start --rabs-require-daemon \
+    check --locked --manifest-path /absolute/project/Cargo.toml
+```
+
+The first eligible request starts a complete toolchain capture in the
+background. A waiting wrapper receives `remote-toolchain-pending` and retries
+the same invocation within its existing preparation deadline; it can then
+execute remotely on that first build. Preparation grants no execution or
+installation authority. Callers that disable waiting, exhaust their wait
+budget or encounter a capture failure retain the existing local path before
+remote acceptance. Later requests use the retained compiler and sysroot only
+while their complete source witness still matches. Worker execution also
+requires the measured kernel, CPU, external loader libraries, loader cache,
+loader symlink topology and filesystem profile to match the coordinator.
+Both hosts need the supported Linux isolation environment; the worker needs
+working bubblewrap and user namespaces.
+
+The worker captures the selected external ELF libraries into an independently
+owned runtime snapshot before launching a dependency compiler. The namespace
+mounts a sparse read-only `/usr`, the captured `/etc/ld.so.cache` when present,
+and the exact observed loader aliases. Other host `/usr` contents and
+`/etc/alternatives` are absent. Snapshot ownership lasts through process-group
+cleanup and diagnostic drains, and the retained bytes are verified before
+execution and after cleanup. Writable output and HOME mounts cannot alias
+the runtime backing. The complete loader-cache bytes participate in the v2
+runtime identity, so even an unrelated host package change can conservatively
+require matching worker images or a new runtime observation.
+
+This narrows the metadata dependency execution environment; it does not admit
+arbitrary workspace code generation or build-script replay. Private proc and
+device views still exist, and arbitrary later dynamic loading, locale/NSS
+data, time and randomness are not a complete discovered input closure.
+
+The remote classes accept metadata-only dependency actions
+(`--emit=dep-info,metadata`) and pure Rust `lib`/`rlib` archive actions
+(`--emit=dep-info,link` with optional `metadata`), including explicit `--extern name=/path/lib*.rmeta`
+and `--extern name=/path/lib*.rlib` inputs. The key covers each direct extern
+and the complete candidate inventories of every dependency search directory,
+including metadata or archives rustc can discover through transitive
+dependencies. Changing any candidate's bytes or the directory membership
+invalidates that identity. The daemon captures and verifies those exact bytes
+after the wrapper accepts private execution, then retains them throughout
+transfer without reopening mutable target paths.
+
+A populated dependency search directory may be disjoint from the action's
+output directory or may be that same directory. In the shared case, the worker
+places each retained dependency file above its private writable output mount
+as a separate read-only bind. Bare toolchain externs, proc macros and
+executable/shared-library linker output remain local. Ordinary dependency
+execution also refuses native library inputs; the canonical Cargo archive
+extension below admits a bounded generated-static-library case. Build scripts
+themselves continue to run locally.
+These limits apply to each compiler action; they do not prevent Cargo from
+continuing with other units.
+
+Both dependency classes may consume a previously completed Cargo build
+script's generated `OUT_DIR` tree. Admission binds the exact captured Cargo
+build-script output record, the original `OUT_DIR` path and every generated
+file, including an explicitly captured empty tree. The transfer also retains
+every generated directory, including empty subdirectories.
+Generated file contents, directory membership and empty-directory topology
+select a different key. The
+captured `rustc-env` directives must agree with the compiler environment. Every
+source or generated path reported by dep-info must belong to the captured
+input closure. This does not cache or replay
+the build script's execution.
+
+**Generated native static archives in canonical Cargo builds.** A canonical
+remote external-dependency `lib`/`rlib` compilation may use `-L native=PATH` when every native search
+directory is the current package's captured `OUT_DIR` or one of its declared
+subdirectories. Explicit library arguments must have exactly `-l static=NAME`
+form, and a matching `libNAME.a` must appear in the captured generated files
+under one of those search directories. Source `#[link]` attributes may use the
+same closed search view. The complete generated tree, native search order,
+library arguments and Cargo build-script record all participate in the key;
+native actions also have a distinct isolation policy. Pure Rust action keys
+retain their existing policy.
+
+The worker independently validates the native argument shape and directory
+topology before execution. Rustc bundles the retained native objects into its
+returned rlib inside the existing closed archive namespace, with no external
+linker, general host filesystem, procfs or entropy devices. Thin-archive members
+must also resolve within retained inputs; a reference to an unmounted host
+object fails the private compile. The existing verified-drain fallback handles
+that failure before output installation. This uses the existing canonical v4
+context and generated-tree transfer; older workers that reject native arguments
+continue through that same fallback boundary.
+
+This extension is automatic for eligible canonical dependency workers during
+`cargo rabs --rabs-canonical-local PROFILE.json -- build ...`. It does not add
+local native-result capture. Metadata-only checks, system or dynamic library
+searches, library modifiers/renaming, and native search paths belonging to a
+different package's `OUT_DIR` continue locally. In particular, a native search
+path propagated through a larger dependency graph is not implicitly included
+in the current package's captured generated tree. Fresh workspace library
+execution can bundle archives from its own captured `OUT_DIR` under the
+separately negotiated `canonical-workspace-exec-v3` contract. It validates the
+same complete generated-file and directory evidence, retains exact arguments,
+and grants no action-cache publication or replay authority. A workspace unit
+consuming a native path from another package's generated tree remains local.
+
+The worker keeps the original source, generated-input, output and toolchain
+path spellings and full compiler environment inside private mounts. The
+`dependency-exec-v8` context binds an explicit list of populated dependency
+roots to their first-use directory indices. A single sealed source transfer contains
+`package/<source-path>`, optional `generated/<generated-path>` and
+`dependencies/NNNN/<artifact-basename>`; only the declared package, generated
+and retained candidate files may appear. The worker verifies that inventory
+and mounts the generated tree and each disjoint populated dependency root
+read-only. The context carries every generated subdirectory, including empty
+ones, separately from the file-byte manifest. The worker reconstructs the exact
+tree in an exclusive backing without modifying the sealed transfer bundle or
+sharing file inodes with it. This preserves compiler path traversal such as
+`empty/../value.rs`; removing or replacing an empty directory also invalidates
+the retained input guard. A truly empty generated root has the same explicit
+ownership. The generated root must match the original `OUT_DIR` environment
+value and cannot overlap source, output, dependency or toolchain roots.
+Generated input files never become returned compiler artifacts.
+For a shared input/output root, it rechecks the sealed input bytes and creates
+exclusive, empty mountpoint files in its owned output backing. A dependency
+name that collides with a declared output is refused before execution. The
+worker retains descriptors for both the inputs and their mountpoint files,
+verifies their ownership and identity before launch and after output capture,
+and excludes only those verified mountpoint files from the returned artifacts.
+Replacing or modifying them prevents successful capture. Empty dependency
+roots and loader parents receive private empty backings with only declared
+child mountpoints. The original target tree is never mounted.
+
+Cargo's `target/debug/deps` and `target/debug` loader search paths still require
+fresh bounded checks excluding loadable files, symlinks and hardware-capability
+subdirectories. A loader directory cannot be the generated root or lie inside
+it. Unsupported loader paths or changing source, generated input, build-script
+record, artifact, toolchain or runtime observations refuse remote admission
+or installation.
+The context also requires an explicit `execution_mode`: `metadata` retains the
+existing proc/device view, while `rlib` and `closed-metadata` remove procfs and
+general devices and expose only `/dev/null`. For archives, this closes assembler
+file reads that rustc dep-info does not record, including `.incbin`. Source,
+generated, dependency, toolchain
+and selected runtime files remain captured and read-only; output and temporary
+trees remain private. Archive keys bind exact original paths and environment
+instead of inheriting metadata-only layout projections. Native inputs,
+proc macros and unmodeled codegen outputs cannot enter this archive class.
+This profile does not establish arbitrary workspace or plugin hermeticity.
+
+The `closed-metadata` mode requires the separately negotiated
+`canonical-workspace-closed-metadata-v1` context. It accepts metadata and dep-info
+output only, with the complete captured workspace and every directory listing
+retained in the closed filesystem. Both peers require this exact context/mode
+pair; neither an older workspace context nor an archive request can select it.
+The worker independently verifies the actual compiler output mode before launch.
+This capability supplies strict metadata execution; cache publication and reuse
+still require the coordinator's separate action policy and verification gates.
+
+Workers measure these profiles separately. Their hello advertises
+`dependency_execution_modes` containing only the individually supported
+`metadata`, `rlib` and `closed-metadata` modes; the authenticated session grant
+selects the exact `dependency_execution_mode` in the request. Missing, unknown or mismatched
+modes refuse before admission, input upload or execution. Each strict-mode probe
+uses the same namespace setup as its execution, including user, PID, IPC,
+UTS and network isolation, private temporary filesystems and `/dev/null`.
+The null device must be the Linux character device 1:3; a symlink, regular
+file or different device refuses both probing and namespace construction.
+A host that cannot mount procfs can still execute either independently measured
+strict profile. Ordinary metadata and whole-Cargo execution retain their full
+canonical isolation checks.
+Sealed-result recovery requires the original request fingerprint and retained
+bytes, without requiring the restarted host to support new execution.
+
+The launcher requires a daemon advertising `dependency-exec-v8`; old execution
+contexts cannot admit new work. Already sealed results from older contexts can
+still resume against their exact saved request fingerprint.
+
+A successful remote primary producer does not run a duplicate local compile.
+Publication and installation still check the exact request, outputs, current
+authority, release policy and negative verification/class holds. Subsequent
+cache replays retain the existing qualification and periodic sampling rules.
+Transport uncertainty cannot authorize a concurrent local retry.
+
+### Run independent dependency compilations on a worker pool
+
+Set `RABS_DEPENDENCY_WORKERS_JSON` to configure 1–32 individually pinned workers.
+Each entry has exactly `listen`, `worker_id` and `worker_spki_sha256` fields.
+Every listener, worker ID and certificate pin must be unique. The launcher
+accepts literal coordinator-side IPv4 or unscoped bracketed IPv6 addresses with
+fixed nonzero ports; each worker connects to its assigned coordinator port. The
+JSON is limited to 128 KiB. Worker IDs are nonempty UTF-8 strings of at most 1024 bytes
+without control characters; the fleet installer has the narrower ID rules
+documented above. Pins retain the 64 lowercase hexadecimal, nonzero format.
+Unknown or duplicate JSON fields, duplicate identities, and mixtures of pool
+and singleton settings are refused, including empty singleton variables.
+
+On the coordinator, prepare a separate state directory and export the pool
+selection. The two pins below are **examples**: replace them with the SPKI
+SHA-256 values obtained from each worker's trusted certificate using the
+OpenSSL command above. Replace the example listen address with the coordinator's
+actual private address.
+
+```sh
+unset RABS_DEPENDENCY_WORKER_LISTEN RABS_DEPENDENCY_WORKER_ID RABS_DEPENDENCY_WORKER_SPKI_SHA256
+install -d -m 700 "$HOME/.cache/rabs-pool"
+export RABS_STATE_DIR="$HOME/.cache/rabs-pool"
+export RABS_SOCKET_PATH="$HOME/.cache/rabs-pool/rabs.sock"
+export RABS_DEPENDENCY_WORKERS_JSON='[
+  {"listen":"192.0.2.10:7092","worker_id":"leaf-a","worker_spki_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  {"listen":"192.0.2.10:7093","worker_id":"leaf-b","worker_spki_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+]'
+```
+
+Run the matching worker on each worker host with its own certificate and durable
+journal directory. For `leaf-a`, use:
+
+```sh
+RABS_WORKER_TLS_CA=/credentials/ca.pem \
+RABS_WORKER_TLS_CERT=/credentials/leaf-a.pem \
+RABS_WORKER_TLS_KEY=/credentials/leaf-a.key \
+RABS_WORKER_TLS_SERVER_NAME=coordinator.example.internal \
+RABS_WORKER_STATE_DIR="$HOME/.cache/rabs-leaf-a" \
+RABS_WORKER_TOOLCHAIN_CACHE_BYTES=8589934592 \
+  ./target/debug/rabs-wkr \
+    --coordinator coordinator.example.internal:7092 --worker-id leaf-a
+```
+
+For `leaf-b`, use its certificate, key and journal directory and connect to the
+second port:
+
+```sh
+RABS_WORKER_TLS_CA=/credentials/ca.pem \
+RABS_WORKER_TLS_CERT=/credentials/leaf-b.pem \
+RABS_WORKER_TLS_KEY=/credentials/leaf-b.key \
+RABS_WORKER_TLS_SERVER_NAME=coordinator.example.internal \
+RABS_WORKER_STATE_DIR="$HOME/.cache/rabs-leaf-b" \
+RABS_WORKER_TOOLCHAIN_CACHE_BYTES=8589934592 \
+  ./target/debug/rabs-wkr \
+    --coordinator coordinator.example.internal:7093 --worker-id leaf-b
+```
+
+Each example allows up to 8 GiB of verified toolchain retention per worker,
+separate from source staging and private execution copies. Select a byte budget
+that fits the host's disk capacity. The first execution captures the toolchain;
+later jobs in the same worker process can reuse its verified bytes and avoid
+retransmission. Absence or zero disables this retention. See the
+[toolchain transfer and cache guide](#send-the-selected-toolchain-with-a-prepared-build)
+for size limits, cache validation and worker-restart behavior.
+
+Keep both worker reconnect loops running. In the coordinator shell with the
+exported pool configuration, start an ordinary Cargo check:
+
+```sh
+RABS_COORD_TLS_CA=/credentials/ca.pem \
+RABS_COORD_TLS_CERT=/credentials/coordinator.pem \
+RABS_COORD_TLS_KEY=/credentials/coordinator.key \
+CARGO_RABS_DAEMON="$PWD/target/debug/rabsd" \
+CARGO_RABS_WRAP="$PWD/target/debug/rabs-wrap" \
+  ./scripts/cargo-rabs --rabs-require-daemon \
+    check --locked --manifest-path /absolute/project/Cargo.toml
+```
+
+This starts a live daemon if needed. Subsequent invocations retain the exported
+pool selection so the launcher checks the attached daemon's exact normalized
+configuration, including worker order, remote protocol 1 and
+`dependency-exec-v8`. The advertised `remote_dependency` object contains these
+protocol fields and a `workers` array in configured order. A singleton daemon
+does not satisfy a pool request, even when the pool contains that one worker.
+An existing daemon is never reconfigured or restarted to fit a new request;
+use a separate socket and state directory when changing the selection.
+
+Use `build --locked` in the same launcher command to accelerate eligible
+dependency archives during an ordinary Cargo build. Cargo continues to run
+the final executable link and unsupported compiler actions locally.
+
+Independent eligible metadata or archive actions can execute concurrently, with at most
+one admitted action per worker. Selection rotates across available slots, and
+each reservation remains held through execution, result capture and publication.
+Two requests for the same action cannot consume separate workers while the
+first dispatch is pending. When every slot is busy, the existing bounded
+wrapper wait and local path before remote acceptance still apply. A transport
+failure or uncertain result after dispatch never causes an automatic retry on
+another worker. Durable recovery remains bound to the selected worker's identity.
+
+The pool retains all source, toolchain, isolation and output checks described
+above. It expands concurrency for the supported metadata and closed archive classes;
+other codegen actions, native linking, proc macros and build-script
+execution retain their existing local path. `--rabs-require-daemon` guarantees
+matching daemon setup, not remote execution of every Cargo action. The original
+three-variable singleton configuration and its status fields remain supported.
+
+### Continue a completed dependency result after a disconnect
+
+The live dependency lane can reconnect once to the same worker when the result
+download is interrupted after it has observed an authenticated, successfully
+drained compilation, durable result retention and the complete declared output
+manifest. This also applies to an eligible fresh workspace execution. The
+original action owner and worker reservation stay held, and the reconnect sends
+only `result-resume` for the same request ID. It uploads no inputs, allocates no
+new execution attempt and never dispatches a second compiler.
+
+The new authenticated connection must identify the same pinned worker, boot
+generation and process incarnation, with the original request still at its
+durable high-water mark. The receiver compares the retained result digest,
+complete diagnostics, artifact names, modes and byte identities before any
+range request or release acknowledgment. It reconstructs and hashes the full result
+into a separate private directory, copying already received diagnostic and
+artifact prefixes from the original private delivery and requesting only their
+missing tails. Complete local files avoid a network read after their full hash
+passes. Every copied prefix and downloaded tail participates in the same final
+file digest; corrupt local bytes refuse the continuation without acknowledging
+the worker or dispatching execution. Local copies check cancellation and the
+original deadline between bounded 64 KiB operations. The original transfer
+deadline also bounds reconnection, authentication, download and acknowledgment;
+reconnecting does not extend it. A successful recovery reports
+`rabsd-remote-dependency-result-continued` with the action, worker and request ID.
+
+Cancellation, a changed input generation, a restarted worker, protocol or
+integrity failures, and a disconnect before the sealed result was observed do
+not enter this path. If continuation fails, both private recovery directories
+remain available to the existing operator recovery commands. The old partial
+directory retires only after every resumed byte and its original live binding
+have been verified. A lost final acknowledgment still returns verified local
+bytes and preserves the completed delivery for acknowledgment-only recovery.
+
+The continuation evidence exists only in the still-running live owner. Saved
+JSON or a generic operator resume cannot recreate it or acquire publication
+rights. Recovered outputs pass through the same original input checks, result
+capture and publication rules as an uninterrupted delivery. Workspace results
+retain their existing request-owned scope and do not become action-cache hits.
+
+### Prefetch metadata while the worker compiles
+
+Matching Linux workers and coordinators automatically negotiate
+`rmeta-prefetch-v1` for a new execution with one exact declared `.rmeta` file.
+After observing rustc's complete artifact notification, the existing process
+owner can capture that file and send its bytes while the compiler continues
+producing the remaining outputs. Capture uses the original private output
+directory and accepts only a stable, nonempty, nonexecutable regular file with
+one link. The candidate is limited to 8 MiB and transferred in 64 KiB chunks.
+Observing these notifications does not consume the normal diagnostic stream.
+
+The coordinator keeps the prefetched bytes private until the ordinary terminal
+result and complete manifest have passed validation. Reuse requires the exact
+final filename, length, digest and executable mode. The normal downloader still
+creates a fresh file, rehashes its contents, applies permissions, syncs it and
+completes the existing receipts and acknowledgments. A complete matching
+candidate avoids the final metadata range requests. A missed notification,
+incomplete transfer or changed final file uses ordinary artifact delivery.
+Malformed or unnegotiated wire frames refuse the delivery.
+
+Completion and readable cancellation or lease controls take priority over each
+optional chunk. A stalled hint write has a two-second deadline and enters the
+same joined process cleanup as other transport failures. Sealed-result resume
+does not negotiate this live optimization. Prefetch does not notify Cargo before
+producer completion, grant cache publication or authorize provisional consumers.
+
+### Reuse retained compiler runtimes
+
+A Linux worker retains up to four independently captured ELF runtime images
+within its process. The key binds the complete verified toolchain identity,
+compiler, ordered loader paths, requested runtime cohort and current output
+filesystem profile. Concurrent requests for the same image share preparation;
+an idle image can be evicted, while an active lease prevents deletion. If every
+retained image is busy, the execution receives an ordinary private capture.
+Each capture retains the existing bounds of 256 MiB of external libraries and
+4 MiB of loader-cache data.
+
+Warm acquisition avoids copying the runtime again. It still checks all retained
+bytes against the current attempt's filesystem, and the worker independently
+remeasures the host runtime before execution and after process cleanup and
+diagnostic drains. The original attempt's temporary output directory is not
+needed for reuse. Leases keep storage alive across reconnect and pool shutdown.
+Failed cleanup preserves uncertain storage and prevents further allocation;
+existing healthy leases can finish. Images are not adopted across restarts.
+The `worker-runtime-acquired` event reports `captured`, `reused` or `private`.
+This reuse does not expand the eligible compiler action classes.
+
+### Reuse uploaded sources and dependency archives
+
+Workers retain digest-verified source bytes across sessions and restarts.
+Objects live in `source-files-v1` below the worker's private journal directory.
+The default retained-input allowance is 512 MiB. Source files, generated inputs
+and Rust dependency archives share its byte cache. Every completed-file hit is
+fully hashed into a private snapshot before populating a fresh execution
+receiver; the final source seal remains required even when nothing needs
+uploading.
+
+Interrupted source and dependency-file uploads can also retain contiguous
+prefixes within the same cache budget. A new coordinator requests
+`source-file-prefix-v1` in `source-begin`; a supporting worker echoes that version
+and offers bounded `{path, offset, sha256}` rows alongside `missing_files`.
+An older worker omits the echo, and the coordinator sends the ordinary complete
+files. Disabling source-cache storage or opting out of cached files prevents
+retaining and reusing these prefixes.
+
+The worker copies offered prefixes into one frozen private snapshot. The
+coordinator hashes the corresponding bytes in its own retained input before
+choosing an offset. Matching bytes let the first ordinary `source-chunk` start
+at that exact offset, even if it is not a chunk boundary; a disagreement selects
+zero and uploads the complete file. The first chunk carries the selected offset
+and hash. The worker imports only the matching owned snapshot, once, and then
+accepts the tail through the existing receiver. There is no additional round
+trip per file, and the bounded four-chunk pipeline remains unchanged.
+
+Prefix offers are limited to missing, nonempty files and at most 256 KiB of
+hint metadata. Hints that do not fit are omitted. Empty files require no chunks,
+and complete cached files retain their ordinary reuse path. A prefix digest
+does not authenticate the absent tail: the complete file digest and final
+source-manifest seal remain mandatory before execution.
+
+Accepted chunks can grow the optional cached prefix before acknowledgment.
+Capacity pressure stops growth while retaining the existing prefix. A failed
+or cancelled replacement preserves the previous cached generation until a
+fully copied replacement is ready; a later writer discards only interrupted
+staging. Each new upload measures the actual retained length and bytes again,
+so it does not trust a saved cursor after a crash. Cache corruption, a busy
+writer or unavailable storage can reduce reuse without changing the selected
+execution inputs or allowing an incomplete source tree to run.
+
+Workers also retain complete, read-only execution projections of package,
+workspace, generated and native trees within one process. Their keys bind the
+selected filenames, SHA-256 digests, lengths, executable modes and complete
+directory topology, including empty directories. Unrelated dependency artifacts
+in the surrounding transfer do not split an unchanged package projection. Cold
+preparation verifies an independent copy; warm acquisition checks the original
+filesystem generation and membership witnesses without rereading file contents.
+Execution leases keep those trees alive through process drain and output checks.
+Cargo home, output trees and dependency mountpoint placeholders remain private.
+
+For a directly launched worker, `--source-cache-bytes N` overrides
+`RABS_WORKER_SOURCE_CACHE_BYTES`. Both accept 0–8589934592 bytes; `0` disables
+input reuse. At capacities of at least 4 MiB, one quarter is reserved for
+execution projections and three quarters for byte objects. Smaller caches use
+only the byte cache. The projection pool additionally permits at most 64 images
+and 16,384 filesystem members. Pending captures, active leases and retired
+generations remain charged until their owned storage is reclaimed. For example:
+
+```sh
+rabs-wkr --coordinator 192.0.2.10:7092 --worker-id leaf-worker --source-cache-bytes 1073741824
+```
+
+`RABS_SOURCE_CACHE_DIR` optionally selects another existing absolute private
+directory instead of the journal directory. A retained process-shared writer
+lock makes the byte/projection partition exclusive across cache owners; other
+openers can read verified byte snapshots without growing the domain. If a
+previous process leaves projection storage behind, the domain stays read-only
+until that residue is resolved and its cache owners restart. Lowering the
+configured limit does not reclaim preserved orphaned storage. Uncertain
+ownership is never permission to delete it.
+
+Pool capacity pressure or a different source filesystem uses private execution
+projection preparation. Cache opt-out prevents acquisition. Every final writable
+namespace mount is checked against the cache domain, including legacy requests
+without an uploaded source owner. Corrupt generations require a fresh verified
+copy; another execution's live lease cannot be evicted. Upload operations retain
+their original deadline and cancellation owner, while execution preparation uses
+the current execution control.
+
+Retained capacity excludes request-private transfer staging and verification
+snapshots. Complete input objects must fit their byte-cache partition as well
+as the existing 512 MiB per-source limit. A file that exceeds the byte-cache
+partition can still retain a bounded prefix within the source limit. Prefix
+snapshot storage is bounded by the smaller of the source size
+and the byte-cache partition and uses one file descriptor for all offers. At
+most one optional prefix writer and one bounded incoming replacement exist per
+cache writer. Allow temporary disk space for those snapshots and replacements.
+Projection reuse removes repeated execution
+tree copies and byte hashing; transport snapshot/import and the final receiver
+seal still run. Compilation, result publication and Cargo target-state policies
+retain their existing checks. This is input materialization reuse and grants no
+additional action-cache eligibility.
+
+### Require Landlock for canonical worker commands
+
+Set `RABS_REQUIRE_LANDLOCK=1` in the **worker's** service environment to require
+the `landlock-fs-abi3-v1` filesystem profile for every new canonical command:
+
+```sh
+RABS_REQUIRE_LANDLOCK=1 rabs-wkr --coordinator coordinator.example.internal:9876
+```
+
+Keep the worker's existing TLS credentials, identity and durable state settings.
+This profile requires a Linux kernel supporting Landlock ABI 3 or newer, a
+compatible `/usr/bin/setpriv`, and the existing canonical bubblewrap namespace.
+The capability probe also requires `/usr/bin/cat`, `/usr/bin/truncate`, and
+`/usr/bin/mv` with `--no-copy` support for its positive and negative controls.
+Startup refuses when the measured profile is unavailable. Only an unset value
+or exactly `0` disables the requirement; other values are configuration errors.
+The setting does not change local `rabsd` canonical commands.
+
+The worker probes actual helper and kernel behavior; finding `landlock` in the
+LSM list is insufficient. Its hello reports measured `landlock` support,
+`landlock_profiles`, and the separate `landlock_required` policy. Execution
+rechecks availability, then installs the rules inside the namespace before the
+jobserver bridge opens its FIFO or enters the requested command. A failed
+required launch never retries without Landlock. These fields describe support
+and the required policy, not a successful-enforcement receipt for an attempt.
+
+This first profile supports canonical commands. Sparse dependency metadata,
+archive and closed-metadata sessions are not advertised or accepted by a
+required worker. Private Cargo target seeding and capture are also disabled,
+including when a target-cache byte budget is configured: existing seeds could
+contain build-script effects produced without this requirement. Verified
+immutable source and toolchain byte reuse remains available.
+
+Rules follow the declared read-only and writable namespace roots, with explicit
+runtime, private proc/device and temporary-directory access. This adds a
+filesystem access boundary; it does not close the host `/usr` runtime, authorize
+result caching, revoke inherited file-descriptor access, or hide every metadata
+operation such as `stat` and `readlink`. The existing namespace, process cleanup,
+resource and publication checks still apply.
+
+Qualify a deployment on its actual kernel and helper with the sandbox's
+`landlock` tests and the worker's
+`required_landlock_worker_preserves_jobserver_and_declared_writable_roots`
+test in `process_tree_linux`. The latter executes the production worker launcher
+and checks its jobserver descriptors and writable roots. An unsupported-host
+refusal or an explicitly skipped namespace test is not positive enforcement
+evidence. This profile does not implement the planned general input observer.
+
+### Enforce a task limit for each worker attempt
+
+Set `RABS_WORKER_PIDS_MAX=512` in the worker process or service environment to
+enforce a Linux cgroup v2 `pids.max` for each canonical execution attempt.
+The limit counts **tasks: processes and their threads**, including sandbox
+supervision. Choose room for the compiler's threads and subprocesses.
+The value must be a finite, positive decimal integer with no signs, spaces or
+leading zeros. Zero, `max`, malformed values and host-kernel limits that cannot
+be applied refuse execution. Leaving the variable unset preserves the existing
+behavior. It can be combined with `RABS_WORKER_MEMORY_MAX_BYTES` and
+`RABS_WORKER_CPU_WEIGHT`.
+
+The worker requires a writable delegation with the `pids` controller, verifies
+the exact limit by kernel read-back, and attaches its single-process trampoline
+before entering the sandbox or starting compiler descendants. The requested
+limit is mandatory; an unavailable controller cannot silently run the job
+without it.
+
+Task-limit accounting requires the complete cgroup v2 hierarchy to be visible.
+A namespace or restricted mount that hides real ancestors refuses this mode.
+The worker pins the attempt and visible ancestor identities, checks that their
+limits remain stable, and compares the attempt's and every finite ancestor's
+`pids.events` before and after execution. Missing, incomplete, regressed or
+changed evidence refuses reusable output. Any observed limit event is an
+environment failure, even when the compiler recovers and exits zero; it cannot
+publish a deterministic compiler failure, reusable artifacts or a target seed.
+A shared ancestor's counter can also advance because of another workload, so
+that ambiguous interval is refused conservatively.
+
+### Share a CPU budget between workers on the same host
+
+Separate worker processes can serve different coordinators or worker-pool slots
+while sharing one local execution budget. Configure every participating worker
+with the same private directory and fixed capacity:
+
+```sh
+install -d -m 700 "$HOME/.cache/rabs-host-budget"
+export RABS_WORKER_HOST_BUDGET_DIR="$HOME/.cache/rabs-host-budget"
+export RABS_WORKER_HOST_SLOTS=8
+```
+
+Start each worker with its own existing identity and state directory. The shared
+budget directory must be on a local filesystem with working OS file locks, have
+ordinary directory ancestors, and remain stable for the domain's lifetime.
+Both variables are required together. Capacity is an integer from 1 to 4096 and
+is persisted with the domain; another worker cannot reopen the same directory
+with a different capacity. Omitting both variables keeps the existing behavior.
+
+A request for `C` execution slots acquires all `C` shared credits immediately
+before spawning, after input and toolchain preparation. Cargo owns one implicit
+slot and its private FIFO receives only `C - 1` transferable tokens. Contention
+does not silently shrink the grant or change `NUM_JOBS`. Waiting remains bounded
+by the request deadline and observes cancellation. Transfers and source capture
+do not hold CPU credits. Live metadata-only rustc requests use a one-slot action
+grant and preserve their original keyed `NUM_JOBS` value.
+
+Canonical whole-Cargo requests can set `jobserver_grant` explicitly in their
+native request specification. For example, `"jobserver_grant": 2` under the
+eight-slot domain permits at most four such
+Cargo roots at once. A grant larger than the host capacity refuses. When omitted,
+the worker's existing machine-sized default still applies, so choose an explicit
+grant when the shared budget is smaller than the worker's reported capacity.
+
+Credits remain owned through process-group termination and diagnostic-stream
+draining. A normal completion or cancellation releases them only after cleanup
+proves no descendants remain. Each credit is durably marked before execution;
+worker crashes or uncertain cleanup leave those credits quarantined even after
+the OS unlocks the files. A missing PID is not evidence that descendants stopped.
+The initial implementation does not automatically clear quarantine: inspect and
+drain the affected execution before operator repair, and do not replace or reset
+the budget directory while any participating worker or descendant may remain.
+
+This bounds admitted cooperative execution across participating processes on
+one host. It is not a kernel CPU limit, cluster-wide fairness, or admission for
+workers configured with another directory or no shared budget.
+
+### Run the native wrapper-to-worker oracle
+
+After the build above, run the explicit integration fixture on a host with
+Linux isolation and OpenSSL:
+
+```sh
+RABS_TEST_WORKER_BIN="$PWD/target/debug/rabs-wkr" \
+RABS_TEST_WRAP_BIN="$PWD/target/debug/rabs-wrap" \
+  cargo test -p rabsd --test prepared_operation_live \
+    live_wrapper_remote_leaf_matches_stock_and_samples_replay \
+    -- --ignored --nocapture
+```
+
+The fixture starts the real wrapper, daemon, TLS worker and rustc. It compares
+every result's metadata, dep-info and diagnostics with stock rustc under the
+same Cargo-shaped invocation, uses durable worker receipts to distinguish
+remote production from cache replay, and checks later sampling and an
+environment-driven key change. Its first wrapper invocation must wait for the
+cold toolchain capture and finish on the worker; repeated local warmup builds
+do not satisfy the fixture.
+
+A second fixture lets actual Cargo choose the compiler arguments, working
+directory, jobserver and loader environment. It builds an entirely offline
+vendored registry graph: leaf, middle, top, then the primary consumer. Top
+depends directly only on middle but constructs a type defined in leaf and
+re-exported by middle, requiring rustc to resolve transitive metadata:
+
+```sh
+RABS_TEST_WORKER_BIN="$PWD/target/debug/rabs-wkr" \
+RABS_TEST_WRAP_BIN="$PWD/target/debug/rabs-wrap" \
+  cargo test -p rabsd --test prepared_operation_live \
+    actual_offline_cargo_check_uses_remote_dependency_dag_then_replays \
+    -- --ignored --nocapture
+```
+
+That case compares all eight metadata and dep-info outputs with stock Cargo at
+the same paths and follows Cargo's artifact messages to locate each result.
+It tracks each dependency's distinct action key, requires three actual remote
+qualification observations per dependency, and then requires a complete Cargo
+run serving all three from cache without advancing the worker's durable
+receipt. Terminal events are associated with the crate that admitted their
+action key; one crate's successful execution cannot stand in for another's.
+Toolchain warmup may let different nodes start qualification on different runs.
+
+With `dependency-exec-v8`, this DAG oracle can use shared or disjoint dependency
+and output directories. It performs no compiler-argument rewriting and never
+treats local fallback as evidence of remote admission. It selects the installed
+Cargo and its matching compiler explicitly; ordinary rustup-based Cargo use
+can select that compiler itself. Both integration fixtures are ignored by
+default and must be run on the supported host to establish execution evidence.
+Their presence alone does not assert a successful RABS remote run.
+
+The corresponding `cargo build` fixture exercises code generation and final
+linking with the same offline graph:
+
+```sh
+RABS_TEST_WORKER_BIN="$PWD/target/debug/rabs-wkr" \
+RABS_TEST_WRAP_BIN="$PWD/target/debug/rabs-wrap" \
+  cargo test -p rabsd --test prepared_operation_live \
+    actual_offline_cargo_build_uses_remote_archives_then_links_and_replays \
+    -- --ignored --nocapture
+```
+
+It compares ten Cargo-selected archive, metadata and dep-info outputs with the
+stock build, links and executes the consumer (which must print `146`), requires
+three actual remote archive productions for each dependency, and verifies a
+later build uses all three cached dependencies without another worker receipt.
+It requires the measured archive profile, matching binaries and OpenSSL. Local
+fallback or the stock baseline alone cannot satisfy the remote assertions.
+
+A worker-level native fixture explicitly exercises a populated shared directory
+with both metadata and archive direct externs, transitive metadata resolution,
+and exact output capture:
+
+```sh
+cargo test -p rabs-wkr --test process_tree_linux \
+  real_dependency_rustc_reads_shared_output_metadata_dag -- --nocapture
+```
+
+That fixture compares the real worker rustc result with stock rustc using the
+same paths, arguments and complete dependency inventory. It also checks that
+retained inputs and mountpoint files do not become output artifacts. It needs
+the supported Linux isolation environment, including a private `/proc` mount;
+an unsupported-host skip does not establish remote execution evidence.
+
+A related native fixture adds generated Rust input under Cargo's loader
+parent while retaining the shared metadata and archive dependency directory:
+
+```sh
+cargo test -p rabs-wkr --test process_tree_linux \
+  real_dependency_rustc_reads_generated_out_dir_with_shared_metadata_dag \
+  -- --nocapture
+```
+
+It compares stock rustc and worker metadata, dep-info and JSON diagnostics at
+the same paths, and checks that generated input files are not returned as
+outputs. This fixture has not yet been run on the supported isolation host;
+the new test alone does not establish execution evidence.
+
+The archive variant runs the same shared dependency and generated-input shape
+through the worker's closed archive profile and compares all three outputs with
+stock rustc:
+
+```sh
+cargo test -p rabs-wkr --test process_tree_linux \
+  real_dependency_rustc_builds_archive_with_generated_inputs_and_shared_dag \
+  -- --nocapture
+```
+
+The sandbox-level native regression separately exercises assembler inputs that
+do not appear in dep-info. It requires successful archive isolation rather than
+silently skipping on an unsupported host:
+
+```sh
+RABS_TEST_TOOLCHAIN_ROOT="$(rustc --print sysroot)" \
+  cargo test -p rabs-sandbox --lib \
+    real_rustc_archive_view_closes_assembler_inputs_missing_from_dep_info \
+    -- --ignored --nocapture
+```
+
+It compiles an archive containing captured `.incbin` bytes and refuses attempts
+to read host-only files, procfs or `/dev/urandom`. This proves the production
+sandbox boundary; the worker and live Cargo fixtures establish the broader
+remote execution and replay behavior when run successfully.
+
+The generated-native sandbox regression uses that same production archive
+view, links and executes the returned rlib, and requires a thin archive's
+attempt to read an unmounted original host object to fail:
+
+```sh
+RABS_TEST_TOOLCHAIN_ROOT="$(rustc --print sysroot)" \
+  cargo test -p rabs-sandbox --lib \
+    real_canonical_archive_bundles_retained_native_inputs_and_denies_thin_escape \
+    -- --ignored --nocapture
+```
+
+It also needs `cc` and GNU `ar`. The lightweight compiler conformance test
+`bundled_static_archive_changes_executable_without_changing_dep_info` in
+`rabs-key/tests/live_dependency_out_dir_conformance.rs` proves that native
+archive edits change the executable even though rustc's dep-info is unchanged.
+It requires no namespaces and makes no claim about remote serving.
+
+For the complete Cargo, authenticated-worker, cache and artifact-delivery path:
+
+```sh
+RABS_CANONICAL_TEST_WRAPPER="$PWD/target/debug/rabs-wrap" \
+RABS_TEST_WORKER_BIN="$PWD/target/debug/rabs-wkr" \
+  cargo test -p rabsd --test canonical_check_local \
+    canonical_cargo_build_bundles_generated_native_archives_replays_and_invalidates_them \
+    -- --ignored --nocapture
+```
+
+This fixture requires the full Cargo namespace and OpenSSL as well. It demands
+actual remote cold samples, subsequent cache replay across worktrees, a working
+delivered executable, and a new remote result when only the native generator's
+workspace input changes. The independent Rust dependency must remain a hit.
+The workspace consumer must stay local and uncached while its two external
+dependencies offload or replay; the delivered binary exercises the native code.
+An ignored test or an unsupported-host result is not execution evidence.
+
 ## Run one delivery
 
 Build the receiver and worker using the repository's pinned Rust toolchain:
@@ -299,7 +1225,7 @@ resolution, immutable action inputs, or permission to skip compilation.
 
 Prepared TLS builds can deliver their compiler installation along with their
 source. The worker does not need that installation at a matching local path.
-The uploaded tree is verified, independently captured for execution, and mounted
+The uploaded tree is verified, privately retained for execution, and mounted
 at `/__rabs/toolchain`. Its owner remains alive through process cleanup and
 diagnostic capture; verification before launch and after cleanup rejects changes
 to the retained backing before successful artifacts can be offered.
@@ -339,20 +1265,21 @@ Hard links become independent copies. Absolute, dangling, escaping or cyclic
 symlinks, special files, nested mounts, incoherent reads and limit violations
 refuse. The Linux implementation uses descriptor-relative `openat2` traversal.
 Defaults allow 8 GiB, 100,000 entries and 64 levels of depth. There are no implicit
-exclusions for documentation or other toolchain files: select a complete approved
-runtime tree when a full installation is unnecessarily large. The transfer sends
+exclusions for documentation or other toolchain files: select the complete
+approved compiler installation. The transfer sends
 bounded entry records and chunks rather than loading the complete tree into
 memory. Symlinks are created after file delivery and validated against the
 complete tree. Partial, out-of-order, altered or incomplete input cannot become
 an execution root. Capture and repeated verification read the full selected tree;
 allow disk space for the retained bundle and the worker's staging and private
-execution copies.
+execution storage. A verified owned upload can be adopted without another copy.
 
 To retain toolchains across jobs and worker reconnects, set
 `RABS_WORKER_TOOLCHAIN_CACHE_BYTES` to the worker-local byte budget before
 starting the worker. Absence or zero disables retention; the pool is bounded by
-64 GiB and eight datasets. The first actual execution captures the verified
-toolchain into that pool. A later connection may select `toolchain-reuse-v1`
+64 GiB and eight datasets. A negotiated upload that fits the retention budget is
+retained when its whole-tree seal succeeds, before execution admission. A later
+connection may select `toolchain-reuse-v1`
 when the worker advertises it alongside toolchain transfer. On an exact hit,
 the worker revalidates the retained dataset on its filesystem thread and replies
 to the initial toolchain offer with `sealed:true`; the coordinator sends no
@@ -368,10 +1295,116 @@ cache entry is retired. Cancellation and the fixed input deadline still apply
 to lookup and acknowledgment. Without explicit reuse negotiation, an unsolicited
 `sealed:true` begin reply is rejected.
 
-This pool is process-local. Worker process restart discards it, while reconnects
-within the same worker process can retain it. Prepared bundles still contain
-their own complete compiler tree and are verified locally before networking;
-cache reuse does not make a missing or corrupted local bundle executable.
+Without `RABS_WORKER_TOOLCHAIN_CACHE_DIR`, this pool is process-local. An optional
+dedicated absolute private cache directory retains completely published datasets
+across worker restarts, with the same byte and entry bounds. Incomplete captures
+remain charged but cannot supply hits, and published trees are not automatically
+evicted. Prepared bundles still contain their own complete compiler tree and are
+verified locally before networking; cache reuse does not make a missing or
+corrupted local bundle executable.
+
+#### Warm a worker's installed SDK before starting it
+
+`rabs-wkr --warm-toolchain <absolute-source-directory>` fills the existing
+durable compiler-input pool from a locally installed SDK. Stop the worker
+owning that cache first; its exclusive lock prevents simultaneous warming.
+Use the same cache directory and byte budget when starting the worker:
+
+```bash
+export RABS_WORKER_TOOLCHAIN_CACHE_DIR=/absolute/private/rabs-toolchains
+export RABS_WORKER_TOOLCHAIN_CACHE_BYTES=4294967296
+rabs-wkr --warm-toolchain /absolute/path/to/installed/toolchain
+# Start the worker with these same two settings and its normal TLS settings.
+```
+
+Choose a budget that accommodates the complete SDK. Warming fingerprints the
+whole source, independently captures and verifies it, and publishes through the
+ordinary durable store. It preserves the existing 30-minute preparation bound.
+Missing durable configuration, an owned cache, insufficient capacity,
+corruption or cancellation refuses; a temporary private capture is never
+reported as a successful warm. It does not repair or evict existing entries.
+Successful stdout is one JSON `worker-toolchain-prewarmed` record with the
+dataset's SHA-256, file count and bytes. This records retained input bytes;
+it does not execute a compiler or publish a cached build result.
+
+An authenticated request can reuse this image only when the coordinator's
+complete SDK identity matches and the ordinary reuse capability is negotiated.
+The worker still performs its normal acquisition and execution checks. A
+different installation is a miss. Preparing the pool does not extend a build
+deadline or establish that the cold network-upload path meets that deadline.
+
+#### Recover SDK files and partial prefixes after an interrupted upload
+
+To retain progress before an entire SDK has arrived, set
+`RABS_WORKER_TOOLCHAIN_FILE_CACHE_BYTES` on the worker to a decimal byte budget,
+for example `2147483648` for 2 GiB. Absence or zero disables this option. The
+maximum is 64 GiB and 100,000 file objects. The worker stores these objects in
+`toolchain-files-v1/` beneath its configured `RABS_WORKER_STATE_DIR`; use the same
+state directory after restarting. This is a separate budget from source-file
+reuse and `RABS_WORKER_TOOLCHAIN_CACHE_BYTES`. Neither setting implicitly enables
+the other, and their retained disk usage adds together when both are enabled.
+
+The worker advertises `toolchain-file-reuse-v1` and the optional
+`toolchain-file-prefix-v1` extension only with a configured file cache. Each
+capability requires its own authenticated selection; prefix reuse also requires
+file reuse. After negotiation and a whole-SDK cache miss, the
+coordinator sends the captured regular-file identities in pages of at most
+1,024 files and 256 KiB. These hashes come from the SDK's existing complete byte
+scan. The worker verifies reusable bytes into a private snapshot before reporting
+which files are missing. Exact file counts, byte totals, ordered paths and entry
+metadata must agree before ordinary tree upload can proceed. All namespace
+entries still arrive, including directories, executable modes and symlinks;
+only the payload chunks of verified file hits are omitted.
+
+Each newly completed file that fits the cache is independently copied and
+verified before its final chunk acknowledgment. A connection lost before the SDK
+seal can therefore leave useful completed files for a fresh upload. A changed
+SDK can also reuse identical file contents from an earlier SDK.
+
+With prefix reuse selected, an interrupted regular file can also retain a
+bounded prefix in the same byte cache. On the next upload, the worker snapshots
+the actual retained bytes and offers their length and SHA-256. The coordinator
+independently hashes that exact range from its retained SDK file. Matching bytes
+allow transmission to start at the offered offset; a digest disagreement selects
+offset zero and sends the complete file. A prefix hash never establishes the
+identity of the missing tail or authorizes execution.
+
+The selected offset and hash accompany each regular-file entry, and the worker's
+entry acknowledgment must confirm that exact offset before it can release
+transfer credit. Prefix offers share the existing 256 KiB page-reply bound;
+optional hints that do not fit are omitted and those files start at zero.
+Older peers continue using completed-file reuse with its unchanged frames and
+upload partial files from zero. Source and dependency-file prefixes use the
+separate `source-file-prefix-v1` negotiation described above.
+
+Cache absence, corruption, writer contention or a full budget can produce misses
+without authorizing different compiler bytes. Prefix growth stops when the
+configured capacity cannot accommodate another chunk, preserving the retained
+prefix. Loss of optional cache storage can discard progress; it cannot supply an
+unverified hit. Actual retained bytes are checked again after a worker restart;
+there is no trusted saved offset to replay.
+
+Replacing a retained prefix keeps the previous object until its replacement has
+been completely copied and verified. Cancellation or a failed checkpoint leaves
+those recovery bytes available to the next upload; the next cache writer removes
+the interrupted staging file. A changed retained generation is refused instead
+of being overwritten.
+
+Retained file objects are bounded and reclaimable. During an upload the worker
+also owns a hit snapshot bounded by the smaller of the declared SDK size and
+the configured file-cache budget, plus at most one materialized file for import
+into the independent receiver. Snapshot storage uses a bounded number of file
+descriptors, even for a complete installed SDK with tens of thousands of files.
+The single incoming replacement file is also temporary storage, bounded by the
+configured file-cache byte budget. Allow disk space for these temporary copies
+as well as normal SDK staging; the published objects keep their existing byte
+and entry limits.
+The cache directory cannot be exposed by a writable execution mount.
+
+File reuse preserves the original upload deadline and cancellation checks.
+Even an upload whose every regular file is a hit must pass the ordinary complete
+dataset seal and execution-time verification. These byte objects do not cache
+build results or establish authority for executing a partial toolchain.
 
 The receiver requires the worker's explicit `toolchain-tree-v1` transfer and
 `toolchain-dataset-v1` verification capabilities before sending input bytes.
@@ -403,6 +1436,19 @@ request must contain a source manifest and an artifact declaration; an explicit
 `tree-files-v1` declaration receives the full output tree, including Cargo's
 intermediate files. The compiler command still supplies its exact arguments,
 canonical working directory, environment, and explicit toolchain selection.
+
+Canonical Cargo requests can additionally declare `"cargo":"cargo-json-v1"`
+inside `artifacts`, with `"unit":"cargo"`, `"tree":"tree-files-v1"` and an
+empty `files` minimum. This explicit contract requires the native Cargo program,
+`--message-format=json`, `/__rabs/out/cargo` as the target directory, and a
+compilation command (`build`, `check`, or `test --no-run`). Cargo's completed
+artifact report supplies the actual required filenames and executable modes.
+The worker validates them while capturing the complete tree; the coordinator
+checks them independently before acknowledgement and again during offline
+recovery. A success-looking marker without compiler artifacts is insufficient.
+The contract does not run tests, publish cache entries or change request identity.
+See [canonical Cargo](rabs-canonical-cargo.md) for supported frontend selections
+and report bounds. Endpoints without this contract reject the new field.
 
 With the TLS environment described below, run:
 
@@ -463,9 +1509,36 @@ described above.
 
 ### Prepared builds in the running daemon
 
-The running `rabsd` can durably queue prepared builds, execute up to four jobs on
-independent workers, install verified outputs, and retain their status across
-client disconnects and daemon restarts. Set `RABS_COORD_TLS_CA`,
+The running `rabsd` can durably queue prepared builds, execute jobs on independent
+workers, install verified outputs, and retain their status across client
+disconnects and daemon restarts. Four jobs may run at once by default. Configure
+`prepared_concurrency` in the daemon's `[rabs]` table to use a larger worker pool:
+
+```toml
+[rabs]
+prepared_concurrency = 16
+```
+
+The supported range is 1–32. `RABS_PREPARED_CONCURRENCY=16` overrides the file
+setting for the daemon process. Restart the daemon to apply a change;
+`rabsd --check-config` reports the resolved setting. One validated limit controls
+the owned executor threads, active-job admission, local result recovery and
+retained live previews. Raising it allows independent workers to run more jobs
+at once; jobs that share a worker, key pin, listener or conflicting paths still
+serialize. The existing queue and retained-byte limits also apply. Choose a
+value that fits the coordinator's memory, transfer bandwidth and available
+workers.
+
+`rabsd --coord-status` reports the running service's `prepared_jobs` object:
+`available`, `concurrency`, `active`, `queued`, `accepting`, and
+`persistence_uncertain`. Active ownership includes cancellation and local result
+recovery until that owner finishes. Queued counts include jobs waiting for a
+result-recovery retry, so neither count promises that a specific worker is free.
+A busy or poisoned queue lock returns `available:false` with the configured
+limit and a detail instead of blocking status behind a filesystem transaction.
+An unavailable prepared-job service is reported as `null`.
+
+Set `RABS_COORD_TLS_CA`,
 `RABS_COORD_TLS_CERT`, and `RABS_COORD_TLS_KEY` on the daemon process before
 starting it. These are the same authenticated transport credentials described
 below. The job commands connect to that daemon through `RABS_SOCKET_PATH` (or
@@ -503,6 +1576,20 @@ and retains that first bound endpoint for recovery. Keep the worker's configured
 coordinator address, including its DNS spelling, unchanged for that journal;
 changing it also changes the journal identity. Jobs sharing a worker name, key
 pin, listener endpoint, or conflicting paths cannot execute concurrently.
+
+After a short connection delivers a normally completed result and both output
+owners durably acknowledge it, the worker earns one immediate reconnect. Its
+`worker-reconnect-scheduled` record reports `completed_delivery: true` only when
+that connection advances the durable request/release state, with `delay_ms: 0`.
+A fully delivered compiler error also counts as useful work. Completing
+retained-result recovery earns the same one attempt; repeated acknowledgments
+do not. If the immediate attempt fails, ordinary 125–250 ms jitter resumes and
+subsequent failures increase the delay. Empty sessions, partial
+delivery, cancelled execution and unresolved results keep the existing
+exponential outage backoff, capped at 15–30 seconds of jitter. Successful short
+compilations therefore do not incur a mandatory reconnect timer. Shutdown still
+prevents a new connection, and an idle worker whose listener is absent backs off
+normally.
 
 Status reports `queued`, `running`, `cancelling`, `completed`, `cancelled`,
 `failed_before_start`, or `uncertain`. Check `succeeded`, `exit_code`, `stop_reason`,
@@ -712,9 +1799,28 @@ transport-admitted peer. It does not run a compiler, TLS session, or fleet gate.
 
 Provision an explicit CA plus server and worker certificates with the appropriate
 serverAuth/clientAuth uses. The worker verifies the server's configured DNS name;
-both endpoints require the native `rabs-worker-atp/1` ALPN. Use existing trusted
+both endpoints require the native `rabs-worker-atp/2` ALPN. Use existing trusted
 credential provisioning; do not accept a certificate or key pin learned from an
 untrusted worker connection.
+
+ALPN generation 2 selects the record encoding below; the actual wire and
+application versions remain ATP/0 and RABS/1. The authenticated handshake
+negotiates these versions separately and rejects unsupported selections.
+
+Transport generation 2 carries bulk chunks as bounded binary ATP `ObjectData`
+frames and keeps ordinary protocol records in `Control` frames. The adapter
+restores the exact original JSON record for the execution and verification
+drivers, including its offsets, digests, identity fields and extension fields.
+The application protocol and its publication checks are unchanged. Generation 1
+peers cannot negotiate this ALPN: update both endpoints together. The
+edge/coordinator plane uses its separate `rabs-edge-coordinator-atp/2` ALPN.
+The worker continues admitting cancellation and execution-lease renewal while
+an outbound write or flush is blocked. A partial outbound record keeps its
+original offset and deadline; control replies follow the complete record and
+cannot splice into it. Requests received while execution is active retain the
+existing stale-request or worker-busy refusal, including during cancellation.
+Binary chunks reduce wire expansion; they do not by themselves establish
+independent control capacity on the underlying TCP connection.
 
 Obtain the expected worker public-key pin from its independently trusted
 certificate. This hashes DER SubjectPublicKeyInfo, not the whole certificate:
@@ -993,6 +2099,93 @@ to `delivery.json`, and syncs the directory again. Only then does it acknowledge
 diagnostics and artifacts. This requires local storage with working file and
 directory fsync semantics. Private receiver directories must not be concurrently
 modified by another local process; this is not a race-proof shared-directory API.
+
+### Reuse artifact bytes across authenticated deliveries
+
+An optional coordinator-local artifact cache can satisfy complete artifact files
+from earlier deliveries from the same authenticated worker. A new execution still
+runs, and the receiver still validates the current terminal result, request,
+artifact manifest, Cargo report and diagnostics. The cache supplies file bytes;
+it does not supply a result, compilation outcome or permission to publish.
+
+Configure the process that owns the authenticated connection:
+
+| Variable | Default | Contract |
+|----------|---------|----------|
+| `RABS_ARTIFACT_CACHE_DIR` | Disabled | Existing absolute parent directory, owned by the current user, with no group/other permissions or symlink ancestors |
+| `RABS_ARTIFACT_CACHE_BYTES` | `1073741824` | Decimal integer from `1` through `17179869184`; aggregate logical object and pending-copy bytes |
+| `RABS_ARTIFACT_CACHE_ENTRIES` | `4096` | Decimal integer from `1` through `65536`; aggregate objects and pending-copy entry |
+
+Only the dedicated `artifact-bytes-v1` child is managed. Create the parent
+explicitly outside captured inputs, retained bundles, deliveries and installed
+outputs. The application never creates or chmods that parent. For example,
+after configuring the existing coordinator TLS credentials:
+
+```sh
+mkdir -m 700 /absolute/rabs-artifact-cache
+RABS_ARTIFACT_CACHE_DIR=/absolute/rabs-artifact-cache \
+  rabsd --worker-build-tls 0.0.0.0:7091 fleet-worker <worker-spki-sha256> \
+    /absolute/bundles/build-42 /absolute/deliveries/build-42 /absolute/outputs/build-42
+```
+
+The same environment settings apply to `--worker-exec-tls`, source-backed
+prepared TLS builds and explicit result resume. `--resume-from` takes precedence
+and disables the byte cache for that operation, preserving its existing refusal
+of corrupt local prefixes. For daemon prepared jobs and
+live dependency execution, configure the daemon before startup; setting the
+variables only on a submitting client cannot reconfigure that running process.
+Acknowledgment-only reconciliation does not open the cache. Plaintext loopback
+delivery cannot consume or seed it.
+
+All three variables absent disables the cache. An empty/relative/traversing
+directory, malformed or out-of-range limit, or a limit supplied without the
+directory produces a configuration error before session grant, source upload or
+execution dispatch. A syntactically valid configuration whose storage cannot be
+opened privately emits one `artifact-byte-cache-unavailable` JSON setup
+diagnostic on stderr and continues through ordinary verified transfer.
+
+Cache identity includes the authenticated SPKI and worker name, then the
+artifact's complete SHA-256 and byte length. A new request or session can reuse
+matching bytes; a changed worker name or key cannot. The current manifest owns
+the destination path and executable mode. Cached objects are ordinary private
+files, and delivery copies receive independent inodes. Writes to an installed
+artifact therefore cannot alter the retained cache object.
+
+Every hit is copied and completely rehashed before the file is accepted. A
+corrupt, missing or inaccessible object is a miss, and the receiver downloads
+that file through its normal bounded range pipeline. Current diagnostics are
+always received and verified. Newly verified artifact bytes can populate the
+cache under the aggregate byte and entry bounds; an optional cache-storage
+failure can skip population without turning a successful delivery
+into a failure. Cache objects may survive restarts, but their presence alone is
+never trusted.
+
+Warm readers share a nonblocking read lease that prevents their objects from
+being evicted; an active exclusive writer can force a cold read or skip optional
+population. The limits cover logical payload bytes and entries, including
+incoming copies and retained readers; filesystem blocks and metadata consume
+additional space. Before optional population, free-space and inode checks reserve
+room for the remaining current artifacts and delivery receipt, accounting for
+filesystem allocation rounding, but cannot guarantee capacity against unrelated
+concurrent disk writers.
+
+The local copy and population loops check the same operation deadline and
+interruption state at each 64 KiB boundary. A cancellation, expired phase budget,
+or failed write to the actual delivery is propagated instead of being retried as
+a cache miss. Daemon cancellation after an observed terminal result retains its
+existing verified-delivery drain; explicit operator signals retain their existing
+abandon behavior. All required file checks, directory syncs, the current
+`delivery.json`, and worker acknowledgments still occur.
+
+The byte-cache tests run the real receiver and filesystem with controlled
+protocol peers. They check warm range elision, scope separation, corrupt-cache
+fallback, independent copies, bounded storage and interrupted copying. They do
+not constitute a native TLS/compiler performance measurement:
+
+```sh
+cargo test -p rabsd --lib coord::worker_delivery --locked
+cargo test -p rabsd --lib coord::secure_worker_delivery --locked
+```
 
 ## Failure and acknowledgment semantics
 

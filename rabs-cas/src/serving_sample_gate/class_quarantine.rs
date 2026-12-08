@@ -1,4 +1,4 @@
-//! Class-wide negative-evidence veto for the first live dependency lane.
+//! Class-wide negative-evidence veto for independently qualified live classes.
 //!
 //! Use the existing submission receipts and quarantine/evidence tables, not a
 //! second state machine or a best-effort post-publication notification. The
@@ -19,6 +19,46 @@ use crate::metadata_store::{RabsMetadataStore, SqlValue, StoreError};
 // ActionDescriptor. Keep this versioned vocabulary identical to its writer.
 const CLASS_RECEIPT: &str = "rabs-live-action-class-v1";
 const DEPENDENCY_CLASS: &str = "rustc-dependency-compile";
+const NATIVE_ARCHIVE_CLASS: &str = "native-archive-closed-v2";
+const NATIVE_COMPILE_CLASS: &str = "native-compile-closed-v1";
+const NATIVE_LINK_CLASS: &str = "native-link-closed-v1";
+const WORKSPACE_RLIB_CLASS: &str = "rustc-workspace-closed-rlib-v2";
+const WORKSPACE_METADATA_CLASS: &str = "rustc-workspace-closed-metadata-v2";
+const WORKSPACE_GENERATED_RLIB_CLASS: &str = "rustc-workspace-generated-rlib-v1";
+const WORKSPACE_GENERATED_METADATA_CLASS: &str = "rustc-workspace-generated-metadata-v1";
+const WORKSPACE_NATIVE_GENERATED_RLIB_CLASS: &str = "rustc-workspace-native-generated-rlib-v1";
+const WORKSPACE_NATIVE_GENERATED_METADATA_CLASS: &str =
+    "rustc-workspace-native-generated-metadata-v1";
+const WORKSPACE_COMMITTED_RLIB_CLASS: &str = "rustc-workspace-committed-rlib-v2";
+const WORKSPACE_COMMITTED_METADATA_CLASS: &str = "rustc-workspace-committed-metadata-v2";
+const WORKSPACE_MIXED_RLIB_CLASS: &str = "rustc-workspace-committed-mixed-rlib-v2";
+const WORKSPACE_MIXED_METADATA_CLASS: &str = "rustc-workspace-committed-mixed-metadata-v2";
+const IMMUTABLE_DAG_RLIB_CLASS: &str = "rustc-immutable-committed-dag-rlib-v1";
+const IMMUTABLE_DAG_METADATA_CLASS: &str = "rustc-immutable-committed-dag-metadata-v1";
+const GENERATED_IMMUTABLE_DAG_RLIB_CLASS: &str = "rustc-immutable-generated-dag-rlib-v1";
+const GENERATED_IMMUTABLE_DAG_METADATA_CLASS: &str = "rustc-immutable-generated-dag-metadata-v1";
+const WORKSPACE_DAG_RLIB_CLASS: &str = "rustc-workspace-committed-dag-rlib-v2";
+const WORKSPACE_DAG_METADATA_CLASS: &str = "rustc-workspace-committed-dag-metadata-v2";
+const GENERATED_WORKSPACE_DAG_RLIB_CLASS: &str = "rustc-workspace-generated-dag-rlib-v1";
+const GENERATED_WORKSPACE_DAG_METADATA_CLASS: &str = "rustc-workspace-generated-dag-metadata-v1";
+const NATIVE_GENERATED_WORKSPACE_DAG_RLIB_CLASS: &str =
+    "rustc-workspace-native-generated-dag-rlib-v1";
+const NATIVE_GENERATED_WORKSPACE_DAG_METADATA_CLASS: &str =
+    "rustc-workspace-native-generated-dag-metadata-v1";
+const PROPAGATED_NATIVE_WORKSPACE_DAG_METADATA_CLASS: &str =
+    "rustc-workspace-propagated-native-dag-metadata-v1";
+const PROPAGATED_NATIVE_WORKSPACE_DAG_RLIB_CLASS: &str =
+    "rustc-workspace-propagated-native-dag-rlib-v1";
+const WORKSPACE_TERMINAL_LEAF_METADATA_CLASS: &str = "rustc-workspace-terminal-leaf-metadata-v2";
+const WORKSPACE_TERMINAL_METADATA_CLASS: &str = "rustc-workspace-terminal-metadata-v2";
+const GENERATED_WORKSPACE_TERMINAL_LEAF_METADATA_CLASS: &str =
+    "rustc-workspace-generated-terminal-leaf-metadata-v1";
+const GENERATED_WORKSPACE_TERMINAL_METADATA_CLASS: &str =
+    "rustc-workspace-generated-terminal-metadata-v1";
+const NATIVE_WORKSPACE_TERMINAL_LEAF_METADATA_CLASS: &str =
+    "rustc-workspace-native-terminal-leaf-metadata-v1";
+const NATIVE_WORKSPACE_TERMINAL_METADATA_CLASS: &str =
+    "rustc-workspace-native-terminal-metadata-v1";
 
 const CLASS_SQL: &str = r#"
 SELECT decision FROM decision_receipts
@@ -75,13 +115,100 @@ pub(super) fn refusal(
             SqlValue::Text(action_key.to_owned()),
         ],
     )?;
-    match rows.as_slice() {
+    let class = match rows.as_slice() {
         // The generic CAS gate has non-live users with their own class policy.
         // Do not invent a class for their legacy entries. The live coordinator
         // already treats a missing receipt as Elevated before calling us.
         [] => return Ok(None),
         [row] => match row.as_slice() {
-            [SqlValue::Text(class)] if class == DEPENDENCY_CLASS => {}
+            [SqlValue::Text(class)] if class == DEPENDENCY_CLASS => DEPENDENCY_CLASS,
+            [SqlValue::Text(class)] if class == NATIVE_ARCHIVE_CLASS => NATIVE_ARCHIVE_CLASS,
+            [SqlValue::Text(class)] if class == NATIVE_COMPILE_CLASS => NATIVE_COMPILE_CLASS,
+            [SqlValue::Text(class)] if class == NATIVE_LINK_CLASS => NATIVE_LINK_CLASS,
+            [SqlValue::Text(class)] if class == WORKSPACE_RLIB_CLASS => WORKSPACE_RLIB_CLASS,
+            [SqlValue::Text(class)] if class == WORKSPACE_METADATA_CLASS => {
+                WORKSPACE_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_GENERATED_RLIB_CLASS => {
+                WORKSPACE_GENERATED_RLIB_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_GENERATED_METADATA_CLASS => {
+                WORKSPACE_GENERATED_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_NATIVE_GENERATED_RLIB_CLASS => {
+                WORKSPACE_NATIVE_GENERATED_RLIB_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_NATIVE_GENERATED_METADATA_CLASS => {
+                WORKSPACE_NATIVE_GENERATED_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_COMMITTED_RLIB_CLASS => {
+                WORKSPACE_COMMITTED_RLIB_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_COMMITTED_METADATA_CLASS => {
+                WORKSPACE_COMMITTED_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_MIXED_RLIB_CLASS => {
+                WORKSPACE_MIXED_RLIB_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_MIXED_METADATA_CLASS => {
+                WORKSPACE_MIXED_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == IMMUTABLE_DAG_RLIB_CLASS => {
+                IMMUTABLE_DAG_RLIB_CLASS
+            }
+            [SqlValue::Text(class)] if class == IMMUTABLE_DAG_METADATA_CLASS => {
+                IMMUTABLE_DAG_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == GENERATED_IMMUTABLE_DAG_RLIB_CLASS => {
+                GENERATED_IMMUTABLE_DAG_RLIB_CLASS
+            }
+            [SqlValue::Text(class)] if class == GENERATED_IMMUTABLE_DAG_METADATA_CLASS => {
+                GENERATED_IMMUTABLE_DAG_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_DAG_RLIB_CLASS => {
+                WORKSPACE_DAG_RLIB_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_DAG_METADATA_CLASS => {
+                WORKSPACE_DAG_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == GENERATED_WORKSPACE_DAG_RLIB_CLASS => {
+                GENERATED_WORKSPACE_DAG_RLIB_CLASS
+            }
+            [SqlValue::Text(class)] if class == GENERATED_WORKSPACE_DAG_METADATA_CLASS => {
+                GENERATED_WORKSPACE_DAG_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == NATIVE_GENERATED_WORKSPACE_DAG_RLIB_CLASS => {
+                NATIVE_GENERATED_WORKSPACE_DAG_RLIB_CLASS
+            }
+            [SqlValue::Text(class)] if class == NATIVE_GENERATED_WORKSPACE_DAG_METADATA_CLASS => {
+                NATIVE_GENERATED_WORKSPACE_DAG_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == PROPAGATED_NATIVE_WORKSPACE_DAG_METADATA_CLASS => {
+                PROPAGATED_NATIVE_WORKSPACE_DAG_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == PROPAGATED_NATIVE_WORKSPACE_DAG_RLIB_CLASS => {
+                PROPAGATED_NATIVE_WORKSPACE_DAG_RLIB_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_TERMINAL_LEAF_METADATA_CLASS => {
+                WORKSPACE_TERMINAL_LEAF_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == WORKSPACE_TERMINAL_METADATA_CLASS => {
+                WORKSPACE_TERMINAL_METADATA_CLASS
+            }
+            [SqlValue::Text(class)]
+                if class == GENERATED_WORKSPACE_TERMINAL_LEAF_METADATA_CLASS =>
+            {
+                GENERATED_WORKSPACE_TERMINAL_LEAF_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == GENERATED_WORKSPACE_TERMINAL_METADATA_CLASS => {
+                GENERATED_WORKSPACE_TERMINAL_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == NATIVE_WORKSPACE_TERMINAL_LEAF_METADATA_CLASS => {
+                NATIVE_WORKSPACE_TERMINAL_LEAF_METADATA_CLASS
+            }
+            [SqlValue::Text(class)] if class == NATIVE_WORKSPACE_TERMINAL_METADATA_CLASS => {
+                NATIVE_WORKSPACE_TERMINAL_METADATA_CLASS
+            }
             // A caller's LowRiskRegistry flag cannot overrule a recorded
             // private/unknown class, even if its per-action evidence passes.
             [SqlValue::Text(_)] => return Ok(Some(PrivateExecutionReason::ElevatedClassRisk)),
@@ -92,10 +219,10 @@ pub(super) fn refusal(
                 "ambiguous live class receipt".into(),
             ));
         }
-    }
+    };
     let parameters = [
         SqlValue::Text(CLASS_RECEIPT.to_owned()),
-        SqlValue::Text(DEPENDENCY_CLASS.to_owned()),
+        SqlValue::Text(class.to_owned()),
     ];
     for (sql, reason) in [
         (INCIDENT_SQL, "divergence-incident"),
@@ -109,7 +236,7 @@ pub(super) fn refusal(
             [row] => match row.as_slice() {
                 [SqlValue::Text(culprit)] if !culprit.is_empty() => {
                     return Ok(Some(PrivateExecutionReason::ClassSafetyHold {
-                        class: DEPENDENCY_CLASS.to_owned(),
+                        class: class.to_owned(),
                         culprit_action_key: culprit.clone(),
                         reason,
                     }));
@@ -137,8 +264,10 @@ mod tests {
         ActionClassRisk, SampleGateDecision, SamplingPolicy, serving_sample_decision,
     };
     use super::*;
+    #[cfg(feature = "fsqlite")]
+    use crate::metadata_store::FsqliteEngine;
     use crate::metadata_store::{
-        DivergenceIncidentRow, FsqliteEngine, QuarantineScope, RusqliteEngine, SqlMetadataStore,
+        DivergenceIncidentRow, QuarantineScope, RusqliteEngine, SqlMetadataStore,
     };
 
     fn bind(store: &mut dyn RabsMetadataStore, key: &str, class: &str) {
@@ -202,54 +331,35 @@ mod tests {
             .unwrap();
     }
 
-    fn interrupted_and_completed_scenarios(
-        store: &mut dyn RabsMetadataStore,
-        disposition: Option<&str>,
-    ) -> Vec<String> {
+    fn interrupted_and_completed_scenarios(store: &mut dyn RabsMetadataStore) -> Vec<String> {
         let requested = healthy(store, 1, 10);
         let culprit = healthy(store, 2, 11);
         assert_eq!(decide(store, 1), SampleGateDecision::ServeFromCache);
 
-        // Each terminal quarantine starts from an independent clean store.
-        // An ordinary disposition setter is not an incident repair operation.
-        if let Some(disposition) = disposition {
+        // K008 instead writes the action-entry quarantine first.
+        store
+            .add_quarantine(QuarantineScope::ActionEntry, &culprit, "interrupted K008")
+            .unwrap();
+        assert_hold(store, 1, &culprit, "action-quarantine");
+        assert!(
             store
-                .set_serving_disposition_key(&culprit, disposition)
-                .unwrap();
-            assert_hold(store, 1, &culprit, "serving-quarantine");
-            let before = store.differential_snapshot().unwrap();
-            assert!(matches!(
-                store.set_serving_disposition_key(&culprit, "servable"),
-                Err(StoreError::QuarantineRequiresRepair)
-            ));
-            assert_eq!(store.differential_snapshot().unwrap(), before);
-            assert_hold(store, 1, &culprit, "serving-quarantine");
-        } else {
-            // K008 instead writes the action-entry quarantine first.
-            store
-                .add_quarantine(QuarantineScope::ActionEntry, &culprit, "interrupted K008")
-                .unwrap();
-            assert_hold(store, 1, &culprit, "action-quarantine");
-            assert!(
-                store
-                    .list_divergence_incidents(&culprit)
-                    .unwrap()
-                    .is_empty()
-            );
-            // Failed observations are adverse even without an attributable attempt.
-            store
-                .record_verification_sample(&action(2), 999_999, false, 99)
-                .unwrap();
-            assert_hold(store, 1, &culprit, "adverse-verification");
-            store
-                .record_verification_sample(&action(2), 999_999, true, 100)
-                .unwrap();
-            samples(store, 2, 11, 4, 0);
-            assert_hold(store, 1, &culprit, "adverse-verification");
+                .list_divergence_incidents(&culprit)
+                .unwrap()
+                .is_empty()
+        );
+        // Failed observations are adverse even without an attributable attempt.
+        store
+            .record_verification_sample(&action(2), 999_999, false, 99)
+            .unwrap();
+        assert_hold(store, 1, &culprit, "adverse-verification");
+        store
+            .record_verification_sample(&action(2), 999_999, true, 100)
+            .unwrap();
+        samples(store, 2, 11, 4, 0);
+        assert_hold(store, 1, &culprit, "adverse-verification");
 
-            incident(store, &culprit, "semantic");
-            assert_hold(store, 1, &culprit, "divergence-incident");
-        }
+        incident(store, &culprit, "semantic");
+        assert_hold(store, 1, &culprit, "divergence-incident");
         // The requested key's own publication, serving state and evidence
         // stay unchanged. Demoting a class does not fabricate N divergences.
         assert_eq!(
@@ -272,12 +382,36 @@ mod tests {
         store.differential_snapshot().unwrap()
     }
 
+    /// process_offer's first accepted divergence write is sufficient. No
+    /// feedback sample, incident receipt or post-commit callback is needed. A
+    /// quarantine disposition is sticky (the store refuses to lift it without
+    /// repair), so each disposition gets its own store.
+    fn disposition_scenario(store: &mut dyn RabsMetadataStore, disposition: &str) -> Vec<String> {
+        healthy(store, 1, 10);
+        let culprit = healthy(store, 2, 11);
+        assert_eq!(decide(store, 1), SampleGateDecision::ServeFromCache);
+        store
+            .set_serving_disposition_key(&culprit, disposition)
+            .unwrap();
+        assert_hold(store, 1, &culprit, "serving-quarantine");
+        let before = store.differential_snapshot().unwrap();
+        assert!(matches!(
+            store.set_serving_disposition_key(&culprit, "servable"),
+            Err(StoreError::QuarantineRequiresRepair)
+        ));
+        assert_eq!(store.differential_snapshot().unwrap(), before);
+        assert_hold(store, 1, &culprit, "serving-quarantine");
+        store.differential_snapshot().unwrap()
+    }
+
     #[test]
     fn class_demotion_is_enforced_by_the_existing_sample_gate() {
-        for disposition in [None, Some("quarantined"), Some("presentation-quarantined")] {
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        interrupted_and_completed_scenarios(&mut store);
+        for disposition in ["quarantined", "presentation-quarantined"] {
             let mut store =
                 SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
-            interrupted_and_completed_scenarios(&mut store, disposition);
+            disposition_scenario(&mut store, disposition);
         }
     }
 
@@ -300,15 +434,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fsqlite")]
     fn class_demotion_matches_the_frankensqlite_backend() {
-        for disposition in [None, Some("quarantined"), Some("presentation-quarantined")] {
-            let reference_engine = RusqliteEngine::open(&fresh_path("class-ref")).unwrap();
-            let candidate_engine = FsqliteEngine::open(&fresh_path("class-fsq")).unwrap();
+        let reference_engine = RusqliteEngine::open(&fresh_path("class-ref")).unwrap();
+        let candidate_engine = FsqliteEngine::open(&fresh_path("class-fsq")).unwrap();
+        let mut reference = SqlMetadataStore::open(reference_engine).unwrap();
+        let mut candidate = SqlMetadataStore::open(candidate_engine).unwrap();
+        assert_eq!(
+            interrupted_and_completed_scenarios(&mut reference),
+            interrupted_and_completed_scenarios(&mut candidate)
+        );
+        for disposition in ["quarantined", "presentation-quarantined"] {
+            let reference_engine =
+                RusqliteEngine::open(&fresh_path(&format!("class-ref-{disposition}"))).unwrap();
+            let candidate_engine =
+                FsqliteEngine::open(&fresh_path(&format!("class-fsq-{disposition}"))).unwrap();
             let mut reference = SqlMetadataStore::open(reference_engine).unwrap();
             let mut candidate = SqlMetadataStore::open(candidate_engine).unwrap();
             assert_eq!(
-                interrupted_and_completed_scenarios(&mut reference, disposition),
-                interrupted_and_completed_scenarios(&mut candidate, disposition)
+                disposition_scenario(&mut reference, disposition),
+                disposition_scenario(&mut candidate, disposition)
             );
         }
     }
@@ -378,6 +523,82 @@ mod tests {
     }
 
     #[test]
+    fn retired_workspace_classes_cannot_borrow_v2_sampling_authority() {
+        for (retired, current, risk) in [
+            (
+                "rustc-workspace-closed-rlib-v1",
+                WORKSPACE_RLIB_CLASS,
+                ActionClassRisk::ClosedWorkspaceRlib,
+            ),
+            (
+                "rustc-workspace-closed-metadata-v1",
+                WORKSPACE_METADATA_CLASS,
+                ActionClassRisk::ClosedWorkspaceMetadata,
+            ),
+            (
+                "rustc-workspace-committed-rlib-v1",
+                WORKSPACE_COMMITTED_RLIB_CLASS,
+                ActionClassRisk::CommittedWorkspaceRlib,
+            ),
+            (
+                "rustc-workspace-committed-metadata-v1",
+                WORKSPACE_COMMITTED_METADATA_CLASS,
+                ActionClassRisk::CommittedWorkspaceMetadata,
+            ),
+            (
+                "rustc-workspace-committed-mixed-rlib-v1",
+                WORKSPACE_MIXED_RLIB_CLASS,
+                ActionClassRisk::MixedWorkspaceRlib,
+            ),
+            (
+                "rustc-workspace-committed-mixed-metadata-v1",
+                WORKSPACE_MIXED_METADATA_CLASS,
+                ActionClassRisk::MixedWorkspaceMetadata,
+            ),
+            (
+                "rustc-workspace-committed-dag-rlib-v1",
+                WORKSPACE_DAG_RLIB_CLASS,
+                ActionClassRisk::WorkspaceDagRlib,
+            ),
+            (
+                "rustc-workspace-committed-dag-metadata-v1",
+                WORKSPACE_DAG_METADATA_CLASS,
+                ActionClassRisk::WorkspaceDagMetadata,
+            ),
+            (
+                "rustc-workspace-terminal-leaf-metadata-v1",
+                WORKSPACE_TERMINAL_LEAF_METADATA_CLASS,
+                ActionClassRisk::WorkspaceTerminalLeafMetadata,
+            ),
+            (
+                "rustc-workspace-terminal-metadata-v1",
+                WORKSPACE_TERMINAL_METADATA_CLASS,
+                ActionClassRisk::WorkspaceTerminalMetadata,
+            ),
+        ] {
+            let mut store =
+                SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+            let old_key = published(&mut store, 1, 10);
+            bind(&mut store, &old_key, retired);
+            samples(&mut store, 1, 10, 3, 0);
+            let current_key = published(&mut store, 2, 11);
+            bind(&mut store, &current_key, current);
+            samples(&mut store, 2, 11, 3, 0);
+            let policy = SamplingPolicy::sample_all(2, 10_000);
+            assert_eq!(
+                serving_sample_decision(&mut store, &action(1), risk, &policy).unwrap(),
+                SampleGateDecision::ExecutePrivately(PrivateExecutionReason::ElevatedClassRisk),
+                "retired receipt {retired} cannot reuse positive evidence as {current}"
+            );
+            assert_eq!(
+                serving_sample_decision(&mut store, &action(2), risk, &policy).unwrap(),
+                SampleGateDecision::ServeFromCache,
+                "current receipt {current} recognizes its own fresh evidence"
+            );
+        }
+    }
+
+    #[test]
     fn object_quarantine_and_pending_evidence_do_not_fabricate_class_divergence() {
         let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
         healthy(&mut store, 1, 10);
@@ -416,5 +637,483 @@ mod tests {
             })
         );
         assert_eq!(reopened.differential_snapshot().unwrap(), before);
+    }
+
+    #[test]
+    fn closed_workspace_rlib_samples_and_class_quarantine_are_independent_of_dependencies() {
+        let path = fresh_path("workspace-rlib-class-reopen");
+        let workspace;
+        let culprit;
+        let dependency;
+        {
+            let mut store = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+            workspace = published(&mut store, 1, 10);
+            bind(&mut store, &workspace, WORKSPACE_RLIB_CLASS);
+            culprit = published(&mut store, 2, 11);
+            bind(&mut store, &culprit, WORKSPACE_RLIB_CLASS);
+            dependency = healthy(&mut store, 3, 12);
+            let policy = SamplingPolicy::sample_all(2, 10_000);
+            assert!(matches!(
+                serving_sample_decision(
+                    &mut store,
+                    &action(1),
+                    ActionClassRisk::ClosedWorkspaceRlib,
+                    &policy
+                )
+                .unwrap(),
+                SampleGateDecision::ExecutePrivately(
+                    PrivateExecutionReason::InsufficientVerificationSamples {
+                        observed: 0,
+                        required: 2
+                    }
+                )
+            ));
+            samples(&mut store, 1, 10, 2, 0);
+            assert_eq!(
+                serving_sample_decision(
+                    &mut store,
+                    &action(1),
+                    ActionClassRisk::ClosedWorkspaceRlib,
+                    &policy
+                )
+                .unwrap(),
+                SampleGateDecision::ServeFromCache
+            );
+            // A private/unknown workspace class cannot borrow the new risk tier.
+            let private = published(&mut store, 4, 13);
+            bind(&mut store, &private, "private-only");
+            samples(&mut store, 4, 13, 3, 0);
+            assert_eq!(
+                serving_sample_decision(
+                    &mut store,
+                    &action(4),
+                    ActionClassRisk::ClosedWorkspaceRlib,
+                    &policy
+                )
+                .unwrap(),
+                SampleGateDecision::ExecutePrivately(PrivateExecutionReason::ElevatedClassRisk)
+            );
+            incident(&mut store, &culprit, "semantic");
+            assert_eq!(decide(&mut store, 3), SampleGateDecision::ServeFromCache);
+        }
+        let mut reopened = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        assert_eq!(
+            refusal(&mut reopened, &workspace).unwrap(),
+            Some(PrivateExecutionReason::ClassSafetyHold {
+                class: WORKSPACE_RLIB_CLASS.into(),
+                culprit_action_key: culprit,
+                reason: "divergence-incident",
+            })
+        );
+        assert_eq!(refusal(&mut reopened, &dependency).unwrap(), None);
+    }
+
+    #[test]
+    fn expanded_workspace_classes_keep_independent_samples_and_holds() {
+        for (class, risk) in [
+            (NATIVE_ARCHIVE_CLASS, ActionClassRisk::ClosedNativeArchive),
+            (NATIVE_COMPILE_CLASS, ActionClassRisk::ClosedNativeCompile),
+            (NATIVE_LINK_CLASS, ActionClassRisk::ClosedNativeLink),
+            (
+                WORKSPACE_GENERATED_RLIB_CLASS,
+                ActionClassRisk::GeneratedWorkspaceRlib,
+            ),
+            (
+                WORKSPACE_GENERATED_METADATA_CLASS,
+                ActionClassRisk::GeneratedWorkspaceMetadata,
+            ),
+            (
+                WORKSPACE_NATIVE_GENERATED_RLIB_CLASS,
+                ActionClassRisk::NativeGeneratedWorkspaceRlib,
+            ),
+            (
+                WORKSPACE_NATIVE_GENERATED_METADATA_CLASS,
+                ActionClassRisk::NativeGeneratedWorkspaceMetadata,
+            ),
+            (
+                WORKSPACE_COMMITTED_RLIB_CLASS,
+                ActionClassRisk::CommittedWorkspaceRlib,
+            ),
+            (
+                WORKSPACE_COMMITTED_METADATA_CLASS,
+                ActionClassRisk::CommittedWorkspaceMetadata,
+            ),
+            (
+                WORKSPACE_MIXED_RLIB_CLASS,
+                ActionClassRisk::MixedWorkspaceRlib,
+            ),
+            (
+                WORKSPACE_MIXED_METADATA_CLASS,
+                ActionClassRisk::MixedWorkspaceMetadata,
+            ),
+            (IMMUTABLE_DAG_RLIB_CLASS, ActionClassRisk::ImmutableDagRlib),
+            (
+                IMMUTABLE_DAG_METADATA_CLASS,
+                ActionClassRisk::ImmutableDagMetadata,
+            ),
+            (
+                GENERATED_IMMUTABLE_DAG_RLIB_CLASS,
+                ActionClassRisk::GeneratedImmutableDagRlib,
+            ),
+            (
+                GENERATED_IMMUTABLE_DAG_METADATA_CLASS,
+                ActionClassRisk::GeneratedImmutableDagMetadata,
+            ),
+            (WORKSPACE_DAG_RLIB_CLASS, ActionClassRisk::WorkspaceDagRlib),
+            (
+                WORKSPACE_DAG_METADATA_CLASS,
+                ActionClassRisk::WorkspaceDagMetadata,
+            ),
+            (
+                GENERATED_WORKSPACE_DAG_RLIB_CLASS,
+                ActionClassRisk::GeneratedWorkspaceDagRlib,
+            ),
+            (
+                GENERATED_WORKSPACE_DAG_METADATA_CLASS,
+                ActionClassRisk::GeneratedWorkspaceDagMetadata,
+            ),
+            (
+                NATIVE_GENERATED_WORKSPACE_DAG_RLIB_CLASS,
+                ActionClassRisk::NativeGeneratedWorkspaceDagRlib,
+            ),
+            (
+                NATIVE_GENERATED_WORKSPACE_DAG_METADATA_CLASS,
+                ActionClassRisk::NativeGeneratedWorkspaceDagMetadata,
+            ),
+            (
+                PROPAGATED_NATIVE_WORKSPACE_DAG_METADATA_CLASS,
+                ActionClassRisk::PropagatedNativeWorkspaceDagMetadata,
+            ),
+            (
+                PROPAGATED_NATIVE_WORKSPACE_DAG_RLIB_CLASS,
+                ActionClassRisk::PropagatedNativeWorkspaceDagRlib,
+            ),
+            (
+                WORKSPACE_TERMINAL_LEAF_METADATA_CLASS,
+                ActionClassRisk::WorkspaceTerminalLeafMetadata,
+            ),
+            (
+                WORKSPACE_TERMINAL_METADATA_CLASS,
+                ActionClassRisk::WorkspaceTerminalMetadata,
+            ),
+            (
+                GENERATED_WORKSPACE_TERMINAL_LEAF_METADATA_CLASS,
+                ActionClassRisk::GeneratedWorkspaceTerminalLeafMetadata,
+            ),
+            (
+                GENERATED_WORKSPACE_TERMINAL_METADATA_CLASS,
+                ActionClassRisk::GeneratedWorkspaceTerminalMetadata,
+            ),
+            (
+                NATIVE_WORKSPACE_TERMINAL_LEAF_METADATA_CLASS,
+                ActionClassRisk::NativeWorkspaceTerminalLeafMetadata,
+            ),
+            (
+                NATIVE_WORKSPACE_TERMINAL_METADATA_CLASS,
+                ActionClassRisk::NativeWorkspaceTerminalMetadata,
+            ),
+        ] {
+            let mut store =
+                SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+            let requested = published(&mut store, 1, 10);
+            bind(&mut store, &requested, class);
+            let culprit = published(&mut store, 2, 11);
+            bind(&mut store, &culprit, class);
+            let unrelated: Vec<_> = [
+                NATIVE_ARCHIVE_CLASS,
+                NATIVE_COMPILE_CLASS,
+                WORKSPACE_RLIB_CLASS,
+                WORKSPACE_METADATA_CLASS,
+                WORKSPACE_GENERATED_RLIB_CLASS,
+                WORKSPACE_GENERATED_METADATA_CLASS,
+                WORKSPACE_NATIVE_GENERATED_RLIB_CLASS,
+                WORKSPACE_NATIVE_GENERATED_METADATA_CLASS,
+                DEPENDENCY_CLASS,
+                WORKSPACE_COMMITTED_RLIB_CLASS,
+                WORKSPACE_COMMITTED_METADATA_CLASS,
+                WORKSPACE_MIXED_RLIB_CLASS,
+                WORKSPACE_MIXED_METADATA_CLASS,
+                IMMUTABLE_DAG_RLIB_CLASS,
+                IMMUTABLE_DAG_METADATA_CLASS,
+                GENERATED_IMMUTABLE_DAG_RLIB_CLASS,
+                GENERATED_IMMUTABLE_DAG_METADATA_CLASS,
+                WORKSPACE_DAG_RLIB_CLASS,
+                WORKSPACE_DAG_METADATA_CLASS,
+                GENERATED_WORKSPACE_DAG_RLIB_CLASS,
+                GENERATED_WORKSPACE_DAG_METADATA_CLASS,
+                NATIVE_GENERATED_WORKSPACE_DAG_RLIB_CLASS,
+                NATIVE_GENERATED_WORKSPACE_DAG_METADATA_CLASS,
+                PROPAGATED_NATIVE_WORKSPACE_DAG_METADATA_CLASS,
+                PROPAGATED_NATIVE_WORKSPACE_DAG_RLIB_CLASS,
+                WORKSPACE_TERMINAL_LEAF_METADATA_CLASS,
+                WORKSPACE_TERMINAL_METADATA_CLASS,
+                GENERATED_WORKSPACE_TERMINAL_LEAF_METADATA_CLASS,
+                GENERATED_WORKSPACE_TERMINAL_METADATA_CLASS,
+            ]
+            .into_iter()
+            .filter(|other_class| *other_class != class)
+            .zip(3..)
+            .map(|(other_class, tag)| {
+                let generation = u128::from(tag) + 10;
+                let key = published(&mut store, tag, generation);
+                bind(&mut store, &key, other_class);
+                samples(&mut store, tag, generation, 3, 0);
+                key
+            })
+            .collect();
+            let policy = SamplingPolicy::sample_all(2, 10_000);
+            assert!(matches!(
+                super::super::decide(&mut store, &action(1), risk, &policy, false).unwrap(),
+                SampleGateDecision::ExecutePrivately(
+                    PrivateExecutionReason::InsufficientVerificationSamples {
+                        observed: 0,
+                        required: 2
+                    }
+                )
+            ));
+            samples(&mut store, 1, 10, 2, 0);
+            assert_eq!(
+                super::super::decide(&mut store, &action(1), risk, &policy, false).unwrap(),
+                SampleGateDecision::ServeFromCache
+            );
+            incident(&mut store, &culprit, "semantic");
+            assert_eq!(
+                refusal(&mut store, &requested).unwrap(),
+                Some(PrivateExecutionReason::ClassSafetyHold {
+                    class: class.into(),
+                    culprit_action_key: culprit,
+                    reason: "divergence-incident",
+                })
+            );
+            for key in unrelated {
+                assert_eq!(refusal(&mut store, &key).unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn native_archive_requires_its_own_evidence_and_quarantines_its_own_class() {
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        let native = published(&mut store, 1, 10);
+        bind(&mut store, &native, NATIVE_ARCHIVE_CLASS);
+        let native_peer = published(&mut store, 2, 11);
+        bind(&mut store, &native_peer, NATIVE_ARCHIVE_CLASS);
+        let rustc = healthy(&mut store, 3, 12);
+        let policy = SamplingPolicy::sample_all(2, 10_000);
+        assert!(matches!(
+            super::super::decide(
+                &mut store,
+                &action(1),
+                ActionClassRisk::ClosedNativeArchive,
+                &policy,
+                false
+            )
+            .unwrap(),
+            SampleGateDecision::ExecutePrivately(
+                PrivateExecutionReason::InsufficientVerificationSamples {
+                    observed: 0,
+                    required: 2
+                }
+            )
+        ));
+        samples(&mut store, 1, 10, 2, 0);
+        assert_eq!(
+            super::super::decide(
+                &mut store,
+                &action(1),
+                ActionClassRisk::ClosedNativeArchive,
+                &policy,
+                false
+            )
+            .unwrap(),
+            SampleGateDecision::ServeFromCache
+        );
+        incident(&mut store, &native_peer, "semantic");
+        assert_eq!(
+            refusal(&mut store, &native).unwrap(),
+            Some(PrivateExecutionReason::ClassSafetyHold {
+                class: NATIVE_ARCHIVE_CLASS.into(),
+                culprit_action_key: native_peer,
+                reason: "divergence-incident"
+            })
+        );
+        assert_eq!(refusal(&mut store, &rustc).unwrap(), None);
+    }
+
+    #[test]
+    fn native_compile_earns_independent_samples_and_retains_its_class_hold_after_restart() {
+        let path = fresh_path("native-compile-class-reopen");
+        let policy = SamplingPolicy::sample_all(2, 10_000);
+        let compiler;
+        let culprit;
+        let archive;
+        let rustc;
+        {
+            let mut store = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+            compiler = published(&mut store, 1, 10);
+            bind(&mut store, &compiler, NATIVE_COMPILE_CLASS);
+            culprit = published(&mut store, 2, 11);
+            bind(&mut store, &culprit, NATIVE_COMPILE_CLASS);
+            archive = published(&mut store, 3, 12);
+            bind(&mut store, &archive, NATIVE_ARCHIVE_CLASS);
+            samples(&mut store, 3, 12, 3, 0);
+            rustc = healthy(&mut store, 4, 13);
+
+            // Qualified archiver/Rust peers cannot lend their observations to
+            // the compiler. Each sample is a separately recorded attempt.
+            for observed in [0, 1] {
+                for use_sprt in [false, true] {
+                    assert_eq!(
+                        super::super::decide(
+                            &mut store,
+                            &action(1),
+                            ActionClassRisk::ClosedNativeCompile,
+                            &policy,
+                            use_sprt,
+                        )
+                        .unwrap(),
+                        SampleGateDecision::ExecutePrivately(
+                            PrivateExecutionReason::InsufficientVerificationSamples {
+                                observed,
+                                required: 2,
+                            }
+                        )
+                    );
+                }
+                samples(&mut store, 1, 10, 1, 0);
+            }
+            for use_sprt in [false, true] {
+                assert_eq!(
+                    super::super::decide(
+                        &mut store,
+                        &action(1),
+                        ActionClassRisk::ClosedNativeCompile,
+                        &policy,
+                        use_sprt,
+                    )
+                    .unwrap(),
+                    SampleGateDecision::ServeFromCache,
+                    "optional Rust SPRT neither enrolls nor disqualifies the native compiler class",
+                );
+            }
+            incident(&mut store, &culprit, "native-compile-divergence");
+        }
+
+        let mut reopened = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        let held = PrivateExecutionReason::ClassSafetyHold {
+            class: NATIVE_COMPILE_CLASS.into(),
+            culprit_action_key: culprit,
+            reason: "divergence-incident",
+        };
+        assert_eq!(
+            refusal(&mut reopened, &compiler).unwrap(),
+            Some(held.clone())
+        );
+        assert_eq!(
+            super::super::decide(
+                &mut reopened,
+                &action(1),
+                ActionClassRisk::ClosedNativeCompile,
+                &policy,
+                false,
+            )
+            .unwrap(),
+            SampleGateDecision::ExecutePrivately(held),
+        );
+        assert_eq!(refusal(&mut reopened, &archive).unwrap(), None);
+        assert_eq!(refusal(&mut reopened, &rustc).unwrap(), None);
+        for (tag, risk) in [
+            (3, ActionClassRisk::ClosedNativeArchive),
+            (4, ActionClassRisk::LowRiskRegistry),
+        ] {
+            assert_eq!(
+                super::super::decide(&mut reopened, &action(tag), risk, &policy, false).unwrap(),
+                SampleGateDecision::ServeFromCache,
+                "a compiler incident must not revoke unrelated native archive/Rust evidence",
+            );
+        }
+    }
+
+    #[test]
+    fn closed_workspace_metadata_earns_its_own_samples_and_persistent_class_quarantine() {
+        let path = fresh_path("workspace-metadata-class-reopen");
+        let metadata;
+        let culprit;
+        let archive;
+        let dependency;
+        let policy = SamplingPolicy::sample_all(2, 10_000);
+        {
+            let mut store = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+            metadata = published(&mut store, 1, 10);
+            bind(&mut store, &metadata, WORKSPACE_METADATA_CLASS);
+            culprit = published(&mut store, 2, 11);
+            bind(&mut store, &culprit, WORKSPACE_METADATA_CLASS);
+            archive = published(&mut store, 3, 12);
+            bind(&mut store, &archive, WORKSPACE_RLIB_CLASS);
+            samples(&mut store, 3, 12, 3, 0);
+            dependency = healthy(&mut store, 4, 13);
+            assert!(matches!(
+                serving_sample_decision(
+                    &mut store,
+                    &action(1),
+                    ActionClassRisk::ClosedWorkspaceMetadata,
+                    &policy
+                )
+                .unwrap(),
+                SampleGateDecision::ExecutePrivately(
+                    PrivateExecutionReason::InsufficientVerificationSamples {
+                        observed: 0,
+                        required: 2
+                    }
+                )
+            ));
+            samples(&mut store, 1, 10, 2, 0);
+            assert_eq!(
+                serving_sample_decision(
+                    &mut store,
+                    &action(1),
+                    ActionClassRisk::ClosedWorkspaceMetadata,
+                    &policy
+                )
+                .unwrap(),
+                SampleGateDecision::ServeFromCache
+            );
+            let private = published(&mut store, 5, 14);
+            bind(&mut store, &private, "private-only");
+            samples(&mut store, 5, 14, 3, 0);
+            assert_eq!(
+                serving_sample_decision(
+                    &mut store,
+                    &action(5),
+                    ActionClassRisk::ClosedWorkspaceMetadata,
+                    &policy
+                )
+                .unwrap(),
+                SampleGateDecision::ExecutePrivately(PrivateExecutionReason::ElevatedClassRisk)
+            );
+            incident(&mut store, &culprit, "semantic");
+            assert_eq!(decide(&mut store, 4), SampleGateDecision::ServeFromCache);
+            assert_eq!(
+                serving_sample_decision(
+                    &mut store,
+                    &action(3),
+                    ActionClassRisk::ClosedWorkspaceRlib,
+                    &policy
+                )
+                .unwrap(),
+                SampleGateDecision::ServeFromCache
+            );
+        }
+        let mut reopened = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        assert_eq!(
+            refusal(&mut reopened, &metadata).unwrap(),
+            Some(PrivateExecutionReason::ClassSafetyHold {
+                class: WORKSPACE_METADATA_CLASS.into(),
+                culprit_action_key: culprit,
+                reason: "divergence-incident",
+            })
+        );
+        assert_eq!(refusal(&mut reopened, &archive).unwrap(), None);
+        assert_eq!(refusal(&mut reopened, &dependency).unwrap(), None);
     }
 }

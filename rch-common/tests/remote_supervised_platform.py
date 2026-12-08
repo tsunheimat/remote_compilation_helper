@@ -11,8 +11,8 @@ RCH_TEST_NO_TIMEOUT=1 removes GNU timeout aliases from PATH on either OS.
 """
 import json
 import os
+import runpy
 from pathlib import Path
-import re
 import shlex
 import shutil
 import signal
@@ -23,21 +23,15 @@ import time
 import unittest
 import venv
 
+# Explicit file loading also works under -I and never writes source bytecode.
+_protocol_support = runpy.run_path(str(Path(__file__).with_name("remote_process_platform.py")))
+assemble_protocol = _protocol_support["assemble_protocol"]
+quote_protocol_source = _protocol_support["quote_protocol_source"]
+replace_protocol_source = _protocol_support["replace_protocol_source"]
+
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 SHELL = os.environ.get("RCH_TEST_SHELL", "/bin/sh")
 CORE = (SOURCE / "remote_process.sh").read_text()
-
-
-def assemble_protocol():
-    rust = (SOURCE / "remote_scoped_launch.rs").read_text()
-    expression = rust.split("= concat!(\n", 1)[1].split("\n);", 1)[0]
-    parts = []
-    for line in expression.splitlines():
-        item = line.strip().removesuffix(",")
-        include = re.fullmatch(r'include_str!\(("[^"\n]+")\)', item)
-        parts.append((SOURCE / json.loads(include[1])).read_text()
-                     if include else json.loads(item))
-    return "".join(parts)
 
 
 PROTOCOL = assemble_protocol()
@@ -95,10 +89,8 @@ class SupervisedPlatform(unittest.TestCase):
             return protocol
         for name in ('rch_group_state', 'rch_control_capture'):
             declaration = name + '() {'
-            self.assertEqual(protocol.count(declaration), 1)
-            protocol = protocol.replace(declaration, name + '_diagnostic_original() {', 1)
-        boundary = '\nRCH_SCOPED_LAUNCH_SOURCE_104\n'
-        self.assertEqual(protocol.count(boundary), 1)
+            protocol = replace_protocol_source(
+                protocol, declaration, name + '_diagnostic_original() {')
         wrappers = r'''
 rch_group_state() {
     rch_group_state_diagnostic_original
@@ -122,7 +114,8 @@ rch_control_capture() {
     return "$rch_fixture_diagnostic_capture"
 }
 '''
-        return protocol.replace(boundary, '\n' + wrappers + boundary, 1)
+        boundary = 'rch_scope_launch_supervise() {'
+        return replace_protocol_source(protocol, boundary, wrappers + '\n' + boundary)
 
     def start(self, payload, seconds=0, prefix="", stdin=subprocess.DEVNULL,
               protocol=PROTOCOL, diagnostic=None):
@@ -226,7 +219,7 @@ rch_control_capture() {
     rch_fixture_real_capture "$@"
 }
 '''
-        return self.observe(body, protocol=PROTOCOL.replace(CORE, core, 1), timeout=timeout)
+        return self.observe(body, protocol=replace_protocol_source(PROTOCOL, CORE, core), timeout=timeout)
 
     def observe_live_capture_fault(self, body, budget=5):
         # Malformed-reply tests need an authenticated LIVE census as setup.
@@ -427,7 +420,7 @@ esac
         self.assertNotEqual(run[0].wait(timeout=15), 0)
         self.assert_empty()
 
-    def cancel_with_probe(self, probe, unavailable_after_kill=False):
+    def cancel_with_probe(self, probe, unavailable_after_kill=False, resume_before_term=False):
         # Fault injection is confined to the cancelling channel. Launch,
         # leader identity, actual signals and the final census remain native.
         # Put it in the literal shared source so a bounded collector sees the
@@ -437,8 +430,14 @@ esac
         trace = self.root / "signals"
         outcomes = shlex.quote(str(self.root / "signal-outcomes"))
         core = core.replace("rch_signal_group() {", "rch_real_signal_group() {")
+        resume = '''
+if [ "$1" = TERM ]; then
+    rch_posix_signal_authorized TERM || return $?
+    kill -CONT -"$rch_pgid" || return 44
+fi
+''' if resume_before_term else ""
         core += ("\nrch_fixture_killed=0\nrch_signal_group() { printf '%s\\n' \"$1\" >> "
-                 + shlex.quote(str(trace)) + '; rch_real_signal_group "$@"; '
+                 + shlex.quote(str(trace)) + '; ' + resume + 'rch_real_signal_group "$@"; '
                  'rch_fixture_signal_status=$?; printf "%s:%s\\n" "$1" "$rch_fixture_signal_status" >> '
                  + outcomes + '; [ "$1:$rch_fixture_signal_status" != KILL:0 ] || rch_fixture_killed=1; '
                  'return "$rch_fixture_signal_status"; }\n')
@@ -458,7 +457,7 @@ rch_group_state() {
     rch_fixture_group_state
 }
 '''
-        script = self.diagnostic_protocol(PROTOCOL.replace(CORE, core)) + (
+        script = self.diagnostic_protocol(replace_protocol_source(PROTOCOL, CORE, core)) + (
             f"\nrch_remote_cancel {shlex.quote(str(self.receipt))} 115 term")
         started = time.monotonic()
         self.cancel_started = started
@@ -535,6 +534,10 @@ rch_read_process() {
             + self.blocking_payload())
         self.wait_ready(run[0])
         result, elapsed, signals = self.cancel_with_probe('''
+# Fix this fault workload at one 3s collection budget. Host load can otherwise
+# expand the adaptive budget to 8s before census and cleanup; adaptation has
+# separate production-budget coverage. Identity, signals and census stay real.
+rch_observation_budget() { rch_observation_seconds=3; }
 rch_read_process() {
     if [ "$1" != "$rch_pgid" ]; then sleep .4; fi
     rch_real_read_process "$1"
@@ -550,7 +553,7 @@ rch_read_process() {
         run = self.start_stable_witness()
         result, _, signals = self.cancel_with_probe('''
 rch_read_process() { rch_real_read_process "$1"; }
-''')
+''', resume_before_term=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(signals.startswith("TERM\n"), signals)
         self.assert_empty()
@@ -570,7 +573,7 @@ rch_read_process() { rch_real_read_process "$1"; }
         core += f'''
 rch_read_process() {{ sleep 15; rch_real_read_process "$1"; }}
 '''
-        script = PROTOCOL.replace(CORE, core) + "\n" + setup + f'''
+        script = replace_protocol_source(PROTOCOL, CORE, core) + "\n" + setup + f'''
 rch_witness_identity="$rch_boot:$rch_pgid:$rch_start"
 rch_witnesses={member}:{birth}
 rch_remote_witness_matches
@@ -687,20 +690,17 @@ if rch_remote_witness_matches; then exit 88; fi
         self.env["RCH_TEST_ADMISSION_ELAPSED"] = str(self.root / "elapsed")
         self.env["RCH_TEST_ADMISSION_STATE"] = str(unavailable)
         needle = "rch_group_state() {\n"
-        self.assertEqual(PROTOCOL.count(needle), 1)
-        fault = PROTOCOL.replace(needle, needle + '''
+        fault = replace_protocol_source(PROTOCOL, needle, needle + '''
     if [ "${__sl_admitted-}" = 0 ] && [ "${__sl_reason-}" = setup ] &&
         [ ! -f "$RCH_TEST_ADMISSION_AVAILABLE" ]; then
         printf 'observed\\n' >> "$RCH_TEST_ADMISSION_TRACE" || return 2
         return "$RCH_TEST_ADMISSION_STATE"
     fi
-''', 1)
+''')
         clock = "rch_scope_launch_clock() {"
-        self.assertEqual(fault.count(clock), 1)
-        fault = fault.replace(clock, "rch_fixture_admission_real_clock() {", 1)
-        boundary = "\nRCH_SCOPED_LAUNCH_SOURCE_104\n"
-        self.assertEqual(fault.count(boundary), 1)
-        return fault.replace(boundary, '''
+        fault = replace_protocol_source(fault, clock, "rch_fixture_admission_real_clock() {")
+        boundary = "rch_scope_launch_supervise() {"
+        return replace_protocol_source(fault, boundary, '''
 rch_scope_launch_clock() {
     rch_fixture_admission_real_clock || return $?
     if [ "${__sl_admitted-}" = 0 ] && [ "${__sl_reason-}" = setup ] &&
@@ -709,7 +709,7 @@ rch_scope_launch_clock() {
         rch_launch_now=$((__sl_setup_started + rch_fixture_elapsed))
     fi
 }
-''' + boundary, 1)
+''' + boundary)
 
     def wait_pending_admission(self, run):
         trace = self.root / "admission-polls"
@@ -833,7 +833,7 @@ rch_scope_launch_clock() {
         # the requested command nor an unconfirmed-execution verdict is valid.
         needle = "rch_scope_launch_child() {\n"
         self.assertEqual(PROTOCOL.count(needle), 1)
-        refused = PROTOCOL.replace(needle, needle + "    exit 125\n")
+        refused = replace_protocol_source(PROTOCOL, needle, needle + "    exit 125\n")
         out, err = self.finish(self.start("printf MUST_NOT_RUN", protocol=refused), 125)
         self.assertEqual(out, b"")
         self.assertIn(b"IDENTITY_UNAVAILABLE", err)
@@ -856,6 +856,7 @@ rch_scope_launch_clock() {
         self.release.touch()
         _, err = self.finish(run, 255)
         self.assertIn(b"RCH_SCOPED_COMPLETION_UNCONFIRMED", err)
+        self.assertIn(b"cleanup=0,record=42", err)
         result = self.observe(f"rch_read_record {shlex.quote(str(original))} 115 || exit $?; rch_group_state")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.receipt.read_bytes(), b"corrupted receipt\n")
@@ -869,6 +870,115 @@ rch_scope_launch_clock() {
         self.finish(run, 255)
         self.assert_empty()
 
+    def test_unavailable_process_census_cannot_grant_live_child_admission(self):
+        self.env["RCH_TEST_PAYLOAD_READY"] = str(self.ready)
+        observed = self.root / "unavailable-admission"
+        self.env["RCH_TEST_CENSUS_OBSERVED"] = str(observed)
+        needle = "rch_group_state() {\n"
+        self.assertEqual(PROTOCOL.count(needle), 1)
+        # Preserve the fork's requirement for a conclusive owned-group census.
+        # A live child and a valid receipt alone cannot open the payload gate.
+        # Keep cleanup on its real observation path after admission ends.
+        fault = replace_protocol_source(PROTOCOL,
+            needle, needle + '''
+    if [ "${__sl_admitted-}" = 0 ] && [ "${__sl_reason-}" = setup ] &&
+        [ ! -f "$RCH_TEST_PAYLOAD_READY" ]; then
+        : > "$RCH_TEST_CENSUS_OBSERVED"
+        return 2
+    fi
+''')
+        launch = (SOURCE / "remote_scoped_launch.sh").read_text()
+        adapted = launch.replace("rch_scope_launch_clock() {", "rch_fixture_live_child_clock() {") + '''
+rch_scope_launch_clock() {
+    rch_fixture_live_child_clock || return 1
+    if [ "${__sl_admitted-}" = 0 ] && [ "${__sl_reason-}" = setup ] &&
+        [ -f "$RCH_TEST_CENSUS_OBSERVED" ]; then
+        rch_launch_now=$__sl_setup_deadline
+    fi
+}
+'''
+        fault = replace_protocol_source(fault, launch, adapted)
+        payload = f"printf ready > {shlex.quote(str(self.ready))}; exit 7"
+        out, err = self.finish(self.start(payload, protocol=fault), 255)
+        self.assertTrue(observed.exists())
+        self.assertFalse(self.ready.exists())
+        self.assertFalse(Path(str(self.receipt) + ".supervisor.v1/go").exists())
+        self.assertEqual(out, b"")
+        self.assertIn(b"RCH_SCOPED_COMPLETION_UNCONFIRMED", err)
+        self.assert_empty()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process census budget")
+    def test_slow_real_process_census_preserves_completion_and_stops_background_work(self):
+        real_ps = shutil.which("ps", path=self.env.get("PATH"))
+        self.assertIsNotNone(real_ps)
+        binaries = self.root / "slow-ps"
+        binaries.mkdir()
+        trace = self.root / "census-trace"
+        order = self.root / "cleanup-order"
+        ps = binaries / "ps"
+        ps.write_text(f"#!{sys.executable}\n" + f'''
+import os, sys, time
+if "-e" in sys.argv:
+    with open({str(trace)!r}, "a") as output:
+        output.write("leader census\\n")
+    with open({str(order)!r}, "a") as output:
+        output.write("leader census\\n")
+    time.sleep(1.25)
+os.execv({real_ps!r}, ["ps", *sys.argv[1:]])
+''')
+        ps.chmod(0o700)
+        self.env["PATH"] = f"{binaries}:{self.env.get('PATH', os.defpath)}"
+        late = self.root / "late-write"
+        signal_needle = '    kill -"$1" -"$rch_pgid" 2>/dev/null || :\n'
+        self.assertEqual(PROTOCOL.count(quote_protocol_source(signal_needle)), 1)
+        protocol = replace_protocol_source(PROTOCOL,
+            signal_needle,
+            signal_needle + '    [ "$1" != KILL ] || printf "authorized KILL\\n" >> '
+            + shlex.quote(str(order)) + '\n')
+        payload = (f"(sleep 5; printf leaked > {shlex.quote(str(late))}) & "
+                   "printf result; printf diagnostic >&2; "
+                   f"printf 'payload complete\\n' >> {shlex.quote(str(order))}; exit 7")
+        out, err = self.finish(self.start(payload, protocol=protocol), 7)
+        self.assertEqual((out, err), (b"result", b"diagnostic"))
+        self.assertGreaterEqual(len(trace.read_text().splitlines()), 2)
+        events = order.read_text().splitlines()
+        completed = events.index("payload complete")
+        killed = events.index("authorized KILL")
+        self.assertGreater(completed, 0, "admission must observe the owned group")
+        self.assertEqual(killed, completed + 1, "cleanup must signal before its census")
+        self.assertIn("leader census", events[killed + 1:], "completion requires a post-KILL census")
+        self.assertEqual(events.count("leader census"), len(trace.read_text().splitlines()))
+        self.assertFalse(late.exists())
+        self.assert_empty()
+
+    def test_post_kill_incomplete_census_requires_later_complete_observation(self):
+        killed = self.root / "owned-kill"
+        retried = self.root / "census-retried"
+        self.env["RCH_TEST_KILLED"] = str(killed)
+        self.env["RCH_TEST_RETRIED"] = str(retried)
+        needle = "rch_group_state() {\n"
+        signal_needle = '    kill -"$1" -"$rch_pgid" 2>/dev/null || :\n'
+        self.assertEqual(PROTOCOL.count(needle), 1)
+        self.assertEqual(PROTOCOL.count(quote_protocol_source(signal_needle)), 1)
+        # Inject one unavailable observation after the real authenticated KILL.
+        # No process result or identity is faked; the next census must prove
+        # absence using the kernel, as does the independent assertion below.
+        fault = replace_protocol_source(PROTOCOL, needle, needle + '''    if [ -f "$RCH_TEST_KILLED" ] && [ ! -f "$RCH_TEST_RETRIED" ]; then
+        printf retried > "$RCH_TEST_RETRIED"
+        return 2
+    fi
+''')
+        fault = replace_protocol_source(fault, signal_needle,
+                                        signal_needle + '    [ "$1" != KILL ] || printf killed > "$RCH_TEST_KILLED"\n')
+        _, err = self.finish(self.start("exit 7", protocol=fault), 255)
+        self.assertIn(b"RCH_SCOPED_COMPLETION_UNCONFIRMED", err)
+        self.assertTrue(killed.exists())
+        self.assertTrue(retried.exists())
+        # The first call keeps its inconclusive result. A new native recovery
+        # can independently prove the recorded group's terminal state.
+        self.assertEqual(self.cancel("kill").returncode, 0)
+        self.assert_empty()
+
     def test_post_admission_census_loss_retains_uncertainty(self):
         loss = self.root / "census-unavailable"
         self.env["RCH_TEST_CENSUS_LOSS"] = str(loss)
@@ -876,13 +986,14 @@ rch_scope_launch_clock() {
         # identity/death evidence is supplied. Fresh recovery uses real census.
         needle = "rch_group_state() {\n"
         self.assertEqual(PROTOCOL.count(needle), 1)
-        fault = PROTOCOL.replace(needle, needle + '    [ ! -f "$RCH_TEST_CENSUS_LOSS" ] || return 2\n')
+        fault = replace_protocol_source(PROTOCOL, needle, needle + '    [ ! -f "$RCH_TEST_CENSUS_LOSS" ] || return 2\n')
         run = self.start(self.blocking_payload(), protocol=fault)
         self.wait_ready(run[0])
         loss.touch()
         self.release.touch()
         _, err = self.finish(run, 255)
         self.assertIn(b"RCH_SCOPED_COMPLETION_UNCONFIRMED", err)
+        self.assertIn(b"admitted=1,cleanup=44,record=0", err)
         self.assert_empty()
         self.assertEqual(self.cancel("kill").returncode, 0)
 
@@ -917,7 +1028,8 @@ rch_scope_launch_clock() {
 
 class DarwinPrimitives(unittest.TestCase):
     def run_adapter(self, body, data=None, boot_probe=None, env=None):
-        source = CORE.replace("rch_control_capture() {", "rch_native_control_capture() {")
+        source = (SOURCE / "wkr_locate.sh").read_text() + "\n"
+        source += CORE.replace("rch_control_capture() {", "rch_native_control_capture() {")
         source += (SOURCE / "remote_scoped_launch.sh").read_text()
         if boot_probe is not None:
             # Replace only the external sysctl executable. The production
@@ -966,6 +1078,7 @@ class DarwinPrimitives(unittest.TestCase):
                 result = self.run_adapter(f'''
 rch_pgid=42
 rch_scope_bound=0
+rch_observation_budget() {{ rch_observation_seconds=1; }}
 rch_control_capture() {{
     [ "$#" = 4 ] && [ "$1:$2:$3:$4" = '1s:ps:-axo:pid=,pgid=,stat=' ] || return 125
     {observed}
@@ -1109,6 +1222,8 @@ rch_recovery_boot_state
         result = self.boot_observation(
             "printf '%s\\n' '13572468-1234-4abc-8def-135724681357'; sleep 6\n",
             r'''
+# Production's budget grows with load; pin the bound this assertion checks.
+rch_observation_budget() { rch_observation_seconds=3; }
 rch_identified=1
 rch_boot=24681357-1234-4abc-8def-246813572468
 rch_recovery_boot_state

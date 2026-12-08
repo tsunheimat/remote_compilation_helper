@@ -1,4 +1,129 @@
-# Recovering Make outputs that include non-deliverable test fixtures
+# Selecting and recovering returned artifacts
+
+## Default Cargo build delivery
+
+Supported full Cargo builds retain a complete output receipt even when no
+additional artifact exclusions are configured. This extends output proof to
+literal `cargo build` commands with Cargo's default human output, including
+plain builds, full workspaces, libraries, broad or mixed target selectors and
+examples, and build-only `cargo test --no-run` / `cargo bench --no-run`. It
+applies on the durable Unix worker path with a resolved target directory.
+Existing named-executable capture keeps its original contract.
+
+Before publishing any files from this complete capture, RCH checks that every
+selected Cargo-reported executable, library and sidecar is present in the owned
+staging tree. A nonempty transfer cannot replace a missing output, and a stale file
+already present in the caller's target directory cannot satisfy the check.
+The existing output selection and cache exclusions remain in force; this proof
+does not turn compiler intermediates or arbitrary worker-private files into
+required deliverables.
+
+The original selection, capture mode and complete producer receipt are retained
+with the job. If collection is interrupted or one output is missing, recovery
+uses that same completed invocation without rebuilding it. No local output is
+published until the complete required set passes validation. A failed Cargo
+command keeps its original failure status and diagnostics.
+
+This automatic lane instruments only the default human output with the same
+Cargo JSON capture already used for named executable delivery. Explicit
+message formats, opaque flags, shell compounds, documentation/package commands,
+Zigbuild and transports without durable Unix output evidence keep their
+existing behavior. Existing named-executable caller JSON remains unchanged.
+Old recovery recipes retain their originally admitted contract; they are not
+silently upgraded during collection.
+
+## Cargo target exclusions
+
+Keep worker-private caches out of Cargo artifact return with committed project
+configuration in `.rch/config.toml`:
+
+```toml
+[transfer]
+cargo_retrieval_exclude_dirs = [
+  "debug/.wrapper-shims",
+  "debug/.kache-build-script-shims",
+  "release/.wrapper-shims",
+]
+```
+
+Each entry names an exact directory relative to the resolved Cargo target root,
+including custom `CARGO_TARGET_DIR` roots. Cross-compilation and custom profiles
+use their actual directory prefixes, such as
+`aarch64-unknown-linux-gnu/ci-fast/.wrapper-shims`. No globbing, traversal,
+absolute paths, empty components, trailing slashes, backslashes or colons are
+accepted. At most 128 directories of 4096 bytes each are supported. Built-in
+`incremental/`, `.fingerprint/`, `build/` and dep-info exclusions remain active.
+An exclusion does not match a same-prefix sibling or a same-named tree elsewhere.
+
+This opt-in applies to `cargo build`, ordinary `cargo zigbuild`, and build-only
+`cargo test --no-run` / `cargo bench --no-run`. It supports the bounded literal
+Cargo build grammar, including full workspaces, libraries, multiple binaries,
+profiles and target triples. The Unix durable execution path retains a complete
+Cargo JSON receipt and validates every Cargo-reported selected library, binary
+and sidecar before publishing anything. Required executables and priority
+includes cannot be excluded. Empty, incomplete or malformed output evidence
+and out-of-root executables refuse publication; one remaining file cannot stand
+in for a complete build. Rust `.rlib`/`.rmeta` and procedural-macro intermediates
+in a separate Cargo build directory remain outside target delivery, while every
+selected target-root library and executable is still required. Other library
+outputs outside that root refuse delivery. This also supports ordinary mirror
+builds that retain a configured `build.build-dir`.
+
+For Zigbuild, the accepted forms are `cargo zigbuild`,
+`cargo +toolchain zigbuild`, and the literal standalone invocations
+`cargo-zigbuild zigbuild`, `cargo-zigbuild build` or `cargo-zigbuild b`.
+Zigbuild requires the default message format and literal target triples without
+ABI-version suffixes. Select a toolchain through Cargo; standalone
+`cargo-zigbuild +toolchain ...` and `rustup run` wrappers are unsupported. An explicit
+`--target universal2-apple-darwin` is refused before execution because the
+plugin's universal2 mode does not forward a complete Cargo JSON stream. An empty
+exclusion list leaves existing Zigbuild behavior unchanged.
+
+The completed receipt must identify every explicitly requested target, including
+examples and mixed named/broad selections. Every relevant returning library
+format and sidecar must survive the original artifact policy. A named example
+requires a deliverable payload; dep-info (`.d`) and metadata (`.rmeta`) alone do
+not satisfy it, even when the original policy includes them. Malformed emitted
+paths or an invalid saved selection cannot establish a complete receipt. Unknown
+Cargo record reasons or target kinds refuse narrowing rather than establishing
+an incomplete output set from the remaining known records.
+
+Cargo-reported `.dSYM` debug-symbol bundles are required directories. Their
+staged contents must include regular files, and the entire bundle is checked
+for symlinks and other unsupported entries before publication. An exclusion
+cannot omit a required bundle or one of its subdirectories. Recovery confirms
+that bundle contents were published before reporting successful delivery.
+Explicit named Cargo JSON retains the bundle directory in `filenames` while
+binding its retained contents to the files published by the completed job.
+
+Full builds use their normal human output. Explicit caller JSON supports named
+build binaries and examples and named test or benchmark executables built with
+`--no-run`. Library examples retain their declared filenames and null executable.
+Unsupported explicit message formats, opaque flags, documentation/package
+commands and transports without durable Cargo evidence refuse before execution.
+Streaming check, clippy, ordinary test reports, non-Cargo commands and explicitly
+declared job results are unaffected.
+
+Size planning, payload retrieval, staged-file validation and detached recovery
+use the same persisted selection. Recovery retains the original exclusions even
+when current configuration changes; it never reruns the completed build to
+establish output completeness. An exclusion conflicting with an actual emitted
+output is reported after completion, before publication, with the attempt retained.
+
+`transfer.exclude_patterns` controls source upload only. Project-root
+`.rchignore` is not inherited by the separate Cargo target pull. The target
+root's own `.rchignore` keeps its existing guarded directory-only semantics;
+unlike the project configuration above, that file is removed by `cargo clean`.
+
+Before publication changes the recovery journal or destination, RCH rechecks the
+actual selected staged files against the retained Cargo output contract. A local
+`.rchignore` change cannot silently drop a required regular file or a file within
+a required bundle: a conflicting selection stops publication while retaining the
+stage and Cargo receipt. Correct the conflicting local ignore rule, then resume
+the same attempt with `rch jobs recover <wrapper-id>`; the completed build is not
+rerun.
+
+## Make outputs that include non-deliverable test fixtures
 
 Make artifact discovery is intentionally broad: a project may produce ordinary
 executables, object files, libraries, reports or distribution archives without
@@ -135,7 +260,8 @@ preflight still checks the payload allocation. Space checks are advisory:
 quotas, metadata allocation and concurrent writers can still fail a transfer.
 Neither a RAM-backed caller nor `TMPDIR` selects the durable staging volume.
 
-Only the staging-directory field is changed by relocation. The exact prior
+Relocation records the new staging directory and its private ownership receipt;
+the command, artifact policy and delivery checkpoints remain unchanged. The exact prior
 journal is retained in an `artifact-policy-<uuid>.before` file using the same
 synchronized backup mechanism as refinement. Old staged payloads, source
 archives and partial files are not copied, moved, rewritten or deleted.
@@ -159,3 +285,35 @@ location leaves that directory retained and the old location authoritative.
 Select another unused durable base for the next attempt; no automatic cleanup
 or adoption of the uncertain directory is authorized. The original journal
 filesystem must still have enough space for its small backup and atomic update.
+
+## Reclaiming completed retrieval payloads
+
+New retrieval stages record their directory identity and a private ownership
+marker before the first phase collects any bytes. Once eligible delivery and
+source retirement are durable, RCH releases the duplicate phase payloads and
+records completion in the recovery journal. Published caller outputs and the
+separate retained Cargo receipts remain available.
+
+If a process stops after retirement or during payload release, recovery repeats
+the unfinished release before acknowledging the job. The ordinary
+`rch jobs recover <wrapper-id>` path also performs this check for an already
+retired job. A changed directory identity, substituted path, or damaged ownership
+marker refuses cleanup and leaves the job available for recovery and inspection. Removal uses
+the held original directory descriptors and does not follow staged symlinks.
+
+A local cleanup failure preserves the original command result and recovery
+record. Both `rch exec` and the hook retain the admission for recovery and refuse
+automatic command replay. This local failure does not quarantine a worker whose
+execution already completed. After the original staging identity is available,
+recover that wrapper to finish cleanup and acknowledge its recorded result.
+
+The small identity directory and ownership marker remain after the payloads are
+released. A durable completion flag makes later recovery read-only for that
+stage, including any new files added afterward. Failed-delivery and pending
+publication evidence retains the existing recovery protections.
+
+Older or pre-existing stages without creation-time ownership evidence remain
+retained. Recovery does not adopt them for automatic cleanup, scan unrelated
+staging jobs, or reclaim the worker's retained source trees. This prevents new
+duplicate-output accumulation for owned stages; it does not remove historical
+orphaned payloads.

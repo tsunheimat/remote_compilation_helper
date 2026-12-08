@@ -13,6 +13,18 @@ rch_source_registry_health() (
         exit 74
     }
 
+    # Git for Windows ships no /var/tmp, so a plain mkdir of the authority
+    # failed every probe on such a worker until a human created the temp root.
+    # Create only a MISSING shared temp root above the authority (mkdir -p).
+    # An existing ancestor, or a dangling symlink in its place, is never
+    # repaired or followed; the managed directories below keep their checks.
+    ancestor=${authority%/*}
+    if [ -n "$ancestor" ] && [ ! -e "$ancestor" ] && [ ! -L "$ancestor" ]; then
+        (umask 022 && mkdir -p -m 1777 -- "$ancestor") 2>/dev/null || {
+            [ -d "$ancestor" ] || refuse_registry_health "$ancestor" mkdir
+        }
+    fi
+
     # Do not follow an authority/record-directory symlink, repair its permissions,
     # or silently choose another filesystem. /tmp itself may be a platform alias.
     # Concurrent first probes/builds may create the same directory; revalidate it
@@ -61,5 +73,32 @@ rch_source_registry_health() (
                 || refuse_registry_health "$directory" readback
         ) || exit 74
     done
+    df_available() {
+        {
+            IFS= read -r _ || return 1
+            read -r _ total _ avail _ || return 1
+        } <<RCH_DF_OUTPUT
+$1
+RCH_DF_OUTPUT
+        if [ "${2-}" = inodes ]; then
+            case "$total" in ''|0|*[!0-9]*) return 1 ;; esac
+        fi
+        case "$avail" in ''|*[!0-9]*) return 1 ;; esac
+        printf '%s\n' "$avail"
+    }
+
+    min_free_kb=${RCH_REGISTRY_MIN_FREE_KB:-65536}
+    case "$min_free_kb" in ''|*[!0-9]*) min_free_kb=65536 ;; esac
+    min_free_inodes=${RCH_REGISTRY_MIN_FREE_INODES:-1024}
+    case "$min_free_inodes" in ''|*[!0-9]*) min_free_inodes=1024 ;; esac
+    df_kb_out=$(df -Pk -- "$registry" 2>/dev/null) || df_kb_out=
+    free_kb=$(df_available "$df_kb_out" blocks) || free_kb=
+    df_inodes_out=$(df -Pi -- "$registry" 2>/dev/null) || df_inodes_out=
+    free_inodes=$(df_available "$df_inodes_out" inodes) || free_inodes=
+    if { [ -n "$free_kb" ] && [ "$free_kb" -lt "$min_free_kb" ]; } \
+        || { [ -n "$free_inodes" ] && [ "$free_inodes" -lt "$min_free_inodes" ]; }; then
+        printf 'RCH_SOURCE_REGISTRY_PRESSURE %s: insufficient-headroom\n' "$registry" >&2
+        exit 75
+    fi
     printf 'health_check\n'
 )

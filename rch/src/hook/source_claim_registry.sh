@@ -14,6 +14,20 @@ pending="$registry/$token.$digest.pending"
 released="$registry/released/$token.$digest.claim"
 cancelled="$registry/cancelled/$token.$digest.claim"
 cancelling="$registry/$token.$digest.cancelling"
+rch_claim_stage=validation
+rch_claim_diagnosed=0
+claim_exit() {
+    status=$?
+    if [ "$status" -ne 0 ] && [ "$rch_claim_diagnosed" -eq 0 ]; then
+        printf 'RCH_SOURCE_REGISTRY_INTERRUPTED operation=%s stage=%s status=%s identity=%s\n' \
+            "$operation" "$rch_claim_stage" "$status" "$token" >&2
+    fi
+}
+trap claim_exit 0
+legacy_registry=${RCH_LEGACY_SOURCE_CLAIM_REGISTRY-}
+if [ -z "$legacy_registry" ] && [ "$registry" = "/var/tmp/rch-source-authority-locks/claims-v1" ]; then
+    legacy_registry="/tmp/rch-source-authority-locks/claims-v1"
+fi
 
 # This transaction already names every record and containing-directory barrier.
 # GNU sync -f calls syncfs, and uutils 0.10 sync FILE calls global sync(). Both
@@ -21,28 +35,42 @@ cancelling="$registry/$token.$digest.cancelling"
 # Explicit fsync preserves data, metadata and every checked directory barrier.
 # The local adapter also covers the shared record helpers without changing
 # their GC callers outside this transaction. Topology's -d calls also need a
-# directory fsync, not an implementation-dependent utility invocation. Python
-# is already required by namespace custody. Missing Python fails closed.
+# directory fsync, not an implementation-dependent utility invocation. The
+# native worker command must be present and speak the exact barrier protocol.
 sync() {
     case "${1-}" in
         -f|-d)
             shift
             if [ "${1-}" = -- ]; then shift; fi
             [ "$#" -eq 1 ] && [ -n "$1" ] || return 1
-            python3 -I -S -c 'import os, stat, sys
-fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-try:
-    mode = os.fstat(fd).st_mode
-    if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-        raise OSError("not a record or directory")
-    os.fsync(fd)
-finally: os.close(fd)' "$1"
+            if ! rch_wkr_locate; then
+                printf '%s\n' 'RCH_FILE_SYNC_UNCONFIRMED rch-wkr is not installed on this worker' >&2
+                return 74
+            fi
+            if ! rch_claim_sync_probe=$("$RCH_WKR" file-sync probe) \
+                || [ "$rch_claim_sync_probe" != 'rch-wkr file-sync v1' ]; then
+                printf '%s\n' 'RCH_FILE_SYNC_UNCONFIRMED deploy the matching rch-wkr with file-sync support' >&2
+                return 74
+            fi
+            "$RCH_WKR" file-sync sync "$1"
             ;;
         *) return 1 ;;
     esac
 }
 
 refuse() {
+    rch_claim_diagnosed=1
+    case "$1" in
+        *cancelling*|*'intent cancelled'*|*'cancellation is unfinished'*)
+            printf 'RCH_SOURCE_CANCELLATION_FENCE identity=%s operation=%s\n' "$token" "$operation" >&2
+            ;;
+    esac
+    case "${rch_claim_stage-validation}" in
+        publication|confirmation)
+            printf 'RCH_SOURCE_REGISTRY_PUBLICATION_UNCONFIRMED identity=%s operation=%s stage=%s\n' \
+                "$token" "$operation" "$rch_claim_stage" >&2
+            ;;
+    esac
     printf 'RCH: durable source ownership: %s\n' "$1" >&2
     exit 73
 }
@@ -52,6 +80,7 @@ refuse() {
 busy() {
     case "$operation" in
         try-acquire|topology)
+            rch_claim_diagnosed=1
             printf 'RCH: durable source ownership: %s\n' "$1" >&2
             exit 75
             ;;
@@ -68,17 +97,58 @@ matches_request() {
     printf '%s\n' "$requested" | cmp -s - "$1" || refuse 'source claim roots changed'
 }
 
-# A visible rename is not a durable acknowledgment. An earlier transaction
-# may have moved this exact record and then lost its connection or failed its
-# final sync. Re-establish the barriers even on an otherwise read-only retry,
+# A visible link or rename is not a durable acknowledgment. An earlier
+# transaction may have published this exact record and then lost its connection
+# or failed its final sync. Re-establish the barriers on an otherwise read-only retry,
 # before emitting any authority/retirement verdict. Callers validate the record
 # and its state first; this helper never creates, moves or repairs a claim.
 confirm_durable_record() {
+    rch_claim_stage=confirmation
     sync -f "$1" && sync -f "${1%/*}" \
         || refuse 'cannot confirm durable source record'
     if [ "${1%/*}" != "$registry" ]; then
         sync -f "$registry" || refuse 'cannot confirm durable source transition'
     fi
+}
+
+# Cancellation records have the same immutable closure as their existing
+# claim, fence or receipt. Reuse those bytes without allocating another inode
+# or copying up to 32 MiB after a build has filled the worker. Linking can still
+# need filesystem metadata space; every failure remains unconfirmed. Keep the
+# source name, bind both directories and records without following symlinks,
+# and never overwrite an appeared destination. The caller has already checked
+# the complete identity state under the activity and metadata locks.
+link_cancellation_record() {
+    matches_request "$1"
+    if ! rch_wkr_locate; then
+        printf '%s\n' 'RCH_SOURCE_CLAIM_LINK_FAILED rch-wkr is not installed on this worker' >&2
+        return 1
+    fi
+    if ! rch_claim_link_probe=$("$RCH_WKR" source-claim-link probe </dev/null) \
+        || [ "$rch_claim_link_probe" != 'rch-wkr source-claim-link v1' ]; then
+        printf '%s\n' 'RCH_SOURCE_CLAIM_LINK_FAILED deploy the matching rch-wkr with source-claim-link support' >&2
+        return 1
+    fi
+    printf '%s\n' "$requested" | "$RCH_WKR" source-claim-link link \
+        "$registry" "$1" "$2" "$token" "$digest"
+}
+
+# Call only after confirming the exact completed cancellation receipt. Older
+# unowned cancellations moved their only fence into cancelled/. A retry must
+# restore its permanent fence before acknowledging that terminal state again.
+# Quarantined intents retain their original hard-link evidence unchanged.
+confirm_cancellation_fence() {
+    if [ -e "$cancelling" ] || [ -L "$cancelling" ]; then
+        if ! rch_claim_quarantine_fence "$registry" "$cancelling"; then
+            matches_request "$cancelling"
+        fi
+    else
+        rch_claim_stage=publication
+        link_cancellation_record "$cancelled" "$cancelling" \
+            || refuse 'cannot persist settled cancellation fence'
+        matches_request "$cancelling"
+    fi
+    confirm_durable_record "$cancelling"
 }
 
 # A mutator's exit status is not proof that the requested alias was established:
@@ -129,9 +199,18 @@ physical_roots() {
     # No physical result is cached across transactions: aliases may change.
     LC_ALL=C
     export LC_ALL
+    physical_framing=${1-}
+    case "$physical_framing" in ''|complete) ;; *) refuse 'invalid physical source framing' ;; esac
+    physical_complete=0
     set --
     batch_bytes=0
     while IFS= read -r batch_root || [ -n "$batch_root" ]; do
+        if [ "$physical_framing" = complete ] && [ "$batch_root" = RCH_PHYSICAL_ROOTS_END ]; then
+            [ "$physical_complete" -eq 0 ] || refuse 'duplicate physical source end marker'
+            physical_complete=1
+            continue
+        fi
+        [ "$physical_complete" -eq 0 ] || refuse 'physical source data after end marker'
         root_bytes=$((${#batch_root} + 1))
         [ "$root_bytes" -le 61440 ] || refuse 'physical source root exceeds argument budget'
         if [ "$#" -ge 64 ] || [ "$((batch_bytes + root_bytes))" -gt 61440 ]; then
@@ -142,6 +221,9 @@ physical_roots() {
         set -- "$@" "$batch_root"
         batch_bytes=$((batch_bytes + root_bytes))
     done
+    if [ "$physical_framing" = complete ] && [ "$physical_complete" -ne 1 ]; then
+        refuse 'incomplete physical source input'
+    fi
     if [ "$#" -gt 0 ]; then
         physical_batch "$@"
     fi
@@ -153,13 +235,19 @@ closures_overlap() {
     # worker registry. A trie stores each component once, rather than copying
     # every ancestor prefix of every root. Names remain literal byte strings.
     # The roots stay on stdin (never awk -v or exec argv, both of which impose
-    # extra interpretation/size limits). $2 selects a validated record file or
-    # already resolved roots. Explicit framing detects a failed producer even
+    # extra interpretation/size limits). $2 selects a validated record file,
+    # resolved roots, or a complete validated inventory batch. Explicit framing
+    # detects a failed producer even
     # on POSIX shells without pipefail; no partial inventory proves disjointness.
     overlap_verdict=$(
         {
             printf '%s\n' "$1" &&
-            printf 'RCH_HELD_ROOTS_BEGIN\n' &&
+            {
+                case "$2" in
+                    (inventory) printf 'RCH_HELD_INVENTORY_BEGIN\n' ;;
+                    (*) printf 'RCH_HELD_ROOTS_BEGIN\n' ;;
+                esac
+            } &&
             {
                 # Leading-paren patterns: bash 3.2 (macOS /bin/sh) misparses
                 # a bare `pattern)` inside $(...) as closing the substitution.
@@ -168,6 +256,7 @@ closures_overlap() {
                     # refuses below, a corrupt record cannot pass as valid.
                     (file) LC_ALL=C tr '\000' '\r' < "$3" ;;
                     (roots) printf '%s\n' "$3" ;;
+                    (inventory) emit_held_claim_roots "$3" ;;
                     (*) false ;;
                 esac
             } &&
@@ -177,18 +266,31 @@ closures_overlap() {
             # and index(s, "") is 1, which refused every root. A shell value
             # cannot carry NUL either, so the check needs a real NUL to test.
             BEGIN { nodes = 1; phase = 0; nul = sprintf("%c", 0) }
-            $0 == "RCH_HELD_ROOTS_BEGIN" {
+            $0 == "RCH_HELD_ROOTS_BEGIN" || $0 == "RCH_HELD_INVENTORY_BEGIN" {
                 if (phase != 0 || !wanted) bad = 1
+                inventory = ($0 == "RCH_HELD_INVENTORY_BEGIN")
                 phase = 1
                 next
             }
+            $0 == "RCH_HELD_RECORD_BEGIN" {
+                if (phase != 1 || !inventory || record_open) bad = 1
+                record_open = 1
+                record_roots = 0
+                next
+            }
+            $0 == "RCH_HELD_RECORD_END" {
+                if (phase != 1 || !inventory || !record_open || !record_roots) bad = 1
+                record_open = 0
+                next
+            }
             $0 == "RCH_ROOTS_END" {
-                if (phase != 1 || !held) bad = 1
+                if (phase != 1 || !held || record_open) bad = 1
                 phase = 2
                 next
             }
             {
-                if (phase > 1 || substr($0, 1, 1) != "/" ||
+                if (phase > 1 || (phase == 1 && inventory && !record_open) ||
+                    substr($0, 1, 1) != "/" ||
                     index($0, "\r") || (length(nul) == 1 && index($0, nul))) {
                     bad = 1
                     next
@@ -214,6 +316,7 @@ closures_overlap() {
                     terminal[node] = 1
                 } else {
                     held++
+                    record_roots++
                     if (terminal[node]) overlap = 1
                     for (i = 2; i <= count; i++) {
                         key = node SUBSEP parts[i]
@@ -239,6 +342,238 @@ closures_overlap() {
         disjoint) return 1 ;;
         *) refuse 'invalid source root comparison verdict' ;;
     esac
+}
+
+# Reuse the requested index for a batch of owners, not once per record. Start
+# with one owner so an immediate conflict still returns promptly, then double
+# up to 64. This bounds buffered names (~13 KiB), avoids quadratic string
+# growth, and checks every owner without building a worker-wide root union.
+# Quarantine and identity validation still precede any overlap verdict.
+check_held_claims() {
+    held_claim_names=
+    held_batch_count=0
+    held_batch_limit=1
+    for held in "$registry"/*.claim "$registry"/*.pending; do
+        [ -e "$held" ] || [ -L "$held" ] || continue
+        case "$held" in *.pending)
+            if ! rch_claim_record_valid "$held"; then
+                [ "$operation" != cancel ] || refuse 'incomplete competing source publication'
+                rch_claim_quarantine_pending "$registry" "$held" || refuse 'cannot quarantine pending claim'
+                continue
+            fi
+            ;;
+        esac
+        validate_record "$held"
+        case "${held##*/}" in "$token".*)
+            case "$operation" in recover|cancel) ;; *) refuse 'source identity already claimed' ;; esac
+            [ "$held" = "$active" ] || [ "$held" = "$pending" ] || refuse 'source identity roots changed'
+            matches_request "$held"
+            continue
+            ;;
+        esac
+        if [ -z "$held_claim_names" ]; then
+            held_claim_names=${held##*/}
+        else
+            held_claim_names="$held_claim_names
+${held##*/}"
+        fi
+        held_batch_count=$((held_batch_count + 1))
+        if [ "$held_batch_count" -eq "$held_batch_limit" ]; then
+            check_held_claim_batch
+        fi
+    done
+    if [ -n "${legacy_registry-}" ] && [ "$legacy_registry" != "$registry" ] \
+        && [ ! -L "$legacy_registry" ] && [ -d "$legacy_registry" ]; then
+        for held in "$legacy_registry"/*.claim "$legacy_registry"/*.pending; do
+            [ -e "$held" ] || [ -L "$held" ] || continue
+            case "$held" in *.pending)
+                if ! rch_claim_record_valid "$held"; then
+                    [ "$operation" != cancel ] || refuse 'incomplete competing source publication'
+                    continue
+                fi
+                ;;
+            esac
+            validate_record "$held"
+            case "${held##*/}" in "$token".*)
+                refuse 'source identity exists in conflicting registry namespace'
+                ;;
+            esac
+            if [ -z "$held_claim_names" ]; then
+                held_claim_names=$held
+            else
+                held_claim_names="$held_claim_names
+$held"
+            fi
+            held_batch_count=$((held_batch_count + 1))
+            if [ "$held_batch_count" -eq "$held_batch_limit" ]; then
+                check_held_claim_batch
+            fi
+        done
+    fi
+    if [ "$held_batch_count" -gt 0 ]; then
+        check_held_claim_batch
+    fi
+}
+
+check_held_claim_batch() {
+    if closures_overlap "$requested" inventory lexical; then
+        describe_cancelling_overlap lexical
+        busy 'unfinished overlapping source owner'
+    fi
+    if closures_overlap "$requested_physical" inventory physical; then
+        describe_cancelling_overlap physical
+        busy 'unfinished overlapping physical source owner'
+    fi
+    held_claim_names=
+    held_batch_count=0
+    if [ "$held_batch_limit" -lt 64 ]; then
+        held_batch_limit=$((held_batch_limit * 2))
+    fi
+}
+
+describe_cancelling_overlap() (
+    # Only the rejected batch is examined again. Name an actual overlapping
+    # cancelling owner, not an unrelated marker elsewhere on the worker.
+    # Names are already validated and newline-delimited. Iterate in memory:
+    # a large legacy inventory must not allocate a shell heredoc on a full disk.
+    # Isolate splitting/glob policy from the transaction and its caller.
+    IFS='
+'
+    set -f
+    for held_name in $held_claim_names; do
+        case "$held_name" in
+            /*) held_path=$held_name ;;
+            *) held_path="$registry/$held_name" ;;
+        esac
+        held_fence="${held_path%.*}.cancelling"
+        [ -e "$held_fence" ] || [ -L "$held_fence" ] || continue
+        if [ "$1" = lexical ]; then
+            closures_overlap "$requested" file "$held_path" || continue
+        else
+            held_physical=$(physical_roots < "$held_path") \
+                || refuse 'cannot describe cancelling physical owner'
+            closures_overlap "$requested_physical" roots "$held_physical" || continue
+        fi
+        held_identity=${held_path##*/}
+        printf 'RCH_SOURCE_CANCELLATION_FENCE identity=%s record=%s\n' \
+            "${held_identity%%.*}" "$held_fence" >&2
+        return 0
+    done
+)
+
+emit_held_claim_roots() (
+    IFS='
+'
+    set -f
+    for held_name in $held_claim_names; do
+        # Individual framing prevents an unterminated/empty record from being
+        # hidden by concatenation with the next owner's roots. The outer end
+        # marker is emitted ONLY if every read/resolution succeeds.
+        case "$held_name" in
+            /*) held_path=$held_name ;;
+            *) held_path="$registry/$held_name" ;;
+        esac
+        printf 'RCH_HELD_RECORD_BEGIN\n' || return 1
+        case "$1" in
+            lexical) LC_ALL=C tr '\000' '\r' < "$held_path" || return 1 ;;
+            physical) physical_roots < "$held_path" || return 1 ;;
+            *) return 1 ;;
+        esac
+        printf 'RCH_HELD_RECORD_END\n' || return 1
+    done
+)
+
+prune_terminal_claims() {
+    retention_minutes=${RCH_SOURCE_CLAIM_RETENTION_MINUTES:-1440}
+    case "$retention_minutes" in
+        ''|*[!0-9]*) retention_minutes=1440 ;;
+    esac
+    # A released claim is the only durable proof when the dispatcher loses
+    # the release reply before checkpointing sources_released. Its age does
+    # not prove the dispatcher acknowledged it: deleting it strands restart
+    # recovery and allows a delayed initial acquire to revive the same token.
+    # Unlike cancelled receipts, no permanent release fence remains elsewhere.
+    # Retain released/ until a separate durable acknowledgement/retention
+    # protocol can preserve both recovery proof and delayed-request fencing.
+    terminal_dir="$registry/cancelled"
+    [ ! -L "$terminal_dir" ] && [ -d "$terminal_dir" ] \
+        && [ ! -L "$registry/released" ] && [ ! -L "$registry/quarantine" ] || return 0
+    # A cancelled receipt may be the last complete evidence after a dispatcher
+    # crash. Age never proves that its delayed acquire cannot still arrive.
+    # Bound the added validation work under this metadata mutex; unknown early
+    # candidates can defer later collection. This bounds candidate confirmations,
+    # not filesystem latency or the existing directory enumeration.
+    find "$terminal_dir" -maxdepth 1 -type f -name '*.claim' \
+        ! -name "$token.*" -mmin +"$retention_minutes" -print 2>/dev/null |
+    (
+        gc_checked=0
+        while IFS= read -r gc_receipt; do
+            [ "$gc_checked" -lt 16 ] || break
+            gc_checked=$((gc_checked + 1))
+            [ "${gc_receipt%/*}" = "$terminal_dir" ] || continue
+            rch_claim_record_valid "$gc_receipt" || continue
+            gc_token=$__rch_token
+            gc_fence="$registry/$__rch_token.$__rch_digest.cancelling"
+            rch_claim_record_valid "$gc_fence" || continue
+            cmp -s "$gc_receipt" "$gc_fence" || continue
+            gc_conflict=0
+            for gc_other in "$registry/$gc_token."* "$registry/released/$gc_token."* \
+                "$registry/cancelled/$gc_token."* "$registry/quarantine/$gc_token."*; do
+                [ -e "$gc_other" ] || [ -L "$gc_other" ] || continue
+                [ "$gc_other" = "$gc_receipt" ] || [ "$gc_other" = "$gc_fence" ] || {
+                    if [ "$gc_other" = "$registry/$gc_token.activity.lock" ] \
+                        && [ ! -L "$gc_other" ] && [ -f "$gc_other" ]; then
+                        continue
+                    fi
+                    gc_conflict=1
+                    break
+                }
+            done
+            [ "$gc_conflict" -eq 0 ] || continue
+            # Incomplete quarantine fences need the full receipt for recovery.
+            # Only a complete matching fence, durably retained in this registry,
+            # can replace it. A failed barrier preserves every existing record.
+            if ! sync -f "$gc_fence" || ! sync -f "$registry"; then
+                printf 'RCH_SOURCE_CLAIM_RETENTION_DEFERRED %s\n' "$gc_receipt" >&2
+                continue
+            fi
+            find "$gc_receipt" -maxdepth 0 -type f -mmin +"$retention_minutes" \
+                -delete 2>/dev/null || true
+        done
+    ) || true
+}
+
+df_available() {
+    {
+        IFS= read -r _ || return 1
+        read -r _ total _ avail _ || return 1
+    } <<RCH_DF_OUTPUT
+$1
+RCH_DF_OUTPUT
+    if [ "${2-}" = inodes ]; then
+        case "$total" in ''|0|*[!0-9]*) return 1 ;; esac
+    fi
+    case "$avail" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$avail"
+}
+
+check_registry_headroom() {
+    min_free_kb=${RCH_REGISTRY_MIN_FREE_KB:-4096}
+    case "$min_free_kb" in ''|*[!0-9]*) min_free_kb=4096 ;; esac
+    min_free_inodes=${RCH_REGISTRY_MIN_FREE_INODES:-256}
+    case "$min_free_inodes" in ''|*[!0-9]*) min_free_inodes=256 ;; esac
+    df_kb_out=$(df -Pk -- "$registry" 2>/dev/null) || df_kb_out=
+    free_kb=$(df_available "$df_kb_out" blocks) || free_kb=
+    if [ -n "$free_kb" ] && [ "$free_kb" -lt "$min_free_kb" ]; then
+        printf 'RCH_SOURCE_CLAIM_WRITE_FAILED %s/.headroom-free-kb-%s\n' "$registry" "$free_kb" >&2
+        refuse 'source claim registry below reserved headroom'
+    fi
+    df_inodes_out=$(df -Pi -- "$registry" 2>/dev/null) || df_inodes_out=
+    free_inodes=$(df_available "$df_inodes_out" inodes) || free_inodes=
+    if [ -n "$free_inodes" ] && [ "$free_inodes" -lt "$min_free_inodes" ]; then
+        printf 'RCH_SOURCE_CLAIM_WRITE_FAILED %s/.headroom-free-inodes-%s\n' "$registry" "$free_inodes" >&2
+        refuse 'source claim registry below reserved inode headroom'
+    fi
 }
 
 # rch <= 2.1.16 created .cancelling with a plain `set -C` redirect, so a full
@@ -280,6 +615,16 @@ for previous in "$registry/$token."*.claim "$registry/$token."*.pending \
     "$registry/cancelled/$token."*.claim; do
     [ -e "$previous" ] || [ -L "$previous" ] || continue
     case "$previous" in *.pending)
+        case "$operation" in
+            settle-cancel|cancellation-state) refuse 'unfinished claim transition during namespace reconciliation' ;;
+            locate)
+                # Discovery may bind a complete interrupted publication, but
+                # must not quarantine or repair an incomplete one as a side
+                # effect of locating an old dispatcher's namespace.
+                rch_claim_record_valid "$previous" \
+                    || refuse 'incomplete pending source namespace evidence'
+                ;;
+        esac
         if ! rch_claim_record_valid "$previous"; then
             rch_claim_quarantine_pending "$registry" "$previous" || refuse 'cannot quarantine pending claim'
             continue
@@ -303,7 +648,7 @@ for previous in "$registry/quarantine/$token."*.pending; do
     [ -e "$previous" ] || [ -L "$previous" ] || continue
     [ ! -L "$previous" ] && [ -f "$previous" ] || refuse 'invalid quarantined claim'
     [ "$previous" = "$registry/quarantine/$token.$digest.pending" ] || refuse 'quarantined source identity roots changed'
-    case "$operation" in acquire|try-acquire|recover|topology) refuse 'source intent has an incomplete quarantined claim' ;; esac
+    case "$operation" in acquire|try-acquire|recover|topology|cancellation-state) refuse 'source intent has an incomplete quarantined claim' ;; esac
 done
 
 # Terminal replies retire the caller's recovery obligations. Validate the
@@ -326,6 +671,124 @@ if [ -e "$cancelled" ] || [ -L "$cancelled" ]; then
     done
 fi
 
+# Recovery must distinguish an already requested cancellation from a completed
+# one. A dispatcher can die after persisting its tree/pair retirement but before
+# finish-cancel, or the completed receipt can expire while its permanent fence
+# remains. Neither frontier may resume normal source activity. This observation
+# grants no cleanup authority: the caller still needs its owned durable journal
+# and exact retirement evidence before the normal cancel/finish-cancel protocol.
+# Do not repair, promote, quarantine or manufacture evidence during discovery.
+if [ "$operation" = cancellation-state ]; then
+    for record in "$registry/$token."* "$registry/released/$token."* \
+        "$registry/cancelled/$token."* "$registry/quarantine/$token."*; do
+        [ -e "$record" ] || [ -L "$record" ] || continue
+        case "$record" in
+            "$active"|"$released"|"$cancelled"|"$cancelling") ;;
+            "$registry/$token.activity.lock")
+                [ ! -L "$record" ] && [ -f "$record" ] \
+                    || refuse 'invalid activity lock during cancellation discovery'
+                ;;
+            *) refuse 'unrecognized source identity evidence during cancellation discovery' ;;
+        esac
+    done
+    cancellation_found=0
+    for record in "$cancelling" "$cancelled"; do
+        [ -e "$record" ] || [ -L "$record" ] || continue
+        matches_request "$record"
+        confirm_durable_record "$record"
+        cancellation_found=1
+    done
+    if [ "$cancellation_found" -eq 1 ]; then
+        printf cancellation
+    else
+        printf pending
+    fi
+    exit 0
+fi
+
+# Discovery binds an old dispatcher journal to existing worker evidence. It
+# never promotes a pending write, grants cleanup, or changes a source path.
+# The caller holds both namespace metadata locks and persists the result before
+# requesting any worker mutation. A later authorizing transaction must still
+# revalidate ownership and competing lexical/physical roots under those locks.
+if [ "$operation" = locate ]; then
+    if [ -e "$pending" ] || [ -L "$pending" ]; then
+        # A complete pending claim already excludes overlapping admission but
+        # has never granted activity. Legacy recovery must locate this exact
+        # namespace before it can use the normal recover/cancel transitions.
+        # Confirm only an isolated publication; no promotion, source access or
+        # retirement is authorized by this namespace observation.
+        matches_request "$pending"
+        for conflict in "$active" "$released" "$cancelled" "$cancelling" \
+            "$registry/quarantine/$token.$digest.pending"; do
+            [ ! -e "$conflict" ] && [ ! -L "$conflict" ] \
+                || refuse 'pending source namespace has conflicting ownership'
+        done
+        confirm_durable_record "$pending"
+        printf located
+        exit 0
+    fi
+    if [ -e "$registry/quarantine/$token.$digest.pending" ] \
+        || [ -L "$registry/quarantine/$token.$digest.pending" ]; then
+        [ -e "$cancelled" ] && rch_claim_quarantine_fence "$registry" "$cancelling" \
+            || refuse 'source namespace has incomplete quarantined ownership'
+    fi
+    located=0
+    for record in "$active" "$released" "$cancelled" "$cancelling"; do
+        [ -e "$record" ] || [ -L "$record" ] || continue
+        if [ "$record" != "$cancelling" ] \
+            || ! rch_claim_quarantine_fence "$registry" "$record"; then
+            matches_request "$record"
+        fi
+        confirm_durable_record "$record"
+        located=1
+    done
+    [ "$located" -eq 1 ] || refuse 'no exact source namespace evidence'
+    printf located
+    exit 0
+fi
+
+# The caller owns the exact retired dispatcher journal AND holds this token's
+# activity lock before this metadata lock. The cancellation fence blocks late
+# normal activity; draining activity excludes already admitted work/cleanup.
+# Moving the active record then also rejects queued cleanup. No source path is
+# inspected or changed here. Local acknowledgement alone is never sufficient.
+# Keep the marker: receipt GC can prune cancelled/*.claim, and the marker must
+# still reject delayed acquire/recover requests for this identity afterwards.
+if [ "$operation" = settle-cancel ]; then
+    [ ! -e "$released" ] && [ ! -L "$released" ] \
+        || refuse 'released source grant is not a cancellation'
+    [ ! -e "$pending" ] && [ ! -L "$pending" ] \
+        || refuse 'unfinished claim transition during terminal cancellation'
+    if [ -e "$cancelled" ] || [ -L "$cancelled" ]; then
+        matches_request "$cancelled"
+        confirm_durable_record "$cancelled"
+        confirm_cancellation_fence
+        printf settled
+        exit 0
+    fi
+    matches_request "$cancelling"
+    [ ! -e "$registry/quarantine/$token.$digest.pending" ] \
+        && [ ! -L "$registry/quarantine/$token.$digest.pending" ] \
+        || refuse 'terminal cancellation has quarantined ownership'
+    confirm_durable_record "$cancelling"
+    rch_claim_stage=publication
+    if [ -e "$active" ] || [ -L "$active" ]; then
+        matches_request "$active"
+        mv -- "$active" "$cancelled" || refuse 'cannot settle active cancellation'
+    else
+        # A valid marker without any grant denies both normal and cleanup
+        # activity. With activity drained and this caller's fully retired
+        # journal, it is safe to acknowledge that denial (including after
+        # receipt GC). This does not manufacture source or cleanup authority.
+        link_cancellation_record "$cancelling" "$cancelled" \
+            || refuse 'cannot settle fenced unowned cancellation'
+    fi
+    confirm_durable_record "$cancelled"
+    printf settled
+    exit 0
+fi
+
 if [ "$operation" = cancel ]; then
     if [ -e "$released" ] || [ -L "$released" ]; then
         refuse 'executed source grant was released, not cancelled'
@@ -333,6 +796,7 @@ if [ "$operation" = cancel ]; then
     if [ -e "$cancelled" ] || [ -L "$cancelled" ]; then
         matches_request "$cancelled"
         confirm_durable_record "$cancelled"
+        confirm_cancellation_fence
         printf unowned
         exit 0
     fi
@@ -350,6 +814,20 @@ if [ "$operation" = cancel ]; then
         [ ! -e "$pending" ] && [ ! -L "$pending" ] || refuse 'duplicate source grant'
     elif [ -e "$pending" ] || [ -L "$pending" ]; then
         matches_request "$pending"
+    fi
+    if [ -e "$active" ] || [ -e "$pending" ]; then
+        # Cancellation authorizes cleanup access. A legacy claim alone cannot
+        # override a current writer admitted after a namespace migration.
+        # Check both namespaces before any promotion or cancellation write;
+        # keep the valid active blocker until cleanup finishes.
+        requested_physical=$(
+            # The final non-path marker makes a failed producer a refusal,
+            # never a partial closure that appears physically disjoint.
+            printf '%s\nRCH_PHYSICAL_ROOTS_END\n' "$requested" | physical_roots complete
+        ) || refuse 'cannot resolve cancellation source roots'
+        check_held_claims
+    fi
+    if [ -e "$pending" ] || [ -L "$pending" ]; then
         # Complete only an already persisted identical pending claim. It has
         # already excluded competing owners, even if readiness was not sent.
         sync -f "$pending"
@@ -358,10 +836,15 @@ if [ "$operation" = cancel ]; then
     if [ -e "$cancelling" ] || [ -L "$cancelling" ]; then
         matches_request "$cancelling"
     else
-        rch_claim_write_atomic "$registry" "$cancelling" "$digest" "$requested" || refuse 'cannot persist source cancellation'
+        rch_claim_stage=publication
+        if [ -e "$active" ]; then
+            link_cancellation_record "$active" "$cancelling" || refuse 'cannot persist source cancellation'
+        else
+            rch_claim_write_atomic "$registry" "$cancelling" "$digest" "$requested" || refuse 'cannot persist source cancellation'
+        fi
         matches_request "$cancelling"
     fi
-    sync -f "$cancelling"
+    confirm_durable_record "$cancelling"
     if [ -e "$active" ]; then
         # Keep the active record as a durable overlap blocker through cleanup.
         # Normal activity refuses this marker; cleanup gets its own checked
@@ -371,7 +854,12 @@ if [ "$operation" = cancel ]; then
     else
         # An absent intent never acquired source rights. Its tombstone fences
         # delayed acquisition but grants no authority to inspect/remove a tree.
-        mv -- "$cancelling" "$cancelled"
+        # Keep that fence before the reply: the dispatcher can disappear before
+        # settlement, and receipt retention must never revive its queued acquire.
+        rch_claim_stage=publication
+        link_cancellation_record "$cancelling" "$cancelled" \
+            || refuse 'cannot persist unowned source cancellation'
+        matches_request "$cancelled"
         confirm_durable_record "$cancelled"
         printf unowned
     fi
@@ -382,13 +870,16 @@ if [ "$operation" = finish-cancel ]; then
     if [ -e "$cancelled" ] || [ -L "$cancelled" ]; then
         matches_request "$cancelled"
         confirm_durable_record "$cancelled"
+        confirm_cancellation_fence
         exit 0
     fi
     matches_request "$cancelling"
     matches_request "$active"
     [ ! -e "$pending" ] && [ ! -L "$pending" ] || refuse 'unfinished claim transition'
+    rch_claim_stage=publication
     mv -- "$active" "$cancelled"
     confirm_durable_record "$cancelled"
+    prune_terminal_claims
     exit 0
 fi
 
@@ -434,8 +925,10 @@ if [ "$operation" = release ]; then
     [ ! -e "$cancelling" ] && [ ! -L "$cancelling" ] || refuse 'source grant is cancelling'
     [ ! -e "$pending" ] && [ ! -L "$pending" ] || refuse 'unfinished claim transition'
     [ ! -e "$released" ] && [ ! -L "$released" ] || refuse 'duplicate release receipt'
+    rch_claim_stage=publication
     mv -- "$active" "$released"
     confirm_durable_record "$released"
+    prune_terminal_claims
     exit 0
 fi
 
@@ -463,39 +956,14 @@ fi
 # Resolve in bounded batches while holding the same registry lock. A resolver
 # failure in ANY batch refuses the whole closure before publishing a claim.
 requested_physical=$(
-    physical_roots <<RCH_REQUESTED_ROOTS
-$requested
-RCH_REQUESTED_ROOTS
+    printf '%s\nRCH_PHYSICAL_ROOTS_END\n' "$requested" | physical_roots complete
 ) || refuse 'cannot resolve physical source roots'
 
-# Complete pending records retain their source exclusion. Incomplete legacy
-# writes cannot have authorized activity and are quarantined under this lock;
-# active-record corruption still refuses admission because ownership is unknown.
-for held in "$registry"/*.claim "$registry"/*.pending; do
-    [ -e "$held" ] || [ -L "$held" ] || continue
-    case "$held" in *.pending)
-        if ! rch_claim_record_valid "$held"; then
-            rch_claim_quarantine_pending "$registry" "$held" || refuse 'cannot quarantine pending claim'
-            continue
-        fi
-        ;;
-    esac
-    validate_record "$held"
-    case "${held##*/}" in "$token".*)
-        [ "$operation" = recover ] || refuse 'source identity already claimed'
-        [ "$held" = "$active" ] || [ "$held" = "$pending" ] || refuse 'source identity roots changed'
-        matches_request "$held"
-        continue
-        ;;
-    esac
-    if closures_overlap "$requested" file "$held"; then
-        busy 'unfinished overlapping source owner'
-    fi
-    held_physical=$(physical_roots < "$held") || refuse 'cannot resolve physical source roots'
-    if closures_overlap "$requested_physical" roots "$held_physical"; then
-        busy 'unfinished overlapping physical source owner'
-    fi
-done
+# Stream batches through reusable requested-root indexes while retaining the
+# registry flock. Physical roots are resolved afresh inside this transaction;
+# lexical and physical indexes remain sequential with their existing memory
+# bound. No scratch file, record format or ownership transition changes.
+check_held_claims
 
 if [ "$operation" = topology ]; then
     # No active or complete pending lexical/physical source owner overlaps.
@@ -545,9 +1013,13 @@ if [ "$operation" = recover ]; then
 else
     [ ! -e "$active" ] && [ ! -L "$active" ] || refuse 'source grant already exists'
     [ ! -e "$pending" ] && [ ! -L "$pending" ] || refuse 'pending source grant already exists'
+    prune_terminal_claims
+    check_registry_headroom
+    rch_claim_stage=publication
     rch_claim_write_atomic "$registry" "$pending" "$digest" "$requested" || refuse 'cannot persist source claim'
     matches_request "$pending"
 fi
 sync -f "$pending" || refuse 'cannot sync pending source claim'
+rch_claim_stage=publication
 mv -- "$pending" "$active" || refuse 'cannot activate source claim'
 confirm_durable_record "$active"

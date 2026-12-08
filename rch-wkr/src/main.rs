@@ -5,10 +5,36 @@
 
 #![forbid(unsafe_code)]
 
+mod artifact_headers;
 mod cache;
+mod control_capture;
+mod control_clock;
+mod disk_supervisor;
 mod executor;
+mod file_sync;
+mod git_archive_cache;
+mod job_results;
 mod prepare;
+mod recovery_reserve;
+mod result_probe;
+#[cfg(unix)]
+mod runtime_probe;
+mod scoped_launch;
+mod source_admission;
+mod source_claim_link;
+mod source_claim_roots;
+mod source_control;
+mod source_freshness;
+mod source_lock;
+mod source_pair;
+mod source_release;
+mod source_retain;
+mod source_settlement;
+mod source_upload;
+mod source_verifier;
+mod staging_gc;
 mod toolchain;
+mod worker_cache;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -34,10 +60,207 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Retain previous declared job outputs and create fresh empty result dirs.
+    /// Reads a versioned JSON preparation request from stdin; never deletes data.
+    #[command(hide = true)]
+    PrepareJobResults,
+    /// Internal bounded source-admission clock and metadata-lock handoff.
+    #[command(hide = true)]
+    SourceAdmission {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Internal storage-independent, bounded lifecycle command observation.
+    #[command(hide = true)]
+    ControlCapture {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Internal bounded source-namespace execution and session settlement.
+    #[command(hide = true)]
+    SourceControl {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Internal descriptor-relative staging collection under source custody.
+    #[command(hide = true)]
+    StagingGc {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Recheck transfer-discovered targets under the worker GC guards.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    CollectIdleCaches {
+        /// Limit this pass to run-specific targets under the per-job idle policy.
+        #[arg(long)]
+        per_job: bool,
+        idle_minutes: u64,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Internal descriptor-bound removal for explicitly requested force-resync.
+    #[command(hide = true)]
+    ForceResync {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Internal worker-local RABS preparation followed by one Cargo exec.
+    #[command(hide = true)]
+    WorkerCache {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Internal monotonic observation and source-admission budgets.
+    #[command(hide = true)]
+    ControlClock {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal disk reservation, measurement and execution supervision.
+    #[command(hide = true)]
+    DiskSupervise {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Internal descriptor and process-group checks for scoped launches.
+    #[command(hide = true)]
+    ScopedLaunch {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Internal bounded executable-header evidence for artifact preflight.
+    #[command(hide = true)]
+    ArtifactHeaders {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal exact CMake final-output query for generated Unix Makefiles.
+    #[command(hide = true)]
+    CmakeOutputs {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Start a new session, then exec the command (Darwin has setsid(2) but
+    /// no setsid(1)). Internal: used by the remote build launcher.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    Setsid {
+        /// Restore standard descriptors that were closed before worker startup.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=7))]
+        closed_stdio: u8,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// Worker-local recovery byte reserve for source-registry metadata.
+    /// Internal: driven by the wrappers in `rch_common::recovery_reserve`.
+    #[command(hide = true)]
+    RecoveryReserve {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal durable-file sync used before publishing completion receipts.
+    #[command(hide = true)]
+    FileSync {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal verified Git source-archive cache for clean-overlay transfer.
+    #[command(hide = true)]
+    GitArchiveCache {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal descriptor-relative result-directory observation for recovery.
+    #[command(hide = true)]
+    ResultDirectory {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal source namespace creation and read-only topology checks.
+    #[command(hide = true)]
+    SourceNamespacePaths {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal exact source-content manifest verification over stdin.
+    #[command(hide = true)]
+    VerifySourceContent {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal content-aware source timestamp preparation and qualification.
+    #[command(hide = true)]
+    SourceFreshness {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal no-replace retirement of an owned source tree.
+    #[command(hide = true)]
+    SourceRetain {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal advisory source locks and independently supervised liveness.
+    #[command(hide = true)]
+    SourceLock {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Internal no-copy publication of verified source cancellation records.
+    #[command(hide = true)]
+    SourceClaimLink {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal read-only inventory of registered worker source roots.
+    #[command(hide = true)]
+    SourceClaimRoots {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal cancellation observation and exact source-lock release framing.
+    #[command(hide = true)]
+    SourceRelease {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Internal exact namespace discovery and terminal cancellation settlement.
+    #[command(hide = true)]
+    SourceSettlement {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal durable custody and release receipts for clean-overlay pairs.
+    #[command(hide = true)]
+    SourcePair {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Internal source receiver admission under an exact durable source grant.
+    #[command(hide = true)]
+    SourceUpload {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
     /// Read a Darwin kernel birth/group witness for remote lifecycle control.
     ProcessIdentity {
         /// Process to inspect; no signals are sent.
         pid: u32,
+    },
+    /// Ensure the requested Rust toolchain inside a guarded execution.
+    PrepareToolchain {
+        #[arg(long)]
+        toolchain: String,
+    },
+    /// Internal dependency-installer supervisor, dispatched before Tokio starts.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    PrepareInstaller {
+        #[arg(long)]
+        supervisor_pid: Option<u32>,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<std::ffi::OsString>,
     },
     /// Run a compilation command
     Execute {
@@ -56,10 +279,25 @@ enum Commands {
         /// `rustup run <toolchain>`.
         #[arg(short, long)]
         toolchain: Option<String>,
+
+        /// Maximum additional allocated output bytes for this job.
+        #[arg(long, requires = "disk_min_free_bytes", value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
+        disk_budget_bytes: Option<u64>,
+
+        /// Free bytes that this job must preserve on each output filesystem.
+        #[arg(long, requires = "disk_budget_bytes", value_parser = clap::value_parser!(u64).range(0..=i64::MAX as u64))]
+        disk_min_free_bytes: Option<u64>,
     },
 
     /// Respond to health check
     Health,
+
+    /// Compile and execute a fresh Rust fixture before runtime-fault recovery.
+    RuntimeProbe {
+        /// Emit the versioned recovery receipt after both stages succeed.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Report system info (human-readable)
     Info,
@@ -79,6 +317,10 @@ enum Commands {
         /// running an older binary is unaffected.
         #[arg(long, value_name = "JSON")]
         tool_probe: Option<String>,
+        /// Worker-local staging root whose disk capacity must also be measured.
+        /// Omitted for legacy workers without a configured root override.
+        #[arg(long, value_name = "PATH", value_parser = parse_staging_probe_root)]
+        staging_root: Option<String>,
     },
 
     /// Clean up old project caches
@@ -140,6 +382,25 @@ enum Commands {
         /// Directory for install logs (default: `<project>/.rch_prepare_logs/`).
         #[arg(long)]
         log_dir: Option<String>,
+
+        /// Emit a bounded execution-layout selector on success; report JSON
+        /// goes to stderr. Used by the owned dependency execution wrapper.
+        #[arg(long)]
+        execution_layout: bool,
+
+        /// Include the prepared workspace root's bounded parent distance in
+        /// the execution selector, while preserving the invocation directory.
+        #[arg(long, requires = "execution_layout")]
+        workspace_root: bool,
+
+        /// Refuse if resolution differs from the root admitted by the disk
+        /// monitor. This path must be absolute and already canonical.
+        #[arg(long)]
+        expected_preparation_root: Option<String>,
+
+        /// Limit ordinary workspace ascent to the synchronized source scope.
+        #[arg(long)]
+        preparation_boundary: Option<String>,
     },
 
     /// Descriptor-relative result directory presence probe (internal worker protocol).
@@ -185,16 +446,6 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Multi-root `flock(2)` source authority lock holder reading plan from fd 3.
-    #[command(hide = true)]
-    SourceLock {
-        count: usize,
-        #[arg(allow_hyphen_values = true)]
-        ready: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        terminal_and_args: Vec<String>,
-    },
-
     /// Boot-id and `/proc` start-tick verified process-group cancellation.
     #[command(hide = true)]
     CancelGroup {
@@ -218,6 +469,31 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+
+    /// Inspect, install or verify exact dependency ownership for a source proof.
+    /// Inspect/install accept a bounded PreparedDependencyRequest on stdin.
+    /// Verify loads the completed request and never runs an installer.
+    PrepareProof {
+        #[arg(long, value_enum)]
+        mode: PrepareProofMode,
+
+        /// Dependency installation root on the worker.
+        #[arg(long)]
+        project: String,
+
+        /// Actual command cwd; required to verify a workspace member's proof.
+        #[arg(long)]
+        invocation_project: Option<String>,
+
+        #[arg(long, value_enum)]
+        runtime: PrepareRuntime,
+
+        #[arg(long)]
+        expected_request_digest: Option<String>,
+
+        #[arg(long)]
+        expected_attestation_digest: Option<String>,
+    },
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -230,6 +506,13 @@ enum WorkerCancelMode {
 enum WorkerCancelReceipt {
     Daemon,
     E104,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum PrepareProofMode {
+    Inspect,
+    Install,
+    Verify,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -257,15 +540,63 @@ enum OutputFormat {
     Pretty,
 }
 
+/// Reexecute this deployed worker without relying on the remote shell's PATH.
+pub(crate) fn native_worker_executable() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(not(test))]
+    {
+        std::env::current_exe()
+    }
+    #[cfg(test)]
+    {
+        // The unit-test executable has libtest's entry point. Its child must
+        // use the real worker binary to exercise the production CLI contract.
+        if let Some(path) = std::env::var_os("RCH_WKR_BIN") {
+            let path = std::path::PathBuf::from(path);
+            if path.is_file() {
+                return Ok(path);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "RCH_WKR_BIN must name the matching worker binary",
+            ));
+        }
+        let current = std::env::current_exe()?;
+        let name = format!("rch-wkr{}", std::env::consts::EXE_SUFFIX);
+        current
+            .ancestors()
+            .skip(1)
+            .map(|directory| directory.join(&name))
+            .find(|path| path.is_file())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "build rch-wkr beside these tests or set RCH_WKR_BIN",
+                )
+            })
+    }
+}
+
 fn main() -> Result<()> {
     exit_quietly_when_stdout_reader_is_gone();
-    #[cfg(unix)]
-    rch_common::worker_ops::source_lock_fast_entrypoint();
     #[cfg(unix)]
     if let Some(code) = rch_common::worker_ops::rtk_multicall_entrypoint() {
         std::process::exit(code);
     }
     let cli = Cli::parse();
+    if let Commands::PrepareJobResults = &cli.command {
+        std::process::exit(job_results::main());
+    }
+    if let Commands::RuntimeProbe { json } = &cli.command {
+        #[cfg(unix)]
+        return runtime_probe::run(*json);
+        #[cfg(not(unix))]
+        {
+            let _ = json;
+            anyhow::bail!(
+                "runtime recovery requires owned compiler process-tree cleanup; unavailable on this platform"
+            );
+        }
+    }
     // This bounded control-plane probe is called by watchdogs and recovery.
     // Do not start a thread pool or initialize optional logging sinks for it:
     // neither is needed to read a kernel identity, and both can delay/refuse
@@ -276,6 +607,116 @@ fn main() -> Result<()> {
     #[cfg(unix)]
     if let Some(result) = try_run_sync_worker_op(&cli.command) {
         return result;
+    }
+    if let Commands::ControlCapture { arguments } = &cli.command {
+        std::process::exit(control_capture::main(arguments));
+    }
+    if let Commands::SourceControl { arguments } = &cli.command {
+        std::process::exit(source_control::main(arguments));
+    }
+    if let Commands::StagingGc { arguments } = &cli.command {
+        std::process::exit(staging_gc::main(arguments));
+    }
+    #[cfg(unix)]
+    if let Commands::CollectIdleCaches {
+        per_job,
+        idle_minutes,
+        paths,
+    } = &cli.command
+    {
+        return cache::collect_idle_caches(*per_job, *idle_minutes, paths);
+    }
+    if let Commands::ForceResync { arguments } = &cli.command {
+        std::process::exit(staging_gc::force_resync_main(arguments));
+    }
+    if let Commands::WorkerCache { arguments } = &cli.command {
+        std::process::exit(worker_cache::main(arguments));
+    }
+    if let Commands::ControlClock { arguments } = &cli.command {
+        std::process::exit(control_clock::main(arguments));
+    }
+    if let Commands::DiskSupervise { arguments } = &cli.command {
+        std::process::exit(disk_supervisor::main(arguments));
+    }
+    if let Commands::ScopedLaunch { arguments } = &cli.command {
+        std::process::exit(scoped_launch::main(arguments));
+    }
+    // Reserve operations run sh in place of this process while holding a
+    // lease; like the identity probe they need no runtime or logging.
+    if let Commands::RecoveryReserve { arguments } = &cli.command {
+        std::process::exit(recovery_reserve::main(arguments));
+    }
+    if let Commands::ArtifactHeaders { arguments } = &cli.command {
+        std::process::exit(artifact_headers::main(arguments));
+    }
+    if let Commands::CmakeOutputs { arguments } = &cli.command {
+        std::process::exit(rch_common::cmake_outputs::main(arguments));
+    }
+    if let Commands::FileSync { arguments } = &cli.command {
+        std::process::exit(file_sync::main(arguments));
+    }
+    if let Commands::GitArchiveCache { arguments } = &cli.command {
+        std::process::exit(git_archive_cache::main(arguments));
+    }
+    if let Commands::ResultDirectory { arguments } = &cli.command {
+        std::process::exit(result_probe::main(arguments));
+    }
+    if let Commands::SourceNamespacePaths { arguments } = &cli.command {
+        std::process::exit(rch_common::source_namespace_paths::main(arguments));
+    }
+    if let Commands::VerifySourceContent { arguments } = &cli.command {
+        std::process::exit(source_verifier::main(arguments));
+    }
+    if let Commands::SourceFreshness { arguments } = &cli.command {
+        std::process::exit(source_freshness::main(arguments));
+    }
+    if let Commands::SourceRetain { arguments } = &cli.command {
+        std::process::exit(source_retain::main(arguments));
+    }
+    if let Commands::SourceLock { arguments } = &cli.command {
+        std::process::exit(source_lock::main(arguments));
+    }
+    if let Commands::SourceClaimLink { arguments } = &cli.command {
+        std::process::exit(source_claim_link::main(arguments));
+    }
+    if let Commands::SourceClaimRoots { arguments } = &cli.command {
+        std::process::exit(source_claim_roots::main(arguments));
+    }
+    if let Commands::SourceRelease { arguments } = &cli.command {
+        std::process::exit(source_release::main(arguments));
+    }
+    if let Commands::SourceSettlement { arguments } = &cli.command {
+        std::process::exit(source_settlement::main(arguments));
+    }
+    if let Commands::SourcePair { arguments } = &cli.command {
+        std::process::exit(source_pair::main(arguments));
+    }
+    if let Commands::SourceUpload { arguments } = &cli.command {
+        std::process::exit(source_upload::main(arguments));
+    }
+    if let Commands::SourceAdmission { arguments } = &cli.command {
+        std::process::exit(source_admission::main(arguments));
+    }
+    #[cfg(unix)]
+    if let Commands::Setsid {
+        command,
+        closed_stdio,
+    } = &cli.command
+    {
+        return exec_in_new_session(command, *closed_stdio);
+    }
+    #[cfg(target_os = "linux")]
+    if let Commands::PrepareInstaller {
+        supervisor_pid,
+        command,
+    } = &cli.command
+    {
+        // Subreaper ownership and all-child waits must not share a process
+        // with Tokio's child reaper or unrelated capability probes.
+        if let Some(parent) = supervisor_pid {
+            return prepare::exec_installer(command, *parent);
+        }
+        return prepare::run_installer_supervisor(command);
     }
     run_worker(cli)
 }
@@ -320,13 +761,6 @@ fn try_run_sync_worker_op(command: &Commands) -> Option<Result<()>> {
             Ok(code) => std::process::exit(code),
             Err(err) => Some(Err(err)),
         },
-        Commands::SourceLock {
-            count,
-            ready,
-            terminal_and_args,
-        } => {
-            rch_common::worker_ops::run_source_lock_cli(*count, ready, terminal_and_args);
-        }
         Commands::CancelGroup {
             record_path,
             build_id,
@@ -394,6 +828,23 @@ fn is_lost_reader_panic(payload: &(dyn std::any::Any + Send)) -> bool {
     message.starts_with("failed printing to std") && message.ends_with("(os error 32)")
 }
 
+/// `setsid(1)` for hosts without one: become a session leader, then exec.
+/// Only returns (exit 1) when the session or the exec fails.
+#[cfg(unix)]
+fn exec_in_new_session(command: &[std::ffi::OsString], closed_stdio: u8) -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    rustix::process::setsid().context("setsid")?;
+    for fd in 0..3 {
+        if closed_stdio & (1 << fd) != 0 {
+            nix::unistd::close(fd).context("restore closed standard descriptor")?;
+        }
+    }
+    let error = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .exec();
+    Err(error).with_context(|| format!("exec {}", command[0].to_string_lossy()))
+}
+
 fn print_process_identity(pid: u32) -> Result<()> {
     let witness = rch_common::process_identity::remote_process_witness(pid)
         .context("kernel process identity unavailable")?;
@@ -411,25 +862,132 @@ async fn run_worker(cli: Cli) -> Result<()> {
     let _logging_guards = init_logging(&log_config)?;
 
     match cli.command {
+        Commands::PrepareJobResults => {
+            anyhow::bail!("prepare-job-results requires the synchronous worker entry point")
+        }
+        Commands::SourceAdmission { .. } => {
+            anyhow::bail!("source-admission requires the synchronous worker entry point")
+        }
+        Commands::ControlCapture { .. } => {
+            anyhow::bail!("control-capture requires the synchronous worker entry point")
+        }
+        Commands::SourceControl { .. } => {
+            anyhow::bail!("source-control requires the synchronous worker entry point")
+        }
+        Commands::StagingGc { .. } => {
+            anyhow::bail!("staging-gc requires the synchronous worker entry point")
+        }
+        #[cfg(unix)]
+        Commands::CollectIdleCaches { .. } => {
+            anyhow::bail!("collect-idle-caches requires the synchronous worker entry point")
+        }
+        Commands::ForceResync { .. } => {
+            anyhow::bail!("force-resync requires the synchronous worker entry point")
+        }
+        Commands::WorkerCache { .. } => {
+            anyhow::bail!("worker-cache requires the synchronous worker entry point")
+        }
+        Commands::ControlClock { .. } => {
+            anyhow::bail!("control-clock requires the synchronous worker entry point")
+        }
+        Commands::DiskSupervise { .. } => {
+            anyhow::bail!("disk-supervise requires the synchronous worker entry point")
+        }
+        Commands::ScopedLaunch { .. } => {
+            anyhow::bail!("scoped-launch requires the synchronous worker entry point")
+        }
+        Commands::ArtifactHeaders { .. } => {
+            anyhow::bail!("artifact-headers requires the synchronous worker entry point")
+        }
+        Commands::CmakeOutputs { .. } => {
+            anyhow::bail!("cmake-outputs requires the synchronous worker entry point")
+        }
         Commands::ProcessIdentity { pid } => print_process_identity(pid),
         Commands::ProbeResultDir { .. }
         | Commands::StageLaunch { .. }
         | Commands::RefreshFreshness { .. }
         | Commands::RtkCapture { .. }
-        | Commands::SourceLock { .. }
         | Commands::CancelGroup { .. }
         | Commands::GoBuild { .. } => {
-            #[cfg(unix)]
-            if let Some(res) = try_run_sync_worker_op(&cli.command) {
-                return res;
-            }
-            anyhow::bail!("worker helper subcommands are only supported on Unix")
+            anyhow::bail!("worker helper subcommands require the synchronous Unix entry point")
+        }
+        Commands::RecoveryReserve { .. } => {
+            anyhow::bail!("recovery-reserve requires the synchronous worker entry point")
+        }
+        Commands::FileSync { .. } => {
+            anyhow::bail!("file-sync requires the synchronous worker entry point")
+        }
+        Commands::GitArchiveCache { .. } => {
+            anyhow::bail!("git-archive-cache requires the synchronous worker entry point")
+        }
+        Commands::ResultDirectory { .. } => {
+            anyhow::bail!("result-directory requires the synchronous worker entry point")
+        }
+        Commands::SourceNamespacePaths { .. } => {
+            anyhow::bail!("source-namespace-paths requires the synchronous worker entry point")
+        }
+        Commands::VerifySourceContent { .. } => {
+            anyhow::bail!("verify-source-content requires the synchronous worker entry point")
+        }
+        Commands::SourceFreshness { .. } => {
+            anyhow::bail!("source-freshness requires the synchronous worker entry point")
+        }
+        Commands::SourceRetain { .. } => {
+            anyhow::bail!("source-retain requires the synchronous worker entry point")
+        }
+        Commands::SourceLock { .. } => {
+            anyhow::bail!("source-lock requires the synchronous worker entry point")
+        }
+        Commands::SourceClaimLink { .. } => {
+            anyhow::bail!("source-claim-link requires the synchronous worker entry point")
+        }
+        Commands::SourceClaimRoots { .. } => {
+            anyhow::bail!("source-claim-roots requires the synchronous worker entry point")
+        }
+        Commands::SourceRelease { .. } => {
+            anyhow::bail!("source-release requires the synchronous worker entry point")
+        }
+        Commands::SourceSettlement { .. } => {
+            anyhow::bail!("source-settlement requires the synchronous worker entry point")
+        }
+        Commands::SourcePair { .. } => {
+            anyhow::bail!("source-pair requires the synchronous worker entry point")
+        }
+        Commands::SourceUpload { .. } => {
+            anyhow::bail!("source-upload requires the synchronous worker entry point")
+        }
+        #[cfg(unix)]
+        Commands::Setsid { .. } => {
+            anyhow::bail!("setsid requires the synchronous worker entry point")
+        }
+        #[cfg(target_os = "linux")]
+        Commands::PrepareInstaller { .. } => {
+            anyhow::bail!("installer supervision requires the synchronous worker entry point")
+        }
+        Commands::PrepareToolchain { toolchain: name } => {
+            let info = toolchain::parse_toolchain_string(&name);
+            toolchain::ensure_toolchain(&info).with_context(|| {
+                format!("Required toolchain {name} is unavailable; command was not run")
+            })?;
+            Ok(())
         }
         Commands::Execute {
             workdir,
             command,
             toolchain,
+            disk_budget_bytes,
+            disk_min_free_bytes,
         } => {
+            let disk_budget = match (disk_budget_bytes, disk_min_free_bytes) {
+                (Some(max_growth_bytes), Some(min_free_bytes)) => {
+                    Some(rch_common::BuildDiskBudget {
+                        max_growth_bytes,
+                        min_free_bytes,
+                        warm_policy: None,
+                    })
+                }
+                _ => rch_common::BuildDiskBudget::cold_for_command(&command),
+            };
             // Prepare the command, optionally wrapping with toolchain
             let final_command = if let Some(tc_str) = toolchain {
                 // Parse toolchain string and ensure it's available
@@ -439,13 +997,24 @@ async fn run_worker(cli: Cli) -> Result<()> {
                 // best-effort optimization. A worker must never substitute its
                 // default compiler when preparation fails. No user command or
                 // project-cache touch has happened yet; report the error upstream.
-                toolchain::ensure_toolchain(&tc_info).with_context(|| {
-                    format!("Required toolchain {tc_str} is unavailable; command was not run")
-                })?;
-                info!("Toolchain {} ready", tc_str);
-
-                // Wrap command with rustup run
-                rch_common::wrap_command_with_toolchain(&command, Some(&tc_info))
+                let wrapped = rch_common::wrap_command_with_toolchain(&command, Some(&tc_info));
+                if disk_budget.is_some() {
+                    let executable = std::env::current_exe()?;
+                    let executable = executor::quote_shell_argument(
+                        executable.to_str().context("worker path is not UTF-8")?,
+                    );
+                    format!(
+                        "{executable} prepare-toolchain --toolchain {} || exit {}; {wrapped}",
+                        executor::quote_shell_argument(&tc_str),
+                        executor::EXIT_PREPARE_FAILED
+                    )
+                } else {
+                    toolchain::ensure_toolchain(&tc_info).with_context(|| {
+                        format!("Required toolchain {tc_str} is unavailable; command was not run")
+                    })?;
+                    info!("Toolchain {} ready", tc_str);
+                    wrapped
+                }
             } else {
                 command
             };
@@ -453,9 +1022,18 @@ async fn run_worker(cli: Cli) -> Result<()> {
             // Touch the project cache to prevent cleanup
             cache::touch_project(std::path::Path::new(&workdir));
 
-            match executor::execute(&workdir, &final_command).await {
+            let result = if disk_budget.is_some() {
+                executor::execute_with_disk_budget(&workdir, &final_command, disk_budget).await
+            } else {
+                executor::execute(&workdir, &final_command).await
+            };
+            match result {
                 Ok(()) => Ok(()),
                 Err(err) => {
+                    if let Some(failure) = err.downcast_ref::<executor::BuildDiskBudgetExceeded>() {
+                        eprintln!("{failure}");
+                        std::process::exit(120);
+                    }
                     if let Some(failure) = err.downcast_ref::<executor::CommandFailed>() {
                         std::process::exit(failure.exit_code);
                     }
@@ -467,12 +1045,19 @@ async fn run_worker(cli: Cli) -> Result<()> {
             println!("OK");
             Ok(())
         }
+        Commands::RuntimeProbe { .. } => {
+            anyhow::bail!("runtime-probe requires the bounded control entry point")
+        }
         Commands::Info => {
             print_system_info();
             Ok(())
         }
-        Commands::Capabilities { tool_probe } => {
-            let capabilities = probe_capabilities(tool_probe.as_deref()).await;
+        Commands::Capabilities {
+            tool_probe,
+            staging_root,
+        } => {
+            let capabilities =
+                probe_capabilities(tool_probe.as_deref(), staging_root.as_deref()).await;
             // Output as JSON for the daemon to parse
             println!("{}", serde_json::to_string(&capabilities)?);
             Ok(())
@@ -505,14 +1090,33 @@ async fn run_worker(cli: Cli) -> Result<()> {
             project,
             runtime,
             log_dir,
+            execution_layout,
+            workspace_root,
+            expected_preparation_root,
+            preparation_boundary,
         } => {
             use std::path::PathBuf;
             let project_path = PathBuf::from(&project);
             let log_dir_path = log_dir
                 .map(PathBuf::from)
                 .unwrap_or_else(|| project_path.join(".rch_prepare_logs"));
-            let report = prepare::prepare(&project_path, runtime.into(), &log_dir_path).await?;
-            println!("{}", serde_json::to_string(&report)?);
+            let prepared = prepare::prepare(
+                &project_path,
+                runtime.into(),
+                &log_dir_path,
+                expected_preparation_root
+                    .as_deref()
+                    .map(std::path::Path::new),
+                preparation_boundary.as_deref().map(std::path::Path::new),
+            )
+            .await?;
+            let report = prepared.report;
+            let serialized = serde_json::to_string(&report)?;
+            if execution_layout {
+                eprintln!("{serialized}");
+            } else {
+                println!("{serialized}");
+            }
             // Exit code mapping (callers and e2e tests rely on these):
             //   0 - Skipped (cache hit / no-op for non-Node) or Installed (success)
             //   1 - Failed (install ran but exited non-zero)
@@ -521,10 +1125,94 @@ async fn run_worker(cli: Cli) -> Result<()> {
             // wrapper can branch on a network-stall remediation (timeout)
             // vs. a real install error (failed).
             match report.action {
-                prepare::PrepareAction::Skipped | prepare::PrepareAction::Installed => Ok(()),
+                prepare::PrepareAction::Skipped | prepare::PrepareAction::Installed => {
+                    if execution_layout {
+                        let marker = match report.dependency_layout {
+                            prepare::DependencyLayout::NodeModules => "RCH_PREPARED_NODE_MODULES",
+                            prepare::DependencyLayout::YarnPnp => "RCH_PREPARED_YARN_PNP",
+                        };
+                        if workspace_root {
+                            println!("{marker}:{}", prepared.root_parents);
+                        } else {
+                            println!("{marker}");
+                        }
+                    }
+                    Ok(())
+                }
                 prepare::PrepareAction::Failed => std::process::exit(1),
                 prepare::PrepareAction::Timeout => std::process::exit(2),
             }
+        }
+        Commands::PrepareProof {
+            mode,
+            project,
+            invocation_project,
+            runtime,
+            expected_request_digest,
+            expected_attestation_digest,
+        } => {
+            use rch_common::prepared_dependencies::{
+                MAX_PREPARED_DEPENDENCY_JSON_BYTES, PreparedDependencyRequest,
+            };
+            use std::io::Read;
+            let project = std::path::Path::new(&project);
+            let runtime = runtime.into();
+            if matches!(mode, PrepareProofMode::Verify) {
+                let request_digest = expected_request_digest
+                    .context("prepared verification requires --expected-request-digest")?;
+                let attestation_digest = expected_attestation_digest
+                    .context("prepared verification requires --expected-attestation-digest")?;
+                let layout = prepare::proof_verify(
+                    project,
+                    runtime,
+                    &request_digest,
+                    &attestation_digest,
+                    invocation_project.as_deref().map(std::path::Path::new),
+                )
+                .await?;
+                println!(
+                    "{}",
+                    match layout {
+                        prepare::DependencyLayout::NodeModules => {
+                            "RCH_PREPARED_DEPENDENCIES_VERIFIED"
+                        }
+                        prepare::DependencyLayout::YarnPnp => {
+                            "RCH_PREPARED_DEPENDENCIES_VERIFIED_YARN_PNP"
+                        }
+                    }
+                );
+                return Ok(());
+            }
+            anyhow::ensure!(
+                expected_request_digest.is_none()
+                    && expected_attestation_digest.is_none()
+                    && invocation_project.is_none(),
+                "expected preparation digests and invocation project are valid only in verify mode"
+            );
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(MAX_PREPARED_DEPENDENCY_JSON_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes.len() <= MAX_PREPARED_DEPENDENCY_JSON_BYTES,
+                "prepared dependency request exceeds byte limit"
+            );
+            let request: PreparedDependencyRequest =
+                serde_json::from_slice(&bytes).context("invalid prepared dependency request")?;
+            request.validate()?;
+            match mode {
+                PrepareProofMode::Inspect => {
+                    let state = prepare::proof_inspect(project, runtime, &request).await?;
+                    println!("{}", serde_json::to_string(&state)?);
+                }
+                PrepareProofMode::Install => {
+                    let attestation = prepare::proof_install(project, runtime, &request).await?;
+                    println!("{}", serde_json::to_string(&attestation)?);
+                }
+                PrepareProofMode::Verify => unreachable!("verify returned before reading stdin"),
+            }
+            Ok(())
         }
     }
 }
@@ -623,32 +1311,277 @@ fn print_system_info() {
     }
 }
 
-/// Probe runtime capabilities and return structured data.
-///
-/// Run the operator-declared named tool probes and split them into verified and
-/// failed, alongside any warnings about declarations that could not be run.
+#[derive(Debug, Default)]
+struct DeclaredToolProbeResults {
+    present: Vec<String>,
+    absent: Vec<String>,
+    pending: Vec<String>,
+    warnings: Vec<String>,
+}
+
+enum ToolProbeOutcome {
+    Present,
+    Absent,
+    Pending(String),
+}
+
+/// Both fixed native probes and operator declarations use the same bounded
+/// process ownership. Exit status alone decides presence; output is discarded.
+async fn probe_tool_status(
+    mut command: tokio::process::Command,
+    name: &str,
+    deadline: tokio::time::Instant,
+) -> ToolProbeOutcome {
+    use std::process::Stdio;
+    use tokio::time::{Instant, timeout, timeout_at};
+
+    if Instant::now() >= deadline {
+        return ToolProbeOutcome::Pending(format!(
+            "tool probe {name}: shared deadline reached before spawn"
+        ));
+    }
+    command
+        .envs(rch_common::MANAGED_CARGO_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Control-plane probes own their groups; they are not nested inside a
+    // workload's disk-budget process group.
+    #[cfg(unix)]
+    let child = rch_common::ssh::OwnedProcessGroup::spawn(&mut command);
+    #[cfg(not(unix))]
+    let child = command.kill_on_drop(true).spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return ToolProbeOutcome::Absent;
+        }
+        Err(error) => {
+            return ToolProbeOutcome::Pending(format!(
+                "tool probe {name} could not start: {error}"
+            ));
+        }
+    };
+    let result = timeout_at(deadline, child.wait()).await;
+    let mut warning = match result {
+        // A ready future may beat an expired timer after a scheduler stall.
+        Ok(Ok(status)) if Instant::now() < deadline => {
+            return if status.success() {
+                ToolProbeOutcome::Present
+            } else {
+                ToolProbeOutcome::Absent
+            };
+        }
+        Ok(Ok(_)) => format!("tool probe {name} completed after the shared deadline"),
+        Ok(Err(error)) => format!("tool probe {name} wait failed: {error}"),
+        Err(_) => format!("tool probe {name} timed out at the shared deadline"),
+    };
+    // Signal descendants while the unreaped leader still pins the group;
+    // cancellation must not extend this control operation without a bound.
+    let _ = child.start_kill();
+    if !matches!(
+        timeout(std::time::Duration::from_secs(1), child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        warning.push_str("; owned child reap was not confirmed");
+    }
+    ToolProbeOutcome::Pending(warning)
+}
+
+/// Probe the finite native build-tool inventory independently of operator
+/// aliases. Run concurrently so one stalled compiler cannot suppress every
+/// other tool's evidence. PATH is the actual worker execution PATH; no custom
+/// compiler locations or well-known fallback installations are substituted.
+async fn probe_native_tools(
+    path_var: Option<std::ffi::OsString>,
+    deadline: tokio::time::Instant,
+) -> (rch_common::types::NativeToolCapabilities, Vec<String>) {
+    let mut facts = rch_common::types::NativeToolCapabilities {
+        pending: rch_common::patterns::NATIVE_BUILD_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+        ..Default::default()
+    };
+    let mut probes = tokio::task::JoinSet::new();
+    for &name in rch_common::patterns::NATIVE_BUILD_TOOLS {
+        let mut command = tokio::process::Command::new(name);
+        command.arg("--version");
+        if let Some(path) = &path_var {
+            command.env("PATH", path);
+        } else {
+            command.env_remove("PATH");
+        }
+        probes.spawn(async move { (name, probe_tool_status(command, name, deadline).await) });
+    }
+    let mut warnings = Vec::new();
+    while let Some(result) = probes.join_next().await {
+        match result {
+            Ok((name, ToolProbeOutcome::Present)) => {
+                facts.pending.retain(|pending| pending != name);
+                facts.present.push(name.to_owned());
+            }
+            Ok((name, ToolProbeOutcome::Absent)) => {
+                facts.pending.retain(|pending| pending != name);
+                facts.absent.push(name.to_owned());
+            }
+            Ok((_, ToolProbeOutcome::Pending(warning))) => warnings.push(warning),
+            Err(error) => warnings.push(format!("native tool probe task failed: {error}")),
+        }
+    }
+    facts.present.sort();
+    facts.absent.sort();
+    facts.pending.sort();
+    (facts, warnings)
+}
+
+#[cfg(all(test, unix))]
+mod native_tool_probe_tests {
+    use super::{probe_declared_tools, probe_native_tools};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn install_tool(root: &Path, name: &str, script: &str) {
+        let path = root.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_probes_use_exact_names_exit_status_and_managed_environment() {
+        let root = tempfile::tempdir().unwrap();
+        install_tool(
+            root.path(),
+            "gcc",
+            "#!/bin/sh\nprintf 'RCH_FACT native_tool=gcc\\n'\nexit 17\n",
+        );
+        install_tool(
+            root.path(),
+            "cc",
+            "#!/bin/sh\n[ \"$1\" = --version ] && [ \"$RCH_CARGO_WRAPPER_BYPASS\" = 1 ] && [ \"$RCH_CARGO_WRAPPER_ORIGIN\" = rch ]\n",
+        );
+        install_tool(root.path(), "clang++", "#!/bin/sh\nexit 0\n");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (facts, warnings) =
+            probe_native_tools(Some(root.path().as_os_str().to_owned()), deadline).await;
+        assert_eq!(facts.present, ["cc", "clang++"]);
+        assert!(facts.pending.is_empty(), "{facts:?}: {warnings:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(facts.missing_reason("gcc"), Some("probe_failed"));
+        assert_eq!(facts.missing_reason("c++"), Some("probe_failed"));
+        assert_eq!(facts.missing_reason("clang"), Some("probe_failed"));
+        assert_eq!(facts.absent.len(), 8);
+
+        let aliases = probe_declared_tools(
+            Some(r#"[{"name":"gcc","command":["/bin/sh","-c","exit 0"]}]"#),
+            deadline,
+        )
+        .await;
+        assert_eq!(aliases.present, ["gcc"]);
+        assert_eq!(facts.missing_reason("gcc"), Some("probe_failed"));
+    }
+
+    #[tokio::test]
+    async fn native_probe_timeout_preserves_other_tools_and_reaps_the_process() {
+        let root = tempfile::tempdir().unwrap();
+        install_tool(
+            root.path(),
+            "gcc",
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"$0.pid\"\nexec /bin/sleep 20\n",
+        );
+        install_tool(root.path(), "cc", "#!/bin/sh\nexit 0\n");
+        let started = tokio::time::Instant::now();
+        let (facts, warnings) = tokio::time::timeout(
+            Duration::from_secs(5),
+            probe_native_tools(
+                Some(root.path().as_os_str().to_owned()),
+                started + Duration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("native inventory and owned cleanup remain bounded");
+        assert_eq!(facts.present, ["cc"]);
+        assert_eq!(facts.pending, ["gcc"]);
+        assert_eq!(facts.missing_reason("gcc"), Some("probe_pending"));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("gcc") && warning.contains("timed out")),
+            "{warnings:?}"
+        );
+        let pid: i32 = std::fs::read_to_string(root.path().join("gcc.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH),
+            "timed-out native probe must be killed and reaped"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_native_inventory_stays_pending_without_running_tools() {
+        let root = tempfile::tempdir().unwrap();
+        install_tool(
+            root.path(),
+            "gcc",
+            "#!/bin/sh\nprintf started > \"$0.started\"\n",
+        );
+        let (facts, warnings) = probe_native_tools(
+            Some(root.path().as_os_str().to_owned()),
+            tokio::time::Instant::now(),
+        )
+        .await;
+        assert!(facts.present.is_empty() && facts.absent.is_empty());
+        assert_eq!(
+            facts.pending.len(),
+            rch_common::patterns::NATIVE_BUILD_TOOLS.len()
+        );
+        assert_eq!(warnings.len(), facts.pending.len());
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.contains("before spawn"))
+        );
+        assert!(!root.path().join("gcc.started").exists());
+    }
+}
+
+/// Run the operator-declared named tool probes within one shared deadline.
 ///
 /// Each probe runs the declared argv DIRECTLY — no shell, no PATH games beyond
 /// the ordinary exec lookup — and is judged solely by exit status, because the
 /// question is "can this worker run the tool", not "what did it print". stdin is
-/// closed so a tool that waits for input fails fast instead of wedging the whole
-/// capabilities probe; the daemon's probe timeout bounds the rest.
-fn probe_declared_tools(spec_json: Option<&str>) -> (Vec<String>, Vec<String>, Vec<String>) {
+/// closed and output is discarded. A timed-out or unstarted declaration stays
+/// pending: it supplies no evidence that the tool is present or absent.
+async fn probe_declared_tools(
+    spec_json: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> DeclaredToolProbeResults {
     use rch_common::capability_probe::NamedToolProbe;
     use rch_common::types::WorkerToolProbe;
-    use std::process::{Command, Stdio};
 
-    let (mut present, mut absent, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
+    let mut results = DeclaredToolProbeResults::default();
     let Some(raw) = spec_json.map(str::trim).filter(|raw| !raw.is_empty()) else {
-        return (present, absent, warnings);
+        return results;
     };
     let declared: Vec<WorkerToolProbe> = match serde_json::from_str(raw) {
         Ok(declared) => declared,
         Err(error) => {
-            warnings.push(format!(
+            results.warnings.push(format!(
                 "tool probe declarations were not parseable: {error}"
             ));
-            return (present, absent, warnings);
+            return results;
         }
     };
     for entry in &declared {
@@ -657,58 +1590,97 @@ fn probe_declared_tools(spec_json: Option<&str>) -> (Vec<String>, Vec<String>, V
         let probe = match NamedToolProbe::try_from(entry) {
             Ok(probe) => probe,
             Err(error) => {
-                warnings.push(format!("ignored tool declaration: {error}"));
+                results
+                    .warnings
+                    .push(format!("ignored tool declaration: {error}"));
                 continue;
             }
         };
         let Some((program, args)) = probe.command().split_first() else {
             continue;
         };
-        let succeeded = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
         let name = probe.name().to_string();
-        if succeeded {
-            present.push(name);
-        } else {
-            absent.push(name);
+        let mut command = tokio::process::Command::new(program);
+        command.args(args);
+        match probe_tool_status(command, &name, deadline).await {
+            ToolProbeOutcome::Present => results.present.push(name),
+            ToolProbeOutcome::Absent => results.absent.push(name),
+            ToolProbeOutcome::Pending(warning) => {
+                results.warnings.push(warning);
+                results.pending.push(name);
+            }
         }
     }
-    (present, absent, warnings)
+    results
 }
 
 /// This function detects installed runtimes (Rust, Bun, Node.js, npm)
 /// and returns a WorkerCapabilities struct suitable for JSON serialization.
-async fn probe_capabilities(tool_probe: Option<&str>) -> WorkerCapabilities {
-    use std::process::Command;
-
+async fn probe_capabilities(
+    tool_probe: Option<&str>,
+    staging_root: Option<&str>,
+) -> WorkerCapabilities {
     let mut capabilities = WorkerCapabilities::new();
-
-    // Probe rustc version. Resolve like the rustup inventory does so a
-    // minimal service PATH cannot silently drop the Rust capability facts.
     let mut warnings = Vec::new();
-    if let Some(rustc) = resolve_tool_binary("rustc") {
-        if let Ok(output) = Command::new(&rustc.path).args(["--version"]).output()
-            && output.status.success()
-        {
-            let version_str = String::from_utf8_lossy(&output.stdout);
-            capabilities.rustc_version = parse_rustc_version_stdout(&version_str);
-            if !rustc.from_path_lookup {
-                warnings.push(format!(
-                    "rustc resolved from fallback location {}",
-                    rustc.path.display()
-                ));
+
+    // Runtime wrappers can hang, fork pipe holders, or print unbounded output.
+    // Observe them concurrently under one deadline so one broken installation
+    // cannot block health refresh or suppress unrelated capability facts.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (rustc, bun, node, npm, nix, go, zig, cargo_zigbuild) = tokio::join!(
+        probe_runtime_version("rustc", &["--version"], deadline),
+        probe_runtime_version("bun", &["--version"], deadline),
+        probe_runtime_version("node", &["--version"], deadline),
+        probe_runtime_version("npm", &["--version"], deadline),
+        async {
+            // A working Nix binary without a populated store cannot build
+            // derivations, so it must not enable Nix routing.
+            if nix_store_is_populated() {
+                probe_runtime_version("nix", &["--version"], deadline).await
+            } else {
+                (None, None)
             }
-        }
-    } else if let Ok(output) = Command::new("rustc").args(["--version"]).output()
-        && output.status.success()
+        },
+        probe_runtime_version("go", &["version"], deadline),
+        probe_runtime_version("zig", &["version"], deadline),
+        // cargo-zigbuild rejects `cargo zigbuild --version`; invoke the
+        // hyphenated binary. Both this and Zig must work for has_zig().
+        probe_runtime_version("cargo-zigbuild", &["--version"], deadline),
+    );
+    capabilities.rustc_version = rustc.0.as_deref().and_then(parse_rustc_version_stdout);
+    capabilities.bun_version = bun.0;
+    capabilities.node_version = node.0.as_deref().and_then(parse_node_version_stdout);
+    capabilities.npm_version = npm.0;
+    capabilities.nix_version = nix.0;
+    capabilities.go_version = go.0;
+    capabilities.zig_version = zig.0;
+    capabilities.cargo_zigbuild_version = cargo_zigbuild.0;
+    warnings.extend(
+        [
+            rustc.1,
+            bun.1,
+            node.1,
+            npm.1,
+            nix.1,
+            go.1,
+            zig.1,
+            cargo_zigbuild.1,
+        ]
+        .into_iter()
+        .flatten(),
+    );
+
+    // A compiler version alone does not establish that builds can run. A
+    // dual-role worker may also have both the PATH shim and the direct
+    // toolchain Cargo wrapper installed. Exercise both with the exact managed
+    // child environment used by `execute`, before advertising Rust capacity.
+    if capabilities.rustc_version.is_some()
+        && let Err(error) = probe_worker_cargo().await
     {
-        let version_str = String::from_utf8_lossy(&output.stdout);
-        capabilities.rustc_version = parse_rustc_version_stdout(&version_str);
+        capabilities.rustc_version = None;
+        warnings.push(format!(
+            "worker Cargo execution check failed: {error:#}; check the worker's Cargo/toolchain installation and reinstall its RCH shims if needed (managed execution requires RCH_CARGO_WRAPPER_BYPASS=1 with RCH_CARGO_WRAPPER_ORIGIN=rch)"
+        ));
     }
 
     let (toolchains, components, inventory_warnings) = probe_rustup_inventory().await;
@@ -716,88 +1688,19 @@ async fn probe_capabilities(tool_probe: Option<&str>) -> WorkerCapabilities {
     capabilities.rustup_components = components;
     warnings.extend(inventory_warnings);
 
-    let (tools_present, tools_absent, tool_warnings) = probe_declared_tools(tool_probe);
-    capabilities.tools_present = tools_present;
-    capabilities.tools_absent = tools_absent;
-    warnings.extend(tool_warnings);
+    let tool_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (tool_results, (native_tools, native_warnings)) = tokio::join!(
+        probe_declared_tools(tool_probe, tool_deadline),
+        probe_native_tools(std::env::var_os("PATH"), tool_deadline),
+    );
+    capabilities.tools_present = tool_results.present;
+    capabilities.tools_absent = tool_results.absent;
+    capabilities.tools_pending = tool_results.pending;
+    capabilities.native_tools = native_tools;
+    warnings.extend(tool_results.warnings);
+    warnings.extend(native_warnings);
 
     capabilities.probe_warnings = warnings;
-
-    // Probe bun version
-    let bun_cmd = run_bun_version_command();
-
-    if let Some(output) = bun_cmd
-        && output.status.success()
-    {
-        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !version.is_empty() {
-            capabilities.bun_version = Some(version);
-        }
-    }
-
-    // Probe node version
-    if let Ok(output) = runtime_command("node").args(["--version"]).output()
-        && output.status.success()
-    {
-        let version = String::from_utf8_lossy(&output.stdout);
-        capabilities.node_version = parse_node_version_stdout(&version);
-    }
-
-    // Probe npm version
-    if let Ok(output) = runtime_command("npm").args(["--version"]).output()
-        && output.status.success()
-    {
-        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !version.is_empty() {
-            capabilities.npm_version = Some(version);
-        }
-    }
-
-    // Probe nix version. We require BOTH a working `nix --version` AND a
-    // populated `/nix/store`, since a `nix` binary alone (without a store) can't
-    // build derivations. This gates `nix build` / `nix develop -c` routing.
-    if nix_store_is_populated()
-        && let Ok(output) = Command::new("nix").args(["--version"]).output()
-        && output.status.success()
-    {
-        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !version.is_empty() {
-            capabilities.nix_version = Some(version);
-        }
-    }
-
-    // Probe Go toolchain. Presence gates `go build`/`go test`/`go vet` routing to
-    // this worker via `has_go()`.
-    if let Ok(output) = Command::new("go").args(["version"]).output()
-        && output.status.success()
-    {
-        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !version.is_empty() {
-            capabilities.go_version = Some(version);
-        }
-    }
-
-    // Probe the zig cross-compilation toolchain. Both halves are required: the
-    // `cargo-zigbuild` subcommand and the `zig` binary it drives as linker.
-    // Probed as the hyphenated binary because `cargo zigbuild --version` is
-    // rejected by cargo-zigbuild's own argument parser. Gates `cargo zigbuild`
-    // routing via `has_zig()`.
-    if let Ok(output) = Command::new("zig").args(["version"]).output()
-        && output.status.success()
-    {
-        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !version.is_empty() {
-            capabilities.zig_version = Some(version);
-        }
-    }
-    if let Ok(output) = Command::new("cargo-zigbuild").args(["--version"]).output()
-        && output.status.success()
-    {
-        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !version.is_empty() {
-            capabilities.cargo_zigbuild_version = Some(version);
-        }
-    }
 
     // Probe the x86-64 microarchitecture level (bd-6qchz / bd-68hon item 4):
     // a pre-v3 CPU (e.g. Ivy Bridge — AVX but no AVX2) SIGILLs any
@@ -822,10 +1725,27 @@ async fn probe_capabilities(tool_probe: Option<&str>) -> WorkerCapabilities {
         capabilities.build_disk_free_gb = Some(free_gb);
         capabilities.build_disk_total_gb = Some(total_gb);
     }
+    if let Some((free_gb, total_gb)) = disk.tmp {
+        capabilities.tmp_disk_free_gb = Some(free_gb);
+        capabilities.tmp_disk_total_gb = Some(total_gb);
+    }
+    if let Some(root) = staging_root {
+        let staging = probe_staging_disk(root);
+        if staging.measured_gb().is_none() {
+            capabilities.probe_warnings.push(format!(
+                "staging disk capacity unavailable for {root}; check the directory, mounts and permissions"
+            ));
+        }
+        capabilities.staging_disk = Some(staging);
+    }
 
     let (canonical_root, alias_root) = resolved_topology_roots();
     let (topology_ok, topology_issue) = probe_projects_topology(&canonical_root, &alias_root);
     capabilities.projects_root_ok = Some(topology_ok);
+    let topology = rch_common::SourceTopology::from_policy(
+        &rch_common::path_topology::PathTopologyPolicy::new(canonical_root, alias_root),
+    );
+    capabilities.projects_root_topology = topology.validate().is_ok().then_some(topology);
     capabilities.projects_root_issue = topology_issue;
     capabilities.projects_root_checked_at_unix_ms = Some(current_unix_ms());
 
@@ -1272,12 +2192,183 @@ async fn cached_rustup_inventory(
     Ok((cache.toolchains, components, warnings))
 }
 
-/// Retain rustup's environment setup for linked/custom toolchains. Cancellation
-/// kills and reaps the owned foreground rustup process; this does not promise
-/// to terminate descendants created by rustup on every operating system.
+/// Observe one optional runtime without allowing its wrapper to monopolize
+/// capability refresh. Each runtime has its own byte budget so a noisy tool
+/// does not consume the output allowance of an unrelated healthy tool.
+async fn probe_runtime_version(
+    name: &str,
+    args: &[&str],
+    deadline: tokio::time::Instant,
+) -> (Option<String>, Option<String>) {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME");
+    probe_runtime_version_in(name, args, deadline, path_var.as_deref(), home.as_deref()).await
+}
+
+async fn probe_runtime_version_in(
+    name: &str,
+    args: &[&str],
+    deadline: tokio::time::Instant,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> (Option<String>, Option<String>) {
+    // Let POSIX exec search PATH itself: a non-executable file or a script
+    // whose interpreter is missing must not shadow a later working binary.
+    // Windows still needs explicit resolution of npm.cmd and similar shims.
+    // Explicit paths are never reinterpreted as service-location fallbacks.
+    #[cfg(windows)]
+    let mut resolved = (std::path::Path::new(name).components().count() == 1)
+        .then(|| resolve_tool_binary_in(path_var, home, name))
+        .flatten();
+    #[cfg(not(windows))]
+    let mut resolved: Option<ResolvedTool> = None;
+    let command = runtime_probe_command(
+        resolved
+            .as_ref()
+            .map(|tool| tool.path.as_path())
+            .unwrap_or_else(|| std::path::Path::new(name)),
+        args,
+        path_var,
+        home,
+    );
+    let output_budget = std::sync::atomic::AtomicUsize::new(16 * 1024);
+    let mut observed = bounded_probe_command(command, name, deadline, &output_budget).await;
+    // Retry only when no process was started. A timeout, excessive output,
+    // nonzero exit or empty response is a failed installed runtime, not an
+    // invitation to substitute a different installation.
+    if observed
+        .as_ref()
+        .is_err_and(|error| error.downcast_ref::<ProbeSpawnFailure>().is_some())
+    {
+        if name == "bun" {
+            if let Some(path) = path_with_home_bun_bin(
+                home.map(std::ffi::OsStr::to_os_string),
+                path_var.map(std::ffi::OsStr::to_os_string),
+            ) {
+                let command = runtime_probe_command(name.as_ref(), args, Some(&path), home);
+                observed = bounded_probe_command(command, name, deadline, &output_budget).await;
+                resolved = None;
+            }
+        } else if matches!(name, "rustc" | "node" | "npm")
+            && let Some(fallback) = resolve_tool_binary_in(None, home, name)
+            && resolved
+                .as_ref()
+                .is_none_or(|previous| previous.path != fallback.path)
+        {
+            // Retain the existing minimal-service-PATH discovery for these
+            // runtimes. Other tools must be executable through the job's PATH.
+            let command = runtime_probe_command(&fallback.path, args, path_var, home);
+            observed = bounded_probe_command(command, name, deadline, &output_budget).await;
+            resolved = Some(fallback);
+        }
+    }
+    match observed {
+        Ok(output) => {
+            let version = output.trim();
+            if version.is_empty() {
+                return (
+                    None,
+                    Some(format!("{name} version probe returned no version")),
+                );
+            }
+            let warning = resolved.filter(|tool| !tool.from_path_lookup).map(|tool| {
+                format!(
+                    "{name} resolved from fallback location {}",
+                    tool.path.display()
+                )
+            });
+            (Some(version.to_owned()), warning)
+        }
+        // Optional runtimes that are not installed are ordinary absence.
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            (None, None)
+        }
+        Err(error) => (
+            None,
+            Some(format!("{name} version probe failed: {error:#}")),
+        ),
+    }
+}
+
+fn runtime_probe_command(
+    program: &std::path::Path,
+    args: &[&str],
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> tokio::process::Command {
+    let mut command = executor::managed_command(program);
+    command.args(args);
+    for (name, value) in [("PATH", path_var), ("HOME", home)] {
+        if let Some(value) = value {
+            command.env(name, value);
+        } else {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+/// Check Cargo using the same child-environment constructor as real worker
+/// execution. Bound all three commands together so a broken shim cannot hang
+/// the capability refresh or consume unbounded memory with diagnostic output.
+async fn probe_worker_cargo() -> Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let output_budget = std::sync::atomic::AtomicUsize::new(16 * 1024);
+    // Unlike inventory discovery, execution must work with the job's actual
+    // PATH. A fallback search could bypass a broken shim or mask a missing
+    // PATH entry that would still make every admitted Cargo job fail.
+    let mut command = executor::managed_command("cargo");
+    command.arg("--version");
+    bounded_probe_command(command, "PATH Cargo", deadline, &output_budget).await?;
+
+    // Rustup is only discovering the direct worker-side toolchain path here;
+    // its usual service-environment fallback cannot replace the PATH Cargo
+    // execution check above.
+    if let Some(rustup) = resolve_tool_binary("rustup") {
+        let mut command = executor::managed_command(&rustup.path);
+        command.args(["which", "cargo"]);
+        let output =
+            bounded_probe_command(command, "rustup which cargo", deadline, &output_budget).await?;
+        let selected = output.trim();
+        anyhow::ensure!(
+            !selected.is_empty()
+                && !selected.contains(['\n', '\r'])
+                && std::path::Path::new(selected).is_absolute(),
+            "rustup which cargo did not return one absolute executable path"
+        );
+        let mut command = executor::managed_command(selected);
+        command.arg("--version");
+        bounded_probe_command(command, "toolchain Cargo", deadline, &output_budget).await?;
+    }
+    Ok(())
+}
+
+/// Retain rustup's environment setup for linked/custom toolchains.
 async fn inventory_command(
     executable: &std::path::Path,
     args: &[&str],
+    deadline: tokio::time::Instant,
+    output_budget: &std::sync::atomic::AtomicUsize,
+) -> Result<String> {
+    let mut command = tokio::process::Command::new(executable);
+    command.args(args);
+    bounded_probe_command(command, "inventory", deadline, output_budget).await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("spawn {0} command")]
+struct ProbeSpawnFailure(String);
+
+/// Bound output and execution, and reap the foreground probe on failure. On
+/// Unix the process group remains owned until the leader is reaped, including
+/// when a successful wrapper leaves descendants holding its output pipes.
+async fn bounded_probe_command(
+    mut command: tokio::process::Command,
+    probe: &str,
     deadline: tokio::time::Instant,
     output_budget: &std::sync::atomic::AtomicUsize,
 ) -> Result<String> {
@@ -1285,31 +2376,45 @@ async fn inventory_command(
     use std::process::Stdio;
     anyhow::ensure!(
         tokio::time::Instant::now() < deadline,
-        "inventory deadline reached before spawn"
+        "{probe} deadline reached before spawn"
     );
     anyhow::ensure!(
         output_budget.load(std::sync::atomic::Ordering::Relaxed) > 0,
-        "inventory output limit exhausted before spawn"
+        "{probe} output limit exhausted before spawn"
     );
-    let mut child = tokio::process::Command::new(executable)
-        .args(args)
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    let mut child = rch_common::ssh::OwnedProcessGroup::spawn(&mut command)
+        .with_context(|| ProbeSpawnFailure(probe.to_owned()))?;
+    #[cfg(not(unix))]
+    let mut child = command
         .kill_on_drop(true)
         .spawn()
-        .context("spawn inventory command")?;
-    let stdout = child.stdout.take().context("missing inventory stdout")?;
-    let stderr = child.stderr.take().context("missing inventory stderr")?;
+        .with_context(|| ProbeSpawnFailure(probe.to_owned()))?;
+    #[cfg(unix)]
+    let stdout = child.take_stdout().context("missing probe stdout")?;
+    #[cfg(unix)]
+    let stderr = child.take_stderr().context("missing probe stderr")?;
+    #[cfg(not(unix))]
+    let stdout = child.stdout.take().context("missing probe stdout")?;
+    #[cfg(not(unix))]
+    let stderr = child.stderr.take().context("missing probe stderr")?;
     let result = tokio::time::timeout_at(deadline, async {
         let (stdout, stderr, status) = tokio::try_join!(
-            read_inventory_output(stdout, output_budget),
-            read_inventory_output(stderr, output_budget),
+            read_probe_output(stdout, probe, output_budget),
+            read_probe_output(stderr, probe, output_budget),
             async { child.wait().await.map_err(anyhow::Error::from) },
         )?;
         anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{probe} deadline reached before observation completed"
+        );
+        anyhow::ensure!(
             status.success(),
-            "inventory command exited {status}: {}{}",
+            "{probe} command exited {status}: {}{}",
             String::from_utf8_lossy(&stderr[..stderr.len().min(2048)]),
             if stderr.len() > 2048 {
                 " (diagnostic truncated)"
@@ -1317,24 +2422,25 @@ async fn inventory_command(
                 ""
             }
         );
-        String::from_utf8(stdout).context("inventory output is not UTF-8")
+        String::from_utf8(stdout).with_context(|| format!("{probe} output is not UTF-8"))
     })
     .await;
     let error = match result {
         Ok(Ok(stdout)) => return Ok(stdout),
         Ok(Err(error)) => error,
-        Err(_) => anyhow::anyhow!("inventory command timed out"),
+        Err(_) => anyhow::anyhow!("{probe} command timed out"),
     };
     let _ = child.start_kill();
     let reaped = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
     if !matches!(reaped, Ok(Ok(_))) {
-        return Err(error.context("owned inventory child reap was not confirmed"));
+        return Err(error.context(format!("owned {probe} child reap was not confirmed")));
     }
     Err(error)
 }
 
-async fn read_inventory_output(
+async fn read_probe_output(
     mut pipe: impl tokio::io::AsyncRead + Unpin,
+    probe: &str,
     budget: &std::sync::atomic::AtomicUsize,
 ) -> Result<Vec<u8>> {
     use std::sync::atomic::Ordering;
@@ -1352,7 +2458,7 @@ async fn read_inventory_output(
             })
             .map_err(|_| {
                 budget.store(0, Ordering::Relaxed);
-                anyhow::anyhow!("inventory output exceeds shared byte limit")
+                anyhow::anyhow!("{probe} output exceeds shared byte limit")
             })?;
         output.extend_from_slice(&buffer[..count]);
     }
@@ -1781,6 +2887,321 @@ esac
         );
     }
 
+    fn write_runtime_probe_tool(
+        directory: &std::path::Path,
+        name: &str,
+        body: &str,
+        mode: u32,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(directory).unwrap();
+        let path = directory.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn runtime_probes_use_native_path_search_and_direct_explicit_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let denied = directory.path().join("denied");
+        let broken = directory.path().join("broken");
+        let working = directory.path().join("working");
+        let path = std::env::join_paths([&denied, &broken, &working]).unwrap();
+        let missing_interpreter = format!(
+            "#!{}\nprintf broken\n",
+            directory.path().join("missing-interpreter").display()
+        );
+        for name in [
+            "rustc",
+            "bun",
+            "node",
+            "npm",
+            "nix",
+            "go",
+            "zig",
+            "cargo-zigbuild",
+        ] {
+            write_runtime_probe_tool(&denied, name, "#!/bin/sh\nprintf denied\n", 0o600);
+            write_runtime_probe_tool(&broken, name, &missing_interpreter, 0o700);
+            let executable = write_runtime_probe_tool(
+                &working,
+                name,
+                "#!/bin/sh\nprintf 'runtime-ready\\n'\n",
+                0o700,
+            );
+            for (program, path_var) in [
+                (name, Some(path.as_os_str())),
+                (executable.to_str().unwrap(), None),
+            ] {
+                let observed = probe_runtime_version_in(
+                    program,
+                    &["--version"],
+                    tokio::time::Instant::now() + Duration::from_secs(2),
+                    path_var,
+                    None,
+                )
+                .await;
+                assert_eq!(observed, (Some("runtime-ready".into()), None), "{program}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_probes_retain_only_existing_service_location_fallbacks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("empty-path");
+        let home = directory.path().join("home");
+        for name in ["rustc", "node", "npm", "go"] {
+            let fallback = write_runtime_probe_tool(
+                &home.join(".cargo/bin"),
+                name,
+                "#!/bin/sh\nprintf 'fallback-version\\n'\n",
+                0o700,
+            );
+            let observed = probe_runtime_version_in(
+                name,
+                &["--version"],
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                Some(path.as_os_str()),
+                Some(home.as_os_str()),
+            )
+            .await;
+            if name == "go" {
+                assert_eq!(
+                    observed,
+                    (None, None),
+                    "Go must be available through the job PATH"
+                );
+            } else {
+                assert_eq!(observed.0.as_deref(), Some("fallback-version"));
+                assert!(
+                    observed
+                        .1
+                        .unwrap()
+                        .contains(&fallback.display().to_string())
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_bun_retries_spawn_failures_with_a_bounded_home_fallback() {
+        for (mode, interpreter, fallback_body, expected) in [
+            (0o600, "/bin/sh", "printf '1.2.3\\n'", Some("1.2.3")),
+            (
+                0o700,
+                "/rch-missing-bun-interpreter",
+                "printf '1.2.3\\n'",
+                Some("1.2.3"),
+            ),
+            (
+                0o700,
+                "/rch-missing-bun-interpreter",
+                "exec /bin/sleep 30",
+                None,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("bin");
+            let home = directory.path().join("home");
+            write_runtime_probe_tool(
+                &path,
+                "bun",
+                &format!("#!{interpreter}\nprintf broken\n"),
+                mode,
+            );
+            write_runtime_probe_tool(
+                &home.join(".bun/bin"),
+                "bun",
+                &format!("#!/bin/sh\nprintf ran > \"$HOME/fallback-ran\"\n{fallback_body}\n"),
+                0o700,
+            );
+            let started = std::time::Instant::now();
+            let observed = probe_runtime_version_in(
+                "bun",
+                &["--version"],
+                tokio::time::Instant::now() + Duration::from_millis(250),
+                Some(path.as_os_str()),
+                Some(home.as_os_str()),
+            )
+            .await;
+            assert_eq!(observed.0.as_deref(), expected);
+            if expected.is_none() {
+                assert!(observed.1.unwrap().contains("timed out"));
+            } else {
+                assert!(observed.1.is_none());
+            }
+            assert!(home.join("fallback-ran").exists());
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_bun_does_not_mask_failures_of_a_started_installation() {
+        for (body, expected_failure) in [
+            ("exit 23", "exited"),
+            ("printf '  \\n'", "returned no version"),
+            ("exec /bin/sleep 30", "timed out"),
+            (
+                "i=0; while [ \"$i\" -lt 4096 ]; do printf 12345678; i=$((i+1)); done",
+                "shared byte limit",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("bin");
+            let home = directory.path().join("home");
+            write_runtime_probe_tool(&path, "bun", &format!("#!/bin/sh\n{body}\n"), 0o700);
+            write_runtime_probe_tool(
+                &home.join(".bun/bin"),
+                "bun",
+                "#!/bin/sh\nprintf ran > \"$HOME/fallback-ran\"\nprintf '1.2.3\\n'\n",
+                0o700,
+            );
+            let observed = probe_runtime_version_in(
+                "bun",
+                &["--version"],
+                tokio::time::Instant::now() + Duration::from_millis(250),
+                Some(path.as_os_str()),
+                Some(home.as_os_str()),
+            )
+            .await;
+            assert!(observed.0.is_none());
+            assert!(observed.1.unwrap().contains(expected_failure));
+            assert!(!home.join("fallback-ran").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_probes_bound_hangs_and_noise_without_losing_healthy_facts() {
+        for (script, expected_failure) in [
+            ("sleep 30", "timed out"),
+            (
+                "i=0; while [ \"$i\" -lt 4096 ]; do printf 12345678; i=$((i+1)); done",
+                "shared byte limit",
+            ),
+        ] {
+            let started = std::time::Instant::now();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            let broken_args = ["-c", script];
+            let (broken, healthy) = tokio::join!(
+                probe_runtime_version("/bin/sh", &broken_args, deadline),
+                probe_runtime_version(
+                    "/bin/sh",
+                    &[
+                        "-c",
+                        "test \"$RCH_CARGO_WRAPPER_BYPASS:$RCH_CARGO_WRAPPER_ORIGIN\" = 1:rch || exit 91; printf 'v22.0.0\\n'",
+                    ],
+                    deadline,
+                ),
+            );
+            assert!(
+                broken.0.is_none(),
+                "failed probe must not advertise a runtime"
+            );
+            assert!(
+                broken
+                    .1
+                    .as_deref()
+                    .is_some_and(|warning| warning.contains(expected_failure)),
+                "{broken:?}"
+            );
+            assert_eq!(healthy, (Some("v22.0.0".to_owned()), None));
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_probes_distinguish_absence_empty_output_and_expired_observation() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("not-installed");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            probe_runtime_version(missing.to_str().unwrap(), &["--version"], deadline).await,
+            (None, None)
+        );
+        let empty = probe_runtime_version("/bin/sh", &["-c", "printf '  \\n'"], deadline).await;
+        assert!(empty.0.is_none());
+        assert!(empty.1.unwrap().contains("returned no version"));
+
+        let marker = directory.path().join("must-not-run");
+        let expired = probe_runtime_version(
+            "/bin/sh",
+            &[
+                "-c",
+                "printf started > \"$1\"",
+                "sh",
+                marker.to_str().unwrap(),
+            ],
+            tokio::time::Instant::now(),
+        )
+        .await;
+        assert!(expired.0.is_none());
+        assert!(expired.1.unwrap().contains("deadline reached before spawn"));
+        assert!(!marker.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_probe_process_stopped(pid: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(stat)
+                    if stat
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, tail)| tail.starts_with('Z')) =>
+                {
+                    return;
+                }
+                observed => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "probe process {pid} survived cleanup: {observed:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn inventory_probe_cleans_pipe_holders_after_success_and_timeout() {
+        use std::sync::atomic::AtomicUsize;
+        for wait_for_child in [false, true] {
+            let fixture = Fixture::new();
+            std::fs::write(
+                &fixture.executable,
+                format!(
+                    "#!/bin/sh\nroot=${{0%/*}}\nprintf '%s' $$ > \"$root/leader\"\nsleep 30 &\nprintf '%s' $! > \"$root/descendant\"\nprintf 'runtime-version\\n'\n{}\n",
+                    if wait_for_child { "wait" } else { "exit 0" },
+                ),
+            )
+            .unwrap();
+            let result = inventory_command(
+                &fixture.executable,
+                &[],
+                tokio::time::Instant::now() + Duration::from_millis(250),
+                &AtomicUsize::new(4096),
+            )
+            .await;
+            if wait_for_child {
+                assert!(result.unwrap_err().to_string().contains("timed out"));
+            } else {
+                assert_eq!(result.unwrap(), "runtime-version\n");
+            }
+            let leader = std::fs::read_to_string(fixture.directory.path().join("leader")).unwrap();
+            let descendant =
+                std::fs::read_to_string(fixture.directory.path().join("descendant")).unwrap();
+            assert_probe_process_stopped(&descendant).await;
+            assert!(
+                !std::path::Path::new("/proc").join(leader).exists(),
+                "foreground probe must be reaped"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn inventory_timeout_reaps_owned_child_and_output_cap_is_shared() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2035,21 +3456,6 @@ fn nix_store_is_populated() -> bool {
         .is_some()
 }
 
-fn run_bun_version_command() -> Option<std::process::Output> {
-    if let Ok(output) = std::process::Command::new("bun")
-        .args(["--version"])
-        .output()
-    {
-        return Some(output);
-    }
-
-    let mut command = std::process::Command::new("bun");
-    if let Some(path) = path_with_home_bun_bin(std::env::var_os("HOME"), std::env::var_os("PATH")) {
-        command.env("PATH", path);
-    }
-    command.args(["--version"]).output().ok()
-}
-
 fn path_with_home_bun_bin(
     home: Option<std::ffi::OsString>,
     current_path: Option<std::ffi::OsString>,
@@ -2073,7 +3479,9 @@ fn probe_projects_topology(
     canonical_root: &std::path::Path,
     alias_root: &std::path::Path,
 ) -> (bool, Option<String>) {
-    let canonical_meta = match std::fs::symlink_metadata(canonical_root) {
+    // The namespace accepts any directory spelling with the same physical
+    // target, including a canonical symlink. Inspect its target, not the link.
+    let canonical_meta = match std::fs::metadata(canonical_root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return (false, Some("canonical_missing".to_string()));
@@ -2086,20 +3494,20 @@ fn probe_projects_topology(
         return (false, Some("canonical_not_directory".to_string()));
     }
 
-    // The canonical↔alias dual-root symlink convention is Unix-only (rch#15).
+    // The canonical↔alias dual-root convention is Unix-only (rch#15).
     // Windows workers use a single build base (e.g. C:/rch) with no alias, so
     // requiring an alias symlink there would fail every Windows worker's
-    // preflight. `validate_alias_symlink` enforces the symlink on Unix and is a
-    // no-op on other platforms (the caller's canonical dir check is sufficient).
-    validate_alias_symlink(canonical_root, alias_root)
+    // preflight. Unix requires equal physical directories; other platforms
+    // need only the caller's canonical directory check.
+    validate_alias_directory(canonical_root, alias_root)
 }
 
 #[cfg(unix)]
-fn validate_alias_symlink(
+fn validate_alias_directory(
     canonical_root: &std::path::Path,
     alias_root: &std::path::Path,
 ) -> (bool, Option<String>) {
-    let alias_meta = match std::fs::symlink_metadata(alias_root) {
+    let alias_meta = match std::fs::metadata(alias_root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return (false, Some("alias_missing".to_string()));
@@ -2108,29 +3516,25 @@ fn validate_alias_symlink(
             return (false, Some(format!("alias_probe_error:{err}")));
         }
     };
-    if !alias_meta.file_type().is_symlink() {
-        return (false, Some("alias_not_symlink".to_string()));
+    if !alias_meta.file_type().is_dir() {
+        return (false, Some("alias_not_directory".to_string()));
     }
 
-    let alias_target = match std::fs::read_link(alias_root) {
-        Ok(target) => target,
-        Err(err) => return (false, Some(format!("alias_readlink_error:{err}"))),
+    let canonical_real = match std::fs::canonicalize(canonical_root) {
+        Ok(path) => path,
+        Err(error) => return (false, Some(format!("canonical_resolve_error:{error}"))),
     };
-    let resolved_target = if alias_target.is_absolute() {
-        alias_target
-    } else if let Some(parent) = alias_root.parent() {
-        parent.join(alias_target)
-    } else {
-        alias_target
+    let target_real = match std::fs::canonicalize(alias_root) {
+        Ok(path) => path,
+        Err(error) => return (false, Some(format!("alias_resolve_error:{error}"))),
     };
-
-    let canonical_real =
-        std::fs::canonicalize(canonical_root).unwrap_or_else(|_| canonical_root.to_path_buf());
-    let target_real = std::fs::canonicalize(&resolved_target).unwrap_or(resolved_target);
     if canonical_real != target_real {
         return (
             false,
-            Some(format!("alias_wrong_target:{}", target_real.display())),
+            Some(format!(
+                "alias_wrong_target:{}",
+                target_real.to_string_lossy().escape_debug()
+            )),
         );
     }
 
@@ -2138,7 +3542,7 @@ fn validate_alias_symlink(
 }
 
 #[cfg(not(unix))]
-fn validate_alias_symlink(
+fn validate_alias_directory(
     _canonical_root: &std::path::Path,
     _alias_root: &std::path::Path,
 ) -> (bool, Option<String>) {
@@ -2253,6 +3657,8 @@ struct DiskSamples {
     tightest: Option<(f64, f64)>,
     /// Fullest mount among the project roots only (capacity).
     build: Option<(f64, f64)>,
+    /// `/tmp` needs its own reading because its safety floor is absolute.
+    tmp: Option<(f64, f64)>,
 }
 
 fn summarize_disk_samples(build: &[Option<(f64, f64)>], tmp: Option<(f64, f64)>) -> DiskSamples {
@@ -2264,6 +3670,7 @@ fn summarize_disk_samples(build: &[Option<(f64, f64)>], tmp: Option<(f64, f64)>)
             .copied()
             .reduce(fuller_disk_sample),
         build: build.iter().flatten().copied().reduce(fuller_disk_sample),
+        tmp,
     }
 }
 
@@ -2306,6 +3713,54 @@ fn probe_disk_space_for(path: &std::path::Path) -> Option<(f64, f64)> {
     }
 
     None
+}
+
+fn parse_staging_probe_root(root: &str) -> Result<String, String> {
+    rch_common::types::validate_worker_remote_base(root, Some(std::env::consts::OS))
+}
+
+/// New staging directories may not exist yet. Resolve existing directory
+/// links, including Darwin's `/tmp` and `/var`, before measuring descendants.
+/// Only a genuinely missing descendant permits using its nearest existing
+/// directory. Failed links and non-directories never fall back above the link.
+fn staging_probe_directory(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut current = std::path::PathBuf::new();
+    let mut existing = None;
+    for component in root.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                current = std::fs::canonicalize(&current).ok()?;
+                if !std::fs::metadata(&current).ok()?.is_dir() {
+                    return None;
+                }
+                existing = Some(current.clone());
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                existing = Some(current.clone());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return existing,
+            _ => return None,
+        }
+    }
+    existing
+}
+
+fn probe_staging_disk(root: &str) -> rch_common::types::StagingDiskProbe {
+    let mut probe = rch_common::types::StagingDiskProbe {
+        root: root.to_owned(),
+        ..Default::default()
+    };
+    if parse_staging_probe_root(root).as_deref() != Ok(root) {
+        return probe;
+    }
+    if let Some(directory) = staging_probe_directory(std::path::Path::new(root))
+        && let Some((free, total)) = probe_disk_space_for(&directory)
+    {
+        probe.free_gb = Some(free);
+        probe.total_gb = Some(total);
+    }
+    probe
 }
 
 fn parse_rustc_version_stdout(stdout: &str) -> Option<String> {
@@ -2683,6 +4138,69 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn staging_probe_keeps_exact_root_and_never_falls_back_above_a_failed_link() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(fixture.path()).unwrap();
+        let requested = base.join("new $HOME's staging").join("rch");
+        assert_eq!(staging_probe_directory(&requested), Some(base.clone()));
+        let probe = probe_staging_disk(requested.to_str().unwrap());
+        assert_eq!(probe.root, requested.to_str().unwrap());
+        assert!(probe.measured_gb().is_some(), "{probe:?}");
+        assert!(
+            !requested.exists(),
+            "capacity probes must not create directories"
+        );
+
+        let file = base.join("regular-file");
+        std::fs::write(&file, b"owned fixture").unwrap();
+        assert!(staging_probe_directory(&file.join("child")).is_none());
+        for (name, target) in [("dangling", base.join("absent")), ("file-link", file)] {
+            let link = base.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let probe = probe_staging_disk(link.join("rch").to_str().unwrap());
+            assert!(probe.measured_gb().is_none(), "{probe:?}");
+        }
+        let live = base.join("live-link");
+        std::os::unix::fs::symlink(&base, &live).unwrap();
+        let requested = live.join("future").join("rch");
+        assert_eq!(staging_probe_directory(&requested), Some(base));
+        let probe = probe_staging_disk(requested.to_str().unwrap());
+        assert_eq!(probe.root, requested.to_str().unwrap());
+        assert!(probe.measured_gb().is_some(), "{probe:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn capabilities_cli_accepts_only_literal_staging_roots() {
+        let cli = Cli::try_parse_from([
+            "rch-wkr",
+            "capabilities",
+            "--staging-root",
+            "/Volumes/Build Disk/rch///",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Capabilities { staging_root: Some(root), .. }
+                if root == "/Volumes/Build Disk/rch"
+        ));
+        for root in ["/", "/tmp", "~/rch", "relative/rch", "/data/../rch"] {
+            assert!(
+                Cli::try_parse_from(["rch-wkr", "capabilities", "--staging-root", root]).is_err()
+            );
+        }
+        let cli = Cli::try_parse_from(["rch-wkr", "capabilities"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Capabilities {
+                staging_root: None,
+                tool_probe: None
+            }
+        ));
+    }
+
+    #[test]
     fn test_disk_samples_keep_a_small_tmpfs_out_of_build_capacity() {
         // GH #78 devbox: 16 GB tmpfs /tmp at 89.7% free, 1.9 TB root at 93%.
         let tmpfs = (13.9, 15.5);
@@ -2690,27 +4208,44 @@ mod tests {
         let samples = summarize_disk_samples(&[Some(root), Some(root)], Some(tmpfs));
         assert_eq!(samples.tightest, Some(tmpfs), "pressure still sees /tmp");
         assert_eq!(samples.build, Some(root), "capacity sees the build disk");
+        assert_eq!(samples.tmp, Some(tmpfs));
 
         // The build sample is the fuller of canonical root and alias.
         let alias = (50.0, 1000.0);
         let samples = summarize_disk_samples(&[Some(root), Some(alias)], Some(tmpfs));
         assert_eq!(samples.build, Some(alias));
         assert_eq!(samples.tightest, Some(alias));
+        assert_eq!(samples.tmp, Some(tmpfs));
 
         // Missing roots leave no build sample; /tmp alone is still reported
         // for pressure.
         let samples = summarize_disk_samples(&[None, None], Some(tmpfs));
         assert_eq!(samples.build, None);
         assert_eq!(samples.tightest, Some(tmpfs));
+        assert_eq!(samples.tmp, Some(tmpfs));
 
         let samples = summarize_disk_samples(&[None, None], None);
         assert_eq!(
             samples,
             DiskSamples {
                 tightest: None,
-                build: None
+                build: None,
+                tmp: None,
             }
         );
+    }
+
+    #[test]
+    fn test_disk_samples_retain_tmp_below_absolute_floor_despite_higher_free_ratio() {
+        // The build disk is only 35% free, but has ample capacity. The small
+        // tmpfs is 50% free while below the 2 GB safety floor. Choosing just
+        // the lowest ratio silently discards the mount that must refuse work.
+        let root = (136.0, 387.0);
+        let tmpfs = (1.0, 2.0);
+        let samples = summarize_disk_samples(&[Some(root), Some(root)], Some(tmpfs));
+        assert_eq!(samples.tightest, Some(root));
+        assert_eq!(samples.build, Some(root));
+        assert_eq!(samples.tmp, Some(tmpfs));
     }
 
     #[test]
@@ -2758,6 +4293,7 @@ mod tests {
             workdir,
             command,
             toolchain,
+            ..
         } = cli.command
         else {
             anyhow::bail!("expected execute command");
@@ -2767,6 +4303,46 @@ mod tests {
         assert_eq!(toolchain.as_deref(), Some("nightly"));
         println!("TEST PASS: test_cli_parses_execute_with_toolchain");
         Ok(())
+    }
+
+    #[test]
+    fn test_cli_disk_budget_flags_are_paired_and_allow_zero_floor() {
+        let base = [
+            "rch-wkr",
+            "execute",
+            "--workdir",
+            "/tmp",
+            "--command",
+            "cargo check",
+        ];
+        for invalid in [
+            vec!["--disk-budget-bytes", "8388608"],
+            vec!["--disk-min-free-bytes", "1048576"],
+            vec!["--disk-budget-bytes", "0", "--disk-min-free-bytes", "0"],
+            vec![
+                "--disk-budget-bytes",
+                "8388608",
+                "--disk-min-free-bytes",
+                "-1",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain(invalid)).is_err());
+        }
+        let parsed = Cli::try_parse_from(base.into_iter().chain([
+            "--disk-budget-bytes",
+            "8388608",
+            "--disk-min-free-bytes",
+            "0",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Execute {
+                disk_budget_bytes: Some(8388608),
+                disk_min_free_bytes: Some(0),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3012,14 +4588,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_probe_projects_topology_alias_not_symlink() {
+    fn test_probe_projects_topology_conflicting_real_alias() {
         let _guard = test_guard!();
         let (base, canonical, alias) = make_temp_topology_paths("alias-not-symlink");
         std::fs::create_dir_all(&alias).expect("create alias directory");
 
         let (ok, issue) = probe_projects_topology(&canonical, &alias);
         assert!(!ok);
-        assert_eq!(issue.as_deref(), Some("alias_not_symlink"));
+        assert!(issue.as_deref().unwrap().starts_with("alias_wrong_target:"));
 
         std::fs::remove_dir_all(&base).expect("cleanup temp topology");
     }
@@ -3045,44 +4621,103 @@ mod tests {
         std::fs::remove_dir_all(&base).expect("cleanup temp topology");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn declared_tool_probes_are_judged_by_exit_status() {
+    fn test_probe_projects_topology_accepts_matching_physical_directory_spellings() {
+        let temporary = tempfile::tempdir().unwrap();
+        let physical = temporary.path().join("physical");
+        let canonical = temporary.path().join("canonical");
+        let alias = temporary.path().join("alias");
+        std::fs::create_dir(&physical).unwrap();
+        std::os::unix::fs::symlink(&physical, &canonical).unwrap();
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
+        for (canonical, alias) in [
+            (&canonical, &alias),
+            (&canonical, &physical),
+            (&physical, &physical),
+        ] {
+            assert_eq!(probe_projects_topology(canonical, alias), (true, None));
+        }
+        assert_eq!(std::fs::read_link(&canonical).unwrap(), physical);
+        assert_eq!(std::fs::read_link(&alias).unwrap(), physical);
+    }
+
+    #[tokio::test]
+    async fn declared_tool_probes_are_judged_by_exit_status() {
         let _guard = test_guard!();
+        let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         // No declarations => nothing probed, nothing reported. A worker whose
         // operator declared no tools must produce the same facts it always did.
         for empty in [None, Some(""), Some("   ")] {
-            let (present, absent, warnings) = probe_declared_tools(empty);
-            assert!(present.is_empty() && absent.is_empty() && warnings.is_empty());
+            let results = probe_declared_tools(empty, deadline()).await;
+            assert!(results.present.is_empty() && results.absent.is_empty());
+            assert!(results.pending.is_empty() && results.warnings.is_empty());
         }
 
         // Exit status decides, and ONLY exit status: the successful probe here
         // prints nothing useful and the failing one exists but exits nonzero,
         // so neither could be classified by its output.
-        let (present, absent, warnings) = probe_declared_tools(Some(
-            r#"[{"name":"present","command":["true"]},
+        let results = probe_declared_tools(
+            Some(
+                r#"[{"name":"present","command":["true"]},
                 {"name":"failing","command":["false"]},
                 {"name":"missing","command":["rch-no-such-binary-9f3a"]}]"#,
-        ));
-        assert_eq!(present, vec!["present".to_string()]);
-        assert_eq!(absent, vec!["failing".to_string(), "missing".to_string()]);
-        assert!(warnings.is_empty(), "{warnings:?}");
+            ),
+            deadline(),
+        )
+        .await;
+        assert_eq!(results.present, ["present"]);
+        assert_eq!(results.absent, ["failing", "missing"]);
+        assert!(
+            results.pending.is_empty() && results.warnings.is_empty(),
+            "{results:?}"
+        );
 
         // A malformed declaration is reported, never silently treated as a
         // verified tool.
-        let (present, absent, warnings) =
-            probe_declared_tools(Some(r#"[{"name":"bad name","command":["true"]}]"#));
-        assert!(present.is_empty() && absent.is_empty());
-        assert_eq!(warnings.len(), 1);
+        let results = probe_declared_tools(
+            Some(r#"[{"name":"bad name","command":["true"]}]"#),
+            deadline(),
+        )
+        .await;
         assert!(
-            warnings[0].contains("ignored tool declaration"),
-            "{warnings:?}"
+            results.present.is_empty() && results.absent.is_empty() && results.pending.is_empty()
+        );
+        assert_eq!(results.warnings.len(), 1);
+        assert!(
+            results.warnings[0].contains("ignored tool declaration"),
+            "{results:?}"
         );
 
         // Unparseable JSON degrades to "no verified tools" WITH a warning, so
         // the gate stays closed rather than opening on a broken payload.
-        let (present, absent, warnings) = probe_declared_tools(Some("{not json"));
-        assert!(present.is_empty() && absent.is_empty());
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("not parseable"), "{warnings:?}");
+        let results = probe_declared_tools(Some("{not json"), deadline()).await;
+        assert!(
+            results.present.is_empty() && results.absent.is_empty() && results.pending.is_empty()
+        );
+        assert_eq!(results.warnings.len(), 1);
+        assert!(results.warnings[0].contains("not parseable"), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn declared_tool_probes_with_expired_deadline_remain_pending() {
+        // Even a missing executable is unknown if the batch never started it.
+        let results = probe_declared_tools(
+            Some(
+                r#"[{"name":"available","command":["true"]},
+                {"name":"unknown","command":["rch-no-such-binary-9f3a"]}]"#,
+            ),
+            tokio::time::Instant::now(),
+        )
+        .await;
+        assert!(results.present.is_empty() && results.absent.is_empty());
+        assert_eq!(results.pending, ["available", "unknown"]);
+        assert_eq!(results.warnings.len(), 2);
+        assert!(
+            results
+                .warnings
+                .iter()
+                .all(|warning| warning.contains("before spawn"))
+        );
     }
 }

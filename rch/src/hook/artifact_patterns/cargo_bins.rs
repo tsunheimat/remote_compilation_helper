@@ -20,6 +20,7 @@ pub(in crate::hook) struct NamedCargoSelection {
     pub(in crate::hook) tests: BTreeSet<String>,
     pub(in crate::hook) benches: BTreeSet<String>,
     pub(in crate::hook) message_formats: Vec<String>,
+    pub(in crate::hook) broad_targets: bool,
     targets: BTreeSet<String>,
     profile: String,
 }
@@ -28,7 +29,29 @@ pub(in crate::hook) fn selection(
     kind: Option<CompilationKind>,
     command: &str,
 ) -> Option<NamedCargoSelection> {
+    parse_selection(kind, command, true)
+}
+
+/// The same literal Cargo grammar, with complete build selections permitted.
+/// This does not narrow transfer globs or opt into caller JSON projection.
+pub(in crate::hook) fn retrieval_selection(
+    kind: Option<CompilationKind>,
+    command: &str,
+) -> Option<NamedCargoSelection> {
+    parse_selection(kind, command, false)
+}
+
+fn parse_selection(
+    kind: Option<CompilationKind>,
+    command: &str,
+    require_named: bool,
+) -> Option<NamedCargoSelection> {
     let kind = kind?;
+    // Zigbuild receipt capture is opt-in. Ordinary named-output narrowing and
+    // automatic capture retain their existing Cargo build-only behavior.
+    if require_named && kind == CompilationKind::CargoZigbuild {
+        return None;
+    }
     let args = build_arguments(kind, command)?;
     let mut bins = BTreeSet::new();
     let mut examples = BTreeSet::new();
@@ -38,13 +61,14 @@ pub(in crate::hook) fn selection(
     let mut targets = BTreeSet::new();
     let mut message_formats = Vec::new();
     let mut profile = None;
+    let mut broad_targets = false;
     let mut iter = args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
         let (flag, inline) = arg
             .split_once('=')
             .map_or((arg, None), |(k, v)| (k, Some(v)));
         match flag {
-            "--bin" | "--example" if kind == CompilationKind::CargoBuild => {
+            "--bin" | "--example" if kind == CompilationKind::CargoBuild || !require_named => {
                 let name = inline.or_else(|| iter.next())?;
                 if !component(name) {
                     return None;
@@ -55,27 +79,43 @@ pub(in crate::hook) fn selection(
                     examples.insert(name);
                 }
             }
-            "--test" if kind == CompilationKind::CargoTest => {
+            "--test" if kind == CompilationKind::CargoTest || !require_named => {
                 let name = inline.or_else(|| iter.next())?;
                 if !component(name) {
                     return None;
                 }
                 tests.insert(name);
             }
-            "--bench" if kind == CompilationKind::CargoBench => {
+            "--bench" if kind == CompilationKind::CargoBench || !require_named => {
                 let name = inline.or_else(|| iter.next())?;
                 if !component(name) {
                     return None;
                 }
                 benches.insert(name);
             }
-            "--no-run" if kind != CompilationKind::CargoBuild && inline.is_none() => {
+            "--no-run"
+                if matches!(
+                    kind,
+                    CompilationKind::CargoTest | CompilationKind::CargoBench
+                ) && inline.is_none() =>
+            {
                 no_run = true;
+            }
+            "--bins" | "--examples" | "--lib" | "--tests" | "--benches" | "--all-targets"
+                if !require_named && inline.is_none() =>
+            {
+                broad_targets = true;
             }
             "--target" => {
                 let target = inline.or_else(|| iter.next())?;
                 // Cargo substitutes host-tuple at runtime; it is not a directory.
-                if !component(target) || target == "host-tuple" {
+                if !component(target)
+                    || target == "host-tuple"
+                    // Zigbuild consumes Cargo's JSON while assembling fat
+                    // binaries and emits no complete receipt for this target.
+                    || (kind == CompilationKind::CargoZigbuild
+                        && target == "universal2-apple-darwin")
+                {
                     return None;
                 }
                 targets.insert(target);
@@ -131,13 +171,22 @@ pub(in crate::hook) fn selection(
             _ => return None,
         }
     }
-    if bins.is_empty() && examples.is_empty() && tests.is_empty() && benches.is_empty() {
+    if require_named
+        && bins.is_empty()
+        && examples.is_empty()
+        && tests.is_empty()
+        && benches.is_empty()
+    {
         return None;
     }
     // Executing tests/benches produces a result stream, not caller-owned
     // executables. Only Cargo's own --no-run can enable output capture; a
     // similarly named test-program argument after `--` never reaches here.
-    if kind != CompilationKind::CargoBuild && !no_run {
+    if matches!(
+        kind,
+        CompilationKind::CargoTest | CompilationKind::CargoBench
+    ) && !no_run
+    {
         return None;
     }
     Some(NamedCargoSelection {
@@ -146,6 +195,7 @@ pub(in crate::hook) fn selection(
         tests: tests.into_iter().map(str::to_string).collect(),
         benches: benches.into_iter().map(str::to_string).collect(),
         message_formats: message_formats.into_iter().map(str::to_string).collect(),
+        broad_targets,
         targets: targets.into_iter().map(str::to_string).collect(),
         profile: profile.unwrap_or("debug").to_owned(),
     })
@@ -256,11 +306,20 @@ fn build_arguments(kind: CompilationKind, command: &str) -> Option<Vec<String>> 
     if tokens.len() > 4096 || tokens.iter().any(|word| word.chars().any(char::is_control)) {
         return None;
     }
+    // The managed lexer accepts more prefixes than command classification.
+    // New plugin capture must stay within the forms RCH actually admits; do
+    // not extend existing command classification through this opt-in parser.
+    if kind == CompilationKind::CargoZigbuild
+        && rch_common::classify_command(command).kind != Some(kind)
+    {
+        return None;
+    }
     // Keep the original wrapper allowlist below: using the shared lexer does
     // not admit chdir, arbitrary wrappers, or a different Cargo subcommand.
     let words: Vec<_> = tokens.iter().map(String::as_str).collect();
     let mut index = 0;
     let mut standalone_xwin = false;
+    let mut standalone_zigbuild = false;
     loop {
         while words.get(index).is_some_and(|word| {
             word.split_once('=')
@@ -273,6 +332,10 @@ fn build_arguments(kind: CompilationKind, command: &str) -> Option<Vec<String>> 
             "cargo" => break,
             "cargo-xwin" if kind == CompilationKind::CargoBuild => {
                 standalone_xwin = true;
+                break;
+            }
+            "cargo-zigbuild" if kind == CompilationKind::CargoZigbuild => {
+                standalone_zigbuild = true;
                 break;
             }
             "env" => {
@@ -317,6 +380,12 @@ fn build_arguments(kind: CompilationKind, command: &str) -> Option<Vec<String>> 
     }
     index += 1;
     if !standalone_xwin && words.get(index).is_some_and(|word| word.starts_with('+')) {
+        // Older standalone zigbuild versions pass this form through Cargo
+        // without their linker configuration. Cargo's own +toolchain form
+        // has established plugin semantics.
+        if standalone_zigbuild {
+            return None;
+        }
         index += 1;
     }
     // Keep the plugin invocation intact for execution; only parse the Cargo
@@ -330,14 +399,17 @@ fn build_arguments(kind: CompilationKind, command: &str) -> Option<Vec<String>> 
         return None;
     }
     if !matches!(
-        (kind, subcommand),
-        (CompilationKind::CargoBuild, "build" | "b")
-            | (CompilationKind::CargoTest, "test" | "t")
-            | (CompilationKind::CargoBench, "bench")
+        (kind, standalone_zigbuild, subcommand),
+        (CompilationKind::CargoBuild, false, "build" | "b")
+            | (CompilationKind::CargoTest, false, "test" | "t")
+            | (CompilationKind::CargoBench, false, "bench")
+            | (CompilationKind::CargoZigbuild, _, "zigbuild")
+            | (CompilationKind::CargoZigbuild, true, "build" | "b")
     ) {
         return None;
     }
-    Some(tokens.into_iter().skip(index + 1).collect())
+    let args: Vec<_> = tokens.into_iter().skip(index + 1).collect();
+    rch_common::cargo_args::normalize_manifest_options(&args).ok()
 }
 
 #[cfg(test)]
@@ -350,6 +422,80 @@ mod tests {
 
     fn select(command: &str) -> Option<Vec<String>> {
         patterns(Some(CompilationKind::CargoBuild), Some(command))
+    }
+
+    #[test]
+    fn zigbuild_retrieval_selection_keeps_literal_plugin_forms_opt_in() {
+        let kind = Some(CompilationKind::CargoZigbuild);
+        for command in [
+            "cargo zigbuild --bin app --profile lean",
+            "cargo +nightly zigbuild '--bin=app' --profile=lean",
+            "cargo-zigbuild zigbuild --bin app --profile lean",
+            "cargo-zigbuild build --bin app --profile lean",
+            "cargo-zigbuild b --bin app --profile lean",
+            "env -u CARGO_TARGET_DIR /opt/bin/cargo-zigbuild build --bin 'app' --profile 'lean'",
+            "env -- cargo-zigbuild b --bin app --profile lean",
+            "MODE=release cargo zigbuild --bin app --profile lean",
+        ] {
+            assert_eq!(
+                rch_common::classify_command(command).kind,
+                kind,
+                "{command}"
+            );
+            let parsed = retrieval_selection(kind, command).unwrap();
+            assert_eq!(parsed.bins, BTreeSet::from(["app".into()]));
+            assert_eq!(parsed.profile, "lean");
+            assert!(!parsed.broad_targets);
+            assert!(parsed.message_formats.is_empty());
+            assert!(selection(kind, command).is_none(), "{command}");
+            assert!(patterns(kind, Some(command)).is_none(), "{command}");
+            assert!(retrieval_selection(Some(CompilationKind::CargoBuild), command).is_none());
+        }
+        let selection = retrieval_selection(
+            kind,
+            "env -- cargo zigbuild --workspace --lib --example sample --target aarch64-unknown-linux-gnu --target=x86_64-unknown-linux-gnu",
+        )
+        .unwrap();
+        assert!(selection.broad_targets);
+        assert_eq!(selection.examples, BTreeSet::from(["sample".into()]));
+        assert_eq!(
+            selection.targets,
+            BTreeSet::from([
+                "aarch64-unknown-linux-gnu".into(),
+                "x86_64-unknown-linux-gnu".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn zigbuild_retrieval_selection_refuses_incomplete_or_ambiguous_forms() {
+        for command in [
+            "cargo build --bin app",
+            "cargo-zigbuild check --bin app",
+            "cargo-zigbuild test --no-run",
+            "cargo-zigbuild zig cc source.c",
+            "cargo zigbuild --no-run",
+            "cargo-zigbuild +nightly build",
+            "cargo-zigbuild +stable zigbuild",
+            "rustup run nightly cargo-zigbuild b --bin app",
+            "rustup run nightly cargo zigbuild --bin app",
+            "cargo zigbuild --target aarch64-unknown-linux-gnu.2.17",
+            "cargo-zigbuild build --target universal2-apple-darwin",
+            "cargo zigbuild --target x86_64-apple-darwin --target=universal2-apple-darwin",
+            "cargo zigbuild --target='universal2-apple-darwin'",
+            "cargo zigbuild --target path/custom.json",
+            "cargo zigbuild --bin app -- --message-format=json",
+            "env --chdir=/tmp cargo zigbuild --bin app",
+            "/usr/bin/time -p cargo zigbuild --bin app",
+            "sh -c 'cargo zigbuild --bin app'",
+            "cargo zigbuild --bin app && echo done",
+            "cargo zigbuild --bin '$OUTPUT'",
+        ] {
+            assert!(
+                retrieval_selection(Some(CompilationKind::CargoZigbuild), command).is_none(),
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -411,6 +557,39 @@ mod tests {
                 .unwrap()
                 .contains(&"target/b/debug/app".into())
         );
+    }
+
+    #[test]
+    fn short_manifest_selectors_preserve_named_outputs_and_retrieval_capture() {
+        let expected =
+            select("cargo build --manifest-path 'crates/an app/Cargo.toml' --bin app --release")
+                .unwrap();
+        for selector in [
+            "-m 'crates/an app/Cargo.toml' -r",
+            "'-mcrates/an app/Cargo.toml' -r",
+            "'-m=crates/an app/Cargo.toml' -r",
+            "-qrm 'crates/an app/Cargo.toml'",
+            "'-vvrm=crates/an app/Cargo.toml'",
+        ] {
+            let command = format!("cargo build {selector} --bin app");
+            assert_eq!(select(&command).unwrap(), expected, "{command}");
+            let capture = retrieval_selection(Some(CompilationKind::CargoBuild), &command).unwrap();
+            assert_eq!(capture.bins, BTreeSet::from(["app".to_owned()]));
+            assert_eq!(capture.profile, "release");
+            let command = format!("cargo test {selector} --test suite --no-run");
+            let capture = retrieval_selection(Some(CompilationKind::CargoTest), &command).unwrap();
+            assert_eq!(capture.tests, BTreeSet::from(["suite".to_owned()]));
+            assert_eq!(capture.profile, "release");
+        }
+        for command in [
+            "cargo build --bin app -m",
+            "cargo build --bin app -qm=",
+            "cargo build --bin app -m Cargo.toml --manifest-path other/Cargo.toml",
+            "cargo build --bin app -- -m crates/app/Cargo.toml",
+        ] {
+            assert!(select(command).is_none(), "{command}");
+            assert!(retrieval_selection(Some(CompilationKind::CargoBuild), command).is_none());
+        }
     }
 
     #[test]

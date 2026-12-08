@@ -415,6 +415,37 @@ impl AutomaticFixture {
 #[test]
 fn automatic_cargo_closure_builds_retained_optional_build_dev_and_target_dependencies() {
     let fixture = AutomaticFixture::new();
+    // These are inputs to repository tests, not Cargo control files for the
+    // selected app. Preserve them byte-for-byte without interpreting them as
+    // another workspace or allowing their configuration to control planning.
+    let fixture_data = [
+        (
+            "app/tests/fixtures/invalid/Cargo.toml",
+            "deliberately malformed Cargo fixture ]\n",
+        ),
+        (
+            "app/tests/fixtures/invalid/Cargo.lock",
+            "deliberately malformed lock fixture ]\n",
+        ),
+        (
+            "app/tests/fixtures/invalid/.cargo/config.toml",
+            "[build]\nrustc-wrapper='/rabs-must-never-run-fixture-wrapper'\n",
+        ),
+        (
+            "unrelated/Cargo.toml",
+            "[package]\nname='unrelated'\nversion='0.1.0'\n[workspace]\n[dependencies]\nx={path='/rabs-uncaptured-fixture-path'}\n",
+        ),
+        ("dep/Cargo.lock", "unused dependency lock fixture ]\n"),
+        (
+            "dep/.cargo/config.toml",
+            "[build]\nrustc-wrapper='/rabs-must-never-run-member-wrapper'\n",
+        ),
+    ];
+    for (path, bytes) in fixture_data {
+        let path = fixture.source.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
     let (bundle, status, stdout, stderr) = fixture.prepare("automatic", &fixture.spec);
     assert!(
         status.success(),
@@ -430,6 +461,9 @@ fn automatic_cargo_closure_builds_retained_optional_build_dev_and_target_depende
     assert_eq!(request["args"], fixture.spec["args"]);
     assert_eq!(request["command_context"], fixture.spec["command_context"]);
     let source = bundle.join("source");
+    for (path, bytes) in fixture_data {
+        assert_eq!(fs::read(source.join(path)).unwrap(), bytes.as_bytes());
+    }
     for path in [
         "Cargo.lock",
         "Cargo.toml",
@@ -510,6 +544,309 @@ fn automatic_cargo_virtual_workspace_and_nontrivial_anchor_layout_are_supported(
     assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
     assert!(bundle.join("request.json").is_file());
     assert!(bundle.join("source/app/build-input.txt").is_file());
+}
+
+#[test]
+fn automatic_cargo_fixture_becomes_a_checked_input_when_selected() {
+    let fixture = AutomaticFixture::new();
+    let selected = "app/tests/fixtures/invalid/Cargo.toml";
+    fs::create_dir_all(fixture.source.join(selected).parent().unwrap()).unwrap();
+    fs::write(
+        fixture.source.join(selected),
+        "malformed selected manifest ]\n",
+    )
+    .unwrap();
+    let mut spec = fixture.spec.clone();
+    spec["cargo_source"]["manifest"] = json!(selected);
+    spec["command_context"]["cwd"] = json!("/__rabs/workspace/app/tests/fixtures/invalid");
+    let (bundle, status, _, stderr) = fixture.prepare("selected-fixture", &spec);
+    assert!(
+        !status.success(),
+        "a selected malformed fixture must refuse"
+    );
+    assert!(
+        String::from_utf8_lossy(&stderr).contains("malformed Cargo graph manifest"),
+        "{}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert!(!bundle.join("request.json").exists());
+}
+
+#[test]
+fn automatic_cargo_foreign_workspace_inheritance_keeps_unrelated_members_as_data() {
+    let fixture = AutomaticFixture::new();
+    fs::write(
+        fixture.source.join("app/Cargo.toml"),
+        "[package]\nname='auto_app'\nversion='0.1.0'\nedition='2021'\nbuild=false\n[workspace]\n[dependencies]\nleaf={path='../foreign/leaf'}\n[workspace.dependencies]\nunused={path='missing'}\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.source.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", leaf::ANSWER); }\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.source.join("app/Cargo.lock"),
+        "version=4\n[[package]]\nname='auto_app'\nversion='0.1.0'\ndependencies=['leaf']\n[[package]]\nname='leaf'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    for (path, contents) in [
+        (
+            "foreign/Cargo.toml",
+            "[workspace]\nmembers=['leaf','bad']\n[workspace.package]\nversion='0.1.0'\n[workspace.dependencies]\nunused={path='missing'}\n",
+        ),
+        (
+            "foreign/leaf/Cargo.toml",
+            "[package]\nname='leaf'\nversion.workspace=true\nedition='2021'\n[dev-dependencies]\nunused={path='../missing-dev'}\n",
+        ),
+        ("foreign/leaf/src/lib.rs", "pub const ANSWER: u32 = 42;\n"),
+        (
+            "foreign/bad/Cargo.toml",
+            "malformed unrelated workspace member ]\n",
+        ),
+    ] {
+        let path = fixture.source.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let (bundle, status, _, stderr) = fixture.prepare("foreign-workspace", &fixture.spec);
+    assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+    assert!(bundle.join("request.json").is_file());
+    assert_eq!(
+        fs::read(bundle.join("source/foreign/bad/Cargo.toml")).unwrap(),
+        b"malformed unrelated workspace member ]\n"
+    );
+}
+
+#[test]
+fn automatic_cargo_preserves_layered_and_target_specific_compiler_configuration() {
+    for target_specific in [false, true] {
+        let fixture = AutomaticFixture::new();
+        let config = if target_specific {
+            concat!(
+                "[build]\nrustflags=['--cfg=rabs_ignored']\n",
+                "[target.'cfg(unix)']\nrustflags=['--cfg=rabs_target', ",
+                "'--check-cfg=cfg(rabs_target)', '--check-cfg=cfg(rabs_ignored)', '-Copt-level=1']\n",
+            )
+        } else {
+            concat!(
+                "[llvm-cov]\nexclude=['*/tests/*','*/benches/*','*/examples/*']\n",
+                "[build]\nrustflags=['--cfg=rabs_root', '--check-cfg=cfg(rabs_root)', ",
+                "'--check-cfg=cfg(rabs_child)', '-Z','threads=4']\n",
+                "rustdocflags=['-Dwarnings']\n",
+            )
+        };
+        fs::create_dir(fixture.source.join(".cargo")).unwrap();
+        fs::write(fixture.source.join(".cargo/config.toml"), config).unwrap();
+        if !target_specific {
+            fs::create_dir(fixture.source.join("app/.cargo")).unwrap();
+            fs::write(
+                fixture.source.join("app/.cargo/config.toml"),
+                "[build]\nrustflags=['--cfg','rabs_child']\n",
+            )
+            .unwrap();
+        }
+        let guard = if target_specific {
+            concat!(
+                "#[cfg(not(rabs_target))] compile_error!(\"target config was lost\");\n",
+                "#[cfg(rabs_ignored)] compile_error!(\"Cargo flag precedence changed\");\n",
+            )
+        } else {
+            "#[cfg(not(all(rabs_root,rabs_child)))] compile_error!(\"Cargo config layers were lost\");\n"
+        };
+        let original = fs::read_to_string(fixture.source.join("app/src/main.rs")).unwrap();
+        fs::write(
+            fixture.source.join("app/src/main.rs"),
+            format!("{guard}{original}"),
+        )
+        .unwrap();
+        let (bundle, status, _, stderr) = fixture.prepare("configured", &fixture.spec);
+        assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+        let source = bundle.join("source");
+        assert_eq!(
+            fs::read(source.join(".cargo/config.toml")).unwrap(),
+            config.as_bytes()
+        );
+        if !target_specific {
+            assert_eq!(
+                fs::read(source.join("app/.cargo/config.toml")).unwrap(),
+                fs::read(fixture.source.join("app/.cargo/config.toml")).unwrap()
+            );
+        }
+        // Only the retained config may determine this build. The original
+        // checkout becomes unavailable before Cargo or rustc is launched.
+        fs::rename(&fixture.source, fixture.root.path().join("retired-source")).unwrap();
+        let home = fixture.root.path().join("cargo-home");
+        fs::create_dir(&home).unwrap();
+        let target = fixture.root.path().join("configured-target");
+        let mut cargo = Command::new(std::env::var_os("CARGO").unwrap());
+        cargo.env_clear();
+        for key in [
+            "PATH",
+            "HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+            "LD_LIBRARY_PATH",
+            "RUSTC",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cargo.env(key, value);
+            }
+        }
+        cargo
+            .current_dir(source.join("app"))
+            .args(["build", "--frozen", "--all-features", "--jobs=1"])
+            .arg("--target-dir")
+            .arg(&target)
+            .env("CARGO_HOME", &home);
+        let (status, _, stderr) = run(fixture.root.path(), &mut cargo, Duration::from_secs(60));
+        assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+        let (status, stdout, stderr) = run(
+            fixture.root.path(),
+            &mut Command::new(target.join("debug/auto_app")),
+            Duration::from_secs(5),
+        );
+        assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(stdout, b"42:5:13:7\n");
+    }
+}
+
+#[test]
+fn automatic_cargo_profiles_keep_layered_package_and_build_overrides() {
+    let fixture = AutomaticFixture::new();
+    let config = concat!(
+        "[profile.ci]\ninherits='release'\nopt-level=0\ndebug=false\n",
+        "debug-assertions=false\nincremental=false\ncodegen-units=1\n",
+        "[profile.ci.build-override]\ndebug-assertions=true\n",
+        "[profile.ci.package.auto_dep]\ndebug-assertions=true\n",
+    );
+    let child_config = concat!(
+        "[profile.ci]\nopt-level=1\n",
+        "[build]\nrustflags=['-Cforce-unwind-tables=yes', '-Csplit-debuginfo=off', ",
+        "'-Crelocation-model=pic', '-Ccode-model=small']\n",
+    );
+    fs::create_dir(fixture.source.join(".cargo")).unwrap();
+    fs::create_dir(fixture.source.join("app/.cargo")).unwrap();
+    fs::write(fixture.source.join(".cargo/config.toml"), config).unwrap();
+    fs::write(fixture.source.join("app/.cargo/config.toml"), child_config).unwrap();
+    for (file, condition, message) in [
+        (
+            "app/src/main.rs",
+            "debug_assertions",
+            "custom profile was lost",
+        ),
+        (
+            "dep/src/lib.rs",
+            "not(debug_assertions)",
+            "package override was lost",
+        ),
+        (
+            "app/build.rs",
+            "not(debug_assertions)",
+            "build script override was lost",
+        ),
+        (
+            "builder/src/lib.rs",
+            "not(debug_assertions)",
+            "build dependency override was lost",
+        ),
+    ] {
+        let path = fixture.source.join(file);
+        let original = fs::read_to_string(&path).unwrap();
+        fs::write(
+            path,
+            format!("#[cfg({condition})] compile_error!(\"{message}\");\n{original}"),
+        )
+        .unwrap();
+    }
+    let mut spec = fixture.spec.clone();
+    spec["args"] = json!([
+        "build",
+        "--frozen",
+        "--all-features",
+        "--jobs=1",
+        "--profile",
+        "ci"
+    ]);
+    spec["command_context"]["env"]["CARGO_INCREMENTAL"] = json!("0");
+    spec["artifacts"]["files"] = json!(["ci/auto_app"]);
+    let (bundle, status, _, stderr) = fixture.prepare("profiled", &spec);
+    assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+    let request: Value =
+        serde_json::from_slice(&fs::read(bundle.join("request.json")).unwrap()).unwrap();
+    assert_eq!(request["args"], spec["args"]);
+    assert_eq!(request["command_context"], spec["command_context"]);
+    let source = bundle.join("source");
+    assert_eq!(
+        fs::read(source.join(".cargo/config.toml")).unwrap(),
+        config.as_bytes()
+    );
+    assert_eq!(
+        fs::read(source.join("app/.cargo/config.toml")).unwrap(),
+        child_config.as_bytes()
+    );
+    assert!(
+        !source.join("target").exists(),
+        "preparation cannot compile the profile"
+    );
+    fs::rename(
+        &fixture.source,
+        fixture.root.path().join("retired-profile-source"),
+    )
+    .unwrap();
+    let home = fixture.root.path().join("profile-cargo-home");
+    fs::create_dir(&home).unwrap();
+    let target = fixture.root.path().join("profile-target");
+    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap());
+    cargo.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "LD_LIBRARY_PATH",
+        "RUSTC",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cargo.env(key, value);
+        }
+    }
+    cargo
+        .current_dir(source.join("app"))
+        .args(
+            request["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap()),
+        )
+        .arg("--target-dir")
+        .arg(&target)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_HOME", &home);
+    let (status, _, stderr) = run(fixture.root.path(), &mut cargo, Duration::from_secs(60));
+    assert!(
+        status.success(),
+        "retained custom profile failed: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let (status, stdout, stderr) = run(
+        fixture.root.path(),
+        &mut Command::new(target.join("ci/auto_app")),
+        Duration::from_secs(5),
+    );
+    assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"42:5:13:7\n");
+    assert!(!target.join("debug/auto_app").exists());
+    let image = Arc::new(
+        capture_sealed_source(&[("workspace".into(), source)], false, 2, 200_000).unwrap(),
+    );
+    assert_eq!(
+        SourceUpload::for_request(image, "workspace", &request)
+            .unwrap()
+            .wire_manifest(),
+        request["source_manifest"]
+    );
 }
 
 #[test]

@@ -18,7 +18,7 @@
 //!    existing representation — then fsync the containing directory
 //!    before durability is reported;
 //! 5. record the object + location (with the profile's encoding tag)
-//!    in the metadata store; the staging file is removed last (the
+//!    in one metadata transaction; the staging file is removed last (the
 //!    race LOSER also cleans its temp).
 //!
 //! A publish that finds the path already present VERIFIES the existing
@@ -216,9 +216,8 @@ pub struct BlobStoreLayout {
     root: PathBuf,
 }
 
-/// Process-wide uniquifier for staging/quarantine names (combined with
-/// the pid, so concurrent puts — including across processes — never
-/// share a staging path).
+/// Name suggestions. A restarted process can reuse both a PID and a sequence
+/// number, so only exclusive filesystem creation establishes ownership.
 static PUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl BlobStoreLayout {
@@ -278,20 +277,53 @@ impl BlobStoreLayout {
             .join(format!("{logical_hex}.{profile}.{encoded_hex}"))
     }
 
-    fn fresh_staging_path(&self) -> PathBuf {
-        let n = PUT_COUNTER.fetch_add(1, Ordering::SeqCst);
-        self.staging_dir()
-            .join(format!("put-{}-{n}.tmp", std::process::id()))
+    fn create_staging(&self, sequence: &AtomicU64) -> Result<(PathBuf, fs::File), PutError> {
+        loop {
+            let n = sequence.fetch_add(1, Ordering::Relaxed);
+            let path = self
+                .staging_dir()
+                .join(format!("put-{}-{n}.tmp", std::process::id()));
+            match create_private_file(&path) {
+                Ok(file) => return Ok((path, file)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(io_err("create-staging")(error)),
+            }
+        }
     }
 
-    fn quarantine_path(&self, logical: &TypedDigest) -> PathBuf {
-        let n = PUT_COUNTER.fetch_add(1, Ordering::SeqCst);
-        self.quarantine_dir().join(format!(
-            "incoming-{}-{}-{n}",
-            hex(&logical.bytes),
-            std::process::id()
-        ))
+    fn preserve_incoming(
+        &self,
+        staging: &Path,
+        logical: &TypedDigest,
+        sequence: &AtomicU64,
+    ) -> Result<PathBuf, PutError> {
+        loop {
+            let n = sequence.fetch_add(1, Ordering::Relaxed);
+            let candidate = self.quarantine_dir().join(format!(
+                "incoming-{}-{}-{n}",
+                hex(&logical.bytes),
+                std::process::id()
+            ));
+            match fs::hard_link(staging, &candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(io_err("preserve-incoming")(error)),
+            }
+        }
     }
+}
+
+/// A staging name may still link to a published object after a crash.
+/// Never reopen an existing inode for a fresh writer.
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -386,11 +418,11 @@ pub fn put_if_absent_with_fault(
     durability: DurabilityPolicy,
     fault: Option<FaultPoint>,
 ) -> Result<PutOutcome, PutError> {
-    let staging = layout.fresh_staging_path();
+    let (staging, file) = layout.create_staging(&PUT_COUNTER)?;
 
     // 1. Stream to the private staging file, hashing while writing and
     // enforcing the logical cap as bytes arrive.
-    let result = stream_to_staging(&staging, reader, limits);
+    let result = stream_to_staging(file, reader, limits);
     let digests = match result {
         Ok(digests) => digests,
         Err(e) => {
@@ -593,12 +625,12 @@ fn publish_staged_observed_inner(
         return Err(PutError::CrashInjected(FaultPoint::DirectorySynced));
     }
 
-    // 5. Record object + location; encoding tag is the profile. The
-    // location claims durability only when the policy actually was the
-    // full profile (H032).
-    store.record_object(declared, logical_size)?;
-    store.add_location(
+    // 5. Record object + location in one transaction; encoding tag is the
+    // profile. The location claims durability only when the policy actually
+    // was the full profile (H032).
+    store.record_object_location(
         declared,
+        logical_size,
         &target.to_string_lossy(),
         None,
         profile,
@@ -637,13 +669,12 @@ pub fn put_encoded_representation(
     limits: PutLimits,
     durability: DurabilityPolicy,
 ) -> Result<(StoredRepresentationId, PutOutcome), PutError> {
-    let staging = layout.fresh_staging_path();
+    let (staging, mut file) = layout.create_staging(&PUT_COUNTER)?;
 
     // Stream encoded bytes to staging, hashing under the ENCODED
     // domain and counting encoded size.
     let stream = (|| -> Result<(TypedDigest, u64), PutError> {
         use sha2::{Digest as _, Sha256};
-        let mut file = fs::File::create(&staging).map_err(io_err("create-staging"))?;
         let mut hasher = Sha256::new();
         hasher.update((ENCODED_REPRESENTATION_DOMAIN.len() as u64).to_be_bytes());
         hasher.update(ENCODED_REPRESENTATION_DOMAIN.as_bytes());
@@ -676,6 +707,7 @@ pub fn put_encoded_representation(
             total,
         ))
     })();
+    drop(file);
     let (encoded_digest, encoded_size) = match stream {
         Ok(v) => v,
         Err(e) => {
@@ -744,11 +776,10 @@ pub fn put_encoded_representation(
 }
 
 pub(crate) fn stream_to_staging(
-    staging: &Path,
+    mut file: fs::File,
     reader: &mut dyn Read,
     limits: PutLimits,
 ) -> Result<crate::digest_set::DigestSet, PutError> {
-    let mut file = fs::File::create(staging).map_err(io_err("create-staging"))?;
     let mut writer = StreamingObjectWriter::new(DigestRequest::default(), limits.expected_size);
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -816,9 +847,9 @@ fn handle_existing(
         if let Some(observation) = observation {
             observation.validate(target, file_digest)?;
         }
-        store.record_object(declared, logical_size)?;
-        store.add_location(
+        store.record_object_location(
             declared,
+            logical_size,
             &target.to_string_lossy(),
             None,
             profile,
@@ -832,12 +863,16 @@ fn handle_existing(
 
     // Existing digest, different bytes: incident. Preserve BOTH
     // candidates — the existing file stays exactly where it is; the
-    // incoming staging file moves to quarantine (rename, same fs).
+    // incoming bytes get a new, exclusive link beside older incident evidence.
     if let Some(observation) = observation {
         observation.validate(target, file_digest)?;
     }
-    let preserved = layout.quarantine_path(declared);
-    fs::rename(staging, &preserved).map_err(io_err("preserve-incoming"))?;
+    let preserved = layout.preserve_incoming(staging, declared, &PUT_COUNTER)?;
+    if durability.fsync_directory {
+        fs::File::open(layout.quarantine_dir())
+            .and_then(|directory| directory.sync_all())
+            .map_err(io_err("fsync-quarantine-dir"))?;
+    }
     store.add_quarantine(
         QuarantineScope::LogicalObject,
         &digest_key(declared),
@@ -846,11 +881,386 @@ fn handle_existing(
     // Flag every implicated location row (the published copy is now
     // suspect evidence, not identity).
     store.set_location_quarantined(declared, &target.to_string_lossy(), true)?;
+    let _ = fs::remove_file(staging);
     Err(PutError::CollisionIncident {
         digest: digest_key(declared),
         existing_path: target.to_string_lossy().into_owned(),
         preserved_incoming_path: preserved.to_string_lossy().into_owned(),
     })
+}
+
+/// Outcome of publishing one object under the H005 compression policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyPutOutcome {
+    /// Policy decision applied to this object.
+    pub decision: crate::compression_policy::CompressionDecision,
+    /// Resulting publish outcome (`Stored` or `IdempotentDuplicate`).
+    pub outcome: PutOutcome,
+    /// Logical (uncompressed) byte length.
+    pub logical_bytes: u64,
+    /// Stored (encoded or raw) byte length.
+    pub encoded_bytes: u64,
+    /// Storage profile recorded in `object_locations` (`raw-v1` or compressed profile).
+    pub storage_profile: String,
+}
+
+/// Outcome of publishing a deterministic H021 `RBSPACK1` small-object pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedPutOutcome {
+    /// Content digest of the published pack blob itself.
+    pub pack_digest: TypedDigest,
+    /// On-disk path of the published pack blob.
+    pub pack_path: String,
+    /// Number of deduplicated logical members indexed inside the pack.
+    pub member_count: usize,
+    /// Total byte length of the published pack blob.
+    pub pack_bytes: u64,
+}
+
+/// Result of attempting to decode a non-raw, non-pack encoded CAS object in
+/// [`read_verified_object`].
+///
+/// Unsupported codecs and caller-imposed size limits are local read refusals,
+/// not evidence that a stored representation is corrupt. Both leave healthy
+/// replicas available to readers with the required codec and resource budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedObject {
+    /// Decoded logical bytes ready for content-digest verification.
+    Decoded(Vec<u8>),
+    /// Caller does not support this storage profile; do NOT quarantine.
+    UnsupportedEncoding,
+    /// Decoding exceeded the caller's logical-byte budget; do NOT quarantine.
+    /// The decoder must stop at its bound without returning a partial object.
+    LimitExceeded,
+    /// Encoded payload is malformed; quarantine this location.
+    Corrupt(String),
+}
+
+fn is_valid_encoded_profile_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && tag != RAW_PROFILE_V1
+        && tag != crate::pack::PACK_PROFILE_V1
+        && !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// H005 + H030 live write helper: decide raw vs encoded storage via
+/// [`crate::compression_policy::decide`], publish through
+/// [`put_if_absent`] or [`put_encoded_representation`] (falling back to raw if
+/// the encoded output is not strictly smaller than the logical bytes), and
+/// optionally meter the outcome into [`crate::compression_policy::CompressionMetrics`].
+///
+/// # Errors
+/// Typed [`PutError`]; refusals publish nothing and leave staging clean.
+#[allow(clippy::too_many_arguments)]
+pub fn put_with_compression_policy<E>(
+    layout: &BlobStoreLayout,
+    store: &mut dyn RabsMetadataStore,
+    declared: &TypedDigest,
+    class: crate::compression_policy::ObjectClass,
+    pressure: crate::compression_policy::CpuPressure,
+    logical_bytes: &[u8],
+    encoder: E,
+    decoder: RepresentationDecoder<'_>,
+    limits: PutLimits,
+    durability: DurabilityPolicy,
+    metrics: Option<&mut crate::compression_policy::CompressionMetrics>,
+) -> Result<PolicyPutOutcome, PutError>
+where
+    E: FnOnce(
+        &[u8],
+        crate::compression_policy::CompressionProfile,
+    ) -> Result<(String, Vec<u8>), String>,
+{
+    use crate::compression_policy::{CompressionDecision, SkipReason};
+
+    let logical_len = logical_bytes.len() as u64;
+    if let Some(limit) = limits.max_logical_bytes
+        && logical_len > limit
+    {
+        return Err(PutError::LogicalLimitExceeded { limit });
+    }
+    if let Some(expected) = limits.expected_size
+        && expected != logical_len
+    {
+        return Err(PutError::Digest(DigestError::LogicalSizeMismatch {
+            expected,
+            actual: logical_len,
+        }));
+    }
+
+    let decision = crate::compression_policy::decide(class, logical_len, logical_bytes, pressure);
+    match decision {
+        CompressionDecision::Skip(_) => {
+            let mut slice = logical_bytes;
+            let outcome = put_if_absent(layout, store, declared, &mut slice, limits, durability)?;
+            if let Some(m) = metrics {
+                m.record(decision, logical_len, logical_len, 0);
+            }
+            Ok(PolicyPutOutcome {
+                decision,
+                outcome,
+                logical_bytes: logical_len,
+                encoded_bytes: logical_len,
+                storage_profile: RAW_PROFILE_V1.to_owned(),
+            })
+        }
+        CompressionDecision::Compress(profile) => {
+            let start = std::time::Instant::now();
+            let (profile_tag, encoded) = encoder(logical_bytes, profile).map_err(|error| {
+                PutError::EncodingDecodeFailed {
+                    profile: profile.name.to_owned(),
+                    error,
+                }
+            })?;
+            let cpu_micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if !is_valid_encoded_profile_tag(&profile_tag) {
+                return Err(PutError::EncodingDecodeFailed {
+                    profile: profile_tag,
+                    error: "invalid or reserved encoded storage profile tag".to_owned(),
+                });
+            }
+            // Economic guard: never store an encoded copy that is not strictly
+            // smaller than raw bytes.
+            if encoded.len() >= logical_bytes.len() {
+                let mut slice = logical_bytes;
+                let outcome =
+                    put_if_absent(layout, store, declared, &mut slice, limits, durability)?;
+                let fallback_decision = CompressionDecision::Skip(SkipReason::AlreadyCompressed);
+                if let Some(m) = metrics {
+                    m.record(fallback_decision, logical_len, logical_len, cpu_micros);
+                }
+                return Ok(PolicyPutOutcome {
+                    decision: fallback_decision,
+                    outcome,
+                    logical_bytes: logical_len,
+                    encoded_bytes: logical_len,
+                    storage_profile: RAW_PROFILE_V1.to_owned(),
+                });
+            }
+            let encoded_len = encoded.len() as u64;
+            let encoded_limits = PutLimits {
+                max_logical_bytes: limits.max_logical_bytes.or(Some(logical_len)),
+                expected_size: Some(encoded_len),
+            };
+            let mut slice = encoded.as_slice();
+            let (rep, outcome) = put_encoded_representation(
+                layout,
+                store,
+                declared,
+                &profile_tag,
+                &mut slice,
+                decoder,
+                encoded_limits,
+                durability,
+            )?;
+            if let Some(m) = metrics {
+                m.record(decision, logical_len, rep.encoded_size, cpu_micros);
+            }
+            Ok(PolicyPutOutcome {
+                decision,
+                outcome,
+                logical_bytes: logical_len,
+                encoded_bytes: rep.encoded_size,
+                storage_profile: rep.storage_profile,
+            })
+        }
+    }
+}
+
+/// H021 live write helper: build a deterministic canonical `RBSPACK1` pack from
+/// small logical objects, publish the pack blob atomically via [`put_if_absent`],
+/// and record `pack-v1` member location rows pointing into the published pack.
+///
+/// # Errors
+/// [`PutError::Io`] / [`PutError::Digest`] / [`PutError::Store`] if packing or
+/// publication fails.
+pub fn put_packed_members(
+    layout: &BlobStoreLayout,
+    store: &mut dyn RabsMetadataStore,
+    members: &[(TypedDigest, &[u8])],
+    durability: DurabilityPolicy,
+) -> Result<PackedPutOutcome, PutError> {
+    let pack_bytes = crate::pack::build_pack(members).map_err(|error| PutError::Io {
+        step: "build-pack",
+        error: format!("{error:?}"),
+    })?;
+    let pack_index = crate::pack::PackIndex::parse(&pack_bytes).map_err(|error| PutError::Io {
+        step: "parse-pack",
+        error: format!("{error:?}"),
+    })?;
+    let pack_digest = crate::digest_set::digest_set(&pack_bytes, DigestRequest::default(), None)
+        .map_err(PutError::Digest)?
+        .atp_content_id;
+    let pack_len = pack_bytes.len() as u64;
+    let mut slice = pack_bytes.as_slice();
+    let outcome = put_if_absent(
+        layout,
+        store,
+        &pack_digest,
+        &mut slice,
+        PutLimits {
+            max_logical_bytes: Some(pack_len),
+            expected_size: Some(pack_len),
+        },
+        durability,
+    )?;
+    let pack_path = match outcome {
+        PutOutcome::Stored { path } | PutOutcome::IdempotentDuplicate { path } => path,
+    };
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let member_digests: Vec<TypedDigest> = members
+        .iter()
+        .filter(|(d, _)| seen_keys.insert(digest_key(d)))
+        .map(|(d, _)| d.clone())
+        .collect();
+    crate::pack::record_pack_member_locations(
+        store,
+        &pack_path,
+        &pack_index,
+        &member_digests,
+        durability.is_full(),
+    )?;
+    Ok(PackedPutOutcome {
+        pack_digest,
+        pack_path,
+        member_count: pack_index.members.len(),
+        pack_bytes: pack_len,
+    })
+}
+
+/// Read and cryptographically verify one logical object across `raw-v1`,
+/// `pack-v1`, and encoded compression profiles.
+///
+/// Enforces logical-object quarantine up front; any regular file whose bytes do
+/// not decode/digest back to `object` is quarantined at the location scope
+/// before trying the next replica. Unsupported encodings and objects exceeding
+/// the caller's logical-byte budget are skipped without quarantine. Bounded
+/// decoders report [`DecodedObject::LimitExceeded`] when their output limit is
+/// reached; that refusal must not be reported as corruption. Never follows
+/// symlinks or opens FIFOs.
+///
+/// # Errors
+/// Store errors from reading quarantine/location rows or flagging a corrupt replica.
+pub fn read_verified_object<D>(
+    store: &mut dyn RabsMetadataStore,
+    object: &TypedDigest,
+    max_logical_bytes: u64,
+    mut decode_encoded: D,
+) -> Result<Option<Vec<u8>>, StoreError>
+where
+    D: FnMut(&str, &[u8]) -> DecodedObject,
+{
+    if !store
+        .query(
+            "SELECT 1 FROM quarantines WHERE scope = 'logical-object' AND subject = ?1 LIMIT 1",
+            &[crate::metadata_store::SqlValue::Text(digest_key(object))],
+        )?
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let locations = store.object_locations(object)?;
+    for (path, encoding, _) in locations {
+        if encoding == RAW_PROFILE_V1 {
+            let Some(bytes) = read_regular_bounded(&path, max_logical_bytes) else {
+                continue;
+            };
+            if verify_logical_bytes(&bytes, object) {
+                return Ok(Some(bytes));
+            }
+            store.set_location_quarantined(object, &path, true)?;
+            continue;
+        }
+        if encoding == crate::pack::PACK_PROFILE_V1 {
+            let Some((pack_path, offset_str)) = path.rsplit_once('#') else {
+                store.set_location_quarantined(object, &path, true)?;
+                continue;
+            };
+            let Ok(declared_offset) = offset_str.parse::<u64>() else {
+                store.set_location_quarantined(object, &path, true)?;
+                continue;
+            };
+            let max_pack_bytes = max_logical_bytes
+                .saturating_add(crate::pack::MAX_PACK_INDEX_BYTES)
+                .saturating_add(64 << 20);
+            let Some(pack_bytes) = read_regular_bounded(pack_path, max_pack_bytes) else {
+                continue;
+            };
+            let Ok(index) = crate::pack::PackIndex::parse(&pack_bytes) else {
+                store.set_location_quarantined(object, &path, true)?;
+                continue;
+            };
+            let key = digest_key(object);
+            let offset_matches = index
+                .members
+                .binary_search_by(|m| m.key.as_str().cmp(key.as_str()))
+                .ok()
+                .is_some_and(|i| index.members[i].offset == declared_offset);
+            if !offset_matches {
+                store.set_location_quarantined(object, &path, true)?;
+                continue;
+            }
+            let Some(member) = index.member_bytes(&pack_bytes, object) else {
+                store.set_location_quarantined(object, &path, true)?;
+                continue;
+            };
+            if member.len() as u64 > max_logical_bytes {
+                continue;
+            }
+            if verify_logical_bytes(member, object) {
+                return Ok(Some(member.to_vec()));
+            }
+            store.set_location_quarantined(object, &path, true)?;
+            continue;
+        }
+        // Encoded representation (e.g. zstd-3, zstd-1, deflate-v1). Allow small
+        // framing headroom on disk while still enforcing `max_logical_bytes` on
+        // the decoded logical output.
+        let Some(encoded_bytes) =
+            read_regular_bounded(&path, max_logical_bytes.saturating_add(4096))
+        else {
+            continue;
+        };
+        match decode_encoded(&encoding, &encoded_bytes) {
+            DecodedObject::Decoded(decoded) => {
+                if decoded.len() as u64 > max_logical_bytes {
+                    continue;
+                }
+                if verify_logical_bytes(&decoded, object) {
+                    return Ok(Some(decoded));
+                }
+                store.set_location_quarantined(object, &path, true)?;
+            }
+            DecodedObject::UnsupportedEncoding | DecodedObject::LimitExceeded => {
+                continue;
+            }
+            DecodedObject::Corrupt(_) => {
+                store.set_location_quarantined(object, &path, true)?;
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn read_regular_bounded(path: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
+}
+
+fn verify_logical_bytes(bytes: &[u8], expected: &TypedDigest) -> bool {
+    crate::digest_set::digest_set(bytes, DigestRequest::default(), None)
+        .is_ok_and(|digests| digests.atp_content_id == *expected)
 }
 
 #[cfg(test)]
@@ -877,6 +1287,52 @@ mod tests {
         digest_set(bytes, DigestRequest::default(), None)
             .unwrap()
             .atp_content_id
+    }
+
+    #[test]
+    fn a_restarted_writer_preserves_both_collision_records() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = BlobStoreLayout::open(root.path()).unwrap();
+        let declared = id_of(b"contested");
+        let preserve = |bytes: &[u8]| {
+            let (stage, mut file) = layout.create_staging(&AtomicU64::new(0)).unwrap();
+            file.write_all(bytes).unwrap();
+            drop(file);
+            let evidence = layout
+                .preserve_incoming(&stage, &declared, &AtomicU64::new(0))
+                .unwrap();
+            fs::remove_file(stage).unwrap();
+            evidence
+        };
+        let first = preserve(b"earlier observation");
+        let second = preserve(b"later observation");
+        assert_ne!(first, second);
+        assert_eq!(fs::read(first).unwrap(), b"earlier observation");
+        assert_eq!(fs::read(second).unwrap(), b"later observation");
+    }
+
+    #[test]
+    fn restarting_stage_sequence_preserves_a_linked_object() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = BlobStoreLayout::open(root.path()).unwrap();
+        let old = b"first durable object";
+        let declared = id_of(old);
+        let (leftover, mut file) = layout.create_staging(&AtomicU64::new(0)).unwrap();
+        file.write_all(old).unwrap();
+        drop(file);
+        let published = layout.published_path(&declared, RAW_PROFILE_V1, &declared);
+        fs::create_dir_all(published.parent().unwrap()).unwrap();
+        fs::hard_link(&leftover, &published).unwrap();
+
+        // Same PID and counter after restart, with the post-link cleanup pending.
+        let (new_path, file) = layout.create_staging(&AtomicU64::new(0)).unwrap();
+        assert_ne!(new_path, leftover);
+        let new = b"another build result";
+        let digests = stream_to_staging(file, &mut new.as_slice(), PutLimits::default()).unwrap();
+        assert_eq!(digests.atp_content_id, id_of(new));
+        assert_eq!(fs::read(&new_path).unwrap(), new);
+        assert_eq!(fs::read(&leftover).unwrap(), old);
+        assert_eq!(fs::read(&published).unwrap(), old);
     }
 
     /// Everything under objects/ must be a COMPLETE object: any file
@@ -1513,5 +1969,375 @@ mod tests {
         // Every loser cleaned its temp.
         assert_eq!(fs::read_dir(layout.staging_dir()).unwrap().count(), 0);
         assert_no_partial_published(&layout);
+    }
+
+    #[test]
+    fn h005_policy_put_skips_tiny_and_precompressed_and_round_trips_encoded() {
+        use crate::compression_policy::{
+            CompressionDecision, CompressionMetrics, CpuPressure, ObjectClass, SkipReason,
+        };
+
+        let layout = BlobStoreLayout::open(&fresh_root("policy-put")).unwrap();
+        let mut store = store();
+        let mut metrics = CompressionMetrics::default();
+
+        // Simple deterministic RLE-style test codec (shrinks repetitive data).
+        let encode = |input: &[u8], _profile: crate::compression_policy::CompressionProfile| {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < input.len() {
+                let b = input[i];
+                let mut run = 1u8;
+                while i + usize::from(run) < input.len()
+                    && input[i + usize::from(run)] == b
+                    && run < 255
+                {
+                    run += 1;
+                }
+                out.push(run);
+                out.push(b);
+                i += usize::from(run);
+            }
+            Ok(("rle-test-v1".to_owned(), out))
+        };
+        let decode = |encoded: &[u8]| -> Result<Vec<u8>, String> {
+            if !encoded.len().is_multiple_of(2) {
+                return Err("odd rle buffer".to_owned());
+            }
+            let mut out = Vec::new();
+            for pair in encoded.as_chunks::<2>().0 {
+                out.extend(std::iter::repeat_n(pair[1], usize::from(pair[0])));
+            }
+            Ok(out)
+        };
+
+        // 1. Tiny payload skips compression and stores raw.
+        let tiny = b"tiny dep-info";
+        let tiny_id = id_of(tiny);
+        let tiny_res = put_with_compression_policy(
+            &layout,
+            &mut store,
+            &tiny_id,
+            ObjectClass::DepInfo,
+            CpuPressure::Low,
+            tiny,
+            encode,
+            &decode,
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+            Some(&mut metrics),
+        )
+        .unwrap();
+        assert_eq!(
+            tiny_res.decision,
+            CompressionDecision::Skip(SkipReason::Tiny)
+        );
+        assert_eq!(tiny_res.storage_profile, RAW_PROFILE_V1);
+
+        // 2. Large compressible payload compresses and verifies on read.
+        let big = vec![b'A'; 16 * 1024];
+        let big_id = id_of(&big);
+        let big_res = put_with_compression_policy(
+            &layout,
+            &mut store,
+            &big_id,
+            ObjectClass::CompilerArtifact,
+            CpuPressure::Low,
+            &big,
+            encode,
+            &decode,
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+            Some(&mut metrics),
+        )
+        .unwrap();
+        assert!(matches!(big_res.decision, CompressionDecision::Compress(_)));
+        assert_eq!(big_res.storage_profile, "rle-test-v1");
+        assert!(big_res.encoded_bytes < big_res.logical_bytes);
+
+        // Unsupported encoding must NOT quarantine the healthy encoded replica.
+        let skipped = read_verified_object(&mut store, &big_id, 32 * 1024, |_, _| {
+            DecodedObject::UnsupportedEncoding
+        })
+        .unwrap();
+        assert_eq!(skipped, None);
+        assert_eq!(
+            store.object_locations(&big_id).unwrap().len(),
+            1,
+            "unsupported encoding must leave healthy replica unquarantined"
+        );
+
+        let loaded = read_verified_object(&mut store, &big_id, 32 * 1024, |enc, bytes| {
+            if enc == "rle-test-v1" {
+                decode(bytes).map_or_else(DecodedObject::Corrupt, DecodedObject::Decoded)
+            } else {
+                DecodedObject::UnsupportedEncoding
+            }
+        })
+        .unwrap()
+        .expect("compressed object must read back verified");
+        assert_eq!(loaded, big);
+        assert_eq!(metrics.compressed_objects, 1);
+        assert_eq!(metrics.skipped_objects, 1);
+
+        // Regression: PutLimits must be enforced upfront on the Compress path,
+        // and reserved/unsafe profile tags must be refused.
+        assert!(matches!(
+            put_with_compression_policy(
+                &layout,
+                &mut store,
+                &big_id,
+                ObjectClass::CompilerArtifact,
+                CpuPressure::Low,
+                &big,
+                encode,
+                &decode,
+                PutLimits {
+                    max_logical_bytes: Some(1024),
+                    expected_size: None,
+                },
+                DurabilityPolicy::FULL,
+                None,
+            ),
+            Err(PutError::LogicalLimitExceeded { limit: 1024 })
+        ));
+        assert!(matches!(
+            put_with_compression_policy(
+                &layout,
+                &mut store,
+                &big_id,
+                ObjectClass::CompilerArtifact,
+                CpuPressure::Low,
+                &big,
+                encode,
+                &decode,
+                PutLimits {
+                    max_logical_bytes: None,
+                    expected_size: Some(123),
+                },
+                DurabilityPolicy::FULL,
+                None,
+            ),
+            Err(PutError::Digest(DigestError::LogicalSizeMismatch {
+                expected: 123,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            put_with_compression_policy(
+                &layout,
+                &mut store,
+                &big_id,
+                ObjectClass::CompilerArtifact,
+                CpuPressure::Low,
+                &big,
+                |_, _| Ok(("../escape".to_owned(), vec![1, 2, 3])),
+                &decode,
+                PutLimits::default(),
+                DurabilityPolicy::FULL,
+                None,
+            ),
+            Err(PutError::EncodingDecodeFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn bounded_reads_preserve_healthy_raw_packed_and_encoded_replicas() {
+        let bytes = b"caller budgets are not object corruption";
+        let declared = id_of(bytes);
+        for encoding in [RAW_PROFILE_V1, crate::pack::PACK_PROFILE_V1, "rev-v1"] {
+            let root = tempfile::tempdir().unwrap();
+            let layout = BlobStoreLayout::open(root.path()).unwrap();
+            let mut store = store();
+            match encoding {
+                RAW_PROFILE_V1 => {
+                    put_if_absent(
+                        &layout,
+                        &mut store,
+                        &declared,
+                        &mut bytes.as_slice(),
+                        PutLimits::default(),
+                        DurabilityPolicy::FULL,
+                    )
+                    .unwrap();
+                }
+                crate::pack::PACK_PROFILE_V1 => {
+                    put_packed_members(
+                        &layout,
+                        &mut store,
+                        &[(declared.clone(), bytes.as_slice())],
+                        DurabilityPolicy::FULL,
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    put_encoded_representation(
+                        &layout,
+                        &mut store,
+                        &declared,
+                        encoding,
+                        &mut rev_encode(bytes).as_slice(),
+                        &rev_decoder,
+                        PutLimits::default(),
+                        DurabilityPolicy::FULL,
+                    )
+                    .unwrap();
+                }
+            }
+            let locations = store.object_locations(&declared).unwrap();
+            assert_eq!(locations.len(), 1);
+            let decode = |profile: &str, encoded: &[u8]| {
+                assert_eq!(profile, "rev-v1");
+                DecodedObject::Decoded(rev_decoder(encoded).unwrap())
+            };
+            for limit in [0, bytes.len() as u64 - 1] {
+                assert_eq!(
+                    read_verified_object(&mut store, &declared, limit, decode).unwrap(),
+                    None,
+                    "{encoding}: the caller's size limit must be enforced"
+                );
+                assert_eq!(
+                    store.object_locations(&declared).unwrap(),
+                    locations,
+                    "{encoding}: a bounded refusal must preserve the healthy replica"
+                );
+            }
+            assert_eq!(
+                read_verified_object(&mut store, &declared, bytes.len() as u64, decode).unwrap(),
+                Some(bytes.to_vec()),
+                "{encoding}: a later reader with an adequate budget must succeed"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_decoder_refusals_preserve_replicas_but_digest_mismatches_quarantine() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = BlobStoreLayout::open(root.path()).unwrap();
+        let mut store = store();
+        let bytes = b"verified encoded object";
+        let declared = id_of(bytes);
+        let encoded = rev_encode(bytes);
+        let (_, outcome) = put_encoded_representation(
+            &layout,
+            &mut store,
+            &declared,
+            "a-rev-v1",
+            &mut encoded.as_slice(),
+            &rev_decoder,
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        let PutOutcome::Stored { path } = outcome else {
+            panic!("encoded put must store");
+        };
+        let locations = store.object_locations(&declared).unwrap();
+
+        // A bounded decoder can refuse before materializing the complete
+        // output. Its resource refusal must not disable this stored object.
+        let limit = bytes.len() as u64 - 1;
+        let mut called = false;
+        assert_eq!(
+            read_verified_object(&mut store, &declared, limit, |profile, input| {
+                called = true;
+                assert_eq!(profile, "a-rev-v1");
+                assert!(input.len() as u64 > limit);
+                DecodedObject::LimitExceeded
+            })
+            .unwrap(),
+            None
+        );
+        assert!(called);
+        assert_eq!(store.object_locations(&declared).unwrap(), locations);
+        assert_eq!(
+            read_verified_object(&mut store, &declared, bytes.len() as u64, |_, input| {
+                DecodedObject::Decoded(rev_decoder(input).unwrap())
+            },)
+            .unwrap(),
+            Some(bytes.to_vec())
+        );
+
+        // Keep an independently published good replica. The encoded path
+        // sorts first, so an in-budget digest mismatch must quarantine that
+        // location and continue to the healthy raw bytes.
+        put_if_absent(
+            &layout,
+            &mut store,
+            &declared,
+            &mut bytes.as_slice(),
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        let mut corrupted = encoded;
+        corrupted[0] ^= 0xff;
+        fs::write(&path, corrupted).unwrap();
+        assert_eq!(
+            read_verified_object(&mut store, &declared, bytes.len() as u64, |_, input| {
+                DecodedObject::Decoded(rev_decoder(input).unwrap())
+            },)
+            .unwrap(),
+            Some(bytes.to_vec())
+        );
+        let remaining = store.object_locations(&declared).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].1, RAW_PROFILE_V1);
+        assert!(
+            store
+                .reconciliation_scan()
+                .unwrap()
+                .iter()
+                .any(|location| location.store_path == path && location.quarantined)
+        );
+    }
+
+    #[test]
+    fn h021_packed_members_put_read_and_quarantine_corrupt_pack_member() {
+        let layout = BlobStoreLayout::open(&fresh_root("pack-put")).unwrap();
+        let mut store = store();
+        let a = b"dep-info-a: src/lib.rs\n";
+        let b = b"dep-info-b: src/main.rs\n";
+        let a_id = id_of(a);
+        let b_id = id_of(b);
+
+        // Include duplicate `a` to verify deduplication in put_packed_members.
+        let packed = put_packed_members(
+            &layout,
+            &mut store,
+            &[
+                (a_id.clone(), a.as_slice()),
+                (b_id.clone(), b.as_slice()),
+                (a_id.clone(), a.as_slice()),
+            ],
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        assert_eq!(packed.member_count, 2);
+        assert!(Path::new(&packed.pack_path).is_file());
+
+        let got_a = read_verified_object(&mut store, &a_id, 4096, |_, _| {
+            DecodedObject::UnsupportedEncoding
+        })
+        .unwrap()
+        .expect("member a must load from pack");
+        let got_b = read_verified_object(&mut store, &b_id, 4096, |_, _| {
+            DecodedObject::UnsupportedEncoding
+        })
+        .unwrap()
+        .expect("member b must load from pack");
+        assert_eq!(got_a, a);
+        assert_eq!(got_b, b);
+
+        // Corrupt the pack payload on disk: reading refuses and quarantines the location.
+        let mut raw_pack = fs::read(&packed.pack_path).unwrap();
+        *raw_pack.last_mut().unwrap() ^= 0xff;
+        fs::write(&packed.pack_path, &raw_pack).unwrap();
+        let corrupt = read_verified_object(&mut store, &b_id, 4096, |_, _| {
+            DecodedObject::UnsupportedEncoding
+        })
+        .unwrap();
+        assert_eq!(corrupt, None);
+        assert!(store.object_locations(&b_id).unwrap().is_empty());
     }
 }

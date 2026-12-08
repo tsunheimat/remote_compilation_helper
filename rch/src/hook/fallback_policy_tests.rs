@@ -19,9 +19,7 @@ fn subprocess_entry() {
     let command = if case == "signal" {
         "printf run >> \"$RCH_FALLBACK_PROBE\"; kill -TERM $$".to_owned()
     } else {
-        format!(
-            "printf run >> \"$RCH_FALLBACK_PROBE\"; test \"${RCH_CARGO_WRAPPER_BYPASS_ENV}\" = 1 || exit 91; printf 'workload-out\\n'; printf 'workload-err\\n' >&2; exit 23"
-        )
+        "printf run >> \"$RCH_FALLBACK_PROBE\"; test \"$RCH_CARGO_WRAPPER_BYPASS\" = 1 && test \"$RCH_CARGO_WRAPPER_ORIGIN\" = rch || exit 91; printf 'workload-out\\n'; printf 'workload-err\\n' >&2; exit 23".to_owned()
     };
     let reason = std::env::var(REASON).expect("fixture reason");
     remote_result::EXEC_OUTPUT.sync_scope(sink, || {

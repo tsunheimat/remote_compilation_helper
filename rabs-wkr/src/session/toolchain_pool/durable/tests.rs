@@ -1,10 +1,11 @@
 //! Real filesystem, dataset verifier and pool tests. Reopening models restart;
 //! these fixtures are not power-loss, TLS, compiler-execution or speedup proof.
-use super::super::ToolchainPool;
+use super::super::{Slot, ToolchainPool, ToolchainReuseScope, key};
 use super::*;
 use rabs_sandbox::canonical_namespace::{Bind, CanonicalNamespaceSpec};
 use rabs_sandbox::toolchain_dataset::fingerprint_toolchain;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::sync::Arc;
 
 const BYTES: &[u8] = b"compiler\0\xff";
 
@@ -103,6 +104,97 @@ fn durable_publication_does_not_require_noreplace_directory_renames() {
 }
 
 #[test]
+fn explicit_warming_publishes_independent_bytes_for_verified_restart_lookup() {
+    let f = Fixture::new();
+    let original = fs::metadata(f.source.join("bin/compiler")).unwrap();
+    let scope = ToolchainReuseScope {
+        pool: Arc::new(f.pool()),
+    };
+    assert_eq!(
+        scope.warm_toolchain(&f.source, || false).unwrap(),
+        f.identity
+    );
+    let cached = fs::metadata(f.entry().join("tree/bin/compiler")).unwrap();
+    assert_ne!(
+        (original.dev(), original.ino()),
+        (cached.dev(), cached.ino())
+    );
+    assert_eq!(cached.nlink(), 1);
+    assert_eq!(cached.mode() & 0o777, 0o555);
+    drop(scope);
+
+    let restarted = f.pool();
+    let lease = restarted.lookup(&f.identity, || false).unwrap().unwrap();
+    lease.verify(|| false).unwrap();
+    assert_eq!(lease.identity(), &f.identity);
+    assert_eq!(fs::read(lease.root().join("bin/compiler")).unwrap(), BYTES);
+    assert_eq!(
+        fs::metadata(lease.root().join("bin/compiler"))
+            .unwrap()
+            .ino(),
+        cached.ino()
+    );
+    assert_eq!(fs::read(f.source.join("bin/compiler")).unwrap(), BYTES);
+    assert_eq!(
+        fs::metadata(f.source.join("bin/compiler")).unwrap().ino(),
+        original.ino()
+    );
+}
+
+#[test]
+fn warming_requires_durable_storage_and_never_reports_private_fallback_as_success() {
+    let f = Fixture::new();
+    let transient = ToolchainReuseScope {
+        pool: Arc::new(ToolchainPool::new(1024, 8).unwrap()),
+    };
+    assert!(transient.warm_toolchain(&f.source, || false).is_err());
+    let scope = ToolchainReuseScope {
+        pool: Arc::new(ToolchainPool::with_directory(f.identity.bytes, 1, Some(&f.cache)).unwrap()),
+    };
+    assert_eq!(
+        scope.warm_toolchain(&f.source, || false).unwrap(),
+        f.identity
+    );
+    let published = f.objects();
+    fs::write(f.source.join("bin/compiler"), b"other_sdk!").unwrap();
+    assert_eq!(
+        scope
+            .warm_toolchain(&f.source, || false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(f.objects(), published);
+    assert_eq!(
+        fs::read(f.entry().join("tree/bin/compiler")).unwrap(),
+        BYTES
+    );
+}
+
+#[test]
+fn warming_preserves_cancellation_and_refuses_corrupted_published_bytes() {
+    let f = Fixture::new();
+    let scope = ToolchainReuseScope {
+        pool: Arc::new(f.pool()),
+    };
+    assert_eq!(
+        scope.warm_toolchain(&f.source, || true).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert!(f.objects().is_empty());
+    scope.warm_toolchain(&f.source, || false).unwrap();
+    let image = f.entry().join("tree/bin/compiler");
+    let inode = fs::metadata(&image).unwrap().ino();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&image, b"bad_bytes!").unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(scope.warm_toolchain(&f.source, || false).is_err());
+    assert_eq!(fs::metadata(&image).unwrap().ino(), inode);
+    assert_eq!(fs::read(&image).unwrap(), b"bad_bytes!");
+    assert_eq!(fs::read(f.source.join("bin/compiler")).unwrap(), BYTES);
+}
+
+#[test]
 fn durable_pool_reopens_exact_inodes_without_the_original_installation() {
     let f = Fixture::new();
     let pool = f.pool();
@@ -144,11 +236,23 @@ fn durable_pool_reopens_exact_inodes_without_the_original_installation() {
     assert!(root.join("lib/empty").is_dir());
     assert_eq!(f.objects(), vec![f.entry()]);
     assert_eq!(fs::read_dir(pool.directory.0.path()).unwrap().count(), 0);
+    {
+        let state = pool.lock().unwrap();
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.reserved_bytes, f.identity.bytes);
+        assert!(matches!(
+            state.entries.get(&key(&f.identity)),
+            Some(Slot::Ready { dataset, .. }) if Arc::ptr_eq(dataset, &lease.dataset)
+        ));
+    }
+    let next = pool.lookup(&f.identity, || false).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&next.dataset, &lease.dataset));
     // Actual execution acquisition also finds the retained tree without having
     // to trust or reopen the vanished installation path supplied by a caller.
     let execution = pool
         .acquire(&f.source, Some(&f.identity), || false)
         .unwrap();
+    assert!(Arc::ptr_eq(&execution.dataset, &lease.dataset));
     assert_eq!(execution.root(), root);
     assert_eq!(
         fs::metadata(execution.root().join("bin/compiler"))
@@ -157,6 +261,361 @@ fn durable_pool_reopens_exact_inodes_without_the_original_installation() {
         inode
     );
     execution.verify(|| false).unwrap();
+}
+
+#[test]
+fn reopened_generation_rejects_late_restored_bytes_membership_and_equal_replacement() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    for mutation in 0..3 {
+        let f = Fixture::new();
+        let pool = f.pool();
+        drop(
+            pool.acquire(&f.source, Some(&f.identity), || false)
+                .unwrap(),
+        );
+        let cache = pool.directory.1.as_ref().unwrap();
+        let root = f.entry().join("tree");
+        let file = root.join("bin/compiler");
+        // A previously opened writer survives restoring read-only permissions.
+        // Reopen must retain its actual byte-scan witness, not trust mode bits.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut writer = OpenOptions::new().write(true).open(&file).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
+        let prepared =
+            open_toolchain(&root, &f.identity, &ToolchainLimits::default(), || false).unwrap();
+        cache.validate_reopened(&prepared, &|| false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        match mutation {
+            0 => {
+                writer.write_all(&[b'x'; BYTES.len()]).unwrap();
+                writer.seek(SeekFrom::Start(0)).unwrap();
+                writer.write_all(BYTES).unwrap();
+                writer.sync_all().unwrap();
+                assert_eq!(fs::read(&file).unwrap(), BYTES);
+            }
+            1 => {
+                let transient = root.join("transient-member");
+                fs::create_dir(&transient).unwrap();
+                fs::rename(&transient, f._owner.join("kept-transient-member")).unwrap();
+                assert!(!transient.exists());
+            }
+            _ => {
+                fs::rename(&file, f._owner.join("kept-original-compiler")).unwrap();
+                fs::write(&file, BYTES).unwrap();
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+        }
+        // All content identities still match; the OLD generation must fail.
+        assert_eq!(
+            fingerprint_toolchain(&root, &ToolchainLimits::default(), || false).unwrap(),
+            f.identity
+        );
+        assert_eq!(
+            cache
+                .validate_reopened(&prepared, &|| false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        // A later independent acquisition hashes again and may accept the
+        // now-stable tree; the failed inventory is never refreshed or reused.
+        let fresh = cache.load(&f.identity, &|| false).unwrap().unwrap();
+        fresh.verify(|| false).unwrap();
+    }
+}
+
+#[test]
+fn reopened_validation_keeps_cancellation_and_readonly_file_checks() {
+    let f = Fixture::new();
+    let pool = f.pool();
+    drop(
+        pool.acquire(&f.source, Some(&f.identity), || false)
+            .unwrap(),
+    );
+    let cache = pool.directory.1.as_ref().unwrap();
+    let prepared = cache.load(&f.identity, &|| false).unwrap().unwrap();
+    assert_eq!(
+        cache
+            .validate_reopened(&prepared, &|| true)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    let file = prepared.root().join("bin/compiler");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(cache.validate_reopened(&prepared, &|| false).is_err());
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(file).unwrap(), BYTES);
+}
+
+#[test]
+fn durable_lookup_miss_corruption_and_cancellation_release_memory_reservations() {
+    use std::cell::Cell;
+
+    for fault in 0..3 {
+        let f = Fixture::new();
+        let pool = f.pool();
+        drop(
+            pool.acquire(&f.source, Some(&f.identity), || false)
+                .unwrap(),
+        );
+        drop(pool);
+        let compiler = f.entry().join("tree/bin/compiler");
+        if fault == 1 {
+            fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(&compiler, vec![b'x'; BYTES.len()]).unwrap();
+            fs::set_permissions(&compiler, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let retained_bytes = fs::read(&compiler).unwrap();
+        let objects = f.objects();
+        let pool = f.pool();
+        let selected = if fault == 0 {
+            ToolchainIdentity {
+                sha256: [0x77; 32],
+                ..f.identity
+            }
+        } else {
+            f.identity
+        };
+        let saw_reservation = Cell::new(false);
+        let result = pool.lookup(&selected, || {
+            let reserved = matches!(
+                pool.lock().unwrap().entries.get(&key(&selected)),
+                Some(Slot::Capturing)
+            );
+            if reserved {
+                saw_reservation.set(true);
+            }
+            fault == 2 && reserved
+        });
+        match fault {
+            0 => assert!(result.unwrap().is_none()),
+            1 => assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData),
+            _ => assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted),
+        }
+        assert!(saw_reservation.get(), "fault {fault}");
+        {
+            let state = pool.lock().unwrap();
+            assert!(state.entries.is_empty(), "fault {fault}");
+            assert_eq!(state.reserved_bytes, 0, "fault {fault}");
+        }
+        assert_eq!(f.objects(), objects);
+        assert_eq!(fs::read(&compiler).unwrap(), retained_bytes);
+        assert_eq!(fs::read(f.source.join("bin/compiler")).unwrap(), BYTES);
+        if fault == 2 {
+            let recovered = pool.lookup(&f.identity, || false).unwrap().unwrap();
+            recovered.verify(|| false).unwrap();
+            assert_eq!(pool.lock().unwrap().reserved_bytes, f.identity.bytes);
+        }
+    }
+}
+
+#[test]
+fn cancellation_after_durable_publication_keeps_the_ready_owner_but_returns_no_lease() {
+    use std::cell::Cell;
+
+    let f = Fixture::new();
+    let pool = f.pool();
+    drop(
+        pool.acquire(&f.source, Some(&f.identity), || false)
+            .unwrap(),
+    );
+    drop(pool);
+    let pool = f.pool();
+    let objects = f.objects();
+    let saw_ready = Cell::new(false);
+    let error = pool
+        .lookup(&f.identity, || {
+            let ready = matches!(
+                pool.lock().unwrap().entries.get(&key(&f.identity)),
+                Some(Slot::Ready { .. })
+            );
+            saw_ready.set(saw_ready.get() || ready);
+            ready
+        })
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(saw_ready.get());
+    let retained = {
+        let state = pool.lock().unwrap();
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.reserved_bytes, f.identity.bytes);
+        match state.entries.get(&key(&f.identity)).unwrap() {
+            Slot::Ready { dataset, .. } => Arc::clone(dataset),
+            Slot::Capturing => panic!("verified reopen must be ready"),
+        }
+    };
+    let recovered = pool.lookup(&f.identity, || false).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&retained, &recovered.dataset));
+    recovered.verify(|| false).unwrap();
+    assert_eq!(f.objects(), objects);
+    assert_eq!(fs::read(f.source.join("bin/compiler")).unwrap(), BYTES);
+    assert_eq!(
+        fs::read(f.entry().join("tree/bin/compiler")).unwrap(),
+        BYTES
+    );
+}
+
+#[test]
+fn unwinding_durable_lookup_releases_its_memory_reservation_without_poisoning_the_pool() {
+    let f = Fixture::new();
+    let pool = f.pool();
+    drop(
+        pool.acquire(&f.source, Some(&f.identity), || false)
+            .unwrap(),
+    );
+    drop(pool);
+    let pool = f.pool();
+    let objects = f.objects();
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.lookup(&f.identity, || {
+            let reserved = matches!(
+                pool.lock().unwrap().entries.get(&key(&f.identity)),
+                Some(Slot::Capturing)
+            );
+            assert!(!reserved, "interrupt the actual reserved disk reopen");
+            false
+        })
+    }));
+    assert!(interrupted.is_err());
+    {
+        let state = pool.lock().unwrap();
+        assert!(state.entries.is_empty());
+        assert_eq!(state.reserved_bytes, 0);
+    }
+    assert_eq!(f.objects(), objects);
+    assert_eq!(
+        fs::read(f.entry().join("tree/bin/compiler")).unwrap(),
+        BYTES
+    );
+    let recovered = pool.lookup(&f.identity, || false).unwrap().unwrap();
+    recovered.verify(|| false).unwrap();
+}
+
+#[test]
+fn concurrent_reopen_keeps_lookup_nonblocking_and_cancelled_acquisition_cannot_steal_it() {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let f = Fixture::new();
+    let pool = f.pool();
+    drop(
+        pool.acquire(&f.source, Some(&f.identity), || false)
+            .unwrap(),
+    );
+    drop(pool);
+    fs::rename(&f.source, f.source.with_file_name("absent-installation")).unwrap();
+    let pool = Arc::new(f.pool());
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let loader_pool = Arc::clone(&pool);
+    let identity = f.identity;
+    thread::scope(|scope| {
+        let loader = scope.spawn(move || {
+            let paused = Cell::new(false);
+            loader_pool.lookup(&identity, || {
+                let reserved = matches!(
+                    loader_pool.lock().unwrap().entries.get(&key(&identity)),
+                    Some(Slot::Capturing)
+                );
+                if reserved && !paused.replace(true) {
+                    reached_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                false
+            })
+        });
+        reached_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(pool.lookup(&identity, || false).unwrap().is_none());
+        let checkpoints = AtomicUsize::new(0);
+        let cancelled = pool
+            .acquire(&f.source, Some(&identity), || {
+                checkpoints.fetch_add(1, Ordering::SeqCst) >= 2
+            })
+            .err()
+            .unwrap();
+        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+        {
+            let state = pool.lock().unwrap();
+            assert_eq!(state.entries.len(), 1);
+            assert_eq!(state.reserved_bytes, identity.bytes);
+            assert!(matches!(
+                state.entries.get(&key(&identity)),
+                Some(Slot::Capturing)
+            ));
+        }
+        resume_tx.send(()).unwrap();
+        let reopened = loader.join().unwrap().unwrap().unwrap();
+        let execution = pool.acquire(&f.source, Some(&identity), || false).unwrap();
+        assert!(Arc::ptr_eq(&reopened.dataset, &execution.dataset));
+        execution.verify(|| false).unwrap();
+        assert_eq!(f.objects(), vec![f.entry()]);
+        assert_eq!(
+            fs::read(f.entry().join("tree/bin/compiler")).unwrap(),
+            BYTES
+        );
+    });
+}
+
+#[test]
+fn durable_lookup_at_memory_capacity_preserves_busy_and_idle_ready_owners() {
+    for by_bytes in [false, true] {
+        let f = Fixture::new();
+        let budget = if by_bytes { f.identity.bytes } else { 1024 };
+        let entries = if by_bytes { 8 } else { 1 };
+        let pool = ToolchainPool::with_directory(budget, entries, Some(&f.cache)).unwrap();
+        drop(
+            pool.acquire(&f.source, Some(&f.identity), || false)
+                .unwrap(),
+        );
+        drop(pool);
+
+        let other = Fixture::new();
+        fs::write(other.source.join("bin/compiler"), b"other!").unwrap();
+        let other_identity =
+            fingerprint_toolchain(&other.source, &ToolchainLimits::default(), || false).unwrap();
+        let pool = ToolchainPool::with_directory(budget, entries, Some(&f.cache)).unwrap();
+        let mut held = Some(
+            pool.acquire(&other.source, Some(&other_identity), || false)
+                .unwrap(),
+        );
+        let other_root = held.as_ref().unwrap().root().to_path_buf();
+        assert!(!other_root.starts_with(&f.cache));
+        for busy in [true, false] {
+            if !busy {
+                drop(held.take());
+            }
+            let old = pool.lookup(&f.identity, || false).unwrap().unwrap();
+            old.verify(|| false).unwrap();
+            assert_eq!(old.root(), f.entry().join("tree"));
+            {
+                let state = pool.lock().unwrap();
+                assert_eq!(state.entries.len(), 1);
+                assert_eq!(state.reserved_bytes, other_identity.bytes);
+                assert!(matches!(
+                    state.entries.get(&key(&other_identity)),
+                    Some(Slot::Ready { dataset, .. }) if dataset.toolchain.root() == other_root
+                ));
+                assert!(!state.entries.contains_key(&key(&f.identity)));
+            }
+            assert_eq!(
+                fs::read(other_root.join("bin/compiler")).unwrap(),
+                b"other!"
+            );
+            assert_eq!(f.objects(), vec![f.entry()]);
+            assert_eq!(fs::read(f.source.join("bin/compiler")).unwrap(), BYTES);
+            assert_eq!(
+                fs::read(other.source.join("bin/compiler")).unwrap(),
+                b"other!"
+            );
+        }
+    }
 }
 
 #[test]

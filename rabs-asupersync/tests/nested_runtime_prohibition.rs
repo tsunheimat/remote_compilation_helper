@@ -46,7 +46,7 @@ const ALLOWED_RUNTIME_ENTRIES: &[RuntimeEntry] = &[
     },
     RuntimeEntry {
         file: "rabs-asupersync/src/daemon_runtime.rs",
-        function: "run_daemon",
+        function: "run_daemon_controlled",
         constructs: 1,
         enters: 1,
         reason: "rabsd main owns the daemon runtime and all subsystem regions",
@@ -60,24 +60,17 @@ const ALLOWED_RUNTIME_ENTRIES: &[RuntimeEntry] = &[
     },
     RuntimeEntry {
         file: "rabsd/src/prepared_jobs.rs",
-        function: "exchange",
+        function: "ClientSession::new",
         constructs: 1,
-        enters: 1,
-        reason: "prepared_jobs::run is a synchronous CLI branch in rabsd main, before daemon boot",
+        enters: 0,
+        reason: "synchronous job CLI creates one client runtime reused by every polling or follow exchange",
     },
     RuntimeEntry {
-        file: "rabsd/src/prepared_jobs/wait.rs",
-        function: "run",
-        constructs: 1,
+        file: "rabsd/src/prepared_jobs.rs",
+        function: "ClientSession::exchange",
+        constructs: 0,
         enters: 1,
-        reason: "prepared_jobs::run dispatches the CLI wait branch; all polls reuse its single client runtime",
-    },
-    RuntimeEntry {
-        file: "rabsd/src/prepared_jobs/follow.rs",
-        function: "run",
-        constructs: 1,
-        enters: 1,
-        reason: "prepared_jobs::run dispatches the CLI follow branch; all polls reuse its single client runtime",
+        reason: "synchronous job CLI exchange borrows its ClientSession runtime; subcommands construct no additional runtime",
     },
     RuntimeEntry {
         file: "rabsd/src/worker_exec.rs",
@@ -88,7 +81,7 @@ const ALLOWED_RUNTIME_ENTRIES: &[RuntimeEntry] = &[
     },
     RuntimeEntry {
         file: "rabsd/src/coord/secure_worker_delivery.rs",
-        function: "RecordPeer::send",
+        function: "RecordPeer::send_encoded",
         constructs: 0,
         enters: 1,
         reason: "borrows accept_tls_worker's operation runtime; outbound/remaining rejects active Cx before any I/O",
@@ -114,6 +107,76 @@ const ALLOWED_RUNTIME_ENTRIES: &[RuntimeEntry] = &[
         enters: 1,
         reason: "synchronous WorkerPeer adapter reuses RecordPeer's runtime; remaining rejects active Cx on every read",
     },
+    RuntimeEntry {
+        file: "rabsd/src/worker_exec.rs",
+        function: "run_atp_object_serve",
+        constructs: 1,
+        enters: 4,
+        reason: "standalone ATP object server owns one bounded runtime for its listener and all session joins",
+    },
+    RuntimeEntry {
+        file: "rabsd/src/worker_exec.rs",
+        function: "run_atp_object_fetch",
+        constructs: 1,
+        enters: 7,
+        reason: "standalone ATP object client owns one runtime across connect, transfer, control probes and shutdown",
+    },
+    RuntimeEntry {
+        file: "rabsd/src/worker_exec.rs",
+        function: "run_cross_edge_coord_serve",
+        constructs: 1,
+        enters: 5,
+        reason: "standalone cross-edge server owns one bounded runtime shared by both listeners and their drain",
+    },
+    RuntimeEntry {
+        file: "rabsd/src/coord/canonical_local/remote_service.rs",
+        function: "Session::join",
+        constructs: 0,
+        enters: 1,
+        reason: "synchronous session owner joins its task on the borrowed shared service runtime",
+    },
+    RuntimeEntry {
+        file: "rabsd/src/coord/canonical_local/remote_service.rs",
+        function: "session_runtime",
+        constructs: 1,
+        enters: 0,
+        reason: "service startup constructs one bounded runtime before accepting any client connections",
+    },
+    RuntimeEntry {
+        file: "rabsd/src/coord/canonical_local/remote_service.rs",
+        function: "run_service_profile",
+        constructs: 0,
+        enters: 2,
+        reason: "standalone canonical service binds and accepts through its shared runtime, then drains owned sessions",
+    },
+    RuntimeEntry {
+        file: "rabsd/src/coord/canonical_local/remote_service/client.rs",
+        function: "run_client_profile",
+        constructs: 1,
+        enters: 1,
+        reason: "standalone canonical remote client constructs one runtime before driving its operation",
+    },
+    RuntimeEntry {
+        file: "rabsd/src/coord/remote_dependency_transport/standby.rs",
+        function: "Listener::start",
+        constructs: 1,
+        enters: 1,
+        reason: "dedicated listener OS thread constructs and binds its single runtime outside any async task",
+    },
+    RuntimeEntry {
+        file: "rabsd/src/coord/remote_dependency_transport/standby.rs",
+        function: "deliver_assigned",
+        constructs: 0,
+        enters: 1,
+        reason: "synchronous listener owner borrows its runtime to accept the assigned authenticated worker",
+    },
+    RuntimeEntry {
+        file: "rabsd/src/coord/remote_dependency_transport/standby.rs",
+        function: "run_owner",
+        constructs: 0,
+        enters: 2,
+        reason: "listener OS thread reuses its single runtime across parked-peer observation and idle arrival",
+    },
 ];
 
 #[derive(Debug)]
@@ -134,9 +197,28 @@ fn test_only(attributes: &[syn::Attribute]) -> bool {
     attributes.iter().any(|attribute| {
         attribute.path().is_ident("cfg")
             && attribute
-                .parse_args::<syn::Path>()
-                .is_ok_and(|path| path.is_ident("test"))
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| requires_test(&meta))
     })
+}
+
+fn requires_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) => {
+            let Ok(items) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return false;
+            };
+            if list.path.is_ident("all") {
+                items.iter().any(requires_test)
+            } else {
+                list.path.is_ident("any") && !items.is_empty() && items.iter().all(requires_test)
+            }
+        }
+        syn::Meta::NameValue(_) => false,
+    }
 }
 
 fn call_kind(path: &syn::Path) -> Option<Kind> {
@@ -383,6 +465,50 @@ fn allowlist_entries_point_at_live_pattern_sites() {
 }
 
 #[test]
+fn remote_service_and_client_subcommands_reuse_the_owned_runtime() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let remote_service =
+        fs::read_to_string(workspace.join("rabsd/src/coord/canonical_local/remote_service.rs"))
+            .unwrap();
+    let service = scan(&remote_service);
+    let constructors: Vec<_> = service
+        .sites
+        .iter()
+        .filter(|site| site.kind == Kind::Construct)
+        .collect();
+    assert_eq!(
+        constructors.len(),
+        1,
+        "one runtime for all service connections"
+    );
+    assert_eq!(constructors[0].function, "session_runtime");
+    for file in [
+        "rabsd/src/prepared_jobs/live.rs",
+        "rabsd/src/prepared_jobs/wait.rs",
+        "rabsd/src/prepared_jobs/follow.rs",
+    ] {
+        let source = fs::read_to_string(workspace.join(file)).unwrap();
+        assert!(
+            scan(&source).sites.is_empty(),
+            "{file} must use ClientSession"
+        );
+    }
+    for file in [
+        "rabsd/src/coord/secure_worker_delivery.rs",
+        "rabsd/src/coord/secure_worker_delivery/interrupt.rs",
+    ] {
+        let source = fs::read_to_string(workspace.join(file)).unwrap();
+        assert!(
+            scan(&source)
+                .sites
+                .iter()
+                .all(|site| site.kind != Kind::Construct),
+            "{file} must borrow the caller's runtime"
+        );
+    }
+}
+
+#[test]
 fn the_detector_catches_known_bad_patterns() {
     let scanned = scan(
         r#"
@@ -408,11 +534,11 @@ fn the_detector_catches_known_bad_patterns() {
 fn reviewed_function_cannot_hide_nested_calls_or_exempt_its_neighbors() {
     let file = Path::new("rabs-asupersync/src/daemon_runtime.rs");
     for source in [
-        "fn run_daemon() { runtime.block_on(async { other.block_on(work()); }); }",
-        "async fn run_daemon() { runtime.block_on(work()); }",
-        "fn run_daemon() { let f = async || runtime.block_on(work()); }",
-        "fn run_daemon() { runtime.block_on(async { Runtime::new(); }); }",
-        "fn run_daemon() { call!(runtime.block_on(work())); }",
+        "fn run_daemon_controlled() { runtime.block_on(async { other.block_on(work()); }); }",
+        "async fn run_daemon_controlled() { runtime.block_on(work()); }",
+        "fn run_daemon_controlled() { let f = async || runtime.block_on(work()); }",
+        "fn run_daemon_controlled() { runtime.block_on(async { Runtime::new(); }); }",
+        "fn run_daemon_controlled() { call!(runtime.block_on(work())); }",
         "fn unreviewed() { runtime.block_on(work()); }",
     ] {
         let scanned = scan(source);
@@ -421,7 +547,7 @@ fn reviewed_function_cannot_hide_nested_calls_or_exempt_its_neighbors() {
             "{source}"
         );
     }
-    let scanned = scan("fn run_daemon() { runtime.block_on(async {}); }");
+    let scanned = scan("fn run_daemon_controlled() { runtime.block_on(async {}); }");
     assert_eq!(scanned.sites.len(), 1);
     assert!(allowed(file, &scanned.sites[0]));
 }
@@ -430,11 +556,11 @@ fn reviewed_function_cannot_hide_nested_calls_or_exempt_its_neighbors() {
 fn guarded_runtime_adapters_are_still_entries_not_static_detection_bypasses() {
     for helper in ["block_on_top_level", "block_on_worker_runtime"] {
         for source in [
-            format!("async fn run_daemon() {{ crate::{helper}(&runtime, work()); }}"),
+            format!("async fn run_daemon_controlled() {{ crate::{helper}(&runtime, work()); }}"),
             format!(
-                "fn run_daemon() {{ let f = async {{ crate::{helper}(&runtime, work()); }}; }}"
+                "fn run_daemon_controlled() {{ let f = async {{ crate::{helper}(&runtime, work()); }}; }}"
             ),
-            format!("fn run_daemon() {{ call!(crate::{helper}(&runtime, work())); }}"),
+            format!("fn run_daemon_controlled() {{ call!(crate::{helper}(&runtime, work())); }}"),
             format!("fn neighbor() {{ crate::{helper}(&runtime, work()); }}"),
         ] {
             let found = scan(&source);
@@ -445,7 +571,7 @@ fn guarded_runtime_adapters_are_still_entries_not_static_detection_bypasses() {
                 &found.sites[0]
             ));
         }
-        let source = format!("fn run_daemon() {{ crate::{helper}(&runtime, work()); }}");
+        let source = format!("fn run_daemon_controlled() {{ crate::{helper}(&runtime, work()); }}");
         let found = scan(&source);
         assert_eq!(found.sites.len(), 1);
         assert!(allowed(
@@ -464,6 +590,8 @@ fn test_modules_and_literals_do_not_hide_production_code() {
         const EXAMPLE: &str = "runtime.block_on(async {})";
         #[cfg(test)] mod tests { fn case() { runtime.block_on(async {}); } }
         #[cfg(test)] mod external_tests;
+        #[cfg(all(test, unix))] mod unix_tests { fn case() { runtime.block_on(async {}); } }
+        #[cfg(any(test, all(test, unix)))] mod more_tests { fn case() { Runtime::new(); } }
         #[cfg(any(test, unix))] mod production { fn case() { runtime.block_on(async {}); } }
         mod real_child;
         "#,

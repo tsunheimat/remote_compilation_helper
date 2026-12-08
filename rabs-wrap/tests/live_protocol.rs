@@ -159,7 +159,7 @@ impl Fixture {
         })
     }
 
-    fn run(&self, extra_env: &[(&str, &str)]) -> std::process::Output {
+    fn command(&self) -> Command {
         let mut command = Command::new(wrap());
         command
             .arg(&self.compiler)
@@ -167,6 +167,11 @@ impl Fixture {
             .current_dir(self.dir.path())
             .env("RABS_SOCKET_PATH", &self.socket)
             .env("RABS_BREAKER_FILE", self.dir.path().join("breaker"));
+        command
+    }
+
+    fn run(&self, extra_env: &[(&str, &str)]) -> std::process::Output {
+        let mut command = self.command();
         for (name, value) in extra_env {
             command.env(name, value);
         }
@@ -175,6 +180,62 @@ impl Fixture {
 
     fn compiler_ran(&self) -> bool {
         Path::new(&self.marker).exists()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interactive_stdin_runs_the_compiler_without_consulting() {
+    use std::io::IsTerminal;
+
+    let fixture = Fixture::new("[ -t 0 ] || exit 42\nprintf 'interactive compiler\\n'\nexit 37\n");
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .unwrap();
+    assert!(terminal.is_terminal());
+    let output = fixture.command().stdin(terminal).output().unwrap();
+    assert!(fixture.compiler_ran());
+    assert_eq!(output.status.code(), Some(37));
+    assert_eq!(output.stdout, b"interactive compiler\n");
+    assert!(!fixture.dir.path().join("breaker.lock").exists());
+}
+
+#[test]
+fn rejected_handshake_keeps_the_compiler_request_local() {
+    for hello_reply in [
+        r#"{"kind":"refused","reason":"expected hello-ok"}"#,
+        r#"{"kind":"hello-ok","transport":1}"#,
+        r#"{"kind":"hello-ok","transport":1,"application":2}"#,
+        r#"{"kind":"hello-ok","transport":1,"transport":1,"application":1}"#,
+    ] {
+        let fixture = Fixture::new("exit 23\n");
+        let listener = UnixListener::bind(&fixture.socket).unwrap();
+        let daemon = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"],
+                "hello"
+            );
+            writeln!(stream, "{hello_reply}").unwrap();
+            line.clear();
+            assert_eq!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "request after refusal"
+            );
+        });
+        let output = fixture.run(&[]);
+        daemon.join().unwrap();
+        assert!(fixture.compiler_ran());
+        assert_eq!(output.status.code(), Some(23));
     }
 }
 
@@ -202,6 +263,7 @@ fn a_served_hit_replays_the_transcript_and_never_runs_the_compiler() {
     // environment VALUES — what the daemon needs to key the action exactly.
     let request = &received[0];
     assert_eq!(request["kind"], "rustc-request");
+    assert_eq!(request["metadata_protocol"], 1);
     assert_eq!(
         request["argv"][0].as_str().unwrap(),
         fixture.compiler.to_str().unwrap()
@@ -214,6 +276,7 @@ fn a_served_hit_replays_the_transcript_and_never_runs_the_compiler() {
             .any(|pair| pair[0] == "CARGO_PKG_NAME" && pair[1] == "demo")
     );
     assert_eq!(received[1]["kind"], "rustc-accept");
+    assert!(received[1].get("metadata_protocol").is_none());
 }
 
 #[test]

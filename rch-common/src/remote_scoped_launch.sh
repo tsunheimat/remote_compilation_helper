@@ -1,17 +1,9 @@
-# Owned rch-build lifecycle. The supervisor stays OUTSIDE the workload group.
-# The leader reports the command's status but remains alive until the supervisor
-# has stopped the group (and configured scope). Only then may the outer durable
-# execution wrapper publish completion and release source/output ownership.
-# This is the existing rch-build argv ABI, not a new worker installation.
-# V1 owns a process group; only configured V2 scopes cover setsid descendants.
+# Owned supervisor: V1 covers the group; V2 also covers detached descendants.
+# Completion requires proven cleanup. Keep comments compact: this source is
+# quoted through four transport layers within the Linux argument-size limit.
 
-# Dash redirects an asynchronous command's stdin to /dev/null BEFORE applying
-# that command's redirections: <&0 alone cannot preserve the original input.
-# Borrow an unused descriptor, duplicate the original open file description,
-# then explicitly bind it back to fd 0 in the child. Never reopen a pathname
-# (which resets file offsets), spool input, or overwrite inherited authority FDs.
-# Linux still requires a fenced procfs view. Darwin inspects inherited FDs
-# with fstat, not /dev/fd path guesses or a Linux-only descriptor directory.
+# Preserve the open input description across dash asynchronous redirection.
+# Borrow only a free FD; never reopen paths or overwrite inherited authority.
 rch_scope_launch_fds() {
     __sl_open_fds=
     case "$(uname -s)" in
@@ -25,36 +17,12 @@ rch_scope_launch_fds() {
                 fi
             done;;
         Darwin)
-            # NO command substitution: bash can allocate its capture pipe in
-            # closed fd 0/2, making the child observe a different descriptor set.
-            # Encode stdin/stderr presence and ONE free slot in exit 64..94.
-            # Startup errors, missing Python and signals are outside that range.
-            __sl_fd_probe=0
-            python3 -I -S -c '
-import errno, os, sys
-def opened(fd):
-    try:
-        os.fstat(fd)
-        return True
-    except OSError as error:
-        if error.errno != errno.EBADF:
-            raise
-        return False
-state = 64 + 8 * opened(0) + 16 * opened(2)
-for fd in range(4, 10):
-    if not opened(fd):
-        state += fd - 3
-        break
-sys.exit(state)
-' || __sl_fd_probe=$?
-            [ "$__sl_fd_probe" -ge 64 ] && [ "$__sl_fd_probe" -le 94 ] || return 1
-            __sl_free_fd=$((__sl_fd_probe & 7))
-            [ "$__sl_free_fd" -le 6 ] || return 1
-            [ "$((__sl_fd_probe & 8))" = 0 ] || __sl_open_fds=0
-            [ "$((__sl_fd_probe & 16))" = 0 ] || __sl_open_fds="$__sl_open_fds 2"
-            # Conservatively reserve all other slots; only one is borrowed.
-            for __sl_fd in 4 5 6 7 8 9; do
-                [ "$__sl_fd" = "$((__sl_free_fd + 3))" ] || __sl_open_fds="$__sl_open_fds $__sl_fd"
+            # Builtins inspect the original table before an exec can reopen
+            # closed standard descriptors. No substitution introduces a pipe.
+            for __sl_fd in 0 2 4 5 6 7 8 9; do
+                if rch_scope_launch_fd_present "$__sl_fd"; then
+                    __sl_open_fds="$__sl_open_fds $__sl_fd"
+                fi
             done;;
         *) return 1;;
     esac
@@ -75,8 +43,7 @@ rch_scope_launch_save_input() {
     for __sl_input_candidate in 4 5 6 7 8 9; do
         if ! rch_scope_launch_fd_open "$__sl_input_candidate"; then
             __sl_input=$__sl_input_candidate
-            # Only this literal single-digit selection enters eval. No input,
-            # path, argument or environment value becomes shell program text.
+            # Only this validated single digit enters eval as program text.
             eval "exec $__sl_input<&0" || return 1
             __sl_input_redirect="0<&$__sl_input $__sl_input<&-"
             return 0
@@ -94,8 +61,7 @@ rch_scope_launch_close_input() {
     __sl_input=
 }
 
-# Snapshot receiver policy once. Never let removal/change between route selection
-# and child launch silently put a requested scope on the legacy PGID-only route.
+# Snapshot policy once; changes must not downgrade a requested scope to V1.
 rch_scope_launch_select() {
     rch_launch_nice= rch_launch_slice= rch_launch_manager=user
     rch_policy_select_file || return 125
@@ -122,23 +88,12 @@ rch_scope_launch_process() {
     rch_valid_pgid "$1" || return 2
     if [ "$(uname -s)" = Darwin ]; then
         if ! rch_darwin_process "$1"; then
-            # libproc failure alone is unknown. A separate, signal-free kernel
-            # ESRCH can prove absence (including a setup child that exited
-            # before publishing). A live/reused PID, EPERM, timeout or failed
-            # helper supplies NO birth or signal authority. Do not conflate
-            # this one process with an empty workload group: the existing
-            # receipt-bound census remains mandatory after admission.
-            rch_launch_absence=$(rch_control_capture 1s python3 -I -S -c '
-import errno, os, sys
-try:
-    os.getpgid(int(sys.argv[1]))
-except OSError as error:
-    if error.errno == errno.ESRCH:
-        print("RCH_PROCESS_ABSENT_V1:" + sys.argv[1])
-        sys.exit(0)
-    raise
-sys.exit(1)
-' "$1") || return 2
+            # Only independent ESRCH proves this process absent after libproc
+            # failure. This never proves group absence or authorizes signals.
+            rch_observation_budget
+            rch_wkr_locate || return 2
+            rch_launch_absence=$(rch_control_capture "${rch_observation_seconds}s" \
+                "$RCH_WKR" scoped-launch absent "$1") || return 2
             [ "$rch_launch_absence" = "RCH_PROCESS_ABSENT_V1:$1" ] && return 1
             return 2
         fi
@@ -163,10 +118,11 @@ sys.exit(1)
 # does not expire early because its starting fractional second was discarded.
 rch_scope_launch_clock() {
     if [ "$(uname -s)" = Darwin ]; then
-        # Apple's CLOCK_MONOTONIC_RAW uses the continuous clock, including
-        # suspend; Python's monotonic() uses mach_absolute_time, which does not.
-        rch_launch_now=$(rch_control_capture 1s python3 -I -S -c \
-            'import time; print(time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW) // 10000000)') || return 1
+        # The native RAW clock retains Darwin's suspend-inclusive time domain.
+        rch_observation_budget
+        rch_wkr_locate || return 1
+        rch_launch_now=$(rch_control_capture "${rch_observation_seconds}s" \
+            "$RCH_WKR" control-clock ticks) || return 1
         rch_scope_uint "$rch_launch_now" && [ "${#rch_launch_now}" -le 15 ]
         return $?
     fi
@@ -183,23 +139,17 @@ rch_scope_launch_parent_alive() {
     rch_scope_launch_process "$__sl_parent" && [ "$rch_launch_birth" = "$__sl_parent_start" ]
 }
 
-# Best-effort marker delivery must not delay hard cleanup behind a full pipe.
-# The shared bounded helper supports Darwin without coreutils. Map fd 3 onto
-# stdout BEFORE it starts: its Python fallback does not inherit extra FDs.
+# Bound marker delivery. Preserve fd 3 in the owned diagnostic child.
 rch_scope_launch_deadline_marker() {
-    rch_group_timeout --signal=KILL 1s /bin/sh -c 'printf "\n%s\n" "$1"' rch-deadline "$1" \
+    rch_timing_budget 1
+    rch_group_timeout --signal=KILL "${rch_timing_scaled}s" /bin/sh -c 'printf "\n%s\n" "$1"' rch-deadline "$1" \
         >&3 2>/dev/null </dev/null
 }
 
-# A terminal refusal must not retain the supervisor's inherited source/activity
-# descriptors indefinitely because its diagnostic consumer stopped reading.
-# Only this literal printf writer is timed out, in the helper's private group,
-# never the workload group or the caller. It creates no descendants.
-# Suppress timeout's own diagnostics too; otherwise the failure path can block
-# on the same pipe again. Callers keep their original terminal status even if
-# delivery fails. No receipt, claim, or cleanup verdict is changed here.
+# Bound diagnostics without changing receipt, claim, status or cleanup verdict.
 rch_scope_launch_message() (
-    rch_group_timeout --signal=KILL 1s /bin/sh -c '
+    rch_timing_budget 1
+    rch_group_timeout --signal=KILL "${rch_timing_scaled}s" /bin/sh -c '
         case "$2" in
             line) printf "%s\n" "$1";;
             setup) printf "\n%s_IDENTITY_UNAVAILABLE\n" "$1";;
@@ -218,26 +168,16 @@ rch_scope_launch_binding_matches() {
     fi
 }
 
-# Used ONLY by the still-executing leader/watchdog inside its own group. Its
-# current membership pins that group even if the leader died. $$ in a watchdog
-# subshell names the leader, so obtain the actual caller PID from the verified
-# procfs view. This is not historical receipt authority or an orphan adopter;
-# the outside supervisor must still use birth-fenced cancellation and census.
+# In-session watchdog membership pins its own group even after leader death.
+# Historical receipts still need outside birth-fenced cancellation and census.
 rch_scope_launch_kill_self() {
     if [ "$rch_scope_bound" = 1 ]; then
         rch_scope_operation kill
     elif [ "$(uname -s)" = Darwin ]; then
-        # This helper inherits the executing watchdog's group. Its kernel
-        # membership pins that group even if the native identity helper fails.
-        # No historical PID or receipt grants this in-session-only authority.
+        # Kernel membership grants this in-session authority, never a receipt.
         rch_valid_pgid "$rch_pgid" || return 1
-        python3 -I -S -c '
-import os, signal, sys
-group = os.getpgrp()
-if group <= 1 or group != int(sys.argv[1]):
-    sys.exit(1)
-os.killpg(group, signal.SIGKILL)
-' "$rch_pgid"
+        rch_wkr_locate || return 1
+        "$RCH_WKR" scoped-launch kill-self "$rch_pgid"
     else
         rch_check_procfs_namespace && rch_read_process "$rch_self_pid" &&
             [ "$rch_observed_boot" = "$rch_boot" ] || return 1
@@ -251,7 +191,7 @@ rch_scope_launch_child() {
     __sl_record=$1; __sl_control=$2; __sl_marker=$3; __sl_build=$4
     __sl_parent=$5; __sl_parent_start=$6; __sl_limit=$7
     rch_launch_nice=$8; rch_launch_slice=$9; shift 9
-    rch_launch_manager=$1; shift
+    rch_launch_manager=$1; rch_observation_deadline=$2; shift 2
     [ -z "$rch_launch_nice" ] || rch_policy_valid_nice "$rch_launch_nice" || exit 125
     [ -z "$rch_launch_slice" ] || rch_policy_valid_slice "$rch_launch_slice" || exit 125
     case "$rch_launch_manager" in user|system) ;; *) exit 125;; esac
@@ -262,35 +202,45 @@ rch_scope_launch_child() {
         [ -n "$rch_policy_nice$rch_policy_slice" ] || return 0
         rch_policy_enforce
     }
+    rch_control_in_budget || exit 125
     rch_remote_record "$__sl_record" "$__sl_build" || exit 125
     rch_scope_launch_binding_matches || exit 125
     __sl_cancelled=0
     trap '__sl_cancelled=1' HUP INT TERM
-    while [ ! -f "$__sl_control/go" ]; do
-        if [ "$__sl_cancelled" = 1 ] || ! rch_scope_launch_parent_alive; then
+    __sl_gate_clock=-1
+    while :; do
+        if [ "$__sl_cancelled" = 1 ] || ! rch_scope_launch_parent_alive ||
+            ! rch_control_in_budget || [ "$rch_observation_now" -le "$__sl_gate_clock" ]; then
+            unset rch_observation_deadline rch_observation_last_clock
             rch_scope_launch_kill_self
             exit 255
         fi
+        [ ! -f "$__sl_control/go" ] || break
+        __sl_gate_clock=$rch_observation_now
         sleep 0.1 || exit 255
     done
+    unset rch_observation_deadline rch_observation_last_clock
     rch_scope_launch_clock || exit 255
     __sl_started=$rch_launch_now
-    # This watchdog lives in the group and survives a SIGKILL of the outside
-    # supervisor. It remains armed after the command reports its exit status,
-    # until the supervisor stops the group/scope. V2 additionally covers
-    # detached descendants; V1 makes no claim beyond its own process group.
+    # Watchdog survives supervisor loss and remains armed after payload exit
+    # until proven cleanup. Only V2 covers detached descendants.
     (
         trap '' HUP INT TERM
         while :; do
-            # The outside parent can still be alive after this group's leader
-            # crashes. Without the leader, fresh cancellation cannot acquire
-            # birth authority. This executing member still pins its own group
-            # and must stop it, even when no build deadline was requested.
-            if ! rch_scope_launch_parent_alive || ! rch_remote_leader_matches; then
+            # This member must stop its pinned group after leader loss, even
+            # with a live supervisor and no configured build deadline.
+            if ! rch_scope_launch_parent_alive; then
+                rch_scope_launch_message "RCH_SCOPED_COMPLETION_DETAIL:reason=watchdog-parent" >&3
+                rch_scope_launch_kill_self
+                exit 255
+            fi
+            if ! rch_remote_leader_matches; then
+                rch_scope_launch_message "RCH_SCOPED_COMPLETION_DETAIL:reason=watchdog-leader" >&3
                 rch_scope_launch_kill_self
                 exit 255
             fi
             if ! rch_scope_launch_clock; then
+                rch_scope_launch_message "RCH_SCOPED_COMPLETION_DETAIL:reason=watchdog-clock" >&3
                 rch_scope_launch_kill_self
                 exit 255
             fi
@@ -303,17 +253,15 @@ rch_scope_launch_child() {
             sleep 0.2 3>&- || exit 255
         done
     ) >/dev/null 2>&1 </dev/null &
-    # Start the watchdog first so it never inherits the borrowed input FD.
-    # Admission has already occurred: failure here is uncertain execution,
-    # never the pre-workload capability refusal that permits fallback.
+    # Watchdog must not inherit borrowed input. Post-admission failure is
+    # uncertain execution, never a pre-workload refusal permitting fallback.
     rch_scope_launch_save_input || { rch_scope_launch_kill_self; exit 255; }
     eval '"$@" 3>&- '"$__sl_input_redirect"' &'
     __sl_payload=$!
     rch_scope_launch_close_input
     wait "$__sl_payload"; __sl_status=$?
     [ "$__sl_cancelled" != 1 ] || __sl_status=143
-    # This is only a command-status report, NEVER a completion receipt. The
-    # parent still has to prove the whole process/cgroup tree has stopped.
+    # Payload status is NOT completion: the parent must prove tree cleanup.
     (umask 077; set -C; printf 'RCH_SCOPED_RESULT_V1:%s:%s:%s:%s\n' \
         "$__sl_build" "$rch_pgid" "$rch_start" "$__sl_status" > "$__sl_control/result.tmp") &&
         mv "$__sl_control/result.tmp" "$__sl_control/result" || exit 255
@@ -322,6 +270,7 @@ rch_scope_launch_child() {
 
 rch_scope_launch_read_result() {
     [ -f "$__sl_control/result" ] && [ ! -L "$__sl_control/result" ] || return 1
+    # Balance case-pattern parentheses for Darwin's bash 3.2 substitution parser.
     __sl_result_metadata=$(
         case "$(uname -s)" in
             (Darwin) stat -f '%u:%Lp:%l:%z' "$__sl_control/result";;
@@ -347,9 +296,7 @@ rch_scope_launch_read_owned_record() {
         [ "$rch_start" = "$__sl_child_start" ]
 }
 
-# Before the gate opens, only trusted setup helpers can be running. Stop that
-# exact child/group on admission failure; never use this PGID-only path once
-# payload execution has been admitted. A V2 record still requires scope cleanup.
+# Only before admission: stop the exact setup child. V2 also needs scope cleanup.
 rch_scope_launch_stop_setup() {
     rch_scope_launch_process "$__sl_child"
     case $? in 1) return 0;; 0) ;; *) return 1;; esac
@@ -361,40 +308,35 @@ rch_scope_launch_stop_setup() {
     fi
 }
 
-# Exec preserves the direct-child PID and all inherited authority/input FDs.
-# macOS has setsid(2), not a stock setsid(1). Never let a missing executable
-# silently turn a supervised group into an unowned legacy launch.
+# Preserve child PID and FDs. The native session launcher restores explicitly
+# closed stdio after runtime startup; inherited nonstandard FDs stay untouched.
 rch_scope_launch_exec() {
     case "$(uname -s)" in
         Linux) exec setsid "$@";;
-        Darwin) exec python3 -I -S -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@";;
+        Darwin)
+            rch_wkr_locate || return 125
+            __sl_closed_stdio=0
+            rch_scope_launch_fd_present 0 || __sl_closed_stdio=$((__sl_closed_stdio | 1))
+            rch_scope_launch_fd_present 1 || __sl_closed_stdio=$((__sl_closed_stdio | 2))
+            rch_scope_launch_fd_present 2 || __sl_closed_stdio=$((__sl_closed_stdio | 4))
+            exec "$RCH_WKR" setsid --closed-stdio "$__sl_closed_stdio" -- "$@";;
         *) return 125;;
     esac
 }
 
-# Exit 255 on unconfirmed cleanup: transfer orchestration already treats it as
-# unknown remote completion and retains recovery/source authority. Do not turn
-# cleanup uncertainty into an ordinary compiler failure or a setup fallback.
+# Exit 255 retains ownership on unknown completion; it never permits fallback.
 rch_scope_launch_supervise() {
     __sl_record=$1; __sl_limit=$2; __sl_marker=$3; __sl_build=$4; shift 4
     case "$__sl_record" in /*) ;; *) return 125;; esac
-    # The record names ONE admitted execution, not permission to launch it
-    # again. Keep the control directory as a one-shot claim, even if a lost
-    # caller never reached record publication or the record is later retired.
-    # mkdir is the atomic arbiter for simultaneous supervisors; a randomized
-    # control directory admitted both and let the second overwrite the record.
-    # Existing legacy records also refuse before any child or mutation starts.
-    # Outer durable execution/source grants remain required: an older writer
-    # that ignores this directory does not participate in its arbitration.
+    # Atomic one-shot claim: neither lost publication nor retired receipt allows
+    # a second execution. Outer durable execution/source grants remain required.
     if [ -e "$__sl_record" ] || [ -L "$__sl_record" ]; then
         rch_scope_launch_message RCH_SCOPED_LAUNCH_ALREADY_OWNED >&2
         return 255
     fi
     __sl_control="$__sl_record.supervisor.v1"
     (umask 077; mkdir -m 700 -- "$__sl_control") 2>/dev/null || {
-        # Only an existing claim means another launch owns this record. Any
-        # other failure (missing parent, EDQUOT, ENOSPC) claimed and started
-        # nothing: report the pre-workload refusal the caller may retry.
+        # Existing claims retain ownership; other mkdir errors started nothing.
         if [ -e "$__sl_control" ] || [ -L "$__sl_control" ]; then
             rch_scope_launch_message RCH_SCOPED_LAUNCH_ALREADY_OWNED >&2
             return 255
@@ -402,14 +344,12 @@ rch_scope_launch_supervise() {
         rch_scope_launch_message "$__sl_marker" setup >&2
         return 125
     }
-    # Recheck after acquisition for an older launcher which has no claim.
-    # Do not remove/adopt either its record or this invocation's new fence.
+    # Recheck legacy writers; never remove or adopt their record or this fence.
     if [ -e "$__sl_record" ] || [ -L "$__sl_record" ]; then
         rch_scope_launch_message RCH_SCOPED_LAUNCH_ALREADY_OWNED >&2
         return 255
     fi
-    # Claim before policy selection: a policy changed since an earlier run
-    # must not turn its duplicate into a pre-workload fallback permission.
+    # Claim first: changed policy must not grant fallback to a duplicate launch.
     rch_scope_launch_select || {
         rch_scope_launch_message "$__sl_marker" setup >&2
         return 125
@@ -419,16 +359,18 @@ rch_scope_launch_supervise() {
     [ "$#" -gt 0 ] && rch_check_procfs_namespace || return 125
     case "$(uname -s)" in
         Linux) command -v setsid >/dev/null 2>&1 || return 125;;
-        Darwin) command -v python3 >/dev/null 2>&1 || return 125;;
+        Darwin) rch_wkr_locate || return 125;;
         *) return 125;;
     esac
-    # No observer may share the new child's group or cgroup. Capture this
-    # supervisor's birth before launch for the child's lost-parent watchdog.
+    # Capture supervisor birth for the lost-parent watchdog before launch.
     rch_scope_launch_process "$$" && rch_scope_launch_clock || {
         rch_scope_launch_message "$__sl_marker" setup >&2
         return 125
     }
     __sl_parent_start=$rch_launch_birth
+    __sl_setup_started=$rch_launch_now
+    rch_timing_budget 6000
+    __sl_setup_deadline=$((__sl_setup_started + rch_timing_scaled))
     __sl_uid=$(id -u) || return 125
     __sl_cancelled=0
     trap '__sl_cancelled=1' HUP INT TERM
@@ -436,20 +378,15 @@ rch_scope_launch_supervise() {
         rch_scope_launch_message "$__sl_marker" setup >&2
         return 125
     }
-    # Arguments and the literal source expand as QUOTED argument values inside
-    # eval; only the fixed descriptor redirection is assembled as syntax.
+    # Only the fixed FD redirection becomes eval syntax; data stays quoted.
     eval 'rch_scope_launch_exec /bin/sh -c "$rch_launch_source
 rch_scope_launch_child \"\$@\"" rch-scoped-child \
         "$__sl_record" "$__sl_control" "$__sl_marker" "$__sl_build" \
         "$$" "$__sl_parent_start" "$__sl_limit" \
-        "$rch_launch_nice" "$rch_launch_slice" "$rch_launch_manager" "$@" '"$__sl_input_redirect"' &'
+        "$rch_launch_nice" "$rch_launch_slice" "$rch_launch_manager" "$__sl_setup_deadline" "$@" '"$__sl_input_redirect"' &'
     __sl_child=$!
-    # Bash can print asynchronous "Killed" notices at ANY command boundary,
-    # not just wait. Once the child has inherited the real streams, keep the
-    # observer's own stderr quiet for the entire remaining lifecycle. Its
-    # otherwise-unused stdout carries only bounded refusal messages back to
-    # the original stderr. No inherited authority FD or payload stream changes.
-    # A deliberately closed stderr stays closed in the already-launched child.
+    # Silence asynchronous shell notices after child stream inheritance. Route
+    # bounded diagnostics via stdout to original stderr; preserve closed stderr.
     if rch_scope_launch_fd_open 2; then
         rch_scope_launch_finish 1>&2 2>/dev/null
     else
@@ -457,15 +394,14 @@ rch_scope_launch_child \"\$@\"" rch-scoped-child \
     fi
 }
 
-# Same supervising shell and direct child: do not turn this into a subprocess,
-# which would break the child's parent-birth binding and cancellation traps.
-# stdout here is the original diagnostic stream, NOT the workload's stdout.
+# Must remain in the supervising shell for birth binding and cancellation traps.
+# stdout here is the original diagnostic stream, never payload stdout.
 rch_scope_launch_finish() {
     rch_scope_launch_close_input
     __sl_child_start=; __sl_admitted=0; __sl_admission_record=; __sl_reason=setup
     __sl_census_pending=0
-    rch_scope_launch_clock || return 255
-    __sl_setup_started=$rch_launch_now
+    __sl_admission_observations=0
+    __sl_last_clock=$((__sl_setup_started - 1))
     while :; do
         rch_scope_launch_process "$__sl_child"
         __sl_live=$?
@@ -479,11 +415,13 @@ rch_scope_launch_finish() {
         fi
         if [ "$__sl_cancelled" = 1 ]; then __sl_reason=cancelled; break; fi
         rch_scope_launch_clock || { __sl_reason=unknown; break; }
+        [ "$rch_launch_now" -gt "$__sl_last_clock" ] || { __sl_reason=unknown; break; }
+        __sl_last_clock=$rch_launch_now
         if [ "$__sl_admitted" = 0 ]; then
             # Record publication and a conclusive group census share the
             # original setup deadline. A late affirmative observation cannot
             # turn an expired attempt into a new payload grant.
-            if [ "$((rch_launch_now - __sl_setup_started))" -ge 6000 ]; then
+            if [ "$rch_launch_now" -ge "$__sl_setup_deadline" ]; then
                 if [ "$__sl_census_pending" = 1 ] ||
                     [ -e "$__sl_record" ] || [ -L "$__sl_record" ]; then
                     __sl_reason=unknown
@@ -496,9 +434,19 @@ rch_scope_launch_finish() {
                 if ! rch_scope_launch_read_owned_record; then
                     __sl_reason=unknown; break
                 fi
+                rch_remote_leader_matches || { __sl_reason=unknown; break; }
+                __sl_admission_observations=$((__sl_admission_observations + 1))
+                rch_observation_deadline=$__sl_setup_deadline
+                rch_observation_last_clock=$rch_launch_now
+                rch_cgroup_state=
                 rch_group_state
-                case $? in
-                    1) ;;
+                __sl_scope_state=$?
+                unset rch_observation_deadline rch_observation_last_clock
+                case "$__sl_scope_state" in
+                    1)
+                        if [ "$rch_scope_bound" = 1 ] && [ "$rch_cgroup_state" != 1 ]; then
+                            __sl_reason=unknown; break
+                        fi;;
                     2)
                         # Short-lived setup helpers can make an otherwise live
                         # group census temporarily unavailable. The private go
@@ -511,16 +459,16 @@ rch_scope_launch_finish() {
                     *) __sl_reason=unknown; break;;
                 esac
                 rch_scope_launch_clock || { __sl_reason=unknown; break; }
+                [ "$rch_launch_now" -ge "$__sl_last_clock" ] || { __sl_reason=unknown; break; }
+                __sl_last_clock=$rch_launch_now
                 if [ "$__sl_cancelled" = 1 ]; then __sl_reason=cancelled; break; fi
-                if [ "$((rch_launch_now - __sl_setup_started))" -ge 6000 ]; then
+                if [ "$rch_launch_now" -ge "$__sl_setup_deadline" ]; then
                     __sl_reason=unknown; break
                 fi
+                rch_remote_leader_matches || { __sl_reason=unknown; break; }
                 __sl_started=$rch_launch_now
-                # Mark admitted before publication: an uncertain gate write
-                # cannot authorize the pre-payload group-only cleanup path.
-                # Keep the complete admitted binding in memory. Receipt loss or
-                # replacement must neither redirect cleanup nor erase our duty
-                # to stop this already-authorized workload.
+                # Mark admitted BEFORE gate write. Retain its binding in memory:
+                # receipt loss/replacement cannot redirect or waive cleanup.
                 __sl_admission_record=$rch_record
                 __sl_admitted=1
                 (umask 077; set -C; printf '%s\n' go > "$__sl_control/go") || {
@@ -539,36 +487,41 @@ rch_scope_launch_finish() {
         sleep 0.1 || { __sl_reason=unknown; break; }
     done
     __sl_cleanup=0
+    __sl_cleanup_status=0; __sl_record_status=0
     if [ "$__sl_admitted" = 1 ]; then
-        # Nothing after admission reloads the identity fields. The cancellation
-        # primitive revalidates their live process/scope authority before every
-        # signal and still requires the full post-kill emptiness proof.
-        rch_remote_cancel_loaded kill || __sl_cleanup=1
-        # A damaged durable record still forbids reporting confirmed completion.
-        # Read it ONLY in a subshell, after attempting owned cleanup: otherwise
-        # even a failed parse can replace the binding used for cancellation.
+        # Revalidate signal authority and prove emptiness using admitted identity.
+        rch_remote_cancel_loaded kill || {
+            __sl_cleanup_status=$?; __sl_cleanup=1;
+        }
+        # Check record AFTER cleanup in a subshell; parsing cannot replace our
+        # admitted identity. Record damage still forbids confirmed completion.
         (rch_scope_launch_read_owned_record &&
-            [ "$rch_record" = "$__sl_admission_record" ]) || __sl_cleanup=1
+            [ "$rch_record" = "$__sl_admission_record" ]) || {
+                __sl_record_status=$?; __sl_cleanup=1;
+            }
     else
-        rch_scope_launch_stop_setup || __sl_cleanup=1
-        # Wait before inspecting the receipt: publication cannot race recovery
-        # once this setup child has stopped. No payload passed the private gate.
+        rch_scope_launch_stop_setup || {
+            __sl_cleanup_status=$?; __sl_cleanup=1;
+        }
+        # Reap before reading: setup publication cannot then race recovery.
         if [ "$__sl_cleanup" = 0 ]; then wait "$__sl_child"; __sl_wait=$?; fi
         if [ -e "$__sl_record" ] || [ -L "$__sl_record" ]; then
             if rch_scope_launch_read_owned_record; then
-                rch_remote_cancel_loaded kill || __sl_cleanup=1
+                rch_remote_cancel_loaded kill || {
+                    __sl_cleanup_status=$?; __sl_cleanup=1;
+                }
             else
-                __sl_cleanup=1
+                __sl_record_status=$?; __sl_cleanup=1
             fi
         fi
     fi
     if [ "$__sl_cleanup" != 0 ]; then
-        rch_scope_launch_message RCH_SCOPED_COMPLETION_UNCONFIRMED
+        rch_scope_launch_message "RCH_SCOPED_COMPLETION_UNCONFIRMED
+RCH_SCOPED_COMPLETION_DETAIL:reason=$__sl_reason,admitted=$__sl_admitted,cleanup=$__sl_cleanup_status,record=$__sl_record_status"
         return 255
     fi
     if [ "$__sl_admitted" = 1 ]; then wait "$__sl_child"; __sl_wait=$?; fi
-    # Deadline evidence wins a raced compiler report, exactly as the existing
-    # stream marker does. Retain the marker/status/control files for recovery.
+    # Deadline wins raced payload status. Retain evidence for recovery.
     if [ "$__sl_reason" = deadline ] || [ -f "$__sl_control/deadline" ]; then
         rch_scope_launch_deadline_marker "$__sl_marker"
         return 137
@@ -576,10 +529,45 @@ rch_scope_launch_finish() {
     [ "$__sl_cancelled" = 0 ] || return 143
     case "$__sl_reason" in
         result) return "$__sl_status";;
-        unknown) rch_scope_launch_message RCH_SCOPED_COMPLETION_UNCONFIRMED; return 255;;
+        unknown)
+            # Cleanup proved the admitted writer gone and its record intact.
+            # A failed loop observation must not discard its valid result.
+            if [ "$__sl_admitted" = 1 ] && rch_scope_launch_read_result; then
+                return "$__sl_status"
+            fi
+            rch_scope_launch_message "RCH_SCOPED_COMPLETION_UNCONFIRMED
+RCH_SCOPED_COMPLETION_DETAIL:reason=unknown,admitted=$__sl_admitted,cleanup=0,record=0"
+            return 255;;
         exited)
-            if [ "$__sl_admitted" = 1 ]; then return "$__sl_wait"; fi;;
+            if [ "$__sl_admitted" = 1 ]; then
+                # The leader can exit after atomically publishing its result.
+                # Cleanup and record validation above still gate completion.
+                if rch_scope_launch_read_result; then return "$__sl_status"; fi
+                return "$__sl_wait"
+            fi;;
     esac
     rch_scope_launch_message "$__sl_marker" setup
     return 125
 }
+
+# Recovery probes actual policy/admission/execution/completion. Uncertainty
+# retains evidence and emits no healthy sentinel. Caller cap:120s including SSH.
+rch_process_health_probe() (
+    rch_health_base=${TMPDIR:-/tmp}
+    case "$rch_health_base" in /*) ;; *) exit 1;; esac
+    rch_health_dir=$(umask 077; mktemp -d "$rch_health_base/rch-process-health.XXXXXXXXXX") || exit 1
+    /bin/sh -c '
+rch_launch_source=$1; shift
+command eval "$rch_launch_source" || exit 125
+exec 3>&2
+rch_scope_launch_supervise "$@"
+' rch-process-health "$rch_launch_source" \
+        "$rch_health_dir/receipt" 5 RCH_PROCESS_HEALTH_DEADLINE 0 /bin/sh -c ':' || exit 1
+    # Only a proven completed attempt can discard its private probe evidence.
+    # There are no user paths or recursive deletions in this cleanup.
+    rm -f -- "$rch_health_dir/receipt" \
+        "$rch_health_dir/receipt.supervisor.v1/go" \
+        "$rch_health_dir/receipt.supervisor.v1/result" || exit 1
+    rmdir -- "$rch_health_dir/receipt.supervisor.v1" "$rch_health_dir" || exit 1
+    printf '%s\n' RCH_PROCESS_HEALTH_V1
+)

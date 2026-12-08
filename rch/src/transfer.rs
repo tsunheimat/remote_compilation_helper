@@ -4,19 +4,142 @@
 //! commands, and retrieving build artifacts.
 
 #[cfg(test)]
+#[path = "transfer/job_results_tests.rs"]
+mod job_results_tests;
+#[cfg(test)]
 #[path = "transfer/node_prepare_tests.rs"]
 mod node_prepare_tests;
+mod prepared_dependencies;
 mod retrieval_space;
 #[cfg(all(test, unix))]
 mod retrieval_space_tests;
 pub(crate) mod source_content_barrier;
+
+/// Upload a finite program before acquiring its source-activity lock. An SSH
+/// channel stalled halfway through `sh -s` must not hold that lock before any
+/// workload or recoverable process identity exists. The outer compound also
+/// refuses EOF before the whole heredoc and closing brace arrive: a bare
+/// unterminated heredoc can otherwise execute on some POSIX shells.
+///
+/// The existing prefix checks ownership after acquiring the lock, so a late
+/// completed upload still observes a cancellation or retirement. Keep the
+/// script on stdin, including large programs and workers using cmd.exe as the
+/// SSH login shell. This is not a framing protocol for streamed archive data.
+pub(crate) fn source_activity_finite_script(prefix: &str, script: &str) -> String {
+    source_activity_finite_script_with_delimiter(
+        prefix,
+        script,
+        format!("RCH_SOURCE_ACTIVITY_{}", uuid::Uuid::new_v4().simple()),
+    )
+}
+
+fn source_activity_finite_script_with_delimiter(
+    prefix: &str,
+    script: &str,
+    mut delimiter: String,
+) -> String {
+    while script.lines().any(|line| line == delimiter) {
+        delimiter.push('_');
+    }
+    format!(
+        r#"{{
+exec {prefix} sh -s <<'{delimiter}'
+{script}
+{delimiter}
+}}
+"#
+    )
+}
+
+/// Bound an already-finite source RPC on the worker as well as its client.
+/// A local SSH timeout cannot drain activity while the remote connection is
+/// half-open or its output is blocked. The supervisor owns only this RPC's
+/// process group; its exit never releases durable source ownership. Compiler
+/// execution uses the separate upload-only frame above and its own supervisor.
+pub(crate) fn source_activity_bounded_script(
+    prefix: &str,
+    script: &str,
+    timeout: Duration,
+) -> String {
+    let program = source_activity_finite_script(prefix, script);
+    let mut delimiter = format!("RCH_SOURCE_RPC_{}", uuid::Uuid::new_v4().simple());
+    while program.lines().any(|line| line == delimiter) {
+        delimiter.push('_');
+    }
+    // Both complete programs remain stdin data, including large closures.
+    // Parsing the outer compound precedes the supervisor and all activity.
+    // fd 3 contains the finite program; no heartbeat/release stream is needed.
+    // Keep the upload shell alive: some shells fork a large-heredoc writer.
+    // Its ordinary exit must notify that shell, not the supervisor's observer.
+    // Explicit status propagation prevents a tail-exec optimization here.
+    format!(
+        r#"{{
+sh -c {supervisor} rch-source-activity --rch-finite-rpc {timeout_ms} 3<<'{delimiter}'
+{program}
+{delimiter}
+rch_rpc_status=$?
+exit "$rch_rpc_status"
+}}
+"#,
+        supervisor = escape(Cow::Owned(source_lock_holder_script())),
+        timeout_ms = timeout.as_millis(),
+    )
+}
+
+/// Each holder runs in a fresh shell, so its worker locator must travel in
+/// that same program instead of relying on functions from a parent shell.
+pub(crate) fn source_lock_holder_script() -> String {
+    let script = format!(
+        "{}\n{}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        include_str!("hook/source_lock_holder.sh"),
+    );
+    #[cfg(test)]
+    {
+        // Command-text tests do not require a worker build. Executed fixtures
+        // still select the sibling build and preserve an explicit override.
+        format!(
+            "if [ \"${{RCH_WKR_BIN+x}}\" != x ]; then RCH_WKR_BIN={}; fi; export RCH_WKR_BIN;\n{script}",
+            escape(Cow::Owned(
+                native_control_worker_path_for_test()
+                    .to_string_lossy()
+                    .into_owned(),
+            )),
+        )
+    }
+    #[cfg(not(test))]
+    {
+        script
+    }
+}
+
+/// Pass a trusted shell program without making it an exec argument or stdin.
+/// Each reader closes its descriptor before evaluating the program, so nested
+/// wrappers can reuse it and the eventual workload keeps its original stdin.
+fn shell_command_with_literal_script(invocation: &str, script: &str) -> String {
+    let reader = escape(Cow::Borrowed(
+        r#"__rch_script=$(cat <&4 && printf .) || exit 125; exec 4<&-; eval "unset __rch_script;${__rch_script%.}""#,
+    ));
+    command_with_literal_script_descriptor(&format!("{invocation} {reader}"), script)
+}
+
+/// Supply the finite script to a reader that explicitly owns descriptor 4.
+/// The native disk supervisor negotiates this handoff before retaining it.
+fn command_with_literal_script_descriptor(invocation: &str, script: &str) -> String {
+    let mut delimiter = format!("RCH_EXECUTION_{}", uuid::Uuid::new_v4().simple());
+    while script.lines().any(|line| line == delimiter) {
+        delimiter.push('_');
+    }
+    // The sentinel preserves trailing newlines. Unset before any child also
+    // handles login profiles that enable automatic variable export.
+    format!("{{ {invocation} 4<<'{delimiter}'\n{script}\n{delimiter}\n}}")
+}
 
 fn artifact_header_probe_script(
     remote: &str,
     cargo_target_root: Option<&str>,
     paths: &[String],
 ) -> anyhow::Result<String> {
-    use std::fmt::Write as _;
     const MAX_HEADER_CANDIDATES: usize = 16_384;
     const MAX_HEADER_PATH_BYTES: usize = 4_096;
     anyhow::ensure!(
@@ -35,135 +158,24 @@ fn artifact_header_probe_script(
         }),
         "artifact platform preflight selected an unsafe path"
     );
-    let bytes = serde_json::to_vec(&(remote, cargo_target_root, paths))?;
-    let mut payload = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(payload, "{byte:02x}")?;
-    }
+    let payload = serde_json::to_string(&(remote, cargo_target_root, paths))?;
     Ok(format!(
-        r#"python3 -I - <<'RCH_ARTIFACT_HEADERS'
-import json, os, stat
-root_name, target_name, paths = json.loads(bytes.fromhex('{payload}'))
-
-def require(condition, detail):
-    if not condition:
-        raise RuntimeError(detail)
-
-def same_inode(left, right):
-    return left.st_dev == right.st_dev and left.st_ino == right.st_ino
-
-def generation(info):
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
-            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-def open_root(path):
-    resolved = os.path.realpath(path)
-    descriptor = os.open(
-        resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-    )
-    try:
-        require(same_inode(os.fstat(descriptor), os.stat(path)),
-                'artifact probe root changed while opening')
-        return descriptor
-    except BaseException:
-        os.close(descriptor)
-        raise
-
-root = open_root(root_name)
-target = None
-result = []
-try:
-    for path in paths:
-        parts = path.split('/')
-        require(parts and all(part not in ('', '.', '..') for part in parts),
-                'artifact path is not a literal relative path')
-        opened = [os.dup(root)]
-        directory = opened[0]
-        chain = []
-        file_descriptor = None
-        target_alias = False
-        try:
-            if parts[0] == 'target' and len(parts) > 1:
-                selected = os.stat('target', dir_fd=root, follow_symlinks=False)
-                if stat.S_ISLNK(selected.st_mode):
-                    require(target_name is not None, 'target alias has no authorized root')
-                    if target is None:
-                        target = open_root(target_name)
-                    require(same_inode(
-                        os.stat('target', dir_fd=root, follow_symlinks=True),
-                        os.fstat(target)
-                    ), 'target alias has a different authorized root')
-                    directory = os.dup(target)
-                    opened.append(directory)
-                    parts = parts[1:]
-                    target_alias = True
-
-            for part in parts[:-1]:
-                next_directory = os.open(
-                    part,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
-                    dir_fd=directory,
-                )
-                opened.append(next_directory)
-                chain.append((directory, part, next_directory))
-                directory = next_directory
-
-            file_descriptor = os.open(
-                parts[-1],
-                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
-                | os.O_NONBLOCK | os.O_NOCTTY,
-                dir_fd=directory,
-            )
-            before = os.fstat(file_descriptor)
-            require(stat.S_ISREG(before.st_mode), 'artifact header is not a regular file')
-            wanted = min(64, before.st_size)
-            prefix = bytearray()
-            while len(prefix) < wanted:
-                chunk = os.read(file_descriptor, wanted - len(prefix))
-                require(chunk, 'artifact header was truncated while reading')
-                prefix.extend(chunk)
-
-            after = os.fstat(file_descriptor)
-            named = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
-            require(
-                generation(before) == generation(after) == generation(named),
-                'artifact changed while reading its header',
-            )
-            for parent, name, child in reversed(chain):
-                require(
-                    same_inode(
-                        os.stat(name, dir_fd=parent, follow_symlinks=False),
-                        os.fstat(child),
-                    ),
-                    'artifact directory changed while reading its header',
-                )
-            if target_alias:
-                require(
-                    same_inode(
-                        os.stat('target', dir_fd=root, follow_symlinks=True),
-                        os.fstat(target),
-                    ),
-                    'target alias changed while reading its header',
-                )
-            result.append([path, list(prefix)])
-        finally:
-            if file_descriptor is not None:
-                os.close(file_descriptor)
-            for descriptor in reversed(opened):
-                os.close(descriptor)
-
-    require(same_inode(os.fstat(root), os.stat(root_name)),
-            'artifact probe root changed before response')
-    if target is not None:
-        require(same_inode(os.fstat(target), os.stat(target_name)),
-                'authorized target root changed before response')
-    print(json.dumps(result, separators=(',', ':')))
-finally:
-    if target is not None:
-        os.close(target)
-    os.close(root)
+        r#"(
+{locate}
+if ! rch_wkr_locate; then
+    printf '%s\n' 'RCH_ARTIFACT_HEADERS_UNAVAILABLE rch-wkr is not installed on this worker' >&2
+    exit 73
+fi
+if ! rch_header_version=$("$RCH_WKR" artifact-headers probe) \
+    || [ "$rch_header_version" != 'rch-wkr artifact-headers v1' ]; then
+    printf '%s\n' 'RCH_ARTIFACT_HEADERS_UNAVAILABLE deploy the matching rch-wkr with artifact-headers support' >&2
+    exit 73
+fi
+exec "$RCH_WKR" artifact-headers inspect <<'RCH_ARTIFACT_HEADERS'
+{payload}
 RCH_ARTIFACT_HEADERS
-"#
+)"#,
+        locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
     ))
 }
 
@@ -203,14 +215,14 @@ use rch_common::ssh_utils::{
 };
 use rch_common::{
     ColorMode, CommandResult, CompilationKind, PathTopologyPolicy, RemoteBuildJobs, RetryConfig,
-    ToolchainInfo, TransferConfig, WorkerConfig, normalize_project_path_with_policy,
+    ToolchainInfo, TransferConfig, WorkerConfig, WorkerId, normalize_project_path_with_policy,
     wrap_command_with_color, wrap_command_with_toolchain,
 };
 #[cfg(unix)]
 use rch_common::{SshClient, SshOptions};
 use shell_escape::escape;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -259,7 +271,7 @@ impl WorkerPlatform {
 /// POSIX `sh` (`mkdir`/`cd`) and `cargo.exe` (`CARGO_TARGET_DIR`) both accept
 /// this form, and it sidesteps rsync's `C:`-as-host parsing (Windows uses the
 /// tar transport instead). Empirically validated on a real Surface build host.
-pub(crate) const WINDOWS_DEFAULT_REMOTE_BASE: &str = "C:/rch";
+pub(crate) use rch_common::gc_roots::WINDOWS_REMOTE_BASE as WINDOWS_DEFAULT_REMOTE_BASE;
 
 /// Whether `path` is a Windows drive-letter absolute path like `C:/rch` or
 /// `C:\rch`. Windows workers use these as remote build roots, so a remote-path
@@ -276,13 +288,100 @@ fn is_windows_drive_abs_path(path: &str) -> bool {
 
 pub(crate) use crate::process_output::read_bounded_output_stream;
 
+/// Capture a read-only completion probe while owning its local transport group.
+/// A streaming-channel close can drop this future during a receipt read; the
+/// direct SSH child and same-group proxy descendants must stop together. Drain
+/// output before reaping so the owned leader pins the group identity on drop.
+async fn completion_probe_output(
+    mut command: tokio::process::Command,
+    deadline: TokioInstant,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(not(unix))]
+    {
+        // Unix transports additionally own proxy descendants as a group. Keep
+        // the same finite output/deadline contract on other controller hosts.
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        receipt_probe_before(deadline, async {
+            let mut child = command.spawn()?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| std::io::Error::other("completion probe stdout missing"))?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| std::io::Error::other("completion probe stderr missing"))?;
+            let (stdout, stderr) = tokio::try_join!(
+                read_bounded_output_stream(stdout, 8192),
+                read_bounded_output_stream(stderr, 64 * 1024),
+            )?;
+            let status = child.wait().await?;
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        })
+        .await
+    }
+    #[cfg(unix)]
+    {
+        rch_common::ssh::capture_control_output(&mut command, None, 8192, 64 * 1024, deadline).await
+    }
+}
+
+/// One receipt deadline includes command setup, transport and confirmation.
+/// A ready future at the timer boundary is still expired evidence.
+async fn receipt_probe_before<T>(
+    deadline: TokioInstant,
+    probe: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    let deadline = deadline.min(TokioInstant::now() + rch_common::timing::MAX_CONTROL_TIMEOUT);
+    let expired = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "completion receipt probe timed out",
+        )
+    };
+    if TokioInstant::now() >= deadline {
+        return Err(expired());
+    }
+    let output = tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => return Err(expired()),
+        output = probe => output?,
+    };
+    if TokioInstant::now() >= deadline {
+        return Err(expired());
+    }
+    Ok(output)
+}
+
 async fn run_source_content_rsync_capture(
     mut cmd: Command,
     operation: &str,
     operation_timeout: std::time::Duration,
+    program: Option<&[u8]>,
 ) -> Result<std::process::Output> {
+    if program.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn().with_context(|| format!("spawn {operation}"))?;
+    let stdin = if program.is_some() {
+        Some(
+            child
+                .stdin
+                .take()
+                .context("source RPC stdin was not piped")?,
+        )
+    } else {
+        None
+    };
     let stdout = child
         .stdout
         .take()
@@ -292,8 +391,16 @@ async fn run_source_content_rsync_capture(
         .take()
         .context("source-content rsync stderr was not piped")?;
 
+    let upload = async move {
+        if let (Some(program), Some(mut stdin)) = (program, stdin) {
+            stdin.write_all(program).await?;
+            stdin.shutdown().await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
     let collect = async {
-        let (stdout, stderr) = tokio::try_join!(
+        let ((), stdout, stderr) = tokio::try_join!(
+            upload,
             read_bounded_output_stream(stdout, MAX_SOURCE_CONTENT_RSYNC_OUTPUT_BYTES),
             read_bounded_output_stream(stderr, MAX_SOURCE_CONTENT_RSYNC_OUTPUT_BYTES),
         )?;
@@ -378,15 +485,37 @@ impl WindowsArtifactFilter {
 /// the Windows tar route and for staged-output validation, and it matches the
 /// order the rsync builders emit: priority includes win, then an include
 /// selects a file unless an exclude drops it.
-struct ArtifactFilters {
+pub(crate) struct ArtifactFilters {
     priority: Vec<WindowsArtifactFilter>,
     includes: Vec<WindowsArtifactFilter>,
     excludes: Vec<WindowsArtifactFilter>,
 }
 
 impl ArtifactFilters {
-    fn selects(&self, path: &str) -> bool {
-        if is_internal_source_archive(Path::new(path)) {
+    /// The command's original output policy without mutable local ignore
+    /// files. Cargo receipt qualification uses this before applying opt-in
+    /// exclusions; transfer and staged validation use the same matcher.
+    pub(crate) fn from_patterns(artifact_patterns: &[String]) -> Result<Self> {
+        let (excludes, includes) = partition_artifact_filters(artifact_patterns);
+        Ok(Self {
+            priority: artifact_patterns
+                .iter()
+                .filter_map(|pattern| artifact_pattern_priority(pattern))
+                .map(|pattern| WindowsArtifactFilter::new(pattern, true))
+                .collect::<Result<Vec<_>>>()?,
+            includes: includes
+                .iter()
+                .map(|pattern| WindowsArtifactFilter::new(pattern, true))
+                .collect::<Result<Vec<_>>>()?,
+            excludes: excludes
+                .iter()
+                .map(|pattern| WindowsArtifactFilter::new(pattern, false))
+                .collect::<Result<Vec<_>>>()?,
+        })
+    }
+
+    pub(crate) fn selects(&self, path: &str) -> bool {
+        if is_internal_transfer_data(Path::new(path)) {
             return false;
         }
         self.priority
@@ -401,8 +530,21 @@ impl ArtifactFilters {
 }
 
 pub(crate) fn is_internal_source_archive(path: &Path) -> bool {
-    path.components()
-        .any(|part| part.as_os_str() == ".rch-clean-overlay-base.tar")
+    path.components().any(|part| {
+        part.as_os_str() == ".rch-clean-overlay-base.tar"
+            || part.as_os_str() == ".rch-git-archive-cache-v1"
+    })
+}
+
+/// Runtime-owned transport and retained-result data never becomes a build
+/// output, including through priority includes or an older recovery recipe.
+pub(crate) fn is_internal_transfer_data(path: &Path) -> bool {
+    is_internal_source_archive(path)
+        || path.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(rch_common::job_results::is_retention_basename)
+        })
 }
 
 fn windows_artifact_relative_path(path: &str) -> Result<&str> {
@@ -739,6 +881,10 @@ const PROJECT_HASH_KEY_FILES: &[&str] = &[
     "bunfig.toml",
 ];
 const REMOTE_RUNTIME_EXCLUDE_PATTERNS: &[&str] = &[
+    // A nested job retains old outputs beside its source root. A later upload
+    // rooted higher in the same checkout must neither upload those private
+    // bytes nor prune the worker's retained sibling with rsync --delete.
+    rch_common::job_results::RETENTION_EXCLUDE_PATTERN,
     ".rch-target/",
     ".rch-target-*/",
     ".rch-tmp/",
@@ -751,6 +897,7 @@ const REMOTE_RUNTIME_EXCLUDE_PATTERNS: &[&str] = &[
     ".rch_dep_fingerprint.json",
     ".rch_dep_fingerprint.json.tmp",
     ".rch_prepare_logs/",
+    ".rch_last_used",
 ];
 // Host-local language environments are neither source nor portable build
 // inputs.  They commonly contain absolute symlinks (for example
@@ -800,8 +947,9 @@ fn pooled_target_prune_max_age_mins(idle_hours: u32) -> Option<u64> {
 /// `.rch-target-*-pool-*` stores cannot grow without bound or feed stale
 /// manifests into later builds (bd-wfumv). All sweeps are age-bounded
 /// `-maxdepth 1` finds; age alone is not proof that a job has stopped using a
-/// directory. Durable source-granted uploads omit this prefix entirely via
-/// `source_sync_prune_prefix`, as they also omit sibling-target pruning.
+/// directory. Durable source-granted uploads omit this prefix via
+/// `source_sync_prune_prefix`, as they also omit sibling-target pruning; they
+/// get only [`worker_tmp_guarded_prune_prefix`] for their `.rch-tmp/`.
 /// Transfers without durable source grants retain these configured sweeps.
 /// Failures are swallowed — pruning is opportunistic and must never fail a transfer.
 fn worker_cache_prune_rsync_path_prefix(
@@ -812,32 +960,76 @@ fn worker_cache_prune_rsync_path_prefix(
     let tmp_mins = WORKER_TMP_PRUNE_MAX_AGE_MINS;
     let durable_mins = WORKER_DURABLE_CACHE_PRUNE_MAX_AGE_MINS;
     let mut prefix = format!(
-        "find {p}/.rch-tmp -mindepth 1 -maxdepth 1 ! -name 'rch-cargo-cache-*' -mmin +{tmp_mins} -exec rm -rf -- '{{}}' + 2>/dev/null; \
-         find {p}/.rch-tmp -mindepth 1 -maxdepth 1 -name 'rch-cargo-cache-*' -mmin +{durable_mins} -exec rm -rf -- '{{}}' + 2>/dev/null; ",
-        p = escaped_remote_path
+        "find {p}/.rch-tmp -mindepth 1 -maxdepth 1 ! -name 'rch-cargo-cache-*' -mmin +{tmp_mins} -exec rm -rf -- '{{}}' + 2>/dev/null || :; \
+         {locate} if rch_wkr_locate; then \
+         find {p}/.rch-tmp -mindepth 1 -maxdepth 1 -type d -name 'rch-cargo-cache-*' -mmin +{durable_mins} -exec \"$RCH_WKR\" collect-idle-caches {durable_mins} '{{}}' + >/dev/null 2>&1 || :; ",
+        p = escaped_remote_path,
+        locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
     );
     if let Some(pooled_mins) = pooled_target_prune_max_age_mins(pooled_target_idle_hours) {
-        prefix.push_str(&format!(
-            "find {p} -mindepth 1 -maxdepth 1 -type d -name '.rch-target-*-pool-*' -mmin +{pooled_mins} -exec rm -rf -- '{{}}' + 2>/dev/null; ",
-            p = escaped_remote_path
-        ));
-        // Issue #60: a clean-overlay run relocates its pooled target store to a
-        // stable parent OUTSIDE the (nonce-unique, teardown-reaped) remote
-        // root. Sweep that parent on the same configured retention so
-        // relocated pools age out exactly like in-root ones.
-        if let Some(pool_parent) = escaped_stable_pool_parent
-            && pool_parent != escaped_remote_path
+        for parent in std::iter::once(escaped_remote_path)
+            .chain(escaped_stable_pool_parent.filter(|parent| *parent != escaped_remote_path))
         {
             prefix.push_str(&format!(
-                "find {pool_parent} -mindepth 1 -maxdepth 1 -type d -name '.rch-target-*-pool-*' -mmin +{pooled_mins} -exec rm -rf -- '{{}}' + 2>/dev/null; ",
+                "find {parent} -mindepth 1 -maxdepth 1 -type d -name '.rch-target-*-pool-*' -mmin +{pooled_mins} -exec \"$RCH_WKR\" collect-idle-caches {pooled_mins} '{{}}' + >/dev/null 2>&1 || :; ",
             ));
         }
     }
+    prefix.push_str("fi; ");
     prefix
 }
 
+/// A shallow candidate list for per-job cleanup. Reuse the native collector
+/// so a quiet process, an active recovery claim or a failed scan keeps a target.
+fn sibling_target_prune_command(project_dir: &str, current: &str, idle_minutes: u64) -> String {
+    format!(
+        "{locate} rch_wkr_locate || exit 0; cd -P \"{project_dir}\" || exit 0; \
+         find \"$PWD\" -mindepth 1 -maxdepth 1 -type d \\( -name '.rch-target-*-job-*' -o -name '.rch-target-*-pid-*' \\) \
+         ! -name '.rch-target-*-pool-*' ! -name \"{current}\" -mmin +{idle_minutes} \
+         -exec \"$RCH_WKR\" collect-idle-caches --per-job {idle_minutes} '{{}}' +",
+        locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+    )
+}
+
+/// Minimum minutes between two guarded TMPDIR sweeps of one durable mirror.
+const WORKER_TMP_GUARDED_PRUNE_INTERVAL_MINS: u64 = 60;
+
+/// TMPDIR-only sweep for uploads that carry a durable source grant.
+///
+/// Those uploads skip [`worker_cache_prune_rsync_path_prefix`], because a
+/// source grant does not authorize age-based reclamation of retained data
+/// (pooled targets, durable Cargo caches, sources). Their `.rch-tmp/` is
+/// still per-job TMPDIR scratch, though, and with no sweep at all the test
+/// temp dirs that suites leak piled up in every long-lived mirror: ~158 GB
+/// across 14 workers between 2026-10-11 and 2026-10-19 (music_theory_data_tool
+/// alone 8-19 GB per worker). The operator approved restoring the 24 h
+/// TMPDIR floor for these mirrors, with stronger guards than the ungranted
+/// sweep because the mirror outlives every job:
+///
+/// - only top-level `.rch-tmp/` entries idle 24 h, never `rch-cargo-cache-*`;
+/// - nothing anywhere inside the entry modified within 24 h;
+/// - no `.sbh-protect` marker inside the entry;
+/// - no process (as visible to this user) with a cwd or open fd inside it;
+/// - at most once per [`WORKER_TMP_GUARDED_PRUNE_INTERVAL_MINS`] per mirror,
+///   via a `.rch-prune-stamp` file, so the /proc scan stays off the hot path.
+///
+/// Without /proc (non-Linux workers) the open-file guard sees nothing, so the
+/// age, inner-mtime and marker guards remain. Failures are swallowed — the
+/// sweep must never fail a transfer.
+fn worker_tmp_guarded_prune_prefix(escaped_remote_path: &str) -> String {
+    const TEMPLATE: &str = r#"__rt=@ROOT@/.rch-tmp; if [ -d "$__rt" ] && [ -z "$(find "$__rt/.rch-prune-stamp" -mmin -@INTERVAL@ 2>/dev/null)" ]; then touch "$__rt/.rch-prune-stamp" 2>/dev/null; __rb=$(find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -type l -printf '%l\n' 2>/dev/null | grep -F -- "$__rt/" | while IFS= read -r __l; do __r=${__l#"$__rt"/}; printf '%s\n' "${__r%%/*}"; done | sort -u); find "$__rt" -mindepth 1 -maxdepth 1 ! -name 'rch-cargo-cache-*' ! -name '.rch-prune-stamp' -mmin +@AGE@ -print 2>/dev/null | while IFS= read -r __e; do printf '%s\n' "$__rb" | grep -qxF -- "${__e##*/}" && continue; [ -n "$(find "$__e" \( -mmin -@AGE@ -o -name .sbh-protect \) -print -quit 2>/dev/null)" ] && continue; rm -rf -- "$__e" 2>/dev/null; done; fi; "#;
+    TEMPLATE
+        .replace("@ROOT@", escaped_remote_path)
+        .replace(
+            "@INTERVAL@",
+            &WORKER_TMP_GUARDED_PRUNE_INTERVAL_MINS.to_string(),
+        )
+        .replace("@AGE@", &WORKER_TMP_PRUNE_MAX_AGE_MINS.to_string())
+}
+
 /// Wall-clock budget for the whole post-timeout remote group-kill attempt
-/// (issue #62): SSH connect + kill + up-to-10s verification loop.
+/// (issues #62/#129): SSH connect + the remote 30s observation/cleanup budget
+/// + transport drain. Unknown state never proves completion at either deadline.
 const REMOTE_TIMEOUT_KILL_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Outcome of the best-effort remote process-group kill issued when the
@@ -919,6 +1111,70 @@ pub(crate) struct RemoteUploadDiskFull {
     pub(crate) roots: Vec<String>,
 }
 
+/// Attempt-bound runtime disk refusal. A started job is never safe to replay.
+#[derive(Debug, Clone, thiserror::Error, serde::Deserialize)]
+#[error(
+    "remote_build_disk_budget_exceeded: {reason} (growth {growth_bytes} bytes, budget {max_growth_bytes} bytes, free {free_bytes} bytes, protected {min_free_bytes} bytes); {detail}"
+)]
+pub(crate) struct RemoteBuildDiskBudgetExceeded {
+    pub reason: String,
+    pub free_bytes: u64,
+    pub growth_bytes: u64,
+    pub max_growth_bytes: u64,
+    pub min_free_bytes: u64,
+    pub started: bool,
+    #[serde(default)]
+    pub peak_output_bytes: Option<u64>,
+    /// A verified prelaunch pool mismatch needs a new daemon reservation.
+    #[serde(default)]
+    pub required_growth_bytes: Option<u64>,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(skip)]
+    pub worker_id: String,
+    #[serde(skip)]
+    pub roots: Vec<String>,
+}
+
+/// Attempt-bound worker admission refusal. The payload has not started, but
+/// source ownership and durable completion still have to be reconciled before
+/// the caller may release its local reservation or select another worker.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[error(
+    "remote worker CPU admission refused: {reason} (requested {requested_slots} slots, reserved {reserved_slots}, capacity {capacity_slots}); {detail}"
+)]
+pub(crate) struct RemoteBuildCpuBudgetExceeded {
+    pub reason: String,
+    pub started: bool,
+    pub requested_slots: u32,
+    pub capacity_slots: u32,
+    pub reserved_slots: u64,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(skip)]
+    pub worker_id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteBuildDiskUsage {
+    max_growth_bytes: u64,
+    min_free_bytes: u64,
+    peak_output_bytes: u64,
+    peak_growth_bytes: u64,
+    // Command completion remains valid after a descendant permission error,
+    // but a partial scan cannot establish a smaller learned disk allowance.
+    // Older receipts do not attest complete output coverage.
+    #[serde(default)]
+    output_complete: bool,
+    complete: bool,
+    exit_code: Option<i32>,
+    #[serde(default)]
+    incremental: Option<rch_common::BuildDiskObservation>,
+    #[serde(default)]
+    admitted_pool: Option<rch_common::BuildDiskPool>,
+}
+
 pub(crate) fn find_remote_upload_disk_full(error: &anyhow::Error) -> Option<&RemoteUploadDiskFull> {
     error.downcast_ref::<RemoteUploadDiskFull>().or_else(|| {
         // Archive uploads classify each completed attempt before the retry
@@ -939,17 +1195,22 @@ const LIVE_CHECKOUT_REFUSAL_MARKER: &str = "RCH_SYNC_LIVE_CHECKOUT_REFUSED: ";
 /// a declared live checkout. Only a failed source rsync's own stderr is read;
 /// a build's output never becomes a `SyncFailed`.
 pub(crate) fn sync_refused_by_live_checkout(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.downcast_ref::<LiveCheckoutRefused>().is_some()
-            || matches!(
-                cause.downcast_ref::<TransferError>(),
-                Some(TransferError::SyncFailed { stderr, .. })
-                    if stderr.lines().any(|line| line.starts_with(LIVE_CHECKOUT_REFUSAL_MARKER))
-            )
-    }) || error
-        .downcast_ref::<TransferAttemptsExhausted>()
-        .and_then(|exhausted| exhausted.cause.as_ref())
-        .is_some_and(sync_refused_by_live_checkout)
+    // Anyhow's typed contexts are not exposed as their concrete type by the
+    // std::error::Error source chain. Concurrent upload aggregation retains a
+    // sibling refusal as such a context, beneath later recovery diagnostics.
+    error.downcast_ref::<LiveCheckoutRefused>().is_some()
+        || error.chain().any(|cause| {
+            cause.downcast_ref::<LiveCheckoutRefused>().is_some()
+                || matches!(
+                    cause.downcast_ref::<TransferError>(),
+                    Some(TransferError::SyncFailed { stderr, .. })
+                        if stderr.lines().any(|line| line.starts_with(LIVE_CHECKOUT_REFUSAL_MARKER))
+                )
+        })
+        || error
+            .downcast_ref::<TransferAttemptsExhausted>()
+            .and_then(|exhausted| exhausted.cause.as_ref())
+            .is_some_and(sync_refused_by_live_checkout)
 }
 
 /// The pre-sync destination safety check refused a declared live checkout
@@ -1062,9 +1323,11 @@ fn check_archive_upload_result(
     })
 }
 
-/// Typed source-sync stall error (issue #59): the transfer produced NO output
-/// at all — no rsync progress refresh, stats, or itemized line — for the
-/// configured silence window. Deliberately distinct from the wall-clock
+/// Typed source-sync stall error (issue #59): either the transfer produced no
+/// output for the configured silence window, or rsync reported its peer I/O
+/// timeout. The detail distinguishes these observations; neither establishes
+/// that the worker activity or durable source grant has been retired.
+/// Deliberately distinct from the wall-clock
 /// attempt timeout: silence means a dead channel or wedged rsync, so the hook
 /// releases the worker's reservation and re-enters selection EXCLUDING this
 /// worker instead of waiting out a cap that scales to an hour.
@@ -1111,6 +1374,16 @@ pub(crate) struct SyncSilencePolicy {
     pub(crate) phase: &'static str,
 }
 
+/// rsync accepts whole seconds in a signed integer. Round a finite deadline
+/// upward, never to zero (which would disable its peer-side I/O timeout).
+fn rsync_io_timeout_arg(limit: std::time::Duration) -> String {
+    let seconds = limit
+        .as_secs()
+        .saturating_add(u64::from(limit.subsec_nanos() != 0))
+        .clamp(1, 2_147_483_647);
+    format!("--timeout={seconds}")
+}
+
 /// POSIX `sh` script that SIGKILLs the process group recorded in `pgid_file`
 /// and verifies it is gone (issue #62). Emits exactly one
 /// `RCH_E104_KILL=<verdict>` marker line on stdout and always exits 0 so a
@@ -1121,16 +1394,40 @@ pub(crate) struct SyncSilencePolicy {
 /// watchdog and the daemon kill path in `rchd::cancellation`).
 pub(crate) fn remote_timeout_kill_script(pgid_file: &str, build_id: u64) -> String {
     // Shared with rchd, which re-runs the same probe to clear a quarantine.
-    rch_common::orphan_quarantine::kill_probe_script(pgid_file, build_id)
+    format!(
+        "{}{}",
+        rch_common::timing::shell_prefix(),
+        rch_common::orphan_quarantine::kill_probe_script(pgid_file, build_id),
+    )
 }
 
-/// Prints `RCH_PATH_ABSENT` only when `path` does not exist, not even as a
-/// dangling symlink.
-fn remote_path_probe_script(path: &str) -> String {
-    let quoted = escape(Cow::from(path));
+/// Keep the portable affirmative check for old workers. A negative shell test
+/// conflates ENOENT with permissions and I/O failures, so only the native
+/// worker's errno-aware lookup may prove that the artifact tree is gone.
+fn remote_path_probe_script(path: &str, token: &str) -> String {
     format!(
-        "if [ -e {quoted} ] || [ -L {quoted} ]; then echo RCH_PATH_PRESENT; else echo RCH_PATH_ABSENT; fi"
+        r#"if [ -e {path} ] || [ -L {path} ]; then printf '%s:present\n' {token}; exit 0; fi
+{locate}
+rch_wkr_locate || exit 73
+exec "$RCH_WKR" result-directory path-status {path} {token}"#,
+        path = escape(Cow::from(path)),
+        token = escape(Cow::from(token)),
+        locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
     )
+}
+
+fn parse_remote_path_probe(output: &std::process::Output, token: &str) -> Result<bool> {
+    anyhow::ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "cannot confirm remote artifact path status; check worker access and rch-wkr version"
+    );
+    if output.stdout == format!("{token}:absent\n").as_bytes() {
+        Ok(true)
+    } else if output.stdout == format!("{token}:present\n").as_bytes() {
+        Ok(false)
+    } else {
+        anyhow::bail!("unexpected remote artifact path receipt")
+    }
 }
 
 /// A worker whose canonical source roots hold editors' checkouts (a host that
@@ -1204,14 +1501,19 @@ fi
 
 /// Sync only these records, including directories. Explicit fsync avoids both
 /// syncfs and uutils versions that silently implement `sync FILE` as sync().
-/// Python is also used by the existing namespace and artifact custody paths.
-/// Missing Python or any failed barrier is an error, never a broad-sync fallback.
+/// The worker implements the barrier before starting its async runtime. An
+/// unavailable worker command or failed barrier retains unsettled ownership.
 pub(crate) fn file_fsync_command(paths: &[&str]) -> String {
-    let script = "import os, stat, sys\nfor path in sys.argv[1:]:\n fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n try:\n  mode = os.fstat(fd).st_mode\n  if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)): raise OSError('not a record or directory')\n  os.fsync(fd)\n finally: os.close(fd)";
     format!(
-        "python3 -I -S -c {} {}",
-        escape(Cow::Borrowed(script)),
-        paths
+        "( {locate}\
+         if ! rch_wkr_locate; then \
+         printf '%s\\n' 'RCH_FILE_SYNC_UNCONFIRMED rch-wkr is not installed on this worker' >&2; exit 74; fi; \
+         if ! __rch_sync_probe=$(\"$RCH_WKR\" file-sync probe 2>/dev/null) \
+         || [ \"$__rch_sync_probe\" != 'rch-wkr file-sync v1' ]; then \
+         printf '%s\\n' 'RCH_FILE_SYNC_UNCONFIRMED deploy the matching rch-wkr with file-sync support' >&2; exit 74; fi; \
+         exec \"$RCH_WKR\" file-sync sync {paths} )",
+        locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        paths = paths
             .iter()
             .map(|path| escape(Cow::Borrowed(*path)).into_owned())
             .collect::<Vec<_>>()
@@ -1243,16 +1545,62 @@ fn completion_records_fsync_command(path: &str, pending: bool, streamed: bool) -
     file_fsync_command(&records.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+#[cfg(test)]
+fn native_control_worker_path_for_test() -> PathBuf {
+    std::env::var_os("RCH_WKR_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            // Cargo places tests in either `deps/` or the per-unit
+            // `build/<package>/<hash>/out/` tree. In both layouts the
+            // normal worker binary is uplifted into that profile directory.
+            std::env::current_exe()
+                .ok()
+                .and_then(|executable| {
+                    executable
+                        .ancestors()
+                        .skip(1)
+                        .take(5)
+                        .find(|directory| {
+                            matches!(
+                                directory.file_name().and_then(|name| name.to_str()),
+                                Some("deps" | "build")
+                            )
+                        })
+                        .and_then(Path::parent)
+                        .map(|profile| {
+                            profile.join(format!("rch-wkr{}", std::env::consts::EXE_SUFFIX))
+                        })
+                })
+                .unwrap_or_else(|| {
+                    PathBuf::from(
+                        "/nonexistent/build rch-wkr beside these tests or set RCH_WKR_BIN",
+                    )
+                })
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn native_control_worker_for_test() -> PathBuf {
+    let binary = native_control_worker_path_for_test();
+    assert!(
+        binary.is_file(),
+        "build the matching rch-wkr binary or set RCH_WKR_BIN for native control tests: {}",
+        binary.display()
+    );
+    binary
+}
+
 /// Removes every file the durable supervisor writes beside `path`; the claim
 /// is an empty `mkdir` directory. Succeeds when nothing is left.
 fn recovery_completion_cleanup_script(path: &str) -> String {
     let quote = |value: String| escape(Cow::from(value)).into_owned();
     format!(
-        "rm -f -- {done} {pending} {out} {err} {out_progress} {err_progress} {deadline} {launch} && {{ rmdir -- {claim} 2>/dev/null || [ ! -e {claim} ]; }}",
+        "rm -f -- {done} {pending} {out} {err} {control_err} {out_progress} {err_progress} {deadline} {launch} && {{ rmdir -- {claim} 2>/dev/null || [ ! -e {claim} ]; }}",
         done = quote(path.to_owned()),
         pending = quote(format!("{path}.pending")),
         out = quote(format!("{path}.stdout")),
         err = quote(format!("{path}.stderr")),
+        control_err = quote(format!("{path}.control-stderr")),
         out_progress = quote(format!("{path}.stdout.progress")),
         err_progress = quote(format!("{path}.stderr.progress")),
         deadline = quote(format!("{path}.deadline")),
@@ -1436,6 +1784,7 @@ async fn collect_cargo_artifact_evidence(
     identity: &str,
     max_bytes: usize,
     deadline: Duration,
+    program: Option<&[u8]>,
 ) -> Result<CargoArtifactEvidence> {
     anyhow::ensure!(
         !identity.is_empty()
@@ -1449,13 +1798,22 @@ async fn collect_cargo_artifact_evidence(
         .checked_add(2 * MAX_CARGO_ARTIFACT_ROOT_BYTES + identity.len() + 32)
         .context("Cargo artifact evidence size limit overflow")?;
     command
-        .stdin(Stdio::null())
+        .stdin(if program.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = command
         .spawn()
         .context("spawn Cargo artifact evidence reader")?;
+    let stdin = if program.is_some() {
+        Some(child.stdin.take().context("Cargo evidence stdin missing")?)
+    } else {
+        None
+    };
     let stdout = child
         .stdout
         .take()
@@ -1464,8 +1822,16 @@ async fn collect_cargo_artifact_evidence(
         .stderr
         .take()
         .context("Cargo evidence stderr missing")?;
+    let upload = async move {
+        if let (Some(program), Some(mut stdin)) = (program, stdin) {
+            stdin.write_all(program).await?;
+            stdin.shutdown().await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
     let collect = async {
-        let (stdout, stderr) = tokio::try_join!(
+        let ((), stdout, stderr) = tokio::try_join!(
+            upload,
             read_bounded_output_stream(stdout, framed_limit),
             read_bounded_output_stream(stderr, 64 * 1024),
         )?;
@@ -1512,11 +1878,17 @@ async fn collect_cargo_artifact_evidence(
 /// The same identity publisher and verifier used by daemon crash recovery.
 /// Arguments: record path, timeout seconds, deadline marker, build ID, command.
 fn remote_build_watchdog_script() -> String {
+    remote_build_watchdog_script_with_refusal(
+        r#"printf "\n%s_IDENTITY_UNAVAILABLE\n" "$3" >&2; exit 125"#,
+    )
+}
+
+fn remote_build_watchdog_script_with_refusal(refusal: &str) -> String {
     format!(
-        "{}\n{}",
+        "{}{}\nrch_remote_record \"$1\" \"$4\" || {{ {refusal}; }}\n{}",
+        rch_common::timing::shell_prefix(),
         rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT,
-        r#"rch_remote_record "$1" "$4" || { printf "\n%s_IDENTITY_UNAVAILABLE\n" "$3" >&2; exit 125; }
-__p=$$; __t="$2"; __m="$3"; shift 4
+        r#"__p=$$; __t="$2"; __m="$3"; shift 4
 __cancelled=0; __w=; __watch_start=
 trap '__cancelled=1' TERM
 exec 4<&0
@@ -1562,21 +1934,20 @@ exit "$__s""#,
     )
 }
 
-/// Parse the `RCH_E104_KILL=<verdict>` marker from the kill probe's stdout.
-/// `None` means the probe produced no verdict (treated as unverified).
+/// Parse one complete kill-probe receipt. Extra, conflicting, or malformed
+/// output cannot establish that the remote process group stopped.
 pub(crate) fn parse_remote_timeout_kill_output(stdout: &str) -> Option<RemoteTimeoutCleanup> {
-    for line in stdout.lines().rev() {
-        match line.trim() {
-            "RCH_E104_KILL=verified_dead" => return Some(RemoteTimeoutCleanup::Verified),
-            // A missing record cannot exclude a delayed, still-starting job.
-            "RCH_E104_KILL=no_pgid_file" | "RCH_E104_KILL=record_absent" => {
-                return Some(RemoteTimeoutCleanup::Unverified);
-            }
-            "RCH_E104_KILL=still_alive" => return Some(RemoteTimeoutCleanup::Unverified),
-            _ => {}
-        }
+    if rch_common::orphan_quarantine::probe_verified_dead(stdout) {
+        return Some(RemoteTimeoutCleanup::Verified);
     }
-    None
+    match stdout.strip_suffix('\n').unwrap_or(stdout) {
+        // A missing record cannot exclude a delayed, still-starting job.
+        "RCH_E104_KILL=no_pgid_file"
+        | "RCH_E104_KILL=record_absent"
+        | "RCH_E104_KILL=still_alive"
+        | "RCH_E104_KILL=unverified" => Some(RemoteTimeoutCleanup::Unverified),
+        _ => None,
+    }
 }
 
 /// RAM budgeted per concurrent rustc when `compilation.remote_build_jobs =
@@ -1584,8 +1955,8 @@ pub(crate) fn parse_remote_timeout_kill_output(stdout: &str) -> Option<RemoteTim
 /// crate's rustc peaks around 3 GiB, so 8 GiB per job leaves headroom for two
 /// to three concurrent rch jobs on the same box before it starts paging.
 const REMOTE_BUILD_JOBS_GIB_PER_JOB: u64 = 8;
-/// Floor for the derived job count: below two, cargo loses pipelining
-/// between codegen units and the build serialises for no memory benefit.
+/// Usual floor for the derived job count. A smaller worker slot grant remains
+/// binding, including a single-slot admission on a capacity-degraded worker.
 const REMOTE_BUILD_JOBS_AUTO_MIN: u64 = 2;
 /// Ceiling for the derived job count. Above eight jobs per rch job the
 /// worker's slot accounting, not per-job parallelism, is the right lever.
@@ -1607,11 +1978,15 @@ const LINUX_MEMINFO_PATH: &str = "/proc/meminfo";
 /// - a `-j N` flag beats the env var by cargo's own precedence.
 ///
 /// `auto` computes `clamp(mem_gib / 8, 2, min(nproc, 8))` from live worker
-/// facts. Every probe is fail-open: if either cores or memory cannot be read
-/// as a number the fragment exports nothing and cargo keeps its `nproc`
-/// default. `meminfo_path` is the Linux `/proc/meminfo` location (overridable
-/// for tests); macOS falls back to `sysctl hw.memsize`.
-fn remote_build_jobs_fragment(policy: RemoteBuildJobs, meminfo_path: &str) -> String {
+/// facts, additionally bounded by the exact admitted slot grant. If a probe
+/// fails, a known grant still supplies a bounded default; without a grant the
+/// disk-only path exports nothing. `meminfo_path` is the Linux `/proc/meminfo`
+/// location (overridable for tests); macOS falls back to `sysctl hw.memsize`.
+fn remote_build_jobs_fragment(
+    policy: RemoteBuildJobs,
+    meminfo_path: &str,
+    reserved_slots: Option<u32>,
+) -> String {
     match policy {
         RemoteBuildJobs::Off => String::new(),
         RemoteBuildJobs::Fixed(n) => format!(
@@ -1619,6 +1994,16 @@ fn remote_build_jobs_fragment(policy: RemoteBuildJobs, meminfo_path: &str) -> St
         ),
         RemoteBuildJobs::Auto => {
             let escaped_meminfo = escape(Cow::from(meminfo_path));
+            let max = reserved_slots
+                .filter(|slots| *slots > 0)
+                .map_or(REMOTE_BUILD_JOBS_AUTO_MAX, |slots| {
+                    u64::from(slots).min(REMOTE_BUILD_JOBS_AUTO_MAX)
+                });
+            let fallback = if reserved_slots.is_some_and(|slots| slots > 0) {
+                format!("else CARGO_BUILD_JOBS={max}; export CARGO_BUILD_JOBS; ")
+            } else {
+                String::new()
+            };
             format!(
                 "if [ -z \"${{CARGO_BUILD_JOBS:-}}\" ]; then \
 __rch_c=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null); \
@@ -1626,16 +2011,15 @@ __rch_m=$(awk '/^MemTotal:/ {{ print int($2 / 1048576) }}' {escaped_meminfo} 2>/
 [ -n \"$__rch_m\" ] || __rch_m=$(sysctl -n hw.memsize 2>/dev/null | awk '{{ print int($1 / 1073741824) }}'); \
 case \"$__rch_c\" in ''|*[!0-9]*) __rch_c=;; esac; \
 case \"$__rch_m\" in ''|*[!0-9]*) __rch_m=;; esac; \
-if [ -n \"$__rch_c\" ] && [ -n \"$__rch_m\" ]; then \
+if [ -n \"$__rch_c\" ] && [ \"$__rch_c\" -gt 0 ] && [ -n \"$__rch_m\" ]; then \
 __rch_j=$((__rch_m / {gib})); \
 if [ \"$__rch_j\" -lt {min} ]; then __rch_j={min}; fi; \
 __rch_x=$__rch_c; if [ \"$__rch_x\" -gt {max} ]; then __rch_x={max}; fi; \
 if [ \"$__rch_j\" -gt \"$__rch_x\" ]; then __rch_j=$__rch_x; fi; \
 CARGO_BUILD_JOBS=$__rch_j; export CARGO_BUILD_JOBS; \
-fi; fi; ",
+{fallback}fi; fi; ",
                 gib = REMOTE_BUILD_JOBS_GIB_PER_JOB,
-                min = REMOTE_BUILD_JOBS_AUTO_MIN,
-                max = REMOTE_BUILD_JOBS_AUTO_MAX,
+                min = REMOTE_BUILD_JOBS_AUTO_MIN.min(max),
             )
         }
     }
@@ -1673,8 +2057,10 @@ const DEFAULT_REMOTE_CARGO_TARGET_DIR_NAME: &str =
 /// (e.g. a `.cargo/config.toml` `target-dir` of `/root/cass-ft-target`, or a
 /// `TMPDIR` on a volatile host mount) the remote build writes outside the managed
 /// `/data/tmp` zone the disk reapers watch, or fails outright. Forcing them into
-/// `<remote_path>/.rch-*` makes placement deterministic and reclaimable, and —
-/// because env precedence beats a `.cargo/config.toml` `target-dir` — covers
+/// `<remote_path>/.rch-*` makes placement deterministic and reclaimable. Direct
+/// Go builds use the explicitly granted external target for their runtime
+/// paths so package discovery and embedding see only source inputs. Because
+/// env precedence beats a `.cargo/config.toml` `target-dir`, this also covers
 /// wrapper/unclassified builds that never went through target-dir rewriting.
 const FORCED_MANAGED_ENV_KEYS: &[&str] = &[
     "CARGO_TARGET_DIR",
@@ -1682,6 +2068,7 @@ const FORCED_MANAGED_ENV_KEYS: &[&str] = &[
     "GOCACHE",
     "GOMODCACHE",
     "GOPATH",
+    "GOTMPDIR",
 ];
 /// Remote loop-break. A command we are *already* executing on a worker must
 /// compile there — it must never re-enter the offload path and try to hand the
@@ -1694,11 +2081,11 @@ const FORCED_MANAGED_ENV_KEYS: &[&str] = &[
 /// exit 103; on a dispatcher it "succeeds" by bouncing the build to a third
 /// host, paying a second sync for no reason.
 ///
-/// This mirrors the local-fallback loop-break in [`crate::hook`], which sets the
-/// same variable on rch's own local re-exec. The shim checks it before anything
-/// else, so it short-circuits regardless of how the remote-required intent
-/// reached the worker.
-const REMOTE_LOOP_BREAK_ENV: (&str, &str) = ("RCH_CARGO_WRAPPER_BYPASS", "1");
+/// Both markers are required by shim v9. Share the pair with the standalone
+/// worker and its benchmarks so no managed execution path emits a bare bypass.
+/// These assignments belong to the admitted remote command, never to the
+/// dispatcher's own environment or its local-fallback policy decision.
+const REMOTE_LOOP_BREAK_ENVS: &[(&str, &str)] = &rch_common::MANAGED_CARGO_ENV;
 const CONFIG_EXCLUDE_REWRITES: &[(&str, &str)] = &[
     ("core.*", "core.[0-9]*"),
     (".core.*", ".core.[0-9]*"),
@@ -1909,6 +2296,19 @@ fn add_portable_rsync_archive_args(cmd: &mut Command) {
     cmd.arg("--no-owner").arg("--no-group");
 }
 
+/// Source uploads (and their size estimate) preserve hard links. Without
+/// `--hard-links`, every link of a hard-linked source file lands on the
+/// worker as a separate full copy. music_theory_data_tool's model staging
+/// cache (430 linked files, 30 GB apparent on its dispatcher) cost ~29 GB of
+/// duplicates in each worker mirror on 2026-10-19, on workers whose free disk
+/// sets their slot count. An existing de-linked mirror is re-linked in place
+/// by its next upload, with nothing transferred. Upstream rsync and openrsync
+/// both support the flag. Enumeration, the content barrier and retrieval
+/// compare or fetch per path and stay without it.
+fn add_source_upload_hard_link_args(cmd: &mut Command) {
+    cmd.arg("--hard-links");
+}
+
 /// Anchor an artifact retrieval pattern so rsync only matches it at the
 /// transfer source root, NOT at any arbitrary depth in the source tree.
 /// Closes RCH bug `d7xc3` ("Artifact retrieval must not dirty local source
@@ -2074,7 +2474,7 @@ fn top_level_artifact_pattern_matches_entry(pattern: &str, entry_name: &str) -> 
             .unwrap_or(false)
 }
 
-fn escape_rsync_filter_literal_component(name: &str) -> Cow<'_, str> {
+pub(crate) fn escape_rsync_filter_literal_component(name: &str) -> Cow<'_, str> {
     if !has_rsync_glob_meta(name) {
         return Cow::Borrowed(name);
     }
@@ -2093,7 +2493,100 @@ fn escape_rsync_filter_literal_component(name: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
-/// Build anchored, literal rsync include filters for clean-overlay paths.
+/// Match the source-content inventory's maximum entry count.
+pub(crate) const MAX_CLEAN_OVERLAY_DELETIONS: usize = 100_000;
+
+fn clean_overlay_deletion_index(deletions: &[PathBuf], path: &Path) -> Option<usize> {
+    path.ancestors().find_map(|ancestor| {
+        deletions
+            .binary_search_by(|deleted| deleted.as_path().cmp(ancestor))
+            .ok()
+    })
+}
+
+/// Deletion lists are sorted and prefix-minimal at admission. Looking up each
+/// ancestor avoids scanning a potentially large deletion inventory per file.
+pub(crate) fn clean_overlay_path_is_deleted(deletions: &[PathBuf], path: &Path) -> bool {
+    clean_overlay_deletion_index(deletions, path).is_some()
+}
+
+fn validate_clean_overlay_deletions(deletions: &[PathBuf]) -> Result<()> {
+    anyhow::ensure!(
+        deletions.len() <= MAX_CLEAN_OVERLAY_DELETIONS,
+        "clean-overlay deletion inventory exceeds its admission bound"
+    );
+    for (index, deletion) in deletions.iter().enumerate() {
+        let text = deletion
+            .to_str()
+            .context("non-UTF-8 clean-overlay deletion")?;
+        anyhow::ensure!(
+            !text.is_empty()
+                && text.is_ascii()
+                && !text.contains('\\')
+                && !text.chars().any(char::is_control)
+                && deletion.components().all(|part| {
+                    matches!(part, Component::Normal(name) if !name.to_string_lossy().eq_ignore_ascii_case(".git"))
+                })
+                && (index == 0 || deletions[index - 1] < *deletion)
+                && !deletion.ancestors().skip(1).any(|parent| {
+                    deletions[..index]
+                        .binary_search_by(|prior| prior.as_path().cmp(parent))
+                        .is_ok()
+                }),
+            "clean-overlay deletion inventory is not sorted, minimal and repository-relative"
+        );
+    }
+    Ok(())
+}
+
+/// Literal, root-anchored sender exclusions sealed by clean-overlay admission.
+/// Both files and directories are excluded even if a removed path reappears
+/// while rsync is enumerating a selected parent directory.
+pub(crate) fn clean_overlay_deletion_exclude_patterns(
+    deletions: &[PathBuf],
+) -> Result<Vec<String>> {
+    validate_clean_overlay_deletions(deletions)?;
+    let mut patterns = Vec::with_capacity(deletions.len() * 2);
+    for deletion in deletions {
+        let components = deletion
+            .components()
+            .map(|component| {
+                let name = component
+                    .as_os_str()
+                    .to_str()
+                    .context("non-UTF-8 clean-overlay deletion")?;
+                Ok(escape_rsync_filter_literal_component(name).into_owned())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let path = components.join("/");
+        patterns.push(format!("/{path}"));
+        patterns.push(format!("/{path}/***"));
+    }
+    Ok(patterns)
+}
+
+fn append_clean_overlay_sync_filters(
+    command: &mut Command,
+    include_patterns: &[String],
+    priority_excludes: &[String],
+) {
+    for pattern in priority_excludes {
+        command.arg("--exclude").arg(pattern);
+    }
+    for pattern in REMOTE_RUNTIME_EXCLUDE_PATTERNS
+        .iter()
+        .chain(SOURCE_EPHEMERAL_EXCLUDE_PATTERNS)
+    {
+        command.arg("--exclude").arg(pattern);
+    }
+    command.arg("--prune-empty-dirs");
+    for pattern in include_patterns {
+        command.arg("--include").arg(pattern);
+    }
+    command.arg("--exclude").arg("*");
+}
+
+/// Build anchored, literal rsync include filters for live clean-overlay paths.
 ///
 /// Every ancestor directory is included so rsync can descend through the final
 /// catch-all exclude. Glob metacharacters in real file names are escaped, which
@@ -2162,6 +2655,71 @@ fn first_path_component(pattern: &str) -> Option<&str> {
     }
 }
 
+/// A broad Cargo profile glob covers caller-owned outputs in deps/ and
+/// examples/. Keep source-upload hygiene from pruning those directories
+/// before rsync can enumerate the actual files. Explicit receipt-checked
+/// Cargo retrieval exclusions still apply after these optional filters.
+fn inherited_rule_hides_cargo_outputs(
+    pattern: &str,
+    exclude: &WindowsArtifactFilter,
+    artifacts: &[String],
+) -> bool {
+    let mut rule = pattern.trim_matches('/').rsplit('/');
+    let Some(name) = rule
+        .next()
+        .and_then(|part| WindowsArtifactFilter::new(part, true).ok())
+    else {
+        return true;
+    };
+    let outputs = ["deps", "examples"];
+    if !outputs.iter().any(|output| name.matches(output, true)) {
+        return false;
+    }
+    // These markers survive rebasing to a separate target directory and
+    // appear in existing durable recipes. Other build systems may have a
+    // private directory named deps that their policy should still exclude.
+    if !artifacts.iter().any(|entry| {
+        matches!(
+            entry.as_str(),
+            "target/.rustc_info.json" | ".rustc_info.json"
+        ) || artifact_pattern_exclude(entry).is_some_and(|path| path.ends_with("/incremental/"))
+    }) {
+        return false;
+    }
+    artifacts.iter().any(|entry| {
+        let Some(profile) = entry.strip_suffix("/**") else {
+            return false;
+        };
+        if artifact_pattern_exclude(entry).is_some() || artifact_pattern_priority(entry).is_some() {
+            return false;
+        }
+        if !profile.split('/').any(|part| part == "*") {
+            return outputs
+                .iter()
+                .any(|output| exclude.matches(&format!("{profile}/{output}"), true));
+        }
+        // A cross-target glob can stand for any target triple. Compare from
+        // the leaf so unanchored rules can match a suffix. If a recursive
+        // wildcard can consume the remaining components, keep the outputs.
+        let mut parents = profile.trim_start_matches('/').rsplit('/');
+        for part in rule.clone() {
+            if part == "**" {
+                return true;
+            }
+            let Some(component) = parents.next() else {
+                return false;
+            };
+            if component != "*"
+                && WindowsArtifactFilter::new(part, true)
+                    .is_ok_and(|glob| !glob.matches(component, true))
+            {
+                return false;
+            }
+        }
+        !pattern.starts_with('/') || parents.next().is_none()
+    })
+}
+
 fn retrieval_exclude_can_block_artifacts(pattern: &str, artifact_patterns: &[String]) -> bool {
     let trimmed = pattern.trim();
     if !trimmed.ends_with('/') {
@@ -2175,11 +2733,88 @@ fn retrieval_exclude_can_block_artifacts(pattern: &str, artifact_patterns: &[Str
         return true;
     }
 
+    let Ok(exclude) = WindowsArtifactFilter::new(trimmed, false) else {
+        return true;
+    };
+    if inherited_rule_hides_cargo_outputs(trimmed, &exclude, artifact_patterns) {
+        return true;
+    }
     artifact_patterns.iter().any(|artifact| {
-        first_path_component(artifact)
-            .map(|artifact_root| artifact_root == exclude_root)
-            .unwrap_or(false)
+        // Exact receipt-qualified outputs have includes (and ancestor includes)
+        // before these optional excludes. They do not require returning every
+        // other file in the same excluded cache directory.
+        if artifact_pattern_exclude(artifact).is_some()
+            || artifact_pattern_priority(artifact).is_some()
+        {
+            return false;
+        }
+
+        // Protect every literal ancestor needed by an include, but allow a
+        // directory below a broad output tree to be pruned. Comparing only the
+        // first component discarded target/debug/.worker-cache/ whenever the
+        // command included target/debug/**.
+        let mut ancestor = String::new();
+        for component in artifact.trim_start_matches('/').split('/') {
+            if has_rsync_glob_meta(component) || component.contains('\\') {
+                break;
+            }
+            if component.is_empty() {
+                continue;
+            }
+            if !ancestor.is_empty() {
+                ancestor.push('/');
+            }
+            ancestor.push_str(component);
+            if exclude.matches(&ancestor, true) {
+                return true;
+            }
+        }
+        false
     })
+}
+
+/// Preserve the scope of an ignore rule when retrieval starts below its
+/// original project root. Unanchored rsync patterns still match suffixes in
+/// the new tree; a prefix matching the new root also needs a rooted remainder.
+/// For an external target directory only the portable, unanchored rules apply.
+fn rebase_retrieval_exclude(
+    pattern: &str,
+    policy_root: &Path,
+    retrieval_root: &Path,
+) -> Vec<String> {
+    if policy_root == retrieval_root {
+        return vec![pattern.to_owned()];
+    }
+
+    let mut rebased = Vec::new();
+    if !pattern.starts_with('/') {
+        rebased.push(pattern.to_owned());
+    }
+    let Ok(relative) = retrieval_root.strip_prefix(policy_root) else {
+        return rebased;
+    };
+    let relative = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+
+    for (index, _) in pattern.match_indices('/') {
+        let remainder = &pattern[index + 1..];
+        if index == 0 || remainder.is_empty() {
+            continue;
+        }
+        let prefix = &pattern[..=index];
+        if WindowsArtifactFilter::new(prefix, false)
+            .is_ok_and(|filter| filter.matches(&relative, true))
+        {
+            let rule = format!("/{remainder}");
+            if !rebased.contains(&rule) {
+                rebased.push(rule);
+            }
+        }
+    }
+    rebased
 }
 
 fn path_matches_transfer_exclude(relative: &Path, is_dir: bool, excludes: &[String]) -> bool {
@@ -2532,7 +3167,7 @@ async fn execute_source_rsync_attempt(cmd: Command) -> Result<std::process::Outp
     .into())
 }
 
-fn use_mock_transport(worker: &WorkerConfig) -> bool {
+pub(crate) fn use_mock_transport(worker: &WorkerConfig) -> bool {
     mock::is_mock_enabled() || mock::is_mock_worker(worker)
 }
 
@@ -2588,12 +3223,109 @@ pub(crate) fn configure_clean_git_command(command: &mut Command) {
     }
     command
         .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("-c")
+        .arg("protocol.allow=never")
         .arg("-c")
         .arg("core.attributesFile=/dev/null")
         .arg("-c")
         .arg("tar.umask=0022");
+}
+
+/// Source verification has distinct timestamp and surplus-file policies.
+/// Clean overlays compare only the selected live overlay through rsync; their
+/// immutable baseline is checked by the complete source-content manifest.
+#[derive(Clone, Copy)]
+pub(crate) enum SourceContentBarrier {
+    Ordinary,
+    Owned { managed_timestamps: bool },
+    CleanOverlay,
+    CleanOverlayNamespace,
+}
+
+/// Only the composed manifest proof may delegate file bytes to its mandatory
+/// remote SHA-256 verifier. Standalone rsync barriers retain full checksums.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceContentByteCheck {
+    Checksum,
+    MetadataOnly,
+}
+
+/// One bounded slot per selected repository, inside the already-owned target.
+/// The slot is only a lookup hint; the caller's archive digest authorizes reuse.
+#[derive(Clone)]
+struct GitArchiveCache {
+    slot: String,
+    min_free_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitArchiveCacheOperation {
+    Restore,
+    Publish,
+}
+
+impl GitArchiveCacheOperation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Restore => "restore",
+            Self::Publish => "publish",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitArchiveCacheStatus {
+    Hit,
+    Miss,
+    Published,
+    BypassCapacity,
+    BypassCorrupt,
+    BypassUnavailable,
+}
+
+impl GitArchiveCacheStatus {
+    /// A noisy or malformed successful SSH reply is not cache evidence.
+    fn parse(operation: GitArchiveCacheOperation, stdout: &[u8], stderr: &[u8]) -> Result<Self> {
+        anyhow::ensure!(
+            stderr.is_empty(),
+            "Git archive cache returned diagnostics: {}",
+            String::from_utf8_lossy(stderr)
+        );
+        let status = match stdout {
+            b"RCH_GIT_ARCHIVE_CACHE_V1 HIT\n" => Self::Hit,
+            b"RCH_GIT_ARCHIVE_CACHE_V1 MISS\n" => Self::Miss,
+            b"RCH_GIT_ARCHIVE_CACHE_V1 PUBLISHED\n" => Self::Published,
+            b"RCH_GIT_ARCHIVE_CACHE_V1 BYPASS_CAPACITY\n" => Self::BypassCapacity,
+            b"RCH_GIT_ARCHIVE_CACHE_V1 BYPASS_CORRUPT\n" => Self::BypassCorrupt,
+            b"RCH_GIT_ARCHIVE_CACHE_V1 BYPASS_UNAVAILABLE\n" => Self::BypassUnavailable,
+            _ => anyhow::bail!("Git archive cache returned an invalid response"),
+        };
+        anyhow::ensure!(
+            matches!(
+                (operation, status),
+                (GitArchiveCacheOperation::Restore, Self::Hit | Self::Miss)
+                    | (GitArchiveCacheOperation::Publish, Self::Published)
+                    | (
+                        _,
+                        Self::BypassCapacity | Self::BypassCorrupt | Self::BypassUnavailable
+                    )
+            ),
+            "Git archive cache returned a response for the wrong operation"
+        );
+        Ok(status)
+    }
+}
+
+/// Original-argv evidence for the Cargo cache paths a worker may write.
+#[derive(Clone)]
+struct CargoDiskCache {
+    name: String,
+    additional_home: Option<String>,
+    use_default_home: bool,
+    verified: bool,
 }
 
 /// Transfer pipeline for remote compilation.
@@ -2601,11 +3333,39 @@ pub(crate) fn configure_clean_git_command(command: &mut Command) {
 pub struct TransferPipeline {
     /// Correlates deadline enforcement with this execution, independently of exit 137.
     deadline_marker: String,
+    /// One wall-clock budget covers qualified preparation and the workload.
+    prepared_execution_deadline: Option<TokioInstant>,
+    /// A finite source RPC already owns the preparation process group. Its
+    /// disk guardian must remain inside that group through activity teardown.
+    source_activity_owns_execution: bool,
+    /// An accepted preparation is verified again, never installed by execution.
+    prepared_dependencies: Option<prepared_dependencies::PreparedDependencyExecution>,
+    /// Absolute worker headroom and allocated-output growth reservation.
+    disk_budget: Option<rch_common::BuildDiskBudget>,
+    /// Exact daemon grant checked against the worker's shared process ledger
+    /// before a disk-supervised command starts. This is admission, not a
+    /// kernel CPU quota or permission to change user compiler flags.
+    cpu_slots: Option<u32>,
+    /// Whole selected source root when execution is rebased to a subdirectory.
+    /// Disk supervision must keep accounting for writes above the command cwd.
+    disk_source_root: Option<String>,
+    /// Cache roots proved from the original Cargo argv before it is wrapped in
+    /// source guards and opaque shells. Paths resolve on the selected worker.
+    cargo_disk_cache: Option<CargoDiskCache>,
+    /// Frozen worker staging base for the default cache of an isolated job.
+    /// Explicit command CARGO_HOME values keep their existing placement.
+    cargo_disk_cache_base: Option<String>,
+    /// Distinguish a checked non-Cargo command from an old direct caller whose
+    /// opaque command has never supplied cache-scope evidence.
+    cargo_disk_scope_captured: bool,
     /// Local project root.
     project_root: PathBuf,
     /// Caller-owned tree used to distinguish source from artifact roots. A
     /// private retrieval staging directory must not replace this evidence.
     retrieval_reference_root: PathBuf,
+    /// Original caller tree whose configured and .rchignore rules also apply
+    /// to separately rooted Cargo targets and retained-result recovery.
+    retrieval_filter_root: PathBuf,
     /// Project identifier (usually directory name).
     project_id: String,
     /// Project hash for cache invalidation.
@@ -2624,6 +3384,8 @@ pub struct TransferPipeline {
     execution_storage: ExecutionStorageConfig,
     /// Unique across controllers and clones stable within this execution attempt.
     job_tmp_token: String,
+    /// Automatically forward validated Cargo artifact-size controls.
+    forward_cargo_profile_settings: bool,
     /// Layer 0 configuration-pack env pairs (bd-bqu38): config-resolved
     /// `CARGO_PROFILE_*` assignments forced onto the remote build, bypassing
     /// the ambient-environment allowlist lookup entirely.
@@ -2635,6 +3397,12 @@ pub struct TransferPipeline {
     /// Used to apply appropriate timeouts and wrappers (e.g., external timeout
     /// for bun test to protect against known CPU hang issues).
     compilation_kind: Option<CompilationKind>,
+    /// An admitted `go test -c -o` has the external runtime/output contract
+    /// of a Go build while retaining its test execution kind and time budget.
+    go_test_output: bool,
+    /// An admitted Go module/workspace closure keeps control probes, private
+    /// workspace sums and compiler caches outside every selected source root.
+    go_source_closure: bool,
     /// Compilation configuration for timeouts and other settings.
     ///
     /// Provides configurable external timeout values per command type and
@@ -2665,11 +3433,18 @@ pub struct TransferPipeline {
     /// UNDER it can never be reused across jobs. This override relocates the
     /// pooled store to a stable per-project path OUTSIDE the throwaway root.
     remote_cargo_target_dir_override: Option<String>,
+    /// Immutable baseline reuse under the held source/target pair authority.
+    clean_overlay_archive_cache: Option<GitArchiveCache>,
     /// Optional include-only patterns for sync-to-remote uploads.
     sync_include_patterns: Option<Vec<String>>,
+    /// Exact clean-overlay tombstones, excluded before any live directory
+    /// include. Complete namespace verification deliberately ignores these.
+    sync_priority_exclude_patterns: Vec<String>,
     /// Whether sync-to-remote should delete extraneous files remotely.
     sync_delete: bool,
     /// Whether uploads must compare file contents instead of size and mtime.
+    /// Such uploads also let the worker stamp what they rewrite; see
+    /// `upload_restamps_changed_files`.
     sync_checksum: bool,
     /// The caller holds the source pair and proved a fresh materialization.
     /// Source preparation must not prune or delete any retained data.
@@ -2695,6 +3470,7 @@ pub struct TransferPipeline {
     /// Worker-side activity lease bound to the persisted source grant. Every
     /// source operation checks the grant after joining its drain barrier.
     source_authority_prefix: Option<String>,
+    source_authority_namespace: crate::hook::SourceAuthorityNamespace,
     /// Cooperative collection-only cancellation; the sender never drops a live child future.
     retrieval_control: Option<(tokio::sync::watch::Receiver<bool>, TokioInstant)>,
     /// Explicit byte-stream invocation; cwd is resolved by the orchestrator into remote_path.
@@ -3065,6 +3841,9 @@ impl TransferPipeline {
 
         #[cfg(unix)]
         let ssh_options = SshOptions {
+            connect_timeout: rch_common::timing::scale_duration(
+                SshOptions::default().connect_timeout,
+            ),
             server_alive_interval: Some(std::time::Duration::from_secs(
                 transfer_config.ssh_server_alive_interval_secs.unwrap_or(15),
             )),
@@ -3077,7 +3856,17 @@ impl TransferPipeline {
 
         Self {
             deadline_marker: format!("RCH_EXTERNAL_DEADLINE:{}", uuid::Uuid::new_v4()),
+            prepared_execution_deadline: None,
+            source_activity_owns_execution: false,
+            prepared_dependencies: None,
+            disk_budget: None,
+            cpu_slots: None,
+            disk_source_root: None,
+            cargo_disk_cache: None,
+            cargo_disk_cache_base: None,
+            cargo_disk_scope_captured: false,
             retrieval_reference_root: project_root.clone(),
+            retrieval_filter_root: project_root.clone(),
             project_root,
             project_id: safe_project_id,
             project_hash: safe_project_hash,
@@ -3089,15 +3878,20 @@ impl TransferPipeline {
             remote_environment: std::collections::BTreeMap::new(),
             execution_storage: ExecutionStorageConfig::default(),
             job_tmp_token: uuid::Uuid::new_v4().to_string(),
+            forward_cargo_profile_settings: true,
             layer0_env: Vec::new(),
             env_overrides: None,
             compilation_kind: None,
+            go_test_output: false,
+            go_source_closure: false,
             compilation_config: rch_common::CompilationConfig::default(),
             estimated_transfer_bytes: None,
             remote_path_override: None,
             remote_cargo_target_dir_name: DEFAULT_REMOTE_CARGO_TARGET_DIR_NAME.to_string(),
             remote_cargo_target_dir_override: None,
+            clean_overlay_archive_cache: None,
             sync_include_patterns: None,
+            sync_priority_exclude_patterns: Vec::new(),
             sync_delete: true,
             sync_checksum: false,
             owned_source_materialization: false,
@@ -3108,6 +3902,7 @@ impl TransferPipeline {
             rsync_override: None,
             recovery_completion: None,
             source_authority_prefix: None,
+            source_authority_namespace: crate::hook::SourceAuthorityNamespace::Current,
             retrieval_control: None,
             invocation_options: None,
         }
@@ -3131,6 +3926,19 @@ impl TransferPipeline {
     ) -> Self {
         self.retrieval_control = Some((cancel, started));
         self
+    }
+
+    fn check_retrieval_control(&self, config: &RetryConfig, operation: &str) -> Result<()> {
+        if let Some((cancel, started)) = &self.retrieval_control {
+            if *cancel.borrow() {
+                return Err(RetrievalCancelled.into());
+            }
+            anyhow::ensure!(
+                TokioInstant::now() < *started + Duration::from_millis(config.total_timeout_ms),
+                "{operation}: retrieval deadline exceeded"
+            );
+        }
+        Ok(())
     }
 
     async fn execute_retrieval_rsync(
@@ -3241,18 +4049,31 @@ impl TransferPipeline {
     }
 
     #[cfg(unix)]
-    pub(crate) fn with_source_authority(mut self, identity: String) -> Result<Self> {
-        self.source_authority_prefix =
-            Some(crate::hook::source_authority_activity_prefix(&identity)?);
+    pub(crate) fn with_source_authority(self, identity: String) -> Result<Self> {
+        self.with_source_authority_in(identity, crate::hook::SourceAuthorityNamespace::Current)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_source_authority_in(
+        mut self,
+        identity: String,
+        namespace: crate::hook::SourceAuthorityNamespace,
+    ) -> Result<Self> {
+        self.source_authority_prefix = Some(namespace.activity_prefix(&identity, false)?);
+        self.source_authority_namespace = namespace;
         Ok(self)
     }
 
     /// Cleanup is admitted only while the exact active grant is cancelling.
     /// Final cancellation drains these operations before releasing its roots.
     #[cfg(unix)]
-    pub(crate) fn with_source_authority_cleanup(mut self, identity: String) -> Result<Self> {
-        self.source_authority_prefix =
-            Some(crate::hook::source_authority_cleanup_prefix(&identity)?);
+    pub(crate) fn with_source_authority_cleanup(
+        mut self,
+        identity: String,
+        namespace: crate::hook::SourceAuthorityNamespace,
+    ) -> Result<Self> {
+        self.source_authority_prefix = Some(namespace.activity_prefix(&identity, true)?);
+        self.source_authority_namespace = namespace;
         Ok(self)
     }
 
@@ -3263,18 +4084,121 @@ impl TransferPipeline {
         }
     }
 
+    fn source_activity_script<'a>(&self, script: &'a str) -> Cow<'a, str> {
+        match &self.source_authority_prefix {
+            Some(prefix) => Cow::Owned(source_activity_finite_script(prefix, script)),
+            None => Cow::Borrowed(script),
+        }
+    }
+
+    fn source_activity_rpc_script<'a>(&self, script: &'a str, timeout: Duration) -> Cow<'a, str> {
+        match &self.source_authority_prefix {
+            Some(prefix) => Cow::Owned(source_activity_bounded_script(prefix, script, timeout)),
+            None => Cow::Borrowed(script),
+        }
+    }
+
     /// A durable source grant is not permission for opportunistic cache
-    /// reclamation. Keep all transfer-start sweeps out of its activity; source
-    /// synchronization and the explicit retirement protocol remain separate.
+    /// reclamation. Keep the pool and cache sweeps out of its activity; only
+    /// its TMPDIR scratch is swept, under the guards of
+    /// [`worker_tmp_guarded_prune_prefix`]. A fresh owned materialization
+    /// prunes nothing. Source synchronization and the explicit retirement
+    /// protocol remain separate.
     fn source_sync_prune_prefix(&self, escaped_remote_path: &str) -> String {
-        if self.source_authority_prefix.is_some() || self.owned_source_materialization {
+        if self.owned_source_materialization {
             return String::new();
+        }
+        // A durable grant still gets its TMPDIR scratch swept, under guards;
+        // retained data (pools, durable caches, sources) stays untouched.
+        if self.source_authority_prefix.is_some() {
+            return worker_tmp_guarded_prune_prefix(escaped_remote_path);
         }
         worker_cache_prune_rsync_path_prefix(
             escaped_remote_path,
             self.pooled_target_prune_idle_hours,
             self.escaped_pooled_target_override_parent().as_deref(),
         )
+    }
+
+    /// Fund and guard source writes before the compiler's warm-pool check.
+    /// Only ordinary uploads use this wrapper; verifiers and retrieval retain
+    /// their existing read-only receiver. The upload has no target-pool credit
+    /// and cannot publish a receipt that acknowledges compiler completion.
+    fn source_upload_rsync_path(
+        &self,
+        escaped_remote_path: &str,
+        upload_prefix: Option<&str>,
+    ) -> String {
+        let warm_budget = self
+            .disk_budget
+            .filter(|budget| budget.warm_policy.is_some());
+        let receiver = match warm_budget {
+            Some(budget) => {
+                let source = self.remote_path();
+                let plan = serde_json::json!({
+                    "probe": [&source], "output": [&source],
+                    "receipt": null, "warm_policy": null,
+                    "require_incremental_tracking": true,
+                });
+                let marker = format!("{}_SOURCE_UPLOAD_DISK_BUDGET:", self.deadline_marker);
+                let refusal = format!(
+                    "{marker}{}",
+                    serde_json::json!({
+                        "reason": "monitor_unavailable", "free_bytes": 0, "growth_bytes": 0,
+                        "max_growth_bytes": budget.max_growth_bytes,
+                        "min_free_bytes": budget.min_free_bytes, "started": false,
+                        "detail": "deploy rch-wkr with native disk-supervise support",
+                    })
+                );
+                // The monitor and rsync inherit the original binary input.
+                // Keep the whole capability check inside one command, so a
+                // failed destination setup cannot fall through to the receiver.
+                // rsync's appended server arguments remain separate argv values.
+                let program = format!(
+                    r#"set -eu
+{locate}
+if ! rch_wkr_locate || ! rch_disk_version=$("$RCH_WKR" disk-supervise probe) \
+    || [ "$rch_disk_version" != 'rch-wkr disk-supervise v1' ]; then
+    printf '%s\n' {refusal} >&2
+    exit 120
+fi
+exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {marker} {target} {plan} standalone rsync "$@""#,
+                    locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+                    refusal = escape(Cow::Owned(refusal)),
+                    scale = rch_common::timing::configured().env_value(),
+                    budget = budget.max_growth_bytes,
+                    floor = budget.min_free_bytes,
+                    marker = escape(Cow::Owned(marker)),
+                    target = escape(Cow::Borrowed(source.as_str())),
+                    plan = escape(Cow::Owned(plan.to_string())),
+                );
+                format!("sh -c {} rch-source-upload", escape(Cow::Owned(program)))
+            }
+            None => "rsync".to_owned(),
+        };
+        let receiver = format!(
+            "{}mkdir -p {} && {receiver}",
+            self.source_sync_prune_prefix(escaped_remote_path),
+            escaped_remote_path,
+        );
+        let rsync_path = match upload_prefix {
+            Some(prefix) => self.source_rsync_path_at_with_prefix(
+                format!(
+                    "{} || exit 73; {receiver}",
+                    live_checkout_sync_guard(&self.remote_path())
+                ),
+                &self.remote_path(),
+                Some(prefix),
+            ),
+            None => self.source_rsync_path(receiver),
+        };
+        // --rsync-path itself is a single local exec argument. Leave room
+        // below Linux's per-argument limit even after nested shell quoting;
+        // an oversized wrapper must refuse before any remote source writes.
+        if warm_budget.is_some() && rsync_path.len() > 120 * 1024 {
+            return "sh -c 'printf \"%s\\n\" \"RCH: guarded source upload command exceeds safe argument bound\" >&2; exit 120' rch-source-upload".to_owned();
+        }
+        rsync_path
     }
 
     /// rsync appends its server argv to this shell fragment. Forward those
@@ -3298,11 +4222,24 @@ impl TransferPipeline {
     // Activity fencing also wraps read-only retrieval. Keep the upload safety
     // check out of that path: a test result may legitimately contain .git.
     fn source_rsync_path_at(&self, command: String, remote_path: &str) -> String {
+        self.source_rsync_path_at_with_prefix(
+            command,
+            remote_path,
+            self.source_authority_prefix.as_deref(),
+        )
+    }
+
+    fn source_rsync_path_at_with_prefix(
+        &self,
+        command: String,
+        remote_path: &str,
+        prefix: Option<&str>,
+    ) -> String {
         let command = self
             .resolved_rsync()
             .flavor
             .remote_path_command(command, remote_path);
-        match &self.source_authority_prefix {
+        match prefix {
             Some(prefix) => {
                 let script = format!("{command} \"$@\"");
                 format!(
@@ -3331,9 +4268,29 @@ impl TransferPipeline {
         self
     }
 
+    pub(crate) fn with_retrieval_filter_root(mut self, root: PathBuf) -> Self {
+        self.retrieval_filter_root = root;
+        self
+    }
+
+    pub(crate) fn with_disk_source_root(mut self, root: String) -> Self {
+        self.disk_source_root = Some(root);
+        self
+    }
+
+    fn validate_transfer_roots(&self, remote_path: &str) -> Result<()> {
+        anyhow::ensure!(
+            !is_internal_transfer_data(&self.project_root)
+                && !is_internal_transfer_data(Path::new(remote_path)),
+            "transfer root names reserved source transport data or retained job results"
+        );
+        Ok(())
+    }
+
     fn artifact_retrieval_filters(&self, artifact_patterns: &[String]) -> Result<ArtifactFilters> {
+        self.validate_transfer_roots(&self.remote_path())?;
         let (caller_excludes, includes) = partition_artifact_filters(artifact_patterns);
-        let mut excludes = self.get_retrieval_excludes(&includes);
+        let mut excludes = self.get_retrieval_excludes(artifact_patterns);
         excludes.extend(caller_excludes);
         excludes.extend(
             self.local_source_roots_to_exclude(&allowed_artifact_roots(&includes), &includes),
@@ -3419,24 +4376,44 @@ impl TransferPipeline {
             .invocation_options
             .as_ref()
             .is_some_and(|options| options.interactive);
+        let diagnostics = if self.invocation_options.is_some() {
+            format!("{path}.control-stderr")
+        } else {
+            format!("{path}.stderr")
+        };
+        let sync = |command: String| {
+            if self.invocation_options.is_some() {
+                format!("(umask 077; {{ {command}; }} 2>>{})", quote(&diagnostics),)
+            } else {
+                command
+            }
+        };
+        let stdin_redirection = if self.invocation_options.is_some() && !interactive {
+            "<&4 4<&-"
+        } else if interactive {
+            ""
+        } else {
+            "</dev/null"
+        };
         let supervisor = format!(
-            "trap '' HUP; ( {command}\n); s=$?; (umask 077; printf '%s %s\\n' {identity} \"$s\" > {pending}) && {sync_pending} && mv -f -- {pending} {done} && {sync_directory} || exit 255; exit \"$s\"",
+            "trap '' HUP; ( {command}\n) {stdin_redirection}; s=$?; (umask 077; printf '%s %s\\n' {identity} \"$s\" > {pending}) && {sync_pending} && mv -f -- {pending} {done} && {sync_directory} || exit 255; exit \"$s\"",
             identity = quote(identity),
             pending = quote(&format!("{path}.pending")),
             done = quote(path),
-            sync_pending = completion_records_fsync_command(path, true, !interactive),
-            sync_directory =
-                directory_fsync_command(Path::new(path).parent().unwrap().to_str().unwrap()),
+            sync_pending = sync(completion_records_fsync_command(path, true, !interactive)),
+            sync_directory = sync(directory_fsync_command(
+                Path::new(path).parent().unwrap().to_str().unwrap()
+            )),
         );
         if interactive {
             // A PTY is one bidirectional terminal stream, not two byte channels.
             // Keep the same exclusive claim and durable receipt, but do not put
             // files between the workload and its terminal descriptors.
             return format!(
-                "set -e; rch_umask=$(umask); umask 077; mkdir -p -- {directory}; mkdir {claim}; umask \"$rch_umask\"; exec sh -c {supervisor}",
+                "set -e; rch_umask=$(umask); umask 077; mkdir -p -- {directory}; mkdir {claim}; umask \"$rch_umask\"; {launch}",
                 directory = quote(Path::new(path).parent().unwrap().to_str().unwrap()),
                 claim = quote(&format!("{path}.started")),
-                supervisor = quote(&supervisor),
+                launch = shell_command_with_literal_script("exec sh -c", &supervisor),
             );
         }
         let stdin_setup = if self.invocation_options.is_some() {
@@ -3444,15 +4421,22 @@ impl TransferPipeline {
         } else {
             ""
         };
-        let stdin_redirection = if self.invocation_options.is_some() {
-            "<&4 4<&-"
-        } else {
-            "</dev/null"
-        };
         let stdin_close = if self.invocation_options.is_some() {
             "exec 4<&-; "
         } else {
             ""
+        };
+        // The disk/process wrappers already contain quoted scripts. Passing
+        // their composition as one more `sh -c` argument can exceed Linux's
+        // per-argument limit before the supervisor even starts (bd-l4rh4).
+        // Feed the script literally instead; only the shell reads this stdin,
+        // while the workload still receives /dev/null. Keep nohup so channel
+        // loss cannot kill the supervisor before it publishes its receipt.
+        let delimiter = loop {
+            let candidate = format!("RCH_SUPERVISOR_{}", uuid::Uuid::new_v4().simple());
+            if !supervisor.lines().any(|line| line == candidate) {
+                break candidate;
+            }
         };
         // Each follower copies its log by byte offset and decides completion
         // itself: it samples the receipt BEFORE the size, so once the receipt
@@ -3497,7 +4481,7 @@ impl TransferPipeline {
         // ordinary compiler failure would incorrectly authorize release.
         format!(
             "set -e; rch_umask=$(umask); umask 077; mkdir -p -- {directory}; mkdir {claim}; : > {out}; : > {err}; : > {out_progress}; : > {err_progress}; umask \"$rch_umask\"; \
-             {stdin_setup}nohup sh -c {supervisor} {stdin_redirection} >{out} 2>{err} & \
+             {stdin_setup}nohup sh -s >{out} 2>{err} <<'{delimiter}' &\n{supervisor}\n{delimiter}\n\
              p=$!; {stdin_close}\
              rch_follow() {{ h=; cancelled=; trap 'cancelled=1; [ -z \"$h\" ] || kill -KILL \"$h\" 2>/dev/null || :' TERM; \
                o=0; while :; do [ -z \"$cancelled\" ] || return 1; if [ -f {done} ]; then d=1; else d=; fi; s=$(($(wc -c < \"$1\"))); \
@@ -3511,8 +4495,8 @@ impl TransferPipeline {
              rch_follow {out} {out_progress} & a=$!; rch_follow {err} {err_progress} >&2 & b=$!; \
              trap 'kill \"$a\" \"$b\" 2>/dev/null || :; wait \"$a\" 2>/dev/null || :; wait \"$b\" 2>/dev/null || :' EXIT; \
              wait \"$p\" || :; \
-             [ -f {done} ] && [ ! -L {done} ] || {{ printf '%s\\n' 'RCH: remote execution ended without a durable completion receipt; execution outcome remains unconfirmed' 2>/dev/null >> {err} || :; exit 255; }}; \
-             {sync_completion} || {{ printf '%s\\n' 'RCH: completion durability unconfirmed' 2>/dev/null >> {err} || :; exit 255; }}; \
+             [ -f {done} ] && [ ! -L {done} ] || {{ (umask 077; printf '%s\\n' 'RCH: remote execution ended without a durable completion receipt; execution outcome remains unconfirmed' 2>/dev/null >> {diagnostics}) || :; exit 255; }}; \
+             {sync_completion} || {{ (umask 077; printf '%s\\n' 'RCH: completion durability unconfirmed' 2>/dev/null >> {diagnostics}) || :; exit 255; }}; \
              last=; still=0; \
              while [ \"$(cat {out_progress} {err_progress})\" != \"$(printf 'done\\ndone')\" ]; do \
                now=$(cat {out_progress} {err_progress}); \
@@ -3524,18 +4508,18 @@ impl TransferPipeline {
             claim = quote(&format!("{path}.started")),
             out = quote(&format!("{path}.stdout")),
             err = quote(&format!("{path}.stderr")),
+            diagnostics = quote(&diagnostics),
             out_progress = quote(&format!("{path}.stdout.progress")),
             err_progress = quote(&format!("{path}.stderr.progress")),
-            supervisor = quote(&supervisor),
             done = quote(path),
             identity = quote(identity),
             directory = quote(Path::new(path).parent().unwrap().to_str().unwrap()),
             stall_ticks = stall_secs * 5,
-            sync_completion = format_args!(
+            sync_completion = sync(format!(
                 "{} && {}",
                 completion_records_fsync_command(path, false, true),
                 directory_fsync_command(Path::new(path).parent().unwrap().to_str().unwrap())
-            ),
+            )),
         )
     }
 
@@ -3546,6 +4530,8 @@ impl TransferPipeline {
         let Some((path, identity)) = &self.recovery_completion else {
             return Ok(None);
         };
+        let budget = rch_common::timing::scale_duration(Duration::from_secs(10));
+        let deadline = TokioInstant::now() + budget;
         // A rename can be visible before its directory barrier succeeds. A
         // reconnect must re-establish both barriers before trusting that name.
         let script = format!(
@@ -3564,22 +4550,31 @@ impl TransferPipeline {
                 directory_fsync_command(Path::new(path).parent().unwrap().to_str().unwrap())
             ),
         );
-        let output = tokio::time::timeout(
-            Duration::from_secs(10),
+        let output = receipt_probe_before(
+            deadline,
             // This immutable identity-bound receipt is outside source-tree
             // authority. Its probe must not wait behind the running command's
             // exclusive activity lease and stall diagnostic streaming.
-            self.worker_ssh_command_with_activity(
-                worker,
-                &["sh", "-c", &escape(Cow::from(script.as_str()))],
-                false,
-            )
-            .output(),
+            completion_probe_output(
+                self.worker_ssh_command_with_activity_and_connect_timeout(
+                    worker,
+                    &["sh", "-c", &escape(Cow::from(script.as_str()))],
+                    false,
+                    self.ssh_options
+                        .connect_timeout
+                        .min(deadline.saturating_duration_since(TokioInstant::now())),
+                ),
+                deadline,
+            ),
         )
-        .await??;
+        .await?;
         anyhow::ensure!(output.status.success(), "completion probe SSH failed");
         let text = std::str::from_utf8(&output.stdout)?.trim();
         if text.is_empty() {
+            anyhow::ensure!(
+                TokioInstant::now() < deadline,
+                "completion receipt probe timed out"
+            );
             return Ok(None);
         }
         let (observed, status) = text
@@ -3591,7 +4586,142 @@ impl TransferPipeline {
             (0..=255).contains(&status),
             "invalid remote completion status"
         );
+        anyhow::ensure!(
+            TokioInstant::now() < deadline,
+            "completion receipt probe timed out"
+        );
         Ok(Some(status))
+    }
+
+    /// Resolve native compiler output facts under the already-held source
+    /// grant. This is a bounded read-only compiler query, not a second build:
+    /// it never consumes the build's one-shot execution/completion identity.
+    pub(crate) async fn discover_compiler_outputs(
+        &self,
+        worker: &WorkerConfig,
+        query: &str,
+        toolchain: Option<&ToolchainInfo>,
+    ) -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            !self.worker_platform.is_windows() && self.source_authority_prefix.is_some(),
+            "compiler output discovery requires an owned POSIX source grant"
+        );
+        let budget = rch_common::timing::scale_duration(Duration::from_secs(30));
+        let deadline = TokioInstant::now() + budget;
+        let script = self.compiler_output_probe_script(query, toolchain);
+        let script = self.source_activity_rpc_script(&script, budget);
+        let mut command = self.worker_ssh_command_with_activity_and_connect_timeout(
+            worker,
+            &["sh", "-s"],
+            false,
+            self.ssh_options.connect_timeout.min(budget),
+        );
+        let output = rch_common::ssh::capture_control_output(
+            &mut command,
+            Some(script.as_bytes()),
+            8192,
+            64 * 1024,
+            deadline,
+        )
+        .await
+        .context("compiler output query failed")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "compiler output query failed (exit {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output.stdout)
+    }
+
+    /// Read the completed build's Ninja output graph while retaining the
+    /// original source grant. The absent-backend reply is explicit; a failed
+    /// or truncated graph query never broadens artifact publication.
+    pub(crate) async fn discover_build_system_outputs(
+        &self,
+        worker: &WorkerConfig,
+        query: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        anyhow::ensure!(
+            !self.worker_platform.is_windows() && self.source_authority_prefix.is_some(),
+            "build output discovery requires an owned POSIX source grant"
+        );
+        let budget = rch_common::timing::scale_duration(Duration::from_secs(30));
+        let deadline = TokioInstant::now() + budget;
+        let script = self.build_system_output_probe_script(query);
+        let script = self.source_activity_rpc_script(&script, budget);
+        let mut command = self.worker_ssh_command_with_activity_and_connect_timeout(
+            worker,
+            &["sh", "-s"],
+            false,
+            self.ssh_options.connect_timeout.min(budget),
+        );
+        let output = rch_common::ssh::capture_control_output(
+            &mut command,
+            Some(script.as_bytes()),
+            1024 * 1024,
+            64 * 1024,
+            deadline,
+        )
+        .await
+        .context("build output graph query failed")?;
+        Self::build_system_output_reply(output)
+    }
+
+    /// Keep a rejected query distinct from a deliberately absent backend.
+    /// Recovery must retain unresolved output authority after any other exit.
+    pub(crate) fn build_system_output_reply(
+        output: std::process::Output,
+    ) -> Result<Option<Vec<u8>>> {
+        if output.status.code() == Some(3) && output.stdout.is_empty() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            output.status.success(),
+            "build output graph query failed (exit {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(Some(output.stdout))
+    }
+
+    fn compiler_output_probe_script(
+        &self,
+        query: &str,
+        toolchain: Option<&ToolchainInfo>,
+    ) -> String {
+        let root = self.remote_path();
+        let env = self.build_remote_env_plan(&root);
+        let command = format!(
+            "{}{}",
+            env.env_prefix.prefix,
+            wrap_command_with_toolchain(query, toolchain)
+        );
+        self.output_probe_script(&command)
+    }
+
+    fn build_system_output_probe_script(&self, query: &str) -> String {
+        let env = self.build_remote_env_plan(&self.remote_path());
+        // A graph probe contains compound shell syntax. Assignment prefixes
+        // apply to the executable shell, never directly to `if` or `{`.
+        let command =
+            shell_command_with_literal_script(&format!("{}sh -c", env.env_prefix.prefix), query);
+        self.output_probe_script(&command)
+    }
+
+    fn output_probe_script(&self, command: &str) -> String {
+        let root = self.remote_path();
+        let command = format!("exec 1>&3 3>&-; {command}");
+        // The real compiler runs inside sh -lc after entering this same root.
+        // Preserve its tool lookup and forwarded/inline environment here, too.
+        // Login profiles may print banners; keep those on stderr and restore
+        // stdout only for the name query. Carry the finite command on fd 4,
+        // like normal execution, rather than imposing a shell argv-size limit.
+        let launch = shell_command_with_literal_script("sh -lc", &command);
+        format!(
+            "export LC_ALL=C; cd {} && {{\n{launch}\n}} 3>&1 1>&2",
+            escape(Cow::from(root)),
+        )
     }
 
     /// Read the complete successful invocation's Cargo records and canonical
@@ -3682,13 +4812,15 @@ impl TransferPipeline {
             expected_exit,
             log,
         );
-        let command =
-            self.worker_ssh_command(worker, &["sh", "-c", &escape(Cow::from(script.as_str()))]);
+        let deadline = Duration::from_secs(30);
+        let script = self.source_activity_rpc_script(&script, deadline);
+        let command = self.worker_ssh_command_with_activity(worker, &["sh", "-s"], false);
         collect_cargo_artifact_evidence(
             command,
             identity,
             MAX_CARGO_ARTIFACT_EVIDENCE_BYTES,
-            Duration::from_secs(30),
+            deadline,
+            Some(script.as_bytes()),
         )
         .await
     }
@@ -3859,6 +4991,133 @@ impl TransferPipeline {
         Ok(self)
     }
 
+    /// Enable automatic forwarding of validated Cargo profile settings.
+    ///
+    /// An exact allowlist entry remains effective when automatic forwarding
+    /// is disabled. Both paths enforce the same Cargo scalar-value validation.
+    #[must_use]
+    pub fn with_cargo_profile_forwarding(mut self, enabled: bool) -> Self {
+        self.forward_cargo_profile_settings = enabled;
+        self
+    }
+
+    pub fn with_disk_budget(mut self, budget: Option<rch_common::BuildDiskBudget>) -> Self {
+        self.disk_budget = budget;
+        self
+    }
+
+    pub(crate) fn with_cpu_slots(mut self, slots: Option<u32>) -> Self {
+        self.cpu_slots = slots;
+        self
+    }
+
+    /// Capture cache provenance before the original argv becomes opaque inside
+    /// Cargo isolation and source-authority wrappers. The base remains worker
+    /// local; neither a client TMPDIR nor an inherited CARGO_HOME selects it.
+    pub(crate) fn with_cargo_disk_cache(mut self, command: &str, worker: &WorkerId) -> Self {
+        self.cargo_disk_scope_captured = true;
+        self.cargo_disk_cache = None;
+        self.cargo_disk_cache_base = None;
+        if command.contains("cargo") {
+            // Cargo isolation historically also wraps non-Cargo commands whose
+            // arguments contain "cargo" (for example cargo_bridge.c). Preserve
+            // those commands while still guarding its bounded cache setup.
+            let known_non_cargo = rch_common::classify_command(command)
+                .kind
+                .is_some_and(|kind| kind.command_base() != "cargo");
+            let home = if self.compilation_kind == Some(CompilationKind::Job) {
+                // Job admission permits scripts with Cargo-looking argument
+                // data. Keep accounting for the isolated cache that the shell
+                // creates, while resolving only the job's actual env prefix.
+                crate::hook::job_disk_home_override(command)
+            } else if known_non_cargo {
+                // A native compiler's -S or CARGO_HOME macro is argument data,
+                // not an environment prefix. Other build tools and wrappers
+                // may launch nested commands; retain their conservative scope
+                // check rather than treating those argv tails as inert.
+                crate::hook::compiler_disk_home_override(command).or_else(|error| {
+                    let clears_environment = shell_words::split(command).is_ok_and(|tokens| {
+                        tokens.iter().any(|token| {
+                            matches!(token.as_str(), "-i" | "--ignore-environment" | "-S")
+                                || token.starts_with("--split-string")
+                        })
+                    });
+                    if !command.contains("CARGO_HOME") && !clears_environment {
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    }
+                })
+            } else {
+                crate::hook::cargo_disk_home_override(command)
+            };
+            let configured_home = self
+                .managed_remote_env_value("CARGO_HOME", &self.remote_path())
+                .map(|(value, _)| value)
+                .or_else(|| {
+                    self.remote_environment.get("CARGO_HOME").map(|configured| {
+                        self.env_allowlist
+                            .iter()
+                            .any(|key| key.trim() == "CARGO_HOME")
+                            .then(|| self.env_value("CARGO_HOME"))
+                            .flatten()
+                            .unwrap_or_else(|| configured.clone())
+                    })
+                });
+            let use_default_home = configured_home.is_none();
+            let home = home.and_then(|explicit| {
+                let resolved = explicit.or(configured_home);
+                anyhow::ensure!(
+                    resolved.as_ref().is_none_or(|path| {
+                        Path::new(path).is_absolute() && !path.contains('\0')
+                    }),
+                    "configured Cargo cache must use a literal absolute worker path"
+                );
+                Ok(resolved)
+            });
+            self.cargo_disk_cache = Some(CargoDiskCache {
+                name: format!(
+                    "{}{}",
+                    rch_common::RCH_CARGO_CACHE_PREFIX,
+                    crate::hook::sanitize_cargo_home_token(worker.as_str())
+                ),
+                verified: home.is_ok(),
+                additional_home: home.ok().flatten(),
+                use_default_home,
+            });
+        }
+        self
+    }
+
+    /// Place an isolated job's default Cargo cache on its frozen worker volume.
+    ///
+    /// The caller must supply the selected worker's effective staging base.
+    /// The directory is resolved on the worker before disk supervision; an
+    /// unavailable base refuses execution instead of falling back to another
+    /// filesystem. Explicit command CARGO_HOME values and non-Cargo commands
+    /// keep their existing cache selection.
+    pub(crate) fn with_cargo_disk_cache_base(mut self, base: &str) -> Result<Self> {
+        anyhow::ensure!(
+            !self.worker_platform.is_windows(),
+            "worker staging cache placement requires a POSIX worker"
+        );
+        let base = rch_common::types::validate_worker_remote_base(base, None)
+            .map_err(anyhow::Error::msg)?;
+        if self.cargo_disk_cache.as_ref().is_some_and(|cache| {
+            cache.verified && cache.use_default_home && cache.additional_home.is_none()
+        }) {
+            self.cargo_disk_cache_base = Some(base);
+        }
+        Ok(self)
+    }
+
+    /// Whether the original command selected a managed worker Cargo cache.
+    ///
+    /// Both launch isolation and the outer cache-base capture use this decision.
+    pub(crate) fn uses_managed_cargo_cache(&self) -> bool {
+        self.cargo_disk_cache.is_some()
+    }
+
     /// Force Layer 0 configuration-pack env pairs (bd-bqu38).
     ///
     /// These are resolved from the `[layer0]` config knobs by the caller and
@@ -3875,6 +5134,48 @@ impl TransferPipeline {
     pub fn with_sync_include_patterns(mut self, patterns: Vec<String>) -> Self {
         self.sync_include_patterns = Some(patterns);
         self
+    }
+
+    /// Preserve declared job outputs until the worker retains them under the
+    /// preparation receipt. Upload must not delete or overwrite the previous
+    /// run before that transaction, even when local output bytes differ.
+    /// Paths are relative to this pipeline's source root, not the job cwd.
+    pub(crate) fn with_protected_job_result_dirs(mut self, dirs: &[PathBuf]) -> Result<Self> {
+        if dirs.is_empty() {
+            return Ok(self);
+        }
+        let names = dirs
+            .iter()
+            .map(|dir| {
+                dir.to_str()
+                    .map(str::to_owned)
+                    .context("protected job output path is not UTF-8")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        rch_common::job_results::validate_result_dirs(&names).map_err(anyhow::Error::msg)?;
+        let mut ordered = dirs.to_vec();
+        ordered.sort();
+        for pattern in clean_overlay_deletion_exclude_patterns(&ordered)? {
+            // Normal uploads and tar consume the effective config exclusions;
+            // include-only metadata uploads use the priority exclusions.
+            // Both precede any include capable of selecting these paths.
+            if !self.transfer_config.exclude_patterns.contains(&pattern) {
+                self.transfer_config.exclude_patterns.push(pattern.clone());
+            }
+            if !self.sync_priority_exclude_patterns.contains(&pattern) {
+                self.sync_priority_exclude_patterns.push(pattern);
+            }
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn with_clean_overlay_deletions(mut self, deletions: &[PathBuf]) -> Result<Self> {
+        anyhow::ensure!(
+            self.sync_include_patterns.is_some(),
+            "clean-overlay deletions require explicit live-upload selection"
+        );
+        self.sync_priority_exclude_patterns = clean_overlay_deletion_exclude_patterns(deletions)?;
+        Ok(self)
     }
 
     /// Control whether sync-to-remote deletes extraneous remote files.
@@ -3896,6 +5197,24 @@ impl TransferPipeline {
         self.sync_delete = false;
         self.sync_checksum = true;
         self
+    }
+
+    /// Whether an upload stamps each file it rewrites with the worker's write
+    /// time instead of the dispatcher's mtime (bd-4ct7g).
+    ///
+    /// Cargo (like make) reuses an artifact when no input is newer than the
+    /// dep-info it stamped with the compiler's START time, a worker time. `-t`
+    /// carried the dispatcher's edit time instead, so an edit saved while a
+    /// remote build of the previous bytes was compiling arrived older than that
+    /// build's dep-info, and the next build silently reused the stale artifact.
+    /// When `--checksum` decides what is rewritten, `--no-times` makes changed
+    /// bytes newer than every artifact built from the bytes they replace, while
+    /// unchanged files are neither rewritten nor restamped, so warm artifacts
+    /// stay fresh. Without `--checksum` the size-and-mtime quick check would
+    /// never match again, and every upload would rewrite and rebuild all of
+    /// it. Owned materializations keep `-t`: their freshness ledger stamps them.
+    fn upload_restamps_changed_files(&self) -> bool {
+        self.sync_checksum && !self.owned_source_materialization
     }
 
     pub fn with_env_overrides(mut self, overrides: HashMap<String, String>) -> Self {
@@ -3922,6 +5241,28 @@ impl TransferPipeline {
     pub fn with_compilation_kind(mut self, kind: Option<CompilationKind>) -> Self {
         self.compilation_kind = kind;
         self
+    }
+
+    /// Select external scratch only after compile-only Go output preflight.
+    /// Ordinary streaming tests keep their existing runtime placement.
+    pub(crate) fn with_go_test_output(mut self, enabled: bool) -> Self {
+        self.go_test_output = enabled;
+        self
+    }
+
+    pub(crate) fn with_go_source_closure(mut self, enabled: bool) -> Self {
+        self.go_source_closure = enabled;
+        self
+    }
+
+    fn uses_external_go_runtime(&self) -> bool {
+        self.compilation_kind == Some(CompilationKind::GoBuild)
+            || (self.go_test_output && self.compilation_kind == Some(CompilationKind::GoTest))
+            || (self.go_source_closure
+                && matches!(
+                    self.compilation_kind,
+                    Some(CompilationKind::GoTest | CompilationKind::GoVet)
+                ))
     }
 
     /// Set the compilation configuration for timeout settings.
@@ -3986,15 +5327,15 @@ impl TransferPipeline {
         retry
     }
 
-    async fn artifact_retry_config(
+    async fn artifact_retrieval_plan(
         &self,
         worker: &WorkerConfig,
         remote_path: &str,
         patterns: &[String],
-    ) -> Result<RetryConfig> {
+    ) -> Result<RetrievalPlan> {
         // Both artifact builders use the same flavour-specific integrity
         // policy. Only checksummed staging can earn allocation reuse credit.
-        self.retrieval_retry_config_inner(
+        self.retrieval_plan(
             || self.build_retrieve_command(worker, remote_path, patterns),
             Self::artifact_integrity_arg(self.resolved_rsync().flavor) == "--checksum",
         )
@@ -4002,7 +5343,10 @@ impl TransferPipeline {
     }
 
     async fn retrieval_retry_config(&self, command: impl Fn() -> Command) -> Result<RetryConfig> {
-        self.retrieval_retry_config_inner(command, false).await
+        // A declared result directory still needs its directory materialized,
+        // including when it is empty. Only implicit artifact collection may
+        // use the verified-empty selection to omit a second connection.
+        Ok(self.retrieval_plan(command, false).await?.retry_config)
     }
 
     /// Openrsync does not universally implement --checksum. Never fall back
@@ -4014,11 +5358,11 @@ impl TransferPipeline {
         }
     }
 
-    async fn retrieval_retry_config_inner(
+    async fn retrieval_plan(
         &self,
         command: impl Fn() -> Command,
         checksummed: bool,
-    ) -> Result<RetryConfig> {
+    ) -> Result<RetrievalPlan> {
         let fallback = self.effective_rsync_retry_config();
         let estimate = self
             .execute_retrieval_rsync(
@@ -4061,7 +5405,27 @@ impl TransferPipeline {
                         total_timeout_ms = retry.total_timeout_ms,
                         "Artifact retrieval budget from selected remote files"
                     );
-                    return Ok(retry);
+                    let empty_selection = (output.stderr.is_empty()
+                        && detect_partial_transfer(&String::from_utf8_lossy(&output.stdout))
+                            .is_none()
+                        && retrieval_space::RsyncStoragePlan::empty_selection(&output.stdout)
+                            .is_some())
+                    .then(|| ArtifactRetrieval {
+                        stats: SyncResult {
+                            bytes_transferred: parse_rsync_bytes(
+                                &String::from_utf8_lossy(&output.stdout),
+                                RsyncTransferDirection::Download,
+                            ),
+                            files_transferred: 0,
+                            duration_ms: 0,
+                        },
+                        manifest_regular_files: Vec::new(),
+                        matched_regular_files: Some(0),
+                    });
+                    return Ok(RetrievalPlan {
+                        retry_config: retry,
+                        empty_selection,
+                    });
                 }
                 warn!("Artifact size estimate missing; retaining configured retrieval budget");
             }
@@ -4069,6 +5433,9 @@ impl TransferPipeline {
                 "Artifact size estimate failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             ),
+            // The receiver has already been stopped and reaped. Preserve the
+            // typed acknowledgment so same-job recovery can retry collection.
+            Err(error) if error.is::<RetrievalCancelled>() => return Err(error),
             Err(error) => warn!(
                 "Artifact size estimate failed: {error}; retaining configured retrieval budget"
             ),
@@ -4079,7 +5446,10 @@ impl TransferPipeline {
             self.project_root == self.retrieval_reference_root,
             "cannot establish artifact size for durable retrieval staging; outputs and ownership retained"
         );
-        Ok(fallback)
+        Ok(RetrievalPlan {
+            retry_config: fallback,
+            empty_selection: None,
+        })
     }
 
     fn check_retrieval_space(&self, selected_bytes: u64) -> Result<()> {
@@ -4164,6 +5534,20 @@ impl TransferPipeline {
             worker_id: worker.id.to_string(),
             phase: "source_sync",
         })
+    }
+
+    /// A local progress timeout cannot close a half-open worker SSH channel.
+    /// rsync forwards this I/O-idle bound to its actual server, so the receiver
+    /// or sender can relinquish activity without a live dispatcher. Preserve
+    /// the established zero opt-out for source synchronization; timeout never
+    /// releases the durable source claim or acknowledges preparation cleanup.
+    fn append_source_rsync_io_timeout(&self, command: &mut Command) {
+        let seconds = self.transfer_config.source_sync_silence_timeout_secs;
+        if seconds != 0 {
+            command.arg(rsync_io_timeout_arg(std::time::Duration::from_secs(
+                seconds,
+            )));
+        }
     }
 
     /// Override the remote project path used for sync and command execution.
@@ -4259,6 +5643,114 @@ impl TransferPipeline {
         self
     }
 
+    /// Enable immutable archive reuse only after the caller holds the durable
+    /// source and paired target grants. Ordinary mirrors never enter this path.
+    pub(crate) fn with_clean_overlay_archive_cache(
+        mut self,
+        min_free_bytes: Option<u64>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            !self.worker_platform.is_windows() && self.source_authority_prefix.is_some(),
+            "Git archive reuse requires a durable POSIX source grant"
+        );
+        let source = self.remote_path();
+        let target = self
+            .remote_cargo_target_dir_override
+            .as_deref()
+            .context("Git archive reuse requires a persistent paired target")?;
+        anyhow::ensure!(
+            source.starts_with('/')
+                && target.starts_with('/')
+                && !Path::new(target).starts_with(&source)
+                && !Path::new(&source).starts_with(target),
+            "Git archive cache must be outside the selected source root"
+        );
+        let selected_root = std::fs::canonicalize(&self.project_root)
+            .context("resolve selected repository for Git archive cache")?;
+        let mut slot = blake3::Hasher::new();
+        slot.update(b"rch-clean-overlay-git-archive-v1\0");
+        slot.update(selected_root.as_os_str().as_encoded_bytes());
+        self.clean_overlay_archive_cache = Some(GitArchiveCache {
+            slot: slot.finalize().to_hex().to_string(),
+            min_free_bytes: min_free_bytes.unwrap_or(1 << 30),
+        });
+        Ok(self)
+    }
+
+    fn git_archive_cache_script(
+        &self,
+        operation: GitArchiveCacheOperation,
+        digest: &str,
+        payload_bytes: u64,
+    ) -> Result<String> {
+        let cache = self
+            .clean_overlay_archive_cache
+            .as_ref()
+            .context("Git archive cache is not enabled")?;
+        let target = self
+            .remote_cargo_target_dir_override
+            .as_deref()
+            .context("Git archive cache has no paired target")?;
+        let source = self.remote_path();
+        // Probe before preparing source: an older deployed worker must not
+        // silently bypass the native protocol. The same guarded mkdir as the
+        // cold rsync receiver then prepares sibling source roots under the
+        // existing durable grant. The helper never creates target ancestors.
+        Ok(format!(
+            r#"set -eu
+{locate}
+if ! rch_wkr_locate; then
+    printf '%s\n' 'RCH_GIT_ARCHIVE_CACHE_ERROR: rch-wkr is not installed on this worker' >&2
+    exit 74
+fi
+if ! rch_archive_version=$("$RCH_WKR" git-archive-cache probe) \
+    || [ "$rch_archive_version" != 'rch-wkr git-archive-cache v1' ]; then
+    printf '%s\n' 'RCH_GIT_ARCHIVE_CACHE_ERROR: deploy the matching rch-wkr with git-archive-cache support' >&2
+    exit 74
+fi
+{guard} || exit 73
+umask 0022
+mkdir -p {source}
+"$RCH_WKR" git-archive-cache {operation} {source} {target} {slot} {digest} {size} {reserve}"#,
+            locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+            guard = live_checkout_sync_guard(&source),
+            source = escape(Cow::Borrowed(&source)),
+            target = escape(Cow::Borrowed(target)),
+            operation = operation.as_str(),
+            slot = escape(Cow::Borrowed(&cache.slot)),
+            digest = escape(Cow::Borrowed(digest)),
+            size = payload_bytes,
+            reserve = cache.min_free_bytes,
+        ))
+    }
+
+    #[cfg(unix)]
+    async fn git_archive_sha256(path: &Path) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut archive = tokio::fs::File::open(path)
+            .await
+            .context("open selected Git archive for hashing")?;
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            let read = archive
+                .read(&mut buffer)
+                .await
+                .context("hash selected Git archive")?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&buffer[..read]);
+        }
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut digest = String::with_capacity(64);
+        for byte in hash.finalize().iter().copied() {
+            digest.push(char::from(HEX[usize::from(byte >> 4)]));
+            digest.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        Ok(digest)
+    }
+
     fn remote_cargo_target_dir_for_remote_path(&self, remote_path: &str) -> String {
         if let Some(override_path) = &self.remote_cargo_target_dir_override {
             return override_path.clone();
@@ -4287,7 +5779,7 @@ impl TransferPipeline {
     }
 
     fn env_value(&self, key: &str) -> Option<String> {
-        if let Some(ref overrides) = self.env_overrides
+        if let Some(overrides) = &self.env_overrides
             && let Some(value) = overrides.get(key)
         {
             return Some(value.clone());
@@ -4301,9 +5793,11 @@ impl TransferPipeline {
     /// Returns `Some((value, ensure_dir))` for a managed key, or `None` for any
     /// other key. This is the single source of truth for managed placement,
     /// shared by [`Self::rewrite_remote_env_value`] (rewrites a forwarded value)
-    /// and [`Self::build_remote_env_plan`] (injects the key unconditionally). All
-    /// managed paths sit under `<remote_path>/.rch-*` so they land in the
-    /// managed `/data/tmp` build zone and are reclaimable.
+    /// and [`Self::build_remote_env_plan`] (injects the key unconditionally).
+    /// Ordinary commands keep managed paths under `<remote_path>/.rch-*`.
+    /// Direct Go builds instead use their explicitly granted external target
+    /// for scratch and caches. Package discovery and go:embed must not see
+    /// directories created by the execution wrapper in the source tree.
     fn managed_remote_env_value(&self, key: &str, remote_path: &str) -> Option<(String, String)> {
         if let Some((_, value)) = self
             .execution_storage
@@ -4313,7 +5807,17 @@ impl TransferPipeline {
         {
             return Some((value.clone(), value));
         }
-        let go_base = format!("{remote_path}/.rch-go");
+        let runtime_root = if self.uses_external_go_runtime() {
+            // Admission supplies this external target and includes it in the
+            // source/target ownership grant. Do not invent an unowned sibling
+            // for direct callers that have no admitted target override.
+            self.remote_cargo_target_dir_override
+                .as_deref()
+                .unwrap_or(remote_path)
+        } else {
+            remote_path
+        };
+        let go_base = format!("{runtime_root}/.rch-go");
         match key {
             // Absolute or host-specific target directories are brittle on workers.
             // Force a remote-scoped target dir rooted in the synchronized project.
@@ -4322,11 +5826,22 @@ impl TransferPipeline {
                 Some((target_dir.clone(), target_dir))
             }
             // Temporary directories may point to host-only volatile mounts.
-            // Keep temp files project-scoped on the worker for stability.
+            // Use the granted runtime root, outside sources for direct Go.
             "TMPDIR" | "TMP" | "TEMP" => {
                 let temp_dir = self
                     .managed_job_tmp_dir()
-                    .unwrap_or_else(|| format!("{remote_path}/.rch-tmp"));
+                    .unwrap_or_else(|| format!("{runtime_root}/.rch-tmp"));
+                Some((temp_dir.clone(), temp_dir))
+            }
+            // Go's own work directory takes precedence over TMPDIR. Only
+            // admitted direct Go builds acquire this additional managed key.
+            "GOTMPDIR"
+                if self.uses_external_go_runtime()
+                    && self.remote_cargo_target_dir_override.is_some() =>
+            {
+                let temp_dir = self
+                    .managed_job_tmp_dir()
+                    .unwrap_or_else(|| format!("{runtime_root}/.rch-tmp"));
                 Some((temp_dir.clone(), temp_dir))
             }
             // Go build cache, module cache, and GOPATH — pin under the managed
@@ -4356,6 +5871,31 @@ impl TransferPipeline {
                 self.job_tmp_token
             )
         })
+    }
+
+    /// Runtime assignments for the inner direct-Go execution guard. Apply
+    /// these after the caller's `env` wrappers so an inline cache assignment
+    /// or `env -i` cannot bypass the already granted and budgeted directories.
+    pub(crate) fn managed_go_runtime_environment(&self) -> Option<BTreeMap<String, String>> {
+        if !self.uses_external_go_runtime() {
+            return None;
+        }
+        let target = self.remote_cargo_target_dir_override.as_deref()?;
+        [
+            "GOCACHE",
+            "GOMODCACHE",
+            "GOPATH",
+            "GOTMPDIR",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+        ]
+        .into_iter()
+        .map(|key| {
+            self.managed_remote_env_value(key, target)
+                .map(|(value, _)| (key.to_owned(), value))
+        })
+        .collect()
     }
 
     fn rewrite_remote_env_value(
@@ -4395,13 +5935,54 @@ impl TransferPipeline {
     }
 
     fn build_remote_env_plan(&self, remote_path: &str) -> RemoteEnvPlan {
+        self.build_remote_env_plan_with_environment(
+            remote_path,
+            std::env::vars_os().filter_map(|(key, value)| {
+                Some((key.into_string().ok()?, value.into_string().ok()?))
+            }),
+        )
+    }
+
+    fn build_remote_env_plan_with_environment(
+        &self,
+        remote_path: &str,
+        inherited: impl IntoIterator<Item = (String, String)>,
+    ) -> RemoteEnvPlan {
+        use rch_common::config::env::{
+            cargo_profile_env_is_safe, cargo_profile_env_key_is_supported,
+        };
+
+        // Snapshot once per invocation. Explicit overrides replace inherited
+        // values before validation, so a rejected override cannot resurrect a
+        // different value from the dispatcher's environment.
+        let mut environment = inherited
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if let Some(overrides) = &self.env_overrides {
+            environment.extend(
+                overrides
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        let mut allowlist = self.env_allowlist.clone();
+        if self.forward_cargo_profile_settings {
+            for key in environment
+                .keys()
+                .filter(|key| cargo_profile_env_key_is_supported(key))
+            {
+                if !allowlist.iter().any(|existing| existing.trim() == key) {
+                    allowlist.push(key.clone());
+                }
+            }
+        }
         let mut parts = Vec::new();
         let mut applied = Vec::new();
         let mut rejected = Vec::new();
         let mut ensure_dirs = Vec::new();
         let mut restricted_dirs = Vec::new();
 
-        let mut keys = self.env_allowlist.clone();
+        let mut keys = allowlist;
         for key in self.remote_environment.keys() {
             if !keys.iter().any(|existing| existing.trim() == key) {
                 keys.push(key.clone());
@@ -4420,7 +6001,7 @@ impl TransferPipeline {
         }
         for raw_key in &keys {
             let key = raw_key.trim();
-            if key.is_empty() {
+            if key.is_empty() || applied.iter().any(|existing| existing == key) {
                 continue;
             }
             if !is_valid_env_key(key) {
@@ -4443,12 +6024,14 @@ impl TransferPipeline {
             }
 
             // Profile defaults do not implicitly forward the controller's environment.
-            let forwarded = self
+            let forwarded = (self
                 .env_allowlist
                 .iter()
                 .any(|allowed| allowed.trim() == key)
-                .then(|| self.env_value(key))
-                .flatten();
+                || (self.forward_cargo_profile_settings
+                    && cargo_profile_env_key_is_supported(key)))
+            .then(|| environment.get(key).cloned())
+            .flatten();
             let explicit_managed = self
                 .invocation_options
                 .as_ref()
@@ -4460,6 +6043,17 @@ impl TransferPipeline {
             else {
                 continue;
             };
+
+            if cargo_profile_env_key_is_supported(key)
+                && !cargo_profile_env_is_safe(key, &original_value)
+            {
+                info!(
+                    "Rejecting env var '{}': invalid Cargo artifact-size setting",
+                    key
+                );
+                rejected.push(key.to_string());
+                continue;
+            }
 
             let (effective_value, ensure_dir, rewritten) =
                 self.rewrite_remote_env_value(key, &original_value, remote_path);
@@ -4484,7 +6078,7 @@ impl TransferPipeline {
                 if !ensure_dirs.iter().any(|existing| existing == &dir) {
                     ensure_dirs.push(dir.clone());
                 }
-                if matches!(key, "TMPDIR" | "TMP" | "TEMP")
+                if matches!(key, "GOTMPDIR" | "TMPDIR" | "TMP" | "TEMP")
                     && !restricted_dirs.iter().any(|existing| existing == &dir)
                 {
                     restricted_dirs.push(dir);
@@ -4517,7 +6111,9 @@ impl TransferPipeline {
                 .into_iter()
                 .map(|(key, _)| key),
         );
-        if self.managed_job_tmp_dir().is_some() {
+        if self.managed_job_tmp_dir().is_some()
+            || (self.uses_external_go_runtime() && self.remote_cargo_target_dir_override.is_some())
+        {
             managed_keys.extend(["TMP".to_owned(), "TEMP".to_owned()]);
         }
         for key in &managed_keys {
@@ -4534,7 +6130,7 @@ impl TransferPipeline {
             if !ensure_dirs.iter().any(|existing| existing == &ensure_dir) {
                 ensure_dirs.push(ensure_dir.clone());
             }
-            if matches!(key.as_str(), "TMPDIR" | "TMP" | "TEMP")
+            if matches!(key.as_str(), "GOTMPDIR" | "TMPDIR" | "TMP" | "TEMP")
                 && !restricted_dirs
                     .iter()
                     .any(|existing| existing == &ensure_dir)
@@ -4545,13 +6141,12 @@ impl TransferPipeline {
             applied.push(key.to_string());
         }
 
-        // Remote loop-break (see REMOTE_LOOP_BREAK_ENV): stop the worker's own
+        // Remote loop-break (see REMOTE_LOOP_BREAK_ENVS): stop the worker's own
         // cargo shim from offloading the job onward. Injected unconditionally
         // and last-wins over a forwarded value, because a caller that exported
         // RCH_CARGO_WRAPPER_BYPASS=0 locally must not be able to re-arm the
         // shim on the worker and reintroduce the bounce.
-        {
-            let (key, value) = REMOTE_LOOP_BREAK_ENV;
+        for &(key, value) in REMOTE_LOOP_BREAK_ENVS {
             if let Some(escaped) = shell_escape_value(value) {
                 let assignment_prefix = format!("{key}=");
                 parts.retain(|part| !part.starts_with(&assignment_prefix));
@@ -4695,19 +6290,17 @@ impl TransferPipeline {
         )
     }
 
+    pub(crate) fn source_content_priority_excludes(&self) -> &[String] {
+        &self.sync_priority_exclude_patterns
+    }
+
     fn append_sync_filter_args(&self, cmd: &mut Command, effective_excludes: &[String]) {
         if let Some(include_patterns) = &self.sync_include_patterns {
-            for pattern in REMOTE_RUNTIME_EXCLUDE_PATTERNS
-                .iter()
-                .chain(SOURCE_EPHEMERAL_EXCLUDE_PATTERNS)
-            {
-                cmd.arg("--exclude").arg(pattern);
-            }
-            cmd.arg("--prune-empty-dirs");
-            for pattern in include_patterns {
-                cmd.arg("--include").arg(pattern);
-            }
-            cmd.arg("--exclude").arg("*");
+            append_clean_overlay_sync_filters(
+                cmd,
+                include_patterns,
+                &self.sync_priority_exclude_patterns,
+            );
         } else {
             // rsync is first-match-wins. Carve tracked inputs out of the
             // build-output excludes before those are emitted (#113), but only
@@ -4729,24 +6322,63 @@ impl TransferPipeline {
         }
     }
 
-    /// Enumerate the exact regular-file universe selected by the upload's
-    /// rsync filters without creating or changing a destination tree.
+    /// Enumerate the exact regular-file and symlink universe selected by the
+    /// upload's rsync filters without creating or changing a destination tree.
     ///
     /// Reusing rsync for selection is deliberate: a second glob interpreter
     /// would eventually drift from rsync's first-match-wins semantics and let a
-    /// receipt authenticate a different set of files than the transfer itself.
+    /// receipt authenticate a different set of entries than the transfer itself.
+    #[cfg(test)]
     pub(crate) async fn enumerate_source_content_files(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.enumerate_source_content_selection().await?.0)
+    }
+
+    /// Files and directories from the same rsync invocation. Empty directories
+    /// are transfer inputs too, although the receipt hashes regular files and
+    /// root-confined symlinks only.
+    pub(crate) async fn enumerate_source_content_selection(
+        &self,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         if self.worker_platform.is_windows() {
             anyhow::bail!("source-content receipts require the rsync transport");
         }
-        self.enumerate_source_upload_files().await
+        self.enumerate_source_upload_selection(true, false).await
+    }
+
+    /// Enumerate a manifest-only skeleton with the same exclusions as the
+    /// complete worker namespace barrier. Ordinary overlay/config filters
+    /// must never hide a selected input from this comparison.
+    pub(crate) async fn enumerate_clean_overlay_source_namespace(
+        &self,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        anyhow::ensure!(
+            !self.worker_platform.is_windows(),
+            "source-content receipts require the rsync transport"
+        );
+        self.enumerate_source_upload_selection(true, true).await
     }
 
     // Selection runs entirely locally. Windows include-only tar uploads must
     // use the same rsync filters as POSIX uploads, without enabling the separate
-    // remote source-content receipt protocol on Windows.
-    async fn enumerate_source_upload_files(&self) -> Result<Vec<PathBuf>> {
-        let effective_excludes = self.get_effective_excludes();
+    // remote source-content receipt protocol or symlinks on Windows.
+    pub(crate) async fn enumerate_source_upload_files(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .enumerate_source_upload_selection(false, false)
+            .await?
+            .0)
+    }
+
+    async fn enumerate_source_upload_selection(
+        &self,
+        collect_directories: bool,
+        namespace_only: bool,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        self.validate_transfer_roots(&self.remote_path())?;
+        let effective_excludes = if namespace_only {
+            Self::clean_overlay_namespace_excludes()
+        } else {
+            self.get_effective_excludes()
+        };
         let nonexistent_destination = std::env::temp_dir().join(format!(
             "rch-source-content-enumeration-{}",
             uuid::Uuid::new_v4()
@@ -4756,7 +6388,13 @@ impl TransferPipeline {
             .arg("--out-format=%i\t%n")
             .args(capabilities.no_motd_args());
         add_portable_rsync_archive_args(&mut cmd);
-        self.append_sync_filter_args(&mut cmd, &effective_excludes);
+        if namespace_only {
+            for pattern in &effective_excludes {
+                cmd.arg("--exclude").arg(pattern);
+            }
+        } else {
+            self.append_sync_filter_args(&mut cmd, &effective_excludes);
+        }
         cmd.arg(format!("{}/", self.project_root.display()))
             .arg(format!("{}/", nonexistent_destination.display()));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -4765,6 +6403,7 @@ impl TransferPipeline {
             cmd,
             "source-content transfer-universe enumeration",
             self.source_sync_attempt_timeout(&effective_excludes),
+            None,
         )
         .await?;
         if !output.status.success() {
@@ -4784,6 +6423,7 @@ impl TransferPipeline {
         let stdout = std::str::from_utf8(&output.stdout)
             .context("source-content enumeration output was not UTF-8")?;
         let mut paths = Vec::new();
+        let mut directories = Vec::new();
         for line in stdout.lines() {
             if line.is_empty() || line.starts_with("created directory ") {
                 continue;
@@ -4791,10 +6431,15 @@ impl TransferPipeline {
             let (itemized, raw_path) = line.split_once('\t').ok_or_else(|| {
                 anyhow::anyhow!("unexpected source-content enumeration line: {line:?}")
             })?;
-            if itemized.as_bytes().get(1) == Some(&b'd') {
+            let item_type = itemized.as_bytes().get(1).copied();
+            let directory = item_type == Some(b'd');
+            if directory && (!collect_directories || raw_path == "./") {
                 continue;
             }
-            if itemized.as_bytes().get(1) != Some(&b'f') {
+            let allowed = directory
+                || item_type == Some(b'f')
+                || (collect_directories && item_type == Some(b'L'));
+            if !allowed {
                 anyhow::bail!(
                     "source-content proof refuses non-regular rsync item {itemized:?} at {raw_path:?}"
                 );
@@ -4811,38 +6456,67 @@ impl TransferPipeline {
             {
                 anyhow::bail!("unsafe source-content path emitted by rsync: {raw_path:?}");
             }
-            paths.push(PathBuf::from(relative));
+            if directory {
+                directories.push(PathBuf::from(relative));
+            } else {
+                paths.push(PathBuf::from(relative));
+            }
         }
         paths.sort();
         if paths.windows(2).any(|pair| pair[0] == pair[1]) {
             anyhow::bail!("source-content enumeration emitted duplicate paths");
         }
-        Ok(paths)
+        directories.sort();
+        if directories.windows(2).any(|pair| pair[0] == pair[1]) {
+            anyhow::bail!("source-content enumeration emitted duplicate directories");
+        }
+        Ok((paths, directories))
     }
 
     fn build_source_content_rsync_barrier_command(
         &self,
         worker: &WorkerConfig,
         effective_excludes: &[String],
-        owned_managed_timestamps: Option<bool>,
+        policy: SourceContentBarrier,
+    ) -> Command {
+        self.build_source_content_rsync_barrier_with_byte_check(
+            worker,
+            effective_excludes,
+            policy,
+            SourceContentByteCheck::Checksum,
+        )
+    }
+
+    fn build_source_content_rsync_barrier_with_byte_check(
+        &self,
+        worker: &WorkerConfig,
+        effective_excludes: &[String],
+        policy: SourceContentBarrier,
+        byte_check: SourceContentByteCheck,
     ) -> Command {
         let remote_path = self.remote_path();
         let escaped_remote_path = escape(Cow::from(&remote_path));
         let destination = self.rsync_remote_spec(worker, &remote_path);
-        let identity_file = shellexpand::tilde(&worker.identity_file);
-        let ssh_command = source_content_barrier::ssh_command(
-            &self.build_rsync_ssh_command(identity_file.as_ref()),
-        );
+        let ssh_command =
+            source_content_barrier::ssh_command(&self.build_rsync_ssh_command(worker));
 
         let (mut cmd, capabilities) = self.rsync_command();
-        let receiver = if owned_managed_timestamps.is_some() {
-            self.source_rsync_path("rsync".to_owned())
-        } else {
-            self.source_rsync_path(format!("mkdir -p {} && rsync", escaped_remote_path))
+        let receiver = match policy {
+            SourceContentBarrier::Ordinary => {
+                self.source_rsync_path(format!("mkdir -p {} && rsync", escaped_remote_path))
+            }
+            SourceContentBarrier::Owned { .. }
+            | SourceContentBarrier::CleanOverlay
+            | SourceContentBarrier::CleanOverlayNamespace => {
+                self.source_rsync_path("rsync".to_owned())
+            }
         };
-        cmd.arg("-azn")
-            .arg("--checksum")
-            .arg("--itemize-changes")
+        self.append_source_rsync_io_timeout(&mut cmd);
+        cmd.arg("-azn");
+        if byte_check == SourceContentByteCheck::Checksum {
+            cmd.arg("--checksum");
+        }
+        cmd.arg("--itemize-changes")
             .arg("--out-format=%i\t%n")
             .args(capabilities.no_motd_args())
             .arg("-e")
@@ -4850,17 +6524,91 @@ impl TransferPipeline {
             .arg("--rsync-path")
             .arg(receiver);
         add_portable_rsync_archive_args(&mut cmd);
-        if self.sync_delete || owned_managed_timestamps.is_some() {
+        if matches!(
+            policy,
+            SourceContentBarrier::Owned { .. } | SourceContentBarrier::CleanOverlayNamespace
+        ) || (matches!(policy, SourceContentBarrier::Ordinary) && self.sync_delete)
+        {
             cmd.arg("--delete");
         }
-        if owned_managed_timestamps == Some(true) {
+        let worker_timestamps = match policy {
+            SourceContentBarrier::Owned { managed_timestamps } => managed_timestamps,
+            SourceContentBarrier::CleanOverlay | SourceContentBarrier::CleanOverlayNamespace => {
+                true
+            }
+            // The upload stamped the files it rewrote on the worker (bd-4ct7g).
+            SourceContentBarrier::Ordinary => self.upload_restamps_changed_files(),
+        };
+        if worker_timestamps {
             cmd.arg("--no-times");
+            if byte_check == SourceContentByteCheck::MetadataOnly {
+                // Managed or upload-assigned source timestamps intentionally
+                // differ from the dispatcher's. Without --size-only, rsync's
+                // quick check would request file transfers for those known
+                // differences even with --no-times. SHA-256 remains a
+                // separate mandatory part of the composed proof; size alone
+                // proves no bytes.
+                cmd.arg("--size-only");
+            }
         }
-        self.append_sync_filter_args(&mut cmd, effective_excludes);
+        if matches!(policy, SourceContentBarrier::CleanOverlayNamespace) {
+            // Zero-byte placeholders describe names only. Skip existing-file
+            // updates, while this dry-run reports missing selected paths and
+            // --delete reports every unselected receiver entry. The private
+            // skeleton's directory permissions are not selected source modes.
+            // Byte/type/mode verification remains the complete manifest
+            // verifier's obligation.
+            cmd.arg("--ignore-existing").arg("--no-perms");
+            for pattern in Self::clean_overlay_namespace_excludes() {
+                cmd.arg("--exclude").arg(pattern);
+            }
+        } else {
+            self.append_sync_filter_args(&mut cmd, effective_excludes);
+        }
         cmd.arg(format!("{}/", self.project_root.display()))
             .arg(destination);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd
+    }
+
+    /// Check selected metadata and the receiver namespace within a complete
+    /// source-manifest proof, without hashing the same file bytes twice.
+    ///
+    /// Success is NOT a content proof: the caller must verify every remote
+    /// SHA-256 against its captured manifest and then recapture local inputs.
+    /// Only the durable receipt path, holding its source grant throughout
+    /// those steps, may use this comparison. Standalone barriers below retain
+    /// checksums and remain the fallback without explicit source authority.
+    pub(crate) async fn verify_source_content_manifest_namespace(
+        &self,
+        worker: &WorkerConfig,
+        policy: SourceContentBarrier,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.worker_platform.is_windows() && self.source_authority_prefix.is_some(),
+            "manifest namespace verification requires the Unix source grant"
+        );
+        if matches!(policy, SourceContentBarrier::CleanOverlay) {
+            anyhow::ensure!(
+                self.sync_include_patterns.is_some() && !self.sync_delete && self.sync_checksum,
+                "clean-overlay source verification requires a granted checksum overlay pipeline"
+            );
+        }
+        let effective_excludes = self.get_effective_excludes();
+        let command = self.build_source_content_rsync_barrier_with_byte_check(
+            worker,
+            &effective_excludes,
+            policy,
+            SourceContentByteCheck::MetadataOnly,
+        );
+        let output = run_source_content_rsync_capture(
+            command,
+            "source-content manifest metadata and namespace barrier",
+            self.source_sync_attempt_timeout(&effective_excludes),
+            None,
+        )
+        .await?;
+        source_content_barrier::verify_output(&output).map_err(anyhow::Error::msg)
     }
 
     /// Prove that a checksum-aware rsync would transfer no selected file and
@@ -4875,13 +6623,17 @@ impl TransferPipeline {
             anyhow::bail!("source-content receipts require the rsync transport");
         }
         let effective_excludes = self.get_effective_excludes();
-        let cmd =
-            self.build_source_content_rsync_barrier_command(worker, &effective_excludes, None);
+        let cmd = self.build_source_content_rsync_barrier_command(
+            worker,
+            &effective_excludes,
+            SourceContentBarrier::Ordinary,
+        );
 
         let output = run_source_content_rsync_capture(
             cmd,
             "source-content rsync no-delta barrier",
             self.source_sync_attempt_timeout(&effective_excludes),
+            None,
         )
         .await?;
         source_content_barrier::verify_output(&output).map_err(anyhow::Error::msg)
@@ -4904,12 +6656,83 @@ impl TransferPipeline {
         let cmd = self.build_source_content_rsync_barrier_command(
             worker,
             &effective_excludes,
-            Some(managed_timestamps),
+            SourceContentBarrier::Owned { managed_timestamps },
         );
         let output = run_source_content_rsync_capture(
             cmd,
             "owned source-content rsync no-delta barrier",
             self.source_sync_attempt_timeout(&effective_excludes),
+            None,
+        )
+        .await?;
+        source_content_barrier::verify_output(&output).map_err(anyhow::Error::msg)
+    }
+
+    /// Check selected overlay bytes after the clean source/target pair has
+    /// refreshed source timestamps. The immutable Git baseline can contain
+    /// paths absent from the live overlay, so this barrier never treats those
+    /// baseline files as surplus. The complete manifest verifies them too.
+    pub(crate) async fn verify_clean_overlay_source_content_rsync_barrier(
+        &self,
+        worker: &WorkerConfig,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.worker_platform.is_windows()
+                && self.source_authority_prefix.is_some()
+                && self.sync_include_patterns.is_some()
+                && !self.sync_delete
+                && self.sync_checksum,
+            "clean-overlay source verification requires a granted checksum overlay pipeline"
+        );
+        let effective_excludes = self.get_effective_excludes();
+        let cmd = self.build_source_content_rsync_barrier_command(
+            worker,
+            &effective_excludes,
+            SourceContentBarrier::CleanOverlay,
+        );
+        let output = run_source_content_rsync_capture(
+            cmd,
+            "clean-overlay source-content rsync no-delta barrier",
+            self.source_sync_attempt_timeout(&effective_excludes),
+            None,
+        )
+        .await?;
+        source_content_barrier::verify_output(&output).map_err(anyhow::Error::msg)
+    }
+
+    fn clean_overlay_namespace_excludes() -> Vec<String> {
+        REMOTE_RUNTIME_EXCLUDE_PATTERNS
+            .iter()
+            .copied()
+            // The resumable archive transport owns only this exact root
+            // filename. A similarly named file elsewhere is still source.
+            .chain(std::iter::once("/.rch-clean-overlay-base.tar"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Reject surplus worker paths against a bounded manifest-only skeleton.
+    /// No receiver mutation is possible: the command is always a dry-run, the
+    /// source grant is checked, and the receiver never creates a directory.
+    pub(crate) async fn verify_clean_overlay_source_namespace(
+        &self,
+        worker: &WorkerConfig,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.worker_platform.is_windows() && self.source_authority_prefix.is_some(),
+            "clean-overlay namespace verification requires the Unix source grant"
+        );
+        let effective_excludes = Self::clean_overlay_namespace_excludes();
+        let command = self.build_source_content_rsync_barrier_command(
+            worker,
+            &effective_excludes,
+            SourceContentBarrier::CleanOverlayNamespace,
+        );
+        let output = run_source_content_rsync_capture(
+            command,
+            "clean-overlay complete source namespace barrier",
+            self.source_sync_attempt_timeout(&effective_excludes),
+            None,
         )
         .await?;
         source_content_barrier::verify_output(&output).map_err(anyhow::Error::msg)
@@ -4981,13 +6804,12 @@ impl TransferPipeline {
 
     /// Retrieval-side excludes used when pulling artifacts back from the worker.
     ///
-    /// This is intentionally narrower than upload filtering. Upload wants broad
-    /// project hygiene exclusions (`target/`, `dist/`, coverage caches, etc.),
-    /// but retrieval still needs to descend into artifact roots like `target/`
-    /// and `build/`. The retrieval pass applies runtime scratch guards plus
-    /// project-local `.rchignore` directory patterns that cannot hide the
-    /// requested artifacts. File globs and artifact-root directories are skipped
-    /// because rsync evaluates these excludes before the artifact includes.
+    /// This is intentionally narrower than upload filtering. Whole artifact
+    /// roots and file globs cannot suppress requested outputs, but directory
+    /// rules may prune caches beneath a broad artifact include. Read policy
+    /// from the original project and the caller-owned target tree, never the
+    /// private staging directory. Rebase project-relative rules when pulling
+    /// from a separate Cargo target root (issue #148).
     fn get_retrieval_excludes(&self, artifact_patterns: &[String]) -> Vec<String> {
         let mut excludes = Vec::new();
 
@@ -4997,29 +6819,56 @@ impl TransferPipeline {
             }
         }
 
-        let rchignore_path = self.retrieval_reference_root.join(".rchignore");
-        if let Ok(patterns) = parse_rchignore(&rchignore_path) {
-            let original_count = excludes.len();
+        let mut policies = vec![(
+            &self.retrieval_filter_root,
+            self.transfer_config
+                .exclude_patterns
+                .iter()
+                .map(|pattern| normalize_config_exclude_pattern(pattern).to_owned())
+                .collect::<Vec<_>>(),
+        )];
+        if let Ok(patterns) = parse_rchignore(&self.retrieval_filter_root.join(".rchignore")) {
+            policies.push((&self.retrieval_filter_root, patterns));
+        }
+        if self.retrieval_reference_root != self.retrieval_filter_root
+            && let Ok(patterns) = parse_rchignore(&self.retrieval_reference_root.join(".rchignore"))
+        {
+            policies.push((&self.retrieval_reference_root, patterns));
+        }
+
+        let original_count = excludes.len();
+        for (policy_root, patterns) in policies {
             for pattern in patterns {
-                if retrieval_exclude_can_block_artifacts(&pattern, artifact_patterns) {
-                    debug!(
-                        "Skipping retrieval exclude pattern '{}' because it may hide requested artifacts",
-                        pattern
-                    );
-                    continue;
-                }
-                if !excludes.contains(&pattern) {
-                    excludes.push(pattern);
+                for pattern in
+                    rebase_retrieval_exclude(&pattern, policy_root, &self.retrieval_reference_root)
+                {
+                    if retrieval_exclude_can_block_artifacts(&pattern, artifact_patterns) {
+                        debug!(
+                            "Skipping retrieval exclude pattern '{}' because it may hide requested artifacts",
+                            pattern
+                        );
+                        continue;
+                    }
+                    // A priority include may open an otherwise excluded
+                    // directory to reach one required output. Exclude its
+                    // descendants too, so rsync cannot then include every
+                    // sibling through a broad artifact pattern.
+                    let descendants = format!("{pattern}**");
+                    for rule in [pattern, descendants] {
+                        if !excludes.contains(&rule) {
+                            excludes.push(rule);
+                        }
+                    }
                 }
             }
-            let added = excludes.len() - original_count;
-            if added > 0 {
-                info!(
-                    "Loaded {} retrieval exclude pattern(s) from .rchignore (total: {})",
-                    added,
-                    excludes.len()
-                );
-            }
+        }
+        let added = excludes.len() - original_count;
+        if added > 0 {
+            info!(
+                "Loaded {} retrieval exclude pattern(s) from project policy (total: {})",
+                added,
+                excludes.len()
+            );
         }
 
         excludes
@@ -5070,8 +6919,526 @@ impl TransferPipeline {
         )
     }
 
+    pub(crate) fn remote_disk_receipt_path(&self) -> Option<String> {
+        self.disk_budget.map(|_| {
+            let nonce = self
+                .deadline_marker
+                .strip_prefix("RCH_EXTERNAL_DEADLINE:")
+                .unwrap_or(&self.deadline_marker);
+            format!(
+                "{}/disk-{nonce}.receipt",
+                Self::remote_run_dir_for_root(&self.remote_path())
+            )
+        })
+    }
+
+    fn disk_failure_line(&self, detail: &str, started: bool) -> String {
+        let budget = self.disk_budget.expect("disk guard budget");
+        let receipt = serde_json::json!({
+            "reason": "monitor_unavailable", "free_bytes": 0, "growth_bytes": 0,
+            "max_growth_bytes": budget.max_growth_bytes, "min_free_bytes": budget.min_free_bytes,
+            "started": started, "detail": detail,
+        });
+        format!("{}_DISK_BUDGET:{receipt}", self.deadline_marker)
+    }
+
+    /// Only an actual prelaunch refusal may publish started:false. Preserve the
+    /// setup status and its old marker too, so completion recovery stays exact.
+    fn disk_prestart_refusal(&self, detail: &str, exit_code: i32) -> String {
+        let line = escape(Cow::Owned(self.disk_failure_line(detail, false)));
+        let receipt = escape(Cow::Owned(
+            self.remote_disk_receipt_path().expect("disk receipt path"),
+        ));
+        let setup = if exit_code == 125 {
+            format!(
+                "printf '\\n%s\\n' {} >&2; ",
+                escape(Cow::Owned(self.remote_process_setup_marker()))
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "(umask 077; printf '%s\\n' {line} > {receipt}) || exit 120; {setup}printf '\\n%s\\n' {line} >&2; exit {exit_code}"
+        )
+    }
+
+    fn cpu_prestart_refusal(&self, detail: &str) -> String {
+        let body = serde_json::json!({
+            "reason": "monitor_unavailable", "started": false,
+            "requested_slots": self.cpu_slots.expect("worker CPU admission grant"),
+            "capacity_slots": 0, "reserved_slots": 0, "detail": detail,
+        });
+        let line = escape(Cow::Owned(format!(
+            "{}_CPU_BUDGET:{body}",
+            self.deadline_marker
+        )));
+        let receipt = escape(Cow::Owned(
+            self.remote_disk_receipt_path()
+                .expect("resource receipt path"),
+        ));
+        format!(
+            "(umask 077; printf '%s\\n' {line} > {receipt}) || exit 120; printf '\\n%s\\n' {line} >&2; exit 120"
+        )
+    }
+
+    fn wrap_with_disk_budget(
+        &self,
+        command: &str,
+        managed_dirs: &[String],
+        timeout_seconds: u64,
+    ) -> String {
+        let Some(budget) = self.disk_budget else {
+            return command.to_owned();
+        };
+        if self.worker_platform.is_windows() {
+            let line = escape(Cow::Owned(self.disk_failure_line(
+                "worker platform has no safe build disk supervisor",
+                false,
+            )));
+            return format!(
+                "sh -c {}",
+                escape(Cow::Owned(format!(
+                    "printf '\\n%s\\n' {line} >&2; exit 120"
+                )))
+            );
+        }
+        let mut outputs = managed_dirs.to_vec();
+        if !outputs.contains(&self.remote_cargo_target_dir()) {
+            outputs.push(self.remote_cargo_target_dir());
+        }
+        // Native compilers, custom jobs, and package managers also write in
+        // the owned workspace. Inode deduplication avoids charging nested
+        // target/temporary directories twice; the initial checkout is baseline.
+        let source_root = self
+            .disk_source_root
+            .clone()
+            .unwrap_or_else(|| self.remote_path());
+        if !outputs.contains(&source_root) {
+            outputs.push(source_root);
+        }
+        let probes = outputs.clone();
+        let cargo_cache = self.cargo_disk_cache.as_ref().map(|cache| {
+            let mut plan = serde_json::json!({
+                "name": cache.name,
+                "additional_home": cache.additional_home,
+                "verified": cache.verified,
+            });
+            if !cache.use_default_home {
+                plan["use_default_home"] = serde_json::json!(false);
+            }
+            plan
+        });
+        let mut plan = serde_json::json!({
+            "probe": probes, "output": outputs,
+            "receipt": self.remote_disk_receipt_path(), "receipt_initialized": true,
+            "timeout_seconds": timeout_seconds,
+            "warm_policy": budget.warm_policy,
+            "cargo_cache": cargo_cache,
+            // Old direct callers have no original-argv proof. An opaque Cargo
+            // shell cannot silently inherit the target's warm disk allowance.
+            "cargo_cache_required": self.cargo_disk_cache.is_some()
+                || (!self.cargo_disk_scope_captured && command.contains("cargo")),
+        });
+        if let Some(slots) = self.cpu_slots {
+            plan["cpu_slots"] = serde_json::json!(slots);
+        }
+        let target = escape(Cow::Owned(self.remote_cargo_target_dir()));
+        let marker = escape(Cow::Owned(format!("{}_DISK_BUDGET:", self.deadline_marker)));
+        let plan = escape(Cow::Owned(plan.to_string()));
+        let mode = if self.build_id.is_some() || self.source_activity_owns_execution {
+            "tracked"
+        } else {
+            "standalone"
+        };
+        let refusal =
+            self.disk_prestart_refusal("deploy rch-wkr with native disk-supervise support", 120);
+        // The outer shell framing already avoids serializing its composition
+        // as argv, but the command passed through both native supervisor
+        // processes must also fit. Individual Cargo arguments can be legal
+        // while their combined `sh -lc` script exceeds MAX_ARG_STRLEN.
+        // Keep the established protocol for ordinary small commands.
+        let (script_probe, launch) = if command.len() > 64 * 1024 {
+            // This is the script-fd-v1 wire bound, including the framing LF.
+            if command.len() >= 8 * 1024 * 1024 || command.contains('\0') {
+                return self.disk_prestart_refusal(
+                    "disk-supervised command script is invalid or exceeds 8 MiB",
+                    120,
+                );
+            }
+            let unavailable = self.disk_prestart_refusal(
+                "deploy rch-wkr with disk-supervise script-fd-v1 support for this large command",
+                120,
+            );
+            let probe = format!(
+                r#"if ! rch_script_version=$("$RCH_WKR" disk-supervise probe-script) \
+    || [ "$rch_script_version" != 'rch-wkr disk-supervise script-fd-v1' ]; then
+    {unavailable}
+fi"#
+            );
+            let invocation = format!(
+                "\"$RCH_WKR\" disk-supervise {} {} {marker} {target} {plan} {mode}-script-v1",
+                budget.max_growth_bytes, budget.min_free_bytes,
+            );
+            (
+                probe,
+                command_with_literal_script_descriptor(&invocation, command),
+            )
+        } else {
+            (
+                String::new(),
+                format!(
+                    "\"$RCH_WKR\" disk-supervise {} {} {marker} {target} {plan} {mode} sh -lc {}",
+                    budget.max_growth_bytes,
+                    budget.min_free_bytes,
+                    escape(Cow::Borrowed(command)),
+                ),
+            )
+        };
+        let cpu_probe = if self.cpu_slots.is_some() {
+            let refusal = self.cpu_prestart_refusal(
+                "deploy rch-wkr with shared CPU admission support (disk-supervise cpu-v1)",
+            );
+            format!(
+                r#"if ! rch_cpu_version=$("$RCH_WKR" disk-supervise probe-cpu) \
+    || [ "$rch_cpu_version" != 'rch-wkr disk-supervise cpu-v1' ]; then
+    {refusal}
+fi"#
+            )
+        } else {
+            String::new()
+        };
+        let program = format!(
+            r#"{timing}
+{locate}
+if ! rch_wkr_locate || ! rch_disk_version=$("$RCH_WKR" disk-supervise probe) \
+    || [ "$rch_disk_version" != 'rch-wkr disk-supervise v1' ]; then
+    {refusal}
+fi
+{cpu_probe}
+{script_probe}
+{launch}"#,
+            timing = rch_common::timing::shell_prefix(),
+            locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        );
+        // This composition can exceed the single-argument limit independently
+        // of the outer session wrapper, even when each embedded program fits.
+        shell_command_with_literal_script("sh -c", &program)
+    }
+
+    fn with_disk_receipt_replay(&self, execution: String) -> String {
+        if self.disk_budget.is_none() || self.worker_platform.is_windows() {
+            return execution;
+        }
+        let directory = escape(Cow::Owned(Self::remote_run_dir_for_root(
+            &self.remote_path(),
+        )));
+        let receipt = escape(Cow::Owned(
+            self.remote_disk_receipt_path().expect("disk receipt path"),
+        ));
+        let marker = escape(Cow::Owned(format!("{}_DISK_BUDGET:", self.deadline_marker)));
+        let failure_prefix = escape(Cow::Owned(format!(
+            "{}_DISK_BUDGET:{{",
+            self.deadline_marker
+        )));
+        let usage_prefix = escape(Cow::Owned(format!(
+            "{}_DISK_USAGE:{{",
+            self.deadline_marker
+        )));
+        let cpu_prefix = escape(Cow::Owned(format!(
+            "{}_CPU_BUDGET:{{",
+            self.deadline_marker
+        )));
+        let fallback = escape(Cow::Owned(self.disk_failure_line(
+            "disk supervisor did not publish a complete receipt; execution cannot be replayed",
+            true,
+        )));
+        // Claim this exact attempt before creating any process. Noclobber also
+        // prevents a reused pipeline/nonce from replaying an older receipt.
+        // The outer shell survives group termination and forwards diagnostics
+        // after noisy workload stderr can no longer delay stopping writers.
+        format!(
+            "mkdir -p {directory} && {{ \
+if ! (umask 077; set -C; printf '%s\\n' {marker} > {receipt}); then printf '\\n%s\\n' {fallback} >&2; exit 120; fi; \
+if ( {execution} ); then __rch_disk_status=0; else __rch_disk_status=$?; fi; \
+if [ -f {receipt} ] && [ ! -L {receipt} ] && [ \"$(wc -c < {receipt})\" -le 8192 ] && \
+{{ grep -F -q -- {failure_prefix} {receipt} || grep -F -q -- {usage_prefix} {receipt} || grep -F -q -- {cpu_prefix} {receipt}; }}; then \
+cat {receipt} >&2 || exit 120; else printf '\\n%s\\n' {fallback} >&2; exit 120; fi; \
+exit \"$__rch_disk_status\"; }}"
+        )
+    }
+
+    pub(crate) fn is_cpu_budget_marker(&self, line: &str) -> bool {
+        self.cpu_slots.is_some()
+            && self.disk_budget.is_some()
+            && line.starts_with(&format!("{}_CPU_BUDGET:", self.deadline_marker))
+    }
+
+    pub(crate) fn parse_cpu_budget_marker(
+        &self,
+        line: &str,
+    ) -> Option<RemoteBuildCpuBudgetExceeded> {
+        let slots = self.cpu_slots?;
+        self.disk_budget?;
+        if slots == 0 || line.len() > 8192 {
+            return None;
+        }
+        let body = line.strip_suffix('\n')?.trim_end_matches('\r');
+        let prefix = format!("{}_CPU_BUDGET:", self.deadline_marker);
+        let failure: RemoteBuildCpuBudgetExceeded =
+            serde_json::from_str(body.strip_prefix(&prefix)?).ok()?;
+        if failure.started || failure.requested_slots != slots {
+            return None;
+        }
+        let valid = match failure.reason.as_str() {
+            "capacity_busy" => {
+                failure.capacity_slots > 0
+                    && u128::from(failure.reserved_slots) + u128::from(slots)
+                        > u128::from(failure.capacity_slots)
+            }
+            "monitor_unavailable" => failure.capacity_slots == 0 && failure.reserved_slots == 0,
+            _ => false,
+        };
+        valid.then_some(failure)
+    }
+
+    /// Parse before stderr truncation. A partial line cannot establish a
+    /// prestart refusal or authorize a retry on another worker.
+    pub(crate) fn parse_disk_budget_marker(
+        &self,
+        line: &str,
+    ) -> Option<RemoteBuildDiskBudgetExceeded> {
+        let budget = self.disk_budget?;
+        if line.len() > 8192 {
+            return None;
+        }
+        let body = line.strip_suffix('\n')?.trim_end_matches('\r');
+        let prefix = format!("{}_DISK_BUDGET:", self.deadline_marker);
+        let mut failure: RemoteBuildDiskBudgetExceeded =
+            serde_json::from_str(body.strip_prefix(&prefix)?).ok()?;
+        if failure.max_growth_bytes != budget.max_growth_bytes
+            || failure.min_free_bytes != budget.min_free_bytes
+            || (!failure.started && failure.growth_bytes != 0)
+            || failure.peak_output_bytes.is_some_and(|peak| {
+                let bound = if budget.warm_policy.is_some() {
+                    peak.saturating_mul(2)
+                } else {
+                    peak
+                };
+                failure.growth_bytes > bound
+            })
+            || !matches!(
+                failure.reason.as_str(),
+                "admission"
+                    | "growth"
+                    | "free_floor"
+                    | "monitor_unavailable"
+                    | "interrupted"
+                    | "cold_required"
+            )
+            || if failure.reason == "cold_required" {
+                failure.started
+                    || !budget.warm_policy.is_some_and(|policy| {
+                        policy.valid_for_budget(budget.max_growth_bytes)
+                            && failure.required_growth_bytes == Some(policy.cold_growth_bytes)
+                    })
+            } else {
+                failure.required_growth_bytes.is_some()
+            }
+        {
+            return None;
+        }
+        failure.roots = vec![
+            self.disk_source_root
+                .clone()
+                .unwrap_or_else(|| self.remote_path()),
+            self.remote_cargo_target_dir(),
+        ];
+        Some(failure)
+    }
+
+    fn parse_complete_disk_usage(&self, line: &str) -> Option<RemoteBuildDiskUsage> {
+        let budget = self.disk_budget?;
+        if line.len() > 8192 {
+            return None;
+        }
+        let body = line.strip_suffix('\n')?.trim_end_matches('\r');
+        let prefix = format!("{}_DISK_USAGE:", self.deadline_marker);
+        let usage: RemoteBuildDiskUsage = serde_json::from_str(body.strip_prefix(&prefix)?).ok()?;
+        (usage.max_growth_bytes == budget.max_growth_bytes
+            && usage.min_free_bytes == budget.min_free_bytes
+            && usage.complete
+            && usage
+                .exit_code
+                .is_some_and(|code| (0..=255).contains(&code))
+            // A warm charge includes unproven baseline roots as well as new
+            // allocations. Rewriting one such inode can charge it twice;
+            // neither component can exceed the observed total-output peak.
+            && usage.peak_growth_bytes <= if budget.warm_policy.is_some() {
+                usage.peak_output_bytes.saturating_mul(2)
+            } else {
+                usage.peak_output_bytes
+            }
+            && usage.peak_growth_bytes <= usage.max_growth_bytes
+            && usage.incremental.is_none_or(|observation| {
+                observation.valid_for_peak(usage.peak_output_bytes)
+            })
+            && budget.warm_policy.is_none_or(|policy| {
+                policy.valid_for_budget(budget.max_growth_bytes)
+                    && usage.admitted_pool.is_some_and(|admitted| {
+                        admitted.retained_bytes <= usage.peak_output_bytes
+                            && policy.pools.iter().flatten().any(|pool| *pool == admitted)
+                            && usage.incremental.is_none_or(|observation| observation.baseline_pool == admitted)
+                    })
+            }))
+            .then_some(usage)
+    }
+
+    pub(crate) fn parse_disk_usage_marker(&self, line: &str) -> Option<u64> {
+        self.parse_complete_disk_usage(line)
+            .map(|usage| usage.peak_output_bytes)
+    }
+
+    pub(crate) fn parse_disk_output_complete(&self, line: &str) -> Option<bool> {
+        self.parse_complete_disk_usage(line)
+            .map(|usage| usage.output_complete)
+    }
+
+    pub(crate) fn parse_disk_observation_marker(
+        &self,
+        line: &str,
+    ) -> Option<rch_common::BuildDiskObservation> {
+        self.parse_complete_disk_usage(line)
+            .and_then(|usage| usage.incremental)
+    }
+
+    pub(crate) fn parse_disk_usage_exit_code(&self, line: &str) -> Option<i32> {
+        self.parse_complete_disk_usage(line)
+            .and_then(|usage| usage.exit_code)
+    }
+
+    pub(crate) fn ensure_remote_disk_budget(&self, result: &CommandResult) -> Result<()> {
+        if self.disk_budget.is_none() {
+            return Ok(());
+        }
+        for line in result.stderr.split_inclusive('\n').rev() {
+            if self.is_cpu_budget_marker(line) {
+                let failure = self
+                    .parse_cpu_budget_marker(line)
+                    .ok_or(RemoteExecutionUnconfirmed)?;
+                let contradictory = result.stderr.split_inclusive('\n').any(|line| {
+                    self.parse_disk_budget_marker(line).is_some()
+                        || self.parse_complete_disk_usage(line).is_some()
+                        || (self.is_cpu_budget_marker(line)
+                            && self
+                                .parse_cpu_budget_marker(line)
+                                .is_none_or(|other| other != failure))
+                });
+                if result.exit_code == 120 && !contradictory {
+                    return Err(failure.into());
+                }
+                return Err(RemoteExecutionUnconfirmed.into());
+            }
+        }
+        for line in result.stderr.split_inclusive('\n').rev() {
+            if let Some(failure) = self.parse_disk_budget_marker(line) {
+                if (!failure.started && matches!(result.exit_code, 120 | 125))
+                    || (failure.started && matches!(result.exit_code, 120 | 137))
+                {
+                    return Err(failure.into());
+                }
+                return Err(RemoteExecutionUnconfirmed.into());
+            }
+        }
+        let mut complete_usage = false;
+        for line in result.stderr.split_inclusive('\n') {
+            if let Some(exit_code) = self.parse_disk_usage_exit_code(line) {
+                if exit_code != result.exit_code {
+                    return Err(RemoteExecutionUnconfirmed.into());
+                }
+                complete_usage = true;
+            }
+        }
+        if complete_usage
+            || (result.exit_code == 137
+                && result
+                    .stderr
+                    .split_inclusive('\n')
+                    .any(|line| line.ends_with('\n') && self.is_deadline_marker(line)))
+        {
+            Ok(())
+        } else {
+            Err(RemoteExecutionUnconfirmed.into())
+        }
+    }
+
+    /// Read only after exact execution completion, while the caller retains
+    /// source ownership. The receipt is attempt-scoped, bounded and immutable.
+    pub(crate) async fn read_remote_disk_receipt(
+        &self,
+        worker: &WorkerConfig,
+    ) -> Result<Option<String>> {
+        let Some(path) = self.remote_disk_receipt_path() else {
+            return Ok(None);
+        };
+        let budget = rch_common::timing::scale_duration(Duration::from_secs(10));
+        let deadline = TokioInstant::now() + budget;
+        let path = escape(Cow::Owned(path));
+        let script =
+            format!("if [ -f {path} ] && [ ! -L {path} ]; then head -c 8193 -- {path}; fi");
+        let output = receipt_probe_before(
+            deadline,
+            completion_probe_output(
+                self.worker_ssh_command_with_activity_and_connect_timeout(
+                    worker,
+                    &["sh", "-c", &escape(Cow::Owned(script))],
+                    false,
+                    self.ssh_options
+                        .connect_timeout
+                        .min(deadline.saturating_duration_since(TokioInstant::now())),
+                ),
+                deadline,
+            ),
+        )
+        .await?;
+        anyhow::ensure!(output.status.success(), "disk receipt probe failed");
+        anyhow::ensure!(
+            output.stdout.len() <= 8192,
+            "disk receipt exceeded size bound"
+        );
+        let text = String::from_utf8(output.stdout)?;
+        if text.is_empty() {
+            anyhow::ensure!(
+                TokioInstant::now() < deadline,
+                "completion receipt probe timed out"
+            );
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            text.split_inclusive('\n')
+                .any(|line| self.parse_disk_budget_marker(line).is_some()
+                    || self.parse_cpu_budget_marker(line).is_some()
+                    || self.parse_disk_usage_marker(line).is_some()
+                    || (line.ends_with('\n') && self.is_deadline_marker(line))),
+            "disk receipt is incomplete or belongs to another attempt"
+        );
+        anyhow::ensure!(
+            TokioInstant::now() < deadline,
+            "completion receipt probe timed out"
+        );
+        Ok(Some(text))
+    }
+
     /// Build the full remote command string with all wrappers.
     fn build_remote_command(&self, command: &str, toolchain: Option<&ToolchainInfo>) -> String {
+        self.build_remote_command_with_preparation(command, toolchain, true)
+    }
+
+    fn build_remote_command_with_preparation(
+        &self,
+        command: &str,
+        toolchain: Option<&ToolchainInfo>,
+        prepare_dependencies: bool,
+    ) -> String {
         let remote_path = self.remote_path();
         let escaped_remote_path = escape(Cow::from(&remote_path));
         let toolchain_command = if let Some(options) = &self.invocation_options {
@@ -5098,9 +7465,14 @@ impl TransferPipeline {
         } else {
             wrap_command_with_toolchain(command, toolchain)
         };
-        // Dependency preparation belongs inside the workload's environment,
-        // timeout and process group, including managed cache and scratch policy.
-        let toolchain_command = self.wrap_with_dependency_preparation(toolchain_command);
+        let preparation_uses_script_descriptor = prepare_dependencies
+            && self.dependency_runtime().is_some()
+            && toolchain_command.len() > 64 * 1024;
+        let toolchain_command = if prepare_dependencies {
+            self.wrap_with_dependency_preparation(toolchain_command)
+        } else {
+            toolchain_command
+        };
 
         let env_plan = self.build_remote_env_plan(&remote_path);
         if !env_plan.env_prefix.applied.is_empty() {
@@ -5115,25 +7487,33 @@ impl TransferPipeline {
         // "$NAME" against the wrong shell environment. An explicit shell also
         // keeps builtins and authored assignments valid under color/timeout's
         // env(1) wrappers. Authored assignments inside the workload still win.
-        let env_command = if self.invocation_options.is_some()
-            && self.dependency_preparation_runtime().is_none()
-        {
-            // The explicit invocation above is already a single shell command
-            // whose authored body and assignments are quoted as one argument.
-            // Prefix that shell directly: another sh -c would quote the same
-            // body twice, multiplying nested RTK/JSON quotes on every wrapper
-            // layer until otherwise small workloads exceed the launch budget.
-            format!("{}{}", env_plan.env_prefix.prefix, toolchain_command)
-        } else {
-            format!(
-                "{}sh -c {}",
-                env_plan.env_prefix.prefix,
-                escape(Cow::Owned(toolchain_command)),
-            )
-        };
+        let colored_command =
+            if preparation_uses_script_descriptor || toolchain_command.len() > 64 * 1024 {
+                let invocation = wrap_command_with_color(
+                    &format!("{}sh -c", env_plan.env_prefix.prefix),
+                    self.color_mode,
+                );
+                shell_command_with_literal_script(&invocation, &toolchain_command)
+            } else {
+                let env_command =
+                    if self.invocation_options.is_some() && self.dependency_runtime().is_none() {
+                        // The explicit invocation above is already a single shell command
+                        // whose authored body and assignments are quoted as one argument.
+                        // Prefix that shell directly: another sh -c would quote the same
+                        // body twice, multiplying nested RTK/JSON quotes on every wrapper
+                        // layer until otherwise small workloads exceed the launch budget.
+                        format!("{}{}", env_plan.env_prefix.prefix, toolchain_command)
+                    } else {
+                        format!(
+                            "{}sh -c {}",
+                            env_plan.env_prefix.prefix,
+                            escape(Cow::Owned(toolchain_command)),
+                        )
+                    };
 
-        // Apply color mode environment variables
-        let colored_command = wrap_command_with_color(&env_command, self.color_mode);
+                // Apply color mode environment variables
+                wrap_command_with_color(&env_command, self.color_mode)
+            };
         // Only the workload enters private /tmp. The native watchdog and its
         // /tmp/rch-run record must stay visible to host-side cancellation and
         // orphan recovery; the scratch lease remains outside their group.
@@ -5158,20 +7538,30 @@ impl TransferPipeline {
         // - https://github.com/oven-sh/bun/issues/21277 (sync loops block timeout)
         // - https://github.com/oven-sh/bun/issues/6751 (multiple test files cause hangs)
         // The `timeout` command provides a hard kill that works even for CPU-bound loops.
-        let timeout_wrapped_command = self.wrap_with_external_timeout(&workload_command);
-        // Wall-clock cap in seconds for the pgid-tracked path's watchdog (0 = disabled).
-        // Same source of truth as `wrap_with_external_timeout`, applied via an
-        // in-session group-kill watchdog instead of `timeout(1)` (see build_id branch).
         let external_timeout_secs = if let Some(options) = &self.invocation_options {
             // Preserve the explicit deadline after a dispatcher disconnect.
             // Raw execution directs watchdog diagnostics away from data streams.
             options.timeout_seconds.unwrap_or(0)
-        } else if self.compilation_config.external_timeout_enabled() {
-            self.compilation_config
-                .timeout_for_kind(self.compilation_kind)
-                .as_secs()
         } else {
+            self.prepared_execution_timeout_seconds()
+        };
+        let colored_command = self.wrap_with_disk_budget(
+            &workload_command,
+            &env_plan.ensure_dirs,
+            external_timeout_secs,
+        );
+        // The disk supervisor owns the deadline too. A second timer in the
+        // same group would look like a surviving build child during cleanup;
+        // killing its sleep can also make the old timer fire spuriously.
+        let timeout_wrapped_command = if self.disk_budget.is_some() {
+            colored_command.clone()
+        } else {
+            self.wrap_with_external_timeout(&colored_command)
+        };
+        let watchdog_timeout_secs = if self.disk_budget.is_some() {
             0
+        } else {
+            external_timeout_secs
         };
 
         // Ensure remote-scoped env directories exist before build execution.
@@ -5251,7 +7641,10 @@ exit 125;; esac; done && "
             // reapers, entire tree. Killing the group includes the leader `sh -c`,
             // but that is a child of the ssh `sh -s`, so the outer shell still
             // reports 137 (128+SIGKILL) for clean timeout exit semantics.
-            let escaped_command = escape(Cow::from(workload_command.as_str()));
+            // The RABS adapter plus disk supervisor can exceed Linux's single
+            // argv limit even though each embedded program fits. Carry their
+            // literal composition on a private descriptor instead. Preserve
+            // trailing newlines and close the descriptor before the workload.
             // The watchdog publishes boot UUID + leader start ticks + build ID
             // before launching the workload, so daemon recovery rejects an
             // observed reboot or reused leader before signalling. An abnormal
@@ -5265,7 +7658,20 @@ exit 125;; esac; done && "
             // that sleep, leaving neither an open SSH pipe nor an orphan
             // group member that would obstruct later recovery. Only the
             // timer retains fd 3 for its deadline marker before group kill.
-            let watchdog = escape(Cow::Owned(remote_build_watchdog_script()));
+            let (watchdog, setup_refusal) = if self.disk_budget.is_some() {
+                let refusal =
+                    self.disk_prestart_refusal("worker process identity setup is unavailable", 125);
+                (remote_build_watchdog_script_with_refusal(&refusal), refusal)
+            } else {
+                (
+                    remote_build_watchdog_script(),
+                    format!(
+                        "printf '\\n%s\\n' {} >&2; exit 125",
+                        self.remote_process_setup_marker()
+                    ),
+                )
+            };
+            let watchdog = escape(Cow::Owned(watchdog));
             let deadline_output = self
                 .invocation_options
                 .as_ref()
@@ -5285,51 +7691,63 @@ exit 125;; esac; done && "
                 // identity-tracked session cannot steal it with setsid -c
                 // as an ordinary user. script creates a nested controlling
                 // PTY and waits for its session leader instead.
-                let tracked = format!(
-                    "exec sh -c {watchdog} rch-build {escaped_pgid_file} {external_timeout_secs} {} {build_id} sh -c {escaped_command} {deadline_output}",
-                    self.deadline_marker,
+                let tracked = shell_command_with_literal_script(
+                    &format!(
+                        "exec sh -c {watchdog} rch-build {escaped_pgid_file} {watchdog_timeout_secs} {} {build_id} sh -c {deadline_output}",
+                        self.deadline_marker
+                    ),
+                    &colored_command,
+                );
+                let terminal = command_with_literal_script_descriptor(
+                    "script -qefc 'sh /dev/fd/4' /dev/null",
+                    &format!("exec 4<&-; {tracked}"),
                 );
                 format!(
-                    "command -v script >/dev/null 2>&1 || exit 125; mkdir -p {escaped_run_dir} && rm -f {escaped_pgid_file} && script -qefc {} /dev/null",
-                    escape(Cow::Owned(tracked)),
+                    "command -v script >/dev/null 2>&1 || exit 125; mkdir -p {escaped_run_dir} && rm -f {escaped_pgid_file} && {terminal}"
                 )
             } else {
+                let workload_shell = if self.invocation_options.is_some() {
+                    "sh -c"
+                } else {
+                    "\"$(command -v bash || command -v sh)\" -lc"
+                };
+                let launch = shell_command_with_literal_script(
+                    &format!(
+                        "\"$@\" sh -c {watchdog} rch-build {escaped_pgid_file} {watchdog_timeout_secs} {} {build_id} {workload_shell} {deadline_output}",
+                        self.deadline_marker,
+                    ),
+                    &colored_command,
+                );
+
+                // Darwin provides setsid(2), but not setsid(1): the deployed
+                // rch-wkr starts the session and execs. A missing or older rch-wkr
+                // names a command that does not exist, so the setup refusal below
+                // fires; never bypass session creation or the supervisor's witnesses.
                 format!(
-                    "if ! command -v setsid >/dev/null 2>&1; then \
-printf '\\n%s\\n' {} >&2; exit 125; fi; \
-mkdir -p {} && rm -f {} && \
-setsid {}sh -c {} rch-build {} {} {} {} {} {} {}",
-                    self.remote_process_setup_marker(),
+                    "{locate}case \"$(uname -s)\" in \
+Darwin) if rch_wkr_locate && \"$RCH_WKR\" setsid true 2>/dev/null; \
+then set -- \"$RCH_WKR\" setsid; else \
+printf '%s\\n' 'RCH: this Darwin worker has no rch-wkr setsid launcher; deploy the matching rch-wkr' >&2; \
+set -- rch-wkr-setsid-unavailable; fi;; \
+*) set -- setsid{wait_flag};; esac; \
+if ! command -v \"$1\" >/dev/null 2>&1; then \
+{}; fi; \
+mkdir -p {} && rm -f {} && {launch}",
+                    setup_refusal,
                     escaped_run_dir,
                     escaped_pgid_file,
-                    if self.invocation_options.is_some() {
-                        "--wait "
+                    locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+                    wait_flag = if self.invocation_options.is_some() {
+                        " --wait"
                     } else {
                         ""
                     },
-                    watchdog,
-                    escaped_pgid_file,
-                    external_timeout_secs,
-                    self.deadline_marker,
-                    build_id,
-                    // Explicit invocations inherit the worker environment;
-                    // compiler jobs retain login initialization for toolchain
-                    // PATH. Worker profiles use Bash syntax, so invoking them
-                    // through POSIX sh both corrupts stderr and misconfigures
-                    // the compiler environment. Preserve the existing POSIX
-                    // shell fallback on minimal workers without Bash.
-                    if self.invocation_options.is_some() {
-                        "sh -c"
-                    } else {
-                        "\"$(command -v bash || command -v sh)\" -lc"
-                    },
-                    escaped_command,
-                    deadline_output,
                 )
             }
         } else {
             timeout_wrapped_command
         };
+        let execution_command = self.with_disk_receipt_replay(execution_command);
 
         // Per-job rustc cap (issue #49). Exported in the outer session so
         // explicit worker/command/project settings all still win; see
@@ -5340,7 +7758,13 @@ setsid {}sh -c {} rch-build {} {} {} {} {} {} {}",
         } else {
             self.remote_build_jobs_fragment()
         };
-        let cargo_home_base = if self.invocation_options.is_none() && command.contains("cargo") {
+        let cargo_home_base = if self.invocation_options.is_none()
+            && (self
+                .cargo_disk_cache
+                .as_ref()
+                .is_some_and(|cache| cache.use_default_home)
+                || (!self.cargo_disk_scope_captured && command.contains("cargo")))
+        {
             let base_var = rch_common::RCH_CARGO_HOME_BASE_VAR;
             let physical_base = if self.worker_platform.is_windows() {
                 String::new()
@@ -5349,10 +7773,14 @@ setsid {}sh -c {} rch-build {} {} {} {} {} {} {}",
                     "case \"${{{base_var}}}\" in /*) ;; *) {base_var}=\"./${{{base_var}}}\" ;; esac; {base_var}=\"$(CDPATH= cd \"${{{base_var}}}\" && pwd -P)\" || exit $?; "
                 )
             };
-            format!(
-                "{}; {physical_base}export {base_var}; ",
-                rch_common::remote_cargo_home_base_prelude()
-            )
+            let base_prelude = self
+                .cargo_disk_cache_base
+                .as_deref()
+                .filter(|_| !self.worker_platform.is_windows())
+                .map_or_else(rch_common::remote_cargo_home_base_prelude, |base| {
+                    format!("{base_var}={}", escape(Cow::Borrowed(base)))
+                });
+            format!("{base_prelude}; {physical_base}export {base_var}; ")
         } else {
             String::new()
         };
@@ -5402,25 +7830,27 @@ setsid {}sh -c {} rch-build {} {} {} {} {} {} {}",
             return String::new();
         }
         debug!("Remote build jobs policy: {policy} (CARGO_BUILD_JOBS exported unless already set)");
-        remote_build_jobs_fragment(policy, LINUX_MEMINFO_PATH)
-    }
-
-    fn dependency_preparation_runtime(&self) -> Option<&'static str> {
-        match self.compilation_kind {
-            Some(CompilationKind::Tsc | CompilationKind::NodeTest) => Some("node"),
-            Some(CompilationKind::BunTest | CompilationKind::BunTypecheck) => Some("bun"),
-            _ => None,
-        }
+        remote_build_jobs_fragment(policy, LINUX_MEMINFO_PATH, self.cpu_slots)
     }
 
     /// Prepare Node, TypeScript and Bun dependencies through the worker's
     /// fingerprint and transaction checks, including existing `node_modules`.
     fn wrap_with_dependency_preparation(&self, command: String) -> String {
-        let Some(runtime) = self.dependency_preparation_runtime() else {
+        let Some(runtime) = self.dependency_runtime() else {
             return command;
         };
+        let pnp_tsc = rch_common::patterns::tsc_invocation(&command)
+            .filter(|_| self.compilation_kind == Some(CompilationKind::Tsc))
+            .map(|arguments| {
+                let quoted = arguments
+                    .iter()
+                    .map(|argument| escape(Cow::Borrowed(argument.as_str())))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(" --pnp-tsc {} {quoted}", arguments.len())
+            })
+            .unwrap_or_default();
         let script = escape(Cow::Borrowed(include_str!("transfer/node_prepare.sh")));
-        let command = escape(Cow::from(command.as_str()));
         // The mirror Node-test contract streams results, not arbitrary extra
         // files. Check the actual worker environment before preparation starts.
         let guard = if self.compilation_kind == Some(CompilationKind::NodeTest) {
@@ -5429,7 +7859,55 @@ setsid {}sh -c {} rch-build {} {} {} {} {} {} {}",
         } else {
             ""
         };
-        format!("{guard}sh -c {script} rch-prepare {runtime} sh -c {command}")
+        let proof = self
+            .prepared_dependencies
+            .as_ref()
+            .map(|proof| {
+                let workspace = proof
+                    .workspace_root
+                    .as_ref()
+                    .map(|root| {
+                        format!(
+                            " --preparation-root {}",
+                            escape(Cow::Borrowed(root.as_str()))
+                        )
+                    })
+                    .unwrap_or_default();
+                format!(
+                    " --source-proof {} {}{workspace}",
+                    proof.request_digest, proof.attestation_digest
+                )
+            })
+            .unwrap_or_else(|| {
+                // Ordinary preparation may find an ambient parent workspace.
+                // Its install must remain inside the source scope already
+                // synchronized, owned and covered by the disk monitor.
+                let boundary = self
+                    .disk_source_root
+                    .clone()
+                    .unwrap_or_else(|| self.remote_path());
+                format!(" --preparation-boundary {}", escape(Cow::Owned(boundary)))
+            });
+        if command.len() > 64 * 1024 {
+            // Preparation is another exec boundary inside the disk supervisor.
+            // Keep the final shell program out of argv here too; only the
+            // workload reader owns descriptor 4, never an installer or PnP tool.
+            if command.contains('\0') {
+                return "printf 'rch: prepared workload contains NUL; the command was not run\\n' >&2; exit 121".to_owned();
+            }
+            let launch = shell_command_with_literal_script(
+                &format!(
+                    "sh -c {script} rch-prepare {runtime} --script-fd-v1{proof}{pnp_tsc} sh -c"
+                ),
+                &command,
+            );
+            format!("{guard}{launch}")
+        } else {
+            format!(
+                "{guard}sh -c {script} rch-prepare {runtime}{proof}{pnp_tsc} sh -c {}",
+                escape(Cow::Borrowed(command.as_str()))
+            )
+        }
     }
 
     /// Wrap a command with an external timeout to prevent zombie/stuck processes.
@@ -5456,16 +7934,11 @@ setsid {}sh -c {} rch-build {} {} {} {} {} {} {}",
         }
 
         // Check if external timeout protection is enabled
-        if !self.compilation_config.external_timeout_enabled() {
+        let timeout_secs = self.prepared_execution_timeout_seconds();
+        if timeout_secs == 0 {
             debug!("External timeout protection disabled by config");
             return command.to_string();
         }
-
-        // Get the appropriate timeout for this command type
-        let timeout_duration = self
-            .compilation_config
-            .timeout_for_kind(self.compilation_kind);
-        let timeout_secs = timeout_duration.as_secs();
 
         // Log the timeout being applied
         let kind_name = match self.compilation_kind {
@@ -5510,9 +7983,29 @@ setsid {}sh -c {} rch-build {} {} {} {} {} {} {}",
         // The final reader preserves the producer status (POSIX pipelines use
         // the last command's status), and consumes through EOF before returning.
         let status_marker = format!("{}_STATUS=", self.deadline_marker);
+        let launch = if command.len() > 64 * 1024 {
+            // Apply the diagnostic redirections to the complete group before
+            // its private script descriptor replaces fd 4. Only the final
+            // reader closes that descriptor; timeout's child restores stderr
+            // without discarding the unread program or touching workload stdin.
+            // The readers can spawn further shells, so this untracked path
+            // lets timeout own their process group instead of killing only its
+            // direct child. Tracked workloads use their existing group owner.
+            shell_command_with_literal_script(
+                &format!(
+                    "LC_ALL=C timeout --verbose --signal=KILL --preserve-status {timeout_secs} \
+sh -c 'exec \"$@\" 2>&3 3>&-' rch-timeout sh -c"
+                ),
+                command,
+            )
+        } else {
+            format!(
+                "LC_ALL=C timeout --verbose --signal=KILL --foreground --preserve-status {timeout_secs} \
+sh -c 'exec \"$@\" 2>&3 3>&- 4>&-' rch-timeout env {command}"
+            )
+        };
         format!(
-            "{{ {{ LC_ALL=C timeout --verbose --signal=KILL --foreground --preserve-status {timeout_secs} \
-sh -c 'exec \"$@\" 2>&3 3>&- 4>&-' rch-timeout env {command} 2>&1 1>&4; \
+            "{{ {{ {launch} 2>&1 1>&4; \
 printf '{status_marker}%s\\n' \"$?\"; }} | \
 {{ __s=125; __seen=0; __bad=0; __deadline=0; \
 while IFS= read -r __line || [ -n \"$__line\" ]; do \
@@ -5597,15 +8090,30 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
     fn build_estimate_command(&self, worker: &WorkerConfig) -> Command {
         let effective_excludes = self.get_effective_excludes();
         let (mut cmd, _capabilities) = self.rsync_command();
+        // Estimates retain their own finite policy even when the operator
+        // disables silence detection for actual source uploads.
+        cmd.arg(rsync_io_timeout_arg(self.transfer_estimate_timeout()));
 
-        let identity_file = shellexpand::tilde(&worker.identity_file);
         let ssh_command = format!(
-            "{} -o ConnectTimeout=5",
-            self.build_rsync_ssh_command(identity_file.as_ref())
+            "{} -o ConnectTimeout={}",
+            self.build_rsync_ssh_command(worker),
+            rch_common::timing::ceil_seconds(rch_common::timing::scale_duration(
+                Duration::from_secs(5),
+            ))
         );
 
         cmd.arg("-az");
         add_portable_rsync_archive_args(&mut cmd);
+        add_source_upload_hard_link_args(&mut cmd);
+        // Predict with the upload's own comparison: a restamped mirror's
+        // mtimes no longer match the dispatcher's, so size-and-mtime would
+        // count every file the worker ever rewrote.
+        if self.sync_checksum {
+            cmd.arg("--checksum");
+        }
+        if self.upload_restamps_changed_files() {
+            cmd.arg("--no-times");
+        }
         cmd.arg("--dry-run")
             .arg("--stats")
             .arg("-e")
@@ -5756,12 +8264,13 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         effective_excludes: &[String],
     ) -> Command {
         let (mut cmd, capabilities) = self.rsync_command();
+        self.append_source_rsync_io_timeout(&mut cmd);
 
-        let identity_file = shellexpand::tilde(&worker.identity_file);
-        let ssh_command = self.build_rsync_ssh_command(identity_file.as_ref());
+        let ssh_command = self.build_rsync_ssh_command(worker);
 
         cmd.arg("-az"); // Archive mode + compression
         add_portable_rsync_archive_args(&mut cmd);
+        add_source_upload_hard_link_args(&mut cmd);
         cmd.arg("--partial")
             .arg("--partial-dir=.rch-partial")
             .arg("--stats") // Structured output for parse_rsync_bytes/files
@@ -5774,16 +8283,17 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         if self.sync_checksum {
             cmd.arg("--checksum");
         }
+        if self.upload_restamps_changed_files() {
+            cmd.arg("--no-times"); // After `-a`, which implies `-t`
+        }
 
         // Create remote directory implicitly using rsync-path wrapper
         // This saves a separate SSH handshake for 'mkdir -p'. The same remote
-        // shell invocation includes pruning only without a durable
-        // source grant (bd-wfumv); ownership-bound transfers omit all sweeps.
-        cmd.arg("--rsync-path").arg(self.source_rsync_path(format!(
-            "{}mkdir -p {} && rsync",
-            self.source_sync_prune_prefix(escaped_remote_path),
-            escaped_remote_path
-        )));
+        // shell invocation includes the configured sweeps only without a
+        // durable source grant (bd-wfumv); granted transfers sweep only their
+        // TMPDIR under guards, and owned materializations sweep nothing.
+        cmd.arg("--rsync-path")
+            .arg(self.source_upload_rsync_path(escaped_remote_path, None));
 
         self.append_sync_filter_args(&mut cmd, effective_excludes);
 
@@ -5814,13 +8324,34 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         escaped_remote_path: &str,
         effective_excludes: &[String],
     ) -> Command {
-        let (mut cmd, capabilities) = self.rsync_command();
+        self.build_sync_streaming_command_with_upload_prefix(
+            worker,
+            destination,
+            escaped_remote_path,
+            effective_excludes,
+            None,
+        )
+    }
 
-        let identity_file = shellexpand::tilde(&worker.identity_file);
-        let ssh_command = self.build_rsync_ssh_command(identity_file.as_ref());
+    /// Only ordinary source uploads may substitute the shared upload fence.
+    /// Every verifier, archive operation, retrieval and compiler keeps the
+    /// pipeline's exclusive source-activity prefix.
+    fn build_sync_streaming_command_with_upload_prefix(
+        &self,
+        worker: &WorkerConfig,
+        destination: &str,
+        escaped_remote_path: &str,
+        effective_excludes: &[String],
+        upload_prefix: Option<&str>,
+    ) -> Command {
+        let (mut cmd, capabilities) = self.rsync_command();
+        self.append_source_rsync_io_timeout(&mut cmd);
+
+        let ssh_command = self.build_rsync_ssh_command(worker);
 
         cmd.arg("-az"); // Archive mode + compression
         add_portable_rsync_archive_args(&mut cmd);
+        add_source_upload_hard_link_args(&mut cmd);
         // `--info=progress2 --info=stats2` on rsync 3.1+; `--progress --stats`
         // on openrsync / 2.6.9, which reject every `--info=` value (issue #66).
         cmd.arg("--partial")
@@ -5836,15 +8367,16 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         if self.sync_checksum {
             cmd.arg("--checksum");
         }
+        if self.upload_restamps_changed_files() {
+            cmd.arg("--no-times"); // After `-a`, which implies `-t`
+        }
 
         // Create remote directory implicitly using rsync-path wrapper; the
-        // same remote shell invocation includes pruning only without a
-        // durable source grant (bd-wfumv); ownership-bound transfers omit it.
-        cmd.arg("--rsync-path").arg(self.source_rsync_path(format!(
-            "{}mkdir -p {} && rsync",
-            self.source_sync_prune_prefix(escaped_remote_path),
-            escaped_remote_path
-        )));
+        // same remote shell invocation includes the configured sweeps only
+        // without a durable source grant (bd-wfumv); granted transfers sweep
+        // only their TMPDIR under guards, owned materializations nothing.
+        cmd.arg("--rsync-path")
+            .arg(self.source_upload_rsync_path(escaped_remote_path, upload_prefix));
 
         self.append_sync_filter_args(&mut cmd, effective_excludes);
 
@@ -5912,6 +8444,140 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         Ok(archive_file)
     }
 
+    /// Compose archives from the selected commit of every initialized
+    /// submodule. Reading the object databases preserves pinned bytes even
+    /// when a worktree is dirty or checked out at a different revision.
+    /// The one completed archive is then reused unchanged by transport retries.
+    #[cfg(unix)]
+    pub(crate) async fn create_selected_git_archive(
+        git_root: &Path,
+        base_commit: &str,
+        submodules: &[(PathBuf, String)],
+        deletions: &[PathBuf],
+    ) -> Result<tempfile::NamedTempFile> {
+        validate_clean_overlay_deletions(deletions)?;
+        for deletion in deletions {
+            anyhow::ensure!(
+                submodules.iter().all(|(path, _)| {
+                    !deletion.starts_with(path) && !path.starts_with(deletion)
+                }),
+                "clean-overlay deletion overlaps a selected submodule"
+            );
+        }
+        let base = Self::create_git_archive(git_root, base_commit).await?;
+        if submodules.is_empty() && deletions.is_empty() {
+            return Ok(base);
+        }
+        let deletions = deletions.to_vec();
+        let mut archives = vec![(PathBuf::new(), base)];
+        for (path, commit) in submodules {
+            anyhow::ensure!(
+                !path.as_os_str().is_empty()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "submodule archive prefix must be repository-relative"
+            );
+            archives.push((
+                path.clone(),
+                Self::create_git_archive(&git_root.join(path), commit).await?,
+            ));
+        }
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write as _;
+
+            let mut combined = tempfile::Builder::new()
+                .prefix("rch-clean-overlay-submodules-")
+                .suffix(".tar")
+                .tempfile()
+                .context("create composed Git archive")?;
+            {
+                let mut builder =
+                    tar::Builder::new(std::io::BufWriter::new(combined.as_file_mut()));
+                let mut prefixes = std::collections::BTreeMap::new();
+                let mut entry_kinds = std::collections::BTreeMap::new();
+                let mut deleted_files = std::collections::BTreeSet::new();
+                for (prefix, source) in archives {
+                    let mut archive = tar::Archive::new(source.reopen()?);
+                    for entry in archive.entries()? {
+                        let mut entry = entry?;
+                        let entry_type = entry.header().entry_type();
+                        // Git's global PAX header records the individual
+                        // commit. The execution receipt binds all commits;
+                        // propagating each global header would leave only the
+                        // last repository's comment on the combined archive.
+                        if entry_type.is_pax_global_extensions() {
+                            continue;
+                        }
+                        anyhow::ensure!(
+                            entry_type.is_file() || entry_type.is_dir() || entry_type.is_symlink(),
+                            "unsupported Git archive entry type"
+                        );
+                        let relative = entry.path()?.into_owned();
+                        anyhow::ensure!(
+                            relative
+                                .components()
+                                .all(|part| matches!(part, std::path::Component::Normal(_))),
+                            "Git archive entry escapes its selected repository"
+                        );
+                        let path = prefix.join(relative);
+                        let mut component_path = PathBuf::new();
+                        for component in path.components() {
+                            component_path.push(component.as_os_str());
+                            if let Some(existing) = prefixes.insert(
+                                component_path.to_string_lossy().to_ascii_lowercase(),
+                                component_path.clone(),
+                            ) {
+                                anyhow::ensure!(
+                                    existing == component_path,
+                                    "selected Git archives contain case-aliased paths"
+                                );
+                            }
+                        }
+                        if let Some(was_directory) =
+                            entry_kinds.insert(path.clone(), entry_type.is_dir())
+                        {
+                            anyhow::ensure!(
+                                was_directory && entry_type.is_dir(),
+                                "selected Git archives contain overlapping files"
+                            );
+                        }
+                        if let Some(index) = clean_overlay_deletion_index(&deletions, &path) {
+                            anyhow::ensure!(
+                                entry_type.is_file() || entry_type.is_dir(),
+                                "clean-overlay deletion cannot remove a selected symlink"
+                            );
+                            if entry_type.is_file() {
+                                deleted_files.insert(index);
+                            }
+                            continue;
+                        }
+                        let mut header = entry.header().clone();
+                        header.set_size(entry.size());
+                        if entry_type.is_symlink() {
+                            let target = entry
+                                .link_name()?
+                                .context("Git archive symlink is missing its target")?
+                                .into_owned();
+                            builder.append_link(&mut header, path, target)?;
+                        } else {
+                            builder.append_data(&mut header, path, &mut entry)?;
+                        }
+                    }
+                }
+                anyhow::ensure!(
+                    deleted_files.len() == deletions.len(),
+                    "clean-overlay deletion does not name a tracked file or subtree in its selected archive"
+                );
+                builder.finish()?;
+                builder.get_mut().flush()?;
+            }
+            Ok(combined)
+        })
+        .await
+        .context("compose selected Git archives")?
+    }
+
     /// Materialize an immutable Git commit directly into this pipeline's fresh
     /// remote project root without creating a local branch, worktree, clone, or
     /// staging directory. Windows streams the archive to tar over SSH; POSIX
@@ -5922,6 +8588,8 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         worker: &WorkerConfig,
         git_root: &Path,
         base_commit: &str,
+        submodules: &[(PathBuf, String)],
+        deletions: &[PathBuf],
     ) -> Result<CleanOverlayMaterialization> {
         if use_mock_transport(worker) {
             return Ok(CleanOverlayMaterialization {
@@ -5939,7 +8607,8 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 }],
             });
         }
-        let archive_file = Self::create_git_archive(git_root, base_commit).await?;
+        let archive_file =
+            Self::create_selected_git_archive(git_root, base_commit, submodules, deletions).await?;
         let archive_path = archive_file.path().to_path_buf();
         let payload_bytes = archive_file
             .as_file()
@@ -5978,19 +8647,55 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         let remote_archive_path = format!("{remote_path}/.rch-clean-overlay-base.tar");
         let escaped_remote_archive = escape(Cow::from(remote_archive_path.as_str()));
         let destination = self.rsync_remote_spec(worker, &remote_archive_path);
-        let identity_file = shellexpand::tilde(&worker.identity_file);
-        let ssh_command = self.build_rsync_ssh_command(identity_file.as_ref());
+        let ssh_command = self.build_rsync_ssh_command(worker);
         let extraction_script = format!(
-            "{guard} || exit 73\numask 0022\nmkdir -p {path}\nTAR_OPTIONS='' tar -xf {archive} -C {path}",
+            "set -eu\n{guard} || exit 73\numask 0022\nmkdir -p {path}\nTAR_OPTIONS='' tar -xf {archive} -C {path}",
             guard = live_checkout_sync_guard(&remote_path),
             path = escaped_remote_path,
             archive = escaped_remote_archive
         );
+        let cache_scripts = if self.clean_overlay_archive_cache.is_some() && payload_bytes < 1 << 30
+        {
+            let digest = Self::git_archive_sha256(&archive_path).await?;
+            Some((
+                self.git_archive_cache_script(
+                    GitArchiveCacheOperation::Restore,
+                    &digest,
+                    payload_bytes,
+                )?,
+                format!(
+                    "{extraction_script}\n{}",
+                    self.git_archive_cache_script(
+                        GitArchiveCacheOperation::Publish,
+                        &digest,
+                        payload_bytes,
+                    )?
+                ),
+            ))
+        } else {
+            None
+        };
         let resolved_rsync = self.resolved_rsync();
         let rsync_path = resolved_rsync.path.clone();
-        let resume_args = resolved_rsync.capabilities().resume_args();
+        // A killed restore can leave a full-length unverified archive. Append
+        // mode skips receivers at least as long as the sender, even with
+        // append-verify. Checksum (or forced refresh on openrsync) plus ordinary
+        // delta transfer repairs those files and resumes useful partial bytes.
+        let cache_resume_args = [
+            "--partial",
+            Self::artifact_integrity_arg(resolved_rsync.flavor),
+        ];
+        let resume_args: &[&str] = if cache_scripts.is_some() {
+            &cache_resume_args
+        } else {
+            resolved_rsync.capabilities().resume_args()
+        };
+        // A retry may hit a slot published before an SSH acknowledgment was
+        // lost. Do not report zero upload bytes when an earlier attempt sent
+        // this payload; retain the ordinary payload-size accounting then.
+        let upload_attempted = std::sync::atomic::AtomicBool::new(false);
         let start = std::time::Instant::now();
-        let (((), attempts), duration_ms) = {
+        let ((cache_status, mut attempts), duration_ms) = {
             let result = run_source_transfer_attempts(
                 &self.source_retry_config(self.transfer_config.retry.clone()),
                 attempt_timeout,
@@ -6004,17 +8709,39 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                     let escaped_remote_path = escaped_remote_path.clone();
                     let remote_archive_path = remote_archive_path.clone();
                     let rsync_path = rsync_path.clone();
+                    let cache_scripts = cache_scripts.as_ref();
+                    let upload_attempted = &upload_attempted;
                     async move {
+                        if let Some((restore, _)) = cache_scripts {
+                            let output = self
+                                .run_remote_sh_capture(worker, restore, Some(attempt_timeout))
+                                .await
+                                .context("restore verified clean-overlay Git archive")?;
+                            let status = GitArchiveCacheStatus::parse(
+                                GitArchiveCacheOperation::Restore,
+                                &output.stdout,
+                                &output.stderr,
+                            )?;
+                            if status == GitArchiveCacheStatus::Hit {
+                                self.run_remote_sh(
+                                    worker,
+                                    &extraction_script,
+                                    Some(attempt_timeout),
+                                )
+                                .await
+                                .context("extract verified cached clean-overlay archive")?;
+                                return Ok(Some(status));
+                            }
+                            debug!(?status, "Git archive cache requires a source upload");
+                        }
                         let mut rsync = Command::new(&rsync_path); // ubs:ignore — same trusted rsync resolver as rsync_command; payload remains argv
                         rch_common::rsync_flavor::configure_rsync_remote_args(rsync.as_std_mut());
+                        self.append_source_rsync_io_timeout(&mut rsync);
                         rsync
                             .env("LC_ALL", "C")
                             .arg("-a")
                             .arg("--no-owner")
                             .arg("--no-group")
-                            // `--partial --append-verify` on rsync 3.x; bare
-                            // `--partial` (delta-resumed) on openrsync/2.6.9,
-                            // which rejects `--append-verify` (issue #66).
                             .args(resume_args)
                             .arg("-e")
                             .arg(ssh_command)
@@ -6031,15 +8758,35 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                             .stdout(Stdio::piped())
                             .stderr(Stdio::piped())
                             .kill_on_drop(true);
+                        upload_attempted.store(true, std::sync::atomic::Ordering::Relaxed);
                         let output = rsync
                             .output()
                             .await
                             .context("run resumable clean-overlay base rsync")?;
                         check_archive_upload_result(&output, worker, &remote_root)?;
-                        self.run_remote_sh(worker, &extraction_script)
-                            .await
-                            .context("extract clean-overlay base archive")?;
-                        Ok(())
+                        if let Some((_, extract_and_publish)) = cache_scripts {
+                            // Publication shares the existing extraction RPC.
+                            // set -e prevents a successful cache response from
+                            // concealing a failed tar extraction.
+                            let output = self
+                                .run_remote_sh_capture(
+                                    worker,
+                                    extract_and_publish,
+                                    Some(attempt_timeout),
+                                )
+                                .await
+                                .context("extract and cache clean-overlay base archive")?;
+                            Ok(Some(GitArchiveCacheStatus::parse(
+                                GitArchiveCacheOperation::Publish,
+                                &output.stdout,
+                                &output.stderr,
+                            )?))
+                        } else {
+                            self.run_remote_sh(worker, &extraction_script, Some(attempt_timeout))
+                                .await
+                                .context("extract clean-overlay base archive")?;
+                            Ok(None)
+                        }
                     }
                 },
             )
@@ -6047,10 +8794,24 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             .map_err(anyhow::Error::new)?;
             (result, start.elapsed().as_millis() as u64)
         };
+        let uploaded = upload_attempted.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(status) = cache_status {
+            info!(
+                ?status,
+                selected_archive_bytes = payload_bytes,
+                upload_attempted = uploaded,
+                "Clean-overlay Git archive materialized"
+            );
+            if let Some(attempt) = attempts.last_mut() {
+                attempt.detail.push_str(&format!(
+                    "; Git archive cache {status:?}; selected archive {payload_bytes} bytes; upload attempted: {uploaded}"
+                ));
+            }
+        }
 
         Ok(CleanOverlayMaterialization {
             sync_result: SyncResult {
-                bytes_transferred: payload_bytes,
+                bytes_transferred: if uploaded { payload_bytes } else { 0 },
                 files_transferred: 0,
                 duration_ms,
             },
@@ -6074,7 +8835,28 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         remote_args: &[&str],
         bind_activity: bool,
     ) -> Command {
-        self.worker_ssh_command_for_terminal(worker, remote_args, bind_activity, None)
+        self.worker_ssh_command_with_activity_and_connect_timeout(
+            worker,
+            remote_args,
+            bind_activity,
+            self.ssh_options.connect_timeout,
+        )
+    }
+
+    fn worker_ssh_command_with_activity_and_connect_timeout(
+        &self,
+        worker: &WorkerConfig,
+        remote_args: &[&str],
+        bind_activity: bool,
+        connect_timeout: Duration,
+    ) -> Command {
+        self.worker_ssh_command_for_terminal_with_timeout(
+            worker,
+            remote_args,
+            bind_activity,
+            None,
+            connect_timeout,
+        )
     }
 
     fn worker_ssh_command_for_terminal(
@@ -6084,8 +8866,27 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         bind_activity: bool,
         interactive: Option<bool>,
     ) -> Command {
+        self.worker_ssh_command_for_terminal_with_timeout(
+            worker,
+            remote_args,
+            bind_activity,
+            interactive,
+            self.ssh_options.connect_timeout,
+        )
+    }
+
+    fn worker_ssh_command_for_terminal_with_timeout(
+        &self,
+        worker: &WorkerConfig,
+        remote_args: &[&str],
+        bind_activity: bool,
+        interactive: Option<bool>,
+        connect_timeout: Duration,
+    ) -> Command {
         let identity_file = shellexpand::tilde(&worker.identity_file);
         let mut cmd = Command::new("ssh");
+        crate::commands::jobs::configure_automatic_recovery_ssh(&mut cmd);
+        crate::hook::ssh::configure_offload_ssh_transport(cmd.as_std_mut(), worker);
         if let Some(interactive) = interactive {
             cmd.arg(if interactive { "-tt" } else { "-T" });
         }
@@ -6093,7 +8894,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
         cmd.arg("-o").arg(format!(
             "ConnectTimeout={}",
-            self.ssh_options.connect_timeout.as_secs().max(1)
+            rch_common::timing::ceil_seconds(connect_timeout).max(1)
         ));
         cmd.arg("-i").arg(identity_file.as_ref());
         if let Some(opts) = rch_common::ssh_utils::identities_only_args(identity_file.as_ref()) {
@@ -6129,8 +8930,29 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
     /// default shell is `cmd.exe`, which re-parses and mangles quoted arguments
     /// (`mkdir: missing operand`). Feeding the script on stdin to `sh -s` — Git's
     /// POSIX shell — sidesteps that entirely, exactly as the exec path does.
-    async fn run_remote_sh(&self, worker: &WorkerConfig, script: &str) -> Result<()> {
-        let mut cmd = self.worker_ssh_command(worker, &["sh", "-s"]);
+    async fn run_remote_sh(
+        &self,
+        worker: &WorkerConfig,
+        script: &str,
+        rpc_timeout: Option<Duration>,
+    ) -> Result<()> {
+        self.run_remote_sh_capture(worker, script, rpc_timeout)
+            .await
+            .map(|_| ())
+    }
+
+    /// Preserve the bounded activity supervisor while retaining protocol bytes.
+    async fn run_remote_sh_capture(
+        &self,
+        worker: &WorkerConfig,
+        script: &str,
+        rpc_timeout: Option<Duration>,
+    ) -> Result<std::process::Output> {
+        let script = match rpc_timeout {
+            Some(deadline) => self.source_activity_rpc_script(script, deadline),
+            None => self.source_activity_script(script),
+        };
+        let mut cmd = self.worker_ssh_command_with_activity(worker, &["sh", "-s"], false);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -6165,7 +8987,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
-        Ok(())
+        Ok(out)
     }
 
     /// OpenSSH joins remote argv before cmd.exe parses it. A POSIX single quote
@@ -6203,6 +9025,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 "mkdir -p {}",
                 escape(Cow::from(remote_path.replace('\\', "/")))
             ),
+            None,
         )
         .await?;
         let mut archive = tokio::fs::File::open(archive_path)
@@ -6308,6 +9131,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         self.run_remote_sh(
             worker,
             &format!("mkdir -p {}", escape(Cow::from(remote_path))),
+            None,
         )
         .await?;
 
@@ -6409,9 +9233,10 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // required for execution. -P (the default) does not traverse symlinks.
         // A NUL-delimited inventory preserves spaces and shell metacharacters.
         let inventory_script = windows_artifact_inventory_script(remote_path);
+        let inventory_script = self.source_activity_script(&inventory_script);
         let mut inventory = Vec::new();
         run_windows_artifact_process(
-            self.worker_ssh_command(worker, &["sh", "-s"]),
+            self.worker_ssh_command_with_activity(worker, &["sh", "-s"], false),
             &inventory_script,
             &mut inventory,
             MAX_SOURCE_CONTENT_RSYNC_OUTPUT_BYTES as u64,
@@ -6431,9 +9256,11 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             let deadline = started + Duration::from_millis(retry.total_timeout_ms);
             let (archive, archive_bound) = self.windows_retrieval_archive(selected_size, count)?;
             let mut output = tokio::fs::File::from_std(archive.reopen()?);
+            let archive_script = windows_artifact_archive_script(remote_path, &selected);
+            let archive_script = self.source_activity_script(&archive_script);
             bytes = run_windows_artifact_process(
-                self.worker_ssh_command(worker, &["sh", "-s"]),
-                &windows_artifact_archive_script(remote_path, &selected),
+                self.worker_ssh_command_with_activity(worker, &["sh", "-s"], false),
+                &archive_script,
                 &mut output,
                 archive_bound,
                 deadline,
@@ -6520,6 +9347,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
 
     pub async fn sync_to_remote(&self, worker: &WorkerConfig) -> Result<SyncResult> {
         let remote_path = self.remote_path();
+        self.validate_transfer_roots(&remote_path)?;
         let escaped_remote_path = escape(Cow::from(&remote_path));
         let destination = self.rsync_remote_spec(worker, &remote_path);
 
@@ -6642,12 +9470,59 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
     pub async fn sync_to_remote_streaming<F>(
         &self,
         worker: &WorkerConfig,
+        on_line: F,
+    ) -> Result<SyncResult>
+    where
+        F: FnMut(&str),
+    {
+        self.sync_to_remote_streaming_with_upload_prefix(worker, None, on_line)
+            .await
+    }
+
+    /// Stream one ordinary exact-source root alongside other roots belonging
+    /// to the same durable grant. The capability is checked and constructed
+    /// for this call only; it never persists on the pipeline later used for
+    /// receipt verification, execution, retrieval or retirement.
+    #[cfg(unix)]
+    pub(crate) async fn sync_to_remote_concurrent<F>(
+        &self,
+        worker: &WorkerConfig,
+        source_identity: &str,
+        on_line: F,
+    ) -> Result<SyncResult>
+    where
+        F: FnMut(&str),
+    {
+        let active = crate::hook::SourceAuthorityNamespace::Current
+            .activity_prefix(source_identity, false)?;
+        anyhow::ensure!(
+            !self.worker_platform.is_windows()
+                && self.sync_checksum
+                && self.clean_overlay_archive_cache.is_none()
+                && self.source_authority_prefix.as_deref() == Some(active.as_str()),
+            "concurrent source upload requires an exact ordinary POSIX upload under its active grant"
+        );
+        // The durable grant canonicalizes benign path spellings, whereas the
+        // rsync destination preserves its configured spelling. Bind the upload
+        // lock to that same canonical key without changing receiver semantics.
+        let authority_root = crate::hook::ssh::canonical_source_authority_root(&self.remote_path());
+        let prefix =
+            crate::hook::ssh::source_authority_upload_prefix(source_identity, &authority_root)?;
+        self.sync_to_remote_streaming_with_upload_prefix(worker, Some(&prefix), on_line)
+            .await
+    }
+
+    async fn sync_to_remote_streaming_with_upload_prefix<F>(
+        &self,
+        worker: &WorkerConfig,
+        upload_prefix: Option<&str>,
         mut on_line: F,
     ) -> Result<SyncResult>
     where
         F: FnMut(&str),
     {
         let remote_path = self.remote_path();
+        self.validate_transfer_roots(&remote_path)?;
         let escaped_remote_path = escape(Cow::from(&remote_path));
         let destination = self.rsync_remote_spec(worker, &remote_path);
 
@@ -6675,13 +9550,20 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // Rebuilt per retry attempt: rsync consumes its `Command`, and a
         // transient SSH/rsync drop requires a fresh command. Durable source
         // grants instead leave retries to the job's cancellation boundary.
-        let build_cmd = || {
-            self.build_sync_streaming_command(
+        let build_cmd = || match upload_prefix {
+            Some(prefix) => self.build_sync_streaming_command_with_upload_prefix(
                 worker,
                 &destination,
                 &escaped_remote_path,
                 &effective_excludes,
-            )
+                Some(prefix),
+            ),
+            None => self.build_sync_streaming_command(
+                worker,
+                &destination,
+                &escaped_remote_path,
+                &effective_excludes,
+            ),
         };
 
         debug!(
@@ -6799,6 +9681,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             let result = self
                 .execute_over_ssh_streaming(worker, &wrapped_command, |_| {}, |_| {})
                 .await?;
+            self.ensure_remote_disk_budget(&result)?;
             self.ensure_remote_process_setup(&result)?;
 
             if result.success() {
@@ -6849,56 +9732,52 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
 
         let pgid_file = Self::remote_pgid_file_path_for_root(&self.remote_path(), build_id);
         let script = remote_timeout_kill_script(&pgid_file, build_id);
-
-        let destination = format!("{}@{}", worker.user, worker.host);
-        let identity_file = shellexpand::tilde(&worker.identity_file);
-        let mut cmd = Command::new("ssh");
-        cmd.arg("-o").arg("BatchMode=yes");
-        cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
-        cmd.arg("-o").arg(format!(
-            "ConnectTimeout={}",
-            self.ssh_options.connect_timeout.as_secs().max(1)
-        ));
-        cmd.arg("-i").arg(identity_file.as_ref());
-        if let Some(opts) = rch_common::ssh_utils::identities_only_args(identity_file.as_ref()) {
-            cmd.args(opts);
-        }
-        cmd.arg(&destination).arg("sh").arg("-s");
-        cmd.kill_on_drop(true);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let cleanup_budget = rch_common::timing::scale_duration(REMOTE_TIMEOUT_KILL_BUDGET);
+        let deadline = TokioInstant::now() + cleanup_budget;
 
         let attempt = async {
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("failed to spawn kill ssh: {e}"))?;
-            let stdin = child.stdin.take();
-
-            // Recovery must not inherit the build transport's historical
-            // upload-before-drain deadlock. Poll script upload and output
-            // collection together inside REMOTE_TIMEOUT_KILL_BUDGET so a
-            // diagnostic-producing remote shell cannot fill stdout/stderr
-            // while this side is still blocked writing the cancellation script.
-            let upload = async move {
-                if let Some(mut stdin) = stdin {
-                    stdin
-                        .write_all(script.as_bytes())
-                        .await
-                        .map_err(|e| format!("failed to write kill script: {e}"))?;
-                    drop(stdin);
-                }
-                Ok::<(), String>(())
-            };
-            let collect = async move {
-                child
-                    .wait_with_output()
-                    .await
-                    .map_err(|e| format!("failed to await kill ssh: {e}"))
-            };
-            let (upload, output) = tokio::join!(upload, collect);
-            upload?;
-            let output = output?;
+            // This recovery attempt must be independent of the failed build
+            // channel and remain a foreground child even when user SSH config
+            // enables persistent masters or background authentication.
+            let foreground = rch_common::ssh::ssh_can_disable_background(
+                Path::new("ssh"),
+                deadline.saturating_duration_since(TokioInstant::now()),
+            )
+            .await
+            .map_err(|e| format!("failed to inspect kill ssh: {e}"))?;
+            let destination = format!("{}@{}", worker.user, worker.host);
+            let identity_file = shellexpand::tilde(&worker.identity_file);
+            let mut cmd = Command::new("ssh");
+            rch_common::ssh::configure_oneshot_ssh(&mut cmd, foreground);
+            cmd.arg("-o").arg("BatchMode=yes");
+            cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+            cmd.arg("-o").arg(format!(
+                "ConnectTimeout={}",
+                rch_common::timing::ceil_seconds(
+                    self.ssh_options
+                        .connect_timeout
+                        .min(deadline.saturating_duration_since(TokioInstant::now())),
+                )
+                .max(1)
+            ));
+            cmd.arg("-i").arg(identity_file.as_ref());
+            if let Some(opts) = rch_common::ssh_utils::identities_only_args(identity_file.as_ref())
+            {
+                cmd.args(opts);
+            }
+            cmd.arg(&destination).arg("sh").arg("-s");
+            // Upload and bounded output collection run together. Overflow,
+            // expiry, or cancellation stops the entire local proxy group and
+            // leaves the remote termination verdict unverified.
+            let output = rch_common::ssh::capture_control_output(
+                &mut cmd,
+                Some(script.as_bytes()),
+                4 * 1024,
+                64 * 1024,
+                deadline,
+            )
+            .await
+            .map_err(|e| format!("kill channel failed: {e}"))?;
             if !output.status.success() {
                 return Err(format!(
                     "kill channel exited with {}: {}",
@@ -6909,11 +9788,15 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             Ok(String::from_utf8_lossy(&output.stdout).to_string())
         };
 
-        match tokio::time::timeout(REMOTE_TIMEOUT_KILL_BUDGET, attempt).await {
+        match tokio::time::timeout_at(deadline, attempt).await {
             Ok(Ok(stdout)) => match parse_remote_timeout_kill_output(&stdout) {
-                Some(RemoteTimeoutCleanup::Verified) => (
+                Some(RemoteTimeoutCleanup::Verified) if TokioInstant::now() < deadline => (
                     RemoteTimeoutCleanup::Verified,
                     "remote process group SIGKILLed and verified dead".to_string(),
+                ),
+                Some(RemoteTimeoutCleanup::Verified) => (
+                    RemoteTimeoutCleanup::Unverified,
+                    "kill confirmation arrived after the cleanup deadline".to_string(),
                 ),
                 Some(RemoteTimeoutCleanup::Unverified)
                 | Some(RemoteTimeoutCleanup::NotAttempted) => (
@@ -6929,10 +9812,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             Ok(Err(reason)) => (RemoteTimeoutCleanup::Unverified, reason),
             Err(_) => (
                 RemoteTimeoutCleanup::Unverified,
-                format!(
-                    "kill probe exceeded {}s budget",
-                    REMOTE_TIMEOUT_KILL_BUDGET.as_secs()
-                ),
+                format!("kill probe exceeded {}s budget", cleanup_budget.as_secs()),
             ),
         }
     }
@@ -6949,15 +9829,18 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         F: FnMut(&str),
         G: FnMut(&str),
     {
+        use rch_common::ssh::{OutputPreview, OwnedProcessGroup};
+
         let destination = format!("{}@{}", worker.user, worker.host);
         let identity_file = shellexpand::tilde(&worker.identity_file);
 
         let mut cmd = Command::new("ssh");
+        crate::hook::ssh::configure_offload_ssh_transport(cmd.as_std_mut(), worker);
         cmd.arg("-o").arg("BatchMode=yes");
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
         cmd.arg("-o").arg(format!(
             "ConnectTimeout={}",
-            self.ssh_options.connect_timeout.as_secs().max(1)
+            rch_common::timing::ceil_seconds(self.ssh_options.connect_timeout).max(1)
         ));
         cmd.arg("-i").arg(identity_file.as_ref());
         if let Some(opts) = rch_common::ssh_utils::identities_only_args(identity_file.as_ref()) {
@@ -6971,13 +9854,13 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             }
         }
 
-        // IMPORTANT: pass the script via stdin (`sh -s`) to avoid quoting issues with
-        // newlines/comments in `remote_script`. This preserves the prior mux behavior
-        // where the script is an argv payload, not re-parsed by the user's login shell.
+        // Upload the complete finite program before taking activity authority.
+        // Its inner prefix still checks the grant after acquiring the mutex;
+        // an interrupted bootstrap never strands that mutex before the workload
+        // supervisor and process identity can exist. Stdin also avoids login-
+        // shell quoting and the per-argument size limit for large build scripts.
+        let remote_script = self.source_activity_script(remote_script);
         cmd.arg(&destination);
-        if let Some(prefix) = &self.source_authority_prefix {
-            cmd.arg(prefix);
-        }
         cmd.arg("sh").arg("-s");
 
         cmd.stdin(Stdio::piped())
@@ -6986,38 +9869,36 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             .kill_on_drop(true);
 
         let start = std::time::Instant::now();
-        let mut child = cmd
-            .spawn()
+        let mut child = OwnedProcessGroup::spawn(&mut cmd)
             .with_context(|| format!("Failed to spawn ssh to {}", destination))?;
 
         // Take every pipe before uploading the script. SSH and the remote shell
         // can produce diagnostics while stdin is still being consumed; draining
         // stdout/stderr only after write_all() lets those pipes fill and deadlock
         // the upload outside the command timeout.
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
+        let stdin = child.take_stdin();
+        let stdout = child.take_stdout().context("Missing SSH stdout pipe")?;
+        let stderr = child.take_stderr().context("Missing SSH stderr pipe")?;
+        const MAX_OUTPUT_SIZE: usize = 10 * 1024 * 1024;
         let (tx, mut rx) = tokio::sync::mpsc::channel(100);
-
         // This API is a text preview, not the durable binary transcript. Read
         // bytes before rendering: read_line(String) used to discard a non-UTF-8
         // line and silently stop draining the rest of that SSH output stream.
         // JoinSet owns both readers on every return/cancellation path; a read
         // error or panic is a transport failure, never a successful early EOF.
         let mut readers = tokio::task::JoinSet::new();
-        if let Some(out) = stdout {
+        {
             let tx = tx.clone();
             readers.spawn(async move {
-                pump_ssh_preview(out, tx, StreamOrigin::Stdout)
+                pump_ssh_preview(stdout, tx, StreamOrigin::Stdout)
                     .await
                     .context("SSH stdout preview failed")
             });
         }
-        if let Some(err) = stderr {
+        {
             let tx = tx.clone();
             readers.spawn(async move {
-                pump_ssh_preview(err, tx, StreamOrigin::Stderr)
+                pump_ssh_preview(stderr, tx, StreamOrigin::Stderr)
                     .await
                     .context("SSH stderr preview failed")
             });
@@ -7025,13 +9906,10 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
 
         drop(tx);
 
-        let mut stdout_acc = String::new();
-        let mut stderr_acc = String::new();
+        let mut stdout_acc = OutputPreview::new(MAX_OUTPUT_SIZE);
+        let mut stderr_acc = OutputPreview::new(MAX_OUTPUT_SIZE);
 
         let command_timeout = self.ssh_options.command_timeout;
-        const MAX_OUTPUT_SIZE: usize = 10 * 1024 * 1024;
-        let mut completion_tick = tokio::time::interval(Duration::from_secs(3));
-        completion_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut durable_status = None;
         // Seeing the completion receipt means the workload finished, not that
         // its output has arrived: the remote wrapper is still streaming the
@@ -7044,10 +9922,10 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         let mut drain_deadline: Option<tokio::time::Instant> = None;
         let mut drain_cap: Option<tokio::time::Instant> = None;
 
-        // Readers above are already running when this future starts, so script
-        // upload and remote output progress concurrently. Keep upload under the
-        // same absolute command budget as execution: a blocked ssh stdin is a
-        // transport failure, not an unbounded pre-execution phase.
+        // Script upload and both owned readers are polled together. Keep upload
+        // under the same command budget as execution: blocked ssh stdin is a
+        // transport failure, not an unbounded pre-execution phase. Partial lines
+        // survive other select arms without detached tasks or cloned line queues.
         let upload = async move {
             if let Some(mut stdin) = stdin {
                 stdin
@@ -7065,6 +9943,28 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
 
         let status = match tokio::time::timeout(command_timeout, async {
             let mut upload = Box::pin(upload);
+            // This probe is a fallback for a stuck streaming channel, not the
+            // completion clock. Keep it inside the select so an SSH round trip
+            // cannot stop output draining or delay an ordinary channel close.
+            // The first tick follows the upload by a full interval; probing at
+            // interval()'s immediate tick adds a needless connection to every
+            // no-op build. Dropping this future on channel close stops its owned
+            // local transport group, including same-group proxy descendants,
+            // without signalling the remote workload or the separate master.
+            let mut completion_probe = Box::pin(async {
+                let period = Duration::from_secs(3);
+                let mut tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + period,
+                    period,
+                );
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    if let Ok(Some(status)) = self.read_recovery_completion(worker).await {
+                        break status;
+                    }
+                }
+            });
             let mut uploaded = false;
             let mut streams_open = true;
             loop {
@@ -7094,13 +9994,11 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                         reader.context("SSH preview reader panicked")??;
                         continue;
                     }
-                    _ = completion_tick.tick(), if uploaded && self.recovery_completion.is_some() && durable_status.is_none() => {
-                        if let Ok(Some(status)) = self.read_recovery_completion(worker).await {
-                            durable_status = Some(status);
-                            let now = tokio::time::Instant::now();
-                            drain_cap = Some(now + COMPLETION_DRAIN_CAP);
-                            drain_deadline = Some(now + COMPLETION_DRAIN_IDLE);
-                        }
+                    status = completion_probe.as_mut(), if uploaded && self.recovery_completion.is_some() && durable_status.is_none() => {
+                        durable_status = Some(status);
+                        let now = tokio::time::Instant::now();
+                        drain_cap = Some(now + COMPLETION_DRAIN_CAP);
+                        drain_deadline = Some(now + COMPLETION_DRAIN_IDLE);
                         continue;
                     }
                     () = drain_expired => {
@@ -7117,21 +10015,11 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 match event {
                     (line, StreamOrigin::Stdout) => {
                         on_stdout(&line);
-                        if stdout_acc.len() < MAX_OUTPUT_SIZE {
-                            stdout_acc.push_str(&line);
-                            if stdout_acc.len() >= MAX_OUTPUT_SIZE {
-                                stdout_acc.push_str("\n...[output truncated]...\n");
-                            }
-                        }
+                        stdout_acc.push(&line);
                     }
                     (line, StreamOrigin::Stderr) => {
                         on_stderr(&line);
-                        if stderr_acc.len() < MAX_OUTPUT_SIZE {
-                            stderr_acc.push_str(&line);
-                            if stderr_acc.len() >= MAX_OUTPUT_SIZE {
-                                stderr_acc.push_str("\n...[output truncated]...\n");
-                            }
-                        }
+                        stderr_acc.push(&line);
                     }
                 }
             }
@@ -7139,6 +10027,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             while let Some(reader) = readers.join_next().await {
                 reader.context("SSH preview reader panicked")??;
             }
+            drop(completion_probe);
             child.wait().await.context("Failed to wait for ssh command")
         })
         .await
@@ -7149,7 +10038,9 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 // work. Stop the local channel, then use the same identity-bound
                 // remote cleanup as timeout handling. Never convert an upload or
                 // stream failure into permission to replay elsewhere.
-                let _ = child.kill().await;
+                let _ = child.start_kill();
+                drop(child);
+                readers.abort_all();
                 let (cleanup, detail) = self.kill_remote_process_group_after_timeout(worker).await;
                 return Err(error
                     .context(format!(
@@ -7159,7 +10050,9 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             }
             Err(_) => {
                 // Best-effort: kill local ssh process first so the channel is closed.
-                let _ = child.kill().await;
+                let _ = child.start_kill();
+                drop(child);
+                readers.abort_all();
                 // Issue #62: killing the LOCAL ssh does NOT stop the remote
                 // cargo — the orphan keeps building and retains the project's
                 // Cargo build-directory lock, deadlocking the next job that
@@ -7182,6 +10075,11 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                                 &self.remote_path(),
                                 build_id,
                             ),
+                            endpoint: Some(
+                                rch_common::orphan_quarantine::QuarantineEndpoint::from_config(
+                                    worker,
+                                ),
+                            ),
                         }
                     })
                 })
@@ -7199,8 +10097,8 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         let duration = start.elapsed();
         Ok(CommandResult {
             exit_code: durable_status.unwrap_or_else(|| status.code().unwrap_or(-1)),
-            stdout: stdout_acc,
-            stderr: stderr_acc,
+            stdout: stdout_acc.into_string(),
+            stderr: stderr_acc.into_string(),
             duration_ms: duration.as_millis() as u64,
         })
     }
@@ -7370,6 +10268,11 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                                     &self.remote_path(),
                                     build_id,
                                 ),
+                                endpoint: Some(
+                                    rch_common::orphan_quarantine::QuarantineEndpoint::from_config(
+                                        worker,
+                                    ),
+                                ),
                             }
                         }),
                     }
@@ -7527,6 +10430,24 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         }
     }
 
+    /// Exercise the production upload arguments against an owned local worker
+    /// tree. Only the destination selects local transport; rsync does not run
+    /// the SSH receiver launcher when both operands are local paths.
+    #[cfg(test)]
+    pub(crate) fn local_source_sync_for_test(
+        &self,
+        worker: &WorkerConfig,
+        destination: &Path,
+    ) -> Command {
+        let destination = format!("{}/", destination.display());
+        self.build_sync_command(
+            worker,
+            &destination,
+            &escape(Cow::from(destination.clone())),
+            &self.get_effective_excludes(),
+        )
+    }
+
     /// Exercise the production retrieval arguments with an owned local worker
     /// tree in filesystem integration tests. Only the source operand changes;
     /// no SSH connection or remote execution is claimed by these tests.
@@ -7557,8 +10478,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
     ) -> Command {
         let (mut cmd, capabilities) = self.rsync_command();
 
-        let identity_file = shellexpand::tilde(&worker.identity_file);
-        let ssh_command = self.build_rsync_ssh_command(identity_file.as_ref());
+        let ssh_command = self.build_rsync_ssh_command(worker);
 
         // Use --safe-links to prevent symlink traversal attacks from malicious workers.
         // --stats is required so parse_rsync_bytes/parse_rsync_files can read transfer
@@ -7590,7 +10510,12 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // Internal immutable source input is never an output, even for old
         // recovery recipes or priority includes. Match the reserved basename
         // at every depth before any include rule can select it.
-        cmd.arg("--exclude").arg(".rch-clean-overlay-base.tar");
+        cmd.arg("--exclude")
+            .arg(".rch-clean-overlay-base.tar")
+            .arg("--exclude")
+            .arg(".rch-git-archive-cache-v1")
+            .arg("--exclude")
+            .arg(rch_common::job_results::RETENTION_EXCLUDE_PATTERN);
 
         // Add zstd compression (zlib on a legacy binary; issue #66)
         self.append_compression_args(&mut cmd, &capabilities);
@@ -7620,7 +10545,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // Apply retrieval-safe excludes before the directory include so rsync
         // never descends into known junk trees like `.beads/recovery_*` on the
         // worker, while still allowing traversal into declared artifact roots.
-        for pattern in self.get_retrieval_excludes(&include_patterns) {
+        for pattern in self.get_retrieval_excludes(artifact_patterns) {
             cmd.arg("--exclude").arg(pattern);
         }
 
@@ -7673,9 +10598,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
     ) -> Command {
         let (mut cmd, capabilities) = self.rsync_command();
 
-        let identity_file = shellexpand::tilde(&worker.identity_file);
-
-        let ssh_command = self.build_rsync_ssh_command(identity_file.as_ref());
+        let ssh_command = self.build_rsync_ssh_command(worker);
 
         // Match the integrity policy of the non-streaming planner/collector.
         cmd.arg("-az")
@@ -7694,7 +10617,12 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             .arg("-e")
             .arg(ssh_command);
         self.append_source_rsync_path(&mut cmd, &format!("{remote_path}/"));
-        cmd.arg("--exclude").arg(".rch-clean-overlay-base.tar");
+        cmd.arg("--exclude")
+            .arg(".rch-clean-overlay-base.tar")
+            .arg("--exclude")
+            .arg(".rch-git-archive-cache-v1")
+            .arg("--exclude")
+            .arg(rch_common::job_results::RETENTION_EXCLUDE_PATTERN);
 
         // Add zstd compression (zlib on a legacy binary; issue #66)
         self.append_compression_args(&mut cmd, &capabilities);
@@ -7720,7 +10648,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
 
         // Reuse the retrieval-safe excludes so streaming downloads skip stale
         // worker-local junk trees without excluding legitimate artifact roots.
-        for pattern in self.get_retrieval_excludes(&include_patterns) {
+        for pattern in self.get_retrieval_excludes(artifact_patterns) {
             cmd.arg("--exclude").arg(pattern);
         }
 
@@ -7755,10 +10683,21 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         cmd
     }
 
-    fn build_rsync_ssh_command(&self, identity_file: &str) -> String {
+    fn build_rsync_ssh_command(&self, worker: &WorkerConfig) -> String {
+        let automatic_options = crate::commands::jobs::automatic_recovery_ssh_options();
+        let owned_arguments = crate::hook::ssh::offload_ssh_transport_shell_arguments(worker);
+        let automatic_prefix = if automatic_options.is_empty() {
+            String::new()
+        } else {
+            format!("{automatic_options} ")
+        };
+        let owned_prefix = owned_arguments
+            .as_ref()
+            .map(|arguments| format!("{arguments} "))
+            .unwrap_or_default();
         let mut command = format!(
-            "ssh {} -o StrictHostKeyChecking=accept-new -o BatchMode=yes",
-            rch_common::ssh_utils::identity_shell_args(identity_file)
+            "ssh {automatic_prefix}{owned_prefix}{} -o StrictHostKeyChecking=accept-new -o BatchMode=yes",
+            rch_common::ssh_utils::identity_shell_args(&worker.identity_file)
         );
 
         #[cfg(unix)]
@@ -7770,7 +10709,9 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 }
             }
 
-            if self.ssh_options.control_master
+            if automatic_options.is_empty()
+                && owned_arguments.is_none()
+                && self.ssh_options.control_master
                 && let Some(idle) = self.ssh_options.control_persist_idle
             {
                 let control_dir = self.rsync_control_dir();
@@ -7873,7 +10814,9 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // root. A missing/unreadable candidate is not evidence of compatibility.
         let cargo_target_root = self.remote_cargo_target_dir();
         let script = artifact_header_probe_script(&remote, Some(&cargo_target_root), &paths)?;
-        let mut command = self.worker_ssh_command(worker, &["sh", "-s"]);
+        let deadline = Duration::from_secs(30);
+        let script = self.source_activity_rpc_script(&script, deadline);
+        let mut command = self.worker_ssh_command_with_activity(worker, &["sh", "-s"], false);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -7883,7 +10826,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             .stdin
             .take()
             .context("artifact header probe stdin missing")?;
-        let output = tokio::time::timeout(Duration::from_secs(30), async {
+        let output = tokio::time::timeout(deadline, async {
             stdin.write_all(script.as_bytes()).await?;
             drop(stdin);
             child.wait_with_output().await
@@ -7904,6 +10847,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         artifact_patterns: &[String],
     ) -> Result<ArtifactRetrieval> {
         let remote_path = self.remote_path();
+        self.validate_transfer_roots(&remote_path)?;
 
         if use_mock_transport(worker) {
             // Mock path also uses retry logic for consistent behavior
@@ -7941,12 +10885,20 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         let start = std::time::Instant::now();
 
         // Execute rsync with retry logic for transient errors
-        let retry_config = self
-            .artifact_retry_config(worker, &remote_path, artifact_patterns)
+        let plan = self
+            .artifact_retrieval_plan(worker, &remote_path, artifact_patterns)
             .await?;
+        if let Some(mut empty) = plan.empty_selection {
+            // The payload process used to check control again after the
+            // dry-run. Retain that boundary without starting an empty copy.
+            self.check_retrieval_control(&plan.retry_config, "retrieve_artifacts")?;
+            empty.stats.duration_ms = start.elapsed().as_millis() as u64;
+            info!("Artifact selection is verified empty; skipping payload connection");
+            return Ok(empty);
+        }
         let output = self
             .execute_retrieval_rsync(
-                &retry_config,
+                &plan.retry_config,
                 "retrieve_artifacts",
                 || self.build_retrieve_command(worker, &remote_path, artifact_patterns),
                 |_| {},
@@ -8028,8 +10980,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
     ) -> Command {
         let (mut cmd, capabilities) = self.rsync_command();
 
-        let identity_file = shellexpand::tilde(&worker.identity_file);
-        let ssh_command = self.build_rsync_ssh_command(identity_file.as_ref());
+        let ssh_command = self.build_rsync_ssh_command(worker);
 
         // Same transport hardening as artifact retrieval: --safe-links blocks
         // symlink traversal out of the declared tree.
@@ -8040,8 +10991,14 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             .arg(Self::artifact_integrity_arg(self.resolved_rsync().flavor));
         add_portable_rsync_archive_args(&mut cmd);
         cmd.arg("--stats")
+            // Match ordinary artifact retrieval: a dead receiver must not
+            // leave this remote sender holding source activity indefinitely.
+            .arg("--timeout=30")
             .arg("--safe-links")
             .arg("--exclude=.rch-clean-overlay-base.tar")
+            .arg("--exclude=.rch-git-archive-cache-v1")
+            .arg("--exclude")
+            .arg(rch_common::job_results::RETENTION_EXCLUDE_PATTERN)
             .arg("-e")
             .arg(ssh_command);
 
@@ -8076,7 +11033,9 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         control_dir: &str,
         attempt: &str,
     ) -> Result<()> {
-        let active = crate::hook::source_authority_activity_prefix(attempt)?;
+        let active = self
+            .source_authority_namespace
+            .activity_prefix(attempt, false)?;
         anyhow::ensure!(
             !self.worker_platform.is_windows()
                 && self.source_authority_prefix.as_deref() == Some(active.as_str()),
@@ -8089,9 +11048,10 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             attempt,
             false,
         )?;
+        let deadline = Duration::from_secs(120);
         tokio::time::timeout(
-            Duration::from_secs(120),
-            self.run_remote_sh(worker, &command),
+            deadline,
+            self.run_remote_sh(worker, &command, Some(deadline)),
         )
         .await
         .context("timed out proving owned source-closure freshness")?
@@ -8107,7 +11067,9 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         control_dir: &str,
         attempt: &str,
     ) -> Result<()> {
-        let active = crate::hook::source_authority_activity_prefix(attempt)?;
+        let active = self
+            .source_authority_namespace
+            .activity_prefix(attempt, false)?;
         anyhow::ensure!(
             !self.worker_platform.is_windows()
                 && self.source_authority_prefix.as_deref() == Some(active.as_str()),
@@ -8120,16 +11082,15 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             attempt,
             true,
         )?;
-        let quoted = escape(Cow::from(script));
-        let mut command = self.worker_ssh_command(worker, &["sh", "-c", &quoted]);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let deadline = Duration::from_secs(120);
+        let script = self.source_activity_rpc_script(&script, deadline);
+        let mut command = self.worker_ssh_command_with_activity(worker, &["sh", "-s"], false);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let output = run_source_content_rsync_capture(
             command,
             "owned source freshness qualification",
-            Duration::from_secs(120),
+            deadline,
+            Some(script.as_bytes()),
         )
         .await?;
         anyhow::ensure!(
@@ -8167,215 +11128,28 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 && control_dir == format!("{source_container}.freshness"),
             "owned source freshness requires the entire source container and its exact control sibling"
         );
-        let program = if mark_verified {
-            Self::owned_source_refresh_preparation_script().to_owned()
-        } else {
-            format!(
-                "{}\n{}",
-                Self::owned_source_refresh_preparation_script(),
-                Self::clean_overlay_freshness_ledger_script()
-            )
-        };
-        Ok(format!(
-            "python3 -I -c {} {} {} {} {} {} {}",
-            escape(Cow::from(program)),
+        Ok(Self::source_freshness_worker_command(&format!(
+            "exec \"$RCH_WKR\" source-freshness owned {} {} {} {} {} {}",
             escape(Cow::from(source_container)),
             escape(Cow::from(self.remote_cargo_target_dir())),
             escape(Cow::from(format!("{control_dir}/epoch-v1"))),
             escape(Cow::from(identity)),
             escape(Cow::from(attempt)),
             if mark_verified { "verify" } else { "refresh" },
-        ))
+        )))
     }
 
-    fn owned_source_refresh_preparation_script() -> &'static str {
-        r#"import hashlib, json, os, stat, sys
-
-def rch_owned_require(condition, reason):
-    if not condition:
-        raise RuntimeError('RCH: owned source freshness refused: ' + reason)
-
-rch_owned_require(sys.platform == 'linux', 'Linux worker required')
-rch_owned_require(len(sys.argv) == 7, 'invalid freshness arguments')
-rch_root, rch_pool, rch_epoch, rch_identity, rch_attempt, rch_operation = sys.argv[1:]
-rch_control = os.path.dirname(rch_epoch)
-def rch_literal(path):
-    return (path.startswith('/') and not path.endswith('/') and '\\' not in path
-            and not any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in path)
-            and all(part not in ('', '.', '..') for part in path[1:].split('/')))
-rch_owned_require(all(rch_literal(path) for path in (rch_root, rch_pool, rch_control)),
-                  'nonliteral source, target or control path')
-rch_owned_require(rch_control == rch_root + '.freshness'
-                  and os.path.basename(rch_epoch) == 'epoch-v1',
-                  'control directory is outside its exact authority')
-rch_owned_require(rch_pool != rch_root and not rch_pool.startswith(rch_root + '/')
-                  and rch_pool != rch_control and not rch_pool.startswith(rch_control + '/'),
-                  'stable target must be outside source and control trees')
-rch_owned_require(len(rch_identity) == 64
-                  and all(ch in '0123456789abcdefABCDEF' for ch in rch_identity),
-                  'invalid freshness identity')
-rch_owned_require(len(rch_attempt) == 32
-                  and all(ch in '0123456789abcdef' for ch in rch_attempt),
-                  'invalid freshness attempt')
-rch_owned_require(rch_operation in ('refresh', 'verify'), 'invalid freshness operation')
-rch_owned_previous_qualified = False
-rch_intent = {'schema': 'rch.source_freshness_attempt.v1', 'source_root': rch_root,
-              'target_root': rch_pool, 'content_identity': rch_identity, 'attempt': rch_attempt}
-def rch_encoded(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
-
-def rch_sha256(value):
-    return hashlib.sha256(value).hexdigest()
-
-rch_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-rch_parent = os.open('/', rch_flags)
-try:
-    for rch_part in os.path.dirname(rch_root).split('/')[1:]:
-        if rch_part:
-            rch_child = os.open(rch_part, rch_flags, dir_fd=rch_parent)
-            os.close(rch_parent)
-            rch_parent = rch_child
-    rch_source_fd = os.open(os.path.basename(rch_root), rch_flags, dir_fd=rch_parent)
-    try:
-        rch_owned_require(os.fstat(rch_source_fd).st_uid == os.geteuid(),
-                          'source container has a foreign owner')
-    finally:
-        os.close(rch_source_fd)
-    if rch_operation == 'refresh':
-        try:
-            os.mkdir(os.path.basename(rch_control), mode=0o700, dir_fd=rch_parent)
-        except FileExistsError:
-            pass
-    rch_control_fd = os.open(os.path.basename(rch_control), rch_flags, dir_fd=rch_parent)
-    try:
-        rch_info = os.fstat(rch_control_fd)
-        rch_owned_require(rch_info.st_uid == os.geteuid()
-                          and stat.S_IMODE(rch_info.st_mode) & 0o077 == 0,
-                          'control directory must be private and owned by this worker user')
-        os.fsync(rch_control_fd)
-        os.fsync(rch_parent)
-
-        def rch_read_control(name, cap):
-            try:
-                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-                                     dir_fd=rch_control_fd)
-            except FileNotFoundError:
-                return None
-            with os.fdopen(descriptor, 'rb') as stream:
-                before = os.fstat(stream.fileno())
-                rch_owned_require(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid(),
-                                  'freshness control must be a regular owned file')
-                if before.st_size > cap:
-                    return None
-                data = stream.read(cap + 1)
-                after = os.fstat(stream.fileno())
-                rch_owned_require((before.st_dev, before.st_ino, before.st_size,
-                                   before.st_mtime_ns, before.st_ctime_ns)
-                                  == (after.st_dev, after.st_ino, after.st_size,
-                                      after.st_mtime_ns, after.st_ctime_ns)
-                                  and len(data) == before.st_size,
-                                  'freshness control changed while reading')
-                return data, before
-
-        def rch_decode_intent(encoded):
-            if encoded is None:
-                return None
-            try:
-                value = json.loads(encoded[0])
-                if (set(value) == set(rch_intent) and rch_encoded(value) == encoded[0]
-                    and value['schema'] == rch_intent['schema']
-                    and value['source_root'] == rch_root and value['target_root'] == rch_pool
-                    and isinstance(value['attempt'], str) and len(value['attempt']) == 32
-                    and all(ch in '0123456789abcdef' for ch in value['attempt'])
-                    and isinstance(value['content_identity'], str)
-                    and len(value['content_identity']) == 64
-                    and all(ch in '0123456789abcdefABCDEF' for ch in value['content_identity'])):
-                    return value
-            except (ValueError, TypeError, KeyError, UnicodeError):
-                pass
-            return None
-
-        def rch_qualification(intent):
-            if intent is None:
-                return None
-            epoch = rch_read_control('epoch-v1', 65)
-            ledger = rch_read_control('epoch-v1.files-v2', 64 * 1024**2)
-            if epoch is None or ledger is None:
-                return None
-            try:
-                document = json.loads(ledger[0])
-                payload = document['payload']
-                if (epoch[0] == (intent['content_identity'] + '\n').encode('ascii')
-                    and payload['identity'] == intent['content_identity']
-                    and payload['schema'] == 2 and payload['epoch_ns'] == epoch[1].st_mtime_ns
-                    and document['sha256'] == rch_sha256(rch_encoded(payload))):
-                    return rch_encoded({'schema': 'rch.source_freshness_verified.v1',
-                                        'intent': intent, 'epoch_sha256': rch_sha256(epoch[0]),
-                                        'ledger_sha256': rch_sha256(ledger[0]),
-                                        'epoch_mtime_ns': epoch[1].st_mtime_ns})
-            except (ValueError, TypeError, KeyError, UnicodeError):
-                pass
-            return None
-
-        def rch_stage_control(prefix, data):
-            name = prefix + '.pending.' + os.urandom(16).hex()
-            descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                 0o600, dir_fd=rch_control_fd)
-            with os.fdopen(descriptor, 'wb') as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            return name
-
-        current = rch_read_control('current-attempt-v1', 64 * 1024)
-        if rch_operation == 'refresh':
-            previous = rch_decode_intent(current)
-            expected = rch_qualification(previous)
-            if expected is not None and previous['attempt'] != rch_attempt:
-                proof = rch_read_control('verified-' + previous['attempt'] + '.json', 64 * 1024)
-                rch_owned_previous_qualified = proof is not None and proof[0] == expected
-            # Publish this unqualified attempt before the shared ledger changes
-            # source timestamps. A crash or failed post-proof cannot authorize
-            # the next invocation to reuse the previous successful attempt.
-            pending = rch_stage_control('current-attempt-v1', rch_encoded(rch_intent))
-            os.replace(pending, 'current-attempt-v1',
-                       src_dir_fd=rch_control_fd, dst_dir_fd=rch_control_fd)
-            os.fsync(rch_control_fd)
-        else:
-            rch_owned_require(current is not None and current[0] == rch_encoded(rch_intent),
-                              'verified attempt does not match the current preparation')
-            expected = rch_qualification(rch_intent)
-            rch_owned_require(expected is not None, 'verified attempt has no matching ledger and epoch')
-            name = 'verified-' + rch_attempt + '.json'
-            existing = rch_read_control(name, 64 * 1024)
-            if existing is None:
-                pending = rch_stage_control(name, expected)
-                try:
-                    # A hard link publishes the fully durable record without
-                    # replacing any existing entry. Keep its staging link too.
-                    os.link(pending, name, src_dir_fd=rch_control_fd,
-                            dst_dir_fd=rch_control_fd, follow_symlinks=False)
-                except FileExistsError:
-                    pass
-                existing = rch_read_control(name, 64 * 1024)
-            rch_owned_require(existing is not None and existing[0] == expected,
-                              'verified attempt conflicts with retained evidence')
-            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=rch_control_fd)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            os.fsync(rch_control_fd)
-            print('RCH_SOURCE_FRESHNESS_VERIFIED')
-            sys.exit(0)
-    finally:
-        os.close(rch_control_fd)
-finally:
-    os.close(rch_parent)
-# Keep the existing ledger's argument contract unchanged. Its optional gate
-# defaults to true for clean-overlay callers, which do not run this prelude.
-sys.argv = sys.argv[:5]
-"#
+    fn source_freshness_worker_command(command: &str) -> String {
+        format!(
+            "( {locate}\
+             if ! rch_wkr_locate; then \
+             printf '%s\\n' 'RCH_SOURCE_FRESHNESS_UNAVAILABLE: rch-wkr is not installed on this worker' >&2; exit 74; fi; \
+             if ! __rch_freshness_probe=$(\"$RCH_WKR\" source-freshness probe) \
+             || [ \"$__rch_freshness_probe\" != 'rch-wkr source-freshness v1' ]; then \
+             printf '%s\\n' 'RCH_SOURCE_FRESHNESS_UNAVAILABLE: deploy the matching rch-wkr with source-freshness support' >&2; exit 74; fi; \
+             {command} )",
+            locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        )
     }
 
     /// Apply a content epoch while the source-pair lease is held, after complete
@@ -8391,11 +11165,13 @@ sys.argv = sys.argv[:5]
         if use_mock_transport(worker) {
             return Ok(());
         }
+        let deadline = Duration::from_secs(120);
         tokio::time::timeout(
-            Duration::from_secs(120),
+            deadline,
             self.run_remote_sh(
                 worker,
                 &self.clean_overlay_source_refresh_command_at(identity, retirement_root)?,
+                Some(deadline),
             ),
         )
         .await
@@ -8405,7 +11181,7 @@ sys.argv = sys.argv[:5]
     // Its only callers are Linux-only tests; on macOS it is dead code and
     // fails `clippy -D warnings`.
     #[cfg(all(test, target_os = "linux"))]
-    fn clean_overlay_source_refresh_command(&self, identity: &str) -> Result<String> {
+    pub(crate) fn clean_overlay_source_refresh_command(&self, identity: &str) -> Result<String> {
         self.clean_overlay_source_refresh_command_at(identity, &self.remote_path())
     }
 
@@ -8436,258 +11212,22 @@ sys.argv = sys.argv[:5]
                 blake3::hash(root.as_bytes()).to_hex()
             )
         };
-        let anchor = format!("{control}.freshness-anchor");
         let epoch = format!("{control}.freshness-epoch-v1");
-        let conservative = format!(
-            "set -eu; root={root}; pool={pool}; anchor={anchor}; epoch={epoch}; identity={identity}; \
-             [ ! -L \"$anchor\" ] && [ ! -L \"$epoch\" ] && [ ! -L \"$pool\" ]; \
-             [ ! -e \"$epoch\" ] || [ -f \"$epoch\" ]; \
-             if [ -f \"$epoch\" ] && [ \"$(wc -c < \"$epoch\" | tr -d ' ')\" = 65 ] && \
-             [ \"$(cat \"$epoch\")\" = \"$identity\" ]; then \
-             find \"$root\" \\( -type f -o -type d \\) -exec touch -r \"$epoch\" {{}} +; exit 0; fi; \
-             stamp=$(mktemp \"$epoch.pending.XXXXXX\"); \
-             printf '%s\\n' \"$identity\" > \"$stamp\"; touch \"$anchor\"; \
-             if [ -d \"$pool\" ]; then \
-             find \"$pool\" -type f -exec sh -c \
-             'anchor=$1; shift; for file do if [ \"$file\" -nt \"$anchor\" ]; then touch -r \"$file\" \"$anchor\" || exit; fi; done' \
-             sh \"$anchor\" {{}} +; fi; \
-             attempts=0; touch \"$stamp\"; \
-             until [ \"$stamp\" -nt \"$anchor\" ]; do \
-             attempts=$((attempts + 1)); if [ \"$attempts\" -gt 5 ]; then \
-             echo 'RCH: worker clock cannot advance beyond cached artifacts; source freshness unproved' >&2; exit 1; fi; \
-             sleep 1; touch \"$stamp\"; done; \
-             find \"$root\" \\( -type f -o -type d \\) -exec touch -r \"$stamp\" {{}} +; \
-             mv -f \"$stamp\" \"$epoch\"",
-            root = quote(&root),
-            pool = quote(&pool),
-            anchor = quote(&anchor),
-            epoch = quote(&epoch),
-            identity = quote(identity),
-        );
-        Ok(format!(
-            "if PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH\" command -v rch-wkr >/dev/null 2>&1; then \
-             PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH\" rch-wkr refresh-freshness {root} {pool} {epoch} {identity}; \
-             elif command -v python3 >/dev/null 2>&1; then python3 -c {script} {root} {pool} {epoch} {identity}; \
-             else printf '%s\\n' 'RCH: rch-wkr unavailable; using conservative whole-source freshness' >&2; \
-             {conservative}; fi",
-            script = quote(Self::clean_overlay_freshness_ledger_script()),
+        Ok(Self::source_freshness_worker_command(&format!(
+            "exec \"$RCH_WKR\" source-freshness overlay {root} {pool} {epoch} {identity}",
             root = quote(&root),
             pool = quote(&pool),
             epoch = quote(&epoch),
             identity = quote(identity),
-        ))
-    }
-
-    /// Metadata only: source bytes are always rematerialized under the existing
-    /// source-pair lease. Compare against the immediate predecessor, never a
-    /// historical content-to-time cache (which would make A -> B -> A stale).
-    fn clean_overlay_freshness_ledger_script() -> &'static str {
-        r#"import hashlib, json, os, stat, sys, tempfile, time
-
-root, pool, epoch, identity = sys.argv[1:]
-ledger = epoch + '.files-v2'
-MAX_ENTRIES = 200000
-MAX_BYTES = 8 * 1024**3
-MAX_LEDGER = 64 * 1024**2
-
-def require(condition, reason):
-    if not condition:
-        raise RuntimeError('RCH: source freshness unproved: ' + reason)
-
-def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
-
-def digest(value):
-    return hashlib.sha256(canonical(value)).hexdigest()
-
-def regular_control(path):
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    require(stat.S_ISREG(info.st_mode), 'nonregular freshness control')
-    return info
-
-require(stat.S_ISDIR(os.lstat(root).st_mode), 'source root is not a real directory')
-try:
-    pool_info = os.lstat(pool)
-except FileNotFoundError:
-    pool_info = None
-require(pool_info is None or stat.S_ISDIR(pool_info.st_mode), 'target pool is not a real directory')
-root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-root_identity = os.fstat(root_fd)
-
-def parent_fd(relative):
-    descriptor = os.dup(root_fd)
-    parts = relative.split('/') if relative else ['.']
-    try:
-        for part in parts[:-1]:
-            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = next_fd
-        return descriptor, parts[-1]
-    except BaseException:
-        os.close(descriptor)
-        raise
-
-epoch_info = regular_control(epoch)
-ledger_info = regular_control(ledger)
-previous = {}
-if (globals().get('rch_owned_previous_qualified', True)
-    and epoch_info and ledger_info and ledger_info.st_size <= MAX_LEDGER):
-    try:
-        with os.fdopen(os.open(ledger, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
-            encoded = stream.read(MAX_LEDGER + 1)
-        require(len(encoded) <= MAX_LEDGER, 'freshness ledger grew beyond cap')
-        stored = json.loads(encoded)
-        payload = stored['payload']
-        with os.fdopen(os.open(epoch, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
-            marker = stream.read(66)
-        valid = (stored['sha256'] == digest(payload)
-                 and payload['schema'] == 2
-                 and marker == (payload['identity'] + '\n').encode('ascii')
-                 and epoch_info.st_mtime_ns == payload['epoch_ns']
-                 and isinstance(payload['entries'], dict)
-                 and len(payload['entries']) <= MAX_ENTRIES)
-        for path, entry in payload['entries'].items():
-            valid = valid and (path == '' or (not path.startswith('/')
-                and all(part not in ('', '.', '..') for part in path.split('/'))))
-            valid = valid and (set(entry) == {'fingerprint', 'mtime_ns'}
-                and isinstance(entry['fingerprint'], str) and len(entry['fingerprint']) == 64
-                and all(c in '0123456789abcdef' for c in entry['fingerprint'])
-                and type(entry['mtime_ns']) is int and 0 <= entry['mtime_ns'] <= payload['epoch_ns'])
-        if valid:
-            previous = payload['entries']
-    except (ValueError, KeyError, TypeError, AttributeError, UnicodeError):
-        pass
-
-def inventory():
-    entries = {}
-    total = 0
-    def visit(relative, depth):
-        nonlocal total
-        require(depth <= 128 and len(entries) < MAX_ENTRIES, 'source inventory cap exceeded')
-        directory_fd, name = parent_fd(relative)
-        before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        mode = stat.S_IMODE(before.st_mode)
-        entries[relative] = None
-        if stat.S_ISREG(before.st_mode):
-            total += before.st_size
-            require(total <= MAX_BYTES, 'source byte cap exceeded')
-            hasher = hashlib.sha256()
-            # Reject a symlink substitution between lstat and open.
-            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
-            with os.fdopen(descriptor, 'rb') as stream:
-                opened = os.fstat(stream.fileno())
-                require((opened.st_dev, opened.st_ino) == (before.st_dev, before.st_ino), 'source replaced while hashing')
-                read_bytes = 0
-                for block in iter(lambda: stream.read(1024 * 1024), b''):
-                    read_bytes += len(block)
-                    require(read_bytes <= before.st_size, 'source grew while hashing')
-                    hasher.update(block)
-            value = ['file', mode, before.st_size, hasher.hexdigest()]
-        elif stat.S_ISLNK(before.st_mode):
-            value = ['symlink', mode, os.readlink(name, dir_fd=directory_fd)]
-        elif stat.S_ISDIR(before.st_mode):
-            child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
-            try:
-                children = []
-                with os.scandir(child_fd) as listing:
-                    for child in listing:
-                        require(len(children) + len(entries) < MAX_ENTRIES, 'source directory cap exceeded')
-                        children.append(child.name)
-                children.sort()
-            finally:
-                os.close(child_fd)
-            value = ['directory', mode, [[name, visit(os.path.join(relative, name), depth + 1)] for name in children]]
-        else:
-            raise RuntimeError('RCH: unsupported source entry type')
-        after = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        os.close(directory_fd)
-        require((before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-                == (after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
-                'source changed while hashing')
-        fingerprint = digest(value)
-        entries[relative] = {'fingerprint': fingerprint}
-        return fingerprint
-    visit('', 0)
-    named_root = os.lstat(root)
-    require((named_root.st_dev, named_root.st_ino) == (root_identity.st_dev, root_identity.st_ino), 'source root replaced')
-    return entries
-
-current = inventory()
-changed = [path for path, entry in current.items()
-           if previous.get(path, {}).get('fingerprint') != entry['fingerprint']]
-# A new metadata seal can retain source timestamps even when only the selected
-# commit changed. Changed inputs must still be newer than ALL cached artifacts.
-anchor_ns = max([0] + [entry['mtime_ns'] for entry in previous.values()])
-def traversal_error(error):
-    raise error
-
-if changed and pool_info is not None:
-    for directory, directories, files in os.walk(pool, followlinks=False, onerror=traversal_error):
-        directories[:] = [name for name in directories if not os.path.islink(os.path.join(directory, name))]
-        for name in files:
-            info = os.lstat(os.path.join(directory, name))
-            if stat.S_ISREG(info.st_mode):
-                anchor_ns = max(anchor_ns, info.st_mtime_ns)
-deadline = time.monotonic() + 5
-stamp_ns = time.time_ns()
-while stamp_ns <= anchor_ns:
-    require(time.monotonic() < deadline, 'worker clock cannot advance beyond cached artifacts')
-    time.sleep(0.01)
-    stamp_ns = time.time_ns()
-
-for relative, entry in sorted(current.items(), key=lambda item: item[0].count('/'), reverse=True):
-    prior = previous.get(relative)
-    modified = prior['mtime_ns'] if prior and prior['fingerprint'] == entry['fingerprint'] else stamp_ns
-    directory_fd, name = parent_fd(relative)
-    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-    os.utime(name, ns=(info.st_atime_ns, modified), dir_fd=directory_fd, follow_symlinks=False)
-    require(os.stat(name, dir_fd=directory_fd, follow_symlinks=False).st_mtime_ns == modified, 'source timestamp precision changed')
-    os.close(directory_fd)
-    entry['mtime_ns'] = modified
-verified = inventory()
-require({path: entry['fingerprint'] for path, entry in current.items()}
-        == {path: entry['fingerprint'] for path, entry in verified.items()}, 'source changed during freshness refresh')
-
-payload = {'schema': 2, 'identity': identity, 'epoch_ns': stamp_ns, 'entries': current}
-encoded = canonical({'payload': payload, 'sha256': digest(payload)})
-require(len(encoded) <= MAX_LEDGER, 'freshness ledger cap exceeded')
-def stage(path, data):
-    descriptor, temporary = tempfile.mkstemp(prefix=os.path.basename(path) + '.pending.', dir=os.path.dirname(path))
-    with os.fdopen(descriptor, 'wb') as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
-    return temporary
-
-pending_ledger = stage(ledger, encoded)
-pending_epoch = stage(epoch, (identity + '\n').encode('ascii'))
-os.utime(pending_epoch, ns=(stamp_ns, stamp_ns), follow_symlinks=False)
-require(os.lstat(pending_epoch).st_mtime_ns == stamp_ns, 'epoch timestamp precision changed')
-# The epoch is the commit marker. A crash between these replacements leaves a
-# mismatched pair, causing conservative freshness on the next invocation.
-os.replace(pending_ledger, ledger)
-os.replace(pending_epoch, epoch)
-directory_fd = os.open(os.path.dirname(epoch), os.O_RDONLY | os.O_DIRECTORY)
-try:
-    os.fsync(directory_fd)
-finally:
-    os.close(directory_fd)
-print('RCH_SOURCE_FRESHNESS_V2 unchanged=%d changed=%d' % (len(current) - len(changed), len(changed)))
-"#
+        )))
     }
 
     /// Read-only admission probe for retained source pairs. It checks the
-    /// actual Linux no-replace syscall through libc, never a guessed syscall
-    /// number or a replacing/copying fallback. The eventual filesystem rename
+    /// actual Linux no-replace syscall, never a guessed syscall number or a
+    /// replacing/copying fallback. The eventual filesystem rename
     /// can still refuse; that leaves the durable source grant outstanding.
     pub(crate) fn remote_tree_retention_capability_command() -> String {
-        format!(
-            "python3 -I -c {} probe",
-            escape(Cow::from(Self::remote_tree_retention_program()))
-        )
+        Self::remote_tree_retention_worker_command("printf '%s\\n' 'RCH_SOURCE_RETENTION_CAPABLE'")
     }
 
     /// Move this invocation's owned source into its exact retained sibling.
@@ -8708,8 +11248,12 @@ print('RCH_SOURCE_FRESHNESS_V2 unchanged=%d changed=%d' % (len(current) - len(ch
             !self.worker_platform.is_windows() && self.source_authority_prefix.is_some(),
             "retained source retirement requires an active Linux source grant"
         );
-        let active = crate::hook::source_authority_activity_prefix(identity)?;
-        let cleanup = crate::hook::source_authority_cleanup_prefix(identity)?;
+        let active = self
+            .source_authority_namespace
+            .activity_prefix(identity, false)?;
+        let cleanup = self
+            .source_authority_namespace
+            .activity_prefix(identity, true)?;
         anyhow::ensure!(
             self.source_authority_prefix.as_deref() == Some(active.as_str())
                 || self.source_authority_prefix.as_deref() == Some(cleanup.as_str()),
@@ -8721,16 +11265,15 @@ print('RCH_SOURCE_FRESHNESS_V2 unchanged=%d changed=%d' % (len(current) - len(ch
             identity,
             allow_absent_before_materialization,
         )?;
-        let quoted = escape(Cow::from(script));
-        let mut command = self.worker_ssh_command(worker, &["sh", "-c", &quoted]);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let deadline = Duration::from_secs(120);
+        let script = self.source_activity_rpc_script(&script, deadline);
+        let mut command = self.worker_ssh_command_with_activity(worker, &["sh", "-s"], false);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let output = run_source_content_rsync_capture(
             command,
             "owned source retention",
-            Duration::from_secs(120),
+            deadline,
+            Some(script.as_bytes()),
         )
         .await?;
         anyhow::ensure!(
@@ -8779,153 +11322,26 @@ print('RCH_SOURCE_FRESHNESS_V2 unchanged=%d changed=%d' % (len(current) - len(ch
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
             "retained source identity must be 32 lowercase hexadecimal characters"
         );
-        Ok(format!(
-            "python3 -I -c {} retain {} {} {} {}",
-            escape(Cow::from(Self::remote_tree_retention_program())),
+        Ok(Self::remote_tree_retention_worker_command(&format!(
+            "exec \"$RCH_WKR\" source-retain retain {} {} {} {}",
             escape(Cow::from(root)),
             escape(Cow::from(retained_root)),
             escape(Cow::from(identity)),
             u8::from(allow_absent_before_materialization),
-        ))
+        )))
     }
 
-    fn remote_tree_retention_program() -> &'static str {
-        r#"import ctypes
-import errno
-import hashlib
-import json
-import os
-import stat
-import sys
-
-def require(condition, reason):
-    if not condition:
-        raise RuntimeError(reason)
-
-def run():
-    require(sys.platform == "linux", "Linux source retention required")
-    require(all(hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC")),
-            "directory descriptor support unavailable")
-    require(all(function in os.supports_dir_fd for function in
-                (os.open, os.stat, os.symlink, os.readlink)),
-            "relative directory operations unavailable")
-    library = ctypes.CDLL(None, use_errno=True)
-    rename = getattr(library, "renameat2", None)
-    require(rename is not None, "libc renameat2 unavailable")
-    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
-                       ctypes.c_char_p, ctypes.c_uint)
-    rename.restype = ctypes.c_int
-    # Linux renameat2(2), RENAME_NOREPLACE = 1. Empty names cannot mutate a
-    # path; ENOENT distinguishes an available syscall from ENOSYS/EPERM.
-    require(rename(-1, b"", -1, b"", 1) == -1 and ctypes.get_errno() == errno.ENOENT,
-            "Linux no-replace rename syscall unavailable")
-    if sys.argv[1:] == ["probe"]:
-        print("RCH_SOURCE_RETENTION_CAPABLE")
-        return
-    require(len(sys.argv) == 6 and sys.argv[1] == "retain", "invalid retention arguments")
-    root, retained, identity, allow_absent = sys.argv[2:]
-    def literal(path):
-        return (path.startswith("/") and not path.endswith("/") and "\\" not in path
-                and not any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in path)
-                and all(part not in ("", ".", "..") for part in path[1:].split("/")))
-    require(literal(root) and literal(retained) and root != retained
-            and os.path.dirname(root) == os.path.dirname(retained), "invalid retained siblings")
-    require(len(identity) == 32 and all(ch in "0123456789abcdef" for ch in identity),
-            "invalid source identity")
-    require(allow_absent in ("0", "1"), "invalid absence policy")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    parent = os.open("/", flags)
-    try:
-        for component in os.path.dirname(root).split("/")[1:]:
-            if component:
-                try:
-                    descendant = os.open(component, flags, dir_fd=parent)
-                except FileNotFoundError:
-                    require(allow_absent == "1", "materialized source parent is missing")
-                    print("RCH_SOURCE_ABSENT_BEFORE_MATERIALIZATION")
-                    return
-                os.close(parent)
-                parent = descendant
-        source_name = os.path.basename(root)
-        retained_name = os.path.basename(retained)
-        marker_name = ".rch-retention-v1"
-        preimage = json.dumps(["rch.source_retention.v1", identity, root, retained],
-                             ensure_ascii=True, separators=(",", ":")).encode("ascii")
-        marker_value = "rch-retention-v1:" + identity + ":" + hashlib.sha256(preimage).hexdigest()
-        def metadata(name):
-            try:
-                return os.stat(name, dir_fd=parent, follow_symlinks=False)
-            except FileNotFoundError:
-                return None
-        def directory(name):
-            descriptor = os.open(name, flags, dir_fd=parent)
-            require(os.fstat(descriptor).st_uid == os.geteuid(), "source directory has a foreign owner")
-            return descriptor
-        def marker(descriptor, create):
-            if create:
-                try:
-                    # symlink creation is atomic and never replaces an entry.
-                    # Its target is metadata only; it is never followed.
-                    os.symlink(marker_value, marker_name, dir_fd=descriptor)
-                except FileExistsError:
-                    pass
-            entry = os.stat(marker_name, dir_fd=descriptor, follow_symlinks=False)
-            require(stat.S_ISLNK(entry.st_mode) and entry.st_uid == os.geteuid()
-                    and os.readlink(marker_name, dir_fd=descriptor) == marker_value,
-                    "source retention marker does not bind this identity and both paths")
-            os.fsync(descriptor)
-        source = metadata(source_name)
-        destination = metadata(retained_name)
-        if source is None:
-            if destination is None:
-                require(allow_absent == "1", "materialized source and retained snapshot are both missing")
-                print("RCH_SOURCE_ABSENT_BEFORE_MATERIALIZATION")
-                return
-            descriptor = directory(retained_name)
-            try:
-                marker(descriptor, False)
-                os.fsync(parent)
-                require(metadata(source_name) is None, "source appeared during retention reconciliation")
-                current = metadata(retained_name)
-                held = os.fstat(descriptor)
-                require(current is not None and (current.st_dev, current.st_ino) == (held.st_dev, held.st_ino),
-                        "retained source changed during reconciliation")
-            finally:
-                os.close(descriptor)
-            print("RCH_SOURCE_RETAINED")
-            return
-        require(stat.S_ISDIR(source.st_mode), "source root is not a real directory")
-        require(destination is None, "retained destination already exists while source is present")
-        descriptor = directory(source_name)
-        try:
-            held = os.fstat(descriptor)
-            require((source.st_dev, source.st_ino) == (held.st_dev, held.st_ino),
-                    "source changed before retention")
-            marker(descriptor, True)
-            current = metadata(source_name)
-            require(current is not None and (current.st_dev, current.st_ino) == (held.st_dev, held.st_ino),
-                    "source changed before no-replace rename")
-            if rename(parent, os.fsencode(source_name), parent, os.fsencode(retained_name), 1) != 0:
-                code = ctypes.get_errno()
-                raise OSError(code, "source no-replace rename refused: " + os.strerror(code))
-            os.fsync(parent)
-            current = metadata(retained_name)
-            require(metadata(source_name) is None and current is not None
-                    and (current.st_dev, current.st_ino) == (held.st_dev, held.st_ino),
-                    "source retention did not preserve the exact directory")
-            marker(descriptor, False)
-        finally:
-            os.close(descriptor)
-        print("RCH_SOURCE_RETAINED")
-    finally:
-        os.close(parent)
-
-try:
-    run()
-except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
-    sys.stderr.write("RCH_SOURCE_RETENTION_REFUSED: " + str(error) + "\n")
-    raise SystemExit(74)
-"#
+    fn remote_tree_retention_worker_command(command: &str) -> String {
+        format!(
+            "( {locate}\
+             if ! rch_wkr_locate; then \
+             printf '%s\\n' 'RCH_SOURCE_RETENTION_REFUSED: rch-wkr is not installed on this worker' >&2; exit 74; fi; \
+             if ! __rch_retention_probe=$(\"$RCH_WKR\" source-retain probe) \
+             || [ \"$__rch_retention_probe\" != 'rch-wkr source-retain v1' ]; then \
+             printf '%s\\n' 'RCH_SOURCE_RETENTION_REFUSED: deploy the matching rch-wkr with source-retain support' >&2; exit 74; fi; \
+             {command} )",
+            locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        )
     }
 
     /// Best-effort removal of an isolated remote tree (bd-p1vlb).
@@ -8945,9 +11361,14 @@ except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
         // The source can already have been retired by its owner. Avoid even
         // invoking removal in that case. A bounded owned SSH child also keeps
         // cleanup from holding a source-pair lease indefinitely on a lost link.
+        let deadline = Duration::from_secs(120);
         tokio::time::timeout(
-            Duration::from_secs(120),
-            self.run_remote_sh(worker, &Self::remote_tree_retirement_command(root)),
+            deadline,
+            self.run_remote_sh(
+                worker,
+                &Self::remote_tree_retirement_command(root),
+                Some(deadline),
+            ),
         )
         .await
         .context("timed out retiring clean-overlay source")?
@@ -8964,7 +11385,8 @@ except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
             // No POSIX probe there; never claim absence.
             return Ok(false);
         }
-        let script = remote_path_probe_script(path);
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let script = remote_path_probe_script(path, &token);
         let mut command = self.worker_ssh_command_with_activity(
             worker,
             &["sh", "-c", &escape(Cow::from(script.as_str()))],
@@ -8972,12 +11394,7 @@ except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
         );
         command.kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(20), command.output()).await??;
-        anyhow::ensure!(output.status.success(), "remote path probe failed");
-        match String::from_utf8_lossy(&output.stdout).trim() {
-            "RCH_PATH_ABSENT" => Ok(true),
-            "RCH_PATH_PRESENT" => Ok(false),
-            other => anyhow::bail!("unexpected remote path probe output: {other:?}"),
-        }
+        parse_remote_path_probe(&output, &token)
     }
 
     fn remote_tree_retirement_command(root: &str) -> String {
@@ -9025,6 +11442,11 @@ except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
                     stderr: String::new(),
                 }
             })?;
+        anyhow::ensure!(
+            !is_internal_transfer_data(rel),
+            "declared result directory names reserved source transport data or retained job results"
+        );
+        self.validate_transfer_roots(&self.remote_path())?;
 
         // Materialize only the PARENT tree of the local destination so nested
         // relative paths (`out/shards/a`) work; rsync itself creates the leaf
@@ -9140,6 +11562,7 @@ except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
         F: FnMut(&str),
     {
         let remote_path = self.remote_path();
+        self.validate_transfer_roots(&remote_path)?;
 
         if use_mock_transport(worker) {
             let rsync = MockRsync::new(MockRsyncConfig::from_env());
@@ -9180,13 +11603,19 @@ except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
         );
 
         let retrieval_start = std::time::Instant::now();
-        let retry_config = self
-            .artifact_retry_config(worker, &remote_path, artifact_patterns)
+        let plan = self
+            .artifact_retrieval_plan(worker, &remote_path, artifact_patterns)
             .await?;
+        if let Some(mut empty) = plan.empty_selection {
+            self.check_retrieval_control(&plan.retry_config, "retrieve_artifacts_streaming")?;
+            empty.stats.duration_ms = retrieval_start.elapsed().as_millis() as u64;
+            info!("Artifact selection is verified empty; skipping payload connection");
+            return Ok(empty);
+        }
         let output = if self.retrieval_control.is_some() {
             let output = self
                 .execute_retrieval_rsync(
-                    &retry_config,
+                    &plan.retry_config,
                     "retrieve_artifacts_streaming",
                     build_cmd,
                     &mut on_line,
@@ -9208,7 +11637,7 @@ except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
             combined
         } else {
             run_command_streaming_with_retry(
-                &retry_config,
+                &plan.retry_config,
                 "retrieve_artifacts_streaming",
                 None,
                 None,
@@ -9299,9 +11728,9 @@ except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
     /// per-job dir must *never* be removed merely because some build finished; that
     /// could clip a build still in flight. Instead we remove only dirs that
     /// have seen **no file activity for `idle_hours`** — i.e. finished/abandoned
-    /// ones. A dir idle that long cannot be a live job (an active build touches its
-    /// dir continuously), so this never races a concurrent build on the same
-    /// project, even when multiple agents build it on the same worker at once.
+    /// ones. A quiet test process may still be using an old target. The worker
+    /// also verifies process and open-file evidence and acquires the same
+    /// ownership claim used by explicit GC before reclamation.
     ///
     /// The sweep is confined to the *single current project dir* (`remote_path()`),
     /// reaping only its abandoned sibling per-job dirs. The expensive cross-project
@@ -9368,18 +11797,7 @@ except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
 
         #[cfg(unix)]
         {
-            // For each per-job sibling dir apply the SHARED reap predicate
-            // (`rch_common::stale_target_reap::reap_loop_body`): keep it if the dir
-            // OR any descendant was modified within the idle window (an active or
-            // just-created build); otherwise remove it. This job's own dir is
-            // always excluded. The glob list is the shared `REAP_GLOBS`.
-            let globs = rch_common::stale_target_reap::REAP_GLOBS.join(" ");
-            let loop_body =
-                rch_common::stale_target_reap::reap_loop_body(idle_minutes, Some(&current), "", "");
-            let script = format!(
-                "cd \"{project_dir}\" 2>/dev/null || exit 0; \
-                 for d in {globs}; do {loop_body} done"
-            );
+            let script = sibling_target_prune_command(&project_dir, &current, idle_minutes);
             // Detach on the worker so a large reclaim runs concurrently with the
             // build rather than blocking it. The detached operation joins the
             // source activity barrier itself, so release either drains it or
@@ -9465,6 +11883,13 @@ pub struct ArtifactRetrieval {
     pub manifest_regular_files: Vec<String>,
     /// Regular-file count from `--stats`, when parseable.
     pub matched_regular_files: Option<u32>,
+}
+
+/// The same source-fenced dry run budgets a pull and may prove it has no
+/// payload at all. A missing/ambiguous proof always retains ordinary retrieval.
+struct RetrievalPlan {
+    retry_config: RetryConfig,
+    empty_selection: Option<ArtifactRetrieval>,
 }
 
 impl ArtifactRetrieval {
@@ -9965,6 +12390,22 @@ where
         }
     };
     if !status.success() {
+        if status.code() == Some(30)
+            && let Some(policy) = effective_silence
+        {
+            // A peer timeout can win the race with the local progress timer.
+            // Keep the same no-in-place-retry / worker-failover classification,
+            // without treating a child exit as worker retirement evidence.
+            return Err(SourceSyncStalled {
+                worker_id: policy.worker_id.clone(),
+                phase: policy.phase,
+                silence: policy.limit,
+                detail: format!(
+                    "{operation_name}: rsync peer I/O timeout (exit 30; worker activity retirement remains unconfirmed)"
+                ),
+            }
+            .into());
+        }
         return Err(TransferError::SyncFailed {
             reason: "rsync failed".to_string(),
             exit_code: status.code(),
@@ -10749,6 +13190,7 @@ mod tests {
         process
             .arg("-c")
             .arg(&command)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(std::fs::File::open(&input).unwrap());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let (status, out_count, err_count) =
@@ -10841,7 +13283,11 @@ mod tests {
         let script = pipeline.durable_execution_command(pipeline.build_remote_command(
             "/usr/bin/python3 -c 'import os,subprocess,time; p=subprocess.Popen([\"/usr/bin/sleep\",\"30\"]); open(\"pids\",\"w\").write(str(os.getpid())+\" \"+str(p.pid)); open(\"runs\",\"a\").write(\"x\"); os.write(1,b\"out\\x00\\xff\"); os.write(2,b\"err\\x00\\xfe\"); time.sleep(30)'", None));
         let mut process = Command::new("sh");
-        process.arg("-c").arg(&script).stdin(Stdio::null());
+        process
+            .arg("-c")
+            .arg(&script)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
+            .stdin(Stdio::null());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let start = std::time::Instant::now();
         let (status, out_count, err_count, cause) = collect_raw_process_controlled(
@@ -10856,6 +13302,7 @@ mod tests {
                         &TransferPipeline::remote_pgid_file_path_for_root(root, 91921),
                         91921,
                     ))
+                    .env("RCH_WKR_BIN", native_control_worker_for_test())
                     .output()
                     .await?;
                 anyhow::ensure!(output.status.success());
@@ -10945,6 +13392,7 @@ mod tests {
         let output = Command::new("sh")
             .arg("-c")
             .arg(script)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(std::fs::File::open(input).unwrap())
             .output()
             .await
@@ -10981,6 +13429,7 @@ mod tests {
             Command::new("sh")
                 .arg("-c")
                 .arg(script)
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
                 .stdin(Stdio::null())
                 .output(),
         )
@@ -11159,6 +13608,424 @@ mod tests {
         assert!(!supervisor_only.contains("nohup"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn artifact_headers_native_probe_preserves_data_and_authorized_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source '\nRCH_ARTIFACT_HEADERS\n");
+        let target = directory.path().join("target pool");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::os::unix::fs::symlink(&target, source.join("target")).unwrap();
+        let path = "target/debug/é '$literal`program`".to_owned();
+        let bytes: Vec<u8> = (0..=255).collect();
+        std::fs::write(source.join(&path), &bytes).unwrap();
+        let run = |authorized: Option<&str>, paths: &[String]| {
+            let script =
+                artifact_header_probe_script(source.to_str().unwrap(), authorized, paths).unwrap();
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
+                .env("PATH", directory.path().join("no-tools"))
+                .output()
+                .unwrap()
+        };
+        let output = run(target.to_str(), &[path.clone(), path.clone()]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let headers: Vec<(String, Vec<u8>)> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            headers,
+            vec![
+                (path.clone(), bytes[..64].to_vec()),
+                (path.clone(), bytes[..64].to_vec()),
+            ]
+        );
+        for (authorized, paths) in [
+            (None, vec![path.clone()]),
+            (source.to_str(), vec![path.clone()]),
+            (target.to_str(), vec![path, "target/debug/missing".into()]),
+        ] {
+            let output = run(authorized, &paths);
+            assert_eq!(output.status.code(), Some(73), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_headers_probe_refuses_unsupported_workers_before_reading_outputs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        for (case, script) in [
+            ("missing", None),
+            ("old", Some("#!/bin/sh\nexit 2\n")),
+            (
+                "bad-status",
+                Some("#!/bin/sh\nprintf 'rch-wkr artifact-headers v1\\n'; exit 3\n"),
+            ),
+            (
+                "bad-version",
+                Some("#!/bin/sh\nprintf 'rch-wkr artifact-headers v0\\n'\n"),
+            ),
+        ] {
+            let binary = directory.path().join(case);
+            if let Some(script) = script {
+                std::fs::write(&binary, script).unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let script = artifact_header_probe_script("/absent", None, &["binary".into()]).unwrap();
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("RCH_WKR_BIN", binary)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(73), "{case}: {output:?}");
+            assert!(output.stdout.is_empty(), "{case}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("RCH_ARTIFACT_HEADERS_UNAVAILABLE"),
+                "{case}: {output:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_sync_command_flushes_literal_paths_and_refuses_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = directory.path().join("receipt ' $value `literal`");
+        std::fs::write(&record, b"build-identity 101\n").unwrap();
+        let run = |paths: &[&str]| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &file_fsync_command(paths)])
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
+                .env("PATH", directory.path().join("no-tools"))
+                .output()
+                .unwrap()
+        };
+        let output = run(&[record.to_str().unwrap(), directory.path().to_str().unwrap()]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        assert_eq!(std::fs::read(&record).unwrap(), b"build-identity 101\n");
+
+        let link = directory.path().join("aliased-receipt");
+        std::os::unix::fs::symlink(&record, &link).unwrap();
+        for refused in [link, directory.path().join("missing")] {
+            let output = run(&[record.to_str().unwrap(), refused.to_str().unwrap()]);
+            assert_eq!(output.status.code(), Some(74), "{output:?}");
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("RCH_FILE_SYNC_UNCONFIRMED"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_sync_command_requires_an_available_matching_worker() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        for (case, script) in [
+            ("missing", None),
+            ("old", Some("#!/bin/sh\nexit 2\n")),
+            (
+                "failed-probe",
+                Some("#!/bin/sh\nprintf 'rch-wkr file-sync v1\\n'; exit 3\n"),
+            ),
+            (
+                "wrong-protocol",
+                Some("#!/bin/sh\nprintf 'rch-wkr file-sync v0\\n'\n"),
+            ),
+        ] {
+            let binary = directory.path().join(case);
+            if let Some(script) = script {
+                std::fs::write(&binary, script).unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let output = std::process::Command::new("sh")
+                .args(["-c", &file_fsync_command(&[])])
+                .env("RCH_WKR_BIN", binary)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(74), "{case}: {output:?}");
+            assert!(output.stdout.is_empty(), "{case}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("RCH_FILE_SYNC_UNCONFIRMED"),
+                "{case}: {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_archive_cache_protocol_requires_exact_operation_evidence() {
+        use GitArchiveCacheOperation::{Publish, Restore};
+        use GitArchiveCacheStatus::{
+            BypassCapacity, BypassCorrupt, BypassUnavailable, Hit, Miss, Published,
+        };
+        for (operation, line, expected) in [
+            (Restore, "HIT", Hit),
+            (Restore, "MISS", Miss),
+            (Publish, "PUBLISHED", Published),
+            (Restore, "BYPASS_CAPACITY", BypassCapacity),
+            (Publish, "BYPASS_CORRUPT", BypassCorrupt),
+            (Publish, "BYPASS_UNAVAILABLE", BypassUnavailable),
+        ] {
+            let stdout = format!("RCH_GIT_ARCHIVE_CACHE_V1 {line}\n");
+            assert_eq!(
+                GitArchiveCacheStatus::parse(operation, stdout.as_bytes(), b"").unwrap(),
+                expected
+            );
+            assert!(
+                GitArchiveCacheStatus::parse(operation, stdout.as_bytes(), b"worker warning\n")
+                    .is_err()
+            );
+        }
+        for (operation, stdout) in [
+            (Restore, "RCH_GIT_ARCHIVE_CACHE_V1 PUBLISHED\n"),
+            (Publish, "RCH_GIT_ARCHIVE_CACHE_V1 HIT\n"),
+            (Publish, "RCH_GIT_ARCHIVE_CACHE_V1 MISS\n"),
+            (Restore, "RCH_GIT_ARCHIVE_CACHE_V1 HIT"),
+            (Restore, "RCH_GIT_ARCHIVE_CACHE_V1 HIT\nextra\n"),
+            (Restore, "RCH_GIT_ARCHIVE_CACHE_V1 UNKNOWN\n"),
+            (Restore, ""),
+        ] {
+            assert!(GitArchiveCacheStatus::parse(operation, stdout.as_bytes(), b"").is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_archive_cache_requires_separate_owned_pool_and_distinct_repository_slots() {
+        let retained = tempfile::tempdir().unwrap().keep();
+        let first = retained.join("first").join("same-name");
+        let sibling = retained.join("second").join("same-name");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let pipeline = |root: PathBuf| {
+            TransferPipeline::new(
+                root,
+                "repo".into(),
+                "abcd".into(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override("/worker/source/project")
+            .with_remote_cargo_target_dir_override("/worker/pool")
+        };
+        assert!(
+            pipeline(first.clone())
+                .with_clean_overlay_archive_cache(None)
+                .is_err()
+        );
+        let owned = |root| pipeline(root).with_source_authority("ab12".into()).unwrap();
+        assert!(
+            owned(first.clone())
+                .with_remote_cargo_target_dir_override("/worker/source/project/target")
+                .with_clean_overlay_archive_cache(None)
+                .is_err()
+        );
+        let first_cache = owned(first.clone())
+            .with_clean_overlay_archive_cache(Some(123))
+            .unwrap();
+        let changed_job = owned(first)
+            .with_remote_path_override("/worker/another-job/project")
+            .with_clean_overlay_archive_cache(None)
+            .unwrap();
+        let sibling_cache = owned(sibling)
+            .with_clean_overlay_archive_cache(None)
+            .unwrap();
+        let first_spec = first_cache.clean_overlay_archive_cache.as_ref().unwrap();
+        assert_eq!(first_spec.min_free_bytes, 123);
+        assert_eq!(
+            first_spec.slot,
+            changed_job
+                .clean_overlay_archive_cache
+                .as_ref()
+                .unwrap()
+                .slot
+        );
+        assert_ne!(
+            first_spec.slot,
+            sibling_cache
+                .clean_overlay_archive_cache
+                .as_ref()
+                .unwrap()
+                .slot
+        );
+        let digest = "a".repeat(64);
+        let script = first_cache
+            .git_archive_cache_script(GitArchiveCacheOperation::Restore, &digest, 10240)
+            .unwrap();
+        assert!(script.contains("rch_wkr_locate"));
+        assert!(script.contains("\"$RCH_WKR\" git-archive-cache probe"));
+        assert!(script.contains("\"$RCH_WKR\" git-archive-cache restore"));
+        let fenced = first_cache.source_activity_rpc_script(&script, Duration::from_secs(3));
+        assert!(fenced.contains("--rch-finite-rpc 3000"));
+        assert!(fenced.contains(first_cache.source_authority_prefix.as_ref().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_archive_cache_generated_script_executes_native_reuse_with_literal_roots() {
+        use sha2::{Digest as _, Sha256};
+        use std::os::unix::fs::PermissionsExt as _;
+        // This success case needs a trusted ancestor chain. TMPDIR can be a
+        // shared build tree, and the default tempdir mode is 0777 & !umask.
+        let root = tempfile::Builder::new()
+            .prefix("rch-archive-script-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+            .unwrap()
+            .keep();
+        let source = root.join("source ' $literal `name` α");
+        let target = root.join("target ' $literal `name` β");
+        let pipeline = TransferPipeline::new(
+            root.clone(),
+            "repo".into(),
+            "abcd".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(source.to_str().unwrap())
+        .with_remote_cargo_target_dir_override(target.to_str().unwrap())
+        .with_source_authority("ab12".into())
+        .unwrap()
+        .with_clean_overlay_archive_cache(Some(0))
+        .unwrap();
+        let payload = b"independently pinned Git archive bytes";
+        let digest: String = Sha256::digest(payload)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let run = |operation, expected| {
+            let script = pipeline
+                .git_archive_cache_script(operation, &digest, payload.len() as u64)
+                .unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                GitArchiveCacheStatus::parse(operation, &output.stdout, &output.stderr).unwrap(),
+                expected
+            );
+        };
+        run(
+            GitArchiveCacheOperation::Restore,
+            GitArchiveCacheStatus::Miss,
+        );
+        assert!(!target.exists());
+        let archive = source.join(".rch-clean-overlay-base.tar");
+        std::fs::write(&archive, payload).unwrap();
+        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600)).unwrap();
+        run(
+            GitArchiveCacheOperation::Publish,
+            GitArchiveCacheStatus::Published,
+        );
+        std::fs::rename(&source, root.join("retained-source")).unwrap();
+        run(
+            GitArchiveCacheOperation::Restore,
+            GitArchiveCacheStatus::Hit,
+        );
+        assert_eq!(std::fs::read(archive).unwrap(), payload);
+        assert_eq!(std::fs::read_dir(source).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_archive_cache_generated_script_refuses_old_workers_before_source_setup() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let retained = tempfile::tempdir().unwrap().keep();
+        let root = std::fs::canonicalize(&retained).unwrap();
+        let source = root.join("absent-source");
+        let target = root.join("absent-target");
+        let pipeline = TransferPipeline::new(
+            root.clone(),
+            "repo".into(),
+            "abcd".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(source.to_str().unwrap())
+        .with_remote_cargo_target_dir_override(target.to_str().unwrap())
+        .with_source_authority("ab12".into())
+        .unwrap()
+        .with_clean_overlay_archive_cache(Some(0))
+        .unwrap();
+        for (case, program) in [
+            ("missing", None),
+            ("old", Some("#!/bin/sh\nexit 2\n")),
+            (
+                "failed-probe",
+                Some("#!/bin/sh\nprintf 'rch-wkr git-archive-cache v1\\n'; exit 3\n"),
+            ),
+            (
+                "wrong-version",
+                Some("#!/bin/sh\nprintf 'rch-wkr git-archive-cache v0\\n'\n"),
+            ),
+            (
+                "unexpected-output",
+                Some("#!/bin/sh\nprintf 'unexpected banner\\nrch-wkr git-archive-cache v1\\n'\n"),
+            ),
+        ] {
+            let binary = root.join(case);
+            if let Some(program) = program {
+                std::fs::write(&binary, program).unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            for operation in [
+                GitArchiveCacheOperation::Restore,
+                GitArchiveCacheOperation::Publish,
+            ] {
+                let script = pipeline
+                    .git_archive_cache_script(operation, &"a".repeat(64), 10240)
+                    .unwrap();
+                let output = std::process::Command::new("/bin/sh")
+                    .args(["-c", &script])
+                    .env("RCH_WKR_BIN", &binary)
+                    .env("PATH", root.join("no-tools"))
+                    .output()
+                    .unwrap();
+                assert_eq!(output.status.code(), Some(74), "{case}: {output:?}");
+                assert!(output.stdout.is_empty(), "{case}: {output:?}");
+                assert!(
+                    output.stderr.starts_with(b"RCH_GIT_ARCHIVE_CACHE_ERROR:"),
+                    "{case}: {output:?}"
+                );
+                assert!(!source.exists());
+                assert!(!target.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn result_directory_cannot_select_private_cache_as_its_transfer_root() {
+        let retained = tempfile::tempdir().unwrap().keep();
+        let destination = retained.join("not-created");
+        let pipeline = TransferPipeline::new(
+            destination.clone(),
+            "repo".into(),
+            "abcd".into(),
+            TransferConfig::default(),
+        );
+        let worker = worker_with_os(None);
+        for path in [
+            ".rch-git-archive-cache-v1",
+            "reports/.rch-git-archive-cache-v1",
+            ".rch-git-archive-cache-v1/nested",
+            ".rch-clean-overlay-base.tar",
+        ] {
+            let error = pipeline
+                .retrieve_result_dir(&worker, Path::new(path))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("reserved source transport data"));
+            assert!(
+                !destination.exists(),
+                "reject before creating a local destination"
+            );
+        }
+    }
+
     /// Pins this thread to the real transport for the guard's lifetime. Mock
     /// mode falls back to a process-global override that other tests enable
     /// concurrently, which silently rerouted real-transport tests through the
@@ -11176,6 +14043,42 @@ mod tests {
         fn drop(&mut self) {
             mock::set_thread_mock_override(None);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn source_rpc_upload_drains_both_streams_before_waiting_for_input() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-I",
+            "-S",
+            "-c",
+            r#"import sys
+sys.stdout.buffer.write(b'o' * (128 * 1024))
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(b'e' * (128 * 1024))
+sys.stderr.buffer.flush()
+payload = sys.stdin.buffer.read()
+if payload != b'p' * (256 * 1024):
+    raise SystemExit(91)
+sys.stdout.buffer.write(b'complete')
+"#,
+        ]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let program = vec![b'p'; 256 * 1024];
+        let output = run_source_content_rsync_capture(
+            command,
+            "finite source RPC upload",
+            Duration::from_secs(5),
+            Some(&program),
+        )
+        .await
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut expected = vec![b'o'; 128 * 1024];
+        expected.extend_from_slice(b"complete");
+        assert_eq!(output.stdout, expected);
+        assert_eq!(output.stderr, vec![b'e'; 128 * 1024]);
     }
 
     #[cfg(unix)]
@@ -11204,12 +14107,14 @@ mod tests {
             CargoOutputLog::Stdout,
         );
         let mut command = Command::new("sh");
-        command.arg("-c").arg(script);
+        command.arg("-s");
+        let script = source_activity_bounded_script("env", &script, Duration::from_secs(10));
         let evidence = collect_cargo_artifact_evidence(
             command,
             "job_id",
             MAX_CARGO_ARTIFACT_EVIDENCE_BYTES,
             Duration::from_secs(10),
+            Some(script.as_bytes()),
         )
         .await
         .unwrap();
@@ -11236,6 +14141,7 @@ mod tests {
             "job_id",
             MAX_CARGO_ARTIFACT_EVIDENCE_BYTES,
             Duration::from_secs(10),
+            None,
         )
         .await
         .unwrap();
@@ -11268,11 +14174,16 @@ mod tests {
             );
             let mut command = Command::new("sh");
             command.arg("-c").arg(script);
-            let error =
-                collect_cargo_artifact_evidence(command, "job", limit, Duration::from_secs(3))
-                    .await
-                    .err()
-                    .expect("invalid immutable receipt must be rejected");
+            let error = collect_cargo_artifact_evidence(
+                command,
+                "job",
+                limit,
+                Duration::from_secs(3),
+                None,
+            )
+            .await
+            .err()
+            .expect("invalid immutable receipt must be rejected");
             assert!(
                 error.is::<CargoArtifactEvidenceRejected>(),
                 "accepted completion={completion:?}, limit={limit}"
@@ -11287,10 +14198,11 @@ mod tests {
             command
                 .arg("-c")
                 .arg(format!("printf 'job 4\\n/target\\nab'; exit {status}"));
-            let error = collect_cargo_artifact_evidence(command, "job", 64, Duration::from_secs(3))
-                .await
-                .err()
-                .expect("partial evidence must not be accepted");
+            let error =
+                collect_cargo_artifact_evidence(command, "job", 64, Duration::from_secs(3), None)
+                    .await
+                    .err()
+                    .expect("partial evidence must not be accepted");
             assert_eq!(
                 error.is::<CargoArtifactEvidenceRejected>(),
                 terminal,
@@ -11328,7 +14240,7 @@ mod tests {
                 CargoOutputLog::Stdout,
             ));
             assert!(
-                collect_cargo_artifact_evidence(command, "job", 64, Duration::from_secs(3))
+                collect_cargo_artifact_evidence(command, "job", 64, Duration::from_secs(3), None)
                     .await
                     .is_err()
             );
@@ -11381,10 +14293,11 @@ mod tests {
             "read -r reader_pid rest < /proc/self/stat; printf '%s\\n' \"$reader_pid\" > {}; while :; do :; done",
             escape(Cow::from(pid_file.to_str().unwrap()))
         ));
-        let error = collect_cargo_artifact_evidence(command, "job", 64, Duration::from_millis(100))
-            .await
-            .err()
-            .expect("stalled evidence reader must time out");
+        let error =
+            collect_cargo_artifact_evidence(command, "job", 64, Duration::from_millis(100), None)
+                .await
+                .err()
+                .expect("stalled evidence reader must time out");
         assert!(error.to_string().contains("timed out"), "{error:#}");
         let pid: u32 = std::fs::read_to_string(pid_file)
             .unwrap()
@@ -11392,6 +14305,586 @@ mod tests {
             .parse()
             .unwrap();
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receipt_deadline_refuses_unstarted_work_and_caps_pending_reads() {
+        let called = std::cell::Cell::new(false);
+        let now = TokioInstant::now();
+        for deadline in [now, now - Duration::from_secs(1)] {
+            let error = receipt_probe_before(deadline, async {
+                called.set(true);
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            assert!(!called.get(), "expired receipt work must not be polled");
+        }
+        let started = TokioInstant::now();
+        let error = receipt_probe_before(
+            started + Duration::from_secs(7200),
+            std::future::pending::<std::io::Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), rch_common::timing::MAX_CONTROL_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receipt_deadline_rejects_late_presence_and_absence() {
+        for receipt in [None, Some(0), Some(17)] {
+            let budget = Duration::from_secs(10);
+            let deadline = TokioInstant::now() + budget;
+            let error = receipt_probe_before(deadline, async {
+                tokio::time::sleep(budget).await;
+                Ok(receipt)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receipt_deadline_does_not_resume_a_ready_probe_after_expiry() {
+        let resumed = std::cell::Cell::new(false);
+        let (ready, pending) = tokio::sync::oneshot::channel();
+        let budget = Duration::from_secs(10);
+        let mut probe = Box::pin(receipt_probe_before(TokioInstant::now() + budget, async {
+            pending.await.unwrap();
+            resumed.set(true);
+            Ok(())
+        }));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(probe.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::advance(budget).await;
+        ready.send(()).unwrap();
+        let error = probe.await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            !resumed.get(),
+            "expiry must win before polling newly ready work"
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_deadline_rejects_ready_output_after_executor_stall() {
+        let deadline = TokioInstant::now() + Duration::from_millis(10);
+        let error = receipt_probe_before(deadline, async {
+            // Model a loaded executor that cannot poll its timer on time.
+            std::thread::sleep(Duration::from_millis(30));
+            Ok(Some(0))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// Real local SSH-process fixtures exercise both public receipt readers.
+    /// The peer's delay is deterministic; this is not a live worker benchmark.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn disk_and_completion_receipts_share_the_configured_slow_path() {
+        const CHILD: &str = "RCH_TEST_SCALED_RECEIPT_ROOT";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let retained = tempfile::tempdir().unwrap().keep();
+            let peer = retained.join("ssh");
+            std::fs::write(
+                &peer,
+                r#"#!/bin/sh
+set -eu
+root=$RCH_TEST_SCALED_RECEIPT_ROOT
+case "$*" in
+  *'head -c 8193'*) kind=disk ;;
+  *) kind=completion ;;
+esac
+read -r pid rest </proc/self/stat
+printf '%s\n' "$pid" > "$root/$kind.pid"
+sleep "$(cat "$root/delay")"
+cat "$root/$kind.receipt"
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&peer, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = std::env::join_paths(std::iter::once(retained.clone()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ))
+            .unwrap();
+            for scale in ["1", "2"] {
+                let root = retained.join(scale);
+                std::fs::create_dir(&root).unwrap();
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "transfer::tests::disk_and_completion_receipts_share_the_configured_slow_path",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, &root)
+                    .env("RCH_TIMING_SCALE", scale)
+                    .env("PATH", &path)
+                    .kill_on_drop(true);
+                let output = tokio::time::timeout(Duration::from_secs(40), child.output())
+                    .await
+                    .expect("bounded receipt fixture")
+                    .unwrap();
+                assert!(output.status.success(), "scale={scale}: {output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            }
+            return;
+        }
+
+        let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let policy = rch_common::timing::TimeoutsConfig::default()
+            .with_environment()
+            .unwrap();
+        rch_common::timing::install(policy.scale);
+        let pipeline = disk_budget_test_pipeline(&root, None, 20).with_recovery_completion(
+            root.join("completion").to_str().unwrap().into(),
+            "receipt-attempt".into(),
+        );
+        let usage = serde_json::json!({
+            "max_growth_bytes": 8 << 20, "min_free_bytes": 1 << 20,
+            "peak_output_bytes": 0, "peak_growth_bytes": 0,
+            "complete": true, "exit_code": 0,
+        });
+        let disk_receipt = format!("{}_DISK_USAGE:{usage}\n", pipeline.deadline_marker);
+        std::fs::write(root.join("delay"), b"12").unwrap();
+        std::fs::write(root.join("completion.receipt"), b"receipt-attempt 0\n").unwrap();
+        std::fs::write(root.join("disk.receipt"), &disk_receipt).unwrap();
+        let worker = estimate_test_worker();
+        let (completion, disk) = tokio::join!(
+            pipeline.read_recovery_completion(&worker),
+            pipeline.read_remote_disk_receipt(&worker),
+        );
+        if policy.scale == rch_common::timing::TimingScale::default() {
+            for error in [completion.unwrap_err(), disk.unwrap_err()] {
+                assert_eq!(
+                    error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    std::io::ErrorKind::TimedOut,
+                );
+            }
+        } else {
+            assert_eq!(completion.unwrap(), Some(0));
+            assert_eq!(disk.unwrap(), Some(disk_receipt));
+        }
+        // Timeout/cancellation must release the owned local SSH processes.
+        // The separate pidfd regression below verifies descendant containment.
+        for kind in ["completion", "disk"] {
+            let pid = std::fs::read_to_string(root.join(format!("{kind}.pid"))).unwrap();
+            let process = PathBuf::from(format!("/proc/{}", pid.trim()));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while process.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("receipt transport must be reaped");
+        }
+
+        std::fs::write(root.join("delay"), b"0").unwrap();
+        std::fs::write(root.join("completion.receipt"), b"another-attempt 0\n").unwrap();
+        std::fs::write(
+            root.join("disk.receipt"),
+            b"another-attempt_DISK_USAGE:{}\n",
+        )
+        .unwrap();
+        assert!(pipeline.read_recovery_completion(&worker).await.is_err());
+        assert!(pipeline.read_remote_disk_receipt(&worker).await.is_err());
+        std::fs::write(root.join("disk.receipt"), vec![b'x'; 8193]).unwrap();
+        assert!(pipeline.read_remote_disk_receipt(&worker).await.is_err());
+        std::fs::write(root.join("completion.receipt"), b"").unwrap();
+        std::fs::write(root.join("disk.receipt"), b"").unwrap();
+        assert_eq!(
+            pipeline.read_recovery_completion(&worker).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            pipeline.read_remote_disk_receipt(&worker).await.unwrap(),
+            None
+        );
+    }
+
+    /// A completion probe can be cancelled while its local SSH process and a
+    /// ProxyCommand-like descendant are still alive. This runs real processes
+    /// through the production capture helper; it does not emulate a worker.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn completion_probe_cancellation_stops_descendant_and_reaps_leader() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
+        use std::os::fd::{AsFd, OwnedFd};
+        use std::time::Duration;
+
+        struct FixtureProcesses {
+            leader: OwnedFd,
+            descendant: OwnedFd,
+        }
+        impl Drop for FixtureProcesses {
+            fn drop(&mut self) {
+                // Also clean up the negative regression safely: these stable
+                // handles refer only to processes created by this fixture.
+                let _ = rustix::process::pidfd_send_signal(&self.descendant, Signal::KILL);
+                let _ = rustix::process::pidfd_send_signal(&self.leader, Signal::KILL);
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let ready = directory.join("processes.json");
+        let mut command = tokio::process::Command::new("python3");
+        command
+            .arg("-c")
+            .arg(
+                r#"import json, os, signal, sys
+descendant = os.fork()
+signal.alarm(120)
+if descendant == 0:
+    while True:
+        signal.pause()
+pending = sys.argv[1] + '.pending'
+with open(pending, 'x') as output:
+    json.dump([os.getpid(), descendant], output)
+os.rename(pending, sys.argv[1])
+while True:
+    signal.pause()
+"#,
+            )
+            .arg(&ready);
+        let deadline = TokioInstant::now() + Duration::from_secs(60);
+        let mut capture = Box::pin(receipt_probe_before(
+            deadline,
+            completion_probe_output(command, deadline),
+        ));
+        let identities = tokio::time::timeout(Duration::from_secs(5), async {
+            let announced = async {
+                loop {
+                    match std::fs::read(&ready) {
+                        Ok(bytes) => break serde_json::from_slice::<[i32; 2]>(&bytes).unwrap(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(error) => panic!("read fixture process identities: {error}"),
+                    }
+                }
+            };
+            tokio::select! {
+                result = &mut capture => panic!("probe ended before cancellation: {result:?}"),
+                identities = announced => identities,
+            }
+        })
+        .await
+        .expect("probe must publish both live process identities");
+        let open =
+            |pid| rustix::process::pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty());
+        let processes = match (open(identities[0]), open(identities[1])) {
+            (Ok(leader), Ok(descendant)) => FixtureProcesses { leader, descendant },
+            (leader, descendant) => {
+                drop(capture);
+                panic!(
+                    "native cancellation regression requires pidfd observation: leader={leader:?}, descendant={descendant:?}"
+                );
+            }
+        };
+        assert!(
+            rustix::process::waitid(
+                WaitId::PidFd(processes.leader.as_fd()),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+            )
+            .unwrap()
+            .is_none(),
+            "the owned leader must still be alive before cancellation"
+        );
+
+        // EOF in the execution channel drops this same in-flight future.
+        // Merely killing its direct child leaves the descendant's pipes open.
+        drop(capture);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let mut handles = [
+                    PollFd::new(&processes.leader, PollFlags::IN),
+                    PollFd::new(&processes.descendant, PollFlags::IN),
+                ];
+                match poll(&mut handles, Some(&Timespec::default())) {
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::INTR) => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    Err(error) => panic!("observe cancelled probe pidfds: {error}"),
+                }
+                assert!(handles.iter().all(|handle| {
+                    !handle
+                        .revents()
+                        .intersects(PollFlags::ERR | PollFlags::NVAL)
+                }));
+                if handles
+                    .iter()
+                    .all(|handle| handle.revents().intersects(PollFlags::IN | PollFlags::HUP))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            loop {
+                match rustix::process::waitid(
+                    WaitId::PidFd(processes.leader.as_fd()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+                ) {
+                    Err(rustix::io::Errno::CHILD) => break,
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(error) => panic!("observe direct-child reaping: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("cancelled probe must terminate its descendant and reap its direct child");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn streaming_capture_failures_stay_unconfirmed_and_previews_keep_late_callbacks() {
+        const CHILD: &str = "RCH_TEST_BOUNDED_STREAM_CAPTURE";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let directory = tempfile::tempdir().unwrap().keep();
+            let peer = directory.join("ssh");
+            std::fs::write(
+                &peer,
+                r#"#!/usr/bin/env python3
+import os, sys, time
+mode = os.environ['RCH_TEST_BOUNDED_STREAM_MODE']
+if mode == 'transport-error':
+    os.close(0)
+    time.sleep(1)
+    sys.exit(0)
+sys.stdin.buffer.read()
+if mode == 'stdout-overflow':
+    sys.stdout.buffer.write(b'x' * (10 * 1024 * 1024 + 1))
+elif mode == 'stderr-overflow':
+    sys.stderr.buffer.write(b'x' * (10 * 1024 * 1024 + 1))
+elif mode == 'invalid-utf8':
+    sys.stdout.buffer.write(b'valid prefix\ninvalid byte: \xff\n')
+else:
+    line = b'x' * (1024 * 1024 - 1) + b'\n'
+    for stream in [sys.stdout.buffer, sys.stderr.buffer]:
+        for _ in range(11):
+            stream.write(line)
+        stream.write(b'RCH_LATE_CONTROL_RECEIPT\n')
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&peer, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = std::env::join_paths(std::iter::once(directory.clone()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ))
+            .unwrap();
+            for mode in [
+                "stdout-overflow",
+                "stderr-overflow",
+                "invalid-utf8",
+                "late-receipt",
+                "transport-error",
+            ] {
+                let output = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "transfer::tests::streaming_capture_failures_stay_unconfirmed_and_previews_keep_late_callbacks",
+                            "--nocapture",
+                        ])
+                        .env(CHILD, &directory)
+                        .env("RCH_TEST_BOUNDED_STREAM_MODE", mode)
+                        .env("PATH", &path)
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                .expect("streaming capture fixture must remain bounded")
+                .unwrap();
+                assert!(output.status.success(), "{mode}: {output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            }
+            return;
+        }
+        let mode = std::env::var("RCH_TEST_BOUNDED_STREAM_MODE").unwrap();
+        let pipeline = TransferPipeline::new(
+            PathBuf::from(std::env::var_os(CHILD).unwrap()),
+            "bounded-capture".into(),
+            "abcdef".into(),
+            TransferConfig::default(),
+        )
+        .with_command_timeout(Duration::from_secs(10));
+        let mut stdout_receipt = false;
+        let mut stderr_receipt = false;
+        let mut stdout_bytes = 0;
+        let mut stderr_bytes = 0;
+        let script = if mode == "transport-error" {
+            "x".repeat(1024 * 1024)
+        } else {
+            "scripted capture fixture".to_owned()
+        };
+        let result = pipeline
+            .execute_over_ssh_streaming(
+                &estimate_test_worker(),
+                &script,
+                |line| {
+                    stdout_receipt |= line == "RCH_LATE_CONTROL_RECEIPT\n";
+                    stdout_bytes += line.len();
+                },
+                |line| {
+                    stderr_receipt |= line == "RCH_LATE_CONTROL_RECEIPT\n";
+                    stderr_bytes += line.len();
+                },
+            )
+            .await;
+        if mode == "late-receipt" {
+            let result = result.unwrap();
+            assert_eq!(result.exit_code, 0);
+            assert!(stdout_receipt && stderr_receipt);
+            for preview in [&result.stdout, &result.stderr] {
+                assert!(preview.len() <= 10 * 1024 * 1024);
+                assert!(preview.ends_with("\n...[output truncated]...\n"));
+                assert!(!preview.contains("RCH_LATE_CONTROL_RECEIPT"));
+            }
+        } else if mode == "transport-error" {
+            let error = result.expect_err("incomplete capture must not confirm remote execution");
+            assert!(error.is::<RemoteExecutionUnconfirmed>(), "{error:#}");
+            assert!(format!("{error:#}").contains("Failed to write remote script"));
+            assert!(!stdout_receipt && !stderr_receipt);
+        } else {
+            let result = result.unwrap();
+            assert_eq!(result.exit_code, 0);
+            assert!(!stdout_receipt && !stderr_receipt);
+            if mode == "invalid-utf8" {
+                assert_eq!(result.stdout, "valid prefix\ninvalid byte: \u{fffd}\n");
+                assert!(result.stderr.is_empty());
+            } else {
+                let (preview, received) = if mode == "stdout-overflow" {
+                    (&result.stdout, stdout_bytes)
+                } else {
+                    (&result.stderr, stderr_bytes)
+                };
+                assert!(preview.len() <= 10 * 1024 * 1024);
+                assert!(preview.ends_with("\n...[output truncated]...\n"));
+                assert_eq!(received, 10 * 1024 * 1024 + 1);
+            }
+        }
+    }
+
+    /// These are transport-scheduler regressions with a scripted SSH peer, not
+    /// real-worker latency measurements. The peer blocks its completion probe
+    /// until a stdout callback acknowledges progress, then separately leaves a
+    /// probe blocked after the execution channel closes. An inline probe await
+    /// deadlocks both cases; neither test depends on a tight wall-time race.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn completion_probe_never_blocks_stream_progress_or_channel_close() {
+        const CHILD: &str = "RCH_TEST_CONCURRENT_COMPLETION_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let directory = tempfile::tempdir().unwrap().keep();
+            let peer = directory.join("ssh");
+            std::fs::write(
+                &peer,
+                r#"#!/bin/sh
+set -eu
+root=$RCH_TEST_CONCURRENT_COMPLETION_PROBE
+case "$*" in
+  *' sh -s')
+    cat >/dev/null
+    while [ ! -f "$root/probe-started" ]; do sleep 0.01; done
+    printf 'unblock-probe\n'
+    if [ "$RCH_TEST_COMPLETION_SCENARIO" = progress ]; then
+      while [ ! -f "$root/release-probe" ]; do sleep 0.01; done
+    fi
+    printf 'final diagnostic\n' >&2
+    exit 7
+    ;;
+  *)
+    read -r pid rest </proc/self/stat
+    printf '%s\n' "$pid" > "$root/probe.pid"
+    : > "$root/probe-started"
+    while [ ! -f "$root/release-probe" ]; do sleep 0.01; done
+    printf 'completion-test 7\n'
+    ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&peer, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for scenario in ["progress", "close"] {
+                let root = directory.join(scenario);
+                std::fs::create_dir(&root).unwrap();
+                let path = std::env::join_paths(std::iter::once(directory.clone()).chain(
+                    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+                ))
+                .unwrap();
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "transfer::tests::completion_probe_never_blocks_stream_progress_or_channel_close",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, root)
+                    .env("RCH_TEST_COMPLETION_SCENARIO", scenario)
+                    .env("PATH", path)
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(output.status.success(), "{scenario}: {output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            }
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let scenario = std::env::var("RCH_TEST_COMPLETION_SCENARIO").unwrap();
+        let pipeline = TransferPipeline::new(
+            root.clone(),
+            "completion".into(),
+            "abcdef".into(),
+            TransferConfig::default(),
+        )
+        .with_recovery_completion(
+            root.join("completion").to_str().unwrap().into(),
+            "completion-test".into(),
+        )
+        .with_command_timeout(Duration::from_secs(8));
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let result = pipeline
+            .execute_over_ssh_streaming(
+                &estimate_test_worker(),
+                "unused-scripted-peer-input",
+                |line| {
+                    stdout.push_str(line);
+                    if scenario == "progress" && line == "unblock-probe\n" {
+                        std::fs::write(root.join("release-probe"), b"released").unwrap();
+                    }
+                },
+                |line| stderr.push_str(line),
+            )
+            .await
+            .expect("a blocked receipt read must not block execution-channel progress");
+        assert_eq!(result.exit_code, 7);
+        assert_eq!(stdout, "unblock-probe\n");
+        assert_eq!(stderr, "final diagnostic\n");
+        let pid = std::fs::read_to_string(root.join("probe.pid")).unwrap();
+        let process = PathBuf::from(format!("/proc/{}", pid.trim()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while process.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("completed or cancelled probe must be reaped");
     }
 
     /// The wrapper's stream must end with the command's last byte, however
@@ -11419,6 +14912,7 @@ mod tests {
         let output = std::process::Command::new("sh") // ubs:ignore — fixed wrapper over this test's temporary receipt
             .arg("-c")
             .arg(&command)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .expect("run durable wrapper");
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -11457,7 +14951,7 @@ mod tests {
             let receipt = root.join("completion");
             let calls = root.join("sync.calls");
             let invocations = root.join("invocations");
-            let sync = bin.join("python3");
+            let sync = bin.join("rch-wkr");
             std::fs::write(
                 &sync,
                 "#!/bin/sh\n\
@@ -11467,7 +14961,7 @@ mod tests {
                   if [ \"$RCH_TEST_SYNC_FAILURE\" = directory ] && [ -d \"$path\" ]; then exit 74; fi\n\
                   if [ \"$RCH_TEST_SYNC_FAILURE\" = receipt ] && [ \"$path\" = \"$RCH_TEST_RECEIPT\" ]; then exit 74; fi\n\
                  done\n\
-                 exec /usr/bin/python3 \"$@\"\n",
+                 exec \"$RCH_TEST_REAL_WKR\" \"$@\"\n",
             )
             .unwrap();
             std::fs::set_permissions(&sync, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -11488,6 +14982,8 @@ mod tests {
                 .args(["--kill-after=2s", "10s", "sh"])
                 .arg(script)
                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("RCH_WKR_BIN", &sync)
+                .env("RCH_TEST_REAL_WKR", native_control_worker_for_test())
                 .env("RCH_TEST_SYNC_FAILURE", case)
                 .env("RCH_TEST_SYNC_LOG", &calls)
                 .env("RCH_TEST_RECEIPT", &receipt)
@@ -11553,6 +15049,7 @@ mod tests {
             let script = file_fsync_command(&[path.to_str().unwrap()]);
             let result = std::process::Command::new("sh")
                 .args(["-c", &script])
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
                 .output()
                 .unwrap();
             assert_eq!(result.status.success(), expected, "{path:?}: {result:?}");
@@ -11587,13 +15084,13 @@ mod tests {
                 pipeline.durable_execution_command("cat; printf 'err' >&2; exit 23".into());
             let tools = root.join("tools");
             std::fs::create_dir(&tools).unwrap();
-            let sync = tools.join("python3");
+            let sync = tools.join("rch-wkr");
             std::fs::write(
                 &sync,
                 if fail_sync {
-                    "#!/bin/sh\nexit 74\n"
+                    "#!/bin/sh\nif [ \"$1 $2\" = 'file-sync probe' ]; then exec \"$RCH_TEST_REAL_WKR\" \"$@\"; fi\n[ \"$1 $2\" = 'file-sync sync' ] || exit 98\nexit 74\n"
                 } else {
-                    "#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n"
+                    "#!/bin/sh\nexec \"$RCH_TEST_REAL_WKR\" \"$@\"\n"
                 },
             )
             .unwrap();
@@ -11601,6 +15098,8 @@ mod tests {
             let result = std::process::Command::new("sh")
                 .args(["-c", &script])
                 .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+                .env("RCH_WKR_BIN", &sync)
+                .env("RCH_TEST_REAL_WKR", native_control_worker_for_test())
                 .stdin(std::fs::File::open(&input).unwrap())
                 .output()
                 .unwrap();
@@ -11616,6 +15115,281 @@ mod tests {
                 !root.join("receipt.stdout").exists(),
                 "PTY must not invent log files"
             );
+        }
+    }
+
+    /// A real shell must start a supervisor larger than Linux MAX_ARG_STRLEN,
+    /// without expanding its contents or exposing the script as workload stdin.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interactive_completion_large_program_preserves_binary_stdin() {
+        let root = tempfile::tempdir().unwrap().keep();
+        let input = root.join("stdin");
+        std::fs::write(&input, b"\0\xffinput\n").unwrap();
+        let mut options = raw_test_options();
+        options.interactive = true;
+        let pipeline = TransferPipeline::new(
+            root.clone(),
+            "large-interactive".into(),
+            "abcdef".into(),
+            TransferConfig::default(),
+        )
+        .with_invocation_options(options)
+        .unwrap()
+        .with_recovery_completion(
+            root.join("receipt").to_str().unwrap().into(),
+            "large".into(),
+        );
+        let command = pipeline.durable_execution_command(format!(
+            "# {}\ncat; printf tail >&2; exit 23",
+            "x".repeat(256 * 1024)
+        ));
+        let script = root.join("launch.sh");
+        std::fs::write(&script, command).unwrap();
+        let result = std::process::Command::new("sh")
+            .arg(script)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
+            .stdin(std::fs::File::open(input).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(23), "{result:?}");
+        assert_eq!(result.stdout, b"\0\xffinput\n");
+        assert_eq!(result.stderr, b"tail");
+        assert_eq!(std::fs::read(root.join("receipt")).unwrap(), b"large 23\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn durable_execution_large_script_preserves_literal_bytes_and_stdin() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let receipt = directory.join("completion");
+        let pipeline = disk_budget_test_pipeline(&directory, None, 15)
+            .with_recovery_completion(receipt.to_str().unwrap().into(), "large".into());
+        let literal = "$(printf expanded) `printf expanded` $HOME 'quoted'";
+        let command = pipeline.durable_execution_command(format!(
+            "# {}\nif read -r unexpected; then exit 99; fi; printf '%s' {}; printf 'last\\n' >&2; exit 3",
+            "x".repeat(256 * 1024),
+            escape(Cow::Borrowed(literal)),
+        ));
+        let script = directory.join("command.sh");
+        std::fs::write(&script, &command).unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            Command::new("sh")
+                .arg(&script)
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("large supervisor must finish")
+        .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(output.stdout, literal.as_bytes());
+        assert_eq!(output.stderr, b"last\n");
+        assert_eq!(std::fs::read_to_string(receipt).unwrap(), "large 3\n");
+    }
+
+    /// The actual RABS bootstrap must fit through the tracked disk supervisor.
+    /// Cargo is a routing fixture here; this is not cache acceptance evidence.
+    /// x86-64 Linux has the 128 KiB per-argument limit reproduced below.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn durable_execution_rabs_bootstrap_preserves_large_argv_and_null_stdin() {
+        const CHILD: &str = "RCH_TEST_RABS_LARGE_TRACKED_SCRIPT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "transfer::tests::durable_execution_rabs_bootstrap_preserves_large_argv_and_null_stdin",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("RCH_RABS_WORKER_CACHE", "1")
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap().keep();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let invocations = root.join("cargo-invocations");
+        let cargo = bin.join("cargo");
+        std::fs::write(
+            &cargo,
+            format!(
+                "#!/bin/sh\nif read -r unexpected; then exit 99; fi\n[ ! -e /proc/self/fd/4 ] || exit 98\nprintf 'once\\n' >> {}\nprintf '%s\\0' \"$@\"\nexit 37\n",
+                escape(invocations.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let opaque = "$(printf expanded) `printf expanded` $HOME 'quoted'\n".repeat(1536);
+        let workload = format!(
+            "RCH_RABS_PREPARE_TIMEOUT_MS=0 PATH={}:$PATH cargo check --locked --config {} --config {}",
+            escape(bin.to_string_lossy()),
+            escape(Cow::Borrowed(&opaque)),
+            escape(Cow::Borrowed(&opaque)),
+        );
+        let receipt = root.join("completion");
+        // Production records the cache scope from the original argv; the
+        // monitor rightly refuses an opaque Cargo command without one. The
+        // PATH prefix above only reaches this fixture's fake cargo.
+        let pipeline = disk_budget_test_pipeline(&root, Some(901), 15)
+            .with_cargo_disk_cache("cargo check --locked", &WorkerId::new("rabs-bootstrap"))
+            .with_recovery_completion(receipt.to_str().unwrap().into(), "rabs".into());
+        let wrapped = wrap_command_with_toolchain(&workload, None);
+        assert!(
+            wrapped.contains("rch-rabs-worker"),
+            "RABS must actually be enabled"
+        );
+        assert!(opaque.len() < 128 * 1024, "individual argv remains legal");
+        assert!(
+            wrapped.len() > 128 * 1024,
+            "the inner script also exceeds argv limits"
+        );
+        let payload = pipeline.wrap_with_disk_budget(&wrapped, &[], 15);
+        assert!(
+            payload.len() > 128 * 1024,
+            "exercise the real kernel boundary: {} bytes",
+            payload.len()
+        );
+        // The preceding launch shape really fails in this same invocation;
+        // no timing comparison or synthetic E2BIG return stands in for it.
+        let failure = Command::new("setsid")
+            .args(["sh", "-lc", &payload])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap_err();
+        assert_eq!(failure.raw_os_error(), Some(7), "{failure}");
+        let program =
+            pipeline.durable_execution_command(pipeline.build_remote_command(&workload, None));
+        let script = root.join("command.sh");
+        std::fs::write(&script, program).unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            Command::new("sh")
+                .arg(script)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &root)
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("composed RABS supervisor must finish")
+        .unwrap();
+        let result = CommandResult {
+            exit_code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        assert_eq!(result.exit_code, 37, "{result:?}");
+        assert_eq!(
+            result.stdout,
+            format!("check\0--locked\0--config\0{opaque}\0--config\0{opaque}\0")
+        );
+        assert_eq!(std::fs::read_to_string(invocations).unwrap(), "once\n");
+        assert_eq!(std::fs::read_to_string(receipt).unwrap(), "rabs 37\n");
+        pipeline.ensure_remote_disk_budget(&result).unwrap();
+    }
+
+    /// Exercise the actual disk + process-identity + durable composition that
+    /// exceeded the argv limit, including refusal and deadline receipts.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn durable_execution_composed_disk_budget_preserves_all_outcomes() {
+        let _guard = test_guard!();
+        let retained = tempfile::tempdir().unwrap().keep();
+        for (index, (workload, status, seconds, refusal_floor)) in [
+            ("printf built > artifact; printf ready", 0, 15, None),
+            ("printf 'compiler failed' >&2; exit 101", 101, 15, None),
+            ("sleep 20", 137, 1, None),
+            // The supervisor admits signed-64-bit sizes. An impossible but
+            // valid floor exercises its actual pre-payload disk refusal.
+            (
+                "printf forbidden > artifact",
+                120,
+                15,
+                Some(i64::MAX as u64),
+            ),
+            // Invalid policy input has no supervisor receipt. The outer
+            // wrapper must conservatively refuse replay, not invent proof
+            // that execution never began.
+            ("printf forbidden > artifact", 120, 15, Some(u64::MAX)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let directory = retained.join(index.to_string());
+            std::fs::create_dir(&directory).unwrap();
+            let receipt = directory.join("completion");
+            let mut pipeline =
+                disk_budget_test_pipeline(&directory, Some(index as u64 + 1), seconds)
+                    .with_recovery_completion(receipt.to_str().unwrap().into(), "composed".into());
+            if let Some(min_free_bytes) = refusal_floor {
+                pipeline = pipeline.with_disk_budget(Some(rch_common::BuildDiskBudget {
+                    max_growth_bytes: 8 << 20,
+                    min_free_bytes,
+                    warm_policy: None,
+                }));
+            }
+            let command =
+                pipeline.durable_execution_command(pipeline.build_remote_command(workload, None));
+            let script = directory.join("command.sh");
+            std::fs::write(&script, command).unwrap();
+            let output = tokio::time::timeout(
+                Duration::from_secs(15),
+                Command::new("sh")
+                    .arg(&script)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", &directory)
+                    .env("RCH_WKR_BIN", native_control_worker_for_test())
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("composed supervisor must finish")
+            .unwrap();
+            let result = CommandResult {
+                exit_code: output.status.code().unwrap(),
+                stdout: String::from_utf8(output.stdout).unwrap(),
+                stderr: String::from_utf8(output.stderr).unwrap(),
+                duration_ms: 0,
+            };
+            assert_eq!(result.exit_code, status, "case {index}: {result:?}");
+            assert_eq!(
+                std::fs::read_to_string(&receipt).unwrap(),
+                format!("composed {status}\n")
+            );
+            if let Some(min_free_bytes) = refusal_floor {
+                let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+                        .unwrap()
+                        .started,
+                    min_free_bytes == u64::MAX
+                );
+                assert!(!directory.join("artifact").exists());
+            } else {
+                pipeline.ensure_remote_disk_budget(&result).unwrap();
+            }
+            if status == 0 {
+                assert_eq!(result.stdout, "ready");
+                assert_eq!(std::fs::read(directory.join("artifact")).unwrap(), b"built");
+            }
         }
     }
 
@@ -11647,6 +15421,7 @@ mod tests {
         let output = std::process::Command::new("sh") // ubs:ignore — fixed wrapper over this test's temporary receipt
             .arg("-c")
             .arg(format!("umask 0022; {command}"))
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .expect("run durable wrapper");
         assert!(output.status.success(), "{output:?}");
@@ -11689,6 +15464,7 @@ mod tests {
                     let output = std::process::Command::new("sh") // ubs:ignore — fixed wrapper piped into a delayed reader
                         .arg("-c")
                         .arg(format!("( {command} ) | ( sleep 3; cat )"))
+                        .env("RCH_WKR_BIN", native_control_worker_for_test())
                         .output()
                         .expect("run durable wrapper");
                     String::from_utf8(output.stdout).unwrap()
@@ -11735,6 +15511,7 @@ mod tests {
             .arg("sh")
             .arg("-c")
             .arg(&command)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -11795,6 +15572,7 @@ mod tests {
                 .args(["--kill-after=2s", "10s", "flock", "-x"])
                 .arg(&lock)
                 .args(["sh", "-c", &command])
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
                 .output()
                 .unwrap()
         };
@@ -11868,6 +15646,7 @@ mod tests {
             .args(["--kill-after=2s", "10s", "flock", "-x"])
             .arg(&lock)
             .args(["sh", "-c", &command])
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(255), "{output:?}");
@@ -12006,6 +15785,7 @@ mod tests {
             .args(["--kill-after=2s", "10s", "flock", "-x"])
             .arg(&lock)
             .args(["sh", "-c", &command])
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(OwnedFd::from(writer)))
@@ -12042,30 +15822,65 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn remote_path_probe_reports_absence_only_for_missing_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
         let dir = tempfile::tempdir().unwrap();
-        let present = dir.path().join("pool with space");
-        std::fs::create_dir(&present).unwrap();
-        let dangling = dir.path().join("dangling");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
-        let probe = |path: &std::path::Path| {
-            let output = std::process::Command::new("sh") // ubs:ignore — fixed probe over this test's temporary paths
+        let existing = dir.path().join("pool with 'quotes");
+        std::fs::create_dir(&existing).unwrap();
+        let worker = native_control_worker_for_test();
+        let unavailable = dir.path().join("worker-not-installed");
+        let observe = |path: &Path, binary: &Path| {
+            let output = std::process::Command::new("sh")
                 .arg("-c")
-                .arg(remote_path_probe_script(path.to_str().unwrap()))
+                .arg(remote_path_probe_script(
+                    path.to_str().unwrap(),
+                    "probe-token",
+                ))
+                .env("RCH_WKR_BIN", binary)
                 .output()
                 .unwrap();
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            parse_remote_path_probe(&output, "probe-token")
         };
-        assert_eq!(probe(&present), "RCH_PATH_PRESENT");
-        assert_eq!(probe(&dir.path().join("gone")), "RCH_PATH_ABSENT");
-        #[cfg(unix)]
-        assert_eq!(
-            probe(&dangling),
-            "RCH_PATH_PRESENT",
-            "a dangling link is not absence"
-        );
+        assert!(!observe(&existing, &unavailable).unwrap());
+        // A successful SSH exit alone cannot bind an observation to this probe.
+        let mut wrong = std::process::Command::new("true").output().unwrap();
+        wrong.stdout = b"another-token:absent\n".to_vec();
+        assert!(parse_remote_path_probe(&wrong, "probe-token").is_err());
+        wrong.stdout = b"probe-token:absent\n".to_vec();
+        wrong.stderr = b"lookup failed".to_vec();
+        assert!(parse_remote_path_probe(&wrong, "probe-token").is_err());
+        let missing = dir.path().join("missing-parent/output");
+        assert!(observe(&missing, &worker).unwrap());
+        assert!(observe(&missing, &unavailable).is_err());
+        let dangling = dir.path().join("dangling");
+        symlink("missing", &dangling).unwrap();
+        assert!(!observe(&dangling, &unavailable).unwrap());
+
+        let looped = dir.path().join("loop");
+        symlink("loop", &looped).unwrap();
+        assert!(observe(&looped.join("output"), &worker).is_err());
+        let regular = dir.path().join("file");
+        std::fs::write(&regular, "not a parent").unwrap();
+        assert!(observe(&regular.join("output"), &worker).is_err());
+
+        let output = existing.join("retained-output");
+        std::fs::write(&output, "still here").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Privileged test runners can search a mode-000 directory.
+        let can_read = std::fs::symlink_metadata(&output).is_ok();
+        let receipt = observe(&output, &worker);
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if can_read {
+            assert!(!receipt.unwrap());
+        } else {
+            assert!(
+                receipt.is_err(),
+                "an inaccessible output must retain ownership"
+            );
+        }
     }
 
     #[test]
@@ -12138,6 +15953,7 @@ mod tests {
             priority: 100,
             tags: os.map(rch_common::os_tag).into_iter().collect(),
             tools: Vec::new(),
+            remote_base: None,
         }
     }
 
@@ -12337,6 +16153,9 @@ mod tests {
         let current = ".rch-target-host-job-9-999-1";
         let idle = make(".rch-target-host-job-1-111-0", true);
         let idle_pid = make(".rch-target-host-pid-2-222-0", true);
+        let old_pool = make(".rch-target-host-pool-key", true);
+        let overlapping_pool = make(".rch-target-night-job-worker-pool-key", true);
+        let unreadable = make(".rch-target-host-job-unreadable", true);
         let live = make(".rch-target-host-job-3-333-0", false);
         let current_dir = make(current, true); // aged but must be EXCLUDED by name
         // Empty just-created dir (mkdir, no first write) must be kept.
@@ -12346,8 +16165,8 @@ mod tests {
         let bystander = project_dir.join("target");
         fs::create_dir_all(&bystander).expect("mkdir bystander");
 
-        // Build the script EXACTLY as the reaper does (shared globs + loop body,
-        // excluding the current job dir), then run it single-quote wrapped.
+        // Exercise the legacy shared shell predicate (including its pool veto)
+        // on real directories. The current dispatch path adds worker GC checks.
         let globs = rch_common::stale_target_reap::REAP_GLOBS.join(" ");
         let loop_body = rch_common::stale_target_reap::reap_loop_body(720, Some(current), "", "");
         let project_dir_str = project_dir.to_str().unwrap();
@@ -12362,6 +16181,11 @@ mod tests {
             !script.contains('\''),
             "orchestrator script must contain no single quotes: {script}"
         );
+        // A failed age scan yields no rows, just like a completely idle tree.
+        // The reaper must check the scan's exit status before removal.
+        let script = format!(
+            "find() {{ case \"$1\" in *-unreadable) return 1;; esac; command find \"$@\"; }}; {script}"
+        );
         let status = Command::new("sh") // ubs:ignore — fixed reaper script over this test's generated temporary tree
             .arg("-c")
             .arg(format!("sh -c '{script}'"))
@@ -12371,6 +16195,9 @@ mod tests {
 
         assert!(!idle.exists(), "idle -job- sibling must be reaped");
         assert!(!idle_pid.exists(), "idle -pid- sibling must be reaped");
+        for protected in [old_pool, overlapping_pool, unreadable] {
+            assert_eq!(fs::read(protected.join("deps/a.rlib")).unwrap(), b"x");
+        }
         assert!(live.exists(), "freshly-touched sibling must be kept");
         assert!(
             current_dir.exists(),
@@ -13281,9 +17108,12 @@ Number of files transferred: 42
 
         let preparation = pipeline.wrap_with_dependency_preparation("node --test".into());
         assert!(preparation.contains("rch-wkr prepare --project . --runtime"));
-        assert!(preparation.contains("rch-prepare node sh -c"));
+        assert!(preparation.contains(&format!(
+            "rch-prepare node --preparation-boundary {} sh -c",
+            pipeline.remote_path()
+        )));
         assert!(!preparation.contains("[ ! -d node_modules ]"));
-        assert!(preparation.contains("1>&2"));
+        assert!(preparation.contains("--execution-layout --workspace-root"));
         let wrapped = pipeline.wrap_with_external_timeout("node --test");
         assert!(wrapped.contains("timeout"));
         assert!(wrapped.contains("1800"));
@@ -13432,6 +17262,1142 @@ Number of files transferred: 42
         }
     }
 
+    fn disk_budget_test_pipeline(
+        directory: &Path,
+        build_id: Option<u64>,
+        seconds: u64,
+    ) -> TransferPipeline {
+        TransferPipeline::new(
+            directory.to_path_buf(),
+            "disk-test".into(),
+            "hash".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(directory.to_str().unwrap())
+        .with_env_allowlist(Vec::new())
+        .with_build_id(build_id)
+        .with_disk_budget(Some(rch_common::BuildDiskBudget {
+            max_growth_bytes: 8 << 20,
+            min_free_bytes: 1 << 20,
+            warm_policy: None,
+        }))
+        .with_compilation_config(rch_common::CompilationConfig {
+            build_timeout_sec: seconds,
+            external_timeout_enabled: true,
+            remote_build_jobs: RemoteBuildJobs::Off,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn cargo_disk_cache_plan_follows_configured_worker_storage() {
+        let worker = WorkerId::new("configured-worker");
+        for storage in [
+            ExecutionStorageConfig::default(),
+            ExecutionStorageConfig {
+                cache_root: Some("/worker/managed-cache".to_owned()),
+                ..Default::default()
+            },
+        ] {
+            let expected = storage
+                .cache_root()
+                .map(|root| format!("{root}/cargo-home"))
+                .unwrap_or_else(|| "/worker/remote-home".to_owned());
+            let pipeline = disk_budget_test_pipeline(Path::new("/tmp/cache-plan"), None, 20)
+                .with_execution_environment(
+                    storage,
+                    BTreeMap::from([("CARGO_HOME".into(), "/worker/remote-home".into())]),
+                )
+                .unwrap()
+                .with_cargo_disk_cache("cargo check", &worker)
+                .with_cargo_disk_cache_base("/worker/unused-staging")
+                .unwrap();
+            let cache = pipeline.cargo_disk_cache.as_ref().unwrap();
+            assert!(cache.verified);
+            assert_eq!(cache.additional_home.as_deref(), Some(expected.as_str()));
+            assert!(!cache.use_default_home);
+            assert!(pipeline.cargo_disk_cache_base.is_none());
+            let plan = disk_supervisor_argv_for_test(&pipeline, "cargo check");
+            let plan: serde_json::Value = serde_json::from_str(&plan[6]).unwrap();
+            assert_eq!(plan["cargo_cache"]["additional_home"], expected);
+            assert_eq!(plan["cargo_cache"]["use_default_home"], false);
+            let explicit =
+                pipeline.with_cargo_disk_cache("CARGO_HOME=/worker/explicit cargo check", &worker);
+            let cache = explicit.cargo_disk_cache.unwrap();
+            assert!(cache.verified);
+            assert_eq!(cache.additional_home.as_deref(), Some("/worker/explicit"));
+            assert!(!cache.use_default_home);
+        }
+    }
+
+    #[test]
+    fn cargo_disk_cache_plan_preserves_original_scope_through_shell_wrappers() {
+        let worker = WorkerId::new("cache/worker");
+        let requested = "env -- CARGO_HOME='/worker/explicit cache' cargo check";
+        let pipeline = disk_budget_test_pipeline(Path::new("/tmp/cache-plan-test"), None, 20)
+            .with_cargo_disk_cache(requested, &worker);
+        let isolated = crate::hook::add_cargo_isolation(
+            requested,
+            &worker,
+            pipeline.uses_managed_cargo_cache(),
+            false,
+            false,
+        );
+        let command = pipeline.build_remote_command(&isolated, None);
+        assert!(command.contains("\"name\":\"rch-cargo-cache-cache-worker\""));
+        assert!(command.contains("\"additional_home\":\"/worker/explicit cache\""));
+        assert!(command.contains("\"verified\":true"));
+        assert!(command.contains("\"cargo_cache_required\":true"));
+        assert!(command.contains("pwd -P"));
+
+        let ordinary = disk_budget_test_pipeline(Path::new("/tmp/non-cargo-plan"), None, 20)
+            .with_cargo_disk_cache("gcc -c cargo_bridge.c", &worker);
+        assert!(ordinary.cargo_disk_cache.as_ref().unwrap().verified);
+        let ordinary = disk_budget_test_pipeline(Path::new("/tmp/non-cargo-plan"), None, 20)
+            .with_cargo_disk_cache("go test ./...", &worker);
+        assert!(ordinary.cargo_disk_cache.is_none());
+        let ordinary = ordinary.with_remote_path_override("/tmp/cargo-source-guard");
+        let guarded = ordinary
+            .build_remote_command("sh -c 'cd /tmp/cargo-source-guard && go test ./...'", None);
+        assert!(guarded.contains("\"cargo_cache_required\":false"));
+        assert!(guarded.contains("\"cargo_cache\":null"));
+        assert!(!guarded.contains("export RCH_CH_BASE"));
+        assert!(
+            !ordinary.uses_managed_cargo_cache(),
+            "wrapper paths cannot select an unaccounted cache"
+        );
+    }
+
+    /// Decode the actual worker argv emitted by the disk wrapper. This checks
+    /// the monitor's JSON input and budgets without substituting a fake worker
+    /// or claiming that a compiler or supervisor ran.
+    fn disk_supervisor_argv_for_test(pipeline: &TransferPipeline, command: &str) -> Vec<String> {
+        let wrapped = pipeline.wrap_with_disk_budget(command, &[], 20);
+        let invocation = wrapped
+            .lines()
+            .find(|line| line.starts_with("\"$RCH_WKR\" disk-supervise "))
+            .expect("native disk-supervise invocation");
+        shell_words::split(invocation).expect("literal disk-supervise argv")
+    }
+
+    /// Capability negotiation is a real prelaunch decision: an older worker
+    /// receives probes only, so the caller can retry without duplicating work.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_disk_commands_refuse_old_worker_before_payload_launch() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap().keep();
+        let probes = root.join("probes");
+        let old_worker = root.join("old-worker");
+        std::fs::write(
+            &old_worker,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$2\" >> {}\ncase \"$1:$2\" in\ndisk-supervise:probe) printf 'rch-wkr disk-supervise v1\\n';;\ndisk-supervise:probe-script) printf 'unsupported capability\\n' >&2; exit 2;;\n*) exit 97;;\nesac\n",
+                escape(probes.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&old_worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = disk_budget_test_pipeline(&root, None, 20);
+        assert!(
+            !pipeline
+                .wrap_with_disk_budget("printf small", &[], 20)
+                .contains("probe-script"),
+            "ordinary commands retain the established worker protocol"
+        );
+        let artifact = root.join("payload-started");
+        let workload = format!(
+            "# {}\nprintf started > {}",
+            "x".repeat(128 * 1024),
+            escape(artifact.to_string_lossy()),
+        );
+        let script = root.join("command.sh");
+        std::fs::write(
+            &script,
+            pipeline.with_disk_receipt_replay(pipeline.wrap_with_disk_budget(&workload, &[], 20)),
+        )
+        .unwrap();
+        let output = Command::new("sh")
+            .arg(script)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
+            .env("RCH_WKR_BIN", &old_worker)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(120), "{output:?}");
+        assert!(!artifact.exists());
+        assert_eq!(
+            std::fs::read_to_string(probes).unwrap(),
+            "probe\nprobe-script\n"
+        );
+        let result = CommandResult {
+            exit_code: 120,
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+        let refusal = error
+            .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+            .unwrap();
+        assert!(!refusal.started, "{error:#}");
+        assert!(result.stderr.contains("script-fd-v1 support"));
+    }
+
+    #[test]
+    fn cpu_admission_plan_preserves_exact_slot_grant_and_requires_capability() {
+        let pipeline = disk_budget_test_pipeline(Path::new("/tmp/cpu-plan"), Some(7), 20)
+            .with_cpu_slots(Some(3));
+        let argv = disk_supervisor_argv_for_test(&pipeline, "cargo check");
+        let plan: serde_json::Value = serde_json::from_str(&argv[6]).unwrap();
+        assert_eq!(plan["cpu_slots"], 3);
+        assert_eq!(argv[7], "tracked");
+        let wrapped = pipeline.wrap_with_disk_budget("cargo check", &[], 20);
+        assert!(wrapped.contains("disk-supervise probe-cpu"));
+        assert!(wrapped.contains("rch-wkr disk-supervise cpu-v1"));
+        assert!(wrapped.contains("_CPU_BUDGET:"));
+        assert!(wrapped.contains("monitor_unavailable"));
+
+        let disk_only = pipeline.with_cpu_slots(None);
+        let argv = disk_supervisor_argv_for_test(&disk_only, "rsync --server");
+        let plan: serde_json::Value = serde_json::from_str(&argv[6]).unwrap();
+        assert!(plan.get("cpu_slots").is_none());
+        assert!(
+            !disk_only
+                .wrap_with_disk_budget("rsync --server", &[], 20)
+                .contains("probe-cpu"),
+            "disk-only transfer guards do not invent a compiler reservation"
+        );
+    }
+
+    #[test]
+    fn cpu_budget_receipts_require_exact_attempt_grant_and_prestart_shortfall() {
+        let pipeline = disk_budget_test_pipeline(Path::new("/tmp/cpu-receipts"), Some(8), 20)
+            .with_cpu_slots(Some(3));
+        let other = disk_budget_test_pipeline(Path::new("/tmp/cpu-receipts"), Some(8), 20)
+            .with_cpu_slots(Some(3));
+        let valid = serde_json::json!({
+            "reason": "capacity_busy", "started": false,
+            "requested_slots": 3, "capacity_slots": 8, "reserved_slots": 6,
+            "detail": "another dispatcher owns the remaining capacity",
+        });
+        let line = |value: &serde_json::Value| {
+            format!("{}_CPU_BUDGET:{value}\n", pipeline.deadline_marker)
+        };
+        let marker = line(&valid);
+        let parsed = pipeline.parse_cpu_budget_marker(&marker).unwrap();
+        assert_eq!(parsed.requested_slots, 3);
+        assert_eq!(parsed.reserved_slots, 6);
+        assert!(other.parse_cpu_budget_marker(&marker).is_none());
+        assert!(
+            pipeline
+                .parse_cpu_budget_marker(marker.trim_end())
+                .is_none()
+        );
+        assert!(
+            pipeline
+                .clone()
+                .with_cpu_slots(None)
+                .parse_cpu_budget_marker(&marker)
+                .is_none()
+        );
+        for (key, value) in [
+            ("started", serde_json::json!(true)),
+            ("requested_slots", serde_json::json!(2)),
+            ("requested_slots", serde_json::json!(0)),
+            ("capacity_slots", serde_json::json!(0)),
+            ("reserved_slots", serde_json::json!(5)),
+            ("reserved_slots", serde_json::json!(-1)),
+            ("reason", serde_json::json!("growth")),
+            ("reason", serde_json::json!("monitor_unavailable")),
+            ("unrecognized_evidence", serde_json::json!(true)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            assert!(
+                pipeline.parse_cpu_budget_marker(&line(&invalid)).is_none(),
+                "{invalid}"
+            );
+        }
+        let mut unavailable = valid.clone();
+        unavailable["reason"] = serde_json::json!("monitor_unavailable");
+        unavailable["capacity_slots"] = serde_json::json!(0);
+        unavailable["reserved_slots"] = serde_json::json!(0);
+        assert!(
+            pipeline
+                .parse_cpu_budget_marker(&line(&unavailable))
+                .is_some()
+        );
+
+        let result = |exit_code, stderr| CommandResult {
+            exit_code,
+            stderr,
+            stdout: String::new(),
+            duration_ms: 0,
+        };
+        let refused = pipeline
+            .ensure_remote_disk_budget(&result(120, marker.clone()))
+            .unwrap_err();
+        assert!(refused.is::<RemoteBuildCpuBudgetExceeded>());
+        assert!(!refused.is::<RemoteBuildDiskBudgetExceeded>());
+        for exit in [0, 1, 125, 137] {
+            assert!(
+                pipeline
+                    .ensure_remote_disk_budget(&result(exit, marker.clone()))
+                    .unwrap_err()
+                    .is::<RemoteExecutionUnconfirmed>()
+            );
+        }
+        let mut conflicting = valid.clone();
+        conflicting["reserved_slots"] = serde_json::json!(7);
+        for contradictory in [
+            format!("{marker}{}", line(&conflicting)),
+            format!("{marker}{}_CPU_BUDGET:{{broken\n", pipeline.deadline_marker),
+            format!("{}_CPU_BUDGET:{{broken\n{marker}", pipeline.deadline_marker),
+            format!(
+                "{marker}{}_CPU_BUDGET:{{\"reason\":\"capacity_busy\",\"started\":true,\"requested_slots\":3,\"capacity_slots\":8,\"reserved_slots\":6}}\n",
+                pipeline.deadline_marker
+            ),
+            format!(
+                "{marker}{}\n",
+                pipeline.disk_failure_line("other refusal", false)
+            ),
+            format!(
+                "{marker}{}_DISK_USAGE:{{\"max_growth_bytes\":8388608,\"min_free_bytes\":1048576,\"peak_output_bytes\":0,\"peak_growth_bytes\":0,\"complete\":true,\"exit_code\":120}}\n",
+                pipeline.deadline_marker
+            ),
+        ] {
+            assert!(
+                pipeline
+                    .ensure_remote_disk_budget(&result(120, contradictory))
+                    .unwrap_err()
+                    .is::<RemoteExecutionUnconfirmed>(),
+                "contradictory evidence cannot authorize retry"
+            );
+        }
+    }
+
+    #[test]
+    fn non_cargo_disk_cache_plan_preserves_compiler_flags_and_literal_home() {
+        let worker = WorkerId::new("cache/worker");
+        for (requested, home) in [
+            ("gcc -S cargo_bridge.c", None),
+            ("/usr/bin/gcc -S cargo_bridge.c", None),
+            ("cc -S cargo_bridge.c", None),
+            ("c++ -S cargo_bridge.cpp", None),
+            ("gcc -c 'cargo bridge.c' -DCARGO_HOME=relative", None),
+            (
+                "rustc -C link-arg=CARGO_HOME=relative cargo_bridge.rs",
+                None,
+            ),
+            ("time -f CARGO_HOME=/format gcc -S cargo_bridge.c", None),
+            ("time -f '-i' gcc -S cargo_bridge.c", None),
+            (
+                "CARGO_HOME='/worker/cache with spaces' gcc -S cargo_bridge.c",
+                Some("/worker/cache with spaces"),
+            ),
+            (
+                "env -u CARGO_HOME CARGO_HOME='/worker/cache with spaces' gcc -S cargo_bridge.c",
+                Some("/worker/cache with spaces"),
+            ),
+            (
+                "env -i CARGO_HOME=/worker/cache clang -DCARGO_HOME=payload -S cargo_bridge.c",
+                Some("/worker/cache"),
+            ),
+            // The original conservative handling of other launchers remains
+            // valid when their payload cannot change the selected cache home.
+            ("timeout 10 gcc -c cargo_bridge.c", None),
+            ("sh -c 'gcc -c cargo_bridge.c'", None),
+            ("nix build cargo_package", None),
+        ] {
+            let kind = rch_common::classify_command(requested)
+                .kind
+                .expect("admitted compiler command");
+            assert_ne!(kind.command_base(), "cargo", "{requested}");
+            let source = Path::new("/tmp/non-cargo-cache-plan");
+            let pipeline = disk_budget_test_pipeline(source, None, 20)
+                .with_compilation_kind(Some(kind))
+                .with_cargo_disk_cache(requested, &worker);
+            let argv = disk_supervisor_argv_for_test(&pipeline, requested);
+            assert_eq!(argv.len(), 11, "{requested}: {argv:?}");
+            assert_eq!(argv[2], "8388608", "growth budget: {requested}");
+            assert_eq!(argv[3], "1048576", "headroom: {requested}");
+            assert_eq!(argv[7..10], ["standalone", "sh", "-lc"]);
+            assert_eq!(argv[10], requested, "compiler argv must be unchanged");
+            let plan: serde_json::Value = serde_json::from_str(&argv[6]).unwrap();
+            assert_eq!(plan["cargo_cache_required"], true, "{requested}");
+            assert_eq!(plan["cargo_cache"]["verified"], true, "{requested}");
+            assert_eq!(
+                plan["cargo_cache"]["additional_home"],
+                serde_json::json!(home)
+            );
+            assert_eq!(plan["cargo_cache"]["name"], "rch-cargo-cache-cache-worker");
+            let outputs = plan["output"].as_array().expect("accounted output roots");
+            assert!(outputs.contains(&serde_json::json!(source)));
+            assert!(outputs.contains(&serde_json::json!(pipeline.remote_cargo_target_dir())));
+            assert_eq!(plan["probe"], plan["output"]);
+
+            let isolated = crate::hook::add_cargo_isolation(
+                requested,
+                &worker,
+                pipeline.uses_managed_cargo_cache(),
+                false,
+                false,
+            );
+            let launched = pipeline.build_remote_command(&isolated, None);
+            assert!(launched.contains("\"cargo_cache_required\":true"));
+            assert!(launched.contains("\"verified\":true"));
+        }
+    }
+
+    #[test]
+    fn non_cargo_disk_cache_plan_keeps_unresolved_prefix_refusals() {
+        let worker = WorkerId::new("cache/worker");
+        for requested in [
+            "env -i gcc -S cargo_bridge.c",
+            "env -u CARGO_HOME gcc -S cargo_bridge.c",
+            "env --unset=CARGO_HOME clang -S cargo_bridge.c",
+            "env CARGO_HOME=/one env -i gcc cargo_bridge.c",
+            "CARGO_HOME=relative gcc -S cargo_bridge.c",
+            "CARGO_HOME=$HOME/cache rustc cargo_bridge.rs",
+            "env -S 'CARGO_HOME=/worker/cache gcc -S cargo_bridge.c'",
+            "env -u CARGO_HOME cargo check",
+            "CARGO_HOME=relative cargo check",
+            "sh -c 'CARGO_HOME=/untracked gcc -S cargo_bridge.c'",
+            "timeout 10 env CARGO_HOME=/untracked gcc -S cargo_bridge.c",
+            "nix develop -c env CARGO_HOME=/untracked cargo check",
+        ] {
+            let pipeline =
+                disk_budget_test_pipeline(Path::new("/tmp/cache-plan-refusal"), None, 20)
+                    .with_compilation_kind(rch_common::classify_command(requested).kind)
+                    .with_cargo_disk_cache(requested, &worker);
+            let argv = disk_supervisor_argv_for_test(&pipeline, requested);
+            assert_eq!(argv[2], "8388608", "{requested}");
+            assert_eq!(argv[3], "1048576", "{requested}");
+            assert_eq!(argv[10], requested, "{requested}");
+            let plan: serde_json::Value = serde_json::from_str(&argv[6]).unwrap();
+            assert_eq!(plan["cargo_cache_required"], true, "{requested}");
+            assert_eq!(plan["cargo_cache"]["verified"], false, "{requested}");
+            assert!(plan["cargo_cache"]["additional_home"].is_null());
+        }
+    }
+
+    #[test]
+    fn cargo_disk_cache_plan_accepts_explicit_job_scripts() {
+        let worker = WorkerId::new("cache/worker");
+        for (requested, home) in [
+            (
+                "bash scripts/gate_of_record_job.sh /stage cargo_test_05 cargo -j 2 test -p mtdt-page --test movement_headings",
+                None,
+            ),
+            ("bash scripts/cargo_gate.sh row -i CARGO_HOME=payload", None),
+            (
+                "env -- CARGO_HOME='/worker/job cache' bash scripts/gate.sh cargo_test cargo",
+                Some("/worker/job cache"),
+            ),
+            ("cargo check --locked", None),
+        ] {
+            let pipeline = disk_budget_test_pipeline(Path::new("/tmp/job-cache-plan"), None, 20)
+                .with_compilation_kind(Some(CompilationKind::Job))
+                .with_cargo_disk_cache(requested, &worker);
+            let cache = pipeline
+                .cargo_disk_cache
+                .as_ref()
+                .expect("supervised cache");
+            assert!(cache.verified, "{requested}");
+            assert_eq!(cache.additional_home.as_deref(), home, "{requested}");
+            let isolated = crate::hook::add_cargo_isolation(
+                requested,
+                &worker,
+                pipeline.uses_managed_cargo_cache(),
+                false,
+                false,
+            );
+            let command = pipeline.build_remote_command(&isolated, None);
+            assert!(
+                command.contains("\"cargo_cache_required\":true"),
+                "{requested}"
+            );
+            assert!(command.contains("\"verified\":true"), "{requested}");
+            assert!(command.contains("\"name\":\"rch-cargo-cache-cache-worker\""));
+            assert!(command.contains("\"max_growth_bytes\":8388608"));
+            assert!(command.contains("\"min_free_bytes\":1048576"));
+        }
+    }
+
+    #[test]
+    fn cargo_disk_cache_plan_keeps_explicit_job_home_refusals() {
+        let worker = WorkerId::new("cache/worker");
+        for requested in [
+            "env -u CARGO_HOME bash scripts/gate.sh cargo_test cargo",
+            "CARGO_HOME=relative bash scripts/gate.sh cargo_test cargo",
+            "CARGO_HOME=$HOME/cache bash scripts/gate.sh cargo_test cargo",
+            "env -i cargo check",
+            "CARGO_HOME=relative cargo check",
+        ] {
+            let pipeline = disk_budget_test_pipeline(Path::new("/tmp/job-cache-plan"), None, 20)
+                .with_compilation_kind(Some(CompilationKind::Job))
+                .with_cargo_disk_cache(requested, &worker);
+            assert!(
+                !pipeline.cargo_disk_cache.as_ref().unwrap().verified,
+                "{requested}"
+            );
+            let isolated = crate::hook::add_cargo_isolation(
+                requested,
+                &worker,
+                pipeline.uses_managed_cargo_cache(),
+                false,
+                false,
+            );
+            let command = pipeline.build_remote_command(&isolated, None);
+            assert!(
+                command.contains("\"cargo_cache_required\":true"),
+                "{requested}"
+            );
+            assert!(command.contains("\"verified\":false"), "{requested}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cargo_disk_cache_unresolved_scope_refuses_before_workload_and_learning() {
+        let _guard = test_guard!();
+        let retained = tempfile::tempdir().unwrap().keep();
+        for (case, original) in [
+            "env -u CARGO_HOME cargo check",
+            "CARGO_HOME=relative cargo check",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let directory = retained.join(case.to_string());
+            std::fs::create_dir(&directory).unwrap();
+            let worker = WorkerId::new("cache-scope-refusal");
+            let pipeline = disk_budget_test_pipeline(&directory, None, 15)
+                .with_cargo_disk_cache(original, &worker);
+            let command = crate::hook::add_cargo_isolation(
+                original,
+                &worker,
+                pipeline.uses_managed_cargo_cache(),
+                false,
+                false,
+            );
+            let output = run_external_timeout_fixture(
+                &directory,
+                &pipeline.build_remote_command(&command, None),
+            )
+            .await;
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(120), "{stderr}");
+            let failure = stderr
+                .split_inclusive('\n')
+                .find_map(|line| pipeline.parse_disk_budget_marker(line))
+                .expect("typed prestart refusal");
+            assert!(!failure.started);
+            assert!(
+                failure.detail.contains("literal absolute CARGO_HOME"),
+                "{failure:?}"
+            );
+            assert!(
+                !stderr.contains("_DISK_USAGE:"),
+                "partial roots cannot teach a footprint"
+            );
+        }
+    }
+
+    #[test]
+    fn disk_budget_receipts_require_exact_nonce_budget_completion_and_status() {
+        let pipeline = disk_budget_test_pipeline(Path::new("/tmp/disk-marker-test"), Some(1), 20);
+        let other = disk_budget_test_pipeline(Path::new("/tmp/disk-marker-test"), Some(1), 20);
+        let marker = format!("{}\n", pipeline.disk_failure_line("prestart", false));
+        assert!(!pipeline.parse_disk_budget_marker(&marker).unwrap().started);
+        assert!(
+            pipeline
+                .parse_disk_budget_marker(marker.trim_end())
+                .is_none()
+        );
+        assert!(other.parse_disk_budget_marker(&marker).is_none());
+        let mut usage = serde_json::json!({
+            "max_growth_bytes": 8 << 20, "min_free_bytes": 1 << 20,
+            "peak_output_bytes": 30 << 20, "peak_growth_bytes": 1 << 20,
+            "complete": true, "exit_code": 0,
+        });
+        let usage_line = |value: &serde_json::Value| {
+            format!("{}_DISK_USAGE:{value}\n", pipeline.deadline_marker)
+        };
+        assert_eq!(
+            pipeline.parse_disk_usage_marker(&usage_line(&usage)),
+            Some(30 << 20)
+        );
+        assert_eq!(
+            pipeline.parse_disk_usage_exit_code(&usage_line(&usage)),
+            Some(0)
+        );
+        let wrong_completion = CommandResult {
+            exit_code: 137,
+            stderr: usage_line(&usage),
+            stdout: String::new(),
+            duration_ms: 0,
+        };
+        assert!(
+            pipeline
+                .ensure_remote_disk_budget(&wrong_completion)
+                .unwrap_err()
+                .is::<RemoteExecutionUnconfirmed>()
+        );
+        usage["complete"] = false.into();
+        assert!(
+            pipeline
+                .parse_disk_usage_marker(&usage_line(&usage))
+                .is_none()
+        );
+        usage["complete"] = true.into();
+        usage["max_growth_bytes"] = 9.into();
+        assert!(
+            pipeline
+                .parse_disk_usage_marker(&usage_line(&usage))
+                .is_none()
+        );
+
+        for status in [120, 125] {
+            let result = CommandResult {
+                exit_code: status,
+                stderr: marker.clone(),
+                stdout: String::new(),
+                duration_ms: 0,
+            };
+            let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+            assert!(
+                !error
+                    .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+                    .unwrap()
+                    .started
+            );
+        }
+        let mismatch = CommandResult {
+            exit_code: 0,
+            stderr: marker,
+            stdout: String::new(),
+            duration_ms: 0,
+        };
+        assert!(
+            pipeline
+                .ensure_remote_disk_budget(&mismatch)
+                .unwrap_err()
+                .is::<RemoteExecutionUnconfirmed>()
+        );
+        usage["max_growth_bytes"] = (8 << 20).into();
+        usage["complete"] = false.into();
+        usage["exit_code"] = 137.into();
+        let incomplete = CommandResult {
+            exit_code: 137,
+            stderr: usage_line(&usage),
+            stdout: String::new(),
+            duration_ms: 0,
+        };
+        assert!(
+            pipeline
+                .ensure_remote_disk_budget(&incomplete)
+                .unwrap_err()
+                .is::<RemoteExecutionUnconfirmed>()
+        );
+    }
+
+    #[test]
+    fn conditional_disk_receipts_bind_pool_proof_and_cold_readmission() {
+        use rch_common::{
+            BuildDiskBudget, BuildDiskObservation, BuildDiskPool, BuildDiskWarmPolicy,
+        };
+
+        let pool = BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: 80 << 30,
+        };
+        let policy = BuildDiskWarmPolicy {
+            cold_growth_bytes: 103 << 30,
+            pools: [Some(pool), None, None, None, None, None, None, None],
+        };
+        let pipeline = disk_budget_test_pipeline(Path::new("/tmp/warm-disk-marker"), Some(1), 20)
+            .with_disk_budget(Some(BuildDiskBudget {
+                max_growth_bytes: 3 << 30,
+                min_free_bytes: 10 << 30,
+                warm_policy: Some(policy),
+            }));
+        let observation = BuildDiskObservation {
+            version: BuildDiskObservation::VERSION,
+            baseline_output_bytes: 81 << 30,
+            peak_added_output_bytes: 1 << 28,
+            peak_free_drop_bytes: 1 << 29,
+            baseline_pool: pool,
+            final_pool: BuildDiskPool {
+                state: [3; 32],
+                ..pool
+            },
+        };
+        let usage = serde_json::json!({
+            "max_growth_bytes": 3_u64 << 30, "min_free_bytes": 10_u64 << 30,
+            "peak_output_bytes": 82_u64 << 30, "peak_growth_bytes": 1 << 28,
+            "complete": true, "exit_code": 0,
+            "admitted_pool": pool, "incremental": observation,
+        });
+        let usage_line = |value: &serde_json::Value| {
+            format!("{}_DISK_USAGE:{value}\n", pipeline.deadline_marker)
+        };
+        assert_eq!(
+            pipeline.parse_disk_observation_marker(&usage_line(&usage)),
+            Some(observation)
+        );
+        for field in ["admitted_pool", "incremental"] {
+            let mut corrupt = usage.clone();
+            if field == "admitted_pool" {
+                corrupt[field]["state"] = serde_json::to_value([9_u8; 32]).unwrap();
+            } else {
+                corrupt[field]["baseline_pool"]["state"] =
+                    serde_json::to_value([9_u8; 32]).unwrap();
+            }
+            assert!(
+                pipeline
+                    .parse_disk_usage_marker(&usage_line(&corrupt))
+                    .is_none()
+            );
+        }
+        // Completion is independent of optional learning. A later oversized
+        // scan cannot erase an already validated admission or authorize replay.
+        let mut no_learning = usage.clone();
+        no_learning["incremental"] = serde_json::Value::Null;
+        assert_eq!(
+            pipeline.parse_disk_usage_exit_code(&usage_line(&no_learning)),
+            Some(0)
+        );
+        let mut impossible_peak = no_learning.clone();
+        impossible_peak["peak_output_bytes"] = serde_json::json!(1_u64 << 30);
+        assert!(
+            pipeline
+                .parse_disk_usage_exit_code(&usage_line(&impossible_peak))
+                .is_none()
+        );
+        no_learning["admitted_pool"] = serde_json::Value::Null;
+        assert!(
+            pipeline
+                .parse_disk_usage_exit_code(&usage_line(&no_learning))
+                .is_none()
+        );
+
+        let refusal = serde_json::json!({
+            "reason": "cold_required", "free_bytes": 220_u64 << 30,
+            "growth_bytes": 0, "max_growth_bytes": 3_u64 << 30,
+            "min_free_bytes": 10_u64 << 30, "started": false,
+            "detail": "pool changed", "peak_output_bytes": 82_u64 << 30,
+            "required_growth_bytes": 103_u64 << 30,
+        });
+        let refusal_line = |value: &serde_json::Value| {
+            format!("{}_DISK_BUDGET:{value}\n", pipeline.deadline_marker)
+        };
+        let parsed = pipeline
+            .parse_disk_budget_marker(&refusal_line(&refusal))
+            .unwrap();
+        assert!(!parsed.started);
+        assert_eq!(parsed.required_growth_bytes, Some(103 << 30));
+        for (field, value) in [
+            ("started", serde_json::json!(true)),
+            ("growth_bytes", serde_json::json!(1)),
+            ("required_growth_bytes", serde_json::json!(4_u64 << 30)),
+            ("reason", serde_json::json!("admission")),
+        ] {
+            let mut corrupt = refusal.clone();
+            corrupt[field] = value;
+            assert!(
+                pipeline
+                    .parse_disk_budget_marker(&refusal_line(&corrupt))
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disk_budget_real_shell_reuses_exact_pool_and_refuses_changed_pool_before_launch() {
+        use rch_common::{BuildDiskBudget, BuildDiskWarmPolicy};
+
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap().keep();
+        let pool = directory.join("retained-target");
+        std::fs::create_dir(&pool).unwrap();
+        let artifact = pool.join("retained-artifact");
+        std::fs::write(&artifact, vec![1_u8; 16 << 20]).unwrap();
+        let make_pipeline = |id, warm_policy| {
+            disk_budget_test_pipeline(&directory, Some(id), 15)
+                .with_remote_cargo_target_dir_override(pool.to_str().unwrap())
+                .with_disk_budget(Some(BuildDiskBudget {
+                    max_growth_bytes: 8 << 20,
+                    min_free_bytes: 1 << 20,
+                    warm_policy,
+                }))
+        };
+        let initial = make_pipeline(701, None);
+        let output = run_external_timeout_fixture(
+            &directory,
+            &initial.build_remote_command("printf observed", None),
+        )
+        .await;
+        let result = CommandResult {
+            exit_code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        initial.ensure_remote_disk_budget(&result).unwrap();
+        let observation = result
+            .stderr
+            .split_inclusive('\n')
+            .find_map(|line| initial.parse_disk_observation_marker(line))
+            .expect("stable retained target must produce bounded incremental evidence");
+        assert!(observation.final_pool.retained_bytes >= 16 << 20);
+        assert!(observation.peak_added_output_bytes < 8 << 20);
+        let policy = BuildDiskWarmPolicy {
+            cold_growth_bytes: 64 << 20,
+            pools: [
+                Some(observation.final_pool),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        };
+        let warm = make_pipeline(702, Some(policy));
+        let output = run_external_timeout_fixture(
+            &directory,
+            &warm.build_remote_command("printf warm-ok", None),
+        )
+        .await;
+        let result = CommandResult {
+            exit_code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        warm.ensure_remote_disk_budget(&result).unwrap();
+        assert_eq!(result.stdout, "warm-ok");
+        assert_eq!(std::fs::metadata(&artifact).unwrap().len(), 16 << 20);
+
+        // Same path and byte count are insufficient: changing a retained inode
+        // invalidates its credit, even without replacing the pool directory.
+        std::fs::write(&artifact, vec![2_u8; 16 << 20]).unwrap();
+        let changed = make_pipeline(703, Some(policy));
+        let output = run_external_timeout_fixture(
+            &directory,
+            &changed.build_remote_command("printf started > must-not-start", None),
+        )
+        .await;
+        let result = CommandResult {
+            exit_code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        let error = changed.ensure_remote_disk_budget(&result).unwrap_err();
+        let refusal = error
+            .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+            .unwrap();
+        assert_eq!(refusal.reason, "cold_required", "{result:?}");
+        assert!(!refusal.started);
+        assert_eq!(refusal.required_growth_bytes, Some(64 << 20));
+        assert!(!directory.join("must-not-start").exists());
+
+        // A separate cold reservation and a fresh attempt can now execute.
+        let cold = make_pipeline(704, None).with_disk_budget(Some(BuildDiskBudget {
+            max_growth_bytes: 64 << 20,
+            min_free_bytes: 1 << 20,
+            warm_policy: None,
+        }));
+        let output = run_external_timeout_fixture(
+            &directory,
+            &cold.build_remote_command("printf cold-ok", None),
+        )
+        .await;
+        let result = CommandResult {
+            exit_code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        cold.ensure_remote_disk_budget(&result).unwrap();
+        assert_eq!(result.stdout, "cold-ok");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disk_budget_real_shell_preserves_small_build_status_and_deadlines() {
+        let _guard = test_guard!();
+        let retained = tempfile::tempdir().unwrap().keep();
+        for (index, (build_id, script, status, deadline, seconds)) in [
+            (
+                None,
+                "printf small > workspace-output; printf 'small-ok'",
+                0,
+                false,
+                15,
+            ),
+            (
+                Some(1),
+                "printf small > workspace-output; printf 'small-ok'",
+                0,
+                false,
+                15,
+            ),
+            // The color wrapper runs the first word through env(1), so each
+            // workload starts with a program, as a real build command does.
+            (Some(2), "sh -c 'exit 101'", 101, false, 15),
+            (None, "sh -c 'exit 137'", 137, false, 15),
+            (Some(3), "sleep 20", 137, true, 1),
+            (None, "sleep 20", 137, true, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let directory = retained.join(index.to_string());
+            std::fs::create_dir(&directory).unwrap();
+            let pipeline = disk_budget_test_pipeline(&directory, build_id, seconds);
+            let output = run_external_timeout_fixture(
+                &directory,
+                &pipeline.build_remote_command(script, None),
+            )
+            .await;
+            let result = CommandResult {
+                exit_code: output.status.code().unwrap(),
+                stdout: String::from_utf8(output.stdout).unwrap(),
+                stderr: String::from_utf8(output.stderr).unwrap(),
+                duration_ms: 0,
+            };
+            assert_eq!(result.exit_code, status, "case {index}: {result:?}");
+            pipeline.ensure_remote_disk_budget(&result).unwrap();
+            assert_eq!(
+                result
+                    .stderr
+                    .lines()
+                    .any(|line| pipeline.is_deadline_marker(line)),
+                deadline,
+                "{result:?}"
+            );
+            assert!(
+                !result
+                    .stderr
+                    .split_inclusive('\n')
+                    .any(|line| pipeline.parse_disk_budget_marker(line).is_some()),
+                "{result:?}"
+            );
+            if status == 0 {
+                assert_eq!(result.stdout, "small-ok");
+                assert_eq!(
+                    std::fs::read(directory.join("workspace-output")).unwrap(),
+                    b"small"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disk_budget_real_shell_workspace_growth_is_typed_and_artifacts_remain() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap().keep();
+        let pipeline = disk_budget_test_pipeline(&directory, Some(7), 15).with_disk_budget(Some(
+            rch_common::BuildDiskBudget {
+                max_growth_bytes: 1 << 20,
+                min_free_bytes: 1 << 20,
+                warm_policy: None,
+            },
+        ));
+        let output = run_external_timeout_fixture(
+            &directory,
+            &pipeline.build_remote_command(
+                "head -c 2097152 /dev/zero > workspace-output; exec sleep 20",
+                None,
+            ),
+        )
+        .await;
+        let result = CommandResult {
+            exit_code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+        let failure = error
+            .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+            .unwrap();
+        assert!(failure.started, "{result:?}");
+        assert_eq!(failure.reason, "growth");
+        assert!(failure.peak_output_bytes.unwrap() >= 2 << 20);
+        assert_eq!(
+            std::fs::metadata(directory.join("workspace-output"))
+                .unwrap()
+                .len(),
+            2 << 20
+        );
+        assert!(
+            !result
+                .stderr
+                .split_inclusive('\n')
+                .any(|line| pipeline.parse_disk_usage_marker(line).is_some())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn clean_overlay_subdirectory_disk_budget_counts_growth_above_execution_cwd() {
+        let _guard = test_guard!();
+        let source = tempfile::tempdir().unwrap().keep();
+        let cwd = source.join("nested");
+        std::fs::create_dir(&cwd).unwrap();
+        let pipeline = disk_budget_test_pipeline(&cwd, Some(7), 15)
+            .with_disk_source_root(source.to_str().unwrap().to_owned())
+            .with_disk_budget(Some(rch_common::BuildDiskBudget {
+                max_growth_bytes: 1 << 20,
+                min_free_bytes: 1 << 20,
+                warm_policy: None,
+            }));
+        let output = run_external_timeout_fixture(
+            &source,
+            &pipeline.build_remote_command(
+                "head -c 2097152 /dev/zero > ../parent-output; exec sleep 20",
+                None,
+            ),
+        )
+        .await;
+        let result = CommandResult {
+            exit_code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+        let failure = error
+            .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+            .unwrap();
+        assert!(failure.started, "{result:?}");
+        assert_eq!(failure.reason, "growth");
+        assert!(failure.roots.contains(&source.to_str().unwrap().to_owned()));
+        assert_eq!(
+            std::fs::metadata(source.join("parent-output"))
+                .unwrap()
+                .len(),
+            2 << 20
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disk_budget_real_shell_refuses_prestart_and_reused_receipts() {
+        let _guard = test_guard!();
+        let retained = tempfile::tempdir().unwrap().keep();
+        for build_id in [None, Some(9)] {
+            let directory = retained.join(if build_id.is_some() {
+                "tracked"
+            } else {
+                "standalone"
+            });
+            std::fs::create_dir(&directory).unwrap();
+            let pipeline = disk_budget_test_pipeline(&directory, build_id, 15).with_disk_budget(
+                Some(rch_common::BuildDiskBudget {
+                    max_growth_bytes: 1 << 20,
+                    min_free_bytes: 1 << 62,
+                    warm_policy: None,
+                }),
+            );
+            let command = pipeline.build_remote_command("printf started > workload-started", None);
+            let output = run_external_timeout_fixture(&directory, &command).await;
+            let result = CommandResult {
+                exit_code: output.status.code().unwrap(),
+                stdout: String::from_utf8(output.stdout).unwrap(),
+                stderr: String::from_utf8(output.stderr).unwrap(),
+                duration_ms: 0,
+            };
+            let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+            let failure = error
+                .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+                .unwrap();
+            assert!(!failure.started, "{result:?}");
+            assert_eq!(failure.reason, "admission");
+            assert!(!directory.join("workload-started").exists());
+            let repeated = run_external_timeout_fixture(&directory, &command).await;
+            let stderr = String::from_utf8(repeated.stderr).unwrap();
+            let failure = stderr
+                .split_inclusive('\n')
+                .find_map(|line| pipeline.parse_disk_budget_marker(line))
+                .unwrap();
+            assert!(
+                failure.started,
+                "reusing an attempt must never authorize replay: {stderr}"
+            );
+            assert!(!directory.join("workload-started").exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_budget_missing_capability_has_durable_exact_prestart_receipt() {
+        let retained = tempfile::tempdir().unwrap().keep();
+        for (name, build_id, expected) in [("disk-supervise", None, 120), ("setsid", Some(11), 125)]
+        {
+            let directory = retained.join(name);
+            let bin = directory.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            // Let every setup/receipt operation succeed. Only the intended
+            // supervisor/session capability is absent from this real PATH.
+            for tool in [
+                "sh", "touch", "mkdir", "rm", "chmod", "uname", "wc", "grep", "cat",
+            ] {
+                std::os::unix::fs::symlink(format!("/bin/{tool}"), bin.join(tool)).unwrap();
+            }
+            let pipeline = disk_budget_test_pipeline(&directory, build_id, 15);
+            let script = directory.join("command.sh");
+            std::fs::write(
+                &script,
+                pipeline.build_remote_command("printf started > workload-started", None),
+            )
+            .unwrap();
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .arg(&script)
+                .env_clear()
+                .env("HOME", &directory)
+                .env("PATH", &bin);
+            if name == "disk-supervise" {
+                // The locator also checks installation paths outside PATH.
+                command.env("RCH_WKR_BIN", directory.join("absent-rch-wkr"));
+            }
+            let output = command.output().unwrap();
+            let result = CommandResult {
+                exit_code: output.status.code().unwrap(),
+                stdout: String::from_utf8(output.stdout).unwrap(),
+                stderr: String::from_utf8(output.stderr).unwrap(),
+                duration_ms: 0,
+            };
+            assert_eq!(result.exit_code, expected, "{name}: {result:?}");
+            let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+            let failure = error
+                .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+                .unwrap();
+            assert!(!failure.started, "{name}: {result:?}");
+            assert_eq!(failure.reason, "monitor_unavailable");
+            let receipt =
+                std::fs::read_to_string(pipeline.remote_disk_receipt_path().unwrap()).unwrap();
+            let durable = receipt
+                .split_inclusive('\n')
+                .find_map(|line| pipeline.parse_disk_budget_marker(line))
+                .unwrap();
+            assert!(!durable.started);
+            assert!(!directory.join("workload-started").exists());
+        }
+    }
+
     #[test]
     fn remote_process_setup_refusal_requires_exact_attempt_and_status() {
         let pipeline = TransferPipeline::new(
@@ -13550,16 +18516,23 @@ Number of files transferred: 42
     async fn run_external_timeout_fixture(directory: &Path, command: &str) -> std::process::Output {
         // These are actual stock shell/timeout processes, never Cargo/compiler
         // invocations. Keep fixtures and the exact generated command for review.
-        std::fs::write(directory.join("command.sh"), command).unwrap();
+        let script = directory.join("command.sh");
+        std::fs::write(&script, command).unwrap();
         let mut child = Command::new("/bin/sh");
+        // A file operand, not -c: the composed wrapper exceeds Linux's per-argument
+        // limit, which is why production feeds it to `sh -s` over stdin.
         child
-            .args(["-c", command])
+            .arg(&script)
             .current_dir(directory)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", directory)
             .env("LC_ALL", "C")
             .env("NO_COLOR", "1")
+            // The generated supervisor locates rch-wkr itself. Without this it
+            // falls back to the host's installed worker, which on a fleet host
+            // is the previous release (no disk-supervise / scoped-launch).
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(Stdio::null())
             .kill_on_drop(true);
         let output = tokio::time::timeout(std::time::Duration::from_secs(6), child.output())
@@ -13757,6 +18730,7 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_sync_command(
@@ -13792,7 +18766,104 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         }
+    }
+
+    #[test]
+    fn source_rsync_idle_timeout_respects_source_opt_out_and_estimate_budget() {
+        let _guard = test_guard!();
+        let worker = estimate_test_worker();
+        let timeout_args = |command: Command| {
+            command
+                .as_std()
+                .get_args()
+                .filter_map(|arg| arg.to_str())
+                .filter(|arg| arg.starts_with("--timeout="))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        for (seconds, explicit_ms, expected_estimate) in [
+            (120, None, "--timeout=120"),
+            (7, None, "--timeout=7"),
+            (0, None, "--timeout=120"),
+            (0, Some(1_500), "--timeout=2"),
+            (120, Some(1_001), "--timeout=2"),
+        ] {
+            let pipeline = TransferPipeline::new(
+                PathBuf::from("/home/user/project"),
+                "idle-policy".into(),
+                "abcdef".into(),
+                TransferConfig {
+                    source_sync_silence_timeout_secs: seconds,
+                    sync_timeout_ms: explicit_ms,
+                    ..TransferConfig::default()
+                },
+            )
+            .with_rsync(pinned_rsync(RsyncFlavor::Rsync {
+                major: 3,
+                minor: 2,
+                patch: 7,
+            }))
+            .with_ssh_options(SshOptions {
+                control_master: false,
+                ..SshOptions::default()
+            });
+            let expected_source: Vec<String> = (seconds != 0)
+                .then(|| format!("--timeout={seconds}"))
+                .into_iter()
+                .collect();
+            for command in [
+                pipeline.build_sync_command(&worker, "worker:/source", "/source", &[]),
+                pipeline.build_sync_streaming_command(&worker, "worker:/source", "/source", &[]),
+                pipeline.build_source_content_rsync_barrier_command(
+                    &worker,
+                    &[],
+                    SourceContentBarrier::Ordinary,
+                ),
+                pipeline.build_source_content_rsync_barrier_command(
+                    &worker,
+                    &[],
+                    SourceContentBarrier::Owned {
+                        managed_timestamps: true,
+                    },
+                ),
+                pipeline.build_source_content_rsync_barrier_command(
+                    &worker,
+                    &[],
+                    SourceContentBarrier::CleanOverlay,
+                ),
+                pipeline.build_source_content_rsync_barrier_command(
+                    &worker,
+                    &[],
+                    SourceContentBarrier::CleanOverlayNamespace,
+                ),
+            ] {
+                assert_eq!(timeout_args(command), expected_source);
+            }
+            assert_eq!(
+                timeout_args(pipeline.build_estimate_command(&worker)),
+                [expected_estimate]
+            );
+            // Source silence opt-out must not remove artifact collection's
+            // existing peer-I/O deadline, including declared result dirs.
+            for command in [
+                pipeline.build_retrieve_command(&worker, "/source", &["target/**".into()]),
+                pipeline.build_retrieve_streaming_command(
+                    &worker,
+                    "/source",
+                    &["target/**".into()],
+                ),
+                pipeline.build_result_dir_retrieve_command(&worker, "/source", Path::new("out")),
+            ] {
+                assert_eq!(timeout_args(command), ["--timeout=30"]);
+            }
+        }
+        assert_eq!(
+            rsync_io_timeout_arg(Duration::from_millis(1)),
+            "--timeout=1"
+        );
+        assert_eq!(rsync_io_timeout_arg(Duration::MAX), "--timeout=2147483647");
     }
 
     #[test]
@@ -13968,6 +19039,7 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_sync_command(
@@ -14263,6 +19335,51 @@ Number of files transferred: 42
 
     #[cfg(unix)]
     #[test]
+    fn finite_source_activity_script_preserves_colliding_delimiters_and_literal_bytes() {
+        use std::io::Write as _;
+
+        let delimiter = "RCH_SOURCE_ACTIVITY_TEST";
+        let literal = format!(
+            "{delimiter}\n{delimiter}_\n$(printf expanded) `printf expanded` $HOME 'literal'\n"
+        );
+        let script = format!(
+            "# {}\ntest \"$RCH_ACTIVITY_TEST\" = owned || exit 99\ncat <<'EXPECTED_LITERAL'\n{literal}EXPECTED_LITERAL\n",
+            "x".repeat(256 * 1024),
+        );
+        let framed = source_activity_finite_script_with_delimiter(
+            "env RCH_ACTIVITY_TEST=owned",
+            &script,
+            delimiter.to_owned(),
+        );
+        let bounded = source_activity_bounded_script(
+            "env RCH_ACTIVITY_TEST=owned",
+            &script,
+            Duration::from_secs(10),
+        );
+        for program in [framed, bounded] {
+            let mut child = std::process::Command::new("sh")
+                .args(["-s"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // No program bytes travel through argv, even beyond MAX_ARG_STRLEN.
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(program.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, literal.as_bytes());
+            assert!(output.stderr.is_empty(), "{output:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn source_activity_rsync_wrapper_preserves_server_argv_and_fences_setup() {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("source with spaces");
@@ -14323,6 +19440,273 @@ Number of files transferred: 42
         assert!(
             !denied.exists(),
             "a rejected lease must precede destination setup"
+        );
+    }
+
+    #[cfg(unix)]
+    fn warm_source_upload_test_budget() -> rch_common::BuildDiskBudget {
+        rch_common::BuildDiskBudget {
+            max_growth_bytes: 3 << 30,
+            min_free_bytes: 10 << 30,
+            warm_policy: Some(rch_common::BuildDiskWarmPolicy {
+                cold_growth_bytes: 103 << 30,
+                pools: [
+                    Some(rch_common::BuildDiskPool {
+                        identity: [1; 32],
+                        state: [2; 32],
+                        retained_bytes: 80 << 30,
+                    }),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+            }),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_upload_guard_is_bounded_with_real_authority_and_excludes_readers() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        // A wildcard exercises the additional literal-path shell wrapper.
+        let pipeline = flavour_test_pipeline(
+            RsyncFlavor::Rsync {
+                major: 3,
+                minor: 2,
+                patch: 7,
+            },
+            0,
+        )
+        .with_remote_path_override("/data/rch/source [literal] ' space")
+        .with_source_authority("ab12".into())
+        .unwrap()
+        .with_disk_budget(Some(warm_source_upload_test_budget()));
+        let remote = pipeline.remote_path();
+        let escaped = escape(Cow::from(remote.as_str()));
+        let destination = pipeline.rsync_remote_spec(&worker, &remote);
+        let upload_prefix =
+            crate::hook::ssh::source_authority_upload_prefix("ab12", &remote).unwrap();
+        for command in [
+            pipeline.build_sync_command(&worker, &destination, &escaped, &[]),
+            pipeline.build_sync_streaming_command(&worker, &destination, &escaped, &[]),
+            pipeline.build_sync_streaming_command_with_upload_prefix(
+                &worker,
+                &destination,
+                &escaped,
+                &[],
+                Some(&upload_prefix),
+            ),
+        ] {
+            let args = command_args(&command);
+            assert!(args.iter().all(|argument| argument.len() < 120 * 1024));
+            let receiver = &args
+                .windows(2)
+                .find(|pair| pair[0] == "--rsync-path")
+                .unwrap()[1];
+            assert!(receiver.contains("_SOURCE_UPLOAD_DISK_BUDGET:"));
+            assert!(receiver.contains(" standalone rsync"));
+            assert!(!receiver.contains("command exceeds safe argument bound"));
+        }
+
+        for command in [
+            pipeline.build_source_content_rsync_barrier_command(
+                &worker,
+                &[],
+                SourceContentBarrier::Ordinary,
+            ),
+            pipeline.build_retrieve_command(&worker, &remote, &["target/**".into()]),
+            pipeline.build_retrieve_streaming_command(&worker, &remote, &["target/**".into()]),
+        ] {
+            assert!(
+                !command_args(&command)
+                    .iter()
+                    .any(|argument| argument.contains("_SOURCE_UPLOAD_DISK_BUDGET:"))
+            );
+        }
+        let cold = pipeline
+            .clone()
+            .with_disk_budget(Some(rch_common::BuildDiskBudget {
+                warm_policy: None,
+                ..warm_source_upload_test_budget()
+            }));
+        assert!(
+            !cold
+                .source_upload_rsync_path(&escaped, None)
+                .contains("_SOURCE_UPLOAD_DISK_BUDGET:")
+        );
+
+        // Future script growth or unusually large authority data fails before
+        // local exec, rather than crossing the operating-system argv limit.
+        let mut oversized = pipeline;
+        oversized.source_authority_prefix =
+            Some(format!("env RCH_TEST_OVERSIZED={}", "x".repeat(120 * 1024)));
+        let refused = oversized.source_upload_rsync_path(&escaped, None);
+        assert!(refused.len() < 1024);
+        assert!(refused.contains("command exceeds safe argument bound"));
+        assert!(!refused.contains("mkdir"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_upload_guard_preserves_binary_stream_argv_and_source_fencing() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let retained = tempfile::tempdir().unwrap().keep();
+        let _host = LiveCheckoutHostMarker::declared_in(&retained);
+        let bin = retained.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // This is a command-construction test, not a process-ownership proof.
+        // Capture the native supervisor argv and plan, then relay the
+        // command so a real shell can check rsync's binary protocol stream.
+        let capture = bin.join("rch-wkr");
+        std::fs::write(
+            &capture,
+            "#!/bin/sh\nset -eu\n\
+            [ \"$RCH_ACTIVITY_TEST\" = \"$RCH_TEST_EXPECTED_ACTIVITY\" ]\n\
+            if [ \"$1\" = disk-supervise ] && [ \"$2\" = probe ]; then\n\
+                printf 'rch-wkr disk-supervise v1\\n'; exit 0\n\
+            fi\n\
+            printf '%s\\0' \"$@\" > \"$RCH_TEST_UPLOAD_ARGV\"\n\
+            shift 7\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let receiver = bin.join("rsync");
+        std::fs::write(
+            &receiver,
+            "#!/bin/sh\nset -eu\nprintf '%s\\0' \"$@\" > \"$RCH_TEST_SERVER_ARGV\"\nexec cat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&receiver, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let payload = b"\0rsync-binary-input\xff\n' $literal\0";
+        let worker = flavour_test_worker();
+        for mode in 0..3 {
+            let remote = retained.join(format!("source-{mode} [literal] ' space"));
+            let remote = remote.to_str().unwrap();
+            let mut pipeline = flavour_test_pipeline(
+                RsyncFlavor::Rsync {
+                    major: 3,
+                    minor: 2,
+                    patch: 7,
+                },
+                0,
+            )
+            .with_remote_path_override(remote)
+            .with_disk_budget(Some(warm_source_upload_test_budget()));
+            pipeline.source_authority_prefix = Some("env RCH_ACTIVITY_TEST=owned".into());
+            let escaped = escape(Cow::from(remote));
+            let destination = pipeline.rsync_remote_spec(&worker, remote);
+            let command = match mode {
+                0 => pipeline.build_sync_command(&worker, &destination, &escaped, &[]),
+                1 => pipeline.build_sync_streaming_command(&worker, &destination, &escaped, &[]),
+                _ => pipeline.build_sync_streaming_command_with_upload_prefix(
+                    &worker,
+                    &destination,
+                    &escaped,
+                    &[],
+                    Some("env RCH_ACTIVITY_TEST=shared"),
+                ),
+            };
+            let args = command_args(&command);
+            let receiver = &args
+                .windows(2)
+                .find(|pair| pair[0] == "--rsync-path")
+                .unwrap()[1];
+            let server_args = [
+                "--server",
+                "-logDtpre.iLsfxCIvu",
+                "literal '$value; flag",
+                ".",
+                ".",
+            ];
+            let program = format!(
+                "{receiver} {}",
+                server_args
+                    .iter()
+                    .map(|argument| escape(Cow::from(*argument)).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            assert!(program.len() < 120 * 1024);
+            let captured = retained.join(format!("monitor-argv-{mode}"));
+            let forwarded = retained.join(format!("server-argv-{mode}"));
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", &program])
+                .env("PATH", &path)
+                .env("RCH_WKR_BIN", &capture)
+                .env(
+                    "RCH_TEST_EXPECTED_ACTIVITY",
+                    if mode == 2 { "shared" } else { "owned" },
+                )
+                .env("RCH_TEST_UPLOAD_ARGV", &captured)
+                .env("RCH_TEST_SERVER_ARGV", &forwarded)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(payload).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, payload);
+            assert!(output.stderr.is_empty(), "{output:?}");
+            let captured = std::fs::read(captured).unwrap();
+            let captured = captured
+                .strip_suffix(&[0])
+                .unwrap()
+                .split(|byte| *byte == 0)
+                .collect::<Vec<_>>();
+            assert_eq!(captured[0], b"disk-supervise");
+            assert_eq!(captured[1], (3_u64 << 30).to_string().as_bytes());
+            assert_eq!(captured[2], (10_u64 << 30).to_string().as_bytes());
+            assert_eq!(
+                captured[3],
+                format!("{}_SOURCE_UPLOAD_DISK_BUDGET:", pipeline.deadline_marker).as_bytes()
+            );
+            assert_eq!(captured[4], remote.as_bytes());
+            let plan: serde_json::Value = serde_json::from_slice(captured[5]).unwrap();
+            assert_eq!(
+                plan,
+                serde_json::json!({"probe": [remote], "output": [remote], "receipt": null, "warm_policy": null, "require_incremental_tracking": true})
+            );
+            assert_eq!(captured[6], b"standalone");
+            assert_eq!(captured[7], b"rsync");
+            let mut expected = server_args.to_vec();
+            *expected.last_mut().unwrap() = remote;
+            let expected = expected
+                .iter()
+                .flat_map(|argument| argument.bytes().chain(std::iter::once(0)))
+                .collect::<Vec<_>>();
+            assert_eq!(std::fs::read(forwarded).unwrap(), expected);
+        }
+
+        let denied = retained.join("denied-source");
+        let mut pipeline = flavour_test_pipeline(RsyncFlavor::Unknown, 0)
+            .with_remote_path_override(denied.to_str().unwrap())
+            .with_disk_budget(Some(warm_source_upload_test_budget()));
+        pipeline.source_authority_prefix = Some("false".into());
+        let program = pipeline.source_upload_rsync_path(&escape(denied.to_string_lossy()), None);
+        let output = std::process::Command::new("sh")
+            .args(["-c", &program])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            !denied.exists(),
+            "source authority must precede setup and receiver"
         );
     }
 
@@ -14426,6 +19810,49 @@ Number of files transferred: 42
                 "{path}"
             );
             assert!(path.ends_with(" rch-source-rsync"), "{path}");
+        }
+    }
+
+    /// Uploads keep hard links (no full copy per link on the worker);
+    /// the per-path content barrier and retrieval do not change.
+    #[cfg(unix)]
+    #[test]
+    fn source_uploads_preserve_hard_links_but_barrier_and_retrieval_do_not() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap();
+        let pipeline = TransferPipeline::new(
+            directory.path().to_owned(),
+            "links".into(),
+            "abcdef".into(),
+            TransferConfig::default(),
+        );
+        let worker = estimate_test_worker();
+        let has_flag = |command: &Command| {
+            command
+                .as_std()
+                .get_args()
+                .any(|arg| arg == "--hard-links" || arg == "-H")
+        };
+        for upload in [
+            pipeline.build_sync_command(&worker, "user@worker:/src", "/src", &[]),
+            pipeline.build_sync_streaming_command(&worker, "user@worker:/src", "/src", &[]),
+            pipeline.build_estimate_command(&worker),
+        ] {
+            assert!(has_flag(&upload), "{:?}", upload.as_std());
+        }
+        for other in [
+            pipeline.build_retrieve_command(&worker, "/src", &[]),
+            pipeline.build_retrieve_streaming_command(&worker, "/src", &[]),
+            pipeline.build_result_dir_retrieve_command(&worker, "/src", Path::new("results")),
+            flavour_test_pipeline(RsyncFlavor::Unknown, 0)
+                .with_owned_source_materialization()
+                .build_source_content_rsync_barrier_command(
+                    &flavour_test_worker(),
+                    &[],
+                    SourceContentBarrier::Ordinary,
+                ),
+        ] {
+            assert!(!has_flag(&other), "{:?}", other.as_std());
         }
     }
 
@@ -14633,6 +20060,317 @@ Number of files transferred: 42
     }
 
     #[cfg(unix)]
+    fn clean_overlay_reappeared_upload_fixture() -> (PathBuf, Vec<PathBuf>, Vec<String>) {
+        let root = tempfile::tempdir().unwrap().keep();
+        for (path, bytes) in [
+            ("src/deleted-dir/nested.rs", "reappeared directory\n"),
+            ("src/removed*.rs", "reappeared literal glob\n"),
+            ("src/removedX.rs", "retained near match\n"),
+            ("src/keep.rs", "retained source\n"),
+            ("other/unselected.rs", "unselected source\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let deletions = vec![
+            PathBuf::from("src/deleted-dir"),
+            PathBuf::from("src/removed*.rs"),
+        ];
+        let includes = clean_overlay_include_patterns(&root, &[PathBuf::from("src")]).unwrap();
+        (root, deletions, includes)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_overlay_deletion_filters_precede_live_directory_uploads() {
+        let _guard = test_guard!();
+        let (root, deletions, includes) = clean_overlay_reappeared_upload_fixture();
+        // These names model reappearance after admission. Even a transient
+        // name must never enter the upload, independently of the final local
+        // absence check or the receipt-only complete namespace barrier.
+        let excludes = clean_overlay_deletion_exclude_patterns(&deletions).unwrap();
+        let admitted = tempfile::tempdir().unwrap().keep();
+        let control = tempfile::tempdir().unwrap().keep();
+        for (destination, filters) in [(&admitted, excludes.as_slice()), (&control, &[][..])] {
+            let mut command = Command::new("rsync");
+            command.arg("-a").arg("--no-owner").arg("--no-group");
+            append_clean_overlay_sync_filters(&mut command, &includes, filters);
+            let output = command
+                .arg(format!("{}/", root.display()))
+                .arg(format!("{}/", destination.display()))
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+        }
+        assert!(!admitted.join("src/deleted-dir").exists());
+        assert!(!admitted.join("src/removed*.rs").exists());
+        assert_eq!(
+            std::fs::read(admitted.join("src/removedX.rs")).unwrap(),
+            b"retained near match\n"
+        );
+        assert_eq!(
+            std::fs::read(admitted.join("src/keep.rs")).unwrap(),
+            b"retained source\n"
+        );
+        assert!(!admitted.join("other").exists());
+        assert!(control.join("src/deleted-dir/nested.rs").is_file());
+        assert!(control.join("src/removed*.rs").is_file());
+        assert!(
+            root.join("src/removed*.rs").is_file(),
+            "sender input was mutated"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_overlay_deletion_filters_cover_posix_and_windows_selection() {
+        let _guard = test_guard!();
+        let (root, deletions, includes) = clean_overlay_reappeared_upload_fixture();
+        let pipeline = TransferPipeline::new(
+            root.clone(),
+            "deletion-selection".into(),
+            "fixture".into(),
+            TransferConfig::default(),
+        )
+        .with_sync_include_patterns(includes)
+        .with_clean_overlay_deletions(&deletions)
+        .unwrap()
+        .with_sync_delete(false)
+        .with_sync_checksum(true);
+        let expected = vec![
+            PathBuf::from("src/keep.rs"),
+            PathBuf::from("src/removedX.rs"),
+        ];
+        assert_eq!(
+            pipeline
+                .enumerate_source_content_selection()
+                .await
+                .unwrap()
+                .0,
+            expected
+        );
+        assert_eq!(
+            pipeline.source_content_priority_excludes(),
+            clean_overlay_deletion_exclude_patterns(&deletions).unwrap()
+        );
+        // Complete namespaces must still expose surplus deleted names. They
+        // deliberately bypass these sender-side overlay exclusions.
+        let complete = pipeline
+            .enumerate_clean_overlay_source_namespace()
+            .await
+            .unwrap()
+            .0;
+        assert!(complete.contains(&PathBuf::from("src/removed*.rs")));
+        assert!(complete.contains(&PathBuf::from("src/deleted-dir/nested.rs")));
+        let (archive, count) = pipeline
+            .with_worker_platform(WorkerPlatform::Windows)
+            .selected_source_archive()
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        let mut reader = tar::Archive::new(archive.reopen().unwrap());
+        let mut selected: Vec<_> = reader
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().into_owned())
+            .collect();
+        selected.sort();
+        assert_eq!(selected, expected);
+    }
+
+    #[cfg(unix)]
+    async fn clean_overlay_deletion_archive_fixture() -> (PathBuf, String) {
+        let root = tempfile::tempdir().unwrap().keep();
+        for (path, bytes) in [
+            ("keep.txt", "immutable keep\n"),
+            ("src/keep.rs", "pub fn retained() {}\n"),
+            ("src/gone.rs", "removed file\n"),
+            ("src/old/deep.rs", "removed directory\n"),
+            ("src/only/gone.rs", "individually removed\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        std::os::unix::fs::symlink("keep.txt", root.join("source-link")).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["add", "--all"],
+            vec![
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "deletion base",
+            ],
+        ] {
+            let mut command = Command::new("git");
+            configure_clean_git_command(&mut command);
+            let output = command
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        let mut command = Command::new("git");
+        configure_clean_git_command(&mut command);
+        let output = command
+            .current_dir(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let head = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        (root, head)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_overlay_selected_archive_filters_deletions_without_mutating_sources() {
+        let _guard = test_guard!();
+        let (root, head) = clean_overlay_deletion_archive_fixture().await;
+        std::fs::rename(root.join("src/gone.rs"), root.join("saved-gone.rs")).unwrap();
+        std::fs::rename(root.join("src/old"), root.join("saved-old")).unwrap();
+        std::fs::write(root.join("keep.txt"), "unselected ambient dirt\n").unwrap();
+        let deletions = vec![PathBuf::from("src/gone.rs"), PathBuf::from("src/old")];
+        let archive = TransferPipeline::create_selected_git_archive(&root, &head, &[], &deletions)
+            .await
+            .unwrap();
+        let destination = tempfile::tempdir().unwrap().keep();
+        tar::Archive::new(archive.reopen().unwrap())
+            .unpack(&destination)
+            .unwrap();
+        assert!(!destination.join("src/gone.rs").exists());
+        assert!(
+            !destination.join("src/old").exists(),
+            "removed directory header survived"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("keep.txt")).unwrap(),
+            b"immutable keep\n"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("src/keep.rs")).unwrap(),
+            b"pub fn retained() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_link(destination.join("source-link")).unwrap(),
+            Path::new("keep.txt")
+        );
+        assert!(!destination.join("saved-gone.rs").exists());
+        assert!(!destination.join("saved-old").exists());
+        assert_eq!(
+            std::fs::read(root.join("saved-old/deep.rs")).unwrap(),
+            b"removed directory\n"
+        );
+        assert_eq!(
+            std::fs::read(root.join("keep.txt")).unwrap(),
+            b"unselected ambient dirt\n"
+        );
+
+        // The same commit with a different deletion set must not address the
+        // archive-cache object from the first selection. An individual leaf
+        // deletion retains its unselected parent directory.
+        let leaf = TransferPipeline::create_selected_git_archive(
+            &root,
+            &head,
+            &[],
+            &[PathBuf::from("src/only/gone.rs")],
+        )
+        .await
+        .unwrap();
+        let leaf_destination = tempfile::tempdir().unwrap().keep();
+        tar::Archive::new(leaf.reopen().unwrap())
+            .unpack(&leaf_destination)
+            .unwrap();
+        assert!(leaf_destination.join("src/only").is_dir());
+        assert!(!leaf_destination.join("src/only/gone.rs").exists());
+        assert!(leaf_destination.join("src/old/deep.rs").is_file());
+        let first_digest = TransferPipeline::git_archive_sha256(archive.path())
+            .await
+            .unwrap();
+        assert_ne!(
+            first_digest,
+            TransferPipeline::git_archive_sha256(leaf.path())
+                .await
+                .unwrap()
+        );
+        let repeated = TransferPipeline::create_selected_git_archive(&root, &head, &[], &deletions)
+            .await
+            .unwrap();
+        assert_eq!(
+            first_digest,
+            TransferPipeline::git_archive_sha256(repeated.path())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_overlay_selected_archive_rejects_invalid_or_unbacked_deletions() {
+        let _guard = test_guard!();
+        let (root, head) = clean_overlay_deletion_archive_fixture().await;
+        for paths in [
+            vec![""],
+            vec!["../keep.txt"],
+            vec!["/keep.txt"],
+            vec![".git/config"],
+            vec!["src/back\\slash"],
+            vec!["src/non\u{e9}ascii"],
+            vec!["src/line\nbreak"],
+            vec!["src/old", "src/gone.rs"],
+            vec!["src/old", "src/old"],
+            vec!["src/old", "src/old/deep.rs"],
+            vec!["missing.rs"],
+            vec!["source-link"],
+        ] {
+            let deletions: Vec<_> = paths.into_iter().map(PathBuf::from).collect();
+            assert!(
+                TransferPipeline::create_selected_git_archive(&root, &head, &[], &deletions)
+                    .await
+                    .is_err(),
+                "accepted {deletions:?}"
+            );
+        }
+        assert!(
+            TransferPipeline::create_selected_git_archive(
+                &root,
+                &head,
+                &[(PathBuf::from("src/old"), head.clone())],
+                &[PathBuf::from("src/old")],
+            )
+            .await
+            .is_err()
+        );
+        let excessive = vec![PathBuf::from("src/gone.rs"); MAX_CLEAN_OVERLAY_DELETIONS + 1];
+        assert!(
+            TransferPipeline::create_selected_git_archive(&root, &head, &[], &excessive)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(root.join("src/gone.rs")).unwrap(),
+            b"removed file\n"
+        );
+        assert_eq!(
+            std::fs::read_link(root.join("source-link")).unwrap(),
+            Path::new("keep.txt")
+        );
+    }
+
+    #[cfg(unix)]
     async fn archive_upload_disk_git_fixture(root: &Path) -> String {
         std::fs::write(root.join("source.txt"), "committed source\n").unwrap();
         for args in [
@@ -14690,7 +20428,7 @@ Number of files transferred: 42
         );
         let worker = estimate_test_worker();
         let error = pipeline
-            .materialize_git_archive(&worker, directory.path(), &base)
+            .materialize_git_archive(&worker, directory.path(), &base, &[], &[])
             .await
             .unwrap_err()
             .context("materialize the immutable source base");
@@ -14729,7 +20467,7 @@ Number of files transferred: 42
                 ),
             );
             let error = pipeline
-                .materialize_git_archive(&worker, directory.path(), &base)
+                .materialize_git_archive(&worker, directory.path(), &base, &[], &[])
                 .await
                 .unwrap_err();
             assert!(error.downcast_ref::<TransferAttemptsExhausted>().is_some());
@@ -14744,7 +20482,7 @@ Number of files transferred: 42
             ),
         );
         let error = pipeline
-            .materialize_git_archive(&worker, directory.path(), &"0".repeat(40))
+            .materialize_git_archive(&worker, directory.path(), &"0".repeat(40), &[], &[])
             .await
             .unwrap_err();
         assert!(
@@ -14775,7 +20513,7 @@ Number of files transferred: 42
         );
         pipeline.transfer_config.sync_timeout_ms = Some(1_000);
         let error = pipeline
-            .materialize_git_archive(&estimate_test_worker(), directory.path(), &base)
+            .materialize_git_archive(&estimate_test_worker(), directory.path(), &base, &[], &[])
             .await
             .unwrap_err();
         assert!(started.exists(), "controlled child emitted its diagnostic");
@@ -14841,7 +20579,7 @@ Number of files transferred: 42
 
     #[cfg(unix)]
     #[test]
-    fn source_grant_does_not_authorize_transfer_start_or_sibling_pruning() {
+    fn source_grant_sweeps_only_guarded_tmpdir_not_sibling_pools() {
         let directory = tempfile::tempdir().unwrap().keep();
         let pipeline = TransferPipeline::new(
             directory,
@@ -14891,7 +20629,108 @@ Number of files transferred: 42
                 !wrapper.contains("find /worker/sources/current"),
                 "{wrapper}"
             );
+            // Only the guarded TMPDIR sweep: durable caches are excluded, never aged out.
+            assert!(
+                wrapper.contains("__rt=/worker/sources/current/.rch-tmp"),
+                "{wrapper}"
+            );
+            assert!(wrapper.contains(".rch-prune-stamp"), "{wrapper}");
+            assert!(wrapper.contains(".sbh-protect"), "{wrapper}");
+            assert!(wrapper.contains("rch-cargo-cache-*"), "{wrapper}");
+            assert_eq!(wrapper.matches("-mmin +").count(), 1, "{wrapper}");
+            assert!(
+                !wrapper.contains(&format!("-mmin +{WORKER_DURABLE_CACHE_PRUNE_MAX_AGE_MINS}")),
+                "{wrapper}"
+            );
         }
+    }
+
+    /// Runs the guarded TMPDIR sweep against a real directory tree (no rsync,
+    /// no worker): what it removes and what every guard keeps.
+    #[cfg(unix)]
+    #[test]
+    fn guarded_tmpdir_sweep_removes_only_idle_unguarded_entries() {
+        use std::time::{Duration, SystemTime};
+        let old = SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+        let age = |path: &Path| {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        let root = tempfile::tempdir().unwrap();
+        let tmp = root.path().join(".rch-tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let file = |name: &str| {
+            let path = tmp.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            path
+        };
+        let dir = |name: &str, inner: &str| {
+            let path = tmp.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join(inner), b"x").unwrap();
+            path
+        };
+        let idle_file = file("idle-file");
+        let idle_dir = dir("idle-dir", "out.log");
+        let fresh_inside = dir("idle-top-fresh-inside", "still-writing");
+        let protected = dir("idle-protected", ".sbh-protect");
+        let cache = dir("rch-cargo-cache-abc", "registry");
+        let fresh = dir("fresh-dir", "out.log");
+        let busy = dir("idle-busy", "out.log");
+        for path in [&idle_file, &protected, &cache] {
+            age(path);
+        }
+        for path in [&idle_dir, &busy] {
+            age(&path.join("out.log"));
+        }
+        age(&protected.join(".sbh-protect"));
+        age(&cache.join("registry"));
+        for path in [&idle_dir, &fresh_inside, &protected, &cache, &busy] {
+            age(path);
+        }
+        // A live process whose cwd is inside `idle-busy` (seen via /proc).
+        let mut holder = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&busy)
+            .spawn()
+            .unwrap();
+
+        let escaped = escape(Cow::from(root.path().to_str().unwrap())).into_owned();
+        let sweep = || {
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{}true", worker_tmp_guarded_prune_prefix(&escaped)))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        sweep();
+        holder.kill().ok();
+        holder.wait().ok();
+
+        assert!(!idle_file.exists(), "idle file must be swept");
+        assert!(!idle_dir.exists(), "idle dir must be swept");
+        assert!(fresh_inside.exists(), "a write inside within 24h keeps it");
+        assert!(protected.exists(), ".sbh-protect inside keeps it");
+        assert!(cache.exists(), "durable cargo caches are never swept here");
+        assert!(fresh.exists(), "entries younger than 24h are kept");
+        if cfg!(target_os = "linux") {
+            assert!(busy.exists(), "a process cwd inside keeps it");
+        }
+        assert!(tmp.join(".rch-prune-stamp").exists());
+
+        // Throttle: a fresh stamp suppresses the next sweep...
+        let late = file("idle-after-stamp");
+        age(&late);
+        sweep();
+        assert!(late.exists(), "a sweep within the interval must not run");
+        // ...and an expired stamp lets it run again.
+        age(&tmp.join(".rch-prune-stamp"));
+        sweep();
+        assert!(!late.exists(), "an expired stamp re-enables the sweep");
+        assert!(cache.exists() && protected.exists());
     }
 
     #[cfg(unix)]
@@ -14908,6 +20747,7 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         let root = "/worker/sources/current";
         for mode in ["ungranted", "active", "cleanup"] {
@@ -14939,7 +20779,10 @@ Number of files transferred: 42
                     let pipeline = match mode {
                         "active" => pipeline.with_source_authority("ab12".into()).unwrap(),
                         "cleanup" => pipeline
-                            .with_source_authority_cleanup("ab12".into())
+                            .with_source_authority_cleanup(
+                                "ab12".into(),
+                                crate::hook::SourceAuthorityNamespace::Current,
+                            )
                             .unwrap(),
                         _ => pipeline,
                     };
@@ -14975,7 +20818,9 @@ Number of files transferred: 42
                             assert!(wrapper.contains(&format!("ab12 {mode} sh -c ")));
                             assert!(wrapper.contains("source grant is not active"));
                             assert!(wrapper.contains("source grant content changed"));
-                            assert!(!wrapper.contains("-mmin +"));
+                            // The guarded TMPDIR age filter is the only aged sweep.
+                            assert_eq!(wrapper.matches("-mmin +").count(), 1, "{wrapper}");
+                            assert!(wrapper.contains(".rch-prune-stamp"));
                             assert!(!wrapper.contains("find /worker/pools"));
                         }
                     }
@@ -15002,6 +20847,7 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let root = pipeline.remote_path();
@@ -15078,6 +20924,84 @@ Number of files transferred: 42
         assert_eq!(pooled_target_prune_max_age_mins(168), Some(168 * 60));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn transfer_start_keeps_cache_candidates_when_the_guard_is_unavailable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+
+        let root = tempfile::tempdir().unwrap();
+        let physical = root.path().canonicalize().unwrap();
+        let project = physical.join("project with spaces");
+        let stable = physical.join("stable");
+        let own = ".rch-target-w-job-current";
+        let paths = [
+            project.join(".rch-target-night-job-worker-pool-key"),
+            stable.join(".rch-target-w-pool-relocated"),
+            project.join(".rch-tmp/rch-cargo-cache-w"),
+            project.join(".rch-target-w-job-previous"),
+            project.join(own),
+        ];
+        for path in &paths {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("artifact"), b"keep").unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+        let prefix = worker_cache_prune_rsync_path_prefix(
+            &escape(project.to_string_lossy()),
+            168,
+            Some(&escape(stable.to_string_lossy())),
+        );
+        let siblings = sibling_target_prune_command(project.to_str().unwrap(), own, 720);
+        // The historical worker rejects the command. Its stdout must never
+        // enter the following rsync receiver's byte stream.
+        let old_worker = root.path().join("old-worker");
+        std::fs::write(
+            &old_worker,
+            "#!/bin/sh\nprintf 'old CLI help\\n'\nprintf '%s\\n' \"$@\" >> \"$CALLS\"\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&old_worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let calls = root.path().join("calls");
+        for helper in [root.path().join("absent"), old_worker] {
+            let run = |script: &str| {
+                Command::new("sh")
+                    .args(["-c", script])
+                    .env("RCH_WKR_BIN", &helper)
+                    .env("CALLS", &calls)
+                    .output()
+                    .unwrap()
+            };
+            let upload = run(&format!("{prefix}printf receiver"));
+            assert!(upload.status.success(), "{upload:?}");
+            assert_eq!(upload.stdout, b"receiver");
+            let _detached = run(&siblings);
+            for path in &paths {
+                assert_eq!(std::fs::read(path.join("artifact")).unwrap(), b"keep");
+            }
+        }
+        let calls = std::fs::read_to_string(calls).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|s| *s == "collect-idle-caches")
+                .count(),
+            4
+        );
+        assert_eq!(calls.lines().filter(|s| *s == "--per-job").count(), 1);
+        for path in &paths[..4] {
+            assert_eq!(
+                calls.lines().filter(|s| Path::new(s) == path).count(),
+                1,
+                "{calls}"
+            );
+        }
+        assert!(!calls.contains(own));
+    }
+
     #[test]
     fn test_rsync_commands_disable_owner_and_group_preservation() {
         let _guard = test_guard!();
@@ -15097,6 +21021,7 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let sync = pipeline.build_sync_command(
@@ -15128,6 +21053,224 @@ Number of files transferred: 42
     }
 
     #[test]
+    fn inherited_directory_rules_preserve_cargo_profile_outputs() {
+        let artifacts = default_rust_artifact_patterns();
+        for rule in [
+            "deps/",
+            "/target/debug/examples/",
+            "release/deps/",
+            "/target/aarch64-unknown-linux-gnu/debug/deps/",
+            "target/**/x86*/**/deps/",
+            r"/target/debu\g/d\eps/",
+        ] {
+            assert!(
+                retrieval_exclude_can_block_artifacts(rule, &artifacts),
+                "{rule}"
+            );
+        }
+        for rule in ["vendor/deps/", "/deps/", "/target/debug/deps/private/"] {
+            assert!(
+                !retrieval_exclude_can_block_artifacts(rule, &artifacts),
+                "{rule}"
+            );
+        }
+        assert!(!retrieval_exclude_can_block_artifacts(
+            "deps/",
+            &["build/**".to_owned()],
+        ));
+    }
+
+    #[test]
+    fn retrieval_directory_rules_protect_outputs_and_prune_nested_worker_caches() {
+        let broad = vec!["target/debug/**".to_owned()];
+        for ancestor in ["target/", "debug/", "/target/debug/"] {
+            assert!(retrieval_exclude_can_block_artifacts(ancestor, &broad));
+        }
+        assert!(retrieval_exclude_can_block_artifacts("*.rlib", &broad));
+        let cache = "target/debug/.kache-build-script-shims/";
+        assert!(!retrieval_exclude_can_block_artifacts(cache, &broad));
+        assert!(retrieval_exclude_can_block_artifacts(
+            cache,
+            &["target/debug/.kache-build-script-shims/required".to_owned()],
+        ));
+        let mut with_required = broad;
+        with_required.push("+ target/debug/.kache-build-script-shims/required".to_owned());
+        assert!(!retrieval_exclude_can_block_artifacts(
+            cache,
+            &with_required
+        ));
+    }
+
+    #[test]
+    fn retrieval_policy_rebases_scoped_rules_without_broadening_external_targets() {
+        let project = Path::new("/project");
+        let target = Path::new("/project/target");
+        assert_eq!(
+            rebase_retrieval_exclude("/target/debug/cache/", project, target),
+            ["/debug/cache/"]
+        );
+        assert_eq!(
+            rebase_retrieval_exclude("target/debug/cache/", project, target),
+            ["target/debug/cache/", "/debug/cache/"]
+        );
+        assert_eq!(
+            rebase_retrieval_exclude(
+                "/target[[]3[]]/debug/cache/",
+                project,
+                Path::new("/project/target[3]"),
+            ),
+            ["/debug/cache/"]
+        );
+        let external = Path::new("/external-target");
+        assert!(rebase_retrieval_exclude("/target/debug/cache/", project, external).is_empty());
+        assert_eq!(
+            rebase_retrieval_exclude(".worker-cache/", project, external),
+            [".worker-cache/"]
+        );
+        assert!(
+            rebase_retrieval_exclude("/target/", project, target).is_empty(),
+            "an upload exclusion of the entire target cannot hide every output"
+        );
+    }
+
+    #[test]
+    fn separate_target_retrieval_inherits_project_config_and_ignore_policy() {
+        let _guard = test_guard!();
+        let project = tempfile::tempdir().unwrap();
+        let target = project.path().join("target");
+        let stage = tempfile::tempdir().unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(
+            project.path().join(".rchignore"),
+            "/target/debug/.kache-build-script-shims/\nshared-cache/\ntarget/\n*.rlib\n",
+        )
+        .unwrap();
+        std::fs::write(target.join(".rchignore"), "target-local-cache/\n").unwrap();
+        std::fs::write(stage.path().join(".rchignore"), "/debug/stage-only/\n").unwrap();
+        let config = TransferConfig {
+            exclude_patterns: vec!["/target/debug/config-cache/".into(), "target/".into()],
+            ..Default::default()
+        };
+        let live = TransferPipeline::new(
+            target.clone(),
+            "target".into(),
+            "identity".into(),
+            config.clone(),
+        )
+        .with_retrieval_filter_root(project.path().to_owned())
+        .with_local_root(stage.path().to_owned());
+        // Detached recovery starts with the recipe's original caller root and
+        // then rebinds the phase reference and its private staging destination.
+        let recovered = TransferPipeline::new(
+            project.path().to_owned(),
+            "recovery".into(),
+            "identity".into(),
+            config,
+        )
+        .with_retrieval_reference_root(target)
+        .with_local_root(stage.path().to_owned());
+        let patterns = vec![
+            "debug/**".to_owned(),
+            "+ debug/.kache-build-script-shims/required".to_owned(),
+        ];
+        let inventory = b"4 ./debug/app\0\
+            4 ./debug/.kache-build-script-shims/private\0\
+            4 ./debug/.kache-build-script-shims/required\0\
+            4 ./debug/config-cache/private\0\
+            4 ./debug/shared-cache/private\0\
+            4 ./debug/target-local-cache/private\0\
+            4 ./debug/stage-only/keep\0";
+        let worker = worker_with_os(Some("linux"));
+        for pipeline in [live, recovered] {
+            let filters = pipeline.artifact_retrieval_filters(&patterns).unwrap();
+            let selected = windows_artifact_selection(inventory, &filters).unwrap();
+            assert_eq!(
+                selected.into_keys().collect::<Vec<_>>(),
+                [
+                    "debug/.kache-build-script-shims/required",
+                    "debug/app",
+                    "debug/stage-only/keep",
+                ]
+            );
+            for command in [
+                pipeline.build_retrieve_command(&worker, "/remote-target", &patterns),
+                pipeline.build_retrieve_streaming_command(&worker, "/remote-target", &patterns),
+            ] {
+                let args = command_args(&command);
+                let cache =
+                    arg_pair_position(&args, "--exclude", "/debug/.kache-build-script-shims/")
+                        .unwrap();
+                let required = arg_pair_position(
+                    &args,
+                    "--include",
+                    "/debug/.kache-build-script-shims/required",
+                )
+                .unwrap();
+                let traversal = arg_pair_position(&args, "--include", "*/").unwrap();
+                let descendants =
+                    arg_pair_position(&args, "--exclude", "/debug/.kache-build-script-shims/**")
+                        .unwrap();
+                assert!(required < cache && cache < descendants && descendants < traversal);
+                assert!(arg_pair_position(&args, "--exclude", "/debug/config-cache/").is_some());
+                assert!(arg_pair_position(&args, "--exclude", "*.rlib").is_none());
+                assert!(arg_pair_position(&args, "--exclude", "/debug/stage-only/").is_none());
+
+                #[cfg(unix)]
+                {
+                    let remote = tempfile::tempdir().unwrap();
+                    let delivered = tempfile::tempdir().unwrap();
+                    let kept = [
+                        "debug/app",
+                        "debug/.kache-build-script-shims/required",
+                        "debug/stage-only/keep",
+                    ];
+                    let pruned = [
+                        "debug/.kache-build-script-shims/private",
+                        "debug/config-cache/private",
+                        "debug/shared-cache/private",
+                        "debug/target-local-cache/private",
+                    ];
+                    for path in kept.iter().chain(pruned.iter()) {
+                        let file = remote.path().join(path);
+                        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                        std::fs::write(&file, path.as_bytes()).unwrap();
+                    }
+                    // Exercise the actual rsync selection for both builders.
+                    // Only SSH and source/destination addresses are replaced
+                    // with local directories; every filter stays unchanged.
+                    let mut local = std::process::Command::new(command.as_std().get_program());
+                    let mut index = 0;
+                    while index < args.len() - 2 {
+                        if matches!(args[index].as_str(), "-e" | "--rsync-path") {
+                            index += 2;
+                        } else {
+                            local.arg(&args[index]);
+                            index += 1;
+                        }
+                    }
+                    let output = local
+                        .arg(format!("{}/", remote.path().display()))
+                        .arg(format!("{}/", delivered.path().display()))
+                        .output()
+                        .expect("real rsync must execute");
+                    assert!(output.status.success(), "{output:?}");
+                    for path in kept {
+                        assert_eq!(
+                            std::fs::read(delivered.path().join(path)).unwrap(),
+                            path.as_bytes(),
+                            "{path}"
+                        );
+                    }
+                    for path in pruned {
+                        assert!(!delivered.path().join(path).exists(), "{path}");
+                        assert!(remote.path().join(path).is_file(), "{path}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_build_retrieve_command_applies_rchignore_excludes_before_directory_include() {
         let _guard = test_guard!();
         let temp_dir = tempfile::tempdir().expect("create temp dir");
@@ -15153,6 +21296,7 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_retrieve_command(
@@ -15228,6 +21372,7 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_retrieve_streaming_command(
@@ -15305,7 +21450,9 @@ Number of files transferred: 42
             let args = command_args(&pipeline.build_source_content_rsync_barrier_command(
                 &worker,
                 &[],
-                Some(managed_times),
+                SourceContentBarrier::Owned {
+                    managed_timestamps: managed_times,
+                },
             ));
             for required in ["-azn", "--checksum", "--itemize-changes", "--delete"] {
                 assert!(args.iter().any(|arg| arg == required), "{args:?}");
@@ -15325,6 +21472,525 @@ Number of files transferred: 42
     }
 
     #[test]
+    fn manifest_namespace_barrier_changes_only_redundant_byte_comparison() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        let pipeline = flavour_test_pipeline(RsyncFlavor::Unknown, 0)
+            .with_source_authority("ab12".into())
+            .unwrap()
+            .with_sync_include_patterns(vec!["/src/***".into()])
+            .with_sync_checksum(true);
+        for (policy, managed_timestamps) in [
+            // This checksum upload stamps rewritten files itself (bd-4ct7g).
+            (SourceContentBarrier::Ordinary, true),
+            (
+                SourceContentBarrier::Owned {
+                    managed_timestamps: false,
+                },
+                false,
+            ),
+            (
+                SourceContentBarrier::Owned {
+                    managed_timestamps: true,
+                },
+                true,
+            ),
+            (SourceContentBarrier::CleanOverlay, true),
+            (SourceContentBarrier::CleanOverlayNamespace, true),
+        ] {
+            let standalone = command_args(&pipeline.build_source_content_rsync_barrier_command(
+                &worker,
+                &["/excluded/***".into()],
+                policy,
+            ));
+            let manifest = command_args(
+                &pipeline.build_source_content_rsync_barrier_with_byte_check(
+                    &worker,
+                    &["/excluded/***".into()],
+                    policy,
+                    SourceContentByteCheck::MetadataOnly,
+                ),
+            );
+            assert!(standalone.iter().any(|arg| arg == "--checksum"));
+            assert!(!standalone.iter().any(|arg| arg == "--size-only"));
+            assert!(!manifest.iter().any(|arg| arg == "--checksum"));
+            assert_eq!(
+                manifest.iter().any(|arg| arg == "--size-only"),
+                managed_timestamps
+            );
+            // Byte comparison is the only policy change. This preserves the
+            // dry-run, timeout, grant, stderr, deletion, filtering, permissions,
+            // timestamps and exact local/remote path arguments byte-for-byte.
+            assert_eq!(
+                standalone
+                    .iter()
+                    .filter(|arg| arg.as_str() != "--checksum")
+                    .collect::<Vec<_>>(),
+                manifest
+                    .iter()
+                    .filter(|arg| arg.as_str() != "--size-only")
+                    .collect::<Vec<_>>()
+            );
+        }
+        let remote = pipeline.remote_path();
+        let destination = pipeline.rsync_remote_spec(&worker, &remote);
+        for command in [
+            pipeline.build_sync_command(&worker, &destination, &remote, &[]),
+            pipeline.build_sync_streaming_command(&worker, &destination, &remote, &[]),
+        ] {
+            assert!(command_args(&command).iter().any(|arg| arg == "--checksum"));
+        }
+    }
+
+    /// bd-4ct7g: a checksum upload lets the worker stamp the files whose bytes
+    /// it rewrites, and every dry-run that predicts or proves that upload
+    /// compares the same way. Size-and-mtime uploads and owned
+    /// materializations (whose freshness ledger owns timestamps) keep `-t`.
+    #[test]
+    fn checksum_uploads_restamp_changed_files_and_matching_dry_runs_ignore_mtimes() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        let base = flavour_test_pipeline(RsyncFlavor::Unknown, 0);
+        let remote = base.remote_path();
+        let destination = base.rsync_remote_spec(&worker, &remote);
+        let escaped = escape(Cow::from(remote.as_str()));
+        for (pipeline, checksum, restamps) in [
+            (base.clone().with_sync_checksum(true), true, true),
+            (base.clone().with_sync_checksum(false), false, false),
+            (
+                base.clone().with_owned_source_materialization(),
+                true,
+                false,
+            ),
+        ] {
+            for command in [
+                pipeline.build_sync_command(&worker, &destination, &escaped, &[]),
+                pipeline.build_sync_streaming_command(&worker, &destination, &escaped, &[]),
+                pipeline.build_estimate_command(&worker),
+            ] {
+                let args = command_args(&command);
+                let archive = args.iter().position(|arg| arg == "-az").unwrap();
+                // `-a` implies `-t`; only a later --no-times turns it off.
+                match args.iter().position(|arg| arg == "--no-times") {
+                    Some(position) => assert!(restamps && position > archive, "{args:?}"),
+                    None => assert!(!restamps, "{args:?}"),
+                }
+                assert_eq!(
+                    args.iter().any(|arg| arg == "--checksum"),
+                    checksum,
+                    "{args:?}"
+                );
+            }
+            let barrier = command_args(&pipeline.build_source_content_rsync_barrier_command(
+                &worker,
+                &[],
+                SourceContentBarrier::Ordinary,
+            ));
+            assert_eq!(barrier.iter().any(|arg| arg == "--no-times"), restamps);
+            let manifest = command_args(
+                &pipeline.build_source_content_rsync_barrier_with_byte_check(
+                    &worker,
+                    &[],
+                    SourceContentBarrier::Ordinary,
+                    SourceContentByteCheck::MetadataOnly,
+                ),
+            );
+            assert_eq!(manifest.iter().any(|arg| arg == "--no-times"), restamps);
+            assert_eq!(manifest.iter().any(|arg| arg == "--size-only"), restamps);
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_namespace_barrier_requires_source_grant_and_overlay_policy() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        let ungranted = flavour_test_pipeline(RsyncFlavor::Unknown, 0);
+        let error = ungranted
+            .verify_source_content_manifest_namespace(&worker, SourceContentBarrier::Ordinary)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("requires the Unix source grant"));
+        let invalid_overlay = ungranted.with_source_authority("ab12".into()).unwrap();
+        let error = invalid_overlay
+            .verify_source_content_manifest_namespace(&worker, SourceContentBarrier::CleanOverlay)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a granted checksum overlay pipeline")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_upload_keeps_exact_sync_policy_and_exclusive_verifiers() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        let pipeline = flavour_test_pipeline(RsyncFlavor::Unknown, 0)
+            .with_source_authority("ab12".into())
+            .unwrap()
+            .with_sync_checksum(true)
+            .with_sync_include_patterns(vec!["/Cargo.toml".into(), "/src/***".into()]);
+        let remote = pipeline.remote_path();
+        let destination = pipeline.rsync_remote_spec(&worker, &remote);
+        let escaped = escape(Cow::from(remote.as_str()));
+        let sequential = command_args(&pipeline.build_sync_streaming_command(
+            &worker,
+            &destination,
+            &escaped,
+            &["/private/***".into()],
+        ));
+        let prefix = crate::hook::ssh::source_authority_upload_prefix("ab12", &remote).unwrap();
+        let concurrent = command_args(&pipeline.build_sync_streaming_command_with_upload_prefix(
+            &worker,
+            &destination,
+            &escaped,
+            &["/private/***".into()],
+            Some(&prefix),
+        ));
+        let receiver = sequential
+            .iter()
+            .position(|arg| arg == "--rsync-path")
+            .unwrap()
+            + 1;
+        for (index, (before, after)) in sequential.iter().zip(&concurrent).enumerate() {
+            if index != receiver {
+                assert_eq!(before, after, "only the receiver fence may change");
+            }
+        }
+        assert_eq!(sequential.len(), concurrent.len());
+        assert!(concurrent.iter().any(|arg| arg == "--checksum"));
+        assert!(concurrent.iter().any(|arg| arg == "--delete"));
+        assert!(concurrent[receiver].starts_with(&prefix));
+        assert!(concurrent[receiver].contains("RCH_SYNC_LIVE_CHECKOUT_REFUSED"));
+        assert!(!concurrent[receiver].contains(".rch-target-*-pool-*"));
+        assert!(!concurrent[receiver].contains("-name 'rch-cargo-cache-*' -mmin"));
+
+        // Constructing an upload never changes the pipeline's later source
+        // authority, including the proof that immediately precedes Cargo.
+        let active = pipeline.source_authority_prefix.as_ref().unwrap();
+        let barrier = command_args(&pipeline.build_source_content_rsync_barrier_command(
+            &worker,
+            &[],
+            SourceContentBarrier::Ordinary,
+        ));
+        let barrier_receiver = &barrier
+            .windows(2)
+            .find(|args| args[0] == "--rsync-path")
+            .unwrap()[1];
+        assert!(barrier_receiver.starts_with(active));
+        assert!(!barrier_receiver.starts_with(&prefix));
+        assert!(
+            pipeline
+                .source_activity_command("compiler")
+                .starts_with(active)
+        );
+        assert!(
+            pipeline
+                .source_rsync_path_at("rsync".into(), &remote)
+                .starts_with(active)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_upload_requires_matching_active_exact_source_grant() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        let ungranted = flavour_test_pipeline(RsyncFlavor::Unknown, 0).with_sync_checksum(true);
+        let active = ungranted
+            .clone()
+            .with_source_authority("ab12".into())
+            .unwrap();
+        let mut archive = active.clone();
+        archive.clean_overlay_archive_cache = Some(GitArchiveCache {
+            slot: "archive-test".into(),
+            min_free_bytes: 0,
+        });
+        for (pipeline, identity) in [
+            (ungranted, "ab12"),
+            (active.clone(), "cd34"),
+            (active.clone().with_sync_checksum(false), "ab12"),
+            (
+                active.clone().with_worker_platform(WorkerPlatform::Windows),
+                "ab12",
+            ),
+            (
+                active
+                    .with_source_authority_cleanup(
+                        "ab12".into(),
+                        crate::hook::SourceAuthorityNamespace::Current,
+                    )
+                    .unwrap(),
+                "ab12",
+            ),
+            (archive, "ab12"),
+        ] {
+            let error = pipeline
+                .sync_to_remote_concurrent(&worker, identity, |_| {
+                    panic!("invalid upload must fail before starting transport")
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires an exact ordinary POSIX upload")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_overlay_source_barrier_checks_selected_bytes_with_managed_timestamps() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let remote = directory.path().join("worker");
+        for root in [&source, &remote] {
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/selected.rs"), b"selected\n").unwrap();
+        }
+        std::fs::write(source.join("src/base.rs"), b"unselected local edit\n").unwrap();
+        std::fs::write(remote.join("src/base.rs"), b"committed baseline\n").unwrap();
+        std::fs::write(remote.join("base-only.rs"), b"committed source\n").unwrap();
+        let selected = PathBuf::from("src/selected.rs");
+        let remote_selected = remote.join(&selected);
+        std::fs::File::options()
+            .write(true)
+            .open(&remote_selected)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1234))
+            .unwrap();
+        let pipeline = TransferPipeline::new(
+            source.clone(),
+            "overlay-barrier".into(),
+            "abcdef".into(),
+            TransferConfig::default(),
+        )
+        .with_sync_include_patterns(clean_overlay_include_patterns(&source, &[selected]).unwrap())
+        .with_sync_delete(false)
+        .with_sync_checksum(true)
+        .with_remote_path_override(remote.to_str().unwrap());
+        let worker = flavour_test_worker();
+        // Exercise the production selection/checksum argv with real rsync on
+        // two local directories. Only SSH transport and its receiver launcher
+        // are replaced; this does not claim a remote-worker execution.
+        let verify = || {
+            let command = pipeline.build_source_content_rsync_barrier_command(
+                &worker,
+                &pipeline.get_effective_excludes(),
+                SourceContentBarrier::CleanOverlay,
+            );
+            let args = command_args(&command);
+            assert!(!args.iter().any(|arg| arg.starts_with("--delete")));
+            let receiver = &args
+                .windows(2)
+                .find(|pair| pair[0] == "--rsync-path")
+                .unwrap()[1];
+            assert!(!receiver.contains("mkdir"));
+            let mut local = std::process::Command::new("rsync");
+            local.env("LC_ALL", "C");
+            let mut index = 0;
+            while index + 1 < args.len() {
+                if matches!(args[index].as_str(), "-e" | "--rsync-path") {
+                    index += 2;
+                } else {
+                    local.arg(&args[index]);
+                    index += 1;
+                }
+            }
+            local.arg(format!("{}/", remote.display()));
+            let output = local.output().expect("real rsync must execute");
+            assert!(output.status.success(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            output
+        };
+        source_content_barrier::verify_output(&verify()).unwrap();
+        // A checksum mismatch must refuse even when size and timestamp match.
+        std::fs::write(&remote_selected, b"modified\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&remote_selected)
+            .unwrap()
+            .set_modified(
+                std::fs::metadata(source.join("src/selected.rs"))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(source_content_barrier::verify_output(&verify()).is_err());
+        assert_eq!(std::fs::read(&remote_selected).unwrap(), b"modified\n");
+        assert_eq!(
+            std::fs::read(remote.join("src/base.rs")).unwrap(),
+            b"committed baseline\n"
+        );
+        assert!(remote.join("base-only.rs").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_overlay_namespace_barrier_rejects_surplus_without_changing_worker_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap();
+        let skeleton = directory.path().join("expected");
+        std::fs::create_dir_all(skeleton.join("src")).unwrap();
+        std::fs::create_dir(skeleton.join("selected-empty")).unwrap();
+        for relative in ["", "src", "selected-empty"] {
+            std::fs::set_permissions(
+                skeleton.join(relative),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        for file in ["Cargo.toml", "src/lib.rs", "README_LINK"] {
+            std::fs::write(skeleton.join(file), b"").unwrap();
+        }
+        let worker = flavour_test_worker();
+        for (index, extra) in [
+            None,
+            Some((".cargo/config.toml", "file")),
+            Some(("unselected.rs", "file")),
+            Some(("unselected-empty", "directory")),
+            Some(("unselected-link", "symlink")),
+            Some(("node_modules/unselected.js", "file")),
+            Some(("src/.rch-clean-overlay-base.tar", "file")),
+            Some(("selected-empty", "missing-directory")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let remote = directory.path().join(format!("worker-{index}"));
+            std::fs::create_dir_all(remote.join("src/.rch-tmp")).unwrap();
+            if !matches!(extra, Some((_, "missing-directory"))) {
+                std::fs::create_dir(remote.join("selected-empty")).unwrap();
+                std::fs::set_permissions(
+                    remote.join("selected-empty"),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            for relative in ["", "src"] {
+                std::fs::set_permissions(
+                    remote.join(relative),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            std::fs::write(remote.join("Cargo.toml"), b"selected manifest\n").unwrap();
+            std::fs::write(remote.join("src/lib.rs"), b"selected source\n").unwrap();
+            std::os::unix::fs::symlink("src/lib.rs", remote.join("README_LINK")).unwrap();
+            std::fs::write(remote.join("src/.rch-tmp/runtime"), b"owned runtime\n").unwrap();
+            std::fs::write(
+                remote.join(".rch-clean-overlay-base.tar"),
+                b"transport archive\n",
+            )
+            .unwrap();
+            if let Some((name, kind)) = extra {
+                let path = remote.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                match kind {
+                    "directory" => std::fs::create_dir(&path).unwrap(),
+                    "symlink" => std::os::unix::fs::symlink("src/lib.rs", &path).unwrap(),
+                    "missing-directory" => {}
+                    _ => std::fs::write(&path, b"unselected input\n").unwrap(),
+                }
+            }
+            let pipeline = TransferPipeline::new(
+                skeleton.clone(),
+                "namespace-proof".into(),
+                "abcdef".into(),
+                TransferConfig {
+                    exclude_patterns: vec!["*".into()],
+                    ..TransferConfig::default()
+                },
+            )
+            .with_sync_include_patterns(vec!["/only-overlay.rs".into()])
+            .with_sync_delete(false)
+            .with_sync_checksum(true)
+            .with_remote_path_override(remote.to_str().unwrap());
+            let command = pipeline.build_source_content_rsync_barrier_command(
+                &worker,
+                &pipeline.get_effective_excludes(),
+                SourceContentBarrier::CleanOverlayNamespace,
+            );
+            let args = command_args(&command);
+            for required in [
+                "-azn",
+                "--delete",
+                "--ignore-existing",
+                "--no-times",
+                "--no-perms",
+            ] {
+                assert!(args.iter().any(|arg| arg == required), "{args:?}");
+            }
+            assert!(!args.iter().any(|arg| arg == "--include" || arg == "*"));
+            let receiver = &args
+                .windows(2)
+                .find(|pair| pair[0] == "--rsync-path")
+                .unwrap()[1];
+            assert!(!receiver.contains("mkdir"));
+            assert!(receiver.contains("RCH_SYNC_LIVE_CHECKOUT_REFUSED"));
+            // Run the production namespace argv, replacing only SSH and the
+            // destination transport with private local directories.
+            let mut local = std::process::Command::new("rsync");
+            local.env("LC_ALL", "C");
+            let mut offset = 0;
+            while offset + 1 < args.len() {
+                if matches!(args[offset].as_str(), "-e" | "--rsync-path") {
+                    offset += 2;
+                } else {
+                    local.arg(&args[offset]);
+                    offset += 1;
+                }
+            }
+            let output = local
+                .arg(format!("{}/", remote.display()))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            let verified = source_content_barrier::verify_output(&output);
+            assert_eq!(verified.is_ok(), extra.is_none(), "{output:?}");
+            if let Some((name, kind)) = extra {
+                if kind == "missing-directory" {
+                    assert!(!remote.join(name).exists());
+                    assert!(String::from_utf8_lossy(&output.stdout).contains("cd+++++++++"));
+                } else {
+                    assert!(std::fs::symlink_metadata(remote.join(name)).is_ok());
+                    assert!(String::from_utf8_lossy(&output.stdout).contains("*deleting"));
+                }
+            }
+            assert_eq!(
+                std::fs::read(remote.join("src/lib.rs")).unwrap(),
+                b"selected source\n"
+            );
+            assert!(
+                std::fs::symlink_metadata(remote.join("README_LINK"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                std::fs::read(remote.join("src/.rch-tmp/runtime")).unwrap(),
+                b"owned runtime\n"
+            );
+            assert_eq!(
+                std::fs::read(remote.join(".rch-clean-overlay-base.tar")).unwrap(),
+                b"transport archive\n"
+            );
+            assert_eq!(
+                std::fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+    }
+
+    #[test]
     fn source_content_barrier_changes_only_ssh_log_verbosity() {
         let _guard = test_guard!();
         let worker = flavour_test_worker();
@@ -15334,8 +22000,11 @@ Number of files transferred: 42
         let escaped = escape(Cow::from(remote.as_str()));
         let upload =
             command_args(&pipeline.build_sync_command(&worker, &destination, &escaped, &[]));
-        let barrier =
-            command_args(&pipeline.build_source_content_rsync_barrier_command(&worker, &[], None));
+        let barrier = command_args(&pipeline.build_source_content_rsync_barrier_command(
+            &worker,
+            &[],
+            SourceContentBarrier::Ordinary,
+        ));
         let ssh = |args: &[String]| {
             args.windows(2)
                 .find(|pair| pair[0] == "-e")
@@ -15367,6 +22036,229 @@ Number of files transferred: 42
             .expect("destination");
         assert!(level < destination, "{args:?}");
         assert!(args.contains(&"StrictHostKeyChecking=accept-new".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn offline_worker_automatic_recovery_contains_direct_and_rsync_ssh() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        let mut pipeline = flavour_test_pipeline(RsyncFlavor::Unknown, 0);
+        let manual = pipeline.build_rsync_ssh_command(&worker);
+        assert!(!manual.contains("ConnectionAttempts=1"));
+        pipeline.ssh_options.control_master = true;
+        pipeline.ssh_options.control_persist_idle = Some(Duration::from_secs(600));
+        for can_disable_background in [false, true] {
+            crate::commands::jobs::run_automatic_recovery(
+                can_disable_background,
+                std::future::pending::<()>(),
+                async {
+                    let args = command_args(&pipeline.worker_ssh_command(&worker, &["sh", "-s"]));
+                    let destination = args
+                        .iter()
+                        .position(|arg| arg == "ubuntu@worker.example")
+                        .unwrap();
+                    let nested = pipeline.build_rsync_ssh_command(&worker);
+                    for expected in [
+                        "ConnectionAttempts=1",
+                        "ControlMaster=no",
+                        "ControlPersist=no",
+                        "ControlPath=none",
+                    ] {
+                        let position = args.iter().position(|arg| arg == expected).unwrap();
+                        assert!(position < destination, "{args:?}");
+                        assert!(nested.contains(expected), "{nested}");
+                    }
+                    assert_eq!(
+                        args.iter().any(|arg| arg == "ForkAfterAuthentication=no"),
+                        can_disable_background
+                    );
+                    assert_eq!(
+                        nested.contains("ForkAfterAuthentication=no"),
+                        can_disable_background
+                    );
+                    assert!(!nested.contains("ControlMaster=auto"), "{nested}");
+                    assert!(!nested.contains("ControlPersist=600"), "{nested}");
+                },
+            )
+            .await
+            .unwrap();
+        }
+        pipeline.ssh_options.control_master = false;
+        assert_eq!(pipeline.build_rsync_ssh_command(&worker), manual);
+        let manual_direct = command_args(&pipeline.worker_ssh_command(&worker, &["sh", "-s"]));
+        assert!(
+            !manual_direct
+                .iter()
+                .any(|arg| arg == "ConnectionAttempts=1")
+        );
+    }
+
+    #[tokio::test]
+    async fn owned_offload_direct_and_rsync_share_exact_socket() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        let mut pipeline = flavour_test_pipeline(RsyncFlavor::Unknown, 0);
+        pipeline.ssh_options.control_master = true;
+        pipeline.ssh_options.control_persist_idle = Some(Duration::from_secs(600));
+        let socket = "/tmp/rch-owned socket's control";
+        let owned_arguments = [
+            "-S",
+            socket,
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPersist=no",
+            "-o",
+            "ProxyCommand=false",
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec();
+        crate::hook::ssh::with_offload_ssh_arguments_for_test(
+            worker.clone(),
+            owned_arguments,
+            async {
+                let direct = command_args(&pipeline.worker_ssh_command(&worker, &["sh", "-s"]));
+                let remote = "/data/tmp/rch/selected";
+                let destination = pipeline.rsync_remote_spec(&worker, remote);
+                let sync = pipeline.build_sync_command(&worker, &destination, remote, &[]);
+                let retrieve = pipeline.build_retrieve_command(&worker, remote, &[]);
+                let mut transports = vec![direct];
+                for command in [&sync, &retrieve] {
+                    let arguments = command_args(command);
+                    let ssh = arguments
+                        .windows(2)
+                        .find(|pair| pair[0] == "-e")
+                        .expect("rsync must name its SSH transport");
+                    let parsed = shell_words::split(&ssh[1]).unwrap();
+                    assert_eq!(parsed[0], "ssh");
+                    transports.push(parsed[1..].to_vec());
+                }
+                for arguments in transports {
+                    assert_eq!(
+                        arguments
+                            .windows(2)
+                            .filter(|pair| pair[0] == "-S")
+                            .map(|pair| pair[1].as_str())
+                            .collect::<Vec<_>>(),
+                        [socket],
+                        "{arguments:?}"
+                    );
+                    for required in [
+                        "ControlMaster=no",
+                        "ControlPersist=no",
+                        "ProxyCommand=false",
+                    ] {
+                        let position = arguments.iter().position(|arg| arg == required).unwrap();
+                        let identity = arguments.iter().position(|arg| arg == "-i").unwrap();
+                        assert!(position < identity, "{arguments:?}");
+                    }
+                    assert!(!arguments.iter().any(|arg| arg == "ControlMaster=auto"));
+                    assert!(!arguments.iter().any(|arg| arg == "ControlPersist=600s"));
+                    assert!(!arguments.iter().any(|arg| arg.contains("rch-rsync-%C")));
+                }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn owned_offload_transport_is_not_lent_to_another_worker() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        let pipeline = flavour_test_pipeline(RsyncFlavor::Unknown, 0);
+        let socket = "/tmp/rch-selected-control";
+        crate::hook::ssh::with_offload_ssh_arguments_for_test(
+            worker.clone(),
+            ["-S", socket, "-o", "ProxyCommand=false"]
+                .map(std::ffi::OsString::from)
+                .to_vec(),
+            async {
+                for field in ["id", "host", "user", "identity", "platform"] {
+                    let mut other = worker.clone();
+                    match field {
+                        "id" => other.id = WorkerId::new("other-worker"),
+                        "host" => other.host = "other.example".into(),
+                        "user" => other.user = "other-user".into(),
+                        "identity" => other.identity_file = "/other/key".into(),
+                        "platform" => other.tags = vec!["os:windows".into()],
+                        _ => unreachable!(),
+                    }
+                    for arguments in [
+                        command_args(&pipeline.worker_ssh_command(&other, &["sh", "-s"])),
+                        shell_words::split(&pipeline.build_rsync_ssh_command(&other)).unwrap(),
+                    ] {
+                        assert!(!arguments.iter().any(|arg| arg == "-S"), "{field}");
+                        assert!(!arguments.iter().any(|arg| arg == socket), "{field}");
+                        assert!(
+                            !arguments.iter().any(|arg| arg == "ProxyCommand=false"),
+                            "{field}"
+                        );
+                    }
+                }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn owned_offload_transport_cannot_override_recovery_ssh() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        let mut pipeline = flavour_test_pipeline(RsyncFlavor::Unknown, 0);
+        pipeline.ssh_options.control_master = true;
+        pipeline.ssh_options.control_persist_idle = Some(Duration::from_secs(600));
+        let socket = "/tmp/rch-selected-control";
+        crate::hook::ssh::with_offload_ssh_arguments_for_test(
+            worker.clone(),
+            [
+                "-S",
+                socket,
+                "-o",
+                "ProxyCommand=false",
+                "-o",
+                "ForkAfterAuthentication=no",
+            ]
+            .map(std::ffi::OsString::from)
+            .to_vec(),
+            async {
+                for can_disable_background in [false, true] {
+                    crate::commands::jobs::run_automatic_recovery(
+                        can_disable_background,
+                        std::future::pending::<()>(),
+                        async {
+                            for arguments in [
+                                command_args(&pipeline.worker_ssh_command(&worker, &["sh", "-s"])),
+                                shell_words::split(&pipeline.build_rsync_ssh_command(&worker))
+                                    .unwrap(),
+                            ] {
+                                assert!(!arguments.iter().any(|arg| arg == "-S"));
+                                assert!(!arguments.iter().any(|arg| arg == socket));
+                                assert!(!arguments.iter().any(|arg| arg == "ProxyCommand=false"));
+                                for required in [
+                                    "ConnectionAttempts=1",
+                                    "ControlMaster=no",
+                                    "ControlPersist=no",
+                                    "ControlPath=none",
+                                ] {
+                                    assert!(arguments.iter().any(|arg| arg == required));
+                                }
+                                assert_eq!(
+                                    arguments
+                                        .iter()
+                                        .any(|arg| arg == "ForkAfterAuthentication=no"),
+                                    can_disable_background
+                                );
+                                assert!(!arguments.iter().any(|arg| arg == "ControlMaster=auto"));
+                                assert!(!arguments.iter().any(|arg| arg == "ControlPersist=600s"));
+                            }
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            },
+        )
+        .await;
     }
 
     #[test]
@@ -15401,7 +22293,11 @@ Number of files transferred: 42
                     pipeline.build_sync_command(&worker, &destination, &escaped, &[]),
                     pipeline.build_sync_streaming_command(&worker, &destination, &escaped, &[]),
                     pipeline.build_estimate_command(&worker),
-                    pipeline.build_source_content_rsync_barrier_command(&worker, &[], None),
+                    pipeline.build_source_content_rsync_barrier_command(
+                        &worker,
+                        &[],
+                        SourceContentBarrier::Ordinary,
+                    ),
                     pipeline.build_retrieve_command(&worker, &remote, &patterns),
                     pipeline.build_retrieve_streaming_command(&worker, &remote, &patterns),
                 ];
@@ -15503,6 +22399,7 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         }
     }
 
@@ -15771,6 +22668,7 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_retrieve_streaming_command(
@@ -15818,7 +22716,8 @@ Number of files transferred: 42
     /// A job already running on a worker must compile there, never offload
     /// onward. Without the loop-break the worker's own cargo shim re-offloads:
     /// a pure worker refuses local fallback (exit 103), a dispatcher bounces
-    /// the build to a third host. See REMOTE_LOOP_BREAK_ENV.
+    /// the build to a third host. Shim v9 also refuses a bare bypass without
+    /// the origin marker, even for --version (issue #133).
     #[test]
     fn test_remote_env_plan_injects_loop_break() {
         let pipeline = TransferPipeline::new(
@@ -15828,19 +22727,80 @@ Number of files transferred: 42
             TransferConfig::default(),
         );
 
-        let prefix = pipeline.build_env_prefix();
+        let prefix = pipeline
+            .build_remote_env_plan_with_environment(&pipeline.remote_path(), [])
+            .env_prefix;
+        for (key, value) in [
+            ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+            ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+        ] {
+            assert!(
+                prefix.prefix.contains(&format!("{key}={value}")),
+                "remote command must carry the whole pair: {}",
+                prefix.prefix
+            );
+            assert_eq!(
+                prefix
+                    .applied
+                    .iter()
+                    .filter(|applied| *applied == key)
+                    .count(),
+                1,
+                "{key} must be reported exactly once"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_graph_probe_runs_compound_queries_with_the_managed_environment() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("worker's project");
+        std::fs::create_dir(&root).unwrap();
+        let value = "literal value '$HOME; $(touch forbidden)'";
+        let pipeline = TransferPipeline::new(
+            root.clone(),
+            "project".into(),
+            "graph-probe".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(root.to_str().unwrap().to_owned())
+        .with_env_allowlist(vec!["RCH_GRAPH_PROBE_VALUE".into()])
+        .with_env_overrides(HashMap::from([(
+            "RCH_GRAPH_PROBE_VALUE".into(),
+            value.into(),
+        )]));
+        let query = r#"if [ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] && [ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ]; then printf '%s\n' "$RCH_GRAPH_PROBE_VALUE"; pwd -P; else exit 97; fi"#;
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(pipeline.build_system_output_probe_script(query))
+            .output()
+            .unwrap();
         assert!(
-            prefix.prefix.contains("RCH_CARGO_WRAPPER_BYPASS=1"),
-            "remote command must carry the loop-break, got: {}",
-            prefix.prefix
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        assert!(
-            prefix
-                .applied
-                .iter()
-                .any(|k| k == "RCH_CARGO_WRAPPER_BYPASS"),
-            "loop-break should be reported as applied"
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{value}\n{}\n", root.canonicalize().unwrap().display())
         );
+        assert!(!root.join("forbidden").exists());
+        let absent = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(pipeline.build_system_output_probe_script(
+                "if test -f build.ninja; then exit 0; else exit 3; fi",
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(
+            absent.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&absent.stderr)
+        );
+        assert!(absent.stdout.is_empty());
     }
 
     /// A caller that exports the bypass OFF locally must not be able to re-arm
@@ -15849,6 +22809,7 @@ Number of files transferred: 42
     fn test_remote_loop_break_overrides_forwarded_value() {
         let mut overrides = HashMap::new();
         overrides.insert("RCH_CARGO_WRAPPER_BYPASS".to_string(), "0".to_string());
+        overrides.insert("RCH_CARGO_WRAPPER_ORIGIN".to_string(), "caller".to_string());
 
         let pipeline = TransferPipeline::new(
             PathBuf::from("/tmp/project"),
@@ -15856,7 +22817,11 @@ Number of files transferred: 42
             "hash".to_string(),
             TransferConfig::default(),
         )
-        .with_env_allowlist(vec!["RCH_CARGO_WRAPPER_BYPASS".to_string()])
+        .with_env_allowlist(vec![
+            "RCH_CARGO_WRAPPER_BYPASS".to_string(),
+            "RCH_CARGO_WRAPPER_ORIGIN".to_string(),
+            " RCH_CARGO_WRAPPER_ORIGIN ".to_string(),
+        ])
         .with_env_overrides(overrides);
 
         let prefix = pipeline.build_env_prefix();
@@ -15870,15 +22835,290 @@ Number of files transferred: 42
             "the disabling value must not survive, got: {}",
             prefix.prefix
         );
-        assert_eq!(
-            prefix
-                .applied
-                .iter()
-                .filter(|k| *k == "RCH_CARGO_WRAPPER_BYPASS")
-                .count(),
-            1,
-            "loop-break must be assigned exactly once"
+        assert!(
+            prefix.prefix.contains("RCH_CARGO_WRAPPER_ORIGIN=rch"),
+            "RCH must stamp its own origin: {}",
+            prefix.prefix
         );
+        assert!(!prefix.prefix.contains("RCH_CARGO_WRAPPER_ORIGIN=caller"));
+        for key in ["RCH_CARGO_WRAPPER_BYPASS", "RCH_CARGO_WRAPPER_ORIGIN"] {
+            assert_eq!(prefix.prefix.matches(&format!("{key}=")).count(), 1);
+            assert_eq!(
+                prefix
+                    .applied
+                    .iter()
+                    .filter(|applied| *applied == key)
+                    .count(),
+                1,
+                "each loop-break marker must be assigned exactly once"
+            );
+        }
+    }
+
+    /// Execute the generated remote command and the actual installed shim
+    /// scripts on a dual-role layout. Cargo and RCH are recording executables:
+    /// this tests the shell handoff, not a live fleet or compiler installation.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_job_runs_installed_cargo_shims_with_paired_provenance() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = test_guard!();
+        for tracked in [false, true] {
+            for require_remote in [None, Some("1")] {
+                for exit_code in [0, 101] {
+                    let directory = tempfile::tempdir().unwrap();
+                    let root = directory.path();
+                    let work = root.join("work");
+                    let home = root.join("home");
+                    let shims = home.join(".rch/shims");
+                    let sysroot = home.join(".rustup/toolchains/fixture");
+                    let toolchain_bin = sysroot.join("bin");
+                    let bin = root.join("bin");
+                    for path in [&work, &shims, &toolchain_bin, &bin] {
+                        std::fs::create_dir_all(path).unwrap();
+                    }
+                    let write_exe = |path: &Path, body: &str| {
+                        std::fs::write(path, body).unwrap();
+                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                            .unwrap();
+                    };
+                    write_exe(
+                        &shims.join("cargo"),
+                        &crate::commands::shim::test_cargo_shim_body(),
+                    );
+                    write_exe(
+                        &toolchain_bin.join("cargo"),
+                        &crate::commands::shim::test_toolchain_wrap_body(),
+                    );
+                    write_exe(
+                        &bin.join("rustc"),
+                        "#!/bin/sh\nprintf '%s\\n' \"$RCH_TEST_SYSROOT\"\n",
+                    );
+                    write_exe(
+                        &bin.join("rch"),
+                        "#!/bin/sh\nprintf offload > \"$RCH_TEST_OFFLOAD\"\nexit 87\n",
+                    );
+                    write_exe(
+                        &toolchain_bin.join("cargo-rch-real"),
+                        concat!(
+                            "#!/bin/sh\n",
+                            "printf '%s\\0' \"${RCH_CARGO_WRAPPER_BYPASS-unset}\" ",
+                            "\"${RCH_CARGO_WRAPPER_ORIGIN-unset}\" \"$@\" >> \"$RCH_TEST_LOG\"\n",
+                            "printf 'cargo fixture\\n'\n",
+                            "exit \"${RCH_TEST_STATUS:-0}\"\n",
+                        ),
+                    );
+                    std::fs::write(
+                        work.join("job.sh"),
+                        concat!(
+                            "set -eu\n",
+                            "cargo --version\n",
+                            "sh -c 'cargo test --features \"feature with spaces\"'\n",
+                            "RCH_TEST_STATUS=\"$RCH_TEST_LAST_STATUS\" ",
+                            "\"$RCH_TEST_TOOLCHAIN_CARGO\" build --release\n",
+                        ),
+                    )
+                    .unwrap();
+                    let log = root.join("calls");
+                    let offload = root.join("unexpected-offload");
+                    let mut overrides = HashMap::from([
+                        ("HOME".to_string(), home.to_str().unwrap().to_string()),
+                        (
+                            "PATH".to_string(),
+                            format!("{}:{}:/usr/bin:/bin", shims.display(), bin.display()),
+                        ),
+                        (
+                            "RCH_TEST_SYSROOT".to_string(),
+                            sysroot.to_str().unwrap().to_string(),
+                        ),
+                        (
+                            "RCH_TEST_TOOLCHAIN_CARGO".to_string(),
+                            toolchain_bin.join("cargo").to_str().unwrap().to_string(),
+                        ),
+                        (
+                            "RCH_TEST_LOG".to_string(),
+                            log.to_str().unwrap().to_string(),
+                        ),
+                        (
+                            "RCH_TEST_OFFLOAD".to_string(),
+                            offload.to_str().unwrap().to_string(),
+                        ),
+                        ("RCH_TEST_LAST_STATUS".to_string(), exit_code.to_string()),
+                        ("RCH_CARGO_WRAPPER_BYPASS".to_string(), "0".to_string()),
+                        ("RCH_CARGO_WRAPPER_ORIGIN".to_string(), "caller".to_string()),
+                    ]);
+                    if let Some(value) = require_remote {
+                        overrides.insert("RCH_REQUIRE_REMOTE".to_string(), value.to_string());
+                    }
+                    let pipeline = TransferPipeline::new(
+                        work.clone(),
+                        "shim-worker".to_string(),
+                        "hash".to_string(),
+                        TransferConfig::default(),
+                    )
+                    .with_remote_path_override(work.to_str().unwrap())
+                    .with_env_allowlist(overrides.keys().cloned().collect())
+                    .with_env_overrides(overrides)
+                    .with_build_id(tracked.then_some(41))
+                    .with_compilation_kind(Some(CompilationKind::Job))
+                    .with_compilation_config(rch_common::CompilationConfig {
+                        build_timeout_sec: 15,
+                        test_timeout_sec: 15,
+                        remote_build_jobs: RemoteBuildJobs::Off,
+                        ..Default::default()
+                    });
+                    let script = root.join("remote-command.sh");
+                    std::fs::write(&script, pipeline.build_remote_command("sh ./job.sh", None))
+                        .unwrap();
+                    let output = std::process::Command::new("/usr/bin/timeout")
+                        .args(["--kill-after=5", "30", "/bin/sh"])
+                        .arg(&script)
+                        .current_dir(&work)
+                        .env_clear()
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("HOME", &home)
+                        .env("RCH_WKR_BIN", native_control_worker_for_test())
+                        .output()
+                        .unwrap();
+                    assert_eq!(
+                        output.status.code(),
+                        Some(exit_code),
+                        "tracked={tracked}, require_remote={require_remote:?}: {output:?}"
+                    );
+                    assert!(
+                        !offload.exists(),
+                        "an admitted job must never offload again"
+                    );
+                    assert_eq!(
+                        std::fs::read(&log).unwrap().as_slice(),
+                        concat!(
+                            "1\0rch\0--version\0",
+                            "1\0rch\0test\0--features\0feature with spaces\0",
+                            "1\0rch\0build\0--release\0",
+                        )
+                        .as_bytes()
+                    );
+                    assert_eq!(
+                        output.stdout.as_slice(),
+                        b"cargo fixture\ncargo fixture\ncargo fixture\n"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute the actual remote launcher and installed shim bodies. Cargo and
+    /// rch are inert argv/exit sentinels: this proves the shell/environment
+    /// contract on a dual-role worker, not an SSH connection or a Rust build.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_job_cargo_uses_managed_origin_through_worker_supervision() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let shims = home.join(".rch/shims");
+        let tools = root.path().join("tools");
+        let toolchain = root.path().join("toolchain with spaces/bin");
+        for directory in [&shims, &tools, &toolchain] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let executable = |path: &Path, body: &str| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        executable(
+            &shims.join("cargo"),
+            &crate::commands::shim::test_cargo_shim_body(),
+        );
+        executable(
+            &toolchain.join("cargo"),
+            &crate::commands::shim::test_toolchain_wrap_body(),
+        );
+        let real_cargo = toolchain.join("cargo-rch-real");
+        executable(
+            &real_cargo,
+            "#!/bin/sh\nprintf 'cargo-fixture:%s:%s:%s\\n' \
+\"$RCH_CARGO_WRAPPER_BYPASS\" \"$RCH_CARGO_WRAPPER_ORIGIN\" \"$*\"\n\
+if [ \"${1:-}\" = test ]; then exit \"$RCH_TEST_CARGO_EXIT\"; fi\n",
+        );
+        executable(
+            &tools.join("rch"),
+            "#!/bin/sh\nprintf 'unexpected recursive offload\\n' >&2\nexit 95\n",
+        );
+        let job = root.path().join("job.sh");
+        std::fs::write(
+            &job,
+            "set -eu\nHOME=$RCH_TEST_HOME\nPATH=$RCH_TEST_PATH\nexport HOME PATH\n\
+cargo --version\n\"$RCH_TEST_TOOLCHAIN_CARGO\" --version\ncargo test --locked\n",
+        )
+        .unwrap();
+        let workload = format!("bash {}", escape(Cow::from(job.to_str().unwrap())));
+        let path = format!("{}:{}:/usr/bin:/bin", shims.display(), tools.display());
+        for (index, (guarded, exit_code)) in [(false, 0), (false, 101), (true, 0), (true, 101)]
+            .into_iter()
+            .enumerate()
+        {
+            let project = root.path().join(format!("project-{index}"));
+            std::fs::create_dir(&project).unwrap();
+            let pipeline = if guarded {
+                disk_budget_test_pipeline(&project, Some(index as u64 + 1), 15)
+            } else {
+                cargo_home_boundary_pipeline(&project)
+            }
+            .with_compilation_kind(Some(CompilationKind::Job))
+            .with_env_allowlist(vec![
+                "RCH_CARGO_WRAPPER_BYPASS".to_owned(),
+                "RCH_CARGO_WRAPPER_ORIGIN".to_owned(),
+            ])
+            .with_env_overrides(HashMap::from([
+                ("RCH_CARGO_WRAPPER_BYPASS".to_owned(), "0".to_owned()),
+                ("RCH_CARGO_WRAPPER_ORIGIN".to_owned(), "caller".to_owned()),
+            ]));
+            // Production also carries large supervisors on stdin/a script,
+            // never in a single exec argument (Linux MAX_ARG_STRLEN).
+            let script = root.path().join(format!("launch-{index}.sh"));
+            std::fs::write(&script, pipeline.build_remote_command(&workload, None)).unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .arg(&script)
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", &path)
+                .env("RCH_TEST_HOME", &home)
+                .env("RCH_TEST_PATH", &path)
+                .env("RCH_REAL_CARGO", &real_cargo)
+                .env("RCH_TEST_TOOLCHAIN_CARGO", toolchain.join("cargo"))
+                .env("RCH_TEST_CARGO_EXIT", exit_code.to_string())
+                .env("RCH_REQUIRE_REMOTE", "1")
+                .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "caller")
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(exit_code),
+                "case {index}: {output:?}"
+            );
+            assert_eq!(
+                output.stdout,
+                b"cargo-fixture:1:rch:--version\ncargo-fixture:1:rch:--version\ncargo-fixture:1:rch:test --locked\n",
+                "case {index}: {output:?}"
+            );
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("recursive offload"));
+            if guarded {
+                pipeline
+                    .ensure_remote_disk_budget(&CommandResult {
+                        exit_code,
+                        stdout: String::from_utf8(output.stdout).unwrap(),
+                        stderr: String::from_utf8(output.stderr).unwrap(),
+                        duration_ms: 0,
+                    })
+                    .unwrap();
+            }
+        }
     }
 
     #[test]
@@ -15897,6 +23137,7 @@ Number of files transferred: 42
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let mut overrides = HashMap::new();
@@ -15951,6 +23192,243 @@ Number of files transferred: 42
 
         mock::clear_mock_overrides();
         mock::clear_global_invocations();
+    }
+
+    #[test]
+    fn cargo_profile_forwarding_works_with_existing_minimal_allowlist() {
+        let _guard = test_guard!();
+        let pipeline = TransferPipeline::new(
+            PathBuf::from("/tmp/project"),
+            "project".into(),
+            "hash".into(),
+            TransferConfig::default(),
+        )
+        .with_env_allowlist(vec![
+            "TMPDIR".into(),
+            "CARGO_TARGET_DIR".into(),
+            "RUSTUP_TOOLCHAIN".into(),
+        ]);
+        let forwarded = [
+            ("CARGO_PROFILE_DEV_DEBUG", "0"),
+            ("CARGO_PROFILE_TEST_STRIP", "debuginfo"),
+            ("CARGO_PROFILE_CI_SMALL_INCREMENTAL", "false"),
+            ("CARGO_PROFILE_CI_SMALL_BUILD_OVERRIDE_CODEGEN_UNITS", "16"),
+            ("CARGO_INCREMENTAL", "0"),
+            ("CARGO_BUILD_INCREMENTAL", "false"),
+        ];
+        let inherited = forwarded
+            .into_iter()
+            .chain([
+                ("RUSTC_WRAPPER", "/tmp/worker-escape"),
+                ("CARGO_PROFILE_DEV_RUSTFLAGS", "--out-dir /tmp/elsewhere"),
+                ("CARGO_REGISTRY_TOKEN", "secret-must-not-forward"),
+                ("CARGO_TARGET_DIR", "/caller/target"),
+            ])
+            .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        let plan =
+            pipeline.build_remote_env_plan_with_environment(&pipeline.remote_path(), inherited);
+        for (key, _) in forwarded {
+            assert!(
+                plan.env_prefix.applied.iter().any(|applied| applied == key),
+                "{key}"
+            );
+        }
+        for rejected in [
+            "RUSTC_WRAPPER",
+            "CARGO_PROFILE_DEV_RUSTFLAGS",
+            "CARGO_REGISTRY_TOKEN",
+        ] {
+            assert!(
+                !plan
+                    .env_prefix
+                    .applied
+                    .iter()
+                    .any(|applied| applied == rejected),
+                "{rejected}"
+            );
+        }
+        assert!(!plan.env_prefix.prefix.contains("/caller/target"));
+        assert!(!plan.env_prefix.prefix.contains("secret-must-not-forward"));
+        assert!(
+            plan.env_prefix
+                .applied
+                .iter()
+                .any(|key| key == "RCH_CARGO_WRAPPER_BYPASS")
+        );
+    }
+
+    #[test]
+    fn cargo_profile_forwarding_inherited_and_override_sources_match() {
+        let _guard = test_guard!();
+        let pipeline = TransferPipeline::new(
+            PathBuf::from("/tmp/project"),
+            "project".into(),
+            "hash".into(),
+            TransferConfig::default(),
+        );
+        let environment = [
+            (
+                "CARGO_PROFILE_TEST_DEBUG".to_owned(),
+                "line-tables-only".to_owned(),
+            ),
+            (
+                "CARGO_PROFILE_DEV_INCREMENTAL".to_owned(),
+                "false".to_owned(),
+            ),
+        ];
+        let root = pipeline.remote_path();
+        let inherited = pipeline.build_remote_env_plan_with_environment(&root, environment.clone());
+        let overrides = pipeline
+            .with_env_overrides(environment.into_iter().collect())
+            .build_remote_env_plan_with_environment(&root, []);
+        assert_eq!(inherited.env_prefix.prefix, overrides.env_prefix.prefix);
+        assert_eq!(inherited.env_prefix.applied, overrides.env_prefix.applied);
+    }
+
+    #[test]
+    fn cargo_profile_forwarding_opt_out_retains_exact_allowlist_policy() {
+        let _guard = test_guard!();
+        let pipeline = TransferPipeline::new(
+            PathBuf::from("/tmp/project"),
+            "project".into(),
+            "hash".into(),
+            TransferConfig::default(),
+        )
+        .with_cargo_profile_forwarding(false)
+        .with_env_allowlist(vec!["CARGO_PROFILE_TEST_DEBUG".into()]);
+        let plan = pipeline.build_remote_env_plan_with_environment(
+            &pipeline.remote_path(),
+            [
+                ("CARGO_PROFILE_TEST_DEBUG".into(), "0".into()),
+                ("CARGO_PROFILE_DEV_DEBUG".into(), "0".into()),
+                ("CARGO_INCREMENTAL".into(), "0".into()),
+            ],
+        );
+        assert!(
+            plan.env_prefix
+                .applied
+                .iter()
+                .any(|key| key == "CARGO_PROFILE_TEST_DEBUG")
+        );
+        assert!(
+            !plan
+                .env_prefix
+                .applied
+                .iter()
+                .any(|key| key == "CARGO_PROFILE_DEV_DEBUG" || key == "CARGO_INCREMENTAL")
+        );
+    }
+
+    #[test]
+    fn cargo_profile_forwarding_rejected_override_never_uses_ambient_fallback() {
+        let _guard = test_guard!();
+        for enabled in [false, true] {
+            let pipeline = TransferPipeline::new(
+                PathBuf::from("/tmp/project"),
+                "project".into(),
+                "hash".into(),
+                TransferConfig::default(),
+            )
+            .with_cargo_profile_forwarding(enabled)
+            .with_env_allowlist(vec!["CARGO_PROFILE_TEST_DEBUG".into()])
+            .with_env_overrides(HashMap::from([(
+                "CARGO_PROFILE_TEST_DEBUG".into(),
+                "0; touch /tmp/escape".into(),
+            )]));
+            let plan = pipeline.build_remote_env_plan_with_environment(
+                &pipeline.remote_path(),
+                [("CARGO_PROFILE_TEST_DEBUG".into(), "2".into())],
+            );
+            assert!(
+                plan.env_prefix
+                    .rejected
+                    .iter()
+                    .any(|key| key == "CARGO_PROFILE_TEST_DEBUG")
+            );
+            assert!(
+                !plan
+                    .env_prefix
+                    .applied
+                    .iter()
+                    .any(|key| key == "CARGO_PROFILE_TEST_DEBUG")
+            );
+            assert!(!plan.env_prefix.prefix.contains("touch /tmp/escape"));
+        }
+    }
+
+    #[test]
+    fn cargo_profile_forwarding_caller_values_override_layer0_defaults() {
+        let _guard = test_guard!();
+        let pipeline = TransferPipeline::new(
+            PathBuf::from("/tmp/project"),
+            "project".into(),
+            "hash".into(),
+            TransferConfig::default(),
+        )
+        .with_layer0_env(vec![(
+            "CARGO_PROFILE_TEST_DEBUG".into(),
+            "line-tables-only".into(),
+        )]);
+        let plan = pipeline.build_remote_env_plan_with_environment(
+            &pipeline.remote_path(),
+            [("CARGO_PROFILE_TEST_DEBUG".into(), "0".into())],
+        );
+        assert!(!plan.env_prefix.prefix.contains("line-tables-only"));
+        assert_eq!(
+            plan.env_prefix
+                .applied
+                .iter()
+                .filter(|key| *key == "CARGO_PROFILE_TEST_DEBUG")
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_profile_forwarding_preserves_shell_assignments_unset_and_clean_env() {
+        let _guard = test_guard!();
+        let pipeline = TransferPipeline::new(
+            PathBuf::from("/tmp/project"),
+            "project".into(),
+            "hash".into(),
+            TransferConfig::default(),
+        );
+        let plan = pipeline.build_remote_env_plan_with_environment(
+            &pipeline.remote_path(),
+            [
+                ("CARGO_PROFILE_TEST_DEBUG".into(), "2".into()),
+                ("CARGO_INCREMENTAL".into(), "0".into()),
+            ],
+        );
+        let probe = "sh -c 'printf \"%s|%s\" \"${CARGO_PROFILE_TEST_DEBUG-unset}\" \"${CARGO_INCREMENTAL-unset}\"'";
+        for (command, expected) in [
+            (probe.to_owned(), "2|0"),
+            (format!("CARGO_PROFILE_TEST_DEBUG=0 {probe}"), "0|0"),
+            (
+                format!("env -u CARGO_PROFILE_TEST_DEBUG {probe}"),
+                "unset|0",
+            ),
+            (format!("env -i {probe}"), "unset|unset"),
+        ] {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{}{command}", plan.env_prefix.prefix))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .expect("execute real shell");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                expected,
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -16054,6 +23532,498 @@ Number of files transferred: 42
         // Each managed dir must be mkdir'd before the build.
         assert!(command.contains("mkdir -p"));
         assert!(command.contains(&format!("{}/.rch-go/cache", root)));
+    }
+
+    #[test]
+    fn direct_go_runtime_uses_the_granted_target_for_forced_and_forwarded_paths() {
+        let _guard = test_guard!();
+        let source = "/source/project/nested";
+        let target = "/managed/go-target";
+        let pipeline = TransferPipeline::new(
+            PathBuf::from(source),
+            "go-project".into(),
+            "source-hash".into(),
+            TransferConfig::default(),
+        )
+        .with_compilation_kind(Some(CompilationKind::GoBuild))
+        .with_remote_path_override(source)
+        .with_remote_cargo_target_dir_override(target)
+        .with_env_allowlist(
+            [
+                "CARGO_TARGET_DIR",
+                "GOCACHE",
+                "GOMODCACHE",
+                "GOPATH",
+                "GOTMPDIR",
+                "TMPDIR",
+                "TMP",
+                "TEMP",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        let inherited = ["GOCACHE", "GOMODCACHE", "GOTMPDIR", "TMP", "TEMP"]
+            .into_iter()
+            .map(|key| (key.to_owned(), "/caller/source/cache".to_owned()));
+        let plan = pipeline.build_remote_env_plan_with_environment(source, inherited);
+        let runtime = pipeline.managed_go_runtime_environment().unwrap();
+        assert_eq!(runtime.len(), 7);
+        for (key, path) in [
+            ("CARGO_TARGET_DIR", target.to_owned()),
+            ("GOCACHE", format!("{target}/.rch-go/cache")),
+            ("GOMODCACHE", format!("{target}/.rch-go/mod")),
+            ("GOPATH", format!("{target}/.rch-go/path")),
+            ("GOTMPDIR", format!("{target}/.rch-tmp")),
+            ("TMPDIR", format!("{target}/.rch-tmp")),
+            ("TMP", format!("{target}/.rch-tmp")),
+            ("TEMP", format!("{target}/.rch-tmp")),
+        ] {
+            assert!(plan.env_prefix.applied.iter().any(|applied| applied == key));
+            assert!(
+                plan.env_prefix
+                    .prefix
+                    .contains(&managed_assignment(key, &path))
+            );
+            assert!(plan.ensure_dirs.contains(&path));
+            if key != "CARGO_TARGET_DIR" {
+                assert_eq!(runtime.get(key), Some(&path));
+            }
+        }
+        assert_eq!(plan.ensure_dirs.len(), 5);
+        assert_eq!(plan.restricted_dirs, [format!("{target}/.rch-tmp")]);
+        assert!(
+            plan.ensure_dirs
+                .iter()
+                .all(|path| Path::new(path).starts_with(target))
+        );
+        assert!(!plan.env_prefix.prefix.contains(source));
+        assert!(!plan.env_prefix.prefix.contains("/caller/source/cache"));
+        let forced = pipeline.build_remote_env_plan_with_environment(source, std::iter::empty());
+        assert!(
+            forced
+                .env_prefix
+                .applied
+                .iter()
+                .any(|key| key == "GOTMPDIR")
+        );
+        assert!(forced.env_prefix.prefix.contains(&managed_assignment(
+            "GOTMPDIR",
+            &format!("{target}/.rch-tmp")
+        )));
+        assert_eq!(forced.ensure_dirs.len(), 5);
+        assert_eq!(forced.restricted_dirs, [format!("{target}/.rch-tmp")]);
+    }
+
+    #[test]
+    fn direct_go_runtime_does_not_relocate_ungranted_or_other_commands() {
+        let _guard = test_guard!();
+        let source = "/source/project";
+        for (kind, target) in [
+            (None, Some("/managed/target")),
+            (Some(CompilationKind::CargoBuild), Some("/managed/target")),
+            (Some(CompilationKind::GoTest), Some("/managed/target")),
+            (Some(CompilationKind::GoBuild), None),
+        ] {
+            let mut pipeline = TransferPipeline::new(
+                PathBuf::from(source),
+                "project".into(),
+                "source-hash".into(),
+                TransferConfig::default(),
+            )
+            .with_compilation_kind(kind);
+            if let Some(target) = target {
+                pipeline = pipeline.with_remote_cargo_target_dir_override(target);
+            }
+            assert!(pipeline.managed_go_runtime_environment().is_none());
+            assert!(
+                pipeline
+                    .managed_remote_env_value("GOTMPDIR", source)
+                    .is_none()
+            );
+            for (key, suffix) in [
+                ("GOCACHE", ".rch-go/cache"),
+                ("GOMODCACHE", ".rch-go/mod"),
+                ("GOPATH", ".rch-go/path"),
+                ("TMPDIR", ".rch-tmp"),
+                ("TMP", ".rch-tmp"),
+                ("TEMP", ".rch-tmp"),
+            ] {
+                let path = format!("{source}/{suffix}");
+                assert_eq!(
+                    pipeline.managed_remote_env_value(key, source),
+                    Some((path.clone(), path)),
+                    "{kind:?}/{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compile_only_go_tests_use_granted_external_runtime_without_changing_test_policy() {
+        let source = "/source/test-package";
+        let target = "/managed/test-output";
+        let pipeline = TransferPipeline::new(
+            PathBuf::from(source),
+            "test-package".into(),
+            "source-hash".into(),
+            TransferConfig::default(),
+        )
+        .with_compilation_kind(Some(CompilationKind::GoTest))
+        .with_go_test_output(true)
+        .with_remote_path_override(source)
+        .with_remote_cargo_target_dir_override(target);
+        let runtime = pipeline.managed_go_runtime_environment().unwrap();
+        assert_eq!(pipeline.compilation_kind, Some(CompilationKind::GoTest));
+        assert_eq!(runtime.len(), 7);
+        let plan = pipeline.build_remote_env_plan_with_environment(source, std::iter::empty());
+        for (key, value) in runtime {
+            assert!(Path::new(&value).starts_with(target), "{key}: {value}");
+            assert!(plan.ensure_dirs.contains(&value), "{key}: {value}");
+            assert!(
+                plan.env_prefix
+                    .prefix
+                    .contains(&managed_assignment(&key, &value))
+            );
+        }
+        assert!(
+            plan.ensure_dirs
+                .iter()
+                .all(|path| !Path::new(path).starts_with(source))
+        );
+        assert!(
+            pipeline
+                .clone()
+                .with_go_test_output(false)
+                .managed_go_runtime_environment()
+                .is_none()
+        );
+        assert!(
+            pipeline
+                .with_compilation_kind(Some(CompilationKind::GoVet))
+                .managed_go_runtime_environment()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn go_workspace_tests_and_vet_use_the_granted_external_runtime() {
+        for kind in [CompilationKind::GoTest, CompilationKind::GoVet] {
+            let pipeline = TransferPipeline::new(
+                PathBuf::from("/source/workspace/app"),
+                "workspace".into(),
+                "source-hash".into(),
+                TransferConfig::default(),
+            )
+            .with_compilation_kind(Some(kind))
+            .with_go_source_closure(true)
+            .with_remote_path_override("/source/workspace/app")
+            .with_remote_cargo_target_dir_override("/managed/go-runtime");
+            let runtime = pipeline.managed_go_runtime_environment().unwrap();
+            let plan = pipeline.build_remote_env_plan_with_environment(
+                "/source/workspace/app",
+                std::iter::empty(),
+            );
+            assert_eq!(pipeline.compilation_kind, Some(kind));
+            assert_eq!(runtime.len(), 7);
+            for (key, value) in runtime {
+                assert!(
+                    Path::new(&value).starts_with("/managed/go-runtime"),
+                    "{kind:?}/{key}"
+                );
+                assert!(plan.ensure_dirs.contains(&value));
+                assert!(
+                    plan.env_prefix
+                        .prefix
+                        .contains(&managed_assignment(&key, &value))
+                );
+            }
+            assert!(
+                pipeline
+                    .with_go_source_closure(false)
+                    .managed_go_runtime_environment()
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn admitted_go_remote_commands_override_worker_temporary_aliases() {
+        let retained = tempfile::tempdir().unwrap();
+        for (case, (kind, compile_only, source_closure)) in [
+            (CompilationKind::GoBuild, false, false),
+            (CompilationKind::GoTest, true, false),
+            (CompilationKind::GoTest, false, true),
+            (CompilationKind::GoVet, false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = retained.path().join(format!("source {case}"));
+            let target = retained.path().join(format!("granted output {case}"));
+            std::fs::create_dir(&source).unwrap();
+            let pipeline = TransferPipeline::new(
+                source.clone(),
+                "go-runtime-aliases".into(),
+                format!("case-{case}"),
+                TransferConfig::default(),
+            )
+            .with_compilation_kind(Some(kind))
+            .with_go_test_output(compile_only)
+            .with_go_source_closure(source_closure)
+            .with_remote_path_override(source.to_str().unwrap())
+            .with_remote_cargo_target_dir_override(target.to_str().unwrap())
+            .with_env_allowlist(Vec::new())
+            .with_env_overrides(HashMap::new())
+            .with_compilation_config(rch_common::CompilationConfig {
+                external_timeout_enabled: false,
+                remote_build_jobs: RemoteBuildJobs::Off,
+                ..Default::default()
+            });
+            // Exercise the actual generated remote command with a native
+            // subprocess consuming all three common temporary aliases.
+            // No compiler or protocol double establishes the environment.
+            let command = pipeline.build_remote_command(
+                "sh -c '[ \"$TMP\" = \"$TMPDIR\" ] && \
+                 [ \"$TEMP\" = \"$TMPDIR\" ] && \
+                 printf tmp > \"$TMP/tmp-consumer\" && \
+                 printf temp > \"$TEMP/temp-consumer\"'",
+                None,
+            );
+            for inherited in [false, true] {
+                let mut process = Command::new("sh");
+                process
+                    .args(["-c", &command])
+                    .stdin(Stdio::null())
+                    .env_remove("TMP")
+                    .env_remove("TEMP")
+                    .kill_on_drop(true);
+                if inherited {
+                    process
+                        .env("TMP", source.join("ungranted-worker-tmp"))
+                        .env("TEMP", source.join("ungranted-worker-temp"));
+                }
+                let output = tokio::time::timeout(Duration::from_secs(30), process.output())
+                    .await
+                    .expect("remote temporary-alias command exceeded its deadline")
+                    .expect("execute generated remote command");
+                assert!(
+                    output.status.success(),
+                    "{kind:?}/inherited={inherited}: {output:?}"
+                );
+                assert_eq!(
+                    std::fs::read(target.join(".rch-tmp/tmp-consumer")).unwrap(),
+                    b"tmp"
+                );
+                assert_eq!(
+                    std::fs::read(target.join(".rch-tmp/temp-consumer")).unwrap(),
+                    b"temp"
+                );
+                assert_eq!(std::fs::read_dir(&source).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn temporary_aliases_are_not_forced_without_an_external_go_grant() {
+        for kind in [
+            None,
+            Some(CompilationKind::CargoBuild),
+            Some(CompilationKind::GoTest),
+            Some(CompilationKind::GoVet),
+        ] {
+            let pipeline = TransferPipeline::new(
+                PathBuf::from("/source/project"),
+                "project".into(),
+                "source-hash".into(),
+                TransferConfig::default(),
+            )
+            .with_compilation_kind(kind)
+            .with_remote_cargo_target_dir_override("/managed/target");
+            let plan = pipeline
+                .build_remote_env_plan_with_environment("/source/project", std::iter::empty());
+            for key in ["TMP", "TEMP"] {
+                assert!(
+                    !plan.env_prefix.applied.iter().any(|applied| applied == key),
+                    "{kind:?}/{key}"
+                );
+            }
+        }
+        let ungranted_go = TransferPipeline::new(
+            PathBuf::from("/source/project"),
+            "project".into(),
+            "source-hash".into(),
+            TransferConfig::default(),
+        )
+        .with_compilation_kind(Some(CompilationKind::GoBuild));
+        let plan = ungranted_go
+            .build_remote_env_plan_with_environment("/source/project", std::iter::empty());
+        assert!(
+            !plan
+                .env_prefix
+                .applied
+                .iter()
+                .any(|key| matches!(key.as_str(), "TMP" | "TEMP"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_go_guards_execute_with_real_remote_environment_outside_sources() {
+        let _guard = test_guard!();
+        let retained = tempfile::tempdir().unwrap().keep();
+        let target = retained.join("granted target");
+        let home = retained.join("caller home");
+        std::fs::create_dir(&home).unwrap();
+        let go_root = Command::new("go")
+            .args(["env", "GOROOT"])
+            .env("GOENV", "off")
+            .env("GOTOOLCHAIN", "local")
+            .env("GOFLAGS", "")
+            .current_dir(&retained)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("the real Go toolchain is required for managed runtime regression");
+        assert!(go_root.status.success(), "{go_root:?}");
+        let go = PathBuf::from(String::from_utf8(go_root.stdout).unwrap().trim()).join("bin/go");
+
+        for (case, (nested, explicit)) in
+            [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .enumerate()
+        {
+            let source = retained.join(format!("source {case}"));
+            let cwd = if nested {
+                source.join("cmd/app")
+            } else {
+                source.clone()
+            };
+            std::fs::create_dir_all(&cwd).unwrap();
+            std::fs::write(
+                source.join("go.mod"),
+                b"module fixture.invalid/runtime\n\ngo 1.20\n",
+            )
+            .unwrap();
+            std::fs::write(
+                cwd.join("main.go"),
+                br#"package main
+import ("embed"; "fmt")
+//go:embed all:*
+var inputs embed.FS
+func main() {
+    entries, err := inputs.ReadDir(".")
+    if err != nil { panic(err) }
+    for _, entry := range entries {
+        name := entry.Name()
+        if len(name) >= 5 && name[:5] == ".rch-" { panic("runtime state entered source inputs") }
+    }
+    fmt.Println("managed-go-runtime-ok")
+}
+"#,
+            )
+            .unwrap();
+            let mut args = vec![
+                "env".to_owned(),
+                format!("HOME={}", home.display()),
+                "GOENV=off".to_owned(),
+                "GOTOOLCHAIN=local".to_owned(),
+                "GOWORK=off".to_owned(),
+                "GOFLAGS=".to_owned(),
+                "GOBIN=".to_owned(),
+                "GO111MODULE=on".to_owned(),
+                "GOOS=".to_owned(),
+                "GOARCH=".to_owned(),
+                "CGO_ENABLED=0".to_owned(),
+                "GOMAXPROCS=1".to_owned(),
+                "GOPROXY=off".to_owned(),
+                "GOSUMDB=off".to_owned(),
+                go.to_str().unwrap().to_owned(),
+                "build".to_owned(),
+                "-p=1".to_owned(),
+            ];
+            let caller_runtime = retained.join(format!("caller-runtime-{case}"));
+            for (key, suffix) in [
+                ("GOCACHE", "build-cache"),
+                ("GOMODCACHE", "module-cache"),
+                ("GOPATH", "go-path"),
+                ("GOTMPDIR", "go-work"),
+                ("TMPDIR", "tmpdir"),
+                ("TMP", "tmp"),
+                ("TEMP", "temp"),
+            ] {
+                args.insert(
+                    1,
+                    format!("{key}={}", caller_runtime.join(suffix).display()),
+                );
+            }
+            if nested {
+                args.insert(1, "-i".to_owned());
+            }
+            let output_name = if explicit {
+                args.extend(["-o".to_owned(), "bin/named".to_owned()]);
+                "bin/named"
+            } else if nested {
+                "app"
+            } else {
+                "runtime"
+            };
+            args.push(".".to_owned());
+            let command = shell_words::join(args);
+            let pipeline = TransferPipeline::new(
+                cwd.clone(),
+                "go-runtime-fixture".into(),
+                format!("case-{case}"),
+                TransferConfig::default(),
+            )
+            .with_compilation_kind(Some(CompilationKind::GoBuild))
+            .with_remote_path_override(cwd.to_str().unwrap())
+            .with_remote_cargo_target_dir_override(target.to_str().unwrap())
+            .with_disk_source_root(source.to_str().unwrap().to_owned())
+            .with_env_allowlist(Vec::new())
+            .with_env_overrides(HashMap::new())
+            .with_compilation_config(rch_common::CompilationConfig {
+                external_timeout_enabled: false,
+                remote_build_jobs: RemoteBuildJobs::Off,
+                ..Default::default()
+            });
+            let runtime = pipeline.managed_go_runtime_environment().unwrap();
+            let guarded =
+                crate::hook::guarded_go_build_for_test(&command, &cwd, &source, Some(&runtime))
+                    .await
+                    .unwrap();
+            let script = retained.join(format!("remote-command-{case}.sh"));
+            std::fs::write(&script, pipeline.build_remote_command(&guarded, None)).unwrap();
+            let mut process = Command::new("sh");
+            process.arg(&script).stdin(Stdio::null()).kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(120), process.output())
+                .await
+                .expect("managed Go build exceeded its deadline")
+                .expect("run actual remote command wrapper");
+            assert!(output.status.success(), "case {case}: {output:?}");
+            assert!(cwd.join(output_name).is_file(), "case {case}");
+            let output = Command::new(cwd.join(output_name)).output().await.unwrap();
+            assert!(output.status.success(), "case {case}: {output:?}");
+            assert_eq!(output.stdout, b"managed-go-runtime-ok\n");
+            for root in [&source, &cwd] {
+                for name in [".rch-go", ".rch-tmp", ".rch-target"] {
+                    assert!(
+                        !root.join(name).exists(),
+                        "case {case}: {}",
+                        root.join(name).display()
+                    );
+                }
+            }
+            for relative in [".rch-go/cache", ".rch-go/mod", ".rch-go/path", ".rch-tmp"] {
+                assert!(target.join(relative).is_dir(), "case {case}: {relative}");
+            }
+            assert!(
+                !caller_runtime.exists(),
+                "case {case}: inline environment escaped the grant"
+            );
+        }
     }
 
     #[test]
@@ -16208,6 +24178,7 @@ Number of files transferred: 42
                 let workload = crate::hook::add_cargo_isolation(
                     "printf 'cargo-home=%s\\ntmpdir=%s\\n' \"$CARGO_HOME\" \"$TMPDIR\"; printf 'cache-probe-stderr' >&2",
                     &worker,
+                    true,
                     false,
                     false,
                 );
@@ -16274,8 +24245,13 @@ Number of files transferred: 42
         let probe = r#"printf cargo >/dev/null; test "$CARGO_NET_GIT_FETCH_WITH_CLI" = true || exit 99;
             printf '%s\n' "$TMPDIR" "$TMP" "$TEMP" "$GOCACHE" "$CARGO_HOME" "$CARGO_TARGET_DIR" "$RCH_TEST_PROXY";
             printf reusable > "$CARGO_HOME/probe"; printf scratch > "$TMPDIR/probe"; printf problem >&2; exit 42"#;
-        let probe =
-            crate::hook::add_cargo_isolation(probe, &WorkerId::new("cache-worker"), true, false);
+        let probe = crate::hook::add_cargo_isolation(
+            probe,
+            &WorkerId::new("cache-worker"),
+            true,
+            true,
+            false,
+        );
         let output = std::process::Command::new("sh")
             .args(["-c", &pipeline.build_remote_command(&probe, None)])
             .env("RCH_TEST_PROXY", "must-not-forward")
@@ -16402,14 +24378,15 @@ Number of files transferred: 42
         std::fs::write(
             &worker,
             r#"#!/bin/sh
-[ "$#" -eq 5 ] && [ "$1" = prepare ] && [ "$2" = --project ] && [ "$3" = . ] && [ "$4" = --runtime ] && [ "$5" = node ] || exit 98
+[ "$#" -eq 9 ] && [ "$1" = prepare ] && [ "$2" = --project ] && [ "$3" = . ] && [ "$4" = --runtime ] && [ "$5" = node ] && [ "$6" = --execution-layout ] && [ "$7" = --workspace-root ] && [ "$8" = --preparation-boundary ] && [ "$9" = "$PWD" ] || exit 98
 test -d "$NPM_CONFIG_CACHE" && test -d "$TMPDIR" || exit 99
 printf '%s\n' "$NPM_CONFIG_REGISTRY" > prepared
 printf 'called\n' >> prepare-calls
 mkdir -p node_modules/.bin
 printf '#!/bin/sh\nprintf prepared-tool\n' > node_modules/.bin/rch-fixture-tool
 chmod 755 node_modules/.bin/rch-fixture-tool
-printf 'preparation-diagnostic\n'
+printf 'preparation-diagnostic\n' >&2
+printf 'RCH_PREPARED_NODE_MODULES:0\n'
 exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
 "#,
         )
@@ -16718,6 +24695,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
             let command = crate::hook::add_cargo_isolation(
                 "printf cargo; printf persistent > \"$CARGO_HOME/probe\"; exit 42",
                 &worker,
+                true,
                 configured,
                 true,
             );
@@ -16773,6 +24751,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         let command = crate::hook::add_cargo_isolation(
             "printf cargo-must-not-run",
             &WorkerId::new("private-cache-worker"),
+            true,
             false,
             true,
         );
@@ -16843,6 +24822,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         );
         let first = std::process::Command::new("sh")
             .args(["-c", &command])
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .unwrap();
         assert_eq!(first.status.code(), Some(7), "{:?}", first);
@@ -16862,6 +24842,201 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
 
     #[cfg(unix)]
     #[test]
+    fn cargo_home_boundary_selected_staging_base_owns_durable_default_cache() {
+        let _guard = test_guard!();
+        let retained = tempfile::tempdir().unwrap().keep();
+        let staging = retained.join("staging ' $HOME volume");
+        let worker_temp = retained.join("worker temp");
+        for directory in [&staging, &worker_temp] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let staging_alias = retained.join("staging alias");
+        std::os::unix::fs::symlink(&staging, &staging_alias).unwrap();
+        let physical_staging = staging.canonicalize().unwrap();
+        let worker = WorkerId::new("staging-worker");
+        let cache = physical_staging.join("rch-cargo-cache-staging-worker");
+
+        for round in 0..2 {
+            let source = staging.join(format!("source-{round}"));
+            std::fs::create_dir(&source).unwrap();
+            let script = source.join("cargo-cache-probe.sh");
+            std::fs::write(
+                &script,
+                "set -eu\nprintf 'home=%s\\ntmp=%s\\n' \"$CARGO_HOME\" \"$TMPDIR\"\nmkdir -p \"$CARGO_HOME/registry\" \"$CARGO_HOME/git\"\nprintf x >> \"$CARGO_HOME/registry/reused\"\nprintf y >> \"$CARGO_HOME/git/reused\"\nprintf 'cache-stderr' >&2\n",
+            )
+            .unwrap();
+            let requested = format!("sh {}", shell_words::quote(script.to_str().unwrap()));
+            let selected_base = if round == 0 { &staging } else { &staging_alias };
+            let pipeline = cargo_home_boundary_pipeline(&source)
+                .with_compilation_kind(Some(CompilationKind::Job))
+                .with_cargo_disk_cache(&requested, &worker)
+                .with_cargo_disk_cache_base(selected_base.to_str().unwrap())
+                .unwrap();
+            let workload = crate::hook::add_cargo_isolation(
+                &requested,
+                &worker,
+                pipeline.uses_managed_cargo_cache(),
+                false,
+                false,
+            );
+            let command = pipeline.build_remote_command(&workload, None);
+            let output = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .current_dir(&retained)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &retained)
+                .env("TMPDIR", &worker_temp)
+                .env("RCH_CH_BASE", &worker_temp)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{round}: {output:?}");
+            assert_eq!(output.stderr, b"cache-stderr");
+            assert_eq!(
+                output.stdout,
+                format!(
+                    "home={}\ntmp={}\n",
+                    cache.display(),
+                    source.canonicalize().unwrap().join(".rch-tmp").display()
+                )
+                .into_bytes()
+            );
+            assert_eq!(
+                std::fs::read(cache.join("registry/reused")).unwrap(),
+                vec![b'x'; round + 1]
+            );
+            assert_eq!(
+                std::fs::read(cache.join("git/reused")).unwrap(),
+                vec![b'y'; round + 1]
+            );
+            assert!(!worker_temp.join("rch-cargo-cache-staging-worker").exists());
+            assert!(!source.join("rch-cargo-cache-staging-worker").exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_staging_cargo_cache_is_in_existing_gc_inventory() {
+        use rch_common::gc_roots::derive_gc_roots;
+        use rch_common::remediation_config::PooledTargetConfig;
+        use rch_common::stale_target_reap::{
+            GcClass, enumerate_targets_command_for_roots, parse_target_entries,
+        };
+
+        let retained = tempfile::Builder::new()
+            .prefix("rch-cargo-inventory-")
+            .tempdir_in("/tmp")
+            .unwrap()
+            .keep();
+        let staging = retained.join("staging");
+        let shared = retained.join("shared");
+        let scratch = retained.join("scratch");
+        let cache = staging.join("rch-cargo-cache-w");
+        for directory in [&shared, &scratch, &cache] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(cache.join("registry-object"), b"retained cache").unwrap();
+        let mut worker = worker_with_os(Some("linux"));
+        worker.remote_base = Some(staging.to_str().unwrap().to_owned());
+        let roots = derive_gc_roots(
+            &PooledTargetConfig {
+                remote_base: shared.to_str().unwrap().to_owned(),
+                ..Default::default()
+            },
+            &[],
+        )
+        .with_worker_remote_base(&worker);
+        assert!(roots.rejected.is_empty());
+        let command = enumerate_targets_command_for_roots(&roots.scan_bases()).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .env("TMPDIR", &scratch)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let entries = parse_target_entries(&String::from_utf8(output.stdout).unwrap());
+        assert!(entries.iter().any(|entry| {
+            entry.path == cache.to_str().unwrap() && entry.class() == GcClass::CargoCache
+        }));
+        assert!(cache.join("registry-object").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_home_boundary_unavailable_selected_base_refuses_before_workload() {
+        let _guard = test_guard!();
+        let retained = tempfile::tempdir().unwrap().keep();
+        let source = retained.join("source");
+        let worker_temp = retained.join("worker temp");
+        for directory in [&source, &worker_temp] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let missing = retained.join("unavailable staging");
+        let script = source.join("cargo-cache-probe.sh");
+        std::fs::write(&script, "printf started > workload-started\n").unwrap();
+        let requested = format!("sh {}", shell_words::quote(script.to_str().unwrap()));
+        let worker = WorkerId::new("staging-worker");
+        let pipeline = cargo_home_boundary_pipeline(&source)
+            .with_compilation_kind(Some(CompilationKind::Job))
+            .with_cargo_disk_cache(&requested, &worker)
+            .with_cargo_disk_cache_base(missing.to_str().unwrap())
+            .unwrap();
+        let workload = crate::hook::add_cargo_isolation(
+            &requested,
+            &worker,
+            pipeline.uses_managed_cargo_cache(),
+            false,
+            false,
+        );
+        let command = pipeline.build_remote_command(&workload, None);
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .current_dir(&retained)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &retained)
+            .env("TMPDIR", &worker_temp)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!source.join("workload-started").exists());
+        assert!(!worker_temp.join("rch-cargo-cache-staging-worker").exists());
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_disk_cache_base_requires_safe_default_cache_provenance() {
+        let worker = WorkerId::new("staging-worker");
+        let default = cargo_home_boundary_pipeline(Path::new("/worker/source"))
+            .with_cargo_disk_cache("cargo check", &worker);
+        for invalid in [
+            "/",
+            "/tmp",
+            "relative",
+            "/worker/../outside",
+            "/worker\ncache",
+        ] {
+            assert!(
+                default.clone().with_cargo_disk_cache_base(invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
+        let selected = default
+            .with_cargo_disk_cache_base("/worker/staging///")
+            .unwrap();
+        assert_eq!(
+            selected.cargo_disk_cache_base.as_deref(),
+            Some("/worker/staging")
+        );
+        let changed = selected.with_cargo_disk_cache("gcc -c main.c", &worker);
+        assert!(changed.cargo_disk_cache_base.is_none());
+        assert!(!changed.uses_managed_cargo_cache());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cargo_home_boundary_preserves_explicit_home_streams_and_exit() {
         let _guard = test_guard!();
         let retained = tempfile::tempdir().unwrap().keep();
@@ -16877,13 +25052,25 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
             shell_words::quote(explicit_home.to_str().unwrap()),
             shell_words::quote(inner)
         );
+        let worker = WorkerId::new("cache-worker");
+        let unused_staging = retained.join("unused staging");
+        let pipeline = cargo_home_boundary_pipeline(&source)
+            .with_compilation_kind(Some(CompilationKind::Job))
+            .with_cargo_disk_cache(&requested, &worker)
+            .with_cargo_disk_cache_base(unused_staging.to_str().unwrap())
+            .unwrap();
+        let cache = pipeline.cargo_disk_cache.as_ref().unwrap();
+        assert!(cache.verified);
+        assert_eq!(cache.additional_home.as_deref(), explicit_home.to_str());
+        assert!(pipeline.cargo_disk_cache_base.is_none());
         let workload = crate::hook::add_cargo_isolation(
             &requested,
-            &WorkerId::new("cache-worker"),
+            &worker,
+            pipeline.uses_managed_cargo_cache(),
             false,
             false,
         );
-        let command = cargo_home_boundary_pipeline(&source).build_remote_command(&workload, None);
+        let command = pipeline.build_remote_command(&workload, None);
         let output = std::process::Command::new("sh")
             .args(["-c", &command])
             .current_dir(&retained)
@@ -16896,6 +25083,171 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
             format!("{}\ncargo-out", explicit_home.display()).into_bytes()
         );
         assert_eq!(output.stderr, b"cargo-err");
+        assert!(!unused_staging.exists());
+    }
+
+    /// Execute the real isolation/launch shell with a job argv sentinel. The
+    /// disk plan is tested separately above; this fixture starts no supervisor
+    /// and makes no worker-fleet or compilation claim.
+    #[cfg(unix)]
+    #[test]
+    fn cargo_job_script_preserves_argument_data_and_worker_home() {
+        let _guard = test_guard!();
+        let retained = tempfile::tempdir().unwrap().keep();
+        let worker_base = retained.join("worker volume");
+        let source = retained.join("source");
+        for directory in [&worker_base, &source] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let script = source.join("gate_of_record_job.sh");
+        std::fs::write(
+            &script,
+            "set -eu\nprintf '%s\\0' \"$CARGO_HOME\" \"$@\"\nprintf 'job-stderr' >&2\nexit 42\n",
+        )
+        .unwrap();
+        let args = [
+            "cargo_test_05",
+            "cargo",
+            "-j",
+            "2",
+            "test",
+            "-p",
+            "mtdt-page",
+            "--test",
+            "movement_headings",
+            "-i",
+            "CARGO_HOME=payload",
+        ];
+        let requested = format!(
+            "sh {} {}",
+            shell_words::quote(script.to_str().unwrap()),
+            shell_words::join(args)
+        );
+        let worker = WorkerId::new("cache/worker");
+        let pipeline = cargo_home_boundary_pipeline(&source)
+            .with_env_allowlist(Vec::new())
+            .with_compilation_kind(Some(CompilationKind::Job))
+            .with_cargo_disk_cache(&requested, &worker);
+        let cache = pipeline.cargo_disk_cache.as_ref().unwrap();
+        assert!(cache.verified);
+        assert!(cache.additional_home.is_none());
+        let expected_home = worker_base.canonicalize().unwrap().join(&cache.name);
+        let workload = crate::hook::add_cargo_isolation(
+            &requested,
+            &worker,
+            pipeline.uses_managed_cargo_cache(),
+            false,
+            false,
+        );
+        let command = pipeline.build_remote_command(&workload, None);
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .current_dir(&retained)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &retained)
+            .env("TMPDIR", &worker_base)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(42), "{output:?}");
+        let expected = std::iter::once(expected_home.to_str().unwrap())
+            .chain(args)
+            .flat_map(|value| value.bytes().chain(std::iter::once(0)))
+            .collect::<Vec<_>>();
+        assert_eq!(output.stdout, expected);
+        assert_eq!(output.stderr, b"job-stderr");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captured_non_cargo_job_preserves_home_across_generated_wrappers() {
+        let _guard = test_guard!();
+        let retained = tempfile::tempdir().unwrap().keep();
+        let worker_base = retained.join("worker volume");
+        let source = retained.join("cargo-source-guard");
+        let inherited_home = retained.join("inherited-home");
+        for directory in [&worker_base, &source, &inherited_home] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(
+            source.join("job.sh"),
+            "set -eu\nprintf '%s\\0' \"$CARGO_HOME\" \"${RCH_CH_BASE-unset}\"\nprintf 'job-stderr' >&2\nexit 42\n",
+        )
+        .unwrap();
+        let requested = "sh ./job.sh";
+        assert!(!requested.contains("cargo"));
+        let worker = WorkerId::new("cache-worker");
+        let pipeline = cargo_home_boundary_pipeline(&source)
+            .with_env_allowlist(Vec::new())
+            .with_compilation_kind(Some(CompilationKind::Job))
+            .with_cargo_disk_cache(requested, &worker);
+        assert!(!pipeline.uses_managed_cargo_cache());
+
+        let generated = format!(
+            "sh -c {}",
+            shell_words::quote(&format!(
+                "cd {} && {requested}",
+                shell_words::quote(source.to_str().unwrap())
+            ))
+        );
+        assert!(generated.contains("cargo"));
+        for delegated in [requested.to_owned(), generated] {
+            let workload = crate::hook::add_cargo_isolation(
+                &delegated,
+                &worker,
+                pipeline.uses_managed_cargo_cache(),
+                false,
+                false,
+            );
+            assert_eq!(workload, delegated);
+            let command = pipeline.build_remote_command(&workload, None);
+            assert!(!command.contains("export RCH_CH_BASE"));
+            let output = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .current_dir(&retained)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &retained)
+                .env("TMPDIR", &worker_base)
+                .env("CARGO_HOME", &inherited_home)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(42), "{output:?}");
+            assert_eq!(
+                output.stdout,
+                format!("{}\0unset\0", inherited_home.display()).into_bytes()
+            );
+            assert_eq!(output.stderr, b"job-stderr");
+            assert!(!worker_base.join("rch-cargo-cache-cache-worker").exists());
+        }
+    }
+
+    #[test]
+    fn non_cargo_job_environment_removal_keeps_original_admission() {
+        let worker = WorkerId::new("cache-worker");
+        for requested in [
+            "env -i /bin/true",
+            "env -u CARGO_HOME sh ./job.sh",
+            "CARGO_HOME=relative sh ./job.sh",
+        ] {
+            assert!(!requested.contains("cargo"));
+            let pipeline = disk_budget_test_pipeline(Path::new("/tmp/job-plan"), None, 20)
+                .with_compilation_kind(Some(CompilationKind::Job))
+                .with_cargo_disk_cache(requested, &worker);
+            assert!(!pipeline.uses_managed_cargo_cache(), "{requested}");
+            let workload = crate::hook::add_cargo_isolation(
+                requested,
+                &worker,
+                pipeline.uses_managed_cargo_cache(),
+                false,
+                false,
+            );
+            assert_eq!(workload, requested);
+            let command = pipeline.build_remote_command(&workload, None);
+            assert!(command.contains("\"cargo_cache_required\":false"));
+            assert!(command.contains("\"cargo_cache\":null"));
+            assert!(!command.contains("export RCH_CH_BASE"));
+        }
     }
 
     #[cfg(unix)]
@@ -16949,6 +25301,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         let workload = crate::hook::add_cargo_isolation(
             "cargo build",
             &WorkerId::new("cache-worker"),
+            true,
             false,
             false,
         );
@@ -16956,10 +25309,16 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         let capture = command.find("export RCH_CH_BASE").unwrap();
         assert!(capture < command.find("touch ").unwrap());
         assert!(capture < command.find("&& cd ").unwrap());
-        assert!(capture < command.find("setsid sh -c").unwrap());
+        assert!(capture < command.find("\"$@\" sh -c").unwrap());
         let plain = "printf plain";
         assert_eq!(
-            crate::hook::add_cargo_isolation(plain, &WorkerId::new("cache-worker"), false, false),
+            crate::hook::add_cargo_isolation(
+                plain,
+                &WorkerId::new("cache-worker"),
+                false,
+                false,
+                false
+            ),
             plain
         );
         assert!(
@@ -17092,6 +25451,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         nproc_out: &str,
         mem_total_kb: Option<u64>,
         preset: Option<&str>,
+        reserved_slots: Option<u32>,
     ) -> String {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().expect("tempdir");
@@ -17121,6 +25481,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         let fragment = remote_build_jobs_fragment(
             RemoteBuildJobs::Auto,
             meminfo.to_str().expect("utf8 tempdir"),
+            reserved_slots,
         );
         let script = format!("{fragment}printf '%s' \"${{CARGO_BUILD_JOBS:-unset}}\"");
         let mut cmd = std::process::Command::new("sh");
@@ -17155,7 +25516,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
             ("1", 4, "1"),    // floor never exceeds nproc
         ];
         for (nproc, gib, expected) in cases {
-            let got = run_auto_fragment(nproc, Some(gib * GIB_KB), None);
+            let got = run_auto_fragment(nproc, Some(gib * GIB_KB), None, None);
             assert_eq!(got, expected, "nproc={nproc} mem={gib}GiB");
         }
     }
@@ -17166,13 +25527,48 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         let _guard = test_guard!();
         const GIB_KB: u64 = 1024 * 1024;
         // Worker-side value (e.g. /etc/environment) wins untouched.
-        assert_eq!(run_auto_fragment("16", Some(30 * GIB_KB), Some("5")), "5");
+        assert_eq!(
+            run_auto_fragment("16", Some(30 * GIB_KB), Some("5"), None),
+            "5"
+        );
         // No readable memory fact -> export nothing, cargo keeps its default.
-        assert_eq!(run_auto_fragment("16", None, None), "unset");
+        assert_eq!(run_auto_fragment("16", None, None, None), "unset");
         // Garbage nproc -> export nothing.
         assert_eq!(
-            run_auto_fragment("not-a-number", Some(30 * GIB_KB), None),
+            run_auto_fragment("not-a-number", Some(30 * GIB_KB), None, None),
             "unset"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cpu_slot_grant_bounds_automatic_cargo_jobs_even_when_worker_probes_fail() {
+        const GIB_KB: u64 = 1024 * 1024;
+        for slots in [1, 3, 4, 12] {
+            let expected = slots.min(8).to_string();
+            assert_eq!(
+                run_auto_fragment("64", Some(256 * GIB_KB), None, Some(slots)),
+                expected
+            );
+            assert_eq!(run_auto_fragment("64", None, None, Some(slots)), expected);
+            assert_eq!(
+                run_auto_fragment("unavailable", Some(256 * GIB_KB), None, Some(slots)),
+                expected
+            );
+            assert_eq!(
+                run_auto_fragment("0", Some(256 * GIB_KB), None, Some(slots)),
+                expected
+            );
+        }
+        assert_eq!(
+            run_auto_fragment("64", Some(256 * GIB_KB), Some("7"), Some(3)),
+            "7",
+            "explicit worker settings retain their existing precedence"
+        );
+        assert_eq!(
+            run_auto_fragment("64", Some(16 * GIB_KB), None, Some(4)),
+            "2",
+            "a slot grant must not raise the memory-derived default"
         );
     }
 
@@ -17222,6 +25618,10 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         assert!(
             excludes.iter().any(|e| e == ".rch-go/"),
             "effective excludes must include .rch-go/: {excludes:?}"
+        );
+        assert!(
+            excludes.iter().any(|e| e == ".rch_last_used"),
+            "effective excludes must include .rch_last_used: {excludes:?}"
         );
     }
 
@@ -17392,7 +25792,8 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
             .env_remove("CARGO_BUILD_BUILD_DIR")
             // Nested compiles execute on the worker running this RCH-offloaded
             // test, through its real Cargo rather than recursively offloading.
-            .env("RCH_CARGO_WRAPPER_BYPASS", "1");
+            .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+            .env("RCH_CARGO_WRAPPER_ORIGIN", "rch");
         if checksum {
             command.arg("-Zchecksum-freshness");
         }
@@ -17409,6 +25810,188 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
                     && message["target"]["name"] == "external_fixture"
                     && message["fresh"] == true
             })
+    }
+
+    /// Real Cargo for the bd-4ct7g fixture, run on the machine executing this
+    /// test rather than recursively offloaded, with the pool as target dir.
+    #[cfg(unix)]
+    fn stale_edit_fixture_cargo(directory: &Path, pool: &Path, args: &[&str]) -> Vec<u8> {
+        let cargo = Path::new(env!("CARGO"));
+        let output = std::process::Command::new(cargo)
+            .current_dir(directory)
+            .args(args)
+            .env("CARGO_TARGET_DIR", pool)
+            .env("RUSTC", cargo.with_file_name("rustc"))
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+            .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    /// Build the bd-4ct7g fixture the way a worker does: in the source mirror
+    /// with the pooled target outside it. Returns every compiled target's
+    /// `fresh` flag and what the built program prints.
+    #[cfg(unix)]
+    fn stale_edit_fixture_build(mirror: &Path, pool: &Path) -> (BTreeMap<String, bool>, String) {
+        let messages = stale_edit_fixture_cargo(
+            mirror,
+            pool,
+            &["build", "--offline", "--jobs", "1", "--message-format=json"],
+        );
+        let fresh = String::from_utf8_lossy(&messages)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|message| message["reason"] == "compiler-artifact")
+            .map(|message| {
+                (
+                    message["target"]["name"].as_str().unwrap().to_owned(),
+                    message["fresh"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        let program = std::process::Command::new(pool.join("debug/stale_edit_fixture"))
+            .output()
+            .unwrap();
+        assert!(program.status.success(), "{program:?}");
+        (fresh, String::from_utf8(program.stdout).unwrap())
+    }
+
+    #[cfg(unix)]
+    async fn stale_edit_fixture_sync(pipeline: &TransferPipeline, mirror: &Path) {
+        let output = pipeline
+            .local_source_sync_for_test(&WorkerConfig::default(), mirror)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// bd-4ct7g: an edit made while a remote build of the previous bytes was
+    /// still compiling reached the worker with the dispatcher's mtime. That is
+    /// older than the dep-info Cargo stamps with its compiler's START time, so
+    /// the next build called the stale binary fresh and tests ran old code.
+    /// Real rsync runs the production checksum upload argv (the policy of every
+    /// Cargo dependency-graph command) into a local mirror and real Cargo
+    /// judges freshness against a pooled target outside it; only SSH is absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checksum_upload_rebuilds_an_edit_made_during_an_in_flight_build() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("dispatcher");
+        let mirror = dir.path().join("worker-mirror");
+        let pool = dir.path().join("worker-pool");
+        std::fs::create_dir_all(local.join("src")).unwrap();
+        std::fs::create_dir_all(local.join("helper/src")).unwrap();
+        std::fs::create_dir_all(&mirror).unwrap();
+        std::fs::write(
+            local.join("Cargo.toml"),
+            "[package]\nname='stale_edit_fixture'\nversion='0.1.0'\nedition='2021'\n\
+             [workspace]\n[dependencies]\nhelper={path='helper'}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join("helper/Cargo.toml"),
+            "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join("helper/src/lib.rs"),
+            "pub fn name() -> &'static str { \"helper\" }\n",
+        )
+        .unwrap();
+        // Same length either way: only the bytes differ.
+        let main =
+            |word: &str| format!("fn main() {{ println!(\"{{}} {word}\", helper::name()); }}\n");
+        std::fs::write(local.join("src/main.rs"), main("old")).unwrap();
+        // Like a real project, the dispatcher owns the lockfile; a worker-made
+        // one would be surplus to the deleting upload's no-delta proof.
+        stale_edit_fixture_cargo(&local, &pool, &["generate-lockfile", "--offline"]);
+        let pipeline = TransferPipeline::new(
+            local.clone(),
+            "stale-edit".into(),
+            "abcdef".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(mirror.to_str().unwrap())
+        .with_sync_checksum(true);
+        let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+
+        // Job A uploads the old bytes. The agent edits the file before job A's
+        // compiler starts, so job A builds the old bytes after the edit time.
+        stale_edit_fixture_sync(&pipeline, &mirror).await;
+        std::fs::write(local.join("src/main.rs"), main("new")).unwrap();
+        let (_, printed) = stale_edit_fixture_build(&mirror, &pool);
+        assert_eq!(printed, "helper old\n");
+
+        // Job B uploads the edit and must run the edited program.
+        let helper = mirror.join("helper/src/lib.rs");
+        let helper_stamp = modified(&helper);
+        stale_edit_fixture_sync(&pipeline, &mirror).await;
+        assert_eq!(
+            std::fs::read_to_string(mirror.join("src/main.rs")).unwrap(),
+            main("new")
+        );
+        let (fresh, printed) = stale_edit_fixture_build(&mirror, &pool);
+        assert_eq!(
+            printed, "helper new\n",
+            "Cargo reused the binary built from the pre-edit bytes: {fresh:?}"
+        );
+        assert_eq!(fresh.get("stale_edit_fixture"), Some(&false), "{fresh:?}");
+        // Unchanged inputs keep their stamps, so warm artifacts stay fresh.
+        assert_eq!(fresh.get("helper"), Some(&true), "{fresh:?}");
+        assert_eq!(modified(&helper), helper_stamp);
+
+        // Repeating the upload without edits restamps and rebuilds nothing.
+        let edited_stamp = modified(&mirror.join("src/main.rs"));
+        stale_edit_fixture_sync(&pipeline, &mirror).await;
+        assert_eq!(modified(&mirror.join("src/main.rs")), edited_stamp);
+        let (fresh, printed) = stale_edit_fixture_build(&mirror, &pool);
+        assert_eq!(printed, "helper new\n");
+        assert!(fresh.values().all(|fresh| *fresh), "{fresh:?}");
+
+        // A source-content receipt's no-delta proof accepts the restamped
+        // mirror, and still refuses bytes that differ at equal size and mtime.
+        let barrier = || {
+            let args = command_args(&pipeline.build_source_content_rsync_barrier_command(
+                &WorkerConfig::default(),
+                &pipeline.get_effective_excludes(),
+                SourceContentBarrier::Ordinary,
+            ));
+            let mut rsync = std::process::Command::new("rsync");
+            rsync.env("LC_ALL", "C");
+            let mut index = 0;
+            while index + 1 < args.len() {
+                if matches!(args[index].as_str(), "-e" | "--rsync-path") {
+                    index += 2;
+                } else {
+                    rsync.arg(&args[index]);
+                    index += 1;
+                }
+            }
+            rsync.arg(format!("{}/", mirror.display()));
+            source_content_barrier::verify_output(&rsync.output().unwrap())
+        };
+        barrier().unwrap();
+        std::fs::write(mirror.join("src/main.rs"), main("odd")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(mirror.join("src/main.rs"))
+            .unwrap()
+            .set_modified(edited_stamp)
+            .unwrap();
+        assert!(barrier().is_err());
     }
 
     #[test]
@@ -17452,6 +26035,65 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn source_retention_capability_requires_the_matching_native_worker() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let capability = TransferPipeline::remote_tree_retention_capability_command();
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &capability])
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
+            .env("PATH", directory.path().join("no-tools"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"RCH_SOURCE_RETENTION_CAPABLE\n");
+        assert!(output.stderr.is_empty(), "{output:?}");
+
+        let retention = TransferPipeline::remote_tree_retention_command(
+            "/absent/source",
+            "/absent/retained",
+            "1234567890abcdef1234567890abcdef",
+            false,
+        )
+        .unwrap();
+        for (name, script) in [
+            ("missing", None),
+            ("old", Some("#!/bin/sh\nexit 2\n")),
+            (
+                "bad-status",
+                Some("#!/bin/sh\nprintf 'rch-wkr source-retain v1\\n'; exit 3\n"),
+            ),
+            (
+                "bad-version",
+                Some("#!/bin/sh\nprintf 'rch-wkr source-retain v0\\n'\n"),
+            ),
+        ] {
+            let binary = directory.path().join(name);
+            if let Some(script) = script {
+                std::fs::write(&binary, script).unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            for command in [&capability, &retention] {
+                let output = std::process::Command::new("/bin/sh")
+                    .args(["-c", command])
+                    .env("RCH_WKR_BIN", &binary)
+                    .env("PATH", directory.path().join("no-tools"))
+                    .output()
+                    .unwrap();
+                assert_eq!(output.status.code(), Some(74), "{name}: {output:?}");
+                assert!(output.stdout.is_empty(), "{name}: {output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("RCH_SOURCE_RETENTION_REFUSED:"),
+                    "{name}: {output:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn native_retained_source(
         source: &Path,
         retained: &Path,
@@ -17467,6 +26109,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         .unwrap();
         std::process::Command::new("/bin/sh")
             .args(["-c", &command])
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .expect("execute actual retained-source command")
     }
@@ -17612,6 +26255,95 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
     }
 
     #[cfg(target_os = "linux")]
+    fn native_freshness_shell() -> std::process::Command {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
+            // The complete source-freshness path needs only the shell's
+            // builtins and the matching native worker, including recovery.
+            .env("PATH", "");
+        command
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_freshness_requires_matching_worker_before_touching_source() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = tempfile::tempdir().unwrap().keep();
+        let source = fixture.join("source with ' quotes");
+        std::fs::create_dir(&source).unwrap();
+        let input = source.join("input");
+        std::fs::write(&input, b"selected source").unwrap();
+        let before = std::fs::metadata(&input).unwrap().modified().unwrap();
+        let pipeline = TransferPipeline::new(
+            source.clone(),
+            "freshness".into(),
+            "capability".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(source.to_str().unwrap())
+        .with_remote_cargo_target_dir_override(fixture.join("pool").to_str().unwrap());
+        let command = pipeline
+            .clean_overlay_source_refresh_command(&"a".repeat(64))
+            .unwrap();
+        for (name, script) in [
+            ("missing", None),
+            ("old", Some("#!/bin/sh\nexit 2\n")),
+            (
+                "bad-status",
+                Some("#!/bin/sh\nprintf 'rch-wkr source-freshness v1\\n'; exit 3\n"),
+            ),
+            (
+                "bad-version",
+                Some("#!/bin/sh\nprintf 'rch-wkr source-freshness v0\\n'\n"),
+            ),
+            (
+                "extra-output",
+                Some("#!/bin/sh\nprintf 'banner\\nrch-wkr source-freshness v1\\n'\n"),
+            ),
+        ] {
+            let binary = fixture.join(name);
+            if let Some(script) = script {
+                std::fs::write(&binary, script).unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &command])
+                .env("RCH_WKR_BIN", binary)
+                .env("PATH", "")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(74), "{name}: {output:?}");
+            assert!(output.stdout.is_empty(), "{name}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("RCH_SOURCE_FRESHNESS_UNAVAILABLE:"),
+                "{name}: {output:?}"
+            );
+            assert_eq!(std::fs::read(&input).unwrap(), b"selected source");
+            assert_eq!(
+                std::fs::metadata(&input).unwrap().modified().unwrap(),
+                before
+            );
+            assert!(
+                !fixture
+                    .join("source with ' quotes.freshness-epoch-v1")
+                    .exists()
+            );
+        }
+
+        let output = native_freshness_shell()
+            .args(["-c", &command])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with("RCH_SOURCE_FRESHNESS_V2 "));
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(std::fs::read(&input).unwrap(), b"selected source");
+    }
+
+    #[cfg(target_os = "linux")]
     fn native_owned_source_freshness(
         pipeline: &TransferPipeline,
         identity: &str,
@@ -17629,7 +26361,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
                 mark_verified,
             )
             .unwrap();
-        std::process::Command::new("/bin/sh")
+        native_freshness_shell()
             .args(["-c", &command])
             .output()
             .unwrap()
@@ -17795,23 +26527,21 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
                     std::fs::write(source.join("input"), b"B").unwrap();
                 }
                 "before-ledger" => {
-                    // Run the exact durable preparation prefix but stop before
-                    // the shared ledger executes, as an interrupted SSH can.
-                    let output = std::process::Command::new("python3")
-                        .args([
-                            "-I",
-                            "-c",
-                            TransferPipeline::owned_source_refresh_preparation_script(),
-                        ])
-                        .arg(&source)
-                        .arg(&pool)
-                        .arg(control.join("epoch-v1"))
-                        .arg(&identity)
-                        .arg(unfinished)
-                        .arg("refresh")
-                        .output()
-                        .unwrap();
-                    assert!(output.status.success(), "{output:?}");
+                    // Model an interrupted request after its new intent was
+                    // durable but before the shared ledger changed. Worker
+                    // unit tests inject that failure into the actual writer.
+                    let intent = serde_json::json!({
+                        "schema": "rch.source_freshness_attempt.v1",
+                        "source_root": source,
+                        "target_root": pool,
+                        "content_identity": identity,
+                        "attempt": unfinished,
+                    });
+                    std::fs::write(
+                        control.join("current-attempt-v1"),
+                        serde_json::to_vec(&intent).unwrap(),
+                    )
+                    .unwrap();
                 }
                 "malformed-attempt" => {
                     std::fs::write(control.join("current-attempt-v1"), b"incomplete attempt")
@@ -18103,7 +26833,7 @@ fn main() {
             let identity = blake3::hash(format!("selected-commit-{run}").as_bytes())
                 .to_hex()
                 .to_string();
-            let refresh = std::process::Command::new("sh")
+            let refresh = native_freshness_shell()
                 .args([
                     "-c",
                     &pipeline
@@ -18142,6 +26872,7 @@ fn main() {
                 .env("CARGO_TARGET_DIR", &pool)
                 .env_remove("CARGO_BUILD_BUILD_DIR")
                 .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
                 .env("RCH_FRESHNESS_BUILD_COUNT", &counter)
                 .env("RCH_EXPECTED_EFFECT", expected)
                 .output()
@@ -18207,7 +26938,7 @@ fn main() {
                 let identity = blake3::hash(format!("whole-closure-{run}").as_bytes())
                     .to_hex()
                     .to_string();
-                let output = std::process::Command::new("sh")
+                let output = native_freshness_shell()
                     .args([
                         "-c",
                         &pipeline
@@ -18280,7 +27011,7 @@ fn main() {
         };
         let identity = "a".repeat(64);
         let run = || {
-            std::process::Command::new("sh")
+            native_freshness_shell()
                 .args([
                     "-c",
                     &pipeline
@@ -18305,9 +27036,9 @@ fn main() {
             std::fs::metadata(&outside).unwrap().modified().unwrap(),
             outside_time
         );
-        // Deterministic I/O fault injection into the real helper, rather than a
-        // chmod test that silently passes under a root worker. An unreadable
-        // artifact subtree must not be omitted from the freshness upper bound.
+        // A substituted artifact pool must refuse before touching timestamps
+        // or publishing either control. Worker unit tests also inject a scan
+        // I/O failure into the real walker, including under a root worker.
         std::fs::create_dir(&pool).unwrap();
         let saved_epoch = std::fs::read(&epoch).unwrap();
         let saved_ledger = std::fs::read(&ledger).unwrap();
@@ -18316,24 +27047,13 @@ fn main() {
             .unwrap()
             .modified()
             .unwrap();
-        let fault_script = format!(
-            "import os, sys\noriginal_scandir = os.scandir\ndef unreadable_pool(path):\n    if path == sys.argv[2]:\n        raise PermissionError('injected unreadable artifact pool')\n    return original_scandir(path)\nos.scandir = unreadable_pool\n{}",
-            TransferPipeline::clean_overlay_freshness_ledger_script()
-        );
-        let failed = std::process::Command::new("python3")
-            .args(["-c", &fault_script])
-            .arg(&root)
-            .arg(&pool)
-            .arg(&epoch)
-            .arg(&identity)
-            .output()
-            .unwrap();
+        let retained_pool = retained.join("retained-pool");
+        std::fs::rename(&pool, &retained_pool).unwrap();
+        symlink(&outside, &pool).unwrap();
+        let failed = run();
         assert!(
             !failed.status.success(),
-            "unreadable artifacts must fail closed"
-        );
-        assert!(
-            String::from_utf8_lossy(&failed.stderr).contains("injected unreadable artifact pool")
+            "substituted artifacts must fail closed: {failed:?}"
         );
         assert_eq!(std::fs::read(&epoch).unwrap(), saved_epoch);
         assert_eq!(std::fs::read(&ledger).unwrap(), saved_ledger);
@@ -18344,6 +27064,8 @@ fn main() {
                 .unwrap(),
             before_failure
         );
+        std::fs::rename(&pool, retained.join("retained-pool-link")).unwrap();
+        std::fs::rename(&retained_pool, &pool).unwrap();
         std::fs::rename(&root, retained.join("retired-first")).unwrap();
         materialize();
         // A valid ledger with a different commit marker models interruption
@@ -18412,7 +27134,7 @@ fn main() {
         let first = "a".repeat(64);
         let second = "b".repeat(64);
         let run = |identity: &str| {
-            std::process::Command::new("sh")
+            native_freshness_shell()
                 .args([
                     "-c",
                     &pipeline
@@ -18571,7 +27293,7 @@ fn main() {
                 .with_remote_path_override(root.to_string_lossy().into_owned())
                 .with_remote_cargo_target_dir_override(pool.to_string_lossy().into_owned());
                 assert!(
-                    std::process::Command::new("sh")
+                    native_freshness_shell()
                         .args([
                             "-c",
                             &pipeline
@@ -18704,18 +27426,24 @@ fn main() {
     fn remote_timeout_kill_script_shape_and_parse() {
         let script = remote_timeout_kill_script("/tmp/rch-run/proj-abc/42.pgid", 42);
         assert!(script.contains("/tmp/rch-run/proj-abc/42.pgid"));
+        // The identity protocol ships as one escaped double-quoted literal
+        // (rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT), so its `"` and `$`
+        // appear backslash-escaped in the generated script.
         // Group kill with NO `--` (dash's kill builtin mishandles it).
-        assert!(script.contains("kill -\"$1\" -\"$rch_pgid\""));
+        assert!(script.contains(r#"kill -\"\$1\" -\"\$rch_pgid\""#));
         assert!(!script.contains("kill -KILL -- "));
         // Boot/start identity and a process-table observation guard group signals.
         assert!(script.contains("rch_remote_leader_matches || return 43"));
-        assert!(script.contains("ps -e -L -o pid= -o lwp= -o pgid= -o stat= -o nlwp="));
+        assert!(script.contains("ps -e -o pid= -o lwp= -o pgid= -o s= -o nlwp="));
+        assert!(
+            script.contains(r#"ps -L -q \"\$pids\" -o pid= -o lwp= -o pgid= -o stat= -o nlwp="#)
+        );
         assert!(script.contains("rch_remote_cancel \"$f\" 42 kill"));
         assert!(script.contains("RCH_E104_KILL=verified_dead"));
         assert!(script.contains("RCH_E104_KILL=still_alive"));
 
         assert_eq!(
-            parse_remote_timeout_kill_output("noise\nRCH_E104_KILL=verified_dead\n"),
+            parse_remote_timeout_kill_output("RCH_E104_KILL=verified_dead\n"),
             Some(RemoteTimeoutCleanup::Verified)
         );
         assert_eq!(
@@ -18731,7 +27459,47 @@ fn main() {
             parse_remote_timeout_kill_output("RCH_E104_KILL=still_alive"),
             Some(RemoteTimeoutCleanup::Unverified)
         );
+        assert_eq!(
+            parse_remote_timeout_kill_output("RCH_E104_KILL=unverified\n"),
+            Some(RemoteTimeoutCleanup::Unverified)
+        );
         assert_eq!(parse_remote_timeout_kill_output("garbage"), None);
+    }
+
+    #[test]
+    fn remote_timeout_kill_output_requires_one_complete_receipt() {
+        for valid in [
+            "RCH_E104_KILL=verified_dead",
+            "RCH_E104_KILL=verified_dead\n",
+        ] {
+            assert_eq!(
+                parse_remote_timeout_kill_output(valid),
+                Some(RemoteTimeoutCleanup::Verified)
+            );
+        }
+        for invalid in [
+            "noise\nRCH_E104_KILL=verified_dead\n",
+            "RCH_E104_KILL=verified_dead\nnoise\n",
+            "RCH_E104_KILL=verified_dead\nRCH_E104_KILL=unknown\n",
+            "RCH_E104_KILL=unknown\nRCH_E104_KILL=verified_dead\n",
+            "RCH_E104_KILL=still_alive\nRCH_E104_KILL=verified_dead\n",
+            "RCH_E104_KILL=verified_dead\nRCH_E104_KILL=still_alive\n",
+            "RCH_E104_KILL=verified_dead\nRCH_E104_KILL=verified_dead\n",
+            "RCH_E104_KILL=verified_dead\n\n",
+            "\nRCH_E104_KILL=verified_dead\n",
+            " RCH_E104_KILL=verified_dead\n",
+            "RCH_E104_KILL=verified_dead \n",
+            "RCH_E104_KILL=verified_dead\r\n",
+            "RCH_E104_KILL=verified_dead\0",
+            "RCH_E104_KILL=record_absent\nRCH_E104_KILL=verified_dead\n",
+            "RCH_E104_KILL=record_absent\nnoise\n",
+        ] {
+            assert_eq!(
+                parse_remote_timeout_kill_output(invalid),
+                None,
+                "ambiguous cleanup output must retain quarantine: {invalid:?}"
+            );
+        }
     }
 
     /// Issue #62: the typed timeout error must keep the exact message prefix
@@ -18903,6 +27671,7 @@ fn main() {
             let output = Command::new("sh") // ubs:ignore — production verifier over this test's owned record
                 .arg("-c")
                 .arg(remote_timeout_kill_script(pgf.to_str().unwrap(), 42))
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
                 .output()
                 .unwrap();
             assert_eq!(
@@ -18918,7 +27687,14 @@ fn main() {
         std::fs::write(&pgf, &record).unwrap();
 
         let script = remote_timeout_kill_script(pgf.to_str().unwrap(), 42);
-        let output = Command::new("sh").arg("-c").arg(&script).output().unwrap(); // ubs:ignore — production kill script with this test's owned PGID path
+        // Verify with the candidate rch-wkr: without RCH_WKR_BIN the script
+        // locates the host's installed release, which cannot prove the group dead.
+        let output = Command::new("sh") // ubs:ignore — production kill script with this test's owned PGID path
+            .arg("-c")
+            .arg(&script)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
+            .output()
+            .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         // Safety net regardless of assertions.
         let _ = Command::new("sh") // ubs:ignore — test-owned process group; PGID parsed as positive integer above
@@ -18936,6 +27712,7 @@ fn main() {
         let retry = Command::new("sh") // ubs:ignore — production retry over the test's recorded identity
             .arg("-c")
             .arg(&script)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .unwrap();
         assert_eq!(
@@ -18947,7 +27724,12 @@ fn main() {
         // Missing identity cannot prove the remote command never started.
         let missing = dir.join("never-started.pgid");
         let script = remote_timeout_kill_script(missing.to_str().unwrap(), 42);
-        let output = Command::new("sh").arg("-c").arg(&script).output().unwrap(); // ubs:ignore — production missing-PGID script over this test's owned path
+        let output = Command::new("sh") // ubs:ignore — production missing-PGID script over this test's owned path
+            .arg("-c")
+            .arg(&script)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
+            .output()
+            .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         assert_eq!(
             parse_remote_timeout_kill_output(&stdout),
@@ -19017,7 +27799,16 @@ fn main() {
         assert!(!command.contains("/.rch-run/"));
         assert!(command.contains("RCH_REMOTE_PROCESS_V1:"));
         assert!(command.contains("rch_remote_record \"$1\" \"$4\""));
-        assert!(command.contains("setsid sh -c"));
+        assert!(command.contains("*) set -- setsid;;"));
+        assert!(command.contains("then set -- \"$RCH_WKR\" setsid; else"));
+        assert!(
+            command.contains(
+                "deploy the matching rch-wkr' >&2; set -- rch-wkr-setsid-unavailable; fi;;"
+            )
+        );
+        assert!(command.contains("rch_wkr_locate()"));
+        assert!(command.contains("command -v \"$1\""));
+        assert!(command.contains("\"$@\" sh -c"));
         assert!(command.contains(&remote_pgid_file));
     }
 
@@ -19596,15 +28387,13 @@ fn main() {
         .unwrap();
         assert_eq!(
             selected.into_keys().collect::<Vec<_>>(),
-            [
-                "ignored/release/kept.exe",
-                "x86_64-pc-windows-msvc/release/app.exe"
-            ]
+            ["x86_64-pc-windows-msvc/release/app.exe"]
         );
         for path in [
             "private.txt",
             "Cargo.toml",
             "private-build/release/secret.exe",
+            "ignored/release/kept.exe",
         ] {
             assert!(
                 recovered
@@ -19615,10 +28404,7 @@ fn main() {
         }
         recovered
             .validate_staged_artifact_paths(
-                &[
-                    PathBuf::from("ignored/release/kept.exe"),
-                    PathBuf::from("x86_64-pc-windows-msvc/release/app.exe"),
-                ],
+                &[PathBuf::from("x86_64-pc-windows-msvc/release/app.exe")],
                 &patterns,
             )
             .unwrap();
@@ -20581,6 +29367,356 @@ Total file size: 123 bytes";
         );
     }
 
+    #[cfg(target_os = "linux")]
+    fn counted_artifact_peer(delay: &str) -> (PathBuf, TransferPipeline, WorkerConfig) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap()
+            .keep();
+        let source = root.join("worker");
+        let caller = root.join("caller");
+        let stage = root.join("stage");
+        for directory in [&source, &caller, &stage] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(caller.join("Cargo.lock"), b"caller lockfile sentinel\n").unwrap();
+        std::fs::write(caller.join("source.rs"), b"caller source sentinel\n").unwrap();
+        let peer = root.join("counted-rsync");
+        let calls = escape(root.join("calls").to_string_lossy()).into_owned();
+        let warnings = escape(root.join("warnings").to_string_lossy()).into_owned();
+        let malformed = escape(root.join("malformed").to_string_lossy()).into_owned();
+        std::fs::write(
+            &peer,
+            format!(
+                r#"#!/bin/sh
+case "$1" in --version|-V) exec /usr/bin/rsync "$@" ;; esac
+phase=payload
+for arg do
+    if [ "$arg" = --dry-run ]; then phase=selection; fi
+done
+printf '%s\n' "$phase" >> {calls}
+sleep {delay}
+if [ -f {warnings} ]; then printf '%s\n' 'rsync: partial transfer: Permission denied (13)' >&2; fi
+if [ "$phase" = selection ] && [ -f {malformed} ]; then
+    printf '%s\n' 'Total file size: 0 bytes'
+    exit 0
+fi
+exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift; exec \"\$@\"' rch-local-peer"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&peer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = TransferPipeline::new(
+            caller,
+            "empty-artifacts".into(),
+            "empty-artifacts".into(),
+            TransferConfig {
+                rsync_bin: Some(peer.to_string_lossy().into_owned()),
+                retry: RetryConfig {
+                    max_attempts: 1,
+                    total_timeout_ms: 5_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_local_root(stage)
+        .with_remote_path_override(source.to_str().unwrap());
+        (root, pipeline, worker_with_os(None))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn artifact_peer_calls(root: &Path) -> usize {
+        std::fs::read_to_string(root.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn verified_empty_artifacts_omit_one_remote_call_in_both_collectors() {
+        let _guard = test_guard!();
+        let _real = RealTransport::pin();
+        let (root, pipeline, worker) = counted_artifact_peer("0");
+        std::fs::create_dir_all(root.join("worker/target/debug")).unwrap();
+        std::fs::write(
+            root.join("worker/target/debug/cache.rmeta"),
+            b"worker cache",
+        )
+        .unwrap();
+        let patterns = default_rust_test_artifact_patterns();
+        for streaming in [false, true] {
+            let before = artifact_peer_calls(&root);
+            let result = if streaming {
+                pipeline
+                    .retrieve_artifacts_streaming(&worker, &patterns, |_| {})
+                    .await
+            } else {
+                pipeline.retrieve_artifacts(&worker, &patterns).await
+            }
+            .unwrap();
+            assert_eq!(artifact_peer_calls(&root) - before, 1);
+            assert_eq!(result.matched_regular_files, Some(0));
+            assert!(result.manifest_regular_files.is_empty());
+            assert_eq!(result.stats.files_transferred, 0);
+            assert_eq!(std::fs::read_dir(root.join("stage")).unwrap().count(), 0);
+        }
+        assert_eq!(
+            std::fs::read(root.join("caller/Cargo.lock")).unwrap(),
+            b"caller lockfile sentinel\n"
+        );
+        assert_eq!(
+            std::fs::read(root.join("caller/source.rs")).unwrap(),
+            b"caller source sentinel\n"
+        );
+        // A declared directory is itself caller output, even with no files.
+        std::fs::create_dir(root.join("worker/reports")).unwrap();
+        let before = artifact_peer_calls(&root);
+        pipeline
+            .retrieve_result_dir(&worker, Path::new("reports"))
+            .await
+            .unwrap();
+        assert_eq!(artifact_peer_calls(&root) - before, 2);
+        assert!(root.join("stage/reports").is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn verified_empty_selection_rechecks_control_after_probe() {
+        let _guard = test_guard!();
+        let _real = RealTransport::pin();
+        let (root, pipeline, worker) = counted_artifact_peer("0");
+        let (cancel, receiver) = tokio::sync::watch::channel(false);
+        let pipeline = pipeline.with_retrieval_control(receiver.clone(), TokioInstant::now());
+        let plan = pipeline
+            .artifact_retrieval_plan(
+                &worker,
+                &pipeline.remote_path(),
+                &default_rust_test_artifact_patterns(),
+            )
+            .await
+            .unwrap();
+        assert!(plan.empty_selection.is_some());
+        assert_eq!(plan.retry_config.total_timeout_ms, 30_000);
+        assert_eq!(artifact_peer_calls(&root), 1);
+
+        // Exercise the exact synchronous gate used by both empty returns after
+        // obtaining a real empty proof. A recovery request can arrive after
+        // that process has exited and been reaped; it still needs its typed
+        // acknowledgment, without another process or an asynchronous gap.
+        for operation in ["retrieve_artifacts", "retrieve_artifacts_streaming"] {
+            pipeline
+                .check_retrieval_control(&plan.retry_config, operation)
+                .unwrap();
+        }
+        cancel.send(true).unwrap();
+        for operation in ["retrieve_artifacts", "retrieve_artifacts_streaming"] {
+            let error = pipeline
+                .check_retrieval_control(&plan.retry_config, operation)
+                .unwrap_err();
+            assert!(error.is::<RetrievalCancelled>());
+        }
+
+        // Distinct budgets make this a deterministic absolute-deadline
+        // regression: passing a larger probe allowance cannot authorize a
+        // result after the selected plan's deadline. Current size planning
+        // never shrinks its configured allowance, but the gate must enforce
+        // the plan it receives independently of that policy.
+        cancel.send(false).unwrap();
+        let expired = pipeline
+            .with_retrieval_control(receiver, TokioInstant::now() - Duration::from_secs(60));
+        let probe_allowance = RetryConfig {
+            total_timeout_ms: 120_000,
+            ..plan.retry_config.clone()
+        };
+        expired
+            .check_retrieval_control(&probe_allowance, "estimate_artifact_retrieval")
+            .unwrap();
+        for operation in ["retrieve_artifacts", "retrieve_artifacts_streaming"] {
+            let error = expired
+                .check_retrieval_control(&plan.retry_config, operation)
+                .unwrap_err();
+            assert!(error.to_string().contains("retrieval deadline exceeded"));
+        }
+        assert_eq!(artifact_peer_calls(&root), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn empty_artifact_shortcut_preserves_zero_byte_reports_symlinks_and_checksum_noops() {
+        let _guard = test_guard!();
+        let _real = RealTransport::pin();
+        for streaming in [false, true] {
+            for case in ["empty-file", "report", "checksum-noop", "symlink"] {
+                let (root, pipeline, worker) = counted_artifact_peer("0");
+                let source = root.join("worker/junit.xml");
+                let destination = root.join("stage/junit.xml");
+                if case == "symlink" {
+                    std::fs::write(root.join("worker/report-target"), b"report").unwrap();
+                    std::os::unix::fs::symlink("report-target", &source).unwrap();
+                } else {
+                    let contents: &[u8] = if case == "empty-file" {
+                        b""
+                    } else {
+                        b"report\n"
+                    };
+                    std::fs::write(&source, contents).unwrap();
+                    if case == "checksum-noop" {
+                        std::fs::write(&destination, contents).unwrap();
+                        let modified = std::fs::metadata(&source).unwrap().modified().unwrap();
+                        std::fs::File::options()
+                            .write(true)
+                            .open(&destination)
+                            .unwrap()
+                            .set_times(std::fs::FileTimes::new().set_modified(modified))
+                            .unwrap();
+                    }
+                }
+                let patterns = default_rust_test_artifact_patterns();
+                let result = if streaming {
+                    pipeline
+                        .retrieve_artifacts_streaming(&worker, &patterns, |_| {})
+                        .await
+                } else {
+                    pipeline.retrieve_artifacts(&worker, &patterns).await
+                }
+                .unwrap();
+                assert_eq!(
+                    artifact_peer_calls(&root),
+                    2,
+                    "{case}, streaming={streaming}"
+                );
+                if case == "symlink" {
+                    assert_eq!(
+                        std::fs::read_link(&destination).unwrap(),
+                        Path::new("report-target")
+                    );
+                } else {
+                    assert_eq!(
+                        std::fs::read(&destination).unwrap(),
+                        std::fs::read(&source).unwrap()
+                    );
+                    assert_eq!(result.matched_regular_files, Some(1));
+                    assert_eq!(result.manifest_regular_files, ["junit.xml"]);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn empty_artifact_shortcut_never_bypasses_uncertain_evidence_or_storage_reserve() {
+        let _guard = test_guard!();
+        let _real = RealTransport::pin();
+        for streaming in [false, true] {
+            for case in ["malformed", "warnings", "reserve", "cancel"] {
+                let (root, mut pipeline, worker) = counted_artifact_peer("0");
+                let (_cancel, receiver) = tokio::sync::watch::channel(case == "cancel");
+                if case == "reserve" {
+                    pipeline.transfer_config.retrieval_min_free_bytes = u64::MAX;
+                } else if case == "cancel" {
+                    pipeline = pipeline.with_retrieval_control(receiver, TokioInstant::now());
+                } else {
+                    std::fs::write(root.join(case), b"enabled").unwrap();
+                }
+                let patterns = default_rust_test_artifact_patterns();
+                let result = if streaming {
+                    pipeline
+                        .retrieve_artifacts_streaming(&worker, &patterns, |_| {})
+                        .await
+                } else {
+                    pipeline.retrieve_artifacts(&worker, &patterns).await
+                };
+                if case == "cancel" {
+                    assert!(result.unwrap_err().is::<RetrievalCancelled>());
+                    assert_eq!(
+                        artifact_peer_calls(&root),
+                        0,
+                        "cancelled selection must not start"
+                    );
+                } else if case == "reserve" {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("insufficient controller retrieval storage")
+                    );
+                    assert_eq!(artifact_peer_calls(&root), 1);
+                } else if case == "warnings" {
+                    assert!(
+                        result.is_err(),
+                        "partial output must remain a delivery error"
+                    );
+                    assert_eq!(artifact_peer_calls(&root), 2);
+                } else {
+                    assert!(result.is_ok());
+                    assert_eq!(
+                        artifact_peer_calls(&root),
+                        2,
+                        "incomplete evidence must retain collection"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn empty_artifact_latency_pairs_real_rsync_with_the_previous_two_call_path() {
+        let _guard = test_guard!();
+        let _real = RealTransport::pin();
+        let (root, pipeline, worker) = counted_artifact_peer("0.25");
+        let patterns = default_rust_test_artifact_patterns();
+        let remote = pipeline.remote_path();
+        let mut previous_ms = Vec::new();
+        let mut optimized_ms = Vec::new();
+        for _ in 0..3 {
+            let before = artifact_peer_calls(&root);
+            let started = std::time::Instant::now();
+            // The incumbent always follows the existing budget/selection
+            // dry-run with a payload rsync, even when no files were selected.
+            let plan = pipeline
+                .artifact_retrieval_plan(&worker, &remote, &patterns)
+                .await
+                .unwrap();
+            assert!(plan.empty_selection.is_some());
+            let copied = pipeline
+                .execute_retrieval_rsync(
+                    &plan.retry_config,
+                    "previous_empty_artifact_collection",
+                    || pipeline.build_retrieve_command(&worker, &remote, &patterns),
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            assert!(copied.status.success());
+            previous_ms.push(started.elapsed().as_millis());
+            assert_eq!(artifact_peer_calls(&root) - before, 2);
+
+            let before = artifact_peer_calls(&root);
+            let started = std::time::Instant::now();
+            let empty = pipeline
+                .retrieve_artifacts(&worker, &patterns)
+                .await
+                .unwrap();
+            optimized_ms.push(started.elapsed().as_millis());
+            assert_eq!(artifact_peer_calls(&root) - before, 1);
+            assert_eq!(empty.matched_regular_files, Some(0));
+        }
+        // Counts are the deterministic latency regression gate. These actual
+        // wall times are a paired local-rsync measurement with injected delay,
+        // not a claim about a real high-latency worker or a complete rch build.
+        eprintln!(
+            "empty-artifact native rsync, injected 250ms/call: previous_ms={previous_ms:?}, optimized_ms={optimized_ms:?}; remote calls 2 -> 1; retained={}",
+            root.display()
+        );
+        assert_eq!(std::fs::read_dir(root.join("stage")).unwrap().count(), 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn clean_overlay_staging_space_refuses_without_deleting_outputs() {
@@ -20685,6 +29821,13 @@ Total file size: 123 bytes";
                 .set_len(112_000_000)
                 .unwrap();
         }
+        for cache in [
+            ".rch-git-archive-cache-v1",
+            "build/.rch-git-archive-cache-v1",
+        ] {
+            std::fs::create_dir_all(source.join(cache)).unwrap();
+            std::fs::write(source.join(cache).join("private.sealed"), b"private source").unwrap();
+        }
         let pipeline = TransferPipeline::new(
             caller.clone(),
             "make".into(),
@@ -20721,6 +29864,8 @@ Total file size: 123 bytes";
             );
             assert!(!stage.join(".rch-clean-overlay-base.tar").exists());
             assert!(!stage.join("build/.rch-clean-overlay-base.tar").exists());
+            assert!(!stage.join(".rch-git-archive-cache-v1").exists());
+            assert!(!stage.join("build/.rch-git-archive-cache-v1").exists());
             for file in ["build/unit", "unit.o", "libunit.a", "a.out", "release.tar"] {
                 assert_eq!(
                     std::fs::read(stage.join(file)).unwrap(),
@@ -20733,22 +29878,54 @@ Total file size: 123 bytes";
         let paths = vec![
             PathBuf::from(".rch-clean-overlay-base.tar"),
             PathBuf::from("build/.rch-clean-overlay-base.tar"),
+            PathBuf::from(".rch-git-archive-cache-v1/private.sealed"),
+            PathBuf::from("build/.rch-git-archive-cache-v1/private.sealed"),
             PathBuf::from("build/unit"),
         ];
         let (admitted, outside) = pipeline
             .partition_staged_artifact_paths(&paths, &patterns)
             .unwrap();
         assert_eq!(admitted, vec![PathBuf::from("build/unit")]);
-        assert_eq!(outside.len(), 2);
+        assert_eq!(outside.len(), 4);
         let priority = vec![
             "+ .rch-clean-overlay-base.tar".into(),
             "+ build/.rch-clean-overlay-base.tar".into(),
+            "+ .rch-git-archive-cache-v1/***".into(),
+            "+ build/.rch-git-archive-cache-v1/***".into(),
         ];
         assert!(
             pipeline
-                .validate_staged_artifact_paths(&paths[..2], &priority)
+                .validate_staged_artifact_paths(&paths[..4], &priority)
                 .is_err()
         );
+        for command in [
+            pipeline.build_retrieve_command(&worker, source.to_str().unwrap(), &priority),
+            pipeline.build_retrieve_streaming_command(&worker, source.to_str().unwrap(), &priority),
+            pipeline.build_result_dir_retrieve_command(
+                &worker,
+                source.to_str().unwrap(),
+                Path::new("build"),
+            ),
+        ] {
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy())
+                .collect();
+            let excluded = args
+                .iter()
+                .position(|arg| {
+                    arg == ".rch-git-archive-cache-v1"
+                        || arg == "--exclude=.rch-git-archive-cache-v1"
+                })
+                .unwrap();
+            if let Some(included) = args.iter().position(|arg| arg == "--include") {
+                assert!(
+                    excluded < included,
+                    "private cache must precede priority includes"
+                );
+            }
+        }
         assert_eq!(
             std::fs::metadata(source.join(".rch-clean-overlay-base.tar"))
                 .unwrap()
@@ -20787,6 +29964,209 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             );
             assert_eq!(std::fs::read(stage.join("a.out")).unwrap(), b"executable");
             assert!(!stage.join(".rch-clean-overlay-base.tar").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cargo_retrieval_exclusions_match_real_rsync_preflight_download_and_staging() {
+        let _guard = test_guard!();
+        let _transport = RealTransport::pin();
+        let retained = tempfile::tempdir().unwrap().keep();
+        let worker = worker_with_os(Some("linux"));
+
+        // Exercise both the target-root pull and the project-root phase, with
+        // cross-target and custom profiles. These are the literal phase rules
+        // persisted after the hook proves required Cargo outputs are safe.
+        for (case, root) in [
+            ("target-root", "debug"),
+            ("cross-target", "aarch64-unknown-linux-gnu/release"),
+            ("project-root", "target/release-perf"),
+        ] {
+            let source = retained.join(case).join("worker");
+            let caller = retained.join(case).join("caller");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::create_dir_all(&caller).unwrap();
+            let selected = [
+                format!("{root}/app"),
+                format!("{root}/app.pdb"),
+                format!("{root}/app.dSYM/Contents/Resources/DWARF/app"),
+                format!("{root}/libfixture.so"),
+                format!("{root}/deps/libfixture-0123456789abcdef.rlib"),
+                format!("{root}/build/fixture/0123456789abcdef/out/fixture-0123456789abcdef"),
+                format!("{root}/.wrapper-shims-extra/helper.bin"),
+                format!("{root}/nested/{root}/.wrapper-shims/helper.bin"),
+                format!("{root}/.directory-rule-with-file-name"),
+            ];
+            let excluded = [
+                format!("{root}/.wrapper-shims/helper.bin"),
+                format!("{root}/.kache-build-script-shims/helper.bin"),
+                format!("{root}/incremental/state.bin"),
+                format!("{root}/.fingerprint/state.json"),
+                format!("{root}/build/fixture/0123456789abcdef/out/generated.rs"),
+                format!("{root}/app.d"),
+            ];
+            let mut selected_bytes = 0_u64;
+            for (index, path) in selected.iter().enumerate() {
+                let path = source.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let bytes = format!("required output {case} {index}\n");
+                selected_bytes += bytes.len() as u64;
+                std::fs::write(path, bytes).unwrap();
+            }
+            for path in &excluded {
+                let path = source.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::File::create(path)
+                    .unwrap()
+                    .set_len(4 * 1024 * 1024)
+                    .unwrap();
+            }
+            let patterns = vec![
+                format!("- /{root}/.wrapper-shims/"),
+                format!("- /{root}/.kache-build-script-shims/"),
+                format!("- /{root}/.directory-rule-with-file-name/"),
+                format!("- {root}/incremental/"),
+                format!("- {root}/.fingerprint/"),
+                format!("- {root}/build/"),
+                format!("- {root}/build/**"),
+                "- *.d".to_string(),
+                format!("+ {root}/build/*/*/out/*-????????????????"),
+                format!("{root}/**"),
+            ];
+            let expected: std::collections::BTreeSet<_> = selected.iter().cloned().collect();
+            let paths: Vec<_> = selected
+                .iter()
+                .chain(&excluded)
+                .map(PathBuf::from)
+                .collect();
+
+            for streaming in [false, true] {
+                let stage = retained.join(case).join(if streaming {
+                    "streaming-stage"
+                } else {
+                    "ordinary-stage"
+                });
+                std::fs::create_dir_all(&stage).unwrap();
+                let pipeline = TransferPipeline::new(
+                    caller.clone(),
+                    "cargo-cache-exclusions".into(),
+                    "persisted-policy".into(),
+                    TransferConfig {
+                        // Upload excludes must not leak into this policy: the
+                        // target tree and its required libraries still return.
+                        exclude_patterns: vec!["target/".into(), "deps/".into(), "*.rlib".into()],
+                        ..TransferConfig::default()
+                    },
+                )
+                .with_local_root(stage.clone());
+                let command = || {
+                    let mut command = if streaming {
+                        pipeline.build_retrieve_streaming_command(
+                            &worker,
+                            source.to_str().unwrap(),
+                            &patterns,
+                        )
+                    } else {
+                        pipeline.build_retrieve_command(
+                            &worker,
+                            source.to_str().unwrap(),
+                            &patterns,
+                        )
+                    };
+                    // Real rsync peers over local pipes; only SSH is replaced.
+                    command.args([
+                        "-e",
+                        r#"sh -c 'if [ "$1" = -l ]; then shift 2; fi; shift; exec "$@"' rch-local-peer"#,
+                    ]);
+                    command.env("LC_ALL", "C").current_dir(&source);
+                    command
+                };
+                let mut planning = command();
+                planning.arg("--dry-run");
+                let planned = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    execute_rsync_attempt(planning),
+                )
+                .await
+                .expect("bounded artifact preflight")
+                .expect("start artifact preflight");
+                assert!(
+                    planned.status.success(),
+                    "{case} streaming={streaming}: {}",
+                    String::from_utf8_lossy(&planned.stderr)
+                );
+                let planned_stdout = String::from_utf8_lossy(&planned.stdout);
+                assert_eq!(
+                    parse_rsync_selected_size(&planned_stdout),
+                    Some(selected_bytes)
+                );
+                assert_eq!(
+                    parse_rsync_itemized_regular_files(&planned_stdout)
+                        .into_iter()
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    expected,
+                    "preflight must select the complete required output set"
+                );
+                assert_eq!(std::fs::read_dir(&stage).unwrap().count(), 0);
+
+                let copied = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    execute_rsync_attempt(command()),
+                )
+                .await
+                .expect("bounded artifact download")
+                .expect("start artifact download");
+                assert!(
+                    copied.status.success(),
+                    "{case} streaming={streaming}: {}",
+                    String::from_utf8_lossy(&copied.stderr)
+                );
+                let copied_stdout = String::from_utf8_lossy(&copied.stdout);
+                assert_eq!(
+                    parse_rsync_selected_size(&copied_stdout),
+                    Some(selected_bytes)
+                );
+                assert_eq!(
+                    parse_rsync_itemized_regular_files(&copied_stdout)
+                        .into_iter()
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    expected
+                );
+                for path in &selected {
+                    assert_eq!(
+                        std::fs::read(stage.join(path)).unwrap(),
+                        std::fs::read(source.join(path)).unwrap(),
+                        "required output {path}"
+                    );
+                }
+                for path in &excluded {
+                    assert!(!stage.join(path).exists(), "worker cache returned: {path}");
+                    assert_eq!(
+                        std::fs::metadata(source.join(path)).unwrap().len(),
+                        4 * 1024 * 1024
+                    );
+                }
+                let (admitted, outside) = pipeline
+                    .partition_staged_artifact_paths(&paths, &patterns)
+                    .unwrap();
+                assert_eq!(
+                    admitted,
+                    selected.iter().map(PathBuf::from).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    outside,
+                    excluded.iter().map(PathBuf::from).collect::<Vec<_>>()
+                );
+                pipeline
+                    .validate_staged_artifact_paths(&admitted, &patterns)
+                    .unwrap();
+                assert!(
+                    pipeline
+                        .validate_staged_artifact_paths(&paths, &patterns)
+                        .is_err()
+                );
+            }
         }
     }
 
@@ -21375,6 +30755,71 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn source_rsync_peer_timeout_keeps_stall_classification_without_in_place_retry() {
+        let _guard = test_guard!();
+        let policy = test_silence_policy(10_000);
+        let retry = RetryConfig {
+            max_attempts: 3,
+            base_delay_ms: 1,
+            max_delay_ms: 2,
+            jitter_factor: 0.0,
+            total_timeout_ms: 30_000,
+        };
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let build = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut command = Command::new("sh");
+            command
+                .args([
+                    "-c",
+                    "printf 'recent progress\\r'; printf 'rsync error: timeout in data send/receive (code 30)\\n' >&2; exit 30",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        };
+        let error = run_command_streaming_with_retry(
+            &retry,
+            "source_sync",
+            Some(Duration::from_secs(30)),
+            Some(&policy),
+            build,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        let stall =
+            find_source_sync_stall(&error).expect("rsync I/O timeout remains a source stall");
+        assert_eq!(stall.worker_id, "stall-worker");
+        assert_eq!(stall.silence, policy.limit);
+        assert!(stall.detail.contains("peer I/O timeout"));
+        assert!(stall.detail.contains("retirement remains unconfirmed"));
+        assert!(!streaming_error_is_retryable(&error));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        for policy in [None, Some(test_silence_policy(0))] {
+            let error = run_command_streaming(
+                build(),
+                "artifact_collection",
+                Duration::from_secs(30),
+                policy.as_ref(),
+                |_, _| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(find_source_sync_stall(&error).is_none());
+            assert!(matches!(
+                error.downcast_ref::<TransferError>(),
+                Some(TransferError::SyncFailed {
+                    exit_code: Some(30),
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn test_streaming_silence_timeout_aborts_stalled_stream() {
         // Issue #59: a child that produces NO output for the silence window is
         // a dead channel, and must be aborted long before the wall-clock cap.
@@ -21856,6 +31301,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_sync_command(
@@ -21895,6 +31341,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_sync_command(
@@ -21938,6 +31385,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_sync_command(
@@ -21983,6 +31431,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_sync_command(
@@ -22555,6 +32004,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         for command in [
@@ -22674,10 +32124,11 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
                 "{key} must be removed from clean Git commands: {environment:?}"
             );
         }
-        assert!(environment.iter().any(|(key, value)| {
-            *key == "GIT_NO_REPLACE_OBJECTS"
-                && value.is_some_and(|value| value == std::ffi::OsStr::new("1"))
-        }));
+        for flag in ["GIT_NO_REPLACE_OBJECTS", "GIT_NO_LAZY_FETCH"] {
+            assert!(environment.iter().any(|(key, value)| {
+                *key == flag && value.is_some_and(|value| value == std::ffi::OsStr::new("1"))
+            }));
+        }
         let args = command
             .as_std()
             .get_args()
@@ -22686,6 +32137,10 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
         assert!(
             args.windows(2)
                 .any(|window| { window == ["-c", "core.attributesFile=/dev/null"] })
+        );
+        assert!(
+            args.windows(2)
+                .any(|window| window == ["-c", "protocol.allow=never"])
         );
         assert!(
             args.windows(2)
@@ -22719,6 +32174,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_sync_streaming_command(
@@ -22773,6 +32229,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let cmd = pipeline.build_sync_streaming_command(
@@ -23106,6 +32563,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         let cmd = pipeline.build_result_dir_retrieve_command(
             &worker,
@@ -23187,7 +32645,9 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             TransferConfig::default(),
         );
 
-        let env_prefix = pipeline.build_env_prefix();
+        let env_prefix = pipeline
+            .build_remote_env_plan_with_environment(&pipeline.remote_path(), [])
+            .env_prefix;
         assert!(!env_prefix.prefix.contains("CARGO_PROFILE_"));
         assert!(
             !env_prefix
@@ -23227,6 +32687,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         let cmd = pipeline.build_retrieve_command(
             &worker,
@@ -23307,6 +32768,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         let cmd = pipeline.build_retrieve_command(
             &worker,
@@ -23367,6 +32829,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         let cmd = pipeline.build_retrieve_command(
             &worker,
@@ -23434,6 +32897,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         let cmd = pipeline.build_retrieve_streaming_command(
             &worker,
@@ -23485,6 +32949,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         let cmd = pipeline.build_retrieve_command(
             &worker,

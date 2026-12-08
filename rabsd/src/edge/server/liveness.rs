@@ -7,7 +7,9 @@
 //! Normal waiting yields to the native reactor. Drop may wait for a filesystem
 //! operation that the operating system cannot interrupt, rather than detach it.
 
-use std::future::poll_fn;
+use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -17,6 +19,14 @@ use std::thread::JoinHandle;
 pub(super) struct Limit {
     active: Arc<AtomicUsize>,
     maximum: usize,
+    waiters: Arc<Mutex<VecDeque<CapacityWaiter>>>,
+}
+
+struct CapacityWaiter {
+    identity: Arc<()>,
+    // Cloning the queue's notification handle must not invoke an executor's
+    // RawWaker vtable while the queue mutex is held.
+    waker: Arc<Waker>,
 }
 
 impl Limit {
@@ -24,16 +34,42 @@ impl Limit {
         Self {
             active: Arc::new(AtomicUsize::new(0)),
             maximum,
+            waiters: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
     pub(super) fn acquire(&self) -> Option<Permit> {
+        let waiters = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !waiters.is_empty() {
+            return None;
+        }
+        self.acquire_unqueued()
+    }
+
+    // The caller owns the waiter lock and has checked queue order.
+    fn acquire_unqueued(&self) -> Option<Permit> {
         self.active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < self.maximum).then(|| active + 1)
             })
             .ok()?;
-        Some(Permit(Arc::clone(&self.active)))
+        Some(Permit(Arc::clone(&self.active), Arc::clone(&self.waiters)))
+    }
+
+    /// Wait cooperatively for a completed remote result's installation slot.
+    /// No thread or permit is retained while queued. The edge's connection cap
+    /// bounds waiters; caller liveness and a deadline bound their lifetime.
+    /// Fresh cache hits cannot overtake results that already finished compiling.
+    pub(super) fn wait(&self) -> WaitingPermit {
+        WaitingPermit {
+            limit: self.clone(),
+            identity: Arc::new(()),
+            registered: false,
+            completed: false,
+        }
     }
 
     /// Admission has no queue and never waits behind another caller. Spawn
@@ -47,9 +83,97 @@ impl Limit {
     }
 }
 
+pub(super) struct WaitingPermit {
+    limit: Limit,
+    identity: Arc<()>,
+    registered: bool,
+    completed: bool,
+}
+
+impl Future for WaitingPermit {
+    type Output = Permit;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        assert!(!this.completed, "capacity future polled after completion");
+        // A waker's clone/drop callbacks are executor code. Clone before
+        // locking and retire replaced handles after unlocking, just as we do
+        // for wake callbacks. Cancellation may otherwise reenter this queue.
+        let incoming = cx.waker().clone();
+        let shared = Arc::clone(&this.limit.waiters);
+        let mut waiters = shared.lock().unwrap_or_else(|error| error.into_inner());
+        let is_next = waiters
+            .front()
+            .is_none_or(|waiter| Arc::ptr_eq(&waiter.identity, &this.identity));
+        if is_next && let Some(permit) = this.limit.acquire_unqueued() {
+            let retired = if this.registered {
+                this.registered = false;
+                waiters.pop_front()
+            } else {
+                None
+            };
+            this.completed = true;
+            let next = (this.limit.active.load(Ordering::Acquire) < this.limit.maximum)
+                .then(|| waiters.front().map(|waiter| Arc::clone(&waiter.waker)))
+                .flatten();
+            drop(waiters);
+            drop(retired);
+            if let Some(waker) = next {
+                waker.wake_by_ref();
+            }
+            return Poll::Ready(permit);
+        }
+        let retired = if let Some(waiter) = waiters
+            .iter_mut()
+            .find(|waiter| Arc::ptr_eq(&waiter.identity, &this.identity))
+        {
+            if waiter.waker.will_wake(&incoming) {
+                None
+            } else {
+                Some(std::mem::replace(&mut waiter.waker, Arc::new(incoming)))
+            }
+        } else {
+            waiters.push_back(CapacityWaiter {
+                identity: Arc::clone(&this.identity),
+                waker: Arc::new(incoming),
+            });
+            this.registered = true;
+            None
+        };
+        drop(waiters);
+        drop(retired);
+        Poll::Pending
+    }
+}
+
+impl Drop for WaitingPermit {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        let mut waiters = self
+            .limit
+            .waiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let retired = waiters
+            .iter()
+            .position(|waiter| Arc::ptr_eq(&waiter.identity, &self.identity))
+            .and_then(|index| waiters.remove(index));
+        let next = (self.limit.active.load(Ordering::Acquire) < self.limit.maximum)
+            .then(|| waiters.front().map(|waiter| Arc::clone(&waiter.waker)))
+            .flatten();
+        drop(waiters);
+        drop(retired);
+        if let Some(waker) = next {
+            waker.wake_by_ref();
+        }
+    }
+}
+
 /// Non-clone capacity permit, never execution or publication authority.
 /// Moving it into a stage prevents concurrent use of that reservation.
-pub(super) struct Permit(Arc<AtomicUsize>);
+pub(super) struct Permit(Arc<AtomicUsize>, Arc<Mutex<VecDeque<CapacityWaiter>>>);
 
 impl Permit {
     /// Keep this reservation with the result of a joined stage. The receiver
@@ -84,6 +208,15 @@ impl Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+        let next = self
+            .1
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .front()
+            .map(|waiter| Arc::clone(&waiter.waker));
+        if let Some(waker) = next {
+            waker.wake_by_ref();
+        }
     }
 }
 
@@ -161,19 +294,33 @@ impl<T> OwnedWork<T> {
         if self.consumed {
             return Poll::Ready(Err(WorkError::Consumed));
         }
-        let result = {
+        let incoming = cx.waker().clone();
+        let (result, retired) = {
             let mut state = self
                 .shared
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if let Some(result) = state.result.take() {
-                result
+            let result = state.result.take();
+            let retired = if result.is_some() {
+                state.waker.take()
+            } else if state
+                .waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(&incoming))
+            {
+                None
             } else {
                 // Registration and completion use the same lock: there is no
                 // check-then-register window in which a wake can be lost.
-                state.waker = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
+                state.waker.replace(incoming)
+            };
+            (result, retired)
+        };
+        // Dropping the prior task's last wake handle can run cancellation
+        // cleanup. It must be able to reacquire this completion mutex.
+        drop(retired);
+        let Some(result) = result else {
+            return Poll::Pending;
         };
         self.consumed = true;
         if let Some(thread) = self.thread.take()
@@ -252,6 +399,197 @@ mod tests {
         let permit = limit.acquire().unwrap();
         assert!(limit.acquire().is_none());
         drop(permit);
+        assert!(limit.acquire().is_some());
+    }
+
+    #[test]
+    fn completed_results_wait_in_order_without_fresh_hits_stealing_capacity() {
+        let limit = Limit::new(1);
+        let occupied = limit.acquire().unwrap();
+        let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut first = Box::pin(limit.wait());
+        let mut second = Box::pin(limit.wait());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        drop(occupied);
+        assert!(
+            limit.acquire().is_none(),
+            "new hits must respect completed results"
+        );
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(first_permit) = first.as_mut().poll(&mut cx) else {
+            panic!("first completed result did not receive the free slot");
+        };
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        drop(first_permit);
+        let Poll::Ready(second_permit) = second.as_mut().poll(&mut cx) else {
+            panic!("second completed result did not receive the free slot");
+        };
+        drop(second_permit);
+        assert!(limit.acquire().is_some());
+    }
+
+    #[test]
+    fn abandoned_installation_waiters_release_queue_ownership_and_wake_successors() {
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let limit = Limit::new(1);
+        let occupied = limit.acquire().unwrap();
+        let wake = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        let mut abandoned = Box::pin(limit.wait());
+        let mut survivor = Box::pin(limit.wait());
+        assert!(abandoned.as_mut().poll(&mut cx).is_pending());
+        assert!(survivor.as_mut().poll(&mut cx).is_pending());
+        drop(occupied);
+        let before = wake.0.load(Ordering::SeqCst);
+        assert!(before > 0, "permit release must wake a registered waiter");
+        drop(abandoned);
+        assert!(wake.0.load(Ordering::SeqCst) > before);
+        let Poll::Ready(permit) = survivor.as_mut().poll(&mut cx) else {
+            panic!("cancelled predecessor stranded free capacity");
+        };
+        drop(permit);
+        assert_eq!(limit.active.load(Ordering::Acquire), 0);
+        assert!(limit.waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelling_all_waiters_restores_ordinary_nonblocking_admission() {
+        let limit = Limit::new(1);
+        let occupied = limit.acquire().unwrap();
+        let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut waiter = Box::pin(limit.wait());
+        for _ in 0..8 {
+            assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(limit.waiters.lock().unwrap().len(), 1);
+        drop(waiter);
+        assert!(limit.waiters.lock().unwrap().is_empty());
+        assert!(
+            limit.acquire().is_none(),
+            "cancellation cannot release another owner"
+        );
+        drop(occupied);
+        assert!(limit.acquire().is_some());
+    }
+
+    struct DropWake {
+        on_drop: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Wake for DropWake {
+        fn wake(self: Arc<Self>) {
+            // Consuming the final wake handle runs this fixture's Drop probe.
+            drop(self);
+        }
+    }
+
+    impl Drop for DropWake {
+        fn drop(&mut self) {
+            (self.on_drop)();
+        }
+    }
+
+    #[test]
+    fn retired_capacity_wakers_can_reenter_the_queue() {
+        for retirement in ["cancel", "replace", "admit"] {
+            let limit = Limit::new(1);
+            let mut occupied = Some(limit.acquire().unwrap());
+            let checked = Arc::new(AtomicUsize::new(0));
+            let unlocked = Arc::new(AtomicBool::new(false));
+            let queue = Arc::downgrade(&limit.waiters);
+            let drop_checked = Arc::clone(&checked);
+            let drop_unlocked = Arc::clone(&unlocked);
+            let waker = Waker::from(Arc::new(DropWake {
+                on_drop: Box::new(move || {
+                    // Observe actual executor destruction without hanging the
+                    // regression process on the old self-deadlocking mutex.
+                    let available = queue
+                        .upgrade()
+                        .is_some_and(|queue| queue.try_lock().is_ok());
+                    drop_unlocked.store(available, Ordering::Release);
+                    drop_checked.fetch_add(1, Ordering::AcqRel);
+                }),
+            }));
+            let mut waiter = Box::pin(limit.wait());
+            assert!(
+                waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(waker); // The queued registration now owns the last handle.
+            let replacement = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+            let mut cx = Context::from_waker(&replacement);
+            match retirement {
+                "cancel" => drop(waiter),
+                "replace" => {
+                    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+                    drop(waiter);
+                }
+                "admit" => {
+                    drop(occupied.take());
+                    let Poll::Ready(permit) = waiter.as_mut().poll(&mut cx) else {
+                        panic!("available installation capacity was not admitted");
+                    };
+                    drop(permit);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(checked.load(Ordering::Acquire), 1, "{retirement}");
+            assert!(
+                unlocked.load(Ordering::Acquire),
+                "executor destruction ran under the queue mutex: {retirement}"
+            );
+            drop(occupied);
+            assert_eq!(limit.active.load(Ordering::Acquire), 0);
+            assert!(limit.waiters.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn replaced_completion_waker_can_reenter_its_state() {
+        let limit = Limit::new(1);
+        let (release, blocked) = mpsc::channel();
+        let mut task = limit.spawn(move || blocked.recv().unwrap()).unwrap();
+        let checked = Arc::new(AtomicUsize::new(0));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let completion = Arc::downgrade(&task.shared);
+        let drop_checked = Arc::clone(&checked);
+        let drop_unlocked = Arc::clone(&unlocked);
+        let waker = Waker::from(Arc::new(DropWake {
+            on_drop: Box::new(move || {
+                let available = completion
+                    .upgrade()
+                    .is_some_and(|completion| completion.try_lock().is_ok());
+                drop_unlocked.store(available, Ordering::Release);
+                drop_checked.fetch_add(1, Ordering::AcqRel);
+            }),
+        }));
+        assert!(task.poll(&mut Context::from_waker(&waker)).is_pending());
+        drop(waker); // Only Completion retains the original executor handle.
+        let replacement = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+        assert!(
+            task.poll(&mut Context::from_waker(&replacement))
+                .is_pending()
+        );
+        // Always release the real worker before asserting, including on the
+        // regression path, so its owned join cannot hide a failed assertion.
+        release.send(23).unwrap();
+        assert_eq!(wait(&mut task).unwrap(), 23);
+        assert_eq!(checked.load(Ordering::Acquire), 1);
+        assert!(
+            unlocked.load(Ordering::Acquire),
+            "executor destruction ran under the completion mutex"
+        );
         assert!(limit.acquire().is_some());
     }
 

@@ -2,22 +2,39 @@
 //! process group whose leader exits on TERM while its child ignores TERM.
 #![cfg(target_os = "linux")]
 
+use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 
 fn run_case(body: &str) {
+    run_case_with_scale(body, None);
+}
+
+fn run_case_with_scale(body: &str, scale: Option<&str>) {
     for shell in ["sh", "bash"] {
-        let directory = tempfile::tempdir().expect("create fixture directory");
+        let directory = tempfile::Builder::new()
+            .prefix("remote-process-escalation-")
+            .disable_cleanup(true)
+            .tempdir()
+            .expect("create fixture directory");
         std::fs::write(
             directory.path().join("protocol.sh"),
             rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT,
         )
         .expect("write embedded production protocol");
         let script = format!("{}\n{body}", rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT);
-        let output = Command::new(shell)
+        let mut command = Command::new(shell);
+        command
+            // A container's inherited PGID can be 1, which the production
+            // observer correctly refuses. Give this test its own valid group.
+            .process_group(0)
+            .env_remove("RCH_TIMING_SCALE")
+            .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
             .args(["-c", &script, "rch-process-test"])
-            .arg(directory.path())
-            .output()
-            .expect("run shell regression");
+            .arg(directory.path());
+        if let Some(scale) = scale {
+            command.env("RCH_TIMING_SCALE", scale);
+        }
+        let output = command.output().expect("run shell regression");
         assert!(
             output.status.success(),
             "{shell}: {:?}\nstdout: {}\nstderr: {}",
@@ -361,4 +378,344 @@ rch_group_state
 #[test]
 fn process_state_observation_is_conservative_and_handles_parentheses() {
     run_case(PROCESS_STATES);
+}
+
+const OBSERVATION_BUDGET: &str = r#"
+# Inject only the inexpensive kernel load hints. Observation/proof logic is
+# never substituted in these budget calculations.
+read() {
+    rch_load_one=$test_load
+    rch_load_tasks=$test_tasks
+    return "$test_read_status"
+}
+test_read_status=0
+test_load=2.60; test_tasks=2/830
+rch_observation_budget
+[ "$rch_observation_seconds" = 3 ] || exit 1
+test_load=47.10; test_tasks=32/4800
+rch_observation_budget
+[ "$rch_observation_seconds" = 7 ] || exit 2
+test_load=999999999.00; test_tasks=1/999999999
+rch_observation_budget
+[ "$rch_observation_seconds" = 8 ] || exit 3
+for test_load in malformed 47.bad 47..10 047.10 9999999999.00; do
+    rch_observation_budget
+    [ "$rch_observation_seconds" = 5 ] || exit 4
+done
+test_load=47.10
+for test_tasks in malformed 32/nope nope/4800 32/04800 32/9999999999; do
+    rch_observation_budget
+    [ "$rch_observation_seconds" = 5 ] || exit 5
+done
+test_tasks=32/4800; test_read_status=1
+rch_observation_budget
+[ "$rch_observation_seconds" = 5 ] || exit 6
+"#;
+
+#[test]
+fn observation_budget_scales_without_scanning_and_bounds_malformed_hints() {
+    run_case(OBSERVATION_BUDGET);
+}
+
+const WITNESS_OBSERVATION_BUDGET: &str = r#"
+rch_test_dir=$1
+# Exercise the two witness-only capture call sites without granting signal or
+# completion authority. A busy-host budget must reach both exactly as it does
+# the main census; the enclosing deadline can still tighten it in production.
+rch_observation_budget() { rch_observation_seconds=7; }
+rch_control_capture() {
+    printf '%s\n' "$1" >> "$rch_test_dir/witness-budgets"
+    return 125
+}
+rch_identified=1
+rch_boot=boot
+rch_pgid=300
+rch_start=100
+rch_snapshot='301 300 S'
+rch_launch_source=':'
+rch_remote_leader_matches() { return 0; }
+rch_capture_group_witnesses
+[ "$?" = 46 ] || exit 1
+rch_witness_identity=boot:300:100
+rch_witnesses='301:200'
+rch_remote_witness_matches
+[ "$?" = 1 ] || exit 2
+[ "$(cat "$rch_test_dir/witness-budgets")" = "7s
+7s" ] || exit 3
+"#;
+
+#[test]
+fn busy_worker_witness_capture_and_revalidation_share_adaptive_budget() {
+    run_case(WITNESS_OBSERVATION_BUDGET);
+}
+
+const CAPTURE_SHARED_DEADLINE: &str = r#"
+rch_test_dir=$1
+rch_observation_clock() { rch_observation_now=100; }
+rch_group_timeout() {
+    printf '%s\n' "$2" >> "$rch_test_dir/durations"
+    shift 2
+    "$@"
+}
+rch_observation_deadline=350
+output=$(rch_control_capture 8s printf 'RCH_TEST_CAPTURE\n') || exit 1
+[ "$output" = RCH_TEST_CAPTURE ] || exit 2
+[ "$(cat "$rch_test_dir/durations")" = 2s ] || exit 3
+# Expired budgets cannot start another exchange or accept its output.
+rch_observation_deadline=100
+output=$(rch_control_capture 8s printf 'UNSAFE\n')
+[ "$?" = 125 ] && [ -z "$output" ] || exit 4
+[ "$(cat "$rch_test_dir/durations")" = 2s ] || exit 5
+# Byte/metadata validation happens after the helper. If that consumes the
+# rest of the deadline, a successful helper is still an unavailable read.
+rch_observation_deadline=350
+rch_clock_reads=0
+rch_observation_clock() {
+    rch_clock_reads=$((rch_clock_reads + 1))
+    if [ "$rch_clock_reads" = 1 ]; then rch_observation_now=100
+    else rch_observation_now=350; fi
+}
+output=$(rch_control_capture 8s printf 'LATE\n')
+[ "$?" = 125 ] && [ -z "$output" ] || exit 6
+"#;
+
+#[test]
+fn every_control_capture_consumes_the_same_absolute_deadline() {
+    run_case(CAPTURE_SHARED_DEADLINE);
+}
+
+const CENSUS_RETRY_BUDGET: &str = r#"
+rch_test_dir=$1
+# Only the clock, observations and signals are doubled. The production
+# cancellation state machine owns the deadline and completion decision.
+rch_read_record() { rch_identified=1; rch_scope_bound=1; }
+rch_recovery_boot_state() { return 0; }
+rch_observation_clock() {
+    rch_observation_now=$test_clock
+    printf '%s\n' "$test_clock" > "$rch_test_dir/clock"
+}
+rch_signal_group() {
+    [ "$1" = KILL ] || return 44
+    test_signalled=1
+    printf '%s\n' "$1" >> "$rch_test_dir/signals"
+}
+sleep() {
+    [ "$1" = 0.1 ] || return 1
+    test_clock=$((test_clock + 10))
+}
+rch_group_state() {
+    test_clock=$((test_clock + test_census_ticks))
+    [ "$test_clock" -le "$rch_observation_deadline" ] ||
+        test_clock=$rch_observation_deadline
+    printf '%s\n' "$rch_observation_deadline" > "$rch_test_dir/deadline"
+    # V2 has a pre-signal observation; the regression needs three further
+    # observations after KILL, not three including that initial observation.
+    [ "$test_signalled" = 1 ] || return 1
+    test_census_calls=$((test_census_calls + 1))
+    printf '%s\n' "$test_census_calls" > "$rch_test_dir/calls"
+    # Bound this fixture even if a regression stops consulting the clock.
+    [ "$test_census_calls" -le 1000 ] || return 9
+    # Explicitly inject a late successful observation to verify the consumer's
+    # deadline check, independently of the collector's own refusal below.
+    if [ "$test_late_empty" = 1 ] && [ "$test_census_calls" = "$test_settled_after" ]; then
+        return 0
+    fi
+    # Model the production collector refusing output at its own deadline.
+    [ "$test_clock" -lt "$rch_observation_deadline" ] || return 2
+    [ "$test_census_calls" != "$test_settled_after" ] || return 0
+    return "$test_pending_state"
+}
+test_clock=100; test_signalled=0; test_census_calls=0
+test_census_ticks=120; test_pending_state=1; test_settled_after=3
+test_late_empty=0
+# 005841f1 deliberately restored a 2s * scale retry-start window. A complete
+# census that STARTED in that window still gets the shared 30s * scale budget.
+# Each busy-worker census below consumes 1.2s, with a 100ms retry pause.
+case "${RCH_TIMING_SCALE:-1}" in
+    1)
+        test_first_status=45; test_first_calls=2; test_first_clock=480
+        test_full_deadline=3100; test_retry_calls=2; test_retry_clock=480
+        test_timely_empty_clock=470;;
+    2)
+        test_first_status=0; test_first_calls=3; test_first_clock=600
+        test_full_deadline=6100; test_retry_calls=4; test_retry_clock=740
+        test_timely_empty_clock=730;;
+    *) exit 99;;
+esac
+rch_remote_cancel /unused regression kill
+[ "$?" = "$test_first_status" ] || exit 1
+[ "$(cat "$rch_test_dir/calls")" = "$test_first_calls" ] || exit 2
+[ "$(cat "$rch_test_dir/signals")" = KILL ] || exit 3
+[ "$(cat "$rch_test_dir/clock")" = "$test_first_clock" ] || exit 19
+[ "$(cat "$rch_test_dir/deadline")" = "$test_full_deadline" ] || exit 20
+# A failed post-KILL census refuses immediately, even if a later census
+# would return empty. A new recovery call can obtain independent evidence.
+: > "$rch_test_dir/signals"
+test_pending_state=2; test_settled_after=2
+rch_remote_cancel /unused regression kill
+[ "$?" = 44 ] || exit 4
+[ "$(cat "$rch_test_dir/calls")" = 1 ] || exit 5
+[ "$(cat "$rch_test_dir/signals")" = KILL ] || exit 6
+[ "$(cat "$rch_test_dir/deadline")" = "$test_full_deadline" ] || exit 7
+[ "$(cat "$rch_test_dir/clock")" = 340 ] || exit 8
+# Known survivors may use the full retry-start window but keep the same
+# shared deadline on every exchange.
+: > "$rch_test_dir/signals"
+test_pending_state=1; test_settled_after=0
+rch_remote_cancel /unused regression kill
+[ "$?" = 45 ] || exit 29
+[ "$(cat "$rch_test_dir/calls")" = "$test_retry_calls" ] || exit 30
+[ "$(cat "$rch_test_dir/deadline")" = "$test_full_deadline" ] || exit 31
+[ "$(cat "$rch_test_dir/clock")" = "$test_retry_clock" ] || exit 32
+[ "$(cat "$rch_test_dir/signals")" = KILL ] || exit 33
+# A timely-started empty census can complete after the retry-start cutoff:
+# 470 > 420 at scale1 and 730 > 620 at scale2, within the shared deadline.
+: > "$rch_test_dir/signals"
+test_settled_after=$test_retry_calls
+rch_remote_cancel /unused regression kill || exit 21
+[ "$(cat "$rch_test_dir/calls")" = "$test_retry_calls" ] || exit 22
+[ "$(cat "$rch_test_dir/clock")" = "$test_timely_empty_clock" ] || exit 23
+[ "$(cat "$rch_test_dir/signals")" = KILL ] || exit 24
+# An earlier enclosing cap wins over an in-flight observation. At 1.8s per
+# census, the second post-KILL pass starts before either retry-start cutoff
+# but reaches the inherited deadline. Even an injected success is too late.
+: > "$rch_test_dir/signals"
+rch_observation_deadline=600
+test_census_ticks=180; test_settled_after=2; test_late_empty=1
+rch_remote_cancel /unused regression kill
+[ "$?" = 44 ] || exit 9
+[ "$rch_observation_deadline" = 600 ] || exit 10
+[ "$(cat "$rch_test_dir/deadline")" = 600 ] || exit 11
+test_finished=$(cat "$rch_test_dir/clock")
+[ "$test_finished" -ge 600 ] && [ "$test_finished" -le 610 ] || exit 12
+[ "$(cat "$rch_test_dir/signals")" = KILL ] || exit 13
+[ "$(cat "$rch_test_dir/calls")" = 2 ] || exit 25
+# 41540f0 distinguishes a known survivor from unavailable evidence when the
+# SHARED deadline expires between censuses. Keep that cap inside both retry-
+# start windows: ten zero-cost observations at ticks100..190, then expiry200.
+rch_observation_deadline=200
+test_census_ticks=0; test_settled_after=0; test_late_empty=0
+for test_pending_state in 2 1; do
+    : > "$rch_test_dir/signals"
+    rch_remote_cancel /unused regression kill
+    test_status=$?
+    case "$test_pending_state:$test_status" in 1:45|2:44) ;; *) exit 14;; esac
+    [ "$(cat "$rch_test_dir/signals")" = KILL ] || exit 15
+    case "$test_pending_state" in
+        1) expected_calls=10; expected_clock=200;;
+        2) expected_calls=1; expected_clock=100;;
+    esac
+    [ "$(cat "$rch_test_dir/calls")" = "$expected_calls" ] || exit 26
+    [ "$(cat "$rch_test_dir/deadline")" = 200 ] &&
+        [ "$(cat "$rch_test_dir/clock")" = "$expected_clock" ] || exit 27
+done
+# An already expired enclosing cap permits neither a signal nor a retry.
+: > "$rch_test_dir/signals"
+rch_observation_deadline=100
+rch_remote_cancel /unused regression kill
+[ "$?" = 44 ] || exit 16
+[ "$rch_observation_deadline" = 100 ] || exit 17
+[ ! -s "$rch_test_dir/signals" ] || exit 18
+[ "$(cat "$rch_test_dir/calls")" = 10 ] || exit 28
+"#;
+
+#[test]
+fn unavailable_census_retries_are_bounded_and_never_prove_completion() {
+    run_case(CENSUS_RETRY_BUDGET);
+    run_case_with_scale(CENSUS_RETRY_BUDGET, Some("2"));
+}
+
+const SCOPE_BIND_OBSERVATION_RETRIES: &str = r#"
+rch_test_dir=$1
+rch_boot=01234567-89ab-cdef-0123-456789abcdef
+rch_pgid=6000000; rch_start=100
+rch_policy_manager=user
+rch_policy_scope="rch-$rch_boot-$rch_pgid-$rch_start.scope"
+rch_policy_expected_cgroup="/jobs.slice/$rch_policy_scope"
+mkdir -p "$rch_test_dir$rch_policy_expected_cgroup" || exit 1
+rch_scope_root() { printf '%s\n' "$rch_test_dir"; }
+rch_policy_systemctl() {
+    [ "$*" = "show --value --property=InvocationID -- $rch_policy_scope" ] || return 99
+    printf 'invocation\n' >> "$rch_test_dir/manager-reads"
+    printf '1234567890abcdef1234567890abcdef\n'
+}
+rch_observation_clock() {
+    rch_observation_now=$test_clock
+    printf '%s\n' "$test_clock" > "$rch_test_dir/bind-clock"
+}
+sleep() {
+    [ "$1" = 0.1 ] || return 1
+    test_clock=$((test_clock + test_pause_ticks))
+}
+# Only the independently observed scope state is injected. Binding syntax,
+# captured inode/UID/namespace fields, the retry loop and its budget are real.
+rch_scope_operation() {
+    [ "$1" = probe ] &&
+        [ "$rch_scope_invocation" = 1234567890abcdef1234567890abcdef ] &&
+        [ "$rch_scope_cgroup" = "$rch_policy_expected_cgroup" ] &&
+        [ "$rch_observation_deadline" = "$test_expected_deadline" ] || return 99
+    test_probe_calls=$((test_probe_calls + 1))
+    printf '%s\n' "$test_probe_calls" > "$rch_test_dir/probe-calls"
+    case "$test_mode" in
+        transient) [ "$test_probe_calls" -ge 3 ] && return 0; return 2;;
+        unavailable) return 2;;
+        changed) return 3;;
+        late) test_clock=$rch_observation_deadline; return 0;;
+        *) return 99;;
+    esac
+}
+for test_mode in transient unavailable changed; do
+    : > "$rch_test_dir/manager-reads"
+    test_probe_calls=0; rch_scope_bound=0; test_expected_deadline=3100
+    test_clock=100; test_pause_ticks=10
+    rch_scope_bind_created
+    test_status=$?
+    [ "$(cat "$rch_test_dir/manager-reads")" = invocation ] || exit 2
+    case "$test_mode" in
+        transient)
+            [ "$test_status" = 0 ] && [ "$rch_scope_bound" = 1 ] &&
+                [ "$(cat "$rch_test_dir/probe-calls")" = 3 ] &&
+                [ "$(cat "$rch_test_dir/bind-clock")" = 120 ] || exit 3;;
+        unavailable)
+            # 005841f1 replaced three attempts with a 30s elapsed budget.
+            # At 100ms per retry, calls at ticks100..3090 are allowed; no
+            # observation may begin at the shared deadline of tick3100.
+            [ "$test_status" = 1 ] && [ "$rch_scope_bound" = 0 ] &&
+                [ "$(cat "$rch_test_dir/probe-calls")" = 300 ] &&
+                [ "$(cat "$rch_test_dir/bind-clock")" = 3100 ] || exit 4;;
+        changed)
+            [ "$test_status" = 1 ] && [ "$rch_scope_bound" = 0 ] &&
+                [ "$(cat "$rch_test_dir/probe-calls")" = 1 ] || exit 5;;
+    esac
+done
+# Pre-publication policy setup can supply a stricter shared deadline. Retrying
+# the same binding must preserve that cap and not leak its private budget.
+rch_observation_deadline=1200; test_expected_deadline=1200
+test_mode=transient; test_probe_calls=0; rch_scope_bound=0
+rch_scope_bind_created || exit 6
+[ "$rch_scope_bound" = 1 ] && [ "$rch_observation_deadline" = 1200 ] || exit 7
+# Persistent uncertainty also respects that inherited cap: 110 observations
+# at ticks100..1190, followed by refusal before a new observation at tick1200.
+test_mode=unavailable; test_probe_calls=0; rch_scope_bound=0
+rch_scope_bind_created
+[ "$?" = 1 ] && [ "$rch_scope_bound" = 0 ] &&
+    [ "$(cat "$rch_test_dir/probe-calls")" = 110 ] &&
+    [ "$(cat "$rch_test_dir/bind-clock")" = 1200 ] || exit 8
+# Successful evidence that arrives at the deadline cannot open the gate.
+test_mode=late; test_probe_calls=0; rch_scope_bound=0
+rch_scope_bind_created
+[ "$?" = 1 ] && [ "$rch_scope_bound" = 0 ] &&
+    [ "$(cat "$rch_test_dir/probe-calls")" = 1 ] &&
+    [ "$(cat "$rch_test_dir/bind-clock")" = 1200 ] || exit 9
+# A frozen clock remains a hard refusal, never a way to retry indefinitely.
+test_mode=unavailable; test_probe_calls=0; rch_scope_bound=0; test_pause_ticks=0
+rch_scope_bind_created
+[ "$?" = 1 ] && [ "$rch_scope_bound" = 0 ] &&
+    [ "$(cat "$rch_test_dir/probe-calls")" = 1 ] &&
+    [ "$(cat "$rch_test_dir/bind-clock")" = 100 ] || exit 10
+"#;
+
+#[test]
+fn scope_binding_retries_only_unknown_evidence_before_record_publication() {
+    run_case(SCOPE_BIND_OBSERVATION_RETRIES);
 }

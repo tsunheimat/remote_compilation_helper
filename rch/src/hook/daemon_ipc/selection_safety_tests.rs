@@ -48,7 +48,13 @@ async fn query_fixture(
         false,
         &[],
         None,
-        dry_run,
+        if dry_run {
+            SelectionQueryIntent::Preview
+        } else {
+            SelectionQueryIntent::Admit
+        },
+        None,
+        false,
     );
     let (result, ()) = timeout(Duration::from_secs(3), async {
         tokio::join!(client, server)
@@ -99,6 +105,7 @@ async fn confirmed_busy_and_cancellation_results_remain_ordinary_responses() {
     for reason in [
         SelectionReason::AllWorkersBusy,
         SelectionReason::NoWorkersConfigured,
+        SelectionReason::SourceTopologyIncompatible,
         SelectionReason::SelectionError("job_cancelled_before_start".into()),
     ] {
         let reply = format!(
@@ -153,6 +160,8 @@ async fn failures_before_connect_do_not_invent_unconfirmed_ownership() {
                 false,
                 &[],
                 None,
+                None,
+                false,
             )
             .await
             .unwrap_err();
@@ -385,7 +394,13 @@ async fn unrequested_fixture(
         false,
         &[],
         None,
-        dry_run,
+        if dry_run {
+            SelectionQueryIntent::Preview
+        } else {
+            SelectionQueryIntent::Admit
+        },
+        None,
+        false,
     );
     timeout(Duration::from_secs(3), async {
         tokio::join!(client, server)
@@ -520,6 +535,10 @@ async fn resuming_query_fixture(
     let tools = ["tool+one&check".into(), "tool-two".into()];
     let environment =
         std::collections::BTreeMap::from([("PATH".into(), "/private rust/bin:/usr/bin".into())]);
+    let topology = rch_common::SourceTopology {
+        canonical_root: "/Users/dispatcher/projects & shared".into(),
+        alias_root: "/dp".into(),
+    };
     let client = query_daemon_with_mode(
         path.to_str().unwrap(),
         "queued project&variant=one",
@@ -537,7 +556,13 @@ async fn resuming_query_fixture(
         true,
         &tools,
         Some(&environment),
-        dry_run,
+        if dry_run {
+            SelectionQueryIntent::Preview
+        } else {
+            SelectionQueryIntent::Admit
+        },
+        Some(&topology),
+        false,
     );
     let result = timeout(Duration::from_secs(3), async {
         tokio::join!(client, server)
@@ -580,6 +605,7 @@ async fn transport_loss_resumes_the_exact_original_queued_selection() {
     for required in [
         "project=queued%20project%26variant%3Done&cores=4",
         "&command=cargo%20%2Bnightly-2026-09-01%20test%20--features%20%27a%26b%27",
+        "&source_topology=",
         "&toolchain=",
         "&toolchain_environment=",
         "&runtime=rust",
@@ -594,6 +620,17 @@ async fn transport_loss_resumes_the_exact_original_queued_selection() {
     }
     assert!(original_query.contains(&format!("&local_wrapper_id={RESUMING_WRAPPER}")));
     assert!(original_query.contains(&format!("&hook_pid={}", std::process::id())));
+    let encoded_topology = original_query
+        .split('&')
+        .find_map(|parameter| parameter.strip_prefix("source_topology="))
+        .unwrap();
+    let topology: rch_common::SourceTopology =
+        serde_json::from_str(&urlencoding::decode(encoded_topology).unwrap()).unwrap();
+    assert_eq!(
+        topology.canonical_root,
+        "/Users/dispatcher/projects & shared"
+    );
+    assert_eq!(topology.alias_root, "/dp");
     assert!(!original_query.contains("dry_run"));
 }
 
@@ -691,7 +728,14 @@ async fn resumption_requires_a_real_waiting_request_with_wrapper_and_process_ide
 async fn resume_connects_when_the_daemon_socket_reappears() {
     let root = tempfile::tempdir().unwrap().keep();
     let path = root.join("reappearing.sock");
-    let query = "project=queued&cores=1&wait=1&local_wrapper_id=rchw-delayed&hook_pid=42";
+    let mut query =
+        "project=queued&cores=1&command=cargo%20check&local_wrapper_id=rchw-delayed&hook_pid=42"
+            .to_owned();
+    daemon_response_timeout_for(true, false, None, Some("1500")).append_queue_parameters(
+        &mut query,
+        "cargo check",
+        false,
+    );
     let server = async {
         tokio::time::sleep(Duration::from_millis(60)).await;
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -706,13 +750,14 @@ async fn resume_connects_when_the_daemon_socket_reappears() {
         (listener, request)
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let client = resume_queued_selection(path.to_str().unwrap(), query, deadline, 0, false, false);
+    let client = resume_queued_selection(path.to_str().unwrap(), &query, deadline, 0, false, false);
     let (result, (listener, request)) = timeout(Duration::from_secs(3), async {
         tokio::join!(client, server)
     })
     .await
     .expect("a replacement listener must be discoverable within the same deadline");
     assert_eq!(result.unwrap().build_id, Some(42));
+    assert!(request.ends_with("&wait=1&wait_timeout_secs=1499&queue_wait_class=batch\n"));
     assert_eq!(
         request,
         format!("GET /select-worker/resume-queued?{query}\n")

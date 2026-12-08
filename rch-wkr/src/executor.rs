@@ -1,8 +1,9 @@
 //! Command execution on worker.
 
+mod prepared;
 mod relay;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rch_common::types::RequiredRuntime;
 use std::io::Write as _;
 use std::path::Path;
@@ -25,6 +26,28 @@ fn eprintln_best_effort(msg: &str) {
 #[error("Command failed with exit code: {exit_code}")]
 pub struct CommandFailed {
     pub exit_code: i32,
+}
+
+/// Structured worker budget failure; a possibly started job cannot be replayed.
+#[derive(Debug, Error)]
+#[error("remote_build_disk_budget_exceeded: {reason} (started: {started})")]
+pub struct BuildDiskBudgetExceeded {
+    pub reason: String,
+    pub started: bool,
+}
+
+pub(crate) fn quote_shell_argument(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Start an RCH-owned worker child without letting its Cargo shim offload the
+/// job again. Override inherited values together, including on opaque scripts
+/// and the disk supervisor, so every descendant sees the same loop-break
+/// contract. This does not change the worker process's own environment.
+pub(crate) fn managed_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.envs(rch_common::MANAGED_CARGO_ENV);
+    command
 }
 
 /// Sentinel exit code returned when worker-side dependency prepare
@@ -77,6 +100,14 @@ fn strip_leading_env_assignments(command: &str) -> &str {
     }
 }
 
+#[cfg(test)]
+fn detect_runtime_from_command(command: &str) -> RequiredRuntime {
+    prepared::Invocation::parse(command)
+        .filter(prepared::Invocation::is_relocatable)
+        .map(|invocation| invocation.runtime)
+        .unwrap_or_else(|| legacy_runtime_from_command(command))
+}
+
 /// Return true for script names that should have dependencies prepared before
 /// worker execution.
 fn is_test_or_typecheck_script(script: &str) -> bool {
@@ -104,13 +135,41 @@ fn next_package_manager_token<'a>(tokens: &mut impl Iterator<Item = &'a str>) ->
 /// detection is intentionally conservative — only commands that genuinely
 /// need `node_modules/` to be installed map to Bun/Node, so a misclassified
 /// Rust command never accidentally triggers `bun install`.
-fn detect_runtime_from_command(command: &str) -> RequiredRuntime {
+fn runtime_for_head(command: &str) -> RequiredRuntime {
     if rch_common::classify_command(command).kind == Some(rch_common::CompilationKind::NodeTest) {
         return RequiredRuntime::Node;
     }
-    let after_env = strip_leading_env_assignments(command);
+    let Some((program, mut remaining)) = prepared::literal_word(command) else {
+        return RequiredRuntime::None;
+    };
+    let Some(program) = Path::new(&program)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return RequiredRuntime::None;
+    };
+    let mut arguments = Vec::new();
+    for _ in 0..256 {
+        let Some((word, tail)) = prepared::literal_word(remaining) else {
+            break;
+        };
+        arguments.push(word);
+        remaining = tail;
+    }
+    let tokens = std::iter::once(program).chain(arguments.iter().map(String::as_str));
+    runtime_for_words(tokens)
+}
 
-    let mut tokens = after_env.split_whitespace();
+/// Preserve existing preparation for opaque shell forms which cannot safely
+/// move inside the contextual selector. Their original shell is unchanged.
+fn legacy_runtime_from_command(command: &str) -> RequiredRuntime {
+    if rch_common::classify_command(command).kind == Some(rch_common::CompilationKind::NodeTest) {
+        return RequiredRuntime::Node;
+    }
+    runtime_for_words(strip_leading_env_assignments(command).split_whitespace())
+}
+
+fn runtime_for_words<'a>(mut tokens: impl Iterator<Item = &'a str>) -> RequiredRuntime {
     match tokens.next() {
         Some("bun") => match tokens.next() {
             Some("test" | "typecheck") => return RequiredRuntime::Bun,
@@ -363,38 +422,85 @@ mod runtime_detection_tests {
     }
 
     #[test]
-    fn test_strip_leading_env_assignments_basic() {
-        assert_eq!(
-            strip_leading_env_assignments("RUST_LOG=debug cargo test"),
-            "cargo test"
-        );
-        assert_eq!(strip_leading_env_assignments("cargo test"), "cargo test");
+    fn literal_environment_prefixes_and_quoted_tools_select_preparation() {
+        for (command, expected) in [
+            ("CI='agent job' npm test", RequiredRuntime::Node),
+            ("env CI=1 bun test", RequiredRuntime::Bun),
+            (
+                "env -i PATH=/usr/bin:/bin npm run 'test:integration'",
+                RequiredRuntime::Node,
+            ),
+            (
+                "env -u NODE_OPTIONS --unset=NODE_PATH tsc --noEmit",
+                RequiredRuntime::Node,
+            ),
+            (
+                "env --chdir='nested project' pnpm typecheck",
+                RequiredRuntime::Node,
+            ),
+            (
+                "env -C nested env -C child bun typecheck",
+                RequiredRuntime::Bun,
+            ),
+            ("'/usr/local/bin/bun' 'test'", RequiredRuntime::Bun),
+            ("\"/usr/bin/tsc\" --noEmit", RequiredRuntime::Node),
+            (
+                "env -- 'CI=agent job' yarn run typecheck",
+                RequiredRuntime::Node,
+            ),
+        ] {
+            assert_eq!(detect_runtime_from_command(command), expected, "{command}");
+        }
     }
 
     #[test]
-    fn test_strip_leading_env_assignments_with_paths() {
-        assert_eq!(
-            strip_leading_env_assignments("LD_LIBRARY_PATH=/usr/lib bun test"),
-            "bun test"
-        );
-        assert_eq!(
-            strip_leading_env_assignments("PATH=/usr/bin:/bin bun test"),
-            "bun test"
-        );
+    fn opaque_prefixes_and_malformed_heads_are_not_relocated() {
+        for command in [
+            "'CI=agent job' npm test",
+            "CI=1; npm test",
+            "env -S 'npm test'",
+            "env -C",
+            "env --chdir= npm test",
+            "env -u npm test",
+            "cd nested && bun test",
+            "printf npm test",
+        ] {
+            assert!(prepared::Invocation::parse(command).is_none(), "{command}");
+        }
     }
 
     #[test]
-    fn test_strip_leading_env_assignments_does_not_strip_flags() {
-        // -x=1 is a flag, not an assignment, so it's NOT stripped.
-        assert_eq!(strip_leading_env_assignments("-x=1 cmd"), "-x=1 cmd");
+    fn opaque_existing_assignments_keep_the_original_preparation_path() {
+        for (command, expected) in [
+            ("CI=$CI npm test", RequiredRuntime::Node),
+            ("RUST_LOG=$RUST_LOG bun test", RequiredRuntime::Bun),
+            ("CI=1 npm test && printf done", RequiredRuntime::Node),
+            ("CI=1 npm test \"$FILTER\"", RequiredRuntime::Node),
+        ] {
+            assert!(
+                prepared::Invocation::parse(command)
+                    .filter(prepared::Invocation::is_relocatable)
+                    .is_none(),
+                "{command}"
+            );
+            assert_eq!(detect_runtime_from_command(command), expected, "{command}");
+        }
     }
 
     #[test]
-    fn test_strip_leading_env_assignments_multiple() {
-        assert_eq!(
-            strip_leading_env_assignments("FOO=1 BAR=2 BAZ=3 cmd arg"),
-            "cmd arg"
-        );
+    fn bare_runtime_detection_does_not_parse_unrelated_shell_tails() {
+        for command in [
+            "npm test\nprintf after".to_owned(),
+            "bun test \"$FILTER\" && printf after".to_owned(),
+            format!("npm test {}", "x".repeat(70_000)),
+        ] {
+            let expected = if command.starts_with("bun") {
+                RequiredRuntime::Bun
+            } else {
+                RequiredRuntime::Node
+            };
+            assert_eq!(detect_runtime_from_command(&command), expected);
+        }
     }
 
     #[test]
@@ -425,6 +531,14 @@ mod runtime_detection_tests {
 /// `node_modules/` is in place (cache-aware via the dependency
 /// fingerprint stored in `<workdir>/.rch_dep_fingerprint.json`).
 pub async fn execute(workdir: &str, command: &str) -> Result<()> {
+    execute_with_disk_budget(workdir, command, None).await
+}
+
+pub async fn execute_with_disk_budget(
+    workdir: &str,
+    command: &str,
+    disk_budget: Option<rch_common::BuildDiskBudget>,
+) -> Result<()> {
     info!(
         "Executing in {}: {}",
         workdir,
@@ -436,12 +550,52 @@ pub async fn execute(workdir: &str, command: &str) -> Result<()> {
     }
 
     // br-4998x: pre-execution hook for Bun/Node projects.
-    let runtime = detect_runtime_from_command(command);
-    if matches!(runtime, RequiredRuntime::Bun | RequiredRuntime::Node) {
+    let invocation =
+        prepared::Invocation::parse(command).filter(prepared::Invocation::is_relocatable);
+    let runtime = invocation
+        .as_ref()
+        .map(|invocation| invocation.runtime)
+        .unwrap_or_else(|| legacy_runtime_from_command(command));
+    let prefixed = invocation.as_ref().filter(|invocation| {
+        invocation.is_prefixed() && matches!(runtime, RequiredRuntime::Bun | RequiredRuntime::Node)
+    });
+    if disk_budget.is_some()
+        && prefixed.is_some_and(|invocation| !invocation.preserves_disk_scope())
+    {
+        eprintln_best_effort(
+            "rch-wkr: environment prefix clears or overrides the admitted CARGO_TARGET_DIR/TMPDIR/TMP/TEMP paths; preserve those paths when using a disk budget; the command was not run",
+        );
+        return Err(CommandFailed {
+            exit_code: EXIT_PREPARE_FAILED,
+        }
+        .into());
+    }
+    let prefixed_roots = prefixed
+        .map(|invocation| -> Result<_> {
+            let project = invocation.working_directory(Path::new(workdir))?;
+            let preparation = crate::prepare::preparation_root(&project)?;
+            Ok((project, preparation))
+        })
+        .transpose()
+        .map_err(|error| {
+            eprintln_best_effort(&format!(
+                "rch-wkr: dependency invocation could not be prepared: {error:#}; the command was not run"
+            ));
+            CommandFailed {
+                exit_code: EXIT_PREPARE_FAILED,
+            }
+        })?;
+    let mut dependency_layout = crate::prepare::DependencyLayout::NodeModules;
+    let mut preparation_project = None;
+    if disk_budget.is_none()
+        && prefixed.is_none()
+        && matches!(runtime, RequiredRuntime::Bun | RequiredRuntime::Node)
+    {
         let project_root = Path::new(workdir);
         let log_dir = project_root.join(".rch_prepare_logs");
-        match crate::prepare::prepare(project_root, runtime, &log_dir).await {
-            Ok(report) => {
+        match crate::prepare::prepare(project_root, runtime, &log_dir, None, None).await {
+            Ok(prepared) => {
+                let report = prepared.report;
                 info!(
                     target: "rch::wkr::executor",
                     runtime = ?report.runtime,
@@ -480,6 +634,8 @@ pub async fn execute(workdir: &str, command: &str) -> Result<()> {
                     }
                     .into());
                 }
+                dependency_layout = report.dependency_layout;
+                preparation_project = Some(prepared.project);
             }
             Err(e) => {
                 // Fail-open: if prepare itself errored (no manifest, IO error)
@@ -496,10 +652,111 @@ pub async fn execute(workdir: &str, command: &str) -> Result<()> {
 
     // Use shell execution to properly handle quoted arguments and shell features
     // This matches how the SSH client executes commands (sh -c "...")
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(workdir)
+    let mut disk_receipt = None;
+    let mut cmd = if let Some(budget) = disk_budget {
+        anyhow::ensure!(budget.max_growth_bytes > 0, "positive disk budget required");
+        anyhow::ensure!(
+            budget.warm_policy.is_none(),
+            "conditional warm budgets require dispatcher-owned admission"
+        );
+        let root = std::fs::canonicalize(workdir)?;
+        let prepared_root = if let Some((_, preparation)) = &prefixed_roots {
+            preparation.clone()
+        } else if matches!(runtime, RequiredRuntime::Bun | RequiredRuntime::Node) {
+            crate::prepare::preparation_root(&root).map_err(|error| {
+                eprintln_best_effort(&format!(
+                    "rch-wkr: workspace dependency preparation refused: {error:#}; the command was not run"
+                ));
+                CommandFailed { exit_code: EXIT_PREPARE_FAILED }
+            })?
+        } else {
+            root.clone()
+        };
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("target"));
+        let target = if target.is_absolute() {
+            target
+        } else {
+            root.join(target)
+        };
+        let temporary = root.join(".rch-tmp");
+        let run = root.join(".rch-run");
+        for directory in [&target, &temporary, &run] {
+            std::fs::create_dir_all(directory)?;
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let marker = format!("RCH_WORKER_{}_{nonce}_DISK_BUDGET:", std::process::id());
+        let receipt = run.join(format!("disk-{}-{nonce}.receipt", std::process::id()));
+        // A workspace member may install hoisted dependencies in its declared
+        // root. Admit that complete output scope before the installer starts;
+        // the child binds its resolution to this same root under the monitor.
+        let outputs = vec![prepared_root.clone(), target.clone(), temporary.clone()];
+        let mut probes = outputs.clone();
+        // Shared Cargo/toolchain downloads may land on a separate filesystem.
+        // Probe that free space without charging another project's existing
+        // cache or toolchains to this job's allocated-output highwater.
+        if command.contains("cargo") || command.contains("prepare-toolchain") {
+            for (key, leaf) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+                let directory = std::env::var_os(key)
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| dirs::home_dir().map(|home| home.join(leaf)))
+                    .context("toolchain cache directory is unavailable")?;
+                let directory = if directory.is_absolute() {
+                    directory
+                } else {
+                    root.join(directory)
+                };
+                std::fs::create_dir_all(&directory)?;
+                probes.push(directory);
+            }
+        }
+        let output_paths = outputs
+            .iter()
+            .map(|path| path.to_str().context("disk output path is not UTF-8"))
+            .collect::<Result<Vec<_>>>()?;
+        let probe_paths = probes
+            .iter()
+            .map(|path| path.to_str().context("disk probe path is not UTF-8"))
+            .collect::<Result<Vec<_>>>()?;
+        let plan =
+            serde_json::json!({"probe": probe_paths, "output": output_paths, "receipt": receipt});
+        let guarded_command = if let (Some(invocation), Some((project, preparation))) =
+            (prefixed, prefixed_roots.as_ref())
+        {
+            invocation.prepared_command(&root, project, preparation)?
+        } else if matches!(runtime, RequiredRuntime::Bun | RequiredRuntime::Node) {
+            prepared::disk_guard_command(&root, &prepared_root, runtime, command)?
+        } else {
+            prepared::workload_command(crate::prepare::DependencyLayout::NodeModules, command)?
+        };
+        let mut guarded = managed_command(crate::native_worker_executable()?);
+        guarded
+            .arg("disk-supervise")
+            .arg(budget.max_growth_bytes.to_string())
+            .arg(budget.min_free_bytes.to_string())
+            .arg(&marker)
+            .arg(&target)
+            .arg(plan.to_string())
+            .arg("standalone")
+            .arg(guarded_command.as_std().get_program())
+            .args(guarded_command.as_std().get_args())
+            .env("CARGO_TARGET_DIR", &target)
+            .env("TMPDIR", &temporary)
+            .env("TMP", &temporary)
+            .env("TEMP", &temporary);
+        disk_receipt = Some((receipt, marker, budget));
+        guarded
+    } else if let (Some(invocation), Some((project, preparation))) =
+        (prefixed, prefixed_roots.as_ref())
+    {
+        invocation.prepared_command(Path::new(workdir), project, preparation)?
+    } else {
+        prepared::workload_command(dependency_layout, command)?
+    };
+    cmd.current_dir(workdir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -510,16 +767,36 @@ pub async fn execute(workdir: &str, command: &str) -> Result<()> {
     // install, a project pinned to an older TypeScript would be typechecked by a
     // newer compiler and could report errors the user never sees locally.
     // Resolving the project's own binary keeps remote results identical to local.
-    // `prepare()` (above) has already installed node_modules by this point.
-    if matches!(runtime, RequiredRuntime::Bun | RequiredRuntime::Node) {
-        let local_bin = Path::new(workdir).join("node_modules").join(".bin");
-        if local_bin.is_dir() {
-            let existing = std::env::var("PATH").unwrap_or_default();
-            cmd.env("PATH", format!("{}:{existing}", local_bin.display()));
-        }
+    // The disk selector adds this path only after preparing a NodeModules
+    // layout. PnP must keep the original PATH that selected its Yarn manager.
+    if disk_budget.is_none()
+        && prefixed.is_none()
+        && dependency_layout == crate::prepare::DependencyLayout::NodeModules
+        && matches!(runtime, RequiredRuntime::Bun | RequiredRuntime::Node)
+    {
+        cmd.env(
+            "PATH",
+            prepared::node_modules_path(
+                Path::new(workdir),
+                preparation_project
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(workdir)),
+                std::env::var_os("PATH").as_deref(),
+            )?,
+        );
     }
 
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) if disk_budget.is_some() => {
+            return Err(BuildDiskBudgetExceeded {
+                reason: format!("monitor_unavailable: {error}"),
+                started: false,
+            }
+            .into());
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     let stdout = child.stdout.take().expect("Failed to capture stdout");
     let stderr = child.stderr.take().expect("Failed to capture stderr");
@@ -534,6 +811,86 @@ pub async fn execute(workdir: &str, command: &str) -> Result<()> {
         relay::POST_EXIT_DRAIN,
     )
     .await?;
+
+    if let Some((path, marker, budget)) = disk_receipt {
+        #[cfg(unix)]
+        let observed_exit_code = {
+            use std::os::unix::process::ExitStatusExt;
+            status
+                .code()
+                .or_else(|| status.signal().map(|value| 128 + value))
+        };
+        #[cfg(not(unix))]
+        let observed_exit_code = status.code();
+        let text = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(|info| info.is_file() && info.len() <= 8192)
+            .and_then(|_| std::fs::read_to_string(&path).ok());
+        let mut valid_usage = false;
+        if let Some(text) = text {
+            // Replay after stopping the workload: monitor stderr may have
+            // been full when it needed to kill writers immediately.
+            eprintln_best_effort(&text);
+            let usage_marker = format!("{}_DISK_USAGE:", marker.trim_end_matches("_DISK_BUDGET:"));
+            for line in text
+                .split_inclusive('\n')
+                .filter(|line| line.ends_with('\n'))
+            {
+                let line = line.trim_end_matches(['\r', '\n']);
+                let failure = line.strip_prefix(&marker);
+                let usage = line.strip_prefix(&usage_marker);
+                let Some(body) = failure.or(usage) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+                    continue;
+                };
+                if value["max_growth_bytes"].as_u64() != Some(budget.max_growth_bytes)
+                    || value["min_free_bytes"].as_u64() != Some(budget.min_free_bytes)
+                {
+                    continue;
+                }
+                if failure.is_some() {
+                    let Some(started) = value["started"].as_bool() else {
+                        continue;
+                    };
+                    let Some(reason) = value["reason"].as_str() else {
+                        continue;
+                    };
+                    if matches!(
+                        reason,
+                        "admission"
+                            | "growth"
+                            | "free_floor"
+                            | "monitor_unavailable"
+                            | "interrupted"
+                    ) {
+                        return Err(BuildDiskBudgetExceeded {
+                            reason: reason.to_owned(),
+                            started,
+                        }
+                        .into());
+                    }
+                } else if let (Some(peak), Some(growth), Some(complete)) = (
+                    value["peak_output_bytes"].as_u64(),
+                    value["peak_growth_bytes"].as_u64(),
+                    value["complete"].as_bool(),
+                ) {
+                    valid_usage |= complete
+                        && peak >= growth
+                        && growth <= budget.max_growth_bytes
+                        && value["exit_code"].as_i64() == observed_exit_code.map(i64::from);
+                }
+            }
+        }
+        if !valid_usage {
+            return Err(BuildDiskBudgetExceeded {
+                reason: "monitor_unavailable: execution receipt is unconfirmed".into(),
+                started: true,
+            }
+            .into());
+        }
+    }
 
     if status.success() {
         if !stdout_relayed || !stderr_relayed {
@@ -576,6 +933,119 @@ pub async fn execute(workdir: &str, command: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn contextual_prefix_cannot_escape_an_admitted_disk_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let budget = Some(rch_common::BuildDiskBudget {
+            max_growth_bytes: 8 << 20,
+            min_free_bytes: 0,
+            warm_policy: None,
+        });
+        for command in [
+            "env -i npm test",
+            "env --ignore-environment npm test",
+            "env -u TMPDIR npm test",
+            "env --unset=CARGO_TARGET_DIR npm test",
+            "env -uTMP npm test",
+            "TEMP=/outside npm test",
+            "env TMPDIR=/outside npm test",
+            "env CARGO_TARGET_DIR=/outside npm test",
+        ] {
+            let error =
+                execute_with_disk_budget(directory.path().to_str().unwrap(), command, budget)
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<CommandFailed>().unwrap().exit_code,
+                EXIT_PREPARE_FAILED,
+                "{command}: {error:#}"
+            );
+            assert!(!directory.path().join("target").exists());
+            assert!(!directory.path().join(".rch_prepare_logs").exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disk_budget_small_workload_preserves_success_and_compiler_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let budget = Some(rch_common::BuildDiskBudget {
+            max_growth_bytes: 8 << 20,
+            min_free_bytes: 0,
+            warm_policy: None,
+        });
+        execute_with_disk_budget(
+            directory.path().to_str().unwrap(),
+            "printf small > output",
+            budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(directory.path().join("output")).unwrap(),
+            b"small"
+        );
+        let error =
+            execute_with_disk_budget(directory.path().to_str().unwrap(), "exit 101", budget)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CommandFailed>().unwrap().exit_code,
+            101
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disk_budget_preflight_refuses_before_any_build_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = execute_with_disk_budget(
+            directory.path().to_str().unwrap(),
+            "printf started > output",
+            Some(rch_common::BuildDiskBudget {
+                max_growth_bytes: 1 << 20,
+                min_free_bytes: 1 << 62,
+                warm_policy: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        let failure = error.downcast_ref::<BuildDiskBudgetExceeded>().unwrap();
+        assert_eq!(failure.reason, "admission");
+        assert!(!failure.started);
+        assert!(!directory.path().join("output").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disk_budget_workspace_output_growth_stops_and_preserves_artifacts() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            execute_with_disk_budget(
+                directory.path().to_str().unwrap(),
+                "head -c 2097152 /dev/zero > outside-target; sleep 20",
+                Some(rch_common::BuildDiskBudget {
+                    max_growth_bytes: 1 << 20,
+                    min_free_bytes: 1 << 20,
+                    warm_policy: None,
+                }),
+            ),
+        )
+        .await
+        .expect("guard must stop the writer promptly")
+        .unwrap_err();
+        let failure = error.downcast_ref::<BuildDiskBudgetExceeded>().unwrap();
+        assert_eq!(failure.reason, "growth");
+        assert!(failure.started);
+        assert_eq!(
+            std::fs::metadata(directory.path().join("outside-target"))
+                .unwrap()
+                .len(),
+            2 << 20
+        );
+    }
 
     // === Command Parsing and Execution Tests ===
 

@@ -181,7 +181,10 @@ async fn typed_mirror_refusal_writes_terminal_result_without_running_command() {
         false,
         false,
         false,
+        false,
         vec![],
+        None,
+        false,
         vec![],
         None,
         false,
@@ -399,6 +402,200 @@ fn init_clean_overlay_test_repo() -> tempfile::TempDir {
 }
 
 #[tokio::test]
+async fn clean_overlay_fixture_bytes_are_data_until_the_same_manifest_is_selected() {
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    let bad_build = b"[package]\nname='bad-build'\nversion='0.1.0'\nbuild='build.rs'\n";
+    let bad_path = b"[package]\nname='bad-path'\nversion='0.1.0'\n[dependencies]\nforeign={path='/absolute/unpublished'}\n";
+    for (name, bytes) in [
+        ("build", bad_build.as_slice()),
+        ("path", bad_path.as_slice()),
+        ("opaque", &[0xff, 0xfe]),
+    ] {
+        let directory = root.join("fixtures").join(name);
+        std::fs::create_dir_all(directory.join("src")).unwrap();
+        std::fs::write(directory.join("Cargo.toml"), bytes).unwrap();
+        std::fs::write(directory.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+    }
+    git_output(&root, &["add", "fixtures"]).await.unwrap();
+    git_output(
+        &root,
+        &[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            "retain negative fixture bytes",
+        ],
+    )
+    .await
+    .unwrap();
+    let spec = prepare_clean_overlay_spec(&root, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    validate_clean_overlay_cargo_sources(&root, &spec, "cargo check --all-targets")
+        .await
+        .unwrap();
+    let selected = selected_clean_overlay_cargo_tree(&root, &spec, true)
+        .await
+        .unwrap();
+    for (name, bytes, diagnostic) in [
+        ("build", bad_build.as_slice(), "build.rs"),
+        ("path", bad_path.as_slice(), "/absolute/unpublished"),
+        ("opaque", &[0xff, 0xfe], "Cargo metadata"),
+    ] {
+        let relative = format!("fixtures/{name}/Cargo.toml");
+        assert!(selected.contains_key(Path::new(&relative)));
+        let error = validate_clean_overlay_cargo_sources(
+            &root,
+            &spec,
+            &format!("cargo check --manifest-path {relative}"),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        assert_eq!(std::fs::read(root.join(&relative)).unwrap(), bytes);
+        assert_eq!(
+            git_output_bytes(&root, &["cat-file", "blob", &format!("HEAD:{relative}")])
+                .await
+                .unwrap(),
+            bytes
+        );
+    }
+    validate_clean_overlay_cargo_sources(&root, &spec, "cargo check --all-targets")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn clean_overlay_actual_manifest_selector_precedes_workspace_semantics() {
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='bad-root'\nversion='0.1.0'\nbuild='missing.rs'",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("nested/src")).unwrap();
+    std::fs::write(
+        root.join("nested/Cargo.toml"),
+        "[package]\nname='standalone'\nversion='0.1.0'\n[workspace]",
+    )
+    .unwrap();
+    std::fs::write(root.join("nested/src/lib.rs"), "pub fn standalone() {}\n").unwrap();
+    git_output(&root, &["add", "Cargo.toml", "nested"])
+        .await
+        .unwrap();
+    git_output(
+        &root,
+        &[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            "independent nested workspace",
+        ],
+    )
+    .await
+    .unwrap();
+    let spec = prepare_clean_overlay_spec(&root, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        validate_clean_overlay_cargo_sources(&root, &spec, "cargo check")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("missing.rs")
+    );
+    for command in [
+        "cargo check --manifest-path nested/Cargo.toml",
+        "cargo check --manifest-path=nested/Cargo.toml --config 'build.jobs=1'",
+    ] {
+        validate_clean_overlay_cargo_sources(&root, &spec, command)
+            .await
+            .unwrap();
+    }
+    assert!(
+        validate_clean_overlay_cargo_sources(
+            &root,
+            &spec,
+            "cargo check --manifest-path nested/Cargo.toml --manifest-path Cargo.toml"
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_manifest_file_alias_does_not_replace_the_selected_source_base() {
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    std::fs::create_dir_all(root.join("fixtures/literal/src")).unwrap();
+    std::fs::create_dir_all(root.join("fixtures/alias/src")).unwrap();
+    std::fs::write(
+        root.join("fixtures/literal/Cargo.toml"),
+        "[package]\nname='literal'\nversion='0.1.0'\nbuild='build.rs'",
+    )
+    .unwrap();
+    std::fs::write(root.join("fixtures/literal/build.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        root.join("fixtures/literal/src/lib.rs"),
+        "pub fn literal() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("fixtures/alias/src/lib.rs"),
+        "pub fn alias() {}\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        "../literal/Cargo.toml",
+        root.join("fixtures/alias/Cargo.toml"),
+    )
+    .unwrap();
+    git_output(&root, &["add", "fixtures"]).await.unwrap();
+    git_output(
+        &root,
+        &[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            "retain manifest alias fixture",
+        ],
+    )
+    .await
+    .unwrap();
+    let spec = prepare_clean_overlay_spec(&root, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    for command in [
+        "cargo check",
+        "cargo check --manifest-path fixtures/literal/Cargo.toml",
+    ] {
+        validate_clean_overlay_cargo_sources(&root, &spec, command)
+            .await
+            .unwrap();
+    }
+    let error = validate_clean_overlay_cargo_sources(
+        &root,
+        &spec,
+        "cargo check --manifest-path fixtures/alias/Cargo.toml",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("manifest file symlinks"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
 async fn clean_overlay_cargo_preflight_reads_selected_base_not_ambient_manifest() {
     let _guard = test_guard!();
     let root = init_clean_overlay_test_repo().keep();
@@ -539,7 +736,7 @@ async fn clean_overlay_dependency_binding_captures_committed_tree_and_ignores_pe
     validate_clean_overlay_cargo_sources(&app, &spec, "cargo test")
         .await
         .unwrap();
-    let selected = selected_clean_overlay_cargo_tree(&dep, &spec.dependencies[0].1)
+    let selected = selected_clean_overlay_cargo_tree(&dep, &spec.dependencies[0].1, true)
         .await
         .unwrap();
     assert!(
@@ -556,6 +753,46 @@ async fn clean_overlay_dependency_binding_captures_committed_tree_and_ignores_pe
             dep.canonicalize().unwrap().display()
         )),
         "{receipt}"
+    );
+}
+
+#[tokio::test]
+async fn clean_overlay_subdirectory_dependency_bindings_resolve_from_caller_directory() {
+    let _guard = test_guard!();
+    let (_parent, app, dep) = retained_clean_overlay_sibling_fixture().await;
+    let cwd = app.join("src");
+    let mut spec = prepare_clean_overlay_spec(&cwd, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    bind_clean_overlay_dependencies(&cwd, &mut spec, &["../../dep=HEAD".into()])
+        .await
+        .unwrap();
+    assert_eq!(spec.repository_root, std::fs::canonicalize(&app).unwrap());
+    assert_eq!(spec.dependencies[0].0, std::fs::canonicalize(&dep).unwrap());
+    assert_eq!(spec.primary_directory.as_deref(), Some(Path::new("app")));
+    for command in ["cargo check", "cargo check --manifest-path ../Cargo.toml"] {
+        validate_clean_overlay_cargo_sources(&app, &spec, command)
+            .await
+            .unwrap();
+    }
+    let mut wrong = prepare_clean_overlay_spec(&cwd, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        bind_clean_overlay_dependencies(&cwd, &mut wrong, &["../dep=HEAD".into()])
+            .await
+            .is_err()
+    );
+    assert!(
+        validate_clean_overlay_cargo_sources(
+            &app,
+            &spec,
+            "cargo check --manifest-path ../../../Cargo.toml"
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -717,6 +954,533 @@ async fn clean_overlay_spec_accepts_base_only_and_resolves_commit() {
 }
 
 #[tokio::test]
+async fn clean_overlay_subdirectory_keeps_full_root_and_literal_manifest_semantics() {
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    std::fs::create_dir_all(root.join("crates/app/src")).unwrap();
+    std::fs::write(
+        root.join("crates/app/Cargo.toml"),
+        "[package]\nname='nested-app'\nversion='0.1.0'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("crates/app/src/lib.rs"), "pub fn nested() {}\n").unwrap();
+    commit_clean_overlay_submodule_fixture(&root).await;
+    // This nearer manifest is deliberately outside the selected source. Cargo
+    // on the materialized snapshot must still discover crates/app/Cargo.toml.
+    std::fs::write(root.join("crates/app/src/Cargo.toml"), "not valid TOML").unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn selected_overlay() {}\n").unwrap();
+    let spec = prepare_clean_overlay_spec(
+        &root.join("crates/app/src"),
+        Some("HEAD".into()),
+        true,
+        vec![PathBuf::from("src/lib.rs")],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(spec.repository_root, std::fs::canonicalize(&root).unwrap());
+    assert_eq!(spec.invocation_directory, Path::new("crates/app/src"));
+    assert_eq!(spec.overlay_paths(), &[PathBuf::from("src/lib.rs")]);
+    assert!(
+        spec.execution_receipt()
+            .contains("invocation-directory=crates/app/src")
+    );
+    for command in [
+        "cargo check",
+        "cargo check --manifest-path ../Cargo.toml",
+        "cargo check --manifest-path=../../../Cargo.toml",
+        "cargo check --config 'paths=[\"../../..\"]'",
+    ] {
+        validate_clean_overlay_cargo_sources(&root, &spec, command)
+            .await
+            .unwrap_or_else(|error| panic!("{command}: {error:#}"));
+    }
+    for command in [
+        "cargo check --manifest-path Cargo.toml",
+        "cargo check --manifest-path ../../../../Cargo.toml",
+        "cargo check --config 'paths=[\"../../../..\"]'",
+        "cargo -C .. check",
+        "env --chdir=.. cargo check",
+    ] {
+        assert!(
+            validate_clean_overlay_cargo_sources(&root, &spec, command)
+                .await
+                .is_err(),
+            "must refuse unselected command: {command}"
+        );
+    }
+    let root_spec = prepare_clean_overlay_spec(
+        &root,
+        Some("HEAD".into()),
+        true,
+        vec![PathBuf::from("src/lib.rs")],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(root_spec.overlay_fingerprint(), spec.overlay_fingerprint());
+    assert_ne!(
+        selection_project_for_execution("app", Some(&root_spec), uuid::Uuid::from_u128(1)),
+        selection_project_for_execution("app", Some(&spec), uuid::Uuid::from_u128(1)),
+        "execution identity includes cwd even for identical source bytes"
+    );
+}
+
+#[tokio::test]
+async fn clean_overlay_subdirectory_requires_a_selected_exact_directory() {
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    std::fs::create_dir_all(root.join("unselected/nested")).unwrap();
+    std::fs::write(
+        root.join("unselected/nested/file"),
+        "selected only by overlay",
+    )
+    .unwrap();
+    let error = prepare_clean_overlay_spec(
+        &root.join("unselected/nested"),
+        Some("HEAD".into()),
+        true,
+        vec![],
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("absent from the selected"),
+        "{error:#}"
+    );
+    prepare_clean_overlay_spec(
+        &root.join("unselected/nested"),
+        Some("HEAD".into()),
+        true,
+        vec![PathBuf::from("unselected/nested/file")],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    std::fs::write(root.join("file-before"), "selected file").unwrap();
+    commit_clean_overlay_submodule_fixture(&root).await;
+    std::fs::rename(root.join("file-before"), root.join("retained-file-before")).unwrap();
+    std::fs::create_dir(root.join("file-before")).unwrap();
+    std::fs::write(root.join("file-before/new"), "unselected directory").unwrap();
+    let error = prepare_clean_overlay_spec(
+        &root.join("file-before"),
+        Some("HEAD".into()),
+        true,
+        vec![],
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("selected file or symlink"),
+        "{error:#}"
+    );
+    std::fs::create_dir(root.join("trailing-space ")).unwrap();
+    let error = prepare_clean_overlay_spec(
+        &root.join("trailing-space "),
+        Some("HEAD".into()),
+        true,
+        vec![],
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("whitespace"), "{error:#}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_subdirectory_refuses_a_selected_symlink_replaced_by_live_directory() {
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    std::os::unix::fs::symlink("src", root.join("selected-link")).unwrap();
+    commit_clean_overlay_submodule_fixture(&root).await;
+    std::fs::rename(root.join("selected-link"), root.join("retained-link")).unwrap();
+    std::fs::create_dir(root.join("selected-link")).unwrap();
+    let error = prepare_clean_overlay_spec(
+        &root.join("selected-link"),
+        Some("HEAD".into()),
+        true,
+        vec![],
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("selected file or symlink"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn clean_overlay_subdirectory_discovers_only_selected_ancestor_toolchains() {
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    std::fs::create_dir_all(root.join("nested/src")).unwrap();
+    std::fs::write(root.join("nested/src/input"), "selected directory").unwrap();
+    std::fs::write(
+        root.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel='stable'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("nested/rust-toolchain.toml"),
+        "[toolchain]\nchannel='beta'\n",
+    )
+    .unwrap();
+    commit_clean_overlay_submodule_fixture(&root).await;
+    std::fs::write(
+        root.join("nested/rust-toolchain.toml"),
+        "unselected broken toolchain",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("nested/src/rust-toolchain"),
+        "unselected-nearer-toolchain",
+    )
+    .unwrap();
+    let spec = prepare_clean_overlay_spec(
+        &root.join("nested/src"),
+        Some("HEAD".into()),
+        true,
+        vec![],
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        detect_clean_overlay_toolchain(&root, &spec)
+            .await
+            .unwrap()
+            .unwrap()
+            .rustup_toolchain(),
+        parse_channel_string("beta").unwrap().rustup_toolchain()
+    );
+    // Execution and previews share precedence: an explicit command selector
+    // wins over the clean base; without one, only the selected tree counts.
+    for (command, expected) in [
+        ("cargo check", "beta"),
+        ("cargo +1.80.0 check", "1.80.0"),
+        ("rustc main.rs", "beta"),
+        ("rustc +1.80.0 main.rs", "1.80.0"),
+        (
+            "RUSTUP_TOOLCHAIN=stable rustc +nightly-2026-08-31 main.rs",
+            "nightly-2026-08-31",
+        ),
+        (
+            "env RUSTUP_TOOLCHAIN=nightly-2026-08-25 cargo check",
+            "nightly-2026-08-25",
+        ),
+    ] {
+        assert_eq!(
+            resolve_command_toolchain(command, RequiredRuntime::Rust, Some(&root), Some(&spec))
+                .await
+                .unwrap()
+                .unwrap()
+                .rustup_toolchain(),
+            expected,
+            "{command}"
+        );
+    }
+    for (command, runtime) in [
+        ("env -u RUSTUP_TOOLCHAIN cargo check", RequiredRuntime::Rust),
+        ("cargo +--help check", RequiredRuntime::Rust),
+        ("sh -c 'cargo +nightly check'", RequiredRuntime::None),
+        ("go build ./...", RequiredRuntime::Go),
+    ] {
+        assert!(
+            resolve_command_toolchain(command, runtime, Some(&root), Some(&spec))
+                .await
+                .unwrap()
+                .is_none(),
+            "{command} must not borrow the project's Rust toolchain"
+        );
+    }
+    // A directory overlay selects its toolchain files too, including the
+    // legacy filename whose precedence is the same as rustup's own search.
+    std::fs::write(
+        root.join("nested/rust-toolchain.toml"),
+        "[toolchain]\nchannel='stable'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("nested/src/rust-toolchain"),
+        "nightly-2026-08-31\n",
+    )
+    .unwrap();
+    let overlay = prepare_clean_overlay_spec(
+        &root.join("nested/src"),
+        Some("HEAD".into()),
+        true,
+        vec!["nested".into()],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        detect_clean_overlay_toolchain(&root, &overlay)
+            .await
+            .unwrap()
+            .unwrap()
+            .rustup_toolchain(),
+        parse_channel_string("nightly-2026-08-31")
+            .unwrap()
+            .rustup_toolchain()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn clean_overlay_subdirectory_real_git_archive_and_cargo_preserve_selected_cwd() {
+    use std::io::Read as _;
+
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    std::fs::create_dir_all(root.join("crates/app/src")).unwrap();
+    std::fs::create_dir(root.join(".cargo")).unwrap();
+    std::fs::write(
+        root.join("crates/app/Cargo.toml"),
+        "[package]\nname='selected_nested_app'\nversion='0.1.0'\nedition='2024'\n[workspace]\n[[bin]]\nname='nested'\npath='src/main.rs'\n",
+    ).unwrap();
+    std::fs::write(
+        root.join("crates/app/src/main.rs"),
+        "fn main() { assert_eq!(env!(\"RCH_SELECTED_ANCESTOR\"), \"selected\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/app/src/lib.rs"),
+        "#[test] fn inherited_config() { assert_eq!(env!(\"RCH_SELECTED_ANCESTOR\"), \"selected\"); assert_eq!(env!(\"RCH_LITERAL_ARGUMENT\"), \"spaces $ ;\"); }\n",
+    ).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "compile_error!(\"wrong manifest selected\");\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[env]\nRCH_SELECTED_ANCESTOR='selected'\n",
+    )
+    .unwrap();
+    commit_clean_overlay_submodule_fixture(&root).await;
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[env]\nRCH_SELECTED_ANCESTOR='dirty'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/app/src/Cargo.toml"),
+        "unselected manifest trap",
+    )
+    .unwrap();
+    let spec = prepare_clean_overlay_spec(
+        &root.join("crates/app/src"),
+        Some("HEAD".into()),
+        true,
+        vec![],
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let archive =
+        TransferPipeline::create_selected_git_archive(&root, spec.base_commit(), &[], &[])
+            .await
+            .unwrap();
+    // The Cargo configuration guard below refuses a `.cargo/config*` in any
+    // ancestor of the selected root. rch points TMPDIR inside the project it
+    // builds, and this repository has a `.cargo/config.toml`, so a default temp
+    // dir fails every case with RCH-E413 when this test runs through rch.
+    let storage = tempfile::Builder::new()
+        .prefix("rch-clean-overlay-subdirectory-")
+        .tempdir_in("/tmp")
+        .unwrap()
+        .keep();
+    let selected_root = storage.join("selected source");
+    std::fs::create_dir(&selected_root).unwrap();
+    tar::Archive::new(archive.reopen().unwrap())
+        .unpack(&selected_root)
+        .unwrap();
+    assert!(!selected_root.join(".git").exists());
+    assert!(!selected_root.join("crates/app/src/Cargo.toml").exists());
+    let remote_cwd = PathBuf::from(spec.remote_invocation_root(selected_root.to_str().unwrap()));
+    let cargo_home = storage.join("cargo-home");
+    let bin = storage.join("bin");
+    std::fs::create_dir(&cargo_home).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    let mut cargo = PathBuf::from(env!("CARGO"));
+    if std::fs::metadata(&cargo).unwrap().len() <= 8 * 1024
+        && std::fs::read_to_string(&cargo)
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("# rch-toolchain-wrap-version:"))
+    {
+        cargo.set_file_name("cargo-rch-real");
+    }
+    let mut magic = [0; 4];
+    std::fs::File::open(&cargo)
+        .unwrap()
+        .read_exact(&mut magic)
+        .unwrap();
+    assert_eq!(&magic, b"\x7fELF", "fixture requires native Cargo");
+    let cargo_bin = cargo.parent().unwrap();
+    std::os::unix::fs::symlink(&cargo, bin.join("cargo")).unwrap();
+    let path = std::env::join_paths([
+        bin,
+        cargo_bin.to_path_buf(),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    let reporter = HookReporter::new(OutputVisibility::None);
+    let target = storage.join("managed-target");
+    for (explicit, caller_json) in [(false, false), (true, false), (true, true)] {
+        let mut tokens = if caller_json {
+            vec![
+                "cargo".to_owned(),
+                "build".into(),
+                "--offline".into(),
+                "--bin".into(),
+                "nested".into(),
+                "--message-format=json".into(),
+            ]
+        } else {
+            vec![
+                "cargo".to_owned(),
+                "test".into(),
+                "--offline".into(),
+                "--lib".into(),
+            ]
+        };
+        if explicit {
+            tokens.extend(["--manifest-path".into(), "../Cargo.toml".into()]);
+        }
+        tokens.extend(["--target-dir".into(), "../../../returned-target".into()]);
+        if !caller_json {
+            tokens.extend([
+                "--config".into(),
+                "env.RCH_LITERAL_ARGUMENT='spaces $ ;'".into(),
+            ]);
+        }
+        let command = join_exec_command(&tokens);
+        validate_clean_overlay_cargo_sources(&root, &spec, &command)
+            .await
+            .unwrap();
+        let local_target = resolve_forwarded_cargo_target_dir_with_lookup(
+            Some(CompilationKind::CargoTest),
+            &spec.invocation_root(),
+            &reporter,
+            |_| None,
+            Some(&tokens),
+        )
+        .unwrap();
+        assert_eq!(
+            local_target,
+            spec.invocation_root().join("../../../returned-target")
+        );
+        let rewritten = rewrite_cargo_target_dir_command_for_remote(
+            &command,
+            Some(&tokens),
+            Some(&local_target),
+            &reporter,
+        );
+        let plan =
+            cargo_target_dir::ManagedCargoCommand::new(&rewritten, Some(target.to_str().unwrap()))
+                .unwrap();
+        let guarded = cargo_target_dir::guard_clean_overlay_cargo_config(
+            plan.execution_command(),
+            selected_root.to_str().unwrap(),
+        )
+        .unwrap();
+        let output = std::process::Command::new("/usr/bin/timeout")
+            .args(["--kill-after=5", "120", "/bin/sh", "-c", &guarded])
+            .current_dir(&remote_cwd)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", &storage)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_JOBS", "1")
+            .env("RUSTC", cargo_bin.join("rustc"))
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+            .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
+            .output()
+            .unwrap();
+        std::fs::write(
+            storage.join(format!("cargo-{explicit}-{caller_json}.stdout")),
+            &output.stdout,
+        )
+        .unwrap();
+        std::fs::write(
+            storage.join(format!("cargo-{explicit}-{caller_json}.stderr")),
+            &output.stderr,
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{output:?}; retained {}",
+            storage.display()
+        );
+        if caller_json {
+            let capture = cargo_output_contract::CargoOutputCapture::for_command(
+                Some(CompilationKind::CargoBuild),
+                &command,
+            )
+            .unwrap();
+            assert!(
+                capture
+                    .validate_caller_metadata(&output.stdout, &[&target], &[&selected_root], &root,)
+                    .is_ok()
+            );
+            assert!(
+                capture
+                    .validate_caller_metadata(
+                        &output.stdout,
+                        &[&target],
+                        &[&remote_cwd],
+                        &spec.invocation_root(),
+                    )
+                    .is_err(),
+                "cwd alone cannot map the actual ancestor manifest"
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+        }
+    }
+    // Cargo's classic layout keeps intermediates in `debug/deps`; its newer
+    // build-dir layout keeps them per unit under `debug/build`. Either proves
+    // the build used the managed target.
+    let built = ["debug/deps", "debug/build"]
+        .iter()
+        .any(|dir| target.join(dir).is_dir());
+    let listing = std::fs::read_dir(target.join("debug")).map(|entries| {
+        entries
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        built,
+        "no Cargo intermediates under {}: {listing:?}",
+        target.display()
+    );
+    assert!(!selected_root.join("returned-target").exists());
+    // Both trees are kept only for a failing run, whose messages name them.
+    let _ = std::fs::remove_dir_all(&storage);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn clean_overlay_execution_receipt_names_the_resolved_base_and_content_fingerprint() {
     let _guard = test_guard!();
     let repo = init_clean_overlay_test_repo();
@@ -756,10 +1520,14 @@ async fn clean_overlay_execution_receipt_names_the_resolved_base_and_content_fin
 fn clean_overlay_selection_identity_is_source_bound_and_per_job() {
     let _guard = test_guard!();
     let spec = CleanOverlaySpec {
+        repository_root: PathBuf::from("/fixture"),
+        invocation_directory: PathBuf::new(),
         base_commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
         tree_object: "0123456789abcdef0123456789abcdef01234567".to_string(),
         overlay_paths: vec![PathBuf::from("src/lib.rs")],
+        overlay_deletions: Vec::new(),
         overlay_fingerprint: "first-overlay-fingerprint".to_string(),
+        submodules: Vec::new(),
         dependencies: Vec::new(),
         primary_directory: None,
     };
@@ -986,7 +1754,7 @@ fn clean_overlay_exact_spelling_check_rejects_case_drift() {
 }
 
 #[tokio::test]
-async fn clean_overlay_directory_rejects_base_path_rename() {
+async fn clean_overlay_directory_accepts_base_path_rename() {
     let _guard = test_guard!();
     let repo = init_clean_overlay_test_repo();
     std::fs::rename(
@@ -995,7 +1763,45 @@ async fn clean_overlay_directory_rejects_base_path_rename() {
     )
     .expect("rename tracked fixture path");
 
-    let error = prepare_clean_overlay_spec(
+    let destination_only = prepare_clean_overlay_spec(
+        repo.path(),
+        Some("HEAD".into()),
+        true,
+        vec!["src/renamed.rs".into()],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(destination_only.overlay_deletions.is_empty());
+    let selected = selected_clean_overlay_cargo_tree(repo.path(), &destination_only, false)
+        .await
+        .unwrap();
+    assert!(selected.contains_key(Path::new("src/lib.rs")));
+    assert!(selected.contains_key(Path::new("src/renamed.rs")));
+
+    let both_paths = prepare_clean_overlay_spec(
+        repo.path(),
+        Some("HEAD".into()),
+        true,
+        vec!["src/renamed.rs".into(), "src/lib.rs".into()],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(both_paths.overlay_deletions, [PathBuf::from("src/lib.rs")]);
+    assert_eq!(
+        both_paths.live_overlay_paths(),
+        [PathBuf::from("src/renamed.rs")]
+    );
+    let selected = selected_clean_overlay_cargo_tree(repo.path(), &both_paths, false)
+        .await
+        .unwrap();
+    assert!(!selected.contains_key(Path::new("src/lib.rs")));
+    assert!(selected.contains_key(Path::new("src/renamed.rs")));
+
+    let spec = prepare_clean_overlay_spec(
         repo.path(),
         Some("HEAD".to_string()),
         true,
@@ -1003,12 +1809,398 @@ async fn clean_overlay_directory_rejects_base_path_rename() {
         false,
     )
     .await
-    .expect_err("directory overlay with base rename must fail closed");
+    .expect("admit the selected source rename")
+    .unwrap();
+    assert_eq!(spec.overlay_deletions, [PathBuf::from("src/lib.rs")]);
+    let selected = selected_clean_overlay_cargo_tree(repo.path(), &spec, false)
+        .await
+        .unwrap();
+    assert!(!selected.contains_key(Path::new("src/lib.rs")));
+    assert!(selected.contains_key(Path::new("src/renamed.rs")));
+    spec.verify_overlay_unchanged(repo.path()).unwrap();
+    std::fs::write(repo.path().join("src/lib.rs"), "pub fn reappeared() {}\n").unwrap();
+    assert!(spec.verify_overlay_unchanged(repo.path()).is_err());
+}
+
+#[tokio::test]
+async fn clean_overlay_selected_deletion_keeps_unselected_base_inputs_and_binds_absence() {
+    let _guard = test_guard!();
+    let repo = init_clean_overlay_test_repo();
+    let retained = tempfile::tempdir().unwrap().keep();
+    for name in ["removed", "unselected"] {
+        std::fs::write(
+            repo.path().join(format!("src/{name}.rs")),
+            "pub fn base() {}\n",
+        )
+        .unwrap();
+    }
+    commit_clean_overlay_submodule_fixture(repo.path()).await;
+    for name in ["removed", "unselected"] {
+        std::fs::rename(
+            repo.path().join(format!("src/{name}.rs")),
+            retained.join(format!("{name}.rs")),
+        )
+        .unwrap();
+    }
+    let spec = prepare_clean_overlay_spec(
+        repo.path(),
+        Some("HEAD".into()),
+        true,
+        vec!["src/removed.rs".into()],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!spec.is_base_only());
+    assert!(spec.live_overlay_paths().is_empty());
+    assert_eq!(spec.overlay_deletions, [PathBuf::from("src/removed.rs")]);
+    let selected = selected_clean_overlay_cargo_tree(repo.path(), &spec, true)
+        .await
+        .unwrap();
+    assert!(!selected.contains_key(Path::new("src/removed.rs")));
+    assert!(selected.contains_key(Path::new("src/unselected.rs")));
+    assert!(selected.contains_key(Path::new("src/lib.rs")));
+    let base = prepare_clean_overlay_spec(repo.path(), Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(spec.overlay_fingerprint, base.overlay_fingerprint);
+    spec.verify_overlay_unchanged(repo.path()).unwrap();
+    std::fs::write(repo.path().join("src/REMOVED.rs"), "case alias\n").unwrap();
+    assert!(spec.verify_overlay_unchanged(repo.path()).is_err());
+}
+
+#[tokio::test]
+async fn clean_overlay_selected_deletion_covers_removed_directories_without_stale_namespaces() {
+    let _guard = test_guard!();
+    let repo = init_clean_overlay_test_repo();
+    let retained = tempfile::tempdir().unwrap().keep();
+    std::fs::create_dir_all(repo.path().join("src/old/nested")).unwrap();
+    std::fs::write(repo.path().join("src/old/nested/one.rs"), "old one\n").unwrap();
+    std::fs::write(repo.path().join("src/old/two.rs"), "old two\n").unwrap();
+    commit_clean_overlay_submodule_fixture(repo.path()).await;
+    std::fs::rename(repo.path().join("src/old"), retained.join("old")).unwrap();
+    for overlays in [vec!["src"], vec!["src/old", "src/old/nested/one.rs"]] {
+        let spec = prepare_clean_overlay_spec(
+            repo.path(),
+            Some("HEAD".into()),
+            true,
+            overlays.into_iter().map(PathBuf::from).collect(),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(spec.overlay_deletions, [PathBuf::from("src/old")]);
+        let archive = TransferPipeline::create_selected_git_archive(
+            repo.path(),
+            spec.base_commit(),
+            &[],
+            &spec.overlay_deletions,
+        )
+        .await
+        .unwrap();
+        let mut archive = tar::Archive::new(archive.reopen().unwrap());
+        let paths = archive
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!paths.iter().any(|path| path.starts_with("src/old")));
+        assert!(paths.iter().any(|path| path == Path::new("src/lib.rs")));
+        spec.verify_overlay_unchanged(repo.path()).unwrap();
+        std::fs::create_dir(repo.path().join("src/old")).unwrap();
+        assert!(spec.verify_overlay_unchanged(repo.path()).is_err());
+        std::fs::rename(
+            repo.path().join("src/old"),
+            retained.join(format!("reappeared-{}", spec.overlay_paths.len())),
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn clean_overlay_selected_deletion_can_leave_a_selected_directory_empty() {
+    let _guard = test_guard!();
+    let repo = init_clean_overlay_test_repo();
+    let retained = tempfile::tempdir().unwrap().keep();
+    std::fs::rename(repo.path().join("src/lib.rs"), retained.join("lib.rs")).unwrap();
+    let spec = prepare_clean_overlay_spec(
+        repo.path(),
+        Some("HEAD".into()),
+        true,
+        vec!["src".into()],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(spec.overlay_deletions, [PathBuf::from("src/lib.rs")]);
+    spec.verify_overlay_unchanged(repo.path()).unwrap();
+    let selected = selected_clean_overlay_cargo_tree(repo.path(), &spec, false)
+        .await
+        .unwrap();
+    assert!(!selected.contains_key(Path::new("src/lib.rs")));
+    assert!(selected.contains_key(Path::new("Cargo.toml")));
+}
+
+#[tokio::test]
+async fn clean_overlay_selected_deletion_removes_selected_cargo_config_and_toolchain() {
+    let _guard = test_guard!();
+    let repo = init_clean_overlay_test_repo();
+    let retained = tempfile::tempdir().unwrap().keep();
+    std::fs::create_dir(repo.path().join(".cargo")).unwrap();
+    std::fs::write(
+        repo.path().join(".cargo/config.toml"),
+        "paths=['../unpublished-dependency']\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path().join("rust-toolchain.toml"),
+        "[toolchain]\nchannel='beta'\n",
+    )
+    .unwrap();
+    commit_clean_overlay_submodule_fixture(repo.path()).await;
+    std::fs::rename(repo.path().join(".cargo"), retained.join("cargo-config")).unwrap();
+    std::fs::rename(
+        repo.path().join("rust-toolchain.toml"),
+        retained.join("rust-toolchain.toml"),
+    )
+    .unwrap();
+    let base = prepare_clean_overlay_spec(repo.path(), Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        error
-            .to_string()
-            .contains("selected deletions are unsupported")
+        validate_clean_overlay_cargo_sources(repo.path(), &base, "cargo check")
+            .await
+            .is_err()
     );
+    assert!(
+        detect_clean_overlay_toolchain(repo.path(), &base)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let selected = prepare_clean_overlay_spec(
+        repo.path(),
+        Some("HEAD".into()),
+        true,
+        vec![".cargo".into(), "rust-toolchain.toml".into()],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    validate_clean_overlay_cargo_sources(repo.path(), &selected, "cargo check")
+        .await
+        .unwrap();
+    assert!(
+        detect_clean_overlay_toolchain(repo.path(), &selected)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let entries = selected_clean_overlay_cargo_tree(repo.path(), &selected, true)
+        .await
+        .unwrap();
+    assert!(!entries.contains_key(Path::new(".cargo/config.toml")));
+    assert!(!entries.contains_key(Path::new("rust-toolchain.toml")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_selected_deletion_refuses_unknown_symlink_and_case_aliased_inputs() {
+    let _guard = test_guard!();
+    let repo = init_clean_overlay_test_repo();
+    let retained = tempfile::tempdir().unwrap().keep();
+    std::os::unix::fs::symlink("lib.rs", repo.path().join("src/link.rs")).unwrap();
+    commit_clean_overlay_submodule_fixture(repo.path()).await;
+    std::fs::rename(repo.path().join("src/link.rs"), retained.join("link.rs")).unwrap();
+    for selector in ["src/link.rs", "src/unknown.rs", "unknown-directory"] {
+        assert!(
+            prepare_clean_overlay_spec(
+                repo.path(),
+                Some("HEAD".into()),
+                true,
+                vec![selector.into()],
+                false,
+            )
+            .await
+            .is_err(),
+            "{selector} must not acquire deletion authority"
+        );
+    }
+    std::fs::rename(
+        repo.path().join("src/lib.rs"),
+        repo.path().join("src/LIB.rs"),
+    )
+    .unwrap();
+    assert!(
+        prepare_clean_overlay_spec(
+            repo.path(),
+            Some("HEAD".into()),
+            true,
+            vec!["src/lib.rs".into()],
+            false,
+        )
+        .await
+        .is_err()
+    );
+    std::fs::rename(repo.path().join("src"), retained.join("src")).unwrap();
+    std::os::unix::fs::symlink(retained.join("src"), repo.path().join("src")).unwrap();
+    assert!(
+        prepare_clean_overlay_spec(
+            repo.path(),
+            Some("HEAD".into()),
+            true,
+            vec!["src/lib.rs".into()],
+            false,
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn clean_overlay_selected_rename_and_deletion_build_from_exact_archive() {
+    use std::io::Read as _;
+
+    let _guard = test_guard!();
+    let repo = init_clean_overlay_test_repo();
+    let storage = tempfile::tempdir().unwrap().keep();
+    std::fs::create_dir_all(repo.path().join("src/obsolete/nested")).unwrap();
+    std::fs::write(
+        repo.path().join("src/obsolete/nested/old.rs"),
+        "old source\n",
+    )
+    .unwrap();
+    std::fs::write(repo.path().join("kept.txt"), "committed\n").unwrap();
+    commit_clean_overlay_submodule_fixture(repo.path()).await;
+    std::fs::rename(
+        repo.path().join("src/obsolete"),
+        storage.join("retained-obsolete"),
+    )
+    .unwrap();
+    std::fs::rename(
+        repo.path().join("src/lib.rs"),
+        repo.path().join("src/renamed.rs"),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path().join("Cargo.toml"),
+        "[package]\nname='selected-deletions'\nversion='0.1.0'\nedition='2024'\n[workspace]\n[lib]\npath='src/renamed.rs'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path().join("src/renamed.rs"),
+        r#"#[test]
+fn selected_source_namespace() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(!root.join("src/lib.rs").exists(), "deleted input returned");
+    assert!(!root.join("src/obsolete").exists(), "removed directory returned");
+    assert_eq!(include_str!("../kept.txt"), "committed\n");
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(repo.path().join("kept.txt"), "unselected dirty content\n").unwrap();
+    let spec = prepare_clean_overlay_spec(
+        repo.path(),
+        Some("HEAD".into()),
+        true,
+        vec!["Cargo.toml".into(), "src".into()],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        spec.overlay_deletions,
+        [PathBuf::from("src/lib.rs"), PathBuf::from("src/obsolete")]
+    );
+    validate_clean_overlay_cargo_sources(repo.path(), &spec, "cargo test --lib --offline")
+        .await
+        .unwrap();
+
+    let mut cargo = PathBuf::from(env!("CARGO"));
+    if std::fs::metadata(&cargo).unwrap().len() <= 8 * 1024
+        && std::fs::read_to_string(&cargo)
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("# rch-toolchain-wrap-version:"))
+    {
+        cargo.set_file_name("cargo-rch-real");
+    }
+    let mut magic = [0; 4];
+    std::fs::File::open(&cargo)
+        .unwrap()
+        .read_exact(&mut magic)
+        .unwrap();
+    assert_eq!(&magic, b"\x7fELF", "fixture requires native Cargo");
+    let cargo_bin = cargo.parent().unwrap();
+    let path = std::env::join_paths([
+        cargo_bin.to_path_buf(),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    for filtered in [true, false] {
+        let destination = storage.join(if filtered { "filtered" } else { "base-control" });
+        std::fs::create_dir(&destination).unwrap();
+        let archive = TransferPipeline::create_selected_git_archive(
+            repo.path(),
+            spec.base_commit(),
+            &[],
+            if filtered {
+                &spec.overlay_deletions
+            } else {
+                &[]
+            },
+        )
+        .await
+        .unwrap();
+        tar::Archive::new(archive.reopen().unwrap())
+            .unpack(&destination)
+            .unwrap();
+        for relative in ["Cargo.toml", "src/renamed.rs"] {
+            std::fs::copy(repo.path().join(relative), destination.join(relative)).unwrap();
+        }
+        let output = std::process::Command::new("/usr/bin/timeout")
+            .args(["--kill-after=5", "120"])
+            .arg(&cargo)
+            .args(["test", "--offline", "--lib", "--target-dir"])
+            .arg(destination.join("target"))
+            .current_dir(&destination)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", &storage)
+            .env("CARGO_HOME", storage.join("cargo-home"))
+            .env("CARGO_BUILD_JOBS", "1")
+            .env("RUSTC", cargo_bin.join("rustc"))
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+            .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
+            .output()
+            .unwrap();
+        std::fs::write(destination.join("cargo.stdout"), &output.stdout).unwrap();
+        std::fs::write(destination.join("cargo.stderr"), &output.stderr).unwrap();
+        assert_eq!(
+            output.status.success(),
+            filtered,
+            "{output:?}; retained {}",
+            storage.display()
+        );
+        if filtered {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        } else {
+            assert_eq!(output.status.code(), Some(101));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("deleted input returned"));
+        }
+    }
+    spec.verify_overlay_unchanged(repo.path()).unwrap();
 }
 
 #[tokio::test]
@@ -1028,6 +2220,27 @@ async fn clean_overlay_rejects_case_only_base_directory_alias() {
     .await
     .expect_err("case-only base alias must fail closed");
     assert!(error.to_string().contains("case-only overlays"));
+}
+
+#[tokio::test]
+async fn clean_overlay_selected_deletion_refuses_case_only_rename_inside_a_directory() {
+    let _guard = test_guard!();
+    let repo = init_clean_overlay_test_repo();
+    std::fs::rename(
+        repo.path().join("src/lib.rs"),
+        repo.path().join("src/LIB.rs"),
+    )
+    .unwrap();
+    let error = prepare_clean_overlay_spec(
+        repo.path(),
+        Some("HEAD".into()),
+        true,
+        vec!["src".into()],
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("case-only"), "{error:#}");
 }
 
 #[tokio::test]
@@ -1070,7 +2283,7 @@ async fn clean_overlay_spec_rejects_empty_overlay_directory() {
 }
 
 #[tokio::test]
-async fn clean_overlay_spec_rejects_gitlinks() {
+async fn clean_overlay_spec_rejects_uninitialized_gitlinks() {
     let _guard = test_guard!();
     let repo = init_clean_overlay_test_repo();
     let head = std::process::Command::new("git")
@@ -1100,11 +2313,1281 @@ async fn clean_overlay_spec_rejects_gitlinks() {
     let error =
         prepare_clean_overlay_spec(repo.path(), Some("HEAD".to_string()), true, vec![], true)
             .await
-            .expect_err("gitlink must fail closed");
+            .expect_err("uninitialized gitlink must fail closed");
+    assert!(error.to_string().contains("must be initialized"));
+}
+
+async fn commit_clean_overlay_submodule_fixture(root: &Path) -> String {
+    git_output(root, &["add", "."]).await.unwrap();
+    git_output(
+        root,
+        &[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            "selected submodule fixture",
+        ],
+    )
+    .await
+    .unwrap();
+    git_output(root, &["rev-parse", "HEAD"]).await.unwrap()
+}
+
+#[tokio::test]
+async fn clean_overlay_git_blob_batch_protocol_preserves_binary_bytes_and_bounds() {
+    let first = "a".repeat(40);
+    let second = "b".repeat(64);
+    let first_bytes = b"\0\nraw\xff\n";
+    let second_bytes = b"tail\0";
+    let mut wire = format!("{first} blob {}\n", first_bytes.len()).into_bytes();
+    wire.extend_from_slice(first_bytes);
+    wire.extend_from_slice(format!("\n{second} blob {}\n", second_bytes.len()).as_bytes());
+    wire.extend_from_slice(second_bytes);
+    wire.push(b'\n');
+    let ids = vec![first.clone(), second.clone()];
+    let limit = (first_bytes.len() + second_bytes.len()) as u64;
+    let blobs = read_git_blob_batch(wire.as_slice(), &ids, limit)
+        .await
+        .unwrap();
+    assert_eq!(blobs[&first], first_bytes);
+    assert_eq!(blobs[&second], second_bytes);
+    assert!(
+        read_git_blob_batch(wire.as_slice(), &ids, limit - 1)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("source-content bound")
+    );
+    assert!(
+        read_git_blob_batch(&b""[..], &[], 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(read_git_blob_batch(&b"extra"[..], &[], 0).await.is_err());
+    let empty = format!("{first} blob 0\n\n");
+    assert!(
+        read_git_blob_batch(empty.as_bytes(), std::slice::from_ref(&first), 0)
+            .await
+            .unwrap()[&first]
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn clean_overlay_git_blob_batch_protocol_refuses_ambiguous_or_incomplete_frames() {
+    let id = "a".repeat(40);
+    let other = "b".repeat(40);
+    let frames = [
+        format!("{other} blob 1\nx\n"),
+        format!("{id} tree 1\nx\n"),
+        format!("{id} missing\n"),
+        format!("{id} blob -1\n"),
+        format!("{id} blob +1\nx\n"),
+        format!("{id} blob 01\nx\n"),
+        format!("{id} blob 18446744073709551616\n"),
+        format!("{id} blob 1 extra\nx\n"),
+        format!("{id}  blob 1\nx\n"),
+        format!("{id} blob 1\r\nx\n"),
+        format!("{id} blob 1"),
+        format!("{id} blob 2\nx"),
+        format!("{id} blob 1\nx"),
+        format!("{id} blob 1\nx!"),
+        format!("{id} blob 1\nx\nextra"),
+        format!("{id} blob 1\nx\n{other} blob 1\ny\n"),
+        "x".repeat(129),
+    ];
+    for frame in frames {
+        assert!(
+            read_git_blob_batch(frame.as_bytes(), std::slice::from_ref(&id), 16)
+                .await
+                .is_err(),
+            "accepted malformed frame {frame:?}"
+        );
+    }
+    let non_utf8 = [0xff, b'\n'];
+    assert!(
+        read_git_blob_batch(non_utf8.as_slice(), &[id], 16)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn clean_overlay_git_blob_batch_real_git_deduplicates_and_refuses_nonblobs() {
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    let bytes = b"raw Git blob\0with newline\n\xff";
+    std::fs::write(root.join("binary.data"), bytes).unwrap();
+    commit_clean_overlay_submodule_fixture(&root).await;
+    let id = git_output(&root, &["rev-parse", "HEAD:binary.data"])
+        .await
+        .unwrap();
+    let blobs = git_blob_batch(&root, &[id.clone(), id.clone()])
+        .await
+        .unwrap();
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(blobs[&id], bytes);
+    for revision in ["HEAD", "HEAD^{tree}"] {
+        let id = git_output(&root, &["rev-parse", revision]).await.unwrap();
+        let error = git_blob_batch(&root, &[id]).await.unwrap_err();
+        assert!(format!("{error:#}").contains("requested blob"), "{error:#}");
+    }
+    let error = git_blob_batch(&root, &["0".repeat(40)]).await.unwrap_err();
+    assert!(format!("{error:#}").contains("missing"), "{error:#}");
+
+    // These requests must be decided before opening a repository.
+    let absent = root.join("not-a-repository");
+    assert!(git_blob_batch(&absent, &[]).await.unwrap().is_empty());
+    for invalid in [
+        "HEAD".to_owned(),
+        format!("{id}\n{id}"),
+        "g".repeat(40),
+        "A".repeat(40),
+    ] {
+        let error = git_blob_batch(&absent, &[invalid]).await.unwrap_err();
+        assert!(
+            error.to_string().contains("canonical hexadecimal"),
+            "{error:#}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_git_blob_batch_large_inventory_drains_both_pipes() {
+    use rch_common::cargo_path_deps::SelectedCargoEntry;
+
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    // Distinct blobs overflow both ordinary pipe buffers.
+    let mut expected = Vec::new();
+    for index in 0..4096 {
+        let directory = root.join(format!("fixtures/{index:04}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let text = format!(
+            "[package]\nname='fixture-{index:04}'\nversion='0.1.0'\n# {}\n",
+            "fixture payload ".repeat(20)
+        );
+        std::fs::write(directory.join("Cargo.toml"), &text).unwrap();
+        expected.push((
+            PathBuf::from(format!("fixtures/{index:04}/Cargo.toml")),
+            text,
+        ));
+    }
+    std::fs::create_dir(root.join("configuration")).unwrap();
+    std::fs::write(root.join("configuration/config.toml"), "[build]\njobs=2\n").unwrap();
+    std::os::unix::fs::symlink("configuration", root.join(".cargo")).unwrap();
+    commit_clean_overlay_submodule_fixture(&root).await;
+    let spec = prepare_clean_overlay_spec(&root, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    let tree = timeout(
+        Duration::from_secs(30),
+        selected_clean_overlay_cargo_tree(&root, &spec, true),
+    )
+    .await
+    .expect("Git request/response pipes must make progress concurrently")
+    .unwrap();
+    for (path, text) in expected {
+        assert_eq!(tree[&path], SelectedCargoEntry::File(Some(text)));
+    }
+    assert_eq!(
+        tree[Path::new("configuration/config.toml")],
+        SelectedCargoEntry::File(Some("[build]\njobs=2\n".to_owned()))
+    );
+    // External process tracing must find exactly two cat-file --batch children.
+}
+
+#[test]
+fn clean_overlay_git_blob_batch_resolver_preserves_namespace_policy() {
+    use rch_common::cargo_path_deps::{SelectedCargoEntry, SelectedCargoPathResolver};
+    let entries = std::collections::BTreeMap::from([
+        (PathBuf::from("dir/input"), SelectedCargoEntry::File(None)),
+        (
+            PathBuf::from("alias"),
+            SelectedCargoEntry::Symlink("dir/input".into()),
+        ),
+    ]);
+    let resolver = SelectedCargoPathResolver::new(&entries).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            resolver.resolve(Path::new("alias")).unwrap(),
+            Path::new("dir/input")
+        );
+        for path in ["../foreign", "missing", "dir/input/child", "Dir/input"] {
+            assert!(resolver.resolve(Path::new(path)).is_err(), "{path}");
+        }
+    }
+    for (path, entry) in [
+        ("escape", SelectedCargoEntry::Symlink("../foreign".into())),
+        ("cycle", SelectedCargoEntry::Symlink("cycle".into())),
+        ("dir/input/child", SelectedCargoEntry::File(None)),
+    ] {
+        let mut invalid = entries.clone();
+        invalid.insert(PathBuf::from(path), entry);
+        assert!(SelectedCargoPathResolver::new(&invalid).is_err(), "{path}");
+    }
+}
+
+#[cfg(unix)]
+async fn retained_clean_overlay_submodule_fixture() -> (PathBuf, PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_parent, app, upstream) = retained_clean_overlay_sibling_fixture().await;
+    let long_name = format!("{}.txt", "long-submodule-name-".repeat(8));
+    std::fs::write(upstream.join(&long_name), "pinned long-name bytes\n").unwrap();
+    std::os::unix::fs::symlink(&long_name, upstream.join("selected-link")).unwrap();
+    std::fs::write(upstream.join("tool.sh"), "#!/bin/sh\nprintf pinned\\n\n").unwrap();
+    std::fs::set_permissions(
+        upstream.join("tool.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    commit_clean_overlay_submodule_fixture(&upstream).await;
+    git_output(
+        &app,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            upstream.to_str().unwrap(),
+            "vendor/dep",
+        ],
+    )
+    .await
+    .unwrap();
+    let module = app.join("vendor/dep");
+    for (key, value) in [
+        ("user.name", "RCH Test"),
+        ("user.email", "rch-test@example.invalid"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git_output(&module, &["config", key, value]).await.unwrap();
+    }
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\n[workspace]\n[dependencies]\ndep={path='vendor/dep'}\n",
+    )
+    .unwrap();
+    commit_clean_overlay_submodule_fixture(&app).await;
+    let pin = git_output(&module, &["rev-parse", "HEAD"]).await.unwrap();
+    (app, module, pin)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_git_blob_batch_nested_pins_resolve_metadata_without_live_checkout() {
+    use rch_common::cargo_path_deps::SelectedCargoEntry;
+
+    let _guard = test_guard!();
+    let (app, module, _) = retained_clean_overlay_submodule_fixture().await;
+    let leaf_source = init_clean_overlay_test_repo().keep();
+    let manifest_a = "[package]\nname='leaf-a'\nversion='0.1.0'\n[workspace]\n";
+    let manifest_b = "[package]\nname='leaf-b'\nversion='0.2.0'\n[workspace]\n";
+    std::fs::rename(
+        leaf_source.join("Cargo.toml"),
+        leaf_source.join("manifest.payload"),
+    )
+    .unwrap();
+    std::fs::write(leaf_source.join("manifest.payload"), manifest_a).unwrap();
+    std::os::unix::fs::symlink("manifest.payload", leaf_source.join("Cargo.toml")).unwrap();
+    std::fs::create_dir(leaf_source.join("configuration")).unwrap();
+    std::fs::write(
+        leaf_source.join("configuration/config.toml"),
+        "[build]\njobs=2\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("configuration", leaf_source.join(".cargo")).unwrap();
+    std::fs::write(
+        leaf_source.join("toolchain.payload"),
+        "[toolchain]\nchannel='stable'\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("toolchain.payload", leaf_source.join("rust-toolchain.toml"))
+        .unwrap();
+    std::fs::create_dir(leaf_source.join("opaque")).unwrap();
+    std::fs::write(leaf_source.join("opaque/Cargo.toml"), [0xff, 0, b'\n']).unwrap();
+    std::fs::write(leaf_source.join(".gitattributes"), "*.rs text\n").unwrap();
+    std::fs::write(
+        leaf_source.join("opaque/.gitattributes"),
+        "# pinned policy\n",
+    )
+    .unwrap();
+    let pin_a = commit_clean_overlay_submodule_fixture(&leaf_source).await;
+    git_output(
+        &module,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            leaf_source.to_str().unwrap(),
+            "nested/leaf",
+        ],
+    )
+    .await
+    .unwrap();
+    commit_clean_overlay_submodule_fixture(&module).await;
+    let base_a = commit_clean_overlay_submodule_fixture(&app).await;
+    let leaf = module.join("nested/leaf");
+    for (key, value) in [
+        ("user.name", "RCH Test"),
+        ("user.email", "rch-test@example.invalid"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git_output(&leaf, &["config", key, value]).await.unwrap();
+    }
+    std::fs::write(leaf.join("manifest.payload"), manifest_b).unwrap();
+    std::fs::write(leaf.join("configuration/config.toml"), "[build]\njobs=3\n").unwrap();
+    let pin_b = commit_clean_overlay_submodule_fixture(&leaf).await;
+    commit_clean_overlay_submodule_fixture(&module).await;
+    let base_b = commit_clean_overlay_submodule_fixture(&app).await;
+    std::fs::write(
+        leaf.join("manifest.payload"),
+        "dirty manifest must not enter selection\n",
+    )
+    .unwrap();
+    std::fs::write(
+        leaf.join("configuration/config.toml"),
+        "dirty configuration\n",
+    )
+    .unwrap();
+    std::fs::write(leaf.join(".gitattributes"), "* export-ignore\n").unwrap();
+    std::fs::create_dir(leaf.join("ambient")).unwrap();
+    std::fs::write(leaf.join("ambient/Cargo.toml"), "untracked metadata\n").unwrap();
+
+    let first = prepare_clean_overlay_spec(&app, Some(base_a), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = prepare_clean_overlay_spec(&app, Some(base_b), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.submodules[1].base_commit, pin_a);
+    assert_eq!(second.submodules[1].base_commit, pin_b);
+    assert_ne!(first.overlay_fingerprint(), second.overlay_fingerprint());
+    assert_ne!(first.execution_receipt(), second.execution_receipt());
+    for (spec, manifest, jobs) in [(&first, manifest_a, 2), (&second, manifest_b, 3)] {
+        let tree = selected_clean_overlay_cargo_tree(&app, spec, true)
+            .await
+            .unwrap();
+        let prefix = Path::new("vendor/dep/nested/leaf");
+        assert_eq!(
+            tree[&prefix.join("manifest.payload")],
+            SelectedCargoEntry::File(Some(manifest.to_owned()))
+        );
+        assert_eq!(
+            tree[&prefix.join("configuration/config.toml")],
+            SelectedCargoEntry::File(Some(format!("[build]\njobs={jobs}\n")))
+        );
+        assert_eq!(
+            tree[&prefix.join("toolchain.payload")],
+            SelectedCargoEntry::File(Some("[toolchain]\nchannel='stable'\n".to_owned()))
+        );
+        assert_eq!(
+            tree[&prefix.join("Cargo.toml")],
+            SelectedCargoEntry::Symlink("manifest.payload".to_owned())
+        );
+        assert_eq!(
+            tree[&prefix.join("opaque/Cargo.toml")],
+            SelectedCargoEntry::File(None)
+        );
+        assert!(!tree.contains_key(&prefix.join("ambient/Cargo.toml")));
+        spec.verify_archive_attributes(&app).await.unwrap();
+    }
+    let namespace = selected_clean_overlay_cargo_tree(&app, &first, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        namespace[Path::new("vendor/dep/nested/leaf/manifest.payload")],
+        SelectedCargoEntry::File(None)
+    );
+    assert_eq!(
+        std::fs::read_to_string(leaf.join("manifest.payload")).unwrap(),
+        "dirty manifest must not enter selection\n"
+    );
+    assert_eq!(
+        git_output(&leaf, &["rev-parse", "HEAD"]).await.unwrap(),
+        pin_b
+    );
+
+    let attributes = git_output(&leaf, &["rev-parse", "--git-path", "info/attributes"])
+        .await
+        .unwrap();
+    let attributes = if Path::new(&attributes).is_absolute() {
+        PathBuf::from(attributes)
+    } else {
+        leaf.join(attributes)
+    };
+    std::fs::write(&attributes, b"* export-subst\0hidden\n").unwrap();
+    let error = first.verify_archive_attributes(&app).await.unwrap_err();
+    assert!(error.to_string().contains("info/attributes"), "{error:#}");
+    std::fs::write(attributes, "").unwrap();
+    std::fs::write(leaf.join(".gitattributes"), b"* export-ignore\0hidden\n").unwrap();
+    commit_clean_overlay_submodule_fixture(&leaf).await;
+    commit_clean_overlay_submodule_fixture(&module).await;
+    commit_clean_overlay_submodule_fixture(&app).await;
+    let error = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("non-checkout-equivalent"),
+        "{error:#}"
+    );
+    git_output(
+        &module,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{},nested/leaf", "0".repeat(39) + "1"),
+        ],
+    )
+    .await
+    .unwrap();
+    // Preserve the planted index pin instead of adding the live checkout.
+    git_output(
+        &module,
+        &["commit", "-q", "--no-gpg-sign", "-m", "missing nested pin"],
+    )
+    .await
+    .unwrap();
+    commit_clean_overlay_submodule_fixture(&app).await;
+    let error = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("missing pinned commit"),
+        "{error:#}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_submodule_archive_and_cargo_inventory_use_pin_not_dirty_or_newer_head() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = test_guard!();
+    let (app, module, pin) = retained_clean_overlay_submodule_fixture().await;
+    std::fs::write(
+        module.join("Cargo.toml"),
+        "[package]\nname='dep'\nversion='0.1.0'\n[dependencies]\nforeign={path='../../../unselected'}\n",
+    )
+    .unwrap();
+    std::fs::write(module.join("src/lib.rs"), "pub fn newer() {}\n").unwrap();
+    let newer = commit_clean_overlay_submodule_fixture(&module).await;
+    assert_ne!(newer, pin);
+    std::fs::write(module.join("src/lib.rs"), "dirty bytes are not selected\n").unwrap();
+    std::fs::write(module.join("untracked.txt"), "ambient new file\n").unwrap();
+
+    let spec = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec.submodules.len(), 1);
+    assert_eq!(spec.submodules[0].base_commit, pin);
+    validate_clean_overlay_cargo_sources(&app, &spec, "cargo check")
+        .await
+        .unwrap();
+    spec.verify_overlay_unchanged(&app).unwrap();
+    spec.verify_archive_attributes(&app).await.unwrap();
+    let selected = spec
+        .submodules
+        .iter()
+        .map(|module| (module.path.clone(), module.base_commit.clone()))
+        .collect::<Vec<_>>();
+    let archive =
+        TransferPipeline::create_selected_git_archive(&app, spec.base_commit(), &selected, &[])
+            .await
+            .unwrap();
+    let destination = tempfile::tempdir().unwrap().keep();
+    tar::Archive::new(archive.reopen().unwrap())
+        .unpack(&destination)
+        .unwrap();
+    let delivered = destination.join("vendor/dep");
+    assert_eq!(
+        std::fs::read_to_string(delivered.join("src/lib.rs")).unwrap(),
+        "pub fn value() -> u32 { 1 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(delivered.join("selected-link")).unwrap(),
+        "pinned long-name bytes\n"
+    );
+    assert!(
+        std::fs::symlink_metadata(delivered.join("selected-link"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::metadata(delivered.join("tool.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert!(!delivered.join("untracked.txt").exists());
+    assert!(!delivered.join(".git").exists());
+    assert!(!destination.join(".git").exists());
+    assert_eq!(
+        git_output(&module, &["rev-parse", "HEAD"]).await.unwrap(),
+        newer
+    );
+    assert_eq!(
+        std::fs::read_to_string(module.join("src/lib.rs")).unwrap(),
+        "dirty bytes are not selected\n"
+    );
+    assert!(
+        spec.execution_receipt()
+            .contains(&format!("submodule=vendor/dep@{pin}"))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_submodule_pin_changes_fingerprint_and_receipt() {
+    let _guard = test_guard!();
+    let (app, module, _) = retained_clean_overlay_submodule_fixture().await;
+    let first = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(module.join("src/lib.rs"), "pub fn value() -> u32 { 2 }\n").unwrap();
+    let pin = commit_clean_overlay_submodule_fixture(&module).await;
+    let unchanged = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.overlay_fingerprint, unchanged.overlay_fingerprint);
+    commit_clean_overlay_submodule_fixture(&app).await;
+    let changed = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed.submodules[0].base_commit, pin);
+    assert_ne!(first.overlay_fingerprint, changed.overlay_fingerprint);
+    assert_ne!(first.execution_receipt(), changed.execution_receipt());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_submodules_reject_overlays_missing_pins_and_parent_repository_fallback() {
+    let _guard = test_guard!();
+    let (app, module, _) = retained_clean_overlay_submodule_fixture().await;
+    for path in ["vendor", "vendor/dep", "vendor/dep/src/lib.rs"] {
+        let error = prepare_clean_overlay_spec(
+            &app,
+            Some("HEAD".into()),
+            true,
+            vec![PathBuf::from(path)],
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("overlaps pinned submodule"),
+            "{error:#}"
+        );
+    }
+    let missing = "f".repeat(40);
+    git_output(
+        &app,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{missing},vendor/dep"),
+        ],
+    )
+    .await
+    .unwrap();
+    git_output(
+        &app,
+        &["commit", "-q", "--no-gpg-sign", "-m", "unfetched pin"],
+    )
+    .await
+    .unwrap();
+    let error = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("missing pinned commit"),
+        "{error:#}"
+    );
+
+    std::fs::rename(&module, app.join("parked-submodule")).unwrap();
+    std::fs::create_dir(&module).unwrap();
+    let error = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap_err();
     assert!(
         error
             .to_string()
-            .contains("does not support Git submodules")
+            .contains("not initialized as its own Git worktree"),
+        "{error:#}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_submodule_archive_attributes_are_checked_at_admission_and_before_transfer() {
+    let _guard = test_guard!();
+    let (app, module, _) = retained_clean_overlay_submodule_fixture().await;
+    let spec = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    let attributes = git_output(&module, &["rev-parse", "--git-path", "info/attributes"])
+        .await
+        .unwrap();
+    std::fs::write(&attributes, "src/lib.rs export-ignore\n").unwrap();
+    let error = spec.verify_archive_attributes(&app).await.unwrap_err();
+    assert!(error.to_string().contains("info/attributes"), "{error:#}");
+    std::fs::write(&attributes, "").unwrap();
+    std::fs::write(module.join(".gitattributes"), "src/lib.rs export-subst\n").unwrap();
+    commit_clean_overlay_submodule_fixture(&module).await;
+    commit_clean_overlay_submodule_fixture(&app).await;
+    let error = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("non-checkout-equivalent"),
+        "{error:#}"
+    );
+}
+
+#[cfg(unix)]
+async fn selected_git_archive_fixture_member(
+    root: &Path,
+    commit: &str,
+    path: &Path,
+) -> Option<Vec<u8>> {
+    let bytes = git_output_bytes(root, &["archive", "--format=tar", commit])
+        .await
+        .unwrap();
+    let mut archive = tar::Archive::new(bytes.as_slice());
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.path().unwrap() == path {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_submodule_rejects_nul_hidden_committed_archive_transformations() {
+    let _guard = test_guard!();
+    for attribute in ["export-ignore", "export-subst"] {
+        let (app, module, _) = retained_clean_overlay_submodule_fixture().await;
+        let original = b"pub const COMMIT: &str = \"$Format:%H$\";\n";
+        std::fs::write(module.join("src/lib.rs"), original).unwrap();
+        std::fs::write(module.join(".gitattributes"), "src/lib.rs text\n").unwrap();
+        let benign_pin = commit_clean_overlay_submodule_fixture(&module).await;
+        commit_clean_overlay_submodule_fixture(&app).await;
+        prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+            .await
+            .expect("ordinary text attributes remain supported");
+        assert_eq!(
+            selected_git_archive_fixture_member(&module, &benign_pin, Path::new("src/lib.rs"))
+                .await
+                .unwrap(),
+            original
+        );
+
+        std::fs::write(
+            module.join(".gitattributes"),
+            format!("src/lib.rs {attribute}\0hidden\n"),
+        )
+        .unwrap();
+        let selected_pin = commit_clean_overlay_submodule_fixture(&module).await;
+        commit_clean_overlay_submodule_fixture(&app).await;
+        // Exercise Git's parser independently: the hidden attribute really
+        // changes the archive, despite the suffix being part of a Rust token.
+        let archived =
+            selected_git_archive_fixture_member(&module, &selected_pin, Path::new("src/lib.rs"))
+                .await;
+        if attribute == "export-ignore" {
+            assert!(archived.is_none());
+        } else {
+            assert_eq!(
+                archived.unwrap(),
+                format!("pub const COMMIT: &str = \"{selected_pin}\";\n").as_bytes()
+            );
+        }
+        let error = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+            .await
+            .expect_err("committed NUL attribute input must fail closed");
+        assert!(error.to_string().contains("NUL bytes"), "{error:#}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_nested_submodule_rejects_nul_hidden_info_attributes() {
+    let _guard = test_guard!();
+    let (app, module, _) = retained_clean_overlay_submodule_fixture().await;
+    let leaf_source = init_clean_overlay_test_repo().keep();
+    let original = b"pub const COMMIT: &str = \"$Format:%H$\";\n";
+    std::fs::write(leaf_source.join("src/lib.rs"), original).unwrap();
+    let leaf_pin = commit_clean_overlay_submodule_fixture(&leaf_source).await;
+    git_output(
+        &module,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            leaf_source.to_str().unwrap(),
+            "nested/leaf",
+        ],
+    )
+    .await
+    .unwrap();
+    commit_clean_overlay_submodule_fixture(&module).await;
+    commit_clean_overlay_submodule_fixture(&app).await;
+    let spec = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec.submodules.len(), 2);
+    let leaf = module.join("nested/leaf");
+    let attributes = git_output(&leaf, &["rev-parse", "--git-path", "info/attributes"])
+        .await
+        .unwrap();
+    for attribute in ["export-ignore", "export-subst"] {
+        std::fs::write(&attributes, format!("src/lib.rs {attribute}\0hidden\n")).unwrap();
+        let archived =
+            selected_git_archive_fixture_member(&leaf, &leaf_pin, Path::new("src/lib.rs")).await;
+        if attribute == "export-ignore" {
+            assert!(archived.is_none());
+        } else {
+            assert_eq!(
+                archived.unwrap(),
+                format!("pub const COMMIT: &str = \"{leaf_pin}\";\n").as_bytes()
+            );
+        }
+        let error = spec.verify_archive_attributes(&app).await.unwrap_err();
+        assert!(error.to_string().contains("info/attributes"), "{error:#}");
+        assert!(error.to_string().contains("NUL bytes"), "{error:#}");
+        prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+            .await
+            .expect_err("nested info attributes must also fail admission");
+    }
+    std::fs::write(&attributes, "src/lib.rs text\n").unwrap();
+    spec.verify_archive_attributes(&app).await.unwrap();
+    assert_eq!(
+        selected_git_archive_fixture_member(&leaf, &leaf_pin, Path::new("src/lib.rs"))
+            .await
+            .unwrap(),
+        original
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_overlay_submodule_recursion_preserves_nested_pins_and_rejects_replaced_roots() {
+    let _guard = test_guard!();
+    let (app, module, _) = retained_clean_overlay_submodule_fixture().await;
+    let leaf_source = init_clean_overlay_test_repo().keep();
+    std::fs::write(
+        leaf_source.join("Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(leaf_source.join("src/lib.rs"), "pub fn leaf() {}\n").unwrap();
+    let leaf_pin = commit_clean_overlay_submodule_fixture(&leaf_source).await;
+    git_output(
+        &module,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            leaf_source.to_str().unwrap(),
+            "nested/leaf",
+        ],
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        module.join("Cargo.toml"),
+        "[package]\nname='dep'\nversion='0.1.0'\n[workspace]\n[dependencies]\nleaf={path='nested/leaf'}\n",
+    ).unwrap();
+    commit_clean_overlay_submodule_fixture(&module).await;
+    commit_clean_overlay_submodule_fixture(&app).await;
+    let leaf = module.join("nested/leaf");
+    std::fs::write(leaf.join("src/lib.rs"), "unselected nested dirt\n").unwrap();
+    let spec = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec.submodules.len(), 2);
+    assert_eq!(spec.submodules[1].path, Path::new("vendor/dep/nested/leaf"));
+    assert_eq!(spec.submodules[1].base_commit, leaf_pin);
+    validate_clean_overlay_cargo_sources(&app, &spec, "cargo check")
+        .await
+        .unwrap();
+    let selected = spec
+        .submodules
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.base_commit.clone()))
+        .collect::<Vec<_>>();
+    let archive =
+        TransferPipeline::create_selected_git_archive(&app, spec.base_commit(), &selected, &[])
+            .await
+            .unwrap();
+    let destination = tempfile::tempdir().unwrap().keep();
+    tar::Archive::new(archive.reopen().unwrap())
+        .unpack(&destination)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(destination.join("vendor/dep/nested/leaf/src/lib.rs")).unwrap(),
+        "pub fn leaf() {}\n"
+    );
+    assert!(!destination.join("vendor/dep/nested/leaf/.git").exists());
+    let parked = module.join("nested/parked-leaf");
+    std::fs::rename(&leaf, &parked).unwrap();
+    std::os::unix::fs::symlink(&parked, &leaf).unwrap();
+    let error = spec.verify_archive_attributes(&app).await.unwrap_err();
+    assert!(format!("{error:#}").contains("symlink"), "{error:#}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn clean_overlay_nested_pins_invalidate_warm_archives_and_cargo_artifacts() {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+
+    let _guard = test_guard!();
+    let (app, module, _) = retained_clean_overlay_submodule_fixture().await;
+    let upstream = init_clean_overlay_test_repo().keep();
+    std::fs::write(
+        upstream.join("Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(upstream.join("src/lib.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
+    std::fs::write(upstream.join("data.txt"), "one\n").unwrap();
+    commit_clean_overlay_submodule_fixture(&upstream).await;
+    git_output(
+        &module,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            upstream.to_str().unwrap(),
+            "nested/leaf",
+        ],
+    )
+    .await
+    .unwrap();
+    let leaf = module.join("nested/leaf");
+    for (key, value) in [
+        ("user.name", "RCH Test"),
+        ("user.email", "rch-test@example.invalid"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git_output(&leaf, &["config", key, value]).await.unwrap();
+    }
+    std::fs::write(module.join("Cargo.toml"), "[package]\nname='dep'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nleaf={path='nested/leaf'}\n").unwrap();
+    std::fs::write(
+        module.join("src/lib.rs"),
+        "pub fn value() -> u32 { leaf::value() }\n",
+    )
+    .unwrap();
+    std::fs::write(app.join("Cargo.toml"), "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[workspace]\n[dependencies]\ndep={path='vendor/dep'}\n").unwrap();
+    std::fs::write(app.join("src/main.rs"), r#"fn main() {
+    let data = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/dep/nested/leaf/data.txt")).unwrap();
+    print!("{}:{}", dep::value(), data);
+}
+"#).unwrap();
+    std::fs::write(app.join("Cargo.lock"), "version = 4\n[[package]]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['dep']\n[[package]]\nname = 'dep'\nversion = '0.1.0'\ndependencies = ['leaf']\n[[package]]\nname = 'leaf'\nversion = '0.1.0'\n").unwrap();
+    commit_clean_overlay_submodule_fixture(&module).await;
+    let base_a = commit_clean_overlay_submodule_fixture(&app).await;
+    std::fs::write(leaf.join("src/lib.rs"), "pub fn value() -> u32 { 2 }\n").unwrap();
+    std::fs::write(leaf.join("data.txt"), "two\n").unwrap();
+    commit_clean_overlay_submodule_fixture(&leaf).await;
+    commit_clean_overlay_submodule_fixture(&module).await;
+    let base_b = commit_clean_overlay_submodule_fixture(&app).await;
+    // Both a newer nested HEAD and uncommitted bytes must remain unselected.
+    std::fs::write(leaf.join("src/lib.rs"), "pub fn value() -> u32 { 9 }\n").unwrap();
+    let newer_leaf = commit_clean_overlay_submodule_fixture(&leaf).await;
+    std::fs::write(
+        leaf.join("src/lib.rs"),
+        "compile_error!(\"unselected dirt\");\n",
+    )
+    .unwrap();
+    std::fs::write(leaf.join("data.txt"), "dirty checkout\n").unwrap();
+    let first = prepare_clean_overlay_spec(&app, Some(base_a), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = prepare_clean_overlay_spec(&app, Some(base_b), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.submodules.len(), 2);
+    assert_ne!(
+        first.submodules[1].base_commit,
+        second.submodules[1].base_commit
+    );
+    assert_ne!(first.overlay_fingerprint(), second.overlay_fingerprint());
+    assert_ne!(first.execution_receipt(), second.execution_receipt());
+
+    let retained = tempfile::tempdir().unwrap().keep();
+    // The archive cache refuses group-writable ancestors; a umask-002 host
+    // would otherwise create this fixture 0775 and bypass the cache (bd-t19ig).
+    std::fs::set_permissions(
+        &retained,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let cargo_home = retained.join("cargo-home");
+    std::fs::create_dir(&cargo_home).unwrap();
+    let mut cargo = PathBuf::from(env!("CARGO"));
+    if std::fs::metadata(&cargo).unwrap().len() <= 8 * 1024
+        && std::fs::read_to_string(&cargo)
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("# rch-toolchain-wrap-version:"))
+    {
+        cargo.set_file_name("cargo-rch-real");
+    }
+    let mut magic = [0; 4];
+    std::fs::File::open(&cargo)
+        .unwrap()
+        .read_exact(&mut magic)
+        .unwrap();
+    assert_eq!(&magic, b"\x7fELF", "fixture requires native Cargo");
+    let cargo_bin = cargo.parent().unwrap();
+    let path = std::env::join_paths([cargo_bin, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let slot = "a".repeat(64);
+    let steps = [
+        (&first, 1, "one"),
+        (&first, 1, "one"),
+        (&second, 2, "two"),
+        (&second, 2, "two"),
+        (&first, 1, "one"),
+    ];
+    // Without source freshness, a valid archive-cache miss still leaves Cargo
+    // reusing the old same-size leaf artifact. The positive lane must fix that.
+    for refresh in [false, true] {
+        let root = retained.join(format!("source-{refresh}"));
+        let pool = retained.join(format!("pool-{refresh}"));
+        let pipeline = TransferPipeline::new(
+            root.clone(),
+            "pin-fixture".into(),
+            "pair".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(root.to_string_lossy().into_owned())
+        .with_remote_cargo_target_dir_override(pool.to_string_lossy().into_owned());
+        let selected_steps = if refresh {
+            steps.to_vec()
+        } else {
+            vec![steps[0], steps[2]]
+        };
+        for (run, (spec, value, word)) in selected_steps.into_iter().enumerate() {
+            spec.verify_archive_attributes(&app).await.unwrap();
+            validate_clean_overlay_cargo_sources(&app, spec, "cargo build --bin app")
+                .await
+                .unwrap();
+            let selected = spec
+                .submodules
+                .iter()
+                .map(|module| (module.path.clone(), module.base_commit.clone()))
+                .collect::<Vec<_>>();
+            let archive = TransferPipeline::create_selected_git_archive(
+                &app,
+                spec.base_commit(),
+                &selected,
+                &[],
+            )
+            .await
+            .unwrap();
+            let bytes = std::fs::read(archive.path()).unwrap();
+            let digest = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            // Production runs `mkdir -p` and the cache under `umask 0022`
+            // (transfer.rs); reproduce that rather than the caller's umask.
+            std::fs::create_dir(&root).unwrap();
+            std::fs::set_permissions(
+                &root,
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+            )
+            .unwrap();
+            let transport = root.join(".rch-clean-overlay-base.tar");
+            let cache = |operation: &str| {
+                let output = std::process::Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "umask 0022 && exec \"$@\"",
+                        "rch-archive-cache",
+                        "/usr/bin/timeout",
+                        "--kill-after=5",
+                        "120",
+                        "/usr/bin/python3",
+                        "-I",
+                        "-c",
+                        include_str!("../transfer/git_archive_cache.py"),
+                        operation,
+                    ])
+                    .arg(&root)
+                    .arg(&pool)
+                    .arg(&slot)
+                    .arg(&digest)
+                    .arg(bytes.len().to_string())
+                    .arg("0")
+                    .env_clear()
+                    .env("PATH", &path)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(output.stderr.is_empty(), "{output:?}");
+                String::from_utf8(output.stdout).unwrap()
+            };
+            let unchanged = refresh && (run == 1 || run == 3);
+            assert_eq!(
+                cache("restore"),
+                format!(
+                    "RCH_GIT_ARCHIVE_CACHE_V1 {}\n",
+                    if unchanged { "HIT" } else { "MISS" }
+                )
+            );
+            if !unchanged {
+                std::fs::copy(archive.path(), &transport).unwrap();
+            }
+            let mut unpack = tar::Archive::new(std::fs::File::open(&transport).unwrap());
+            // The worker's tar extracts under the same 0022 umask.
+            unpack.set_mask(0o022);
+            unpack.unpack(&root).unwrap();
+            if !unchanged {
+                assert_eq!(cache("publish"), "RCH_GIT_ARCHIVE_CACHE_V1 PUBLISHED\n");
+            }
+            assert!(!root.join("vendor/dep/nested/leaf/.git").exists());
+            assert_eq!(
+                std::fs::read_to_string(root.join("vendor/dep/nested/leaf/src/lib.rs")).unwrap(),
+                format!("pub fn value() -> u32 {{ {value} }}\n")
+            );
+            for name in [
+                "Cargo.toml",
+                "Cargo.lock",
+                "src/main.rs",
+                "src/lib.rs",
+                "vendor/dep/Cargo.toml",
+                "vendor/dep/src/lib.rs",
+                "vendor/dep/nested/leaf/Cargo.toml",
+                "vendor/dep/nested/leaf/src/lib.rs",
+                "vendor/dep/nested/leaf/data.txt",
+            ] {
+                std::fs::File::open(root.join(name))
+                    .unwrap()
+                    .set_times(
+                        std::fs::FileTimes::new()
+                            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000)),
+                    )
+                    .unwrap();
+            }
+            if refresh {
+                let identity = transfer_orchestration::clean_overlay_freshness_identity(spec);
+                let output = std::process::Command::new("/usr/bin/timeout")
+                    .args([
+                        "--kill-after=5",
+                        "120",
+                        "/bin/sh",
+                        "-c",
+                        &pipeline
+                            .clean_overlay_source_refresh_command(&identity)
+                            .unwrap(),
+                    ])
+                    .env_clear()
+                    .env("PATH", "")
+                    .env(
+                        "RCH_WKR_BIN",
+                        crate::transfer::native_control_worker_for_test(),
+                    )
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).contains("RCH_SOURCE_FRESHNESS_V2")
+                );
+            }
+            let output = std::process::Command::new("/usr/bin/timeout")
+                .args(["--kill-after=5", "120"])
+                .arg(&cargo)
+                .args([
+                    "build",
+                    "--offline",
+                    "--locked",
+                    "--jobs",
+                    "1",
+                    "--bin",
+                    "app",
+                    "--message-format=json",
+                ])
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", &path)
+                .env("HOME", &retained)
+                .env("CARGO_HOME", &cargo_home)
+                .env("CARGO_TARGET_DIR", &pool)
+                .env("RUSTC", cargo_bin.join("rustc"))
+                .env("RUSTUP_AUTO_INSTALL", "0")
+                .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
+                .output()
+                .unwrap();
+            std::fs::write(
+                retained.join(format!("cargo-{refresh}-{run}.jsonl")),
+                &output.stdout,
+            )
+            .unwrap();
+            std::fs::write(
+                retained.join(format!("cargo-{refresh}-{run}.stderr")),
+                &output.stderr,
+            )
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "{output:?}; retained {}",
+                retained.display()
+            );
+            for name in ["leaf", "dep", "app"] {
+                let artifacts = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .filter(|message| {
+                        message["reason"] == "compiler-artifact"
+                            && message["target"]["name"] == name
+                    })
+                    .collect::<Vec<_>>();
+                assert!(!artifacts.is_empty(), "missing {name} artifact");
+                assert!(
+                    artifacts
+                        .iter()
+                        .all(|message| message["fresh"] == (unchanged || (!refresh && run == 1))),
+                    "refresh={refresh} run={run}: {artifacts:?}"
+                );
+            }
+            let actual = std::process::Command::new("/usr/bin/timeout")
+                .args(["--kill-after=5", "120"])
+                .arg(pool.join("debug/app"))
+                .env_clear()
+                .output()
+                .unwrap();
+            assert!(actual.status.success(), "{actual:?}");
+            assert_eq!(
+                actual.stdout,
+                format!("{}:{word}\n", if refresh { value } else { 1 }).as_bytes()
+            );
+            std::fs::rename(&root, retained.join(format!("retired-{refresh}-{run}"))).unwrap();
+            assert!(
+                !root.exists(),
+                "the next build must rematerialize its source path"
+            );
+        }
+    }
+    assert_eq!(
+        git_output(&leaf, &["rev-parse", "HEAD"]).await.unwrap(),
+        newer_leaf
+    );
+    assert_eq!(
+        std::fs::read_to_string(leaf.join("data.txt")).unwrap(),
+        "dirty checkout\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(leaf.join("src/lib.rs")).unwrap(),
+        "compile_error!(\"unselected dirt\");\n"
+    );
+    eprintln!(
+        "nested-pin warm Cargo fixtures retained at {}",
+        retained.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn clean_overlay_submodule_archive_refuses_case_aliased_parent_directories() {
+    let _guard = test_guard!();
+    let (app, _, _) = retained_clean_overlay_submodule_fixture().await;
+    std::fs::create_dir(app.join("Vendor")).unwrap();
+    std::fs::write(
+        app.join("Vendor/peer.txt"),
+        "ambiguous destination directory\n",
+    )
+    .unwrap();
+    commit_clean_overlay_submodule_fixture(&app).await;
+    let spec = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+        .await
+        .unwrap()
+        .unwrap();
+    let selected = spec
+        .submodules
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.base_commit.clone()))
+        .collect::<Vec<_>>();
+    let error =
+        TransferPipeline::create_selected_git_archive(&app, spec.base_commit(), &selected, &[])
+            .await
+            .unwrap_err();
+    assert!(
+        error.to_string().contains("case-aliased paths"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn clean_overlay_submodule_inventory_bounds_include_queued_children() {
+    let link = CleanBaseTreeEntry {
+        mode: 0o160000,
+        object_id: "a".repeat(40),
+        path: PathBuf::from("child"),
+    };
+    let mut pending = Vec::new();
+    queue_clean_overlay_submodules(
+        std::slice::from_ref(&link),
+        Path::new("parent"),
+        MAX_CLEAN_OVERLAY_SUBMODULE_DEPTH,
+        MAX_CLEAN_OVERLAY_SUBMODULES - 1,
+        &mut pending,
+    )
+    .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(
+        queue_clean_overlay_submodules(
+            std::slice::from_ref(&link),
+            Path::new("parent"),
+            1,
+            MAX_CLEAN_OVERLAY_SUBMODULES - 1,
+            &mut pending,
+        )
+        .is_err()
+    );
+    assert!(
+        queue_clean_overlay_submodules(
+            &[link],
+            Path::new("parent"),
+            MAX_CLEAN_OVERLAY_SUBMODULE_DEPTH + 1,
+            0,
+            &mut Vec::new(),
+        )
+        .is_err()
     );
 }
 
@@ -1248,6 +3731,41 @@ fn join_exec_command_plain_args_unchanged() {
     assert_eq!(round_trip, parts);
 }
 
+#[test]
+fn explicit_remote_requirement_uses_only_the_effective_command_environment() {
+    for (command, required) in [
+        ("RCH_REQUIRE_REMOTE=1 cargo build", true),
+        (
+            "/usr/bin/env -- RCH_REQUIRE_REMOTE='TrUe' cargo build",
+            true,
+        ),
+        (
+            "OTHER=ok RCH_REQUIRE_REMOTE=1 env -u OTHER cargo build",
+            true,
+        ),
+        (
+            "RCH_REQUIRE_REMOTE=1 env -u RCH_REQUIRE_REMOTE cargo build",
+            false,
+        ),
+        ("env RCH_REQUIRE_REMOTE=1 env -i cargo build", false),
+        (
+            "env RCH_REQUIRE_REMOTE=0 env RCH_REQUIRE_REMOTE=on cargo build",
+            true,
+        ),
+        ("env -C RCH_REQUIRE_REMOTE=1 cargo build", false),
+        ("cargo test -- RCH_REQUIRE_REMOTE=1", false),
+        ("sh -c 'RCH_REQUIRE_REMOTE=1 cargo build'", false),
+        ("env -S 'RCH_REQUIRE_REMOTE=1 cargo build'", false),
+        ("RCH_REQUIRE_REMOTE=$POLICY cargo build", false),
+    ] {
+        assert_eq!(
+            inline_remote_program(command).is_some(),
+            required,
+            "{command}"
+        );
+    }
+}
+
 /// `rch exec -- FOO=1 cmd` must keep FOO=1 an assignment. Quoting it as a
 /// whole word made `sh` run a program named `FOO=1` (exit 127) on every local
 /// fallback and non-cargo remote run. Run the joined text through a real shell.
@@ -1263,7 +3781,7 @@ fn join_exec_command_keeps_leading_assignments_as_assignments() {
         "printf '%s|%s' \"$RCH_T_A\" \"$RCH_T_B\"".to_string(),
     ];
     let joined = join_exec_command(&parts);
-    let output = std::process::Command::new("sh")
+    let output = std::process::Command::new("sh") // ubs:ignore — executes only the fixed assignment/printf argv above to check real shell quoting.
         .arg("-c")
         .arg(&joined)
         .output()
@@ -1307,6 +3825,38 @@ fn clean_overlay_fmt_check_allowlist_is_exact_and_read_only() {
         "metadata".into(),
         "--check".into(),
     ]));
+}
+
+#[test]
+fn source_content_receipt_admits_read_only_cargo_fmt_check_with_isolated_selection_id() {
+    let _guard = test_guard!();
+    let fmt_check = vec![
+        "cargo".to_string(),
+        "fmt".to_string(),
+        "--all".to_string(),
+        "--check".to_string(),
+    ];
+    let fmt_mutate = vec!["cargo".to_string(), "fmt".to_string(), "--all".to_string()];
+
+    assert!(!is_isolated_source_cargo_fmt_check(
+        false, false, &fmt_check
+    ));
+    assert!(is_isolated_source_cargo_fmt_check(true, false, &fmt_check));
+    assert!(is_isolated_source_cargo_fmt_check(false, true, &fmt_check));
+    assert!(is_isolated_source_cargo_fmt_check(true, true, &fmt_check));
+    assert!(!is_isolated_source_cargo_fmt_check(
+        false,
+        true,
+        &fmt_mutate
+    ));
+
+    let first =
+        selection_project_for_source_content_fmt_check("frankentui", uuid::Uuid::from_u128(1));
+    let second =
+        selection_project_for_source_content_fmt_check("frankentui", uuid::Uuid::from_u128(2));
+    assert!(first.starts_with("frankentui::clean-overlay::"));
+    assert_eq!(first.len(), "frankentui::clean-overlay::".len() + 16);
+    assert_ne!(first, second);
 }
 
 #[test]
@@ -1395,12 +3945,20 @@ fn local_fallback_command_bypasses_cargo_wrapper() {
     let command = local_fallback_command("cargo test -p rch");
 
     let has_bypass = command.get_envs().any(|(key, value)| {
-        key == std::ffi::OsStr::new(RCH_CARGO_WRAPPER_BYPASS_ENV)
+        key == std::ffi::OsStr::new("RCH_CARGO_WRAPPER_BYPASS")
             && value == Some(std::ffi::OsStr::new("1"))
     });
     assert!(
         has_bypass,
         "local fallback must bypass the PATH cargo wrapper to avoid recursive rch exec"
+    );
+    let has_origin = command.get_envs().any(|(key, value)| {
+        key == std::ffi::OsStr::new("RCH_CARGO_WRAPPER_ORIGIN")
+            && value == Some(std::ffi::OsStr::new("rch"))
+    });
+    assert!(
+        has_origin,
+        "local fallback must stamp RCH_CARGO_WRAPPER_ORIGIN=rch so the strict shim accepts it"
     );
 
     let args = command.get_args().collect::<Vec<_>>();
@@ -1454,6 +4012,52 @@ fn remote_required_fallback_refuses_before_building_local_shell_command() {
         local_fallback_command_for_policy(command, false).is_ok(),
         "ordinary local fallback behavior remains available when remote is not required"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn policy_authorized_local_fallback_executes_the_strict_cargo_shim() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = test_guard!();
+    let root = tempfile::tempdir().unwrap();
+    let write_executable = |name: &str, body: &str| {
+        let path = root.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let shim = write_executable("cargo", &crate::commands::shim::test_cargo_shim_body());
+    let real = write_executable(
+        "real-cargo",
+        "#!/bin/sh\nprintf '%s:%s:%s\\n' \"$RCH_CARGO_WRAPPER_BYPASS\" \
+\"$RCH_CARGO_WRAPPER_ORIGIN\" \"$*\"\nexit 37\n",
+    );
+    write_executable(
+        "rch",
+        "#!/bin/sh\nprintf 'unexpected offload\\n' >&2\nexit 95\n",
+    );
+    let requested = format!(
+        "{} test --locked",
+        shell_escape::escape(shim.to_str().unwrap().into())
+    );
+    assert!(matches!(
+        local_fallback_command_for_policy(&requested, true),
+        Err(LocalFallbackRefusal::RemoteRequired)
+    ));
+    // Explicit local placement is already authorized by the policy caller.
+    // Even an inherited strict-remote flag must not make this recurse.
+    let output = local_fallback_command_for_policy(&requested, false)
+        .unwrap()
+        .env("HOME", root.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+        .env("RCH_REAL_CARGO", real)
+        .env("RCH_REQUIRE_REMOTE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(37), "{output:?}");
+    assert_eq!(output.stdout, b"1:rch:test --locked\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
 }
 
 #[test]
@@ -1625,6 +4229,16 @@ fn topology_tempdir() -> (CanonicalTempDir, PathTopologyPolicy) {
         },
         policy,
     )
+}
+
+/// A project the dependency planner can read. Planning proves materialization
+/// of the primary root, so a directory without a manifest stops at RCH-E415.
+fn write_minimal_cargo_manifest(project_dir: &Path) {
+    std::fs::write(
+        project_dir.join("Cargo.toml"),
+        "[package]\nname = \"remote_compilation_helper\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write project manifest");
 }
 
 async fn spawn_mock_daemon(socket_path: &str, response: SelectionResponse) {
@@ -1862,6 +4476,174 @@ fn test_parse_jobs_flag_variants() {
     assert_eq!(parse_jobs_flag("cargo build --jobs=12"), Some(12));
     assert_eq!(parse_jobs_flag("cargo build -j"), None);
     assert_eq!(parse_jobs_flag("cargo build --jobs"), None);
+}
+
+#[test]
+fn cargo_job_flags_belong_to_cargo_not_wrapper_or_program_arguments() {
+    for command in [
+        "cargo build -j '2'",
+        "cargo +nightly build '--jobs=2'",
+        "env -- /usr/bin/cargo build --jobs \"2\"",
+        "/usr/bin/time -f '--jobs=64' -- cargo build -j2",
+        "rustup run --install nightly cargo build -j2",
+        "nice -n 10 env -- cargo build -j2",
+        "timeout --signal TERM --kill-after 5 60 env -- cargo build -j2",
+        "cargo build --config '--jobs=64' -j2",
+        "cargo build --manifest-path 'some --jobs=64/Cargo.toml' -j2",
+        "cargo build --features=-j64 -j2",
+        "cargo run -j2 -- --jobs 64",
+    ] {
+        assert_eq!(parse_jobs_flag(command), Some(2), "{command}");
+    }
+    for command in [
+        "cargo run -- --jobs 64",
+        "cargo test -- --skip --jobs=64",
+        "cargo build --config '--jobs=64'",
+        "cargo build --manifest-path 'some --jobs=64/Cargo.toml'",
+        "/usr/bin/time -f '-j64' cargo build",
+        "env -u --jobs=64 cargo build",
+        "bash scripts/gate.sh cargo test --jobs 64",
+        "sh -c 'cargo build --jobs=64'",
+    ] {
+        assert_eq!(parse_jobs_flag(command), None, "{command}");
+    }
+}
+
+#[test]
+fn cargo_inline_jobs_follow_real_environment_precedence() {
+    for (command, expected) in [
+        ("CARGO_BUILD_JOBS='2' cargo build", Some(2)),
+        ("env -- 'CARGO_BUILD_JOBS=2' cargo build", Some(2)),
+        (
+            "CARGO_BUILD_JOBS=2 CARGO_BUILD_JOBS=64 cargo build",
+            Some(64),
+        ),
+        (
+            "CARGO_BUILD_JOBS=2 env CARGO_BUILD_JOBS=64 cargo build",
+            Some(64),
+        ),
+        (
+            "env CARGO_BUILD_JOBS=64 env CARGO_BUILD_JOBS=2 cargo build",
+            Some(2),
+        ),
+        ("CARGO_BUILD_JOBS=64 cargo build -j2", Some(2)),
+        ("CARGO_BUILD_JOBS=2 env -i cargo build", None),
+        (
+            "CARGO_BUILD_JOBS=2 env --ignore-environment cargo build",
+            None,
+        ),
+        (
+            "CARGO_BUILD_JOBS=2 env -u CARGO_BUILD_JOBS cargo build",
+            None,
+        ),
+        (
+            "CARGO_BUILD_JOBS=2 env --unset=CARGO_BUILD_JOBS cargo build",
+            None,
+        ),
+        (
+            "CARGO_BUILD_JOBS=2 env -uCARGO_BUILD_JOBS cargo build",
+            None,
+        ),
+        ("CARGO_BUILD_JOBS=2 env -u OTHER cargo build", Some(2)),
+        (
+            "CARGO_BUILD_JOBS=2 env -i CARGO_BUILD_JOBS=64 cargo build",
+            Some(64),
+        ),
+        (
+            "CARGO_BUILD_JOBS=2 env -u CARGO_BUILD_JOBS CARGO_BUILD_JOBS=64 cargo build",
+            Some(64),
+        ),
+        (
+            "env CARGO_BUILD_JOBS=2 time -f CARGO_BUILD_JOBS=64 cargo build",
+            Some(2),
+        ),
+        ("time -f CARGO_BUILD_JOBS=64 cargo build", None),
+        (
+            "env CARGO_BUILD_JOBS=2 rustup run nightly cargo build",
+            Some(2),
+        ),
+        (
+            "CARGO_BUILD_JOBS=2 nice -n 10 env CARGO_BUILD_JOBS=64 cargo build",
+            Some(64),
+        ),
+        ("timeout 60 env CARGO_BUILD_JOBS=2 cargo build", Some(2)),
+        ("cargo run -- CARGO_BUILD_JOBS=64", None),
+        ("cargo build --config CARGO_BUILD_JOBS=64", None),
+        (
+            "CARGO_BUILD_JOBS=2 env CARGO_BUILD_JOBS=invalid cargo build",
+            None,
+        ),
+        ("CARGO_BUILD_JOBS=2 cargo build -j0", None),
+        ("CARGO_BUILD_JOBS=2 cargo build --jobs", None),
+        ("env -S 'CARGO_BUILD_JOBS=2 cargo build'", None),
+    ] {
+        assert_eq!(cargo_job_count_for_command(command), expected, "{command}");
+    }
+}
+
+#[test]
+fn cargo_reservations_ignore_payload_controls_and_track_effective_build_jobs() {
+    let config = rch_common::CompilationConfig {
+        build_slots: 12,
+        test_slots: 8,
+        check_slots: 4,
+        ..Default::default()
+    };
+    for (kind, command, expected) in [
+        (CompilationKind::CargoBuild, "cargo run -- --jobs 64", 12),
+        (
+            CompilationKind::CargoBuild,
+            "cargo run -- CARGO_BUILD_JOBS=64",
+            12,
+        ),
+        (
+            CompilationKind::CargoTest,
+            "cargo test -- --test-threads=3 --skip --jobs=64",
+            3,
+        ),
+        (
+            CompilationKind::CargoTest,
+            "cargo test --no-run -- CARGO_BUILD_JOBS=1",
+            12,
+        ),
+        (
+            CompilationKind::CargoTest,
+            "env -u CARGO_BUILD_JOBS cargo test --no-run",
+            12,
+        ),
+        (
+            CompilationKind::CargoTest,
+            "env CARGO_BUILD_JOBS='2' cargo test --no-run",
+            2,
+        ),
+        (
+            CompilationKind::CargoBuild,
+            "CARGO_BUILD_JOBS=2 env CARGO_BUILD_JOBS=64 cargo build",
+            64,
+        ),
+        (CompilationKind::CargoCheck, "cargo check --jobs '2'", 2),
+        (CompilationKind::CargoClippy, "cargo clippy -- -j64", 4),
+        (
+            CompilationKind::Job,
+            "bash gate.sh cargo_test --jobs 64",
+            12,
+        ),
+        (CompilationKind::Gcc, "gcc -c 'CARGO_BUILD_JOBS=64.c'", 12),
+        (CompilationKind::Make, "make -j2", 2),
+        (CompilationKind::Ninja, "ninja -j2", 2),
+        (
+            CompilationKind::CmakeBuild,
+            "cmake --build build --parallel 2",
+            2,
+        ),
+        (CompilationKind::Meson, "meson compile -j2", 2),
+    ] {
+        assert_eq!(
+            estimate_cores_for_command(Some(kind), command, &config),
+            expected,
+            "{command}"
+        );
+    }
 }
 
 #[test]
@@ -2419,9 +5201,13 @@ fn test_selected_worker_to_config() {
         host: "192.168.1.100".to_string(),
         user: "ubuntu".to_string(),
         identity_file: "~/.ssh/id_rsa".to_string(),
+        remote_base: None,
         slots_available: 8,
+        reserved_slots: Some(2),
         speed_score: 75.5,
         declared_os: None,
+        project_lane: 0,
+        disk_budget: None,
     };
 
     let config = selected_worker_to_config(&worker);
@@ -2638,6 +5424,8 @@ async fn test_daemon_query_missing_socket() {
         false,
         &[],
         None,
+        None,
+        false,
     )
     .await;
     assert!(result.is_err());
@@ -3125,6 +5913,247 @@ fn assert_retry_pending(writer: &DurableLeaseWriter, previous: &DurableJobLease)
     assert!(!disk.terminal_acknowledged);
 }
 
+#[cfg(unix)]
+fn retry_custody_test_writer(directory: &Path, owned: bool) -> DurableLeaseWriter {
+    std::fs::create_dir_all(directory).unwrap();
+    let writer = if owned {
+        DurableLeaseWriter::create_in(directory, "cargo build", false, true).unwrap()
+    } else {
+        queued_selection_test_lease(directory.join("lease.json"))
+    };
+    writer.admit(41, &WorkerId::new("previous-worker")).unwrap();
+    let stage = directory.join("retained-stage");
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(stage.join("collector-input"), b"retained original input").unwrap();
+    writer
+        .set_recovery(serde_json::json!({
+            "retired": true,
+            "returned": 137,
+            "wrapper_id": writer.wrapper_id(),
+            "build_id": 41,
+            "worker": {"id": "previous-worker"},
+            "retained_root": stage,
+            "phases": [{"complete": false, "pending": ["report", "original-hash"]}],
+        }))
+        .unwrap();
+    writer.record_exit(137).unwrap();
+    writer
+}
+
+#[cfg(unix)]
+fn retry_custody_snapshots(directory: &Path, wrapper: &str) -> Vec<(PathBuf, Vec<u8>)> {
+    let prefix = format!("{wrapper}.recovery-");
+    let mut snapshots: Vec<_> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".before"))
+        })
+        .map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    snapshots.sort_by(|left, right| left.0.cmp(&right.0));
+    snapshots
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_custody_survives_uncertain_selection_and_writer_loss() {
+    for owned in [false, true] {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let writer = retry_custody_test_writer(directory.path(), owned);
+        let previous = writer.snapshot();
+        let original = std::fs::read(&writer.path).unwrap();
+        let wrapper = writer.wrapper_id();
+        let path = writer.path.clone();
+        let error = dispatch_retry_selection(&writer, true, async || {
+            assert_retry_pending(&writer, &previous);
+            let snapshots = retry_custody_snapshots(directory.path(), &wrapper);
+            assert_eq!(snapshots.len(), 1, "custody must precede query dispatch");
+            assert_eq!(snapshots[0].1, original);
+            anyhow::bail!(
+                anyhow::anyhow!("reply lost after selection dispatch")
+                    .context(daemon_ipc::SelectionOutcomeUnconfirmed)
+            );
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<daemon_ipc::SelectionOutcomeUnconfirmed>()
+                .is_some()
+        );
+        drop(writer);
+        let reloaded = DurableLeaseWriter::read_journal(&path, &wrapper).unwrap();
+        assert_eq!(reloaded.phase, "selection_unconfirmed");
+        assert!(reloaded.identity.remote_build_id.is_none());
+        assert!(reloaded.worker_id.is_none() && reloaded.recovery.is_none());
+        assert!(reloaded.exit_code.is_none() && !reloaded.terminal_acknowledged);
+        let snapshots = retry_custody_snapshots(directory.path(), &wrapper);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].1, original);
+        let retained: DurableJobLease = serde_json::from_slice(&snapshots[0].1).unwrap();
+        assert_eq!(retained, previous);
+        assert_eq!(
+            std::fs::read(directory.path().join("retained-stage/collector-input")).unwrap(),
+            b"retained original input"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_custody_deduplicates_refusals_and_cannot_complete_a_new_attempt() {
+    for owned in [false, true] {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let writer = retry_custody_test_writer(directory.path(), owned);
+        let previous = writer.snapshot();
+        let original = std::fs::read(&writer.path).unwrap();
+        let wrapper = writer.wrapper_id();
+        for _ in 0..3 {
+            dispatch_retry_selection(&writer, true, async || {
+                assert_retry_pending(&writer, &previous);
+                Ok(retry_unassigned_response())
+            })
+            .await
+            .unwrap();
+            assert_eq!(writer.snapshot(), previous);
+            assert_eq!(std::fs::read(&writer.path).unwrap(), original);
+            let snapshots = retry_custody_snapshots(directory.path(), &wrapper);
+            assert_eq!(snapshots.len(), 1, "identical evidence must be reused");
+            assert_eq!(snapshots[0].1, original);
+        }
+        writer.begin_retry_selection(true).unwrap();
+        assert!(
+            writer
+                .acknowledge_observed_completion(&previous, 137)
+                .is_err()
+        );
+        assert!(writer.confirm_selection_cancelled().unwrap());
+        let cancelled = read_retry_lease(&writer);
+        assert_eq!(cancelled.exit_code, Some(130));
+        assert!(cancelled.terminal_acknowledged);
+        assert!(cancelled.identity.remote_build_id.is_none());
+        assert!(cancelled.recovery.is_none());
+        assert!(
+            writer
+                .acknowledge_observed_completion(&previous, 137)
+                .is_err()
+        );
+        assert_eq!(read_retry_lease(&writer), cancelled);
+        assert_eq!(
+            retry_custody_snapshots(directory.path(), &wrapper)[0].1,
+            original
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_custody_preserves_direct_readmission_and_leaves_first_admission_unarchived() {
+    let directory = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let first =
+        DurableLeaseWriter::create_in(directory.path(), "cargo check", false, true).unwrap();
+    first.admit(40, &WorkerId::new("first-worker")).unwrap();
+    assert!(retry_custody_snapshots(directory.path(), &first.wrapper_id()).is_empty());
+
+    for owned in [false, true] {
+        let attempt_directory = directory.path().join(format!("owned-{owned}"));
+        let writer = retry_custody_test_writer(&attempt_directory, owned);
+        let previous = writer.snapshot();
+        let original = std::fs::read(&writer.path).unwrap();
+        writer.admit(42, &WorkerId::new("next-worker")).unwrap();
+        let next = read_retry_lease(&writer);
+        assert_eq!(next.identity.remote_build_id, Some(42));
+        assert_eq!(next.worker_id.as_deref(), Some("next-worker"));
+        assert!(next.recovery.is_none() && next.exit_code.is_none());
+        assert!(
+            writer
+                .acknowledge_observed_completion(&previous, 137)
+                .is_err()
+        );
+        writer.record_exit(0).unwrap();
+        writer.acknowledge_terminal().unwrap();
+        let finished = read_retry_lease(&writer);
+        assert_eq!(finished.identity, next.identity);
+        assert_eq!(finished.exit_code, Some(0));
+        assert!(finished.terminal_acknowledged);
+        let snapshots = retry_custody_snapshots(&attempt_directory, &writer.wrapper_id());
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].1, original);
+        assert_eq!(
+            std::fs::read(attempt_directory.join("retained-stage/collector-input")).unwrap(),
+            b"retained original input"
+        );
+    }
+    // Real journal/dispatch transitions with supplied attempt receipts; this
+    // does not claim an actual worker compilation or daemon acknowledgment.
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_custody_preservation_failure_blocks_dispatch_and_readmission() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    for owned in [false, true] {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let writer = retry_custody_test_writer(directory.path(), owned);
+        let previous = writer.snapshot();
+        let original = std::fs::read(&writer.path).unwrap();
+        let collision = directory.path().join(format!(
+            "{}.recovery-{}.before",
+            writer.wrapper_id(),
+            blake3::hash(&original).to_hex()
+        ));
+        let mut corrupt = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&collision)
+            .unwrap();
+        corrupt.write_all(b"incomplete retained evidence").unwrap();
+        corrupt.sync_all().unwrap();
+        let mut polled = false;
+        assert!(
+            dispatch_retry_selection(&writer, true, async || {
+                polled = true;
+                Ok(retry_unassigned_response())
+            })
+            .await
+            .is_err()
+        );
+        assert!(!polled, "failed custody preservation must precede dispatch");
+        assert!(writer.admit(42, &WorkerId::new("next-worker")).is_err());
+        assert_eq!(writer.snapshot(), previous);
+        assert_eq!(std::fs::read(&writer.path).unwrap(), original);
+        assert_eq!(
+            std::fs::read(collision).unwrap(),
+            b"incomplete retained evidence"
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("retained-stage/collector-input")).unwrap(),
+            b"retained original input"
+        );
+    }
+}
+
 #[tokio::test]
 async fn retry_selection_unconfirmed_retains_new_intent_and_never_exhausts() {
     let directory = tempfile::tempdir().unwrap();
@@ -3220,9 +6249,13 @@ async fn retry_selection_selected_response_stays_pending_until_new_admission() {
                 host: "not-contacted.invalid".into(),
                 user: "test".into(),
                 identity_file: "/unused/key".into(),
+                remote_base: None,
                 slots_available: 4,
+                reserved_slots: Some(2),
                 speed_score: 90.0,
                 declared_os: None,
+                project_lane: 0,
+                disk_budget: None,
             }),
             build_id: Some(42),
             reason: SelectionReason::Success,
@@ -3594,8 +6627,16 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
             output.shutdown().await.unwrap();
         }
     };
+    let mut budget = RemoteRetryBudget {
+        attempt: 1,
+        max_attempts: 3,
+        source_content_receipt: false,
+    };
+    let fault = retry_budget_test_fault("previous-worker", false);
     let client = async {
         try_retry_on_bigger_worker(
+            &mut budget,
+            &fault,
             socket.to_str().unwrap(),
             "job-project",
             3,
@@ -3609,6 +6650,8 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
             true,
             &["git".into(), "cmake".into()],
             &remote_environment,
+            &rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default()),
+            false,
             &writer,
             true,
             &HookReporter::new(OutputVisibility::None),
@@ -3620,10 +6663,276 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
     })
     .await
     .unwrap();
-    let response = response.unwrap().unwrap();
-    assert!(selection_cancelled_before_start(&response.0));
-    assert_eq!(response.1, WorkerId::new("next-worker"));
+    let RetryWorkerSelection::Selected {
+        response,
+        worker_id,
+    } = response.unwrap()
+    else {
+        panic!("retry cancellation must preserve the selection response");
+    };
+    assert!(selection_cancelled_before_start(&response));
+    assert_eq!(worker_id, WorkerId::new("next-worker"));
+    assert_eq!(budget.attempt, 2);
     assert_eq!(read_retry_lease(&writer).phase, "selection_pending");
+}
+
+fn retry_budget_test_fault(worker: &str, topology_refusal: bool) -> RetryableRemoteFault {
+    RetryableRemoteFault {
+        log_reason: "fixture worker refusal".into(),
+        failed_worker: WorkerId::new(worker),
+        on_exhaust: if topology_refusal {
+            RemoteFaultExhaustAction::RefuseSourceTopology {
+                summary: "fixture topology mismatch".into(),
+            }
+        } else {
+            RemoteFaultExhaustAction::ExitWithCode {
+                code: 137,
+                summary: "fixture worker failure".into(),
+                error_code: None,
+            }
+        },
+    }
+}
+
+#[test]
+fn topology_retry_budget_preserves_remaining_attempts_after_real_failures() {
+    let mut budget = RemoteRetryBudget {
+        attempt: 1,
+        max_attempts: 3,
+        source_content_receipt: false,
+    };
+    for (topology, expected) in [
+        (true, Some(1)),
+        (false, Some(2)),
+        (true, Some(2)),
+        (true, Some(2)),
+        (false, Some(3)),
+        (true, Some(3)),
+        (false, None),
+    ] {
+        let next = budget.next_attempt(&retry_budget_test_fault("worker", topology));
+        assert_eq!(next, expected);
+        if let Some(next) = next {
+            budget.attempt = next;
+        }
+    }
+    budget.attempt = u32::MAX;
+    budget.max_attempts = u32::MAX;
+    assert!(
+        budget
+            .next_attempt(&retry_budget_test_fault("worker", false))
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+fn retry_budget_test_status(socket: &Path, workers: &[&str]) -> serde_json::Value {
+    let workers: Vec<_> = workers
+        .iter()
+        .map(|id| {
+            serde_json::json!({"id": id, "host": "unused.invalid", "user": "test",
+                "status": "healthy", "circuit_state": "closed", "used_slots": 0,
+                "total_slots": 16, "speed_score": 90.0, "last_error": null})
+        })
+        .collect();
+    serde_json::json!({
+        "daemon": {"pid": 9, "uptime_secs": 1, "version": "retry-budget", "socket_path": socket,
+            "started_at": "2026-10-07T00:00:00Z", "workers_total": workers.len(),
+            "workers_healthy": workers.len(), "slots_total": 16 * workers.len(),
+            "slots_available": 16 * workers.len()},
+        "workers": workers, "active_builds": [], "recent_builds": [], "issues": [],
+        "stats": {"total_builds": 0, "success_count": 0, "failure_count": 0,
+            "remote_count": 0, "local_count": 0, "avg_duration_ms": 0}
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_is_exhausted() {
+    let _guard = test_guard!();
+    let directory = tempfile::Builder::new()
+        .prefix("rch-retry-")
+        .tempdir()
+        .unwrap()
+        .keep();
+    let socket = directory.join("budget.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let worker_ids = ["alias-1", "alias-2", "alias-3", "compatible"];
+    let status = retry_budget_test_status(&socket, &worker_ids);
+    let writer = retry_selection_test_lease(directory.join("lease.json"));
+    let server_writer = writer.clone();
+    let server = async move {
+        // Four relocations, then one exhausted inventory and one pinned
+        // inventory. Neither terminal inventory may send a selection query.
+        for exchange in 0..10 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut output) = stream.into_split();
+            let mut reader = TokioBufReader::new(reader);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            let body = if exchange >= 8 || exchange % 2 == 0 {
+                assert_eq!(request, "GET /status\n");
+                status.to_string()
+            } else {
+                let index = exchange / 2;
+                let worker_id = worker_ids[index];
+                assert!(request.starts_with("GET /select-worker?"), "{request}");
+                assert!(request.contains(&format!("&worker={worker_id}")));
+                assert_eq!(read_retry_lease(&server_writer).phase, "selection_pending");
+                serde_json::to_string(&SelectionResponse {
+                    worker: Some(rch_common::SelectedWorker {
+                        id: WorkerId::new(worker_id),
+                        host: "not-contacted.invalid".into(),
+                        user: "test".into(),
+                        identity_file: "/unused/key".into(),
+                        remote_base: None,
+                        slots_available: 16,
+                        reserved_slots: Some(2),
+                        speed_score: 90.0,
+                        declared_os: None,
+                        project_lane: 0,
+                        disk_budget: None,
+                    }),
+                    build_id: Some(42 + u64::try_from(index).unwrap()),
+                    reason: SelectionReason::Success,
+                    diagnostics: None,
+                })
+                .unwrap()
+            };
+            output
+                .write_all(format!("HTTP/1.0 200 OK\r\n\r\n{body}").as_bytes())
+                .await
+                .unwrap();
+            output.shutdown().await.unwrap();
+        }
+    };
+    let client = async {
+        let mut budget = RemoteRetryBudget {
+            attempt: 1,
+            max_attempts: 1,
+            source_content_receipt: false,
+        };
+        let mut tried = vec![WorkerId::new("previous-worker")];
+        for expected in worker_ids {
+            let fault = retry_budget_test_fault(tried.last().unwrap().as_str(), true);
+            let result = try_retry_on_bigger_worker(
+                &mut budget,
+                &fault,
+                socket.to_str().unwrap(),
+                "project",
+                1,
+                0,
+                "true",
+                None,
+                RequiredRuntime::None,
+                CommandPriority::Normal,
+                &tried,
+                &[],
+                true,
+                &[],
+                &std::collections::BTreeMap::new(),
+                &rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default()),
+                false,
+                &writer,
+                true,
+                &HookReporter::new(OutputVisibility::None),
+            )
+            .await
+            .unwrap();
+            let RetryWorkerSelection::Selected {
+                response,
+                worker_id,
+            } = result
+            else {
+                panic!("topology refusals spent the build budget before {expected}");
+            };
+            assert_eq!(worker_id.as_str(), expected);
+            assert!(!tried.contains(&worker_id));
+            assert_eq!(budget.attempt, 1);
+            writer
+                .admit(response.build_id.unwrap(), &worker_id)
+                .unwrap();
+            // Supplied settled outcomes exercise real journal/selection I/O,
+            // not remote execution or a real worker filesystem verdict.
+            writer.record_exit(EXIT_BUILD_ERROR).unwrap();
+            tried.push(worker_id);
+        }
+        for (tried, pinned) in [
+            (tried.clone(), Vec::new()),
+            (
+                vec![WorkerId::new("alias-1")],
+                vec![WorkerId::new("alias-1")],
+            ),
+        ] {
+            let previous = writer.snapshot();
+            let result = try_retry_on_bigger_worker(
+                &mut budget,
+                &retry_budget_test_fault("compatible", true),
+                socket.to_str().unwrap(),
+                "project",
+                1,
+                0,
+                "true",
+                None,
+                RequiredRuntime::None,
+                CommandPriority::Normal,
+                &tried,
+                &pinned,
+                true,
+                &[],
+                &std::collections::BTreeMap::new(),
+                &rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default()),
+                false,
+                &writer,
+                true,
+                &HookReporter::new(OutputVisibility::None),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, RetryWorkerSelection::Exhausted));
+            assert_eq!(budget.attempt, 1);
+            assert_eq!(writer.snapshot(), previous);
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(client, server)
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
+    let _guard = test_guard!();
+    let directory = tempfile::tempdir().unwrap().keep();
+    let socket = directory.join("no-dispatch.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let writer = retry_selection_test_lease(directory.join("lease.json"));
+    let topology = rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default());
+    let remote_environment = std::collections::BTreeMap::new();
+    let reporter = HookReporter::new(OutputVisibility::None);
+    for (topology_refusal, receipt) in [(false, false), (false, true), (true, true)] {
+        let mut budget = RemoteRetryBudget {
+            attempt: 1,
+            max_attempts: 1,
+            source_content_receipt: receipt,
+        };
+        let fault = retry_budget_test_fault("previous-worker", topology_refusal);
+        let previous = writer.snapshot();
+        let result = tokio::select! {
+            result = try_retry_on_bigger_worker(
+                &mut budget, &fault, socket.to_str().unwrap(), "project", 1, 0,
+                "true", None, RequiredRuntime::None, CommandPriority::Normal,
+                &[], &[], true, &[], &remote_environment,
+                &topology, false, &writer, true, &reporter,
+            ) => result.unwrap(),
+            _ = listener.accept() => panic!("exhausted or single-shot retry contacted the daemon"),
+        };
+        assert!(matches!(result, RetryWorkerSelection::Exhausted));
+        assert_eq!(budget.attempt, 1);
+        assert_eq!(writer.snapshot(), previous);
+    }
 }
 
 #[tokio::test]
@@ -3679,6 +6988,8 @@ async fn queued_selection_lost_or_malformed_response_never_reaches_recovery() {
                 false,
                 &[],
                 None,
+                None,
+                false,
             )
             .await
         };
@@ -3753,6 +7064,8 @@ async fn queued_selection_preconnect_failure_preserves_recovery() {
             false,
             &[],
             None,
+            None,
+            false,
         )
         .await
         .unwrap_err();
@@ -3807,9 +7120,13 @@ async fn test_daemon_query_protocol() {
                 host: "mock.host.local".to_string(),
                 user: "mockuser".to_string(),
                 identity_file: "~/.ssh/mock_key".to_string(),
+                remote_base: None,
                 slots_available: 16,
+                reserved_slots: Some(4),
                 speed_score: 95.0,
                 declared_os: None,
+                project_lane: 0,
+                disk_budget: None,
             }),
             reason: SelectionReason::Success,
             build_id: None,
@@ -3849,6 +7166,8 @@ async fn test_daemon_query_protocol() {
         false,
         &[],
         None,
+        None,
+        false,
     )
     .await;
 
@@ -3896,9 +7215,13 @@ async fn test_daemon_query_sends_preferred_workers() {
                 host: "mock.host.local".to_string(),
                 user: "mockuser".to_string(),
                 identity_file: "~/.ssh/mock_key".to_string(),
+                remote_base: None,
                 slots_available: 16,
+                reserved_slots: Some(4),
                 speed_score: 95.0,
                 declared_os: None,
+                project_lane: 0,
+                disk_budget: None,
             }),
             reason: SelectionReason::Success,
             build_id: None,
@@ -3940,6 +7263,8 @@ async fn test_daemon_query_sends_preferred_workers() {
         false,
         &[],
         None,
+        None,
+        false,
     )
     .await;
 
@@ -3983,9 +7308,13 @@ async fn test_daemon_query_releases_worker_outside_requested_set() {
                     host: "mock.host.local".to_string(),
                     user: "mockuser".to_string(),
                     identity_file: "~/.ssh/mock_key".to_string(),
+                    remote_base: None,
                     slots_available: 6,
+                    reserved_slots: Some(2),
                     speed_score: 90.0,
                     declared_os: None,
+                    project_lane: 0,
+                    disk_budget: None,
                 }),
                 reason: SelectionReason::Success,
                 build_id: Some(42),
@@ -4045,6 +7374,8 @@ async fn test_daemon_query_releases_worker_outside_requested_set() {
         false,
         &[],
         None,
+        None,
+        false,
     )
     .await
     .expect("query should return a structured refusal");
@@ -4087,9 +7418,13 @@ async fn test_daemon_query_surfaces_unacknowledged_unrequested_worker_release() 
                     host: "mock.host.local".to_string(),
                     user: "mockuser".to_string(),
                     identity_file: "~/.ssh/mock_key".to_string(),
+                    remote_base: None,
                     slots_available: 6,
+                    reserved_slots: Some(2),
                     speed_score: 90.0,
                     declared_os: None,
+                    project_lane: 0,
+                    disk_budget: None,
                 }),
                 reason: SelectionReason::Success,
                 build_id: Some(43),
@@ -4146,6 +7481,8 @@ async fn test_daemon_query_surfaces_unacknowledged_unrequested_worker_release() 
         false,
         &[],
         None,
+        None,
+        false,
     )
     .await
     .expect_err("an unacknowledged release must not look like a safe ordinary refusal (9ec9b32f)");
@@ -4174,6 +7511,7 @@ async fn test_daemon_query_wait_parameters() {
 
     let listener = UnixListener::bind(&socket_path).expect("Failed to create test socket");
     let expected_wait_timeout_secs = daemon_response_timeout_for(true, false, None, None)
+        .budget
         .as_secs()
         .saturating_sub(1)
         .max(1);
@@ -4203,9 +7541,13 @@ async fn test_daemon_query_wait_parameters() {
                 host: "mock.host.local".to_string(),
                 user: "mockuser".to_string(),
                 identity_file: "~/.ssh/mock_key".to_string(),
+                remote_base: None,
                 slots_available: 16,
+                reserved_slots: Some(4),
                 speed_score: 95.0,
                 declared_os: None,
+                project_lane: 0,
+                disk_budget: None,
             }),
             reason: SelectionReason::Success,
             build_id: None,
@@ -4243,6 +7585,8 @@ async fn test_daemon_query_wait_parameters() {
         false,
         &[],
         None,
+        None,
+        false,
     )
     .await;
 
@@ -4285,9 +7629,13 @@ async fn test_daemon_query_url_encoding() {
                 host: "h".to_string(),
                 user: "u".to_string(),
                 identity_file: "i".to_string(),
+                remote_base: None,
                 slots_available: 1,
+                reserved_slots: Some(1),
                 speed_score: 1.0,
                 declared_os: None,
+                project_lane: 0,
+                disk_budget: None,
             }),
             reason: SelectionReason::Success,
             build_id: None,
@@ -4317,6 +7665,8 @@ async fn test_daemon_query_url_encoding() {
         false,
         &[],
         None,
+        None,
+        false,
     )
     .await;
     daemon_handle.await.expect("Daemon task");
@@ -4411,9 +7761,13 @@ async fn test_process_hook_remote_success_mocked() {
             host: "mock.host.local".to_string(),
             user: "mockuser".to_string(),
             identity_file: "~/.ssh/mock_key".to_string(),
+            remote_base: None,
             slots_available: 8,
+            reserved_slots: Some(4),
             speed_score: 90.0,
             declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
         }),
         reason: SelectionReason::Success,
         build_id: None,
@@ -4491,9 +7845,13 @@ async fn test_force_local_allows_even_when_remote_available() {
             host: "mock.host.local".to_string(),
             user: "mockuser".to_string(),
             identity_file: "~/.ssh/mock_key".to_string(),
+            remote_base: None,
             slots_available: 8,
+            reserved_slots: Some(4),
             speed_score: 90.0,
             declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
         }),
         reason: SelectionReason::Success,
         build_id: None,
@@ -4559,9 +7917,13 @@ async fn test_force_remote_bypasses_confidence_threshold() {
             host: "mock.host.local".to_string(),
             user: "mockuser".to_string(),
             identity_file: "~/.ssh/mock_key".to_string(),
+            remote_base: None,
             slots_available: 8,
+            reserved_slots: Some(4),
             speed_score: 90.0,
             declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
         }),
         reason: SelectionReason::Success,
         build_id: None,
@@ -4746,9 +8108,13 @@ async fn test_process_hook_remote_nonzero_exit_uses_transparent_interception() {
             host: "mock.host.local".to_string(),
             user: "mockuser".to_string(),
             identity_file: "~/.ssh/mock_key".to_string(),
+            remote_base: None,
             slots_available: 8,
+            reserved_slots: Some(4),
             speed_score: 90.0,
             declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
         }),
         reason: SelectionReason::Success,
         build_id: None,
@@ -4797,9 +8163,13 @@ fn test_worker_config_from_selected_worker() {
         host: "alpha.example.com".to_string(),
         user: "deploy".to_string(),
         identity_file: "/keys/deploy.pem".to_string(),
+        remote_base: Some("/Users/builder/.cache/rch".into()),
         slots_available: 32,
+        reserved_slots: Some(4),
         speed_score: 88.8,
         declared_os: None,
+        project_lane: 0,
+        disk_budget: None,
     };
 
     let config = selected_worker_to_config(&worker);
@@ -4808,6 +8178,10 @@ fn test_worker_config_from_selected_worker() {
     assert_eq!(config.host, "alpha.example.com");
     assert_eq!(config.user, "deploy");
     assert_eq!(config.identity_file, "/keys/deploy.pem");
+    assert_eq!(
+        config.remote_base.as_deref(),
+        Some("/Users/builder/.cache/rch")
+    );
     assert_eq!(config.total_slots, 32);
     assert_eq!(config.priority, 100); // Default priority
     assert!(config.tags.is_empty()); // Default empty tags
@@ -5228,24 +8602,61 @@ fn test_signal_name() {
 }
 
 #[test]
-fn test_sigill_classifies_as_cpu_capability_fault_not_oom() {
+fn test_sigill_requires_runtime_recovery_without_a_cpu_diagnosis() {
     let _guard = test_guard!();
-    // bd-68hon: exit 132 (128+4) is a WORKER capability fault — the
-    // quarantine-and-retry-anywhere arm — never the OOM
-    // retry-on-bigger heuristic. SIGKILL/SIGSEGV stay in the generic
-    // signal arm.
-    use super::remote_result::is_cpu_capability_signal;
+    // SIGILL requests a fresh runtime probe, never a guessed CPU floor.
+    // Other signals retain their independent existing handling.
+    use super::remote_result::is_runtime_fault_signal;
     assert_eq!(is_signal_killed(132), Some(4));
-    assert!(is_cpu_capability_signal(4));
+    assert!(is_runtime_fault_signal(4));
     assert!(
-        !is_cpu_capability_signal(9),
-        "OOM is not a capability fault"
+        !is_runtime_fault_signal(9),
+        "SIGKILL is not an observed illegal instruction"
     );
-    assert!(!is_cpu_capability_signal(11));
+    assert!(!is_runtime_fault_signal(11));
     assert!(
-        !is_cpu_capability_signal(7),
+        !is_runtime_fault_signal(7),
         "SIGBUS is named but not auto-quarantined"
     );
+}
+
+#[test]
+fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill() {
+    let wrapped = "process didn't exit successfully: `build-script-build` (signal: 4, SIGILL: illegal instruction)";
+    for (exit_code, stderr, deadline_triggered, expected) in [
+        (132, "", false, true),
+        (101, wrapped, false, true),
+        (0, wrapped, false, false),
+        (101, "test failed", false, false),
+        (135, "", false, false),
+        (1, wrapped, false, false),
+        (137, wrapped, true, false),
+        (132, "", true, false),
+    ] {
+        let result = remote_result::RemoteExecutionResult {
+            deadline_triggered,
+            interrupted: false,
+            exit_code,
+            stderr: stderr.to_owned(),
+            duration_ms: 1,
+            timing: CommandTimingBreakdown::default(),
+            result_dirs: Vec::new(),
+            disk_roots: Vec::new(),
+            disk_peak_output_bytes: None,
+            disk_observation: None,
+            cargo_stdout: None,
+            source_sync: None,
+        };
+        assert_eq!(
+            remote_result_requires_runtime_recovery(&result, Some(CompilationKind::CargoBuild)),
+            expected,
+            "{result:?}"
+        );
+        assert!(!remote_result_requires_runtime_recovery(
+            &result,
+            Some(CompilationKind::Job)
+        ));
+    }
 }
 
 #[test]
@@ -5256,6 +8667,99 @@ fn test_exit_code_constants() {
     assert_eq!(EXIT_BUILD_ERROR, 1);
     assert_eq!(EXIT_TEST_FAILURES, 101);
     assert_eq!(EXIT_SIGNAL_BASE, 128);
+}
+
+#[test]
+fn cargo_profile_forwarding_binds_settings_and_preserves_shell_precedence() {
+    let environment = rch_common::types::EnvironmentConfig::default();
+    let layer0 = vec![("CARGO_PROFILE_TEST_DEBUG".to_owned(), "1".to_owned())];
+    let settings = vec![
+        ("CARGO_PROFILE_TEST_DEBUG".to_owned(), "0".to_owned()),
+        ("CARGO_INCREMENTAL".to_owned(), "0".to_owned()),
+    ];
+    for command in [
+        "cargo test --workspace",
+        "make check",
+        "./project-test-wrapper",
+    ] {
+        let bound = bind_cargo_profile_command(command, &environment, &layer0, settings.clone());
+        assert_eq!(
+            bound,
+            bind_cargo_profile_command(
+                command,
+                &environment,
+                &layer0,
+                settings.clone().into_iter().rev()
+            )
+        );
+        assert_ne!(
+            bound,
+            bind_cargo_profile_command(
+                command,
+                &environment,
+                &layer0,
+                [("CARGO_PROFILE_TEST_DEBUG".to_owned(), "2".to_owned())]
+            )
+        );
+        assert_ne!(bound, command);
+    }
+    for (command, expected) in [
+        (r#"sh -c 'printf "%s" "$CARGO_PROFILE_TEST_DEBUG"'"#, "0"),
+        (
+            r#"CARGO_PROFILE_TEST_DEBUG=2 sh -c 'printf "%s" "$CARGO_PROFILE_TEST_DEBUG"'"#,
+            "2",
+        ),
+        (
+            r#"env -u CARGO_PROFILE_TEST_DEBUG sh -c 'printf "%s" "${CARGO_PROFILE_TEST_DEBUG-unset}"'"#,
+            "unset",
+        ),
+        (
+            r#"env -i sh -c 'printf "%s" "${CARGO_PROFILE_TEST_DEBUG-unset}"'"#,
+            "unset",
+        ),
+    ] {
+        let bound = bind_cargo_profile_command(command, &environment, &layer0, settings.clone());
+        let output = std::process::Command::new("sh") // ubs:ignore — fixed printf cases and fixture-only profile settings exercise real shell environment precedence.
+            .args(["-c", &bound])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{bound}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{bound}"
+        );
+    }
+    let disabled = rch_common::types::EnvironmentConfig {
+        allowlist: Vec::new(),
+        forward_cargo_profile_settings: false,
+        remote: Default::default(),
+    };
+    assert_eq!(
+        bind_cargo_profile_command("cargo test", &disabled, &[], settings.clone()),
+        "cargo test"
+    );
+    let explicit = rch_common::types::EnvironmentConfig {
+        allowlist: vec!["CARGO_PROFILE_TEST_DEBUG".to_owned()],
+        ..disabled
+    };
+    assert_eq!(
+        bind_cargo_profile_command("cargo test", &explicit, &[], settings),
+        "CARGO_PROFILE_TEST_DEBUG=0 cargo test"
+    );
+    assert_eq!(
+        bind_cargo_profile_command(
+            "cargo test",
+            &environment,
+            &[],
+            [(
+                "CARGO_PROFILE_TEST_DEBUG".to_owned(),
+                "$(touch unsafe)".to_owned()
+            )]
+        ),
+        "cargo test"
+    );
 }
 
 #[test]
@@ -5308,6 +8812,812 @@ fn test_unacknowledged_release_is_a_typed_no_replay_error() {
     assert!(message.contains("must not be replayed"));
 }
 
+fn namespace_preflight_completion_reply(
+    lease: &DurableJobLease,
+    cancelled: bool,
+) -> serde_json::Value {
+    let build = lease.identity.remote_build_id.unwrap();
+    let mut reply = serde_json::json!({
+        "status": "completed",
+        "local_wrapper_id": lease.identity.local_wrapper_id,
+        "record": {
+            "id": build,
+            "worker_id": lease.worker_id,
+            "exit_code": if cancelled { 130 } else { EXIT_BUILD_ERROR },
+        },
+    });
+    if cancelled {
+        reply["record"]["cancellation"] = serde_json::json!({
+            "operation_id": format!("cancel-{build}"),
+            "origin": "stuck_detector",
+            "reason_code": "stuck_detector",
+            "decision_path": ["abandoned_unlaunched", "completed"],
+            "escalation_stage": "none",
+            "escalation_count": 0,
+            "remote_kill_attempted": false,
+            "cleanup_ok": true,
+            "history_cancelled": true,
+            "final_state": "completed",
+        });
+    }
+    reply
+}
+
+async fn namespace_preflight_reply_fixture(
+    writer: &DurableLeaseWriter,
+    failure: &SourceNamespacePreflightFailure,
+    response: Vec<u8>,
+) -> anyhow::Result<SourceNamespacePreflightCompletion> {
+    let root = tempfile::tempdir().unwrap().keep();
+    let socket = root.join("receipt.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut request = String::new();
+        TokioBufReader::new(reader)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            request,
+            format!(
+                "GET /builds/{}?local_wrapper_id={}\n",
+                failure.build_id,
+                urlencoding_encode(&failure.local_wrapper_id)
+            )
+        );
+        // A bounded reader may reject an oversized response before it drains.
+        let _ = writer.write_all(&response).await;
+    };
+    let client =
+        confirm_source_namespace_preflight_release(writer, failure, true, socket.to_str().unwrap());
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client, server)
+    })
+    .await
+    .expect("bounded preflight receipt fixture must finish");
+    result
+}
+
+#[tokio::test]
+async fn namespace_preflight_failure_retries_only_after_confirmed_release() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    let stage = SourceNamespacePreflightStage::NamespaceInitialization;
+    for next_admitted in [false, true] {
+        let writer =
+            queued_selection_test_lease(retained.join(format!("{stage:?}-{next_admitted}.json")));
+        let worker = WorkerId::new("namespace-worker");
+        writer.admit(41, &worker).unwrap();
+        let wrapper = writer.wrapper_id();
+        let error = writer.source_namespace_preflight_failed(
+            &worker,
+            Some(41),
+            Some(&wrapper),
+            stage,
+            anyhow::anyhow!("SSH command timed out after 20s")
+                .context("namespace transport failed"),
+        );
+        assert!(is_ssh_command_timeout_error(&error));
+        let failure = error
+            .downcast_ref::<SourceNamespacePreflightFailure>()
+            .unwrap()
+            .clone();
+        assert_eq!(failure.local_wrapper_id, wrapper);
+        assert_eq!(failure.worker_id, worker);
+        assert_eq!(failure.build_id, 41);
+        assert_eq!(failure.stage, stage);
+        assert_eq!(
+            classify_remote_pipeline_failure(&error),
+            RemotePipelineFailurePolicy::AllowLocalFallback
+        );
+        // Outer unconfirmed evidence always overrides retry eligibility.
+        let unconfirmed = error.context(crate::transfer::RemoteExecutionUnconfirmed);
+        assert_eq!(
+            classify_remote_pipeline_failure(&unconfirmed),
+            RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+        );
+        let previous = writer.snapshot();
+        assert_eq!(read_retry_lease(&writer), previous);
+        assert_eq!(previous.exit_code, None);
+        assert_eq!(previous.phase, "source_namespace_preflight_failed");
+        assert!(previous.recovery.is_none());
+        assert!(!previous.terminal_acknowledged);
+        let bytes = std::fs::read(&writer.path).unwrap();
+
+        assert!(
+            dispatch_retry_selection(&writer, false, async || {
+                panic!("an unconfirmed daemon release must prevent reselection")
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(writer.snapshot(), previous);
+        assert_eq!(std::fs::read(&writer.path).unwrap(), bytes);
+
+        let error = confirm_source_namespace_preflight_release(
+            &writer,
+            &failure,
+            false,
+            "/not-contacted-preflight.sock",
+        )
+        .await
+        .unwrap_err();
+        assert!(is_remote_execution_unconfirmed(&error));
+        assert_eq!(writer.snapshot(), previous);
+        assert_eq!(std::fs::read(&writer.path).unwrap(), bytes);
+        let reply = namespace_preflight_completion_reply(&previous, false);
+        assert_eq!(
+            namespace_preflight_reply_fixture(
+                &writer,
+                &failure,
+                format!("HTTP/1.1 200 OK\r\n\r\n{reply}").into_bytes(),
+            )
+            .await
+            .unwrap(),
+            SourceNamespacePreflightCompletion::Failed
+        );
+        let previous = writer.snapshot();
+        assert_eq!(previous.exit_code, Some(EXIT_BUILD_ERROR));
+        assert_eq!(read_retry_lease(&writer), previous);
+
+        let response = dispatch_retry_selection(&writer, true, async || {
+            assert_retry_pending(&writer, &previous);
+            if next_admitted {
+                Ok(SelectionResponse {
+                    worker: Some(SelectedWorker {
+                        id: WorkerId::new("next-worker"),
+                        host: "not-contacted.invalid".into(),
+                        user: "test".into(),
+                        identity_file: "/unused/key".into(),
+                        remote_base: None,
+                        slots_available: 4,
+                        reserved_slots: Some(2),
+                        speed_score: 90.0,
+                        declared_os: None,
+                        project_lane: 0,
+                        disk_budget: None,
+                    }),
+                    build_id: Some(42),
+                    reason: SelectionReason::Success,
+                    diagnostics: None,
+                })
+            } else {
+                Ok(retry_unassigned_response())
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        if next_admitted {
+            assert_retry_pending(&writer, &previous);
+            writer
+                .admit(response.build_id.unwrap(), &response.worker.unwrap().id)
+                .unwrap();
+            let next = read_retry_lease(&writer);
+            assert_eq!(next.identity.remote_build_id, Some(42));
+            assert_eq!(next.worker_id.as_deref(), Some("next-worker"));
+            assert!(next.recovery.is_none() && next.exit_code.is_none());
+            assert!(!next.terminal_acknowledged);
+        } else {
+            assert_eq!(writer.snapshot(), previous);
+            writer.acknowledge_terminal().unwrap();
+            let terminal = read_retry_lease(&writer);
+            assert!(terminal.terminal_acknowledged);
+            assert_eq!(terminal.exit_code, Some(EXIT_BUILD_ERROR));
+            assert!(terminal.recovery.is_none());
+        }
+    }
+}
+
+#[test]
+fn namespace_preflight_failure_cannot_replace_other_admission_or_source_evidence() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    for case in [
+        "build",
+        "worker",
+        "wrapper",
+        "pending",
+        "source",
+        "malformed-source",
+        "observed",
+        "terminal",
+    ] {
+        let writer = queued_selection_test_lease(retained.join(format!("{case}.json")));
+        let worker = WorkerId::new("namespace-worker");
+        writer.admit(41, &worker).unwrap();
+        let wrapper = writer.wrapper_id();
+        match case {
+            "pending" => {
+                writer.begin_retry_selection(true).unwrap();
+            }
+            "source" => writer
+                .set_recovery(serde_json::json!({"retired": false}))
+                .unwrap(),
+            "malformed-source" => writer.set_recovery(serde_json::Value::Null).unwrap(),
+            "observed" => writer.record_exit(EXIT_BUILD_ERROR).unwrap(),
+            "terminal" => {
+                writer.record_exit(EXIT_BUILD_ERROR).unwrap();
+                writer.acknowledge_terminal().unwrap();
+            }
+            _ => {}
+        }
+        let expected_worker = if case == "worker" {
+            WorkerId::new("another-worker")
+        } else {
+            worker
+        };
+        let before = writer.snapshot();
+        let bytes = std::fs::read(&writer.path).unwrap();
+        let error = writer.source_namespace_preflight_failed(
+            &expected_worker,
+            Some(if case == "build" { 42 } else { 41 }),
+            Some(if case == "wrapper" {
+                "another-wrapper"
+            } else {
+                &wrapper
+            }),
+            SourceNamespacePreflightStage::NamespaceInitialization,
+            anyhow::anyhow!("SSH command timed out after 20s"),
+        );
+        assert!(is_remote_execution_unconfirmed(&error), "{case}: {error:#}");
+        assert!(!error.is::<SourceNamespacePreflightFailure>(), "{case}");
+        assert_eq!(
+            classify_remote_pipeline_failure(&error),
+            RemotePipelineFailurePolicy::FailClosedNoLocalFallback,
+            "{case}"
+        );
+        assert_eq!(writer.snapshot(), before, "{case}");
+        assert_eq!(std::fs::read(&writer.path).unwrap(), bytes, "{case}");
+    }
+}
+
+#[test]
+fn namespace_preflight_failure_keeps_unconfirmed_or_unpublished_evidence() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    for publication_fails in [false, true] {
+        let writer =
+            queued_selection_test_lease(retained.join(format!("{publication_fails}.json")));
+        let worker = WorkerId::new("namespace-worker");
+        writer.admit(41, &worker).unwrap();
+        let wrapper = writer.wrapper_id();
+        let before = writer.snapshot();
+        let bytes = std::fs::read(&writer.path).unwrap();
+        let target = if publication_fails {
+            DurableLeaseWriter {
+                path: retained.clone(),
+                #[cfg(unix)]
+                recovery_ownership: None,
+                lease: writer.lease.clone(),
+            }
+        } else {
+            writer.clone()
+        };
+        let cause = anyhow::anyhow!("SSH command timed out after 20s");
+        let cause = if publication_fails {
+            cause
+        } else {
+            cause.context(crate::transfer::RemoteExecutionUnconfirmed)
+        };
+        let error = target.source_namespace_preflight_failed(
+            &worker,
+            Some(41),
+            Some(&wrapper),
+            SourceNamespacePreflightStage::NamespaceInitialization,
+            cause,
+        );
+        assert!(is_remote_execution_unconfirmed(&error));
+        assert!(!error.is::<SourceNamespacePreflightFailure>());
+        assert_eq!(
+            classify_remote_pipeline_failure(&error),
+            RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+        );
+        assert_eq!(writer.snapshot(), before);
+        assert_eq!(std::fs::read(&writer.path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn namespace_preflight_restart_before_release_accepts_exact_daemon_completion() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    for cancelled in [false, true] {
+        let writer = queued_selection_test_lease(retained.join(format!("{cancelled}.json")));
+        let worker = WorkerId::new("namespace-worker");
+        writer.admit(41, &worker).unwrap();
+        let wrapper = writer.wrapper_id();
+        let error = writer.source_namespace_preflight_failed(
+            &worker,
+            Some(41),
+            Some(&wrapper),
+            SourceNamespacePreflightStage::NamespaceInitialization,
+            anyhow::anyhow!("worker source namespace initialization refused (status Some(73))"),
+        );
+        assert!(error.is::<SourceNamespacePreflightFailure>());
+        assert!(writer.snapshot().exit_code.is_none());
+        // The phase is diagnostic, not recovery authority. The live wrapper
+        // can publish either heartbeat before dying without a release receipt.
+        writer
+            .heartbeat(if cancelled {
+                "release_unconfirmed"
+            } else {
+                "finalize"
+            })
+            .unwrap();
+        let path = writer.path.clone();
+        drop(writer);
+        let writer = DurableLeaseWriter {
+            lease: Arc::new(std::sync::Mutex::new(
+                DurableLeaseWriter::read_journal(&path, &wrapper).unwrap(),
+            )),
+            path,
+            #[cfg(unix)]
+            recovery_ownership: None,
+        };
+        let observed = writer.snapshot();
+        let bytes = std::fs::read(&writer.path).unwrap();
+        assert!(writer.acknowledge_terminal().is_err());
+        let completed = namespace_preflight_completion_reply(&observed, cancelled);
+        for invalid in ["running", "wrapper", "worker", "build"] {
+            let mut reply = completed.clone();
+            match invalid {
+                "running" => reply["status"] = "running".into(),
+                "wrapper" => reply["local_wrapper_id"] = "another-wrapper".into(),
+                "worker" => reply["record"]["worker_id"] = "another-worker".into(),
+                "build" => reply["record"]["id"] = 42.into(),
+                _ => unreachable!(),
+            }
+            assert!(crate::commands::jobs::validate_completion(&observed, &reply).is_err());
+            assert_eq!(writer.snapshot(), observed, "{invalid}");
+            assert_eq!(std::fs::read(&writer.path).unwrap(), bytes, "{invalid}");
+        }
+        let code = crate::commands::jobs::validate_completion(&observed, &completed).unwrap();
+        writer
+            .acknowledge_observed_completion(&observed, code)
+            .unwrap();
+        let terminal = read_retry_lease(&writer);
+        assert!(terminal.terminal_acknowledged);
+        assert_eq!(
+            terminal.exit_code,
+            Some(if cancelled { 130 } else { EXIT_BUILD_ERROR })
+        );
+        assert!(terminal.recovery.is_none());
+    }
+    // An older journal that already recorded a conflicting result remains
+    // contradictory. No new phase or changed generic recovery rule excuses it.
+    let old = queued_selection_test_lease(retained.join("old-conflict.json"));
+    old.admit(41, &WorkerId::new("namespace-worker")).unwrap();
+    old.record_exit(EXIT_BUILD_ERROR).unwrap();
+    let observed = old.snapshot();
+    let bytes = std::fs::read(&old.path).unwrap();
+    let cancelled = namespace_preflight_completion_reply(&observed, true);
+    let code = crate::commands::jobs::validate_completion(&observed, &cancelled).unwrap();
+    assert!(
+        old.acknowledge_observed_completion(&observed, code)
+            .is_err()
+    );
+    assert_eq!(old.snapshot(), observed);
+    assert_eq!(std::fs::read(&old.path).unwrap(), bytes);
+}
+
+#[test]
+fn namespace_preflight_marker_preserves_source_busy_and_unconfirmed_precedence() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    let writer = queued_selection_test_lease(retained.join("lease.json"));
+    let worker = WorkerId::new("namespace-worker");
+    writer.admit(41, &worker).unwrap();
+    let wrapper = writer.wrapper_id();
+    let error = writer.source_namespace_preflight_failed(
+        &worker,
+        Some(41),
+        Some(&wrapper),
+        SourceNamespacePreflightStage::NamespaceInitialization,
+        anyhow::Error::new(crate::transfer::SourceAuthorityBusy(
+            "registry metadata lock remained busy".into(),
+        ))
+        .context("namespace transport failed"),
+    );
+    assert!(error.is::<SourceNamespacePreflightFailure>());
+    assert!(crate::transfer::source_authority_busy(&error));
+    let result = Err(error);
+    assert!(remote_release_faults(&result, &worker).source_busy);
+    let result = result.map_err(|error| error.context(crate::transfer::RemoteExecutionUnconfirmed));
+    assert!(!remote_release_faults(&result, &worker).source_busy);
+    assert_eq!(
+        classify_remote_pipeline_failure(result.as_ref().unwrap_err()),
+        RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+    );
+    assert!(read_retry_lease(&writer).exit_code.is_none());
+}
+
+#[test]
+fn namespace_topology_report_requires_exact_preflight_owner_and_preserves_uncertainty() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    let writer = queued_selection_test_lease(retained.join("topology.json"));
+    let worker = WorkerId::new("incompatible-worker");
+    writer.admit(41, &worker).unwrap();
+    let wrapper = writer.wrapper_id();
+    let mismatch = rch_common::SourceTopologyMismatch {
+        topology: rch_common::SourceTopology {
+            canonical_root: "/Users/dispatcher/projects".into(),
+            alias_root: "/dp".into(),
+        },
+        detail: "canonical=/Users/dispatcher/projects alias_physical=/data/projects".into(),
+    };
+    let failure = transfer_orchestration::SourceTopologyIncompatible {
+        worker_id: worker.clone(),
+        mismatch: mismatch.clone(),
+    };
+    // A typed verdict without the admitted journal's preflight checkpoint may
+    // not publish a durable worker exclusion through the release path.
+    let result = Err(anyhow::Error::new(failure.clone()));
+    assert!(source_topology_preflight_failure(result.as_ref().unwrap_err(), &worker).is_none());
+    assert!(
+        remote_release_faults(&result, &worker)
+            .source_topology_mismatch
+            .is_none()
+    );
+    let error = writer.source_namespace_preflight_failed(
+        &worker,
+        Some(41),
+        Some(&wrapper),
+        SourceNamespacePreflightStage::NamespaceInitialization,
+        anyhow::Error::new(failure),
+    );
+    let result = Err(error);
+    let faults = remote_release_faults(&result, &worker);
+    assert!(faults.worker_fault);
+    assert!(!faults.source_busy);
+    assert_eq!(faults.source_topology_mismatch, Some(&mismatch));
+    assert!(source_topology_preflight_failure(result.as_ref().unwrap_err(), &worker).is_some());
+    assert!(
+        source_topology_preflight_failure(
+            result.as_ref().unwrap_err(),
+            &WorkerId::new("different-worker")
+        )
+        .is_none()
+    );
+    assert!(
+        remote_release_faults(&result, &WorkerId::new("different-worker"))
+            .source_topology_mismatch
+            .is_none()
+    );
+    let result = result.map_err(|error| error.context(crate::transfer::RemoteExecutionUnconfirmed));
+    assert!(source_topology_preflight_failure(result.as_ref().unwrap_err(), &worker).is_none());
+    assert!(
+        remote_release_faults(&result, &worker)
+            .source_topology_mismatch
+            .is_none()
+    );
+    assert_eq!(
+        classify_remote_pipeline_failure(result.as_ref().unwrap_err()),
+        RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+    );
+    assert!(read_retry_lease(&writer).exit_code.is_none());
+}
+
+#[test]
+fn topology_selection_refusal_is_typed_and_never_described_as_retryable() {
+    let response = |reason| SelectionResponse {
+        worker: None,
+        reason,
+        build_id: None,
+        diagnostics: None,
+    };
+    let summary =
+        source_topology_selection_refusal(&response(SelectionReason::SourceTopologyIncompatible))
+            .unwrap();
+    assert!(summary.contains("source topology incompatible"));
+    assert!(summary.contains("rch workers capabilities --refresh"));
+    assert!(!summary.contains("retryable"));
+    assert!(
+        source_topology_selection_refusal(&response(SelectionReason::AllWorkersBusy)).is_none()
+    );
+    assert!(
+        source_topology_selection_refusal(&response(SelectionReason::SelectionError(
+            "source topology incompatible".into(),
+        )))
+        .is_none(),
+        "arbitrary error prose must not become a permanent verdict"
+    );
+    let wire =
+        parse_selection_response(r#"{"worker":null,"reason":"source_topology_incompatible"}"#)
+            .unwrap();
+    assert_eq!(wire.reason, SelectionReason::SourceTopologyIncompatible);
+    assert!(source_topology_selection_refusal(&wire).is_some());
+}
+
+#[test]
+fn selection_topology_matches_normal_isolated_and_off_root_namespace_initialization() {
+    let base = "/var/tmp/rch-test-staging";
+    let controller = PathTopologyPolicy::new(
+        PathBuf::from("/Users/dispatcher/projects"),
+        PathBuf::from("/dp"),
+    );
+    for (policy, isolated, receipt) in [
+        (controller.clone(), false, false),
+        (controller.clone(), true, false),
+        (controller.clone(), false, true),
+        (controller.with_off_root(true), false, false),
+    ] {
+        let source = if policy.is_off_root() && !isolated && !receipt {
+            policy
+                .offroot_worker_canonical_root(base)
+                .unwrap()
+                .join("app")
+        } else if isolated || receipt {
+            PathBuf::from(base).join("app")
+        } else {
+            policy.canonical_root().join("app")
+        };
+        let remote =
+            ssh::remote_preflight_topology_policy(&policy, isolated, receipt, base, &[source])
+                .unwrap();
+        assert_eq!(
+            rch_common::SourceTopology::for_worker_namespace(&policy, isolated || receipt, base)
+                .unwrap(),
+            rch_common::SourceTopology::from_policy(&remote),
+        );
+    }
+}
+
+#[tokio::test]
+async fn namespace_preflight_release_ack_can_report_prior_terminal_cancellation() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    let writer = queued_selection_test_lease(retained.join("lease.json"));
+    let worker = WorkerId::new("namespace-worker");
+    writer.admit(41, &worker).unwrap();
+    let wrapper = writer.wrapper_id();
+    let error = writer.source_namespace_preflight_failed(
+        &worker,
+        Some(41),
+        Some(&wrapper),
+        SourceNamespacePreflightStage::NamespaceInitialization,
+        anyhow::anyhow!("SSH command timed out after 20s"),
+    );
+    let failure = error
+        .downcast_ref::<SourceNamespacePreflightFailure>()
+        .unwrap();
+    let reply = namespace_preflight_completion_reply(&writer.snapshot(), true);
+    let socket = retained.join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = async {
+        for expected in ["POST /release-worker?", "GET /builds/41?"] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut peer) = stream.into_split();
+            let mut request = String::new();
+            TokioBufReader::new(reader)
+                .read_line(&mut request)
+                .await
+                .unwrap();
+            assert!(request.starts_with(expected), "{request}");
+            assert!(
+                request.contains(&format!("local_wrapper_id={wrapper}")),
+                "{request}"
+            );
+            if expected.starts_with("POST") {
+                assert!(request.contains("exit_code=1"), "{request}");
+                assert!(writer.snapshot().exit_code.is_none());
+                // The daemon already committed cancellation130. Its duplicate
+                // release ACK confirms retirement, not the newly supplied1.
+                peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n{}").await.unwrap();
+            } else {
+                peer.write_all(format!("HTTP/1.1 200 OK\r\n\r\n{reply}").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let client = async {
+        release_worker_with_fault(
+            socket.to_str().unwrap(),
+            &worker,
+            1,
+            Some(41),
+            Some(EXIT_BUILD_ERROR),
+            None,
+            None,
+            None,
+            Some(&wrapper),
+            daemon_ipc::ReleaseFaults::default(),
+        )
+        .await
+        .unwrap();
+        confirm_source_namespace_preflight_release(&writer, failure, true, socket.to_str().unwrap())
+            .await
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client, server)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        result.unwrap(),
+        SourceNamespacePreflightCompletion::Cancelled
+    );
+    let terminal = read_retry_lease(&writer);
+    assert!(terminal.terminal_acknowledged && terminal.recovery.is_none());
+    assert_eq!(terminal.exit_code, Some(130));
+    assert_eq!(
+        terminal.state,
+        rch_common::job_identity::JobLifecycleState::Finished
+    );
+    assert!(
+        dispatch_retry_selection(&writer, true, async || {
+            panic!("confirmed cancellation must not select another worker")
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn namespace_preflight_receipts_fail_closed_without_recording_an_outcome() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    let writer = queued_selection_test_lease(retained.join("lease.json"));
+    let worker = WorkerId::new("namespace-worker");
+    writer.admit(41, &worker).unwrap();
+    let wrapper = writer.wrapper_id();
+    let error = writer.source_namespace_preflight_failed(
+        &worker,
+        Some(41),
+        Some(&wrapper),
+        SourceNamespacePreflightStage::NamespaceInitialization,
+        anyhow::anyhow!("SSH command timed out after 20s"),
+    );
+    let failure = error
+        .downcast_ref::<SourceNamespacePreflightFailure>()
+        .unwrap();
+    let before = writer.snapshot();
+    let bytes = std::fs::read(&writer.path).unwrap();
+    for invalid in [
+        "active",
+        "wrapper",
+        "worker",
+        "build",
+        "success",
+        "no-cancellation",
+        "incomplete-cancellation",
+        "cleanup",
+        "history",
+        "operation",
+        "state",
+        "conflicting-failure",
+        "http-error",
+        "malformed",
+        "oversized",
+    ] {
+        let mut reply = namespace_preflight_completion_reply(&before, true);
+        match invalid {
+            "active" => reply["status"] = "active".into(),
+            "wrapper" => reply["local_wrapper_id"] = "another-wrapper".into(),
+            "worker" => reply["record"]["worker_id"] = "another-worker".into(),
+            "build" => reply["record"]["id"] = 42.into(),
+            "success" => reply["record"]["exit_code"] = 0.into(),
+            "no-cancellation" => reply["record"]["cancellation"] = serde_json::Value::Null,
+            "incomplete-cancellation" => {
+                reply["record"]["cancellation"] = serde_json::json!({"final_state":"completed"})
+            }
+            "cleanup" => reply["record"]["cancellation"]["cleanup_ok"] = false.into(),
+            "history" => reply["record"]["cancellation"]["history_cancelled"] = false.into(),
+            "operation" => reply["record"]["cancellation"]["operation_id"] = "cancel-42".into(),
+            "state" => reply["record"]["cancellation"]["final_state"] = "failed".into(),
+            "conflicting-failure" => reply["record"]["exit_code"] = EXIT_BUILD_ERROR.into(),
+            _ => {}
+        }
+        let response = match invalid {
+            "http-error" => format!("HTTP/1.1 503 Unavailable\r\n\r\n{reply}"),
+            "malformed" => "HTTP/1.1 200 OK\r\n\r\n{".to_string(),
+            "oversized" => format!("HTTP/1.1 200 OK\r\n\r\n{}", " ".repeat(70 * 1024)),
+            _ => format!("HTTP/1.1 200 OK\r\n\r\n{reply}"),
+        };
+        let error = namespace_preflight_reply_fixture(&writer, failure, response.into_bytes())
+            .await
+            .unwrap_err();
+        assert!(
+            is_remote_execution_unconfirmed(&error),
+            "{invalid}: {error:#}"
+        );
+        assert_eq!(writer.snapshot(), before, "{invalid}");
+        assert_eq!(std::fs::read(&writer.path).unwrap(), bytes, "{invalid}");
+    }
+    let error = confirm_source_namespace_preflight_release(
+        &writer,
+        failure,
+        true,
+        retained.join("missing.sock").to_str().unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(is_remote_execution_unconfirmed(&error));
+    assert_eq!(writer.snapshot(), before);
+    assert_eq!(std::fs::read(&writer.path).unwrap(), bytes);
+}
+
+#[test]
+fn namespace_preflight_checkpoint_and_concurrent_completion_preserve_terminal_truth() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    for completion_first in [false, true] {
+        let writer = queued_selection_test_lease(retained.join(format!("{completion_first}.json")));
+        let worker = WorkerId::new("namespace-worker");
+        writer.admit(41, &worker).unwrap();
+        let wrapper = writer.wrapper_id();
+        // A completion observer starts its daemon query before the failure
+        // checkpoint, then returns on either side of that durable publication.
+        let observed = writer.snapshot();
+        let start = std::sync::Barrier::new(2);
+        let first_published = std::sync::Barrier::new(2);
+        let (error, completion) = std::thread::scope(|scope| {
+            let checkpoint = scope.spawn(|| {
+                start.wait();
+                if completion_first {
+                    first_published.wait();
+                }
+                let error = writer.source_namespace_preflight_failed(
+                    &worker,
+                    Some(41),
+                    Some(&wrapper),
+                    SourceNamespacePreflightStage::NamespaceInitialization,
+                    anyhow::anyhow!("SSH command timed out after 20s"),
+                );
+                if !completion_first {
+                    first_published.wait();
+                }
+                error
+            });
+            let completion = scope.spawn(|| {
+                start.wait();
+                if !completion_first {
+                    first_published.wait();
+                }
+                let result = writer.acknowledge_observed_completion(&observed, 130);
+                if completion_first {
+                    first_published.wait();
+                }
+                result
+            });
+            (checkpoint.join().unwrap(), completion.join().unwrap())
+        });
+        completion.unwrap();
+        let terminal = read_retry_lease(&writer);
+        assert_eq!(writer.snapshot(), terminal);
+        assert!(terminal.terminal_acknowledged && terminal.recovery.is_none());
+        assert_eq!(terminal.exit_code, Some(130));
+        if completion_first {
+            assert!(is_remote_execution_unconfirmed(&error));
+            assert!(!error.is::<SourceNamespacePreflightFailure>());
+        } else {
+            let failure = error
+                .downcast_ref::<SourceNamespacePreflightFailure>()
+                .unwrap();
+            let bytes = std::fs::read(&writer.path).unwrap();
+            assert!(
+                writer
+                    .record_source_namespace_preflight_completion(
+                        failure,
+                        SourceNamespacePreflightCompletion::Failed,
+                    )
+                    .is_err()
+            );
+            writer
+                .record_source_namespace_preflight_completion(
+                    failure,
+                    SourceNamespacePreflightCompletion::Cancelled,
+                )
+                .unwrap();
+            assert_eq!(std::fs::read(&writer.path).unwrap(), bytes);
+        }
+    }
+}
+
 #[test]
 fn test_unconfirmed_remote_execution_retains_ownership_and_never_falls_back() {
     let _guard = test_guard!();
@@ -5324,6 +9634,7 @@ fn test_unconfirmed_remote_execution_retains_ownership_and_never_falls_back() {
         .context(crate::transfer::RemoteExecutionUnconfirmed),
     ] {
         assert!(is_remote_execution_unconfirmed(&error));
+        assert!(is_remote_process_observation_failure(&error));
         assert_eq!(
             classify_remote_pipeline_failure(&error),
             RemotePipelineFailurePolicy::FailClosedNoLocalFallback
@@ -5339,6 +9650,47 @@ fn test_unconfirmed_remote_execution_retains_ownership_and_never_falls_back() {
         classify_remote_pipeline_failure(&setup),
         RemotePipelineFailurePolicy::AllowLocalFallback,
         "verified setup refusal can release ownership and run locally"
+    );
+}
+
+#[test]
+fn process_setup_refusal_changes_health_without_changing_release_or_replay_proof() {
+    let _guard = test_guard!();
+    for error in [
+        anyhow::Error::new(crate::transfer::RemoteProcessSetupUnavailable),
+        anyhow::Error::new(crate::transfer::RemoteProcessSetupUnavailable)
+            .context("verified pre-workload refusal")
+            .context("remote pipeline failed"),
+    ] {
+        assert!(is_remote_process_observation_failure(&error));
+        assert!(!is_remote_execution_unconfirmed(&error));
+        assert_eq!(
+            classify_remote_pipeline_failure(&error),
+            RemotePipelineFailurePolicy::AllowLocalFallback,
+            "a health report must not retain a proven unstarted workload"
+        );
+    }
+
+    for error in [
+        anyhow::anyhow!("RCH_WORKER_POLICY_REFUSED:scope_cleanup_prerequisites"),
+        anyhow::anyhow!("attempt_IDENTITY_UNAVAILABLE"),
+        anyhow::anyhow!(crate::transfer::RemoteProcessSetupUnavailable.to_string()),
+        anyhow::anyhow!("Command timed out after 10s"),
+    ] {
+        assert!(
+            !is_remote_process_observation_failure(&error),
+            "text alone must not authenticate a worker lifecycle failure: {error}"
+        );
+    }
+
+    let unconfirmed = anyhow::Error::new(crate::transfer::RemoteProcessSetupUnavailable)
+        .context(crate::transfer::RemoteExecutionUnconfirmed);
+    assert!(is_remote_process_observation_failure(&unconfirmed));
+    assert!(is_remote_execution_unconfirmed(&unconfirmed));
+    assert_eq!(
+        classify_remote_pipeline_failure(&unconfirmed),
+        RemotePipelineFailurePolicy::FailClosedNoLocalFallback,
+        "ownership uncertainty always overrides a setup refusal"
     );
 }
 
@@ -5551,7 +9903,10 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
             timing: Default::default(),
             result_dirs: Vec::new(),
             disk_roots: vec!["/build-volume/target".into()],
+            disk_peak_output_bytes: None,
+            disk_observation: None,
             cargo_stdout: None,
+            source_sync: None,
         });
         let faults = remote_release_faults(&result, &worker);
         assert_eq!(faults.worker_fault, exit_code != 0);
@@ -5601,7 +9956,10 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
         timing: Default::default(),
         result_dirs: Vec::new(),
         disk_roots: Vec::new(),
+        disk_peak_output_bytes: None,
+        disk_observation: None,
         cargo_stdout: None,
+        source_sync: None,
     });
     assert!(!remote_release_faults(&build, &worker).live_checkout_refused);
 
@@ -5625,6 +9983,346 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
         .live_checkout_refused
     );
     assert!(!remote_release_faults(&checked("Permission denied"), &worker).live_checkout_refused);
+}
+
+#[test]
+fn clean_overlay_disk_budget_diagnostic_survives_saturated_ui_and_unconfirmed_completion() {
+    use super::transfer_orchestration::{
+        CompileUiState, capture_disk_budget_diagnostic,
+        ensure_remote_process_setup_after_completion,
+    };
+
+    let budget = rch_common::BuildDiskBudget {
+        max_growth_bytes: 10 * rch_common::BuildDiskBudget::GIB,
+        min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
+        warm_policy: None,
+    };
+    let pipeline = TransferPipeline::new(
+        PathBuf::from("/tmp/disk-diagnostic-capture"),
+        "disk-diagnostic-capture".into(),
+        "abc123".into(),
+        TransferConfig::default(),
+    )
+    .with_disk_budget(Some(budget));
+    let setup_marker = pipeline.remote_process_setup_marker();
+    let deadline = setup_marker.strip_suffix("_IDENTITY_UNAVAILABLE").unwrap();
+    let failure = serde_json::json!({
+        "reason": "monitor_unavailable", "free_bytes": 0, "growth_bytes": 0,
+        "max_growth_bytes": budget.max_growth_bytes, "min_free_bytes": budget.min_free_bytes,
+        "started": true, "detail": "output scan deadline", "peak_output_bytes": 423_714_816,
+    });
+    let line = format!("{deadline}_DISK_BUDGET:{failure}\n");
+    let usage = serde_json::json!({
+        "max_growth_bytes": budget.max_growth_bytes, "min_free_bytes": budget.min_free_bytes,
+        "peak_output_bytes": 423_714_816, "peak_growth_bytes": 280_694_784,
+        "complete": false, "exit_code": null,
+    });
+    let usage_line = format!("{deadline}_DISK_USAGE:{usage}\n");
+
+    let mut state = CompileUiState::new(Some(CompilationProgress::new(
+        rch_common::ui::OutputContext::Machine,
+        "worker-diagnostic",
+        true,
+    )));
+    state.output = "x".repeat(256 * 1024);
+    let mut captured = String::new();
+    let mut emitted = String::new();
+    // Exercise the production cap first: ordinary output is retained for
+    // analysis but cannot grow the already full progress preview.
+    state.capture_stderr("ordinary overflow\n", &mut captured, false, |line| {
+        emitted.push_str(line);
+    });
+    assert!(state.output_truncated);
+    assert_eq!(state.output.len(), 256 * 1024);
+    assert!(emitted.is_empty());
+
+    let observed =
+        capture_disk_budget_diagnostic(&pipeline, &line, &mut state, &mut captured, |line| {
+            emitted.push_str(line)
+        })
+        .expect("the exact attempt-bound failure must reach the uncapped diagnostic sink");
+    assert!(observed.started);
+    assert_eq!(observed.reason, "monitor_unavailable");
+    assert_eq!(observed.detail, "output scan deadline");
+    assert_eq!(observed.peak_output_bytes, Some(423_714_816));
+    assert_eq!(emitted, line);
+    assert_eq!(captured, format!("ordinary overflow\n{line}"));
+    assert_eq!(state.output.len(), 256 * 1024);
+    assert!(state.output_truncated);
+
+    assert!(pipeline.parse_disk_usage_marker(&usage_line).is_none());
+    assert!(pipeline.parse_disk_usage_exit_code(&usage_line).is_none());
+    for ordinary in [&usage_line[..], "RCH_SCOPED_COMPLETION_UNCONFIRMED\n"] {
+        state.capture_stderr(ordinary, &mut captured, false, |line| {
+            emitted.push_str(line);
+        });
+    }
+    let result = rch_common::CommandResult {
+        exit_code: 255,
+        stdout: String::new(),
+        stderr: captured.clone(),
+        duration_ms: 0,
+    };
+    let error = ensure_remote_process_setup_after_completion(&pipeline, &result, None).unwrap_err();
+    assert!(is_remote_execution_unconfirmed(&error));
+    assert!(format!("{error:#}").contains("SSH execution exit 255"));
+    assert!(
+        error
+            .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
+            .is_none(),
+        "diagnostic retention must not turn unknown containment into a confirmed disk result"
+    );
+    assert_eq!(remote_failure_exit_code(&error), EXIT_BUILD_ERROR);
+    assert_eq!(
+        classify_remote_pipeline_failure(&error),
+        RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+    );
+    assert!(
+        remote_pipeline_failure_summary(&WorkerId::new("worker-diagnostic"), &error)
+            .contains("ownership retained for recovery")
+    );
+    assert!(captured.contains(&line));
+    assert_eq!(emitted, line);
+
+    let other = TransferPipeline::new(
+        PathBuf::from("/tmp/disk-diagnostic-capture"),
+        "disk-diagnostic-capture".into(),
+        "abc123".into(),
+        TransferConfig::default(),
+    )
+    .with_disk_budget(Some(budget));
+    let retained_before = captured.clone();
+    assert!(
+        capture_disk_budget_diagnostic(&other, &line, &mut state, &mut captured, |line| emitted
+            .push_str(line),)
+        .is_none(),
+        "another attempt's nonce cannot become trusted disk-failure evidence"
+    );
+    assert_eq!(captured, retained_before);
+    assert_eq!(emitted, line);
+}
+
+#[test]
+fn disk_budget_failures_preserve_owner_peak_and_never_replay_started_work() {
+    let worker = WorkerId::new("hz3");
+    for started in [false, true] {
+        for reason in ["admission", "growth", "free_floor", "monitor_unavailable"] {
+            let failure = crate::transfer::RemoteBuildDiskBudgetExceeded {
+                worker_id: worker.as_str().into(),
+                roots: vec!["/build-volume/target".into()],
+                reason: reason.into(),
+                started,
+                free_bytes: 12 * rch_common::BuildDiskBudget::GIB,
+                growth_bytes: if started {
+                    21 * rch_common::BuildDiskBudget::GIB
+                } else {
+                    0
+                },
+                max_growth_bytes: 20 * rch_common::BuildDiskBudget::GIB,
+                min_free_bytes: 13 * rch_common::BuildDiskBudget::GIB,
+                peak_output_bytes: Some(101 * rch_common::BuildDiskBudget::GIB),
+                required_growth_bytes: None,
+                detail: "guard stopped before ENOSPC".into(),
+            };
+            let error = anyhow::Error::new(failure.clone());
+            assert_eq!(
+                classify_remote_pipeline_failure(&error),
+                if started {
+                    RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+                } else {
+                    RemotePipelineFailurePolicy::AllowLocalFallback
+                }
+            );
+            assert_eq!(
+                remote_failure_exit_code(&error),
+                if started { 137 } else { 120 }
+            );
+            assert!(remote_pipeline_failure_summary(&worker, &error).contains("RCH-E330"));
+            let result = Err(error);
+            let faults = remote_release_faults(&result, &worker);
+            assert!(faults.worker_fault);
+            assert_eq!(faults.worker_disk_full, reason == "free_floor");
+            assert_eq!(
+                faults.disk_peak_output_bytes,
+                failure.peak_output_bytes.filter(|_| started)
+            );
+            assert_eq!(
+                faults.disk_peak_growth_bytes,
+                started.then_some(failure.growth_bytes),
+                "a retained 80 GiB pool must not replace this job's 21 GiB allocation"
+            );
+            assert!(faults.disk_observation.is_none());
+            assert_eq!(
+                remote_release_faults(&result, &WorkerId::new("other-worker")),
+                daemon_ipc::ReleaseFaults::default()
+            );
+            let legacy = Err(anyhow::Error::new(
+                crate::transfer::RemoteBuildDiskBudgetExceeded {
+                    peak_output_bytes: None,
+                    ..failure.clone()
+                },
+            ));
+            let legacy_faults = remote_release_faults(&legacy, &worker);
+            assert!(legacy_faults.disk_peak_output_bytes.is_none());
+            assert!(legacy_faults.disk_peak_growth_bytes.is_none());
+
+            let error =
+                anyhow::Error::new(failure).context(crate::transfer::RemoteExecutionUnconfirmed);
+            assert_eq!(remote_failure_exit_code(&error), EXIT_BUILD_ERROR);
+            assert_eq!(
+                classify_remote_pipeline_failure(&error),
+                RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+            );
+            assert!(
+                remote_pipeline_failure_summary(&worker, &error).contains("completion unconfirmed")
+            );
+            assert_eq!(
+                remote_release_faults(&Err(error), &worker),
+                daemon_ipc::ReleaseFaults::default()
+            );
+        }
+    }
+}
+
+#[test]
+fn cpu_admission_busy_is_not_worker_or_disk_failure_and_needs_confirmed_ownership() {
+    let worker = WorkerId::new("shared-cpu-worker");
+    for reason in ["capacity_busy", "monitor_unavailable"] {
+        let failure = crate::transfer::RemoteBuildCpuBudgetExceeded {
+            reason: reason.into(),
+            started: false,
+            requested_slots: 4,
+            capacity_slots: if reason == "capacity_busy" { 8 } else { 0 },
+            reserved_slots: if reason == "capacity_busy" { 6 } else { 0 },
+            detail: "worker admission refused before execution".into(),
+            worker_id: worker.as_str().into(),
+        };
+        let error = anyhow::Error::new(failure.clone());
+        assert_eq!(remote_failure_exit_code(&error), 120);
+        assert_eq!(
+            classify_remote_pipeline_failure(&error),
+            RemotePipelineFailurePolicy::AllowLocalFallback
+        );
+        assert!(remote_pipeline_failure_summary(&worker, &error).contains("did not start"));
+        let result = Err(error);
+        let faults = remote_release_faults(&result, &worker);
+        assert_eq!(faults.worker_fault, reason == "monitor_unavailable");
+        assert!(!faults.worker_disk_full);
+        assert!(faults.worker_disk_roots.is_empty());
+        assert!(faults.disk_peak_output_bytes.is_none());
+        assert!(faults.disk_peak_growth_bytes.is_none());
+        assert!(faults.disk_observation.is_none());
+        assert_eq!(
+            remote_release_faults(&result, &WorkerId::new("other-worker")),
+            daemon_ipc::ReleaseFaults::default()
+        );
+
+        let unconfirmed =
+            anyhow::Error::new(failure).context(crate::transfer::RemoteExecutionUnconfirmed);
+        assert!(requires_recovery_before_release(&unconfirmed));
+        assert_eq!(remote_failure_exit_code(&unconfirmed), EXIT_BUILD_ERROR);
+        assert_eq!(
+            classify_remote_pipeline_failure(&unconfirmed),
+            RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+        );
+        assert_eq!(
+            remote_release_faults(&Err(unconfirmed), &worker),
+            daemon_ipc::ReleaseFaults::default()
+        );
+    }
+}
+
+#[test]
+fn changed_pool_requires_one_owner_confirmed_cold_readmission_before_launch() {
+    let gib = rch_common::BuildDiskBudget::GIB;
+    let pool = rch_common::BuildDiskPool {
+        identity: [1; 32],
+        state: [2; 32],
+        retained_bytes: 80 * gib,
+    };
+    let worker = rch_common::SelectedWorker {
+        id: WorkerId::new("warm-worker"),
+        host: "worker.example".into(),
+        user: "builder".into(),
+        identity_file: "/test/key".into(),
+        remote_base: None,
+        slots_available: 8,
+        reserved_slots: Some(4),
+        speed_score: 50.0,
+        declared_os: None,
+        project_lane: 0,
+        disk_budget: Some(rch_common::BuildDiskBudget {
+            max_growth_bytes: 3 * gib,
+            min_free_bytes: 10 * gib,
+            warm_policy: Some(rch_common::BuildDiskWarmPolicy {
+                cold_growth_bytes: 105 * gib,
+                pools: [Some(pool), None, None, None, None, None, None, None],
+            }),
+        }),
+    };
+    let refusal = crate::transfer::RemoteBuildDiskBudgetExceeded {
+        worker_id: worker.id.as_str().into(),
+        roots: vec!["/worker/pool".into()],
+        reason: "cold_required".into(),
+        started: false,
+        free_bytes: 220 * gib,
+        growth_bytes: 0,
+        max_growth_bytes: 3 * gib,
+        min_free_bytes: 10 * gib,
+        peak_output_bytes: Some(81 * gib),
+        required_growth_bytes: Some(105 * gib),
+        detail: "pool changed before launch".into(),
+    };
+    let error = anyhow::Error::new(refusal.clone());
+    assert_eq!(cold_disk_retry_gib(&error, &worker, true, false), Some(105));
+    assert_eq!(cold_disk_retry_gib(&error, &worker, false, false), None);
+    assert_eq!(cold_disk_retry_gib(&error, &worker, true, true), None);
+    let result = Err(anyhow::Error::new(refusal.clone()));
+    let faults = remote_release_faults(&result, &worker.id);
+    assert!(
+        !faults.worker_fault,
+        "a changed pool is not an unhealthy worker"
+    );
+    assert!(!faults.worker_disk_full);
+    assert_eq!(faults.disk_peak_output_bytes, None);
+    assert_eq!(faults.disk_peak_growth_bytes, None);
+    for invalid in [
+        crate::transfer::RemoteBuildDiskBudgetExceeded {
+            started: true,
+            ..refusal.clone()
+        },
+        crate::transfer::RemoteBuildDiskBudgetExceeded {
+            worker_id: "other".into(),
+            ..refusal.clone()
+        },
+        crate::transfer::RemoteBuildDiskBudgetExceeded {
+            growth_bytes: 1,
+            ..refusal.clone()
+        },
+        crate::transfer::RemoteBuildDiskBudgetExceeded {
+            required_growth_bytes: Some(4 * gib),
+            ..refusal.clone()
+        },
+        crate::transfer::RemoteBuildDiskBudgetExceeded {
+            reason: "free_floor".into(),
+            ..refusal.clone()
+        },
+    ] {
+        assert_eq!(
+            cold_disk_retry_gib(&anyhow::Error::new(invalid), &worker, true, false),
+            None
+        );
+    }
+    let unconfirmed =
+        anyhow::Error::new(refusal).context(crate::transfer::RemoteExecutionUnconfirmed);
+    assert_eq!(
+        cold_disk_retry_gib(&unconfirmed, &worker, true, false),
+        None
+    );
+    assert_eq!(
+        classify_remote_pipeline_failure(&unconfirmed),
+        RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+    );
 }
 
 #[test]
@@ -5728,7 +10426,7 @@ fn test_add_cargo_isolation_uses_durable_per_worker_cargo_home() {
 
     // Test cargo build command gets isolation
     let cargo_command = "cargo build --release";
-    let isolated = add_cargo_isolation(cargo_command, &worker_id, false, false);
+    let isolated = add_cargo_isolation(cargo_command, &worker_id, true, false, false);
 
     assert!(isolated.starts_with("sh -c "));
     assert!(!isolated.starts_with("CARGO_HOME="));
@@ -5753,8 +10451,83 @@ fn test_add_cargo_isolation_uses_durable_per_worker_cargo_home() {
     assert!(!isolated.contains("rm "));
 
     // The same worker always maps to the same cache dir (that IS the reuse).
-    let again = add_cargo_isolation(cargo_command, &worker_id, false, false);
+    let again = add_cargo_isolation(cargo_command, &worker_id, true, false, false);
     assert_eq!(isolated, again);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_worker_cache_preparation_survives_cargo_isolation_and_config_guards() {
+    const CHILD: &str = "RCH_TEST_WORKER_CACHE_WRAPPERS";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hook::tests::test_worker_cache_preparation_survives_cargo_isolation_and_config_guards",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("RCH_RABS_WORKER_CACHE", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    // The clean-overlay guard below refuses a `.cargo/config*` in any ancestor
+    // of `source`. rch points TMPDIR inside the project it builds, and this
+    // repository has a `.cargo/config.toml`, so a default temp dir fails the
+    // guarded command with RCH-E413 when this test runs through rch.
+    let root = tempfile::Builder::new()
+        .prefix("rch-worker-cache-wrappers-")
+        .tempdir_in("/tmp")
+        .unwrap()
+        .keep();
+    let bin = root.join("bin");
+    let source = root.join("source");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    // Fixed routing fixtures prove bootstrap placement and single execution;
+    // they do not stand in for real RABS daemon/cache acceptance.
+    for (name, content) in [
+        (
+            "cargo",
+            "#!/bin/sh\nprintf 'cargo-body:%s:%s\\n' \"$1\" \"$2\"\nexit 37\n",
+        ),
+        (
+            "rch-wkr",
+            "#!/bin/sh\n[ \"$1\" = worker-cache ] && [ \"$2\" = --protocol ] && [ \"$3\" = v1 ] && [ \"$4\" = -- ] || exit 93\nshift 4\nprintf 'preparation-entered\\n' >&2\nexec \"$@\"\n",
+        ),
+    ] {
+        let path = bin.join(name);
+        std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let command = "cargo check --locked";
+    let clean =
+        cargo_target_dir::guard_clean_overlay_cargo_config(command, source.to_str().unwrap())
+            .unwrap();
+    let owned = source_fidelity::guard_owned_source_content_cargo_config(command, &[]).unwrap();
+    for command in [command, &clean, &owned] {
+        let isolated =
+            add_cargo_isolation(command, &WorkerId::new("routing-test"), true, false, false);
+        assert_eq!(isolated.matches("rch-rabs-worker").count(), 1);
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &isolated])
+            .current_dir(&source)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("RCH_CH_BASE", &root)
+            .env("RCH_WKR_BIN", bin.join("rch-wkr"))
+            .env_remove("RCH_RABS_WORKER_ACTIVE")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(37), "{output:?}");
+        assert_eq!(output.stdout, b"cargo-body:check:--locked\n");
+        assert_eq!(output.stderr, b"preparation-entered\n");
+    }
+    // The tree is kept only for a failing run.
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -6237,7 +11010,7 @@ fn test_add_cargo_isolation_skips_non_cargo_commands() {
 
     // Test non-cargo command is unchanged
     let non_cargo_command = "echo hello world";
-    let isolated = add_cargo_isolation(non_cargo_command, &worker_id, false, false);
+    let isolated = add_cargo_isolation(non_cargo_command, &worker_id, false, false, false);
 
     assert_eq!(isolated, non_cargo_command);
     assert!(!isolated.contains("CARGO_HOME"));
@@ -6251,7 +11024,7 @@ fn test_add_cargo_isolation_handles_complex_cargo_commands() {
     // Test complex cargo command with environment variables and arguments
     let complex_command =
         "cd /some/path && RUSTFLAGS=\"-C target-cpu=native\" cargo test --release --features=foo";
-    let isolated = add_cargo_isolation(complex_command, &worker_id, false, false);
+    let isolated = add_cargo_isolation(complex_command, &worker_id, true, false, false);
 
     assert!(isolated.starts_with("sh -c "));
     assert!(
@@ -6272,8 +11045,13 @@ fn test_add_cargo_isolation_handles_complex_cargo_commands() {
 fn test_add_cargo_isolation_survives_timeout_prefix_and_preserves_status() {
     let _guard = test_guard!();
     let worker_id = rch_common::WorkerId::new("timeout-worker");
-    let isolated =
-        add_cargo_isolation("printf cargo >/dev/null; exit 42", &worker_id, false, false);
+    let isolated = add_cargo_isolation(
+        "printf cargo >/dev/null; exit 42",
+        &worker_id,
+        true,
+        false,
+        false,
+    );
     let status = std::process::Command::new("sh") // ubs:ignore — executes the fixed isolation-wrapper regression command above.
         .arg("-c")
         .arg(format!(
@@ -6307,6 +11085,7 @@ fn test_add_cargo_isolation_repairs_dangling_registry_link() {
     let isolated = add_cargo_isolation(
         "printf cargo >/dev/null; test -d \"$CARGO_HOME/registry\" && touch \"$CARGO_HOME/registry/ok\"",
         &worker_id,
+        true,
         false,
         false,
     );
@@ -6417,6 +11196,30 @@ fn test_resolve_forwarded_cargo_target_dir_ignores_non_cargo() {
     );
 
     assert!(resolved.is_none());
+}
+
+#[test]
+fn test_direct_rustc_does_not_forward_cargo_target_dir() {
+    let _guard = test_guard!();
+    let reporter = HookReporter::new(OutputVisibility::Verbose);
+    for command in [
+        "rustc main.rs",
+        "env CARGO_TARGET_DIR=/tmp/foreign-target rustc main.rs",
+        "CARGO_TARGET_DIR=/tmp/foreign-target rustc main.rs --out-dir products",
+    ] {
+        let tokens = shell_words::split(command).unwrap();
+        assert!(
+            resolve_forwarded_cargo_target_dir_with_lookup(
+                Some(CompilationKind::Rustc),
+                Path::new("/data/projects/remote_compilation_helper"),
+                &reporter,
+                |_| panic!("direct rustc must not consult the ambient Cargo target"),
+                Some(&tokens),
+            )
+            .is_none(),
+            "{command}"
+        );
+    }
 }
 
 #[test]
@@ -7211,6 +12014,7 @@ fn make_test_worker_config(id: &str) -> WorkerConfig {
         host: "worker.host".to_string(),
         user: "ubuntu".to_string(),
         identity_file: "~/.ssh/id_ed25519".to_string(),
+        remote_base: None,
         total_slots: 8,
         priority: 100,
         tags: Vec::new(),
@@ -7384,6 +12188,181 @@ fn test_should_force_local_fallback_for_unsafe_runtime_fail_open() {
     assert!(!should_force_local_fallback_for_runtime_fail_open(
         DEPENDENCY_PREFLIGHT_CODE_TIMEOUT
     ));
+}
+
+#[test]
+fn test_root_workspace_inheritance_reaches_preflight_and_preserves_local_fallback() {
+    const CHILD_ENV: &str = "RCH_ROOT_WORKSPACE_PREFLIGHT_TEST";
+    let _guard = test_guard!();
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let name = concat!(
+            module_path!(),
+            "::test_root_workspace_inheritance_reaches_preflight_and_preserves_local_fallback"
+        );
+        let name = name.split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .expect("run isolated offline preflight regression");
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (fixture, policy) = topology_tempdir();
+    let app = fixture.path().join("app");
+    let optional = fixture.path().join("optional");
+    for root in [&app, &optional] {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+    }
+    std::fs::write(
+        optional.join("Cargo.toml"),
+        "[package]\nname = \"optional_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let manifest = |dependency_path: &str| {
+        format!(
+            r#"[package]
+name = "root_workspace_preflight"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde.workspace = true
+tokio.workspace = true
+optional_dep = {{ workspace = true, optional = true }}
+
+[workspace]
+members = ["."]
+resolver = "2"
+
+[workspace.dependencies]
+serde = {{ version = "1", features = ["derive"] }}
+tokio = {{ version = "1", features = ["full"] }}
+optional_dep = {{ path = "{dependency_path}" }}
+"#
+        )
+    };
+    std::fs::write(app.join("Cargo.toml"), manifest("../optional")).unwrap();
+    let reporter = HookReporter::new(OutputVisibility::None);
+    let runtime =
+        build_dependency_runtime_plan(&app, Some(CompilationKind::CargoBuild), &reporter, &policy);
+    assert!(runtime.fail_open_decision.is_none(), "{runtime:#?}");
+    assert_eq!(
+        runtime
+            .sync_roots
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([app.clone(), optional.clone()])
+    );
+    let transfers = build_sync_closure_plan(&runtime.sync_roots, &app, "fixture", &policy);
+    assert_eq!(transfers.len(), 2);
+    let worker = make_test_worker_config("root-workspace-preflight");
+
+    // Execute the production preflight shell program on physically staged
+    // fixture files. This exercises planning, remote-path mapping and evidence
+    // parsing without claiming that a test transport is a live worker build.
+    for missing in [false, true] {
+        let stage = fixture
+            .path()
+            .join(if missing { "missing" } else { "complete" });
+        let outcomes: Vec<_> = transfers
+            .iter()
+            .map(|entry| {
+                let remote_root =
+                    stage.join(entry.local_root.strip_prefix(fixture.path()).unwrap());
+                std::fs::create_dir_all(remote_root.join("src")).unwrap();
+                std::fs::copy(
+                    entry.local_root.join("Cargo.toml"),
+                    remote_root.join("Cargo.toml"),
+                )
+                .unwrap();
+                if !missing || entry.local_root != optional {
+                    std::fs::copy(
+                        entry.local_root.join("src/lib.rs"),
+                        remote_root.join("src/lib.rs"),
+                    )
+                    .unwrap();
+                }
+                let mut entry = entry.clone();
+                entry.remote_root = remote_root.to_string_lossy().into_owned();
+                (entry, SyncRootOutcome::Synced)
+            })
+            .collect();
+        let checks = synced_dependency_preflight_checks(&outcomes);
+        let probe = build_remote_dependency_preflight_command(&checks).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &probe])
+            .output()
+            .expect("execute generated dependency probe");
+        assert_eq!(output.status.code(), Some(if missing { 43 } else { 0 }));
+        let (present, absent) =
+            parse_dependency_preflight_probe_output(&String::from_utf8(output.stdout).unwrap());
+        let report = build_dependency_preflight_report(&worker, &outcomes, &present, &absent, None);
+        assert_eq!(report.verified, !missing, "{report:#?}");
+        if missing {
+            assert_eq!(report.reason_code, Some(DEPENDENCY_PREFLIGHT_CODE_MISSING));
+            assert_eq!(absent.len(), 1);
+            assert!(
+                absent.contains(
+                    &stage
+                        .join("optional/src/lib.rs")
+                        .to_string_lossy()
+                        .into_owned()
+                )
+            );
+            let error = anyhow::Error::new(DependencyPreflightFailure::from_report(report));
+            assert_eq!(
+                classify_remote_pipeline_failure(&error),
+                RemotePipelineFailurePolicy::AllowLocalFallback
+            );
+        } else {
+            assert!(absent.is_empty());
+            assert!(
+                report
+                    .evidence
+                    .iter()
+                    .all(|item| item.status == DependencyPreflightStatus::Present)
+            );
+        }
+    }
+
+    // The root-workspace fix must not let an incomplete inactive local path
+    // slip into the primary-root-only fallback or any remote Cargo execution.
+    std::fs::write(app.join("Cargo.toml"), manifest("../missing-dependency")).unwrap();
+    let incomplete =
+        build_dependency_runtime_plan(&app, Some(CompilationKind::CargoBuild), &reporter, &policy);
+    let decision = incomplete
+        .fail_open_decision
+        .expect("missing path must refuse");
+    assert_eq!(
+        decision.reason_code,
+        DEPENDENCY_PREFLIGHT_CODE_MATERIALIZATION
+    );
+    assert!(
+        decision.detail.contains("missing-dependency"),
+        "{decision:#?}"
+    );
+    assert!(should_force_local_fallback_for_runtime_fail_open(
+        decision.reason_code
+    ));
+    let report = build_dependency_runtime_fail_open_report(&worker, &app, &decision);
+    assert!(!report.verified);
+    let error = anyhow::Error::new(DependencyPreflightFailure::from_report(report));
+    assert_eq!(
+        classify_remote_pipeline_failure(&error),
+        RemotePipelineFailurePolicy::AllowLocalFallback
+    );
+    assert!(!app.join("Cargo.lock").exists());
 }
 
 #[test]
@@ -8046,6 +13025,17 @@ fn stale_source_exact_cargo_closure_sync_requires_content_checks() {
             checksum_transfer, expected_checksum,
             "exact Cargo closure and receipt syncs must compare source bytes"
         );
+        // bd-4ct7g: their uploads let the worker stamp rewritten files, so an
+        // edit is newer than any artifact built from the bytes it replaced.
+        let upload = configured.local_source_sync_for_test(
+            &rch_common::WorkerConfig::default(),
+            Path::new("/tmp/exact-closure-mirror"),
+        );
+        assert_eq!(
+            upload.as_std().get_args().any(|arg| arg == "--no-times"),
+            expected_checksum,
+            "{upload:?}"
+        );
     }
 }
 
@@ -8269,6 +13259,755 @@ edition = "2024"
 }
 
 #[test]
+fn test_explicit_workspace_owner_metadata_survives_member_collapse() {
+    let _guard = test_guard!();
+    let (fixture, policy) = topology_tempdir();
+    let repository = fixture.path().join("repo");
+    let member = repository.join("member");
+    let workspace = fixture.path().join("ws");
+    let dependency = fixture.path().join("dep");
+    for root in [&member, &dependency] {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+    }
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = ['../repo/member']\nresolver = '2'\n[workspace.package]\nedition = '2021'\n[workspace.dependencies]\ndep = { path = '../dep' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname = 'dep'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+
+    let reporter = HookReporter::new(OutputVisibility::None);
+    // The explicit path variant needs workspace metadata only for inherited
+    // package fields, so discovery cannot depend on workspace dependency specs.
+    for dependencies in ["dep.workspace = true", "dep = { path = '../../dep' }"] {
+        std::fs::write(
+            member.join("Cargo.toml"),
+            format!(
+                "[package]\nname = 'member'\nversion = '0.1.0'\nedition.workspace = true\nworkspace = '../../ws'\n[dependencies]\n{dependencies}\n"
+            ),
+        )
+        .unwrap();
+        let runtime = build_dependency_runtime_plan(
+            &member,
+            Some(CompilationKind::CargoBuild),
+            &reporter,
+            &policy,
+        );
+        assert!(
+            runtime.fail_open_decision.is_none(),
+            "{dependencies}: {runtime:#?}"
+        );
+        assert_eq!(
+            runtime
+                .sync_roots
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([member.clone(), dependency.clone()])
+        );
+        for primary in [&member, &repository] {
+            let plan = build_sync_closure_plan(&runtime.sync_roots, primary, "fixture", &policy);
+            assert_eq!(
+                plan.iter()
+                    .map(|entry| (entry.local_root.clone(), entry.mode))
+                    .collect::<std::collections::BTreeSet<_>>(),
+                std::collections::BTreeSet::from([
+                    (primary.clone(), SyncClosureMode::Full),
+                    (dependency.clone(), SyncClosureMode::Full),
+                    (workspace.clone(), SyncClosureMode::WorkspaceMetadata),
+                ]),
+                "the explicit owner must survive even when its member is covered by the primary tree"
+            );
+            assert!(plan.iter().any(|entry| entry.local_root == *primary
+                && entry.is_primary
+                && entry.mode == SyncClosureMode::Full));
+        }
+    }
+    assert!(!workspace.join("Cargo.lock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_explicit_workspace_owner_survives_staged_cargo_execution() {
+    use super::dependency_closure::build_owned_sync_closure_layout;
+    use rch_common::cargo_path_deps::{SelectedCargoEntry, validate_selected_cargo_tree_at};
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    let _guard = test_guard!();
+    let (fixture, _) = topology_tempdir();
+    let projects = fixture.path().join("source/projects");
+    let member = projects.join("repo/member");
+    let workspace = projects.join("ws");
+    let helper = projects.join("helper");
+    let cargo_home = fixture.path().join("cargo-home");
+    let target = fixture.path().join("target");
+    for directory in [
+        member.join("src"),
+        helper.join("src"),
+        workspace.clone(),
+        cargo_home.clone(),
+    ] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let policy = PathTopologyPolicy::new(projects.clone(), projects);
+    let files = [
+        (
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers=['../repo/member']\nresolver='2'\n[workspace.package]\nversion='0.1.0'\nedition='2021'\n[workspace.dependencies]\nhelper={package='oracle_helper',path='../helper'}\n",
+        ),
+        (
+            member.join("Cargo.toml"),
+            "[package]\nname='workspace_oracle'\nversion.workspace=true\nedition.workspace=true\nworkspace='../../ws'\n[dependencies]\nhelper.workspace=true\n",
+        ),
+        (
+            member.join("src/main.rs"),
+            "fn main() { println!(\"{}\", helper::answer()); }\n",
+        ),
+        (
+            helper.join("Cargo.toml"),
+            "[package]\nname='oracle_helper'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        (helper.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n"),
+    ];
+    for (path, contents) in &files {
+        fs::write(path, contents).unwrap();
+    }
+    // Keep nested Cargo invocations local and independent of developer cache,
+    // target-directory, or compiler-wrapper settings.
+    let cargo = |directory: &Path| {
+        let mut command = std::process::Command::new("cargo");
+        command
+            .current_dir(directory)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", target.join("build"))
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .env_remove("CARGO_BUILD_TARGET")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER");
+        command
+    };
+    let lock = cargo(&member)
+        .args(["generate-lockfile", "--offline", "--manifest-path"])
+        .arg(member.join("Cargo.toml"))
+        .output()
+        .unwrap();
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+    let lock_path = workspace.join("Cargo.lock");
+    let lock_bytes = fs::read(&lock_path).unwrap();
+    let lock_modified = fs::metadata(&lock_path).unwrap().modified().unwrap();
+
+    let reporter = HookReporter::new(OutputVisibility::None);
+    let runtime = build_dependency_runtime_plan(
+        &member,
+        Some(CompilationKind::CargoBuild),
+        &reporter,
+        &policy,
+    );
+    assert!(runtime.fail_open_decision.is_none(), "{runtime:#?}");
+    let sync = build_sync_closure_plan(&runtime.sync_roots, &member, "fixture", &policy);
+    let layout = build_owned_sync_closure_layout(
+        &sync,
+        &policy,
+        fixture.path().join("worker/staging").to_str().unwrap(),
+        ".rch-target-local-fixture-pool-0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    assert_eq!(layout.plan.len(), 3);
+    let primary = layout.plan.iter().find(|entry| entry.is_primary).unwrap();
+    let owner = layout
+        .plan
+        .iter()
+        .find(|entry| entry.local_root == workspace)
+        .unwrap();
+    assert_eq!(owner.mode, SyncClosureMode::WorkspaceMetadata);
+
+    // Physically stage the planned source/metadata and validate its inventory.
+    // This tests relocation and Cargo execution without requiring SSH or rsync.
+    let mut inventory = BTreeMap::new();
+    for source in files.iter().map(|(path, _)| path).chain([&lock_path]) {
+        let entry = layout
+            .plan
+            .iter()
+            .find(|entry| source.starts_with(&entry.local_root))
+            .unwrap();
+        let destination =
+            Path::new(&entry.remote_root).join(source.strip_prefix(&entry.local_root).unwrap());
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::copy(source, &destination).unwrap();
+        assert_eq!(fs::read(source).unwrap(), fs::read(&destination).unwrap());
+        inventory.insert(
+            destination
+                .strip_prefix(&layout.source_root)
+                .unwrap()
+                .to_path_buf(),
+            SelectedCargoEntry::File(
+                (source.file_name().unwrap() == "Cargo.toml")
+                    .then(|| fs::read_to_string(source).unwrap()),
+            ),
+        );
+    }
+    let selected_manifest = Path::new(&primary.remote_root)
+        .join("Cargo.toml")
+        .strip_prefix(&layout.source_root)
+        .unwrap()
+        .to_path_buf();
+    validate_selected_cargo_tree_at(&inventory, &selected_manifest).unwrap();
+    let staged_lock = Path::new(&owner.remote_root).join("Cargo.lock");
+    let staged_lock_modified = fs::metadata(&staged_lock).unwrap().modified().unwrap();
+    let outcomes = layout
+        .plan
+        .iter()
+        .cloned()
+        .map(|entry| (entry, SyncRootOutcome::Synced))
+        .collect::<Vec<_>>();
+    let checks = synced_dependency_preflight_checks(&outcomes);
+    let probe = build_remote_dependency_preflight_command(&checks).unwrap();
+    let probe_output = std::process::Command::new("sh")
+        .args(["-c", &probe])
+        .output()
+        .unwrap();
+    assert_eq!(probe_output.status.code(), Some(0));
+    let (present, missing) =
+        parse_dependency_preflight_probe_output(&String::from_utf8(probe_output.stdout).unwrap());
+    let report = build_dependency_preflight_report(
+        &make_test_worker_config("local-cargo-fixture"),
+        &outcomes,
+        &present,
+        &missing,
+        None,
+    );
+    assert!(report.verified, "{report:#?}");
+
+    let build = cargo(Path::new(&primary.remote_root))
+        .args(["build", "--locked", "--offline", "--manifest-path"])
+        .arg(Path::new(&primary.remote_root).join("Cargo.toml"))
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let executable = std::process::Command::new(target.join("debug/workspace_oracle"))
+        .output()
+        .unwrap();
+    assert!(executable.status.success());
+    assert_eq!(executable.stdout, b"42\n");
+    assert_eq!(fs::read(&lock_path).unwrap(), lock_bytes);
+    assert_eq!(
+        fs::metadata(&lock_path).unwrap().modified().unwrap(),
+        lock_modified
+    );
+    assert_eq!(fs::read(&staged_lock).unwrap(), lock_bytes);
+    assert_eq!(
+        fs::metadata(staged_lock).unwrap().modified().unwrap(),
+        staged_lock_modified
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_foreign_workspace_metadata_survives_rsync_and_cargo_execution() {
+    use super::dependency_closure::{
+        build_owned_sync_closure_layout, workspace_metadata_sync_patterns,
+    };
+    use rch_common::cargo_path_deps::{SelectedCargoEntry, validate_selected_cargo_tree_at};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::process::Command;
+
+    fn collect_inventory(
+        directory: &Path,
+        source_root: &Path,
+        inventory: &mut BTreeMap<PathBuf, SelectedCargoEntry>,
+    ) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_inventory(&path, source_root, inventory);
+            } else {
+                inventory.insert(
+                    path.strip_prefix(source_root).unwrap().to_path_buf(),
+                    SelectedCargoEntry::File(
+                        (path.file_name().unwrap() == "Cargo.toml")
+                            .then(|| fs::read_to_string(&path).unwrap()),
+                    ),
+                );
+            }
+        }
+    }
+
+    let _guard = test_guard!();
+    match Command::new("rsync").arg("--version").output() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping local rsync/Cargo regression: rsync is unavailable");
+            return;
+        }
+        result => assert!(result.unwrap().status.success(), "rsync must be executable"),
+    }
+    let (fixture, _) = topology_tempdir();
+    let projects = fixture.path().join("source/projects");
+    let app = projects.join("app");
+    let workspace = projects.join("foreign");
+    let member = workspace.join("crates/needed");
+    let helper = workspace.join("crates/helper");
+    let unrelated = workspace.join("crates/unrelated");
+    let owner_only = projects.join("owner-only");
+    let cargo_home = fixture.path().join("cargo-home");
+    let original_target = fixture.path().join("original-target");
+    let target = fixture.path().join("target");
+    for directory in [
+        app.join("src"),
+        member.join("src"),
+        helper.join("src"),
+        unrelated.join("src"),
+        owner_only.join("src"),
+        cargo_home.clone(),
+    ] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let files = [
+        (
+            app.join("Cargo.toml"),
+            "[package]\nname='foreign_owner_oracle'\nversion='0.1.0'\nedition='2021'\n[workspace]\n[dependencies]\nneeded={path='../foreign/crates/needed'}\n",
+        ),
+        (
+            app.join("src/main.rs"),
+            "fn main() { println!(\"{}\", needed::answer()); }\n",
+        ),
+        (
+            workspace.join("Cargo.toml"),
+            "[package]\nname='owner_root'\nversion='0.1.0'\nedition='2021'\nbuild='owner-build.rs'\n[lib]\npath='owner-lib.rs'\n[dependencies]\nowner-only={path='../owner-only'}\n[workspace]\nresolver='2'\nmembers=['crates/needed','crates/unrelated']\ndefault-members=['crates/unrelated']\n[workspace.package]\nversion='0.1.0'\nedition='2021'\n[workspace.dependencies]\nhelper={path='crates/helper'}\nunused={package='unrelated',path='crates/unrelated'}\n",
+        ),
+        (workspace.join("owner-build.rs"), "fn main() {}\n"),
+        (workspace.join("owner-lib.rs"), "pub fn owner() {}\n"),
+        (
+            member.join("Cargo.toml"),
+            "[package]\nname='needed'\nversion.workspace=true\nedition.workspace=true\n[dependencies]\nhelper={workspace=true,path='ignored-member-path'}\n",
+        ),
+        (
+            member.join("src/lib.rs"),
+            "pub fn answer() -> u32 { helper::answer() }\n",
+        ),
+        (
+            helper.join("Cargo.toml"),
+            "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        (helper.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n"),
+        (
+            unrelated.join("Cargo.toml"),
+            "[package]\nname='unrelated'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        (unrelated.join("src/lib.rs"), "pub fn unrelated() {}\n"),
+        (
+            owner_only.join("Cargo.toml"),
+            "[package]\nname='owner-only'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        (owner_only.join("src/lib.rs"), "pub fn owner_only() {}\n"),
+    ];
+    for (path, contents) in &files {
+        fs::write(path, contents).unwrap();
+    }
+    let cargo = |directory: &Path, build_target: &Path| {
+        let mut command = Command::new("cargo");
+        command
+            .current_dir(directory)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_TARGET_DIR", build_target)
+            .env("CARGO_BUILD_BUILD_DIR", build_target.join("build"))
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .env_remove("CARGO_BUILD_TARGET")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER");
+        command
+    };
+    for args in [
+        vec!["generate-lockfile", "--offline"],
+        vec!["build", "--locked", "--offline"],
+    ] {
+        let output = cargo(&app, &original_target).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let lock_path = app.join("Cargo.lock");
+    let lock_bytes = fs::read(&lock_path).unwrap();
+    let lock_modified = fs::metadata(&lock_path).unwrap().modified().unwrap();
+    let policy = PathTopologyPolicy::new(projects.clone(), projects);
+    let reporter = HookReporter::new(OutputVisibility::None);
+    let runtime =
+        build_dependency_runtime_plan(&app, Some(CompilationKind::CargoBuild), &reporter, &policy);
+    assert!(runtime.fail_open_decision.is_none(), "{runtime:#?}");
+    assert!(!runtime.sync_roots.contains(&unrelated));
+    assert!(!runtime.sync_roots.contains(&owner_only));
+    let sync = build_sync_closure_plan(&runtime.sync_roots, &app, "foreign-owner", &policy);
+    let layout = build_owned_sync_closure_layout(
+        &sync,
+        &policy,
+        fixture.path().join("worker/staging").to_str().unwrap(),
+        ".rch-target-foreign-owner-pool-0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    assert_eq!(layout.plan.len(), 4);
+    let primary = layout.plan.iter().find(|entry| entry.is_primary).unwrap();
+    let owner = layout
+        .plan
+        .iter()
+        .find(|entry| entry.local_root == workspace)
+        .unwrap();
+    assert_eq!(owner.mode, SyncClosureMode::WorkspaceMetadata);
+    for entry in &layout.plan {
+        fs::create_dir_all(&entry.remote_root).unwrap();
+        let mut rsync = Command::new("rsync");
+        rsync.arg("-a");
+        if entry.mode == SyncClosureMode::WorkspaceMetadata {
+            // Exercise real rsync selection with the production include list.
+            // No fixture path matches a priority or runtime exclusion; full
+            // roots contain only these source files and Cargo's lockfile.
+            rsync.arg("--prune-empty-dirs");
+            for pattern in workspace_metadata_sync_patterns() {
+                rsync.arg("--include").arg(pattern);
+            }
+            rsync.args(["--exclude", "*"]);
+        }
+        let output = rsync
+            .arg(format!("{}/", entry.local_root.display()))
+            .arg(format!("{}/", entry.remote_root))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(
+        !Path::new(&owner.remote_root)
+            .join("crates/unrelated")
+            .exists()
+    );
+    assert!(
+        !Path::new(&owner.remote_root)
+            .join("owner-build.rs")
+            .exists()
+    );
+    let mut inventory = BTreeMap::new();
+    collect_inventory(
+        Path::new(&layout.source_root),
+        Path::new(&layout.source_root),
+        &mut inventory,
+    );
+    let selected_manifest = Path::new(&primary.remote_root)
+        .join("Cargo.toml")
+        .strip_prefix(&layout.source_root)
+        .unwrap()
+        .to_path_buf();
+    let owner_manifest = Path::new(&owner.remote_root)
+        .join("Cargo.toml")
+        .strip_prefix(&layout.source_root)
+        .unwrap()
+        .to_path_buf();
+    validate_selected_cargo_tree_at(&inventory, &selected_manifest).unwrap();
+    assert!(
+        validate_selected_cargo_tree_at(&inventory, &owner_manifest).is_err(),
+        "selecting the owner workspace must require its complete member/source closure"
+    );
+    let mut owner_as_dependency = inventory.clone();
+    owner_as_dependency.insert(selected_manifest.clone(), SelectedCargoEntry::File(Some(
+        "[package]\nname='foreign_owner_oracle'\nversion='0.1.0'\n[workspace]\n[dependencies]\nowner_root={path='../foreign'}\n".into(),
+    )));
+    let error =
+        validate_selected_cargo_tree_at(&owner_as_dependency, &selected_manifest).unwrap_err();
+    assert!(error.detail().contains("owner-build.rs"));
+    assert!(error.detail().contains("owner-only"));
+    assert!(
+        !error.detail().contains("crates/unrelated"),
+        "reaching the owner package must not activate unrelated workspace members: {error}"
+    );
+    owner_as_dependency.insert(selected_manifest.clone(), SelectedCargoEntry::File(Some(
+        "[package]\nname='foreign_owner_oracle'\nversion='0.1.0'\n[workspace]\nmembers=['../foreign/crates/needed']\n[dependencies]\nowner_root={path='../foreign'}\n".into(),
+    )));
+    let error =
+        validate_selected_cargo_tree_at(&owner_as_dependency, &selected_manifest).unwrap_err();
+    assert!(
+        error.detail().contains("crates/unrelated"),
+        "a later workspace-role visit must upgrade a previously visited dependency: {error}"
+    );
+    let helper_manifest = inventory
+        .keys()
+        .find(|path| path.ends_with("foreign/crates/helper/Cargo.toml"))
+        .unwrap();
+    let member_manifest = inventory
+        .keys()
+        .find(|path| path.ends_with("foreign/crates/needed/Cargo.toml"))
+        .unwrap();
+    for (section, spec) in [
+        (
+            "dependencies",
+            "{workspace=true,optional=true,path='ignored-member-path'}",
+        ),
+        ("dev-dependencies", "{workspace=true}"),
+        ("build-dependencies", "{workspace=true}"),
+        (
+            "target.'cfg(target_os = \"none\")'.dependencies",
+            "{workspace=true}",
+        ),
+    ] {
+        let mut missing_helper = inventory.clone();
+        missing_helper.remove(helper_manifest);
+        missing_helper.insert(member_manifest.clone(), SelectedCargoEntry::File(Some(format!(
+            "[package]\nname='needed'\nversion.workspace=true\nedition.workspace=true\n[{section}]\nhelper={spec}\n",
+        ))));
+        let error =
+            validate_selected_cargo_tree_at(&missing_helper, &selected_manifest).unwrap_err();
+        assert!(
+            error
+                .detail()
+                .contains("workspace.dependencies.helper.path"),
+            "{error}"
+        );
+    }
+    for (replacement, expected) in [
+        (
+            "path='../../../../outside'",
+            "workspace.dependencies.helper.path",
+        ),
+        ("path=42", "workspace dependency 'helper'"),
+    ] {
+        let mut unsafe_helper = inventory.clone();
+        let Some(SelectedCargoEntry::File(Some(owner_text))) =
+            unsafe_helper.get_mut(&owner_manifest)
+        else {
+            panic!("selected owner manifest text must be available");
+        };
+        *owner_text = owner_text.replace("path='crates/helper'", replacement);
+        let error =
+            validate_selected_cargo_tree_at(&unsafe_helper, &selected_manifest).unwrap_err();
+        assert!(error.detail().contains(expected), "{error}");
+    }
+    let staged_lock = Path::new(&primary.remote_root).join("Cargo.lock");
+    let staged_lock_modified = fs::metadata(&staged_lock).unwrap().modified().unwrap();
+    let outcomes = layout
+        .plan
+        .iter()
+        .cloned()
+        .map(|entry| (entry, SyncRootOutcome::Synced))
+        .collect::<Vec<_>>();
+    let checks = synced_dependency_preflight_checks(&outcomes);
+    let probe = build_remote_dependency_preflight_command(&checks).unwrap();
+    let output = Command::new("sh").args(["-c", &probe]).output().unwrap();
+    assert!(output.status.success());
+    let (present, missing) =
+        parse_dependency_preflight_probe_output(&String::from_utf8(output.stdout).unwrap());
+    let report = build_dependency_preflight_report(
+        &make_test_worker_config("local-rsync-cargo-fixture"),
+        &outcomes,
+        &present,
+        &missing,
+        None,
+    );
+    assert!(report.verified, "{report:#?}");
+    let output = cargo(Path::new(&primary.remote_root), &target)
+        .args(["build", "--locked", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let executable = Command::new(target.join("debug/foreign_owner_oracle"))
+        .output()
+        .unwrap();
+    assert!(executable.status.success());
+    assert_eq!(executable.stdout, b"42\n");
+    assert_eq!(fs::read(&lock_path).unwrap(), lock_bytes);
+    assert_eq!(
+        fs::metadata(&lock_path).unwrap().modified().unwrap(),
+        lock_modified
+    );
+    assert_eq!(fs::read(&staged_lock).unwrap(), lock_bytes);
+    assert_eq!(
+        fs::metadata(&staged_lock).unwrap().modified().unwrap(),
+        staged_lock_modified
+    );
+    for entry in &layout.plan {
+        assert_eq!(
+            fs::read(entry.local_root.join("Cargo.toml")).unwrap(),
+            fs::read(Path::new(&entry.remote_root).join("Cargo.toml")).unwrap()
+        );
+    }
+}
+
+#[test]
+fn test_dependency_runtime_plan_refuses_invalid_transitive_workspace_owners() {
+    let _guard = test_guard!();
+    let (fixture, policy) = topology_tempdir();
+    let app = fixture.path().join("app");
+    let bridge = fixture.path().join("bridge");
+    let dependency = fixture.path().join("dep");
+    let ordinary_package = fixture.path().join("not-a-workspace");
+    for root in [&app, &bridge, &dependency, &ordinary_package] {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+    }
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\nbridge = { path = '../bridge' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bridge.join("Cargo.toml"),
+        "[package]\nname = 'bridge'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\ndep = { path = '../dep' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ordinary_package.join("Cargo.toml"),
+        "[package]\nname = 'ordinary'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+    let reporter = HookReporter::new(OutputVisibility::None);
+
+    // This transitive package has no inherited dependencies. Its invalid owner
+    // must still refuse remote execution before sync planning can omit metadata.
+    for (owner, expected_code) in [
+        (
+            ordinary_package.as_path(),
+            DEPENDENCY_PREFLIGHT_CODE_MATERIALIZATION,
+        ),
+        (outside.path(), DEPENDENCY_PREFLIGHT_CODE_POLICY),
+    ] {
+        std::fs::write(
+            dependency.join("Cargo.toml"),
+            format!(
+                "[package]\nname = 'dep'\nversion = '0.1.0'\nedition = '2021'\nworkspace = {:?}\n",
+                owner.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let runtime = build_dependency_runtime_plan(
+            &app,
+            Some(CompilationKind::CargoBuild),
+            &reporter,
+            &policy,
+        );
+        let decision = runtime
+            .fail_open_decision
+            .expect("an invalid transitive owner must refuse remote execution");
+        assert_eq!(decision.reason_code, expected_code, "{decision:#?}");
+        assert!(should_force_local_fallback_for_runtime_fail_open(
+            decision.reason_code
+        ));
+    }
+}
+
+#[test]
+fn test_dependency_runtime_plan_refuses_conflicting_automatic_workspace_owners() {
+    let _guard = test_guard!();
+    let (fixture, policy) = topology_tempdir();
+    let app = fixture.path().join("app");
+    let nested = app.join("nested");
+    let foreign = fixture.path().join("foreign");
+    for root in [&app, &nested, &foreign] {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+    }
+    std::fs::write(
+        foreign.join("Cargo.toml"),
+        "[workspace]\nmembers=['../app/nested']\nresolver='2'\n",
+    )
+    .unwrap();
+    let reporter = HookReporter::new(OutputVisibility::None);
+    let mut incorrectly_admitted = Vec::new();
+    for (section, dependency) in [
+        ("dependencies", "{path='nested',optional=true}"),
+        ("dev-dependencies", "{path='nested'}"),
+        (
+            "target.'cfg(target_os = \"none\")'.dependencies",
+            "{path='nested'}",
+        ),
+    ] {
+        for (owner, declaration) in [
+            ("nested root", "[workspace]\n"),
+            ("foreign pointer", "workspace='../../foreign'\n"),
+        ] {
+            std::fs::write(
+                app.join("Cargo.toml"),
+                format!(
+                    "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nresolver='2'\n[{section}]\nnested={dependency}\n",
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                nested.join("Cargo.toml"),
+                format!(
+                    "[package]\nname='nested'\nversion='0.1.0'\nedition='2021'\n{declaration}",
+                ),
+            )
+            .unwrap();
+            let runtime = build_dependency_runtime_plan(
+                &app,
+                Some(CompilationKind::CargoBuild),
+                &reporter,
+                &policy,
+            );
+            let decision = runtime.fail_open_decision.as_ref();
+            if decision.map(|decision| decision.reason_code)
+                != Some(DEPENDENCY_PREFLIGHT_CODE_MATERIALIZATION)
+            {
+                incorrectly_admitted.push(format!("{section}/{owner}: {decision:?}"));
+            } else {
+                assert!(should_force_local_fallback_for_runtime_fail_open(
+                    decision.unwrap().reason_code
+                ));
+            }
+        }
+    }
+    // Exclusion deliberately keeps a nested dependency in its own workspace.
+    // It must not be rejected merely because the dependency is below the root.
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nexclude=['nested']\nresolver='2'\n[dependencies]\nnested={path='nested',optional=true}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        nested.join("Cargo.toml"),
+        "[package]\nname='nested'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    let excluded =
+        build_dependency_runtime_plan(&app, Some(CompilationKind::CargoBuild), &reporter, &policy);
+    assert!(excluded.fail_open_decision.is_none(), "{excluded:#?}");
+    assert!(excluded.sync_roots.contains(&nested));
+    assert!(
+        incorrectly_admitted.is_empty(),
+        "conflicting automatic workspace ownership must force E415 local fallback:\n{}",
+        incorrectly_admitted.join("\n")
+    );
+    assert!(!app.join("Cargo.lock").exists());
+}
+
+#[test]
 fn test_build_sync_closure_plan_collapses_intra_workspace_members() {
     let _guard = test_guard!();
     // rch#33: building AT a workspace root, its members arrive as separate sync
@@ -8421,6 +14160,78 @@ fn preflight_snapshot_contract_rejects_missing_or_mismatched_progress() {
 
 #[tokio::test]
 #[serial(mock_global)]
+async fn native_budget_refusal_precedes_transfer_and_does_not_blame_the_worker() {
+    let _lock = test_lock().lock().await;
+    let _guard = test_guard!();
+    let (_temp_dir, policy) = topology_tempdir();
+    let mut worker = SelectedWorker {
+        id: WorkerId::new("native-budget-worker"),
+        host: "not-contacted.invalid".to_string(),
+        user: "unused".to_string(),
+        identity_file: "unused".to_string(),
+        remote_base: None,
+        slots_available: 64,
+        reserved_slots: None,
+        speed_score: 90.0,
+        declared_os: None,
+        project_lane: 0,
+        disk_budget: None,
+    };
+    let reporter = HookReporter::new(OutputVisibility::None);
+    for (command, grant) in [
+        ("ninja -j32", None),
+        ("ninja -j32", Some(0)),
+        ("ninja -j$JOBS", Some(2)),
+    ] {
+        worker.reserved_slots = grant;
+        let result = Box::pin(execute_remote_compilation(
+            &worker,
+            command,
+            TransferConfig::default(),
+            &rch_common::EnvironmentConfig::default(),
+            &rch_common::execution_storage::ExecutionStorageConfig::default(),
+            None,
+            &rch_common::CompilationConfig::default(),
+            None,
+            Some(CompilationKind::Ninja),
+            &reporter,
+            "/not-contacted.sock",
+            ColorMode::Auto,
+            None,
+            None,
+            None,
+            &policy,
+            None,
+            false,
+            false,
+            &[],
+            None,
+            false,
+            &[],
+            rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
+            None,
+            None,
+            &rch_common::JobsConfig::default(),
+        ))
+        .await;
+        let error = result
+            .as_ref()
+            .expect_err("native execution requires a proven job budget");
+        assert!(matches!(
+            error.downcast_ref::<TransferError>(),
+            Some(TransferError::TransferSkipped { reason })
+                if reason.contains("native build job budget")
+        ));
+        assert_eq!(
+            classify_remote_pipeline_failure(error),
+            RemotePipelineFailurePolicy::AllowLocalFallback
+        );
+        assert!(!remote_release_faults(&result, &worker.id).worker_fault);
+    }
+}
+
+#[tokio::test]
+#[serial(mock_global)]
 async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
     let _lock = test_lock().lock().await;
     let _guard = test_guard!();
@@ -8478,9 +14289,13 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
         host: "unused.invalid".to_string(),
         user: "unused".to_string(),
         identity_file: "unused".to_string(),
+        remote_base: None,
         slots_available: 1,
+        reserved_slots: Some(1),
         speed_score: 1.0,
         declared_os: Some("windows".to_string()),
+        project_lane: 0,
+        disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
     let result = Box::pin(execute_remote_compilation(
@@ -8502,7 +14317,10 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
         &policy,
         None,
         true,
+        false,
         &[],
+        None,
+        false,
         &[],
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
@@ -8632,6 +14450,7 @@ async fn test_execute_remote_compilation_syncs_custom_cargo_target_dir_artifacts
     temp_dir.keep_after_test();
     let project_dir = temp_dir.path().join("remote_compilation_helper");
     std::fs::create_dir_all(&project_dir).expect("create project dir");
+    write_minimal_cargo_manifest(&project_dir);
     let custom_target_dir_path = project_dir.join(".rch-test-target-cache");
     let custom_target_dir = custom_target_dir_path.to_string_lossy().to_string();
 
@@ -8643,9 +14462,13 @@ async fn test_execute_remote_compilation_syncs_custom_cargo_target_dir_artifacts
         host: "mock.host.local".to_string(),
         user: "mockuser".to_string(),
         identity_file: "~/.ssh/mock_key".to_string(),
+        remote_base: None,
         slots_available: 8,
+        reserved_slots: Some(4),
         speed_score: 90.0,
         declared_os: None,
+        project_lane: 0,
+        disk_budget: None,
     };
 
     let reporter = HookReporter::new(OutputVisibility::None);
@@ -8668,7 +14491,10 @@ async fn test_execute_remote_compilation_syncs_custom_cargo_target_dir_artifacts
         &policy,
         None,
         false,
+        false,
         &[],
+        None,
+        false,
         &[],
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
@@ -8746,6 +14572,7 @@ async fn test_terminal_source_sync_failure_never_launches_remote_cargo() {
     temp_dir.keep_after_test();
     let project_dir = temp_dir.path().join("remote_compilation_helper");
     std::fs::create_dir_all(&project_dir).expect("create project dir");
+    write_minimal_cargo_manifest(&project_dir);
     let prev_cwd = std::env::current_dir().ok();
     std::env::set_current_dir(&project_dir).expect("cd into project dir");
     let worker = SelectedWorker {
@@ -8753,9 +14580,13 @@ async fn test_terminal_source_sync_failure_never_launches_remote_cargo() {
         host: "mock.host.local".to_string(),
         user: "mockuser".to_string(),
         identity_file: "~/.ssh/mock_key".to_string(),
+        remote_base: None,
         slots_available: 8,
+        reserved_slots: Some(4),
         speed_score: 90.0,
         declared_os: None,
+        project_lane: 0,
+        disk_budget: None,
     };
     let transfer_config = TransferConfig {
         sync_timeout_ms: Some(1_000),
@@ -8789,7 +14620,10 @@ async fn test_terminal_source_sync_failure_never_launches_remote_cargo() {
         &policy,
         None,
         false,
+        false,
         &[],
+        None,
+        false,
         &[],
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
@@ -8852,26 +14686,42 @@ fn test_layer0_pack_respects_profile_settings_the_project_declares() {
         "CARGO_PROFILE_DEV_DEBUG",
         "CARGO_PROFILE_TEST_DEBUG",
     ];
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::Builder::new()
+        .prefix("rch-layer0-profile-")
+        .tempdir_in("/tmp")
+        .unwrap();
     let root = temp.path();
     let member = root.join("crates/member");
     std::fs::create_dir_all(member.join(".cargo")).unwrap();
     std::fs::write(
         member.join("Cargo.toml"),
-        "[package]\nname = \"member\"\n[profile.dev]\ndebug = 2\n",
+        "[package]\nname = \"member\"\n[workspace]\n[profile.dev]\ndebug = 2\n",
     )
     .unwrap();
-    // No workspace: the member is its own root, and its dev debug also
+    // Explicit standalone root (`[workspace]`): the member is its own root even
+    // when scratch lies beneath an enclosing workspace, and its dev debug also
     // covers test, which inherits dev.
     assert_eq!(keys(&member), every[..2]);
 
-    // With a workspace root, only the root's profiles count.
+    // Without its own `[workspace]`, a member inherits its enclosing workspace
+    // root's profiles and ignores member-level `[profile.*]`.
+    std::fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname = \"member\"\n[profile.dev]\ndebug = 2\n",
+    )
+    .unwrap();
     std::fs::write(
         root.join("Cargo.toml"),
         "[workspace]\nmembers = [\"crates/member\"]\n[profile.test]\ndebug = 0\n",
     )
     .unwrap();
     assert_eq!(keys(&member), every[..3]);
+
+    // A nested directory without its own `[workspace]` boundary also inherits
+    // the enclosing workspace root's declared profiles.
+    let nested = root.join("crates/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    assert_eq!(keys(&nested), every[..3]);
 
     // A `.cargo/config.toml` inside the tree counts too.
     std::fs::write(
@@ -8887,10 +14737,16 @@ fn test_layer0_pack_respects_profile_settings_the_project_declares() {
         ]
     );
 
-    // Nothing declared: every enabled knob applies.
-    let bare = tempfile::tempdir().unwrap();
-    assert_eq!(keys(bare.path()), every);
-    assert!(layer0_env_for_lane(&all, true, Some(bare.path())).is_empty());
+    // Nothing declared in an explicit standalone boundary: every enabled knob applies.
+    let bare = root.join("standalone-bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::write(
+        bare.join("Cargo.toml"),
+        "[package]\nname = \"bare\"\n[workspace]\n",
+    )
+    .unwrap();
+    assert_eq!(keys(&bare), every);
+    assert!(layer0_env_for_lane(&all, true, Some(&bare)).is_empty());
 }
 
 /// bd-hoxgn: the Layer 0 pack must reach the command that actually runs. It
@@ -8920,6 +14776,7 @@ async fn test_layer0_pack_reaches_the_executed_remote_command() {
     temp_dir.keep_after_test();
     let project_dir = temp_dir.path().join("remote_compilation_helper");
     std::fs::create_dir_all(&project_dir).expect("create project dir");
+    write_minimal_cargo_manifest(&project_dir);
     let prev_cwd = std::env::current_dir().ok();
     std::env::set_current_dir(&project_dir).expect("cd into project dir");
 
@@ -8928,9 +14785,13 @@ async fn test_layer0_pack_reaches_the_executed_remote_command() {
         host: "mock.host.local".to_string(),
         user: "mockuser".to_string(),
         identity_file: "~/.ssh/mock_key".to_string(),
+        remote_base: None,
         slots_available: 8,
+        reserved_slots: Some(4),
         speed_score: 90.0,
         declared_os: None,
+        project_lane: 0,
+        disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
     let layer0 = rch_common::types::Layer0Config {
@@ -8944,7 +14805,12 @@ async fn test_layer0_pack_reaches_the_executed_remote_command() {
         &worker,
         "cargo test",
         TransferConfig::default(),
-        &rch_common::EnvironmentConfig::default(),
+        &rch_common::EnvironmentConfig {
+            // The pack supplies the profile values in this case. The test
+            // process may inherit different values from its Cargo build.
+            forward_cargo_profile_settings: false,
+            ..rch_common::EnvironmentConfig::default()
+        },
         &rch_common::execution_storage::ExecutionStorageConfig::default(),
         None,
         &rch_common::CompilationConfig::default(),
@@ -8959,7 +14825,10 @@ async fn test_layer0_pack_reaches_the_executed_remote_command() {
         &policy,
         None,
         false,
+        false,
         &[],
+        None,
+        false,
         &layer0_env,
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
@@ -8979,12 +14848,18 @@ async fn test_layer0_pack_reaches_the_executed_remote_command() {
         .find(|entry| entry.phase == mock::Phase::Execute)
         .and_then(|entry| entry.command.as_deref())
         .expect("execute command should be recorded");
+    // The disk-budget supervisor nests the build in one more shell-quoting
+    // layer, so compare the assignments with the quoting removed.
+    let unquoted: String = execute_command
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '\\'))
+        .collect();
     for assignment in [
-        "CARGO_PROFILE_DEV_DEBUG='line-tables-only'",
-        "CARGO_PROFILE_TEST_DEBUG='line-tables-only'",
+        "CARGO_PROFILE_DEV_DEBUG=line-tables-only",
+        "CARGO_PROFILE_TEST_DEBUG=line-tables-only",
     ] {
         assert!(
-            execute_command.contains(assignment),
+            unquoted.contains(assignment),
             "expected {assignment} on the executed command, got {execute_command}"
         );
     }
@@ -9023,6 +14898,7 @@ async fn test_artifact_sync_failure_fails_an_artifact_producing_build() {
     temp_dir.keep_after_test();
     let project_dir = temp_dir.path().join("remote_compilation_helper");
     std::fs::create_dir_all(&project_dir).expect("create project dir");
+    write_minimal_cargo_manifest(&project_dir);
 
     let prev_cwd = std::env::current_dir().ok();
     std::env::set_current_dir(&project_dir).expect("cd into project dir");
@@ -9032,9 +14908,13 @@ async fn test_artifact_sync_failure_fails_an_artifact_producing_build() {
         host: "mock.host.local".to_string(),
         user: "mockuser".to_string(),
         identity_file: "~/.ssh/mock_key".to_string(),
+        remote_base: None,
         slots_available: 8,
+        reserved_slots: Some(4),
         speed_score: 90.0,
         declared_os: None,
+        project_lane: 0,
+        disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
 
@@ -9060,7 +14940,10 @@ async fn test_artifact_sync_failure_fails_an_artifact_producing_build() {
         &policy,
         None,
         false,
+        false,
         &[],
+        None,
+        false,
         &[],
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
@@ -9091,7 +14974,10 @@ async fn test_artifact_sync_failure_fails_an_artifact_producing_build() {
         &policy,
         None,
         false,
+        false,
         &[],
+        None,
+        false,
         &[],
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
@@ -9222,6 +15108,101 @@ async fn test_hook_leaves_non_allowlisted_tool_local() {
         !matches!(output, HookOutput::AllowWithModifiedCommand(_)),
         "non-allowlisted command must be allowed unchanged, got {output:?}"
     );
+}
+
+fn configured_job_rewrite_fixture() -> rch_common::RchConfig {
+    rch_common::RchConfig {
+        jobs: toml::from_str(
+            r#"
+intercept_enabled = true
+
+[[rules]]
+name = "mutants"
+argv_prefix = ["cargo", "mutants"]
+required_flags = ["--workspace"]
+result_dirs = ["mutants.out"]
+require_tools = ["cargo-mutants"]
+output_flag = "--output"
+"#,
+        )
+        .unwrap(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn configured_job_rewrite_carries_fresh_results_without_reinterpreting_payload() {
+    let mut config = configured_job_rewrite_fixture();
+    config.jobs.rules[0].fresh_result_dirs = true;
+    let command = "cargo mutants --workspace --output 'reports/current run' -- --fresh-result-dirs 'literal$HOME' ''";
+    let rewritten = configured_job_command(command, &config)
+        .unwrap()
+        .expect("fresh job rule must delegate");
+    let argv = shell_words::split(&rewritten).unwrap();
+    let separator = argv.iter().position(|word| word == "--").unwrap();
+    assert_eq!(&argv[..3], ["rch", "exec", "--job"]);
+    assert_eq!(
+        argv[..separator]
+            .iter()
+            .filter(|word| word.as_str() == "--fresh-result-dirs")
+            .count(),
+        1,
+        "fresh output policy must reach rch exec exactly once"
+    );
+    assert!(argv[..separator].contains(&"--result-dir=reports/current run".to_string()));
+    assert!(argv[..separator].contains(&"--require-tool=cargo-mutants".to_string()));
+    assert_eq!(
+        &argv[separator + 1..],
+        shell_words::split(command).unwrap(),
+        "literal output override, delimiter and empty/quoted payload must survive"
+    );
+}
+
+#[test]
+fn configured_job_rewrite_keeps_fresh_results_default_off() {
+    let config = configured_job_rewrite_fixture();
+    let command = "cargo mutants --workspace -- --fresh-result-dirs";
+    let rewritten = configured_job_command(command, &config).unwrap().unwrap();
+    let argv = shell_words::split(&rewritten).unwrap();
+    assert_eq!(
+        argv,
+        [
+            "rch",
+            "exec",
+            "--job",
+            "--result-dir=mutants.out",
+            "--require-tool=cargo-mutants",
+            "--",
+            "cargo",
+            "mutants",
+            "--workspace",
+            "--",
+            "--fresh-result-dirs",
+        ],
+        "an argument belonging to the underlying job must not opt into preparation"
+    );
+}
+
+#[test]
+fn configured_job_rewrite_rejects_unsafe_fresh_override_before_broader_rule() {
+    let mut config = configured_job_rewrite_fixture();
+    let mut fallback_rule = config.jobs.rules[0].clone();
+    fallback_rule.name = "broader-mutants".to_string();
+    fallback_rule.required_flags.clear();
+    config.jobs.rules[0].fresh_result_dirs = true;
+    config.jobs.rules.push(fallback_rule);
+    for command in [
+        "cargo mutants --workspace --output=.git",
+        "cargo mutants --workspace --output=reports/.rch-recovery",
+        "cargo mutants --workspace --output=.BeAdS",
+        "cargo mutants --workspace --output=../reports",
+        "cargo mutants --workspace --output=/tmp/results",
+    ] {
+        assert!(
+            configured_job_command(command, &config).is_err(),
+            "unsafe fresh override must not fall through to another rule: {command}"
+        );
+    }
 }
 
 #[test]
@@ -9365,9 +15346,13 @@ async fn test_cargo_test_remote_build_failure() {
             host: "test.host.local".to_string(),
             user: "testuser".to_string(),
             identity_file: "~/.ssh/test_key".to_string(),
+            remote_base: None,
             slots_available: 8,
+            reserved_slots: Some(4),
             speed_score: 85.0,
             declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
         }),
         reason: SelectionReason::Success,
         build_id: None,
@@ -9427,9 +15412,13 @@ async fn test_cargo_test_with_filter() {
             host: "test.host.local".to_string(),
             user: "testuser".to_string(),
             identity_file: "~/.ssh/test_key".to_string(),
+            remote_base: None,
             slots_available: 8,
+            reserved_slots: Some(4),
             speed_score: 85.0,
             declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
         }),
         reason: SelectionReason::Success,
         build_id: None,
@@ -9489,9 +15478,13 @@ async fn test_cargo_test_with_test_threads() {
             host: "test.host.local".to_string(),
             user: "testuser".to_string(),
             identity_file: "~/.ssh/test_key".to_string(),
+            remote_base: None,
             slots_available: 8,
+            reserved_slots: Some(4),
             speed_score: 85.0,
             declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
         }),
         reason: SelectionReason::Success,
         build_id: None,
@@ -9556,9 +15549,13 @@ async fn test_cargo_test_signal_killed() {
             host: "test.host.local".to_string(),
             user: "testuser".to_string(),
             identity_file: "~/.ssh/test_key".to_string(),
+            remote_base: None,
             slots_available: 8,
+            reserved_slots: Some(4),
             speed_score: 85.0,
             declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
         }),
         reason: SelectionReason::Success,
         build_id: None,
@@ -9623,9 +15620,13 @@ async fn test_cargo_test_signal_killed_with_toolchain_path_does_not_fallback_loc
             host: "test.host.local".to_string(),
             user: "testuser".to_string(),
             identity_file: "~/.ssh/test_key".to_string(),
+            remote_base: None,
             slots_available: 8,
+            reserved_slots: Some(4),
             speed_score: 85.0,
             declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
         }),
         reason: SelectionReason::Success,
         build_id: None,
@@ -9684,9 +15685,13 @@ async fn test_cargo_test_toolchain_fallback() {
             host: "test.host.local".to_string(),
             user: "testuser".to_string(),
             identity_file: "~/.ssh/test_key".to_string(),
+            remote_base: None,
             slots_available: 8,
+            reserved_slots: Some(4),
             speed_score: 85.0,
             declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
         }),
         reason: SelectionReason::Success,
         build_id: None,
@@ -9796,12 +15801,12 @@ fn test_artifact_patterns_for_test_commands() {
         "Test artifacts should not include target/release/**"
     );
     assert!(
-        !check_patterns.iter().any(|p| p == "target/debug/**"),
-        "Cargo check artifacts should not include target/debug/**"
+        check_patterns.is_empty(),
+        "cargo check must not retrieve stale test reports or pay for an empty report scan"
     );
     assert!(
-        !clippy_patterns.iter().any(|p| p == "target/debug/**"),
-        "Cargo clippy artifacts should not include target/debug/**"
+        clippy_patterns.is_empty(),
+        "cargo clippy must not retrieve stale test reports or pay for an empty report scan"
     );
 }
 
@@ -9892,28 +15897,165 @@ fn test_cargo_package_verification_rejects_known_empty_archive_sync() {
 }
 
 #[test]
-fn test_custom_target_artifact_patterns_for_cargo_test_are_skipped() {
+fn test_report_artifact_patterns_preserve_default_and_custom_root_ownership() {
     let _guard = test_guard!();
-    let patterns = get_custom_target_artifact_patterns(Some(CompilationKind::CargoTest), None);
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let reporter = HookReporter::new(OutputVisibility::None);
+    let target_reports = [
+        "coverage/report.json",
+        "llvm-cov-target/report.profraw",
+        "nextest/default/junit.xml",
+        "criterion/example/new/estimates.json",
+    ];
+    let project_reports = [
+        "junit.xml",
+        "test-results.xml",
+        "cobertura.xml",
+        "tarpaulin-report.html",
+        "tarpaulin-report.json",
+    ];
+    let build_cache = [
+        "debug/application",
+        "debug/deps/libapplication.rlib",
+        "debug/incremental/cache.bin",
+        "debug/.fingerprint/application/lib.json",
+        "release/build/dependency/out/generated.rs",
+    ];
+    for (kind, command) in [
+        (CompilationKind::CargoTest, "cargo test"),
+        (CompilationKind::CargoNextest, "cargo nextest run"),
+        (CompilationKind::CargoBench, "cargo bench"),
+    ] {
+        for explicit in [false, true] {
+            let custom = directory.path().join("custom target");
+            // Ordinary Cargo commands resolve a target phase even without
+            // CARGO_TARGET_DIR. That previously removed these reports from
+            // the project phase while CargoTest's target phase stayed empty.
+            let resolved = resolve_forwarded_cargo_target_dir_with_lookup(
+                Some(kind),
+                &project,
+                &reporter,
+                |name| {
+                    (explicit && name == "CARGO_TARGET_DIR")
+                        .then(|| custom.to_string_lossy().into_owned())
+                },
+                None,
+            );
+            let target = resolved
+                .as_ref()
+                .expect("Cargo always resolves a target root");
+            assert_eq!(
+                target,
+                &if explicit {
+                    custom
+                } else {
+                    project.join("target")
+                }
+            );
+            std::fs::create_dir_all(target).unwrap();
 
-    assert!(
-        patterns.is_empty(),
-        "cargo test output is streamed; do not sync a custom target dir after tests"
-    );
+            let stage = directory.path().join(format!("stage-{kind:?}-{explicit}"));
+            let target_stage = stage.join("target");
+            let target_paths: Vec<_> = target_reports
+                .iter()
+                .chain(project_reports.iter())
+                .chain(build_cache.iter())
+                .map(PathBuf::from)
+                .collect();
+            for relative in &target_paths {
+                let path = target_stage.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"staged target report or retained worker residue\n")
+                    .unwrap();
+            }
+            let target_pipeline = TransferPipeline::new(
+                target.clone(),
+                "test-reports".into(),
+                "test-report-target-fixture".into(),
+                TransferConfig::default(),
+            );
+            let target_patterns = get_custom_target_artifact_patterns(Some(kind), Some(command));
+            let (admitted, rejected) = target_pipeline
+                .partition_staged_artifact_paths(&target_paths, &target_patterns)
+                .unwrap();
+            assert_eq!(
+                admitted,
+                target_reports.map(PathBuf::from),
+                "{command}, explicit={explicit}: preserve the declared target reports"
+            );
+            for relative in project_reports.iter().chain(build_cache.iter()) {
+                assert!(
+                    rejected.contains(&PathBuf::from(relative)),
+                    "{command}: target retrieval must reject {relative}"
+                );
+            }
+
+            // The same project-root report names remain valid in their own
+            // phase. Stale project/target reports cannot replace the reports
+            // produced in the isolated worker target tree.
+            let project_paths: Vec<_> = project_reports
+                .iter()
+                .map(PathBuf::from)
+                .chain(
+                    target_reports
+                        .iter()
+                        .map(|path| Path::new("target").join(path)),
+                )
+                .collect();
+            for relative in &project_paths {
+                let path = stage.join("project").join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"staged project report or old target residue\n").unwrap();
+            }
+            let project_pipeline = TransferPipeline::new(
+                project.clone(),
+                "test-reports".into(),
+                "test-report-project-fixture".into(),
+                TransferConfig::default(),
+            );
+            let project_patterns =
+                get_project_artifact_patterns(Some(kind), Some(command), resolved.is_some());
+            let (admitted, rejected) = project_pipeline
+                .partition_staged_artifact_paths(&project_paths, &project_patterns)
+                .unwrap();
+            assert_eq!(admitted, project_reports.map(PathBuf::from));
+            assert_eq!(rejected.len(), target_reports.len());
+        }
+    }
 }
 
 #[test]
-fn test_custom_target_artifact_patterns_for_diagnostic_commands_are_skipped() {
+fn test_artifact_patterns_for_diagnostic_commands_are_skipped_at_every_root() {
     let _guard = test_guard!();
 
-    assert!(
-        get_custom_target_artifact_patterns(Some(CompilationKind::CargoCheck), None).is_empty(),
-        "cargo check output is streamed; do not sync a custom target dir"
-    );
-    assert!(
-        get_custom_target_artifact_patterns(Some(CompilationKind::CargoClippy), None).is_empty(),
-        "cargo clippy output is streamed; do not sync a custom target dir"
-    );
+    for command in [
+        "cargo check --workspace",
+        "cargo +nightly c --all-targets --profile release-perf",
+        "env CARGO_TARGET_DIR=/tmp/diagnostics cargo clippy --all-targets -- -D warnings",
+        "cargo clippy --target-dir diagnostics --profile release-perf",
+        "cargo xwin check --target x86_64-pc-windows-msvc",
+        "cargo xwin clippy --target x86_64-pc-windows-msvc",
+    ] {
+        let classification = classify_command(command);
+        assert!(classification.is_compilation, "{command}");
+        assert!(matches!(
+            classification.kind,
+            Some(CompilationKind::CargoCheck | CompilationKind::CargoClippy)
+        ));
+        for forwarded in [false, true] {
+            assert!(
+                get_project_artifact_patterns(classification.kind, Some(command), forwarded)
+                    .is_empty(),
+                "{command}: diagnostics must not create a project report retrieval phase"
+            );
+        }
+        assert!(
+            get_custom_target_artifact_patterns(classification.kind, Some(command)).is_empty(),
+            "{command}: diagnostics must not create a target retrieval phase"
+        );
+    }
 }
 
 #[test]
@@ -9993,11 +16135,7 @@ fn test_custom_target_artifact_patterns_for_nextest_are_target_relative() {
 #[test]
 fn test_custom_target_artifact_patterns_for_build_commands_capture_outputs_only() {
     let _guard = test_guard!();
-    for kind in [
-        CompilationKind::CargoBuild,
-        CompilationKind::CargoDoc,
-        CompilationKind::Rustc,
-    ] {
+    for kind in [CompilationKind::CargoBuild, CompilationKind::Rustc] {
         let patterns = get_custom_target_artifact_patterns(Some(kind), None);
 
         // No longer the firehose: must NOT sync the entire per-job target dir.
@@ -10909,6 +17047,8 @@ async fn test_daemon_query_connect_timeout_fail_open() {
         false,
         &[],
         None,
+        None,
+        false,
     )
     .await;
 
@@ -11029,6 +17169,8 @@ async fn test_daemon_query_partial_response_timeout() {
         false,
         &[],
         None,
+        None,
+        false,
     )
     .await;
 
@@ -11054,38 +17196,62 @@ fn test_queue_when_busy_enabled_parser() {
 fn test_daemon_response_timeout_defaults_and_overrides() {
     let _guard = test_guard!();
     assert_eq!(
-        daemon_response_timeout_for(false, false, None, None),
+        daemon_response_timeout_for(false, false, None, None).budget,
         Duration::from_secs(DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS)
     );
     assert_eq!(
-        daemon_response_timeout_for(true, false, None, None),
+        daemon_response_timeout_for(true, false, None, None).budget,
         Duration::from_secs(DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS)
     );
     assert_eq!(
-        daemon_response_timeout_for(true, false, None, Some("900")),
+        daemon_response_timeout_for(true, false, None, Some("900")).budget,
         Duration::from_secs(900)
     );
     assert_eq!(
-        daemon_response_timeout_for(true, false, Some("45"), Some("900")),
+        daemon_response_timeout_for(true, false, Some("45"), Some("900")).budget,
         Duration::from_secs(45)
     );
     assert_eq!(
-        daemon_response_timeout_for(true, false, Some("invalid"), Some("invalid")),
+        daemon_response_timeout_for(true, false, Some("invalid"), Some("invalid")).budget,
         Duration::from_secs(DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS)
     );
     // bd-decdd: a job waits for admission instead of timing out into a refusal.
     assert_eq!(
-        daemon_response_timeout_for(true, true, None, None),
+        daemon_response_timeout_for(true, true, None, None).budget,
         Duration::from_secs(DEFAULT_JOB_WAIT_RESPONSE_TIMEOUT_SECS)
     );
     assert_eq!(
-        daemon_response_timeout_for(true, true, None, Some("900")),
+        daemon_response_timeout_for(true, true, None, Some("900")).budget,
         Duration::from_secs(900)
     );
     assert_eq!(
-        daemon_response_timeout_for(false, true, None, None),
+        daemon_response_timeout_for(false, true, None, None).budget,
         Duration::from_secs(DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS)
     );
+}
+
+#[test]
+fn only_explicit_classified_waits_request_the_batch_queue() {
+    let query = |job, global, wait, command: &str, dry_run| {
+        let mut query = String::new();
+        daemon_response_timeout_for(true, job, global, wait)
+            .append_queue_parameters(&mut query, command, dry_run);
+        query
+    };
+    assert_eq!(
+        query(false, None, Some("1500"), "cargo check", false),
+        "&wait=1&wait_timeout_secs=1499&queue_wait_class=batch"
+    );
+    for ordinary in [
+        query(false, None, None, "cargo check", false),
+        query(false, None, Some("0"), "cargo check", false),
+        query(false, Some("45"), Some("1500"), "cargo check", false),
+        query(true, None, Some("1500"), "cargo check", false),
+        query(false, None, Some("1500"), "echo ok", false),
+        query(false, None, Some("1500"), "cargo check", true),
+    ] {
+        assert!(!ordinary.contains("queue_wait_class"), "{ordinary}");
+    }
 }
 
 // ============================================================================
@@ -11456,8 +17622,8 @@ fn run_exec_routes_every_local_exit_after_remote_placement_through_the_gate() {
     // binary-level `rch exec` tests.
     let source = include_str!("../hook.rs");
     let start = source
-        .find("pub async fn run_exec(")
-        .expect("run_exec in hook.rs");
+        .find("async fn run_exec_inner(")
+        .expect("run_exec_inner in hook.rs");
     let body = &source[start..];
     let end = body
         .find("\nstruct HookReporter")
@@ -13459,44 +19625,84 @@ fn test_structured_log_output_per_tier() {
 /// `<unknown>` for a pinned clippy run.
 #[test]
 fn rustup_toolchain_from_command_tokens_parses_env_prefix_and_selector() {
-    let tokens = |cmd: &str| -> Vec<String> { cmd.split_whitespace().map(String::from).collect() };
+    let tokens = |command: &str| shell_words::split(command).unwrap();
+    for (command, expected) in [
+        (
+            "env RCH_CARGO_WRAPPER_BYPASS=1 RUSTUP_TOOLCHAIN=nightly-2026-08-25 CARGO_TARGET_DIR=/data/p/.rch-target cargo clippy --workspace -- -D warnings",
+            Some("nightly-2026-08-25"),
+        ),
+        ("RUSTUP_TOOLCHAIN=stable cargo clippy", Some("stable")),
+        (
+            "cargo +nightly-2026-08-25 clippy",
+            Some("nightly-2026-08-25"),
+        ),
+        ("/usr/bin/cargo +beta build", Some("beta")),
+        (
+            "env RUSTUP_TOOLCHAIN=stable cargo '+nightly' clippy",
+            Some("nightly"),
+        ),
+        ("cargo build --features +weird", None),
+        ("cargo test -- RUSTUP_TOOLCHAIN=payload", None),
+        ("go build ./...", None),
+    ] {
+        assert_eq!(
+            rustup_toolchain_from_command_tokens(&tokens(command)),
+            Ok(expected.map(str::to_owned)),
+            "{command}"
+        );
+    }
+    // Whole-command argv takes the same normalization path as execution.
+    assert_eq!(
+        rustup_toolchain_from_command_tokens(&[
+            "env 'RUSTUP_TOOLCHAIN=stable' cargo '+nightly' build".to_owned(),
+        ]),
+        Ok(Some("nightly".to_owned()))
+    );
+    for command in [
+        "cargo +--help build",
+        "env RUSTUP_TOOLCHAIN=--help cargo build",
+        "RUSTUP_TOOLCHAIN= cargo clippy",
+        "env -u RUSTUP_TOOLCHAIN cargo build",
+        "env -S 'cargo +nightly' build",
+        "env env RUSTUP_TOOLCHAIN=nightly cargo +beta build",
+        "timeout 10 cargo +nightly build",
+    ] {
+        assert!(
+            rustup_toolchain_from_command_tokens(&tokens(command)).is_err(),
+            "unresolved must not become ambient: {command}"
+        );
+    }
+}
 
-    // The exact shape from issue #63.
-    assert_eq!(
-        rustup_toolchain_from_command_tokens(&tokens(
-            "env RCH_CARGO_WRAPPER_BYPASS=1 RUSTUP_TOOLCHAIN=nightly-2026-08-25 \
-             CARGO_TARGET_DIR=/data/p/.rch-target cargo clippy --workspace -- -D warnings"
-        )),
-        Some("nightly-2026-08-25".to_string())
-    );
-    // Bare env-assignment prefix (no `env`).
-    assert_eq!(
-        rustup_toolchain_from_command_tokens(&tokens("RUSTUP_TOOLCHAIN=stable cargo clippy")),
-        Some("stable".to_string())
-    );
-    // `cargo +<tc>` selector, including a path-qualified cargo.
-    assert_eq!(
-        rustup_toolchain_from_command_tokens(&tokens("cargo +nightly-2026-08-25 clippy")),
-        Some("nightly-2026-08-25".to_string())
-    );
-    assert_eq!(
-        rustup_toolchain_from_command_tokens(&tokens("/usr/bin/cargo +beta build")),
-        Some("beta".to_string())
-    );
-    // A `+`-prefixed token NOT following cargo is an argument, not a selector.
-    assert_eq!(
-        rustup_toolchain_from_command_tokens(&tokens("cargo build --features +weird")),
-        None
-    );
-    assert_eq!(
-        rustup_toolchain_from_command_tokens(&tokens("go build ./...")),
-        None
-    );
-    // Empty assignment is ignored.
-    assert_eq!(
-        rustup_toolchain_from_command_tokens(&tokens("RUSTUP_TOOLCHAIN= cargo clippy")),
-        None
-    );
+#[test]
+fn direct_jobs_require_runtimes_without_reinterpreting_opaque_jobs() {
+    for (command, expected) in [
+        ("cargo build", RequiredRuntime::Rust),
+        ("cargo +nightly clippy", RequiredRuntime::Rust),
+        ("cargo zigbuild", RequiredRuntime::Zig),
+        ("cargo +nightly zigbuild", RequiredRuntime::Zig),
+        (
+            "env 'LABEL=two words' RUSTUP_TOOLCHAIN=1.81.0 cargo check",
+            RequiredRuntime::Rust,
+        ),
+        ("rustc main.rs", RequiredRuntime::Rust),
+        ("bun test", RequiredRuntime::Bun),
+        ("npx tsc --noEmit", RequiredRuntime::Node),
+        ("nix build .#app", RequiredRuntime::Nix),
+        ("bash ./build.sh", RequiredRuntime::None),
+        ("python3 build.py", RequiredRuntime::None),
+        (
+            "go build ./...",
+            if cfg!(unix) {
+                RequiredRuntime::Go
+            } else {
+                RequiredRuntime::None
+            },
+        ),
+        ("echo preparing && cargo build", RequiredRuntime::None),
+    ] {
+        assert_eq!(required_runtime_for_job(command), expected, "{command}");
+    }
 }
 
 /// Issue #63(c): explicit `--job` admission counts as strict-remote once
@@ -13627,6 +19833,26 @@ async fn fast_passthrough_answers_only_what_process_hook_plainly_allows() {
             "{command} must reach the full path"
         );
     }
+    for command in [
+        "RCH_REQUIRE_REMOTE=1 cargo build --artifact-dir dist",
+        "cd project && RCH_REQUIRE_REMOTE='yes' cargo build --out-dir=dist",
+        "env RCH_REQUIRE_REMOTE=ON cargo build --artifact-dir dist && cargo test",
+    ] {
+        let input = request("Bash", command);
+        assert!(!super::fast_passthrough_allows(&input), "{command}");
+        let output = process_hook(serde_json::from_str(&input).unwrap()).await;
+        assert!(
+            matches!(output, HookOutput::Deny(_)),
+            "{command}: {output:?}"
+        );
+    }
+    for command in [
+        "RCH_REQUIRE_REMOTE=0 cargo build --artifact-dir dist",
+        "RCH_REQUIRE_REMOTE=1 rch exec -- cargo check",
+        "echo RCH_REQUIRE_REMOTE=1 cargo build",
+    ] {
+        assert!(!hook_requires_remote_build(command), "{command}");
+    }
     assert!(!super::fast_passthrough_allows("{not json"));
 }
 
@@ -13666,7 +19892,8 @@ async fn a_finished_restart_admission_wait_hands_the_lease_back_to_admission() {
         ),
     )
     .await
-    .expect("one closed poll must finish");
+    .expect("one closed poll must finish")
+    .expect("wait ownership must be durable");
     server.await.unwrap();
     assert_eq!(outcome, RestartAdmissionWait::Open);
     let snapshot = lease.snapshot();
@@ -13675,6 +19902,158 @@ async fn a_finished_restart_admission_wait_hands_the_lease_back_to_admission() {
         snapshot.heartbeat_unix_ms > 0,
         "the hand-back is a heartbeat"
     );
+}
+
+#[tokio::test]
+async fn restart_admission_wait_publication_failure_prevents_the_first_probe() {
+    let retained = tempfile::tempdir().unwrap().keep();
+    let socket = retained.join("rchd.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let lease_dir = retained.join("leases");
+    std::fs::create_dir(&lease_dir).unwrap();
+    let lease = queued_selection_test_lease(lease_dir.join("lease.json"));
+    let before = lease.snapshot();
+    // Preserve the real journal, but make its publication pathname unusable.
+    // This fails even when tests run as root; it does not rely on permissions.
+    let preserved = retained.join("preserved-leases");
+    std::fs::rename(&lease_dir, &preserved).unwrap();
+    std::fs::write(&lease_dir, b"not a directory").unwrap();
+    assert!(
+        await_restart_admission(
+            socket.to_str().unwrap(),
+            &lease,
+            &HookReporter::new(OutputVisibility::None),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(lease.snapshot(), before);
+    let durable: DurableJobLease =
+        serde_json::from_slice(&std::fs::read(preserved.join("lease.json")).unwrap()).unwrap();
+    assert_eq!(durable, before);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn restart_admission_open_probe_cannot_bypass_a_failed_durable_phase_handoff() {
+    let retained = tempfile::tempdir().unwrap().keep();
+    let socket = retained.join("rchd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let lease_dir = retained.join("leases");
+    std::fs::create_dir(&lease_dir).unwrap();
+    let lease = queued_selection_test_lease(lease_dir.join("lease.json"));
+    let preserved = retained.join("preserved-leases");
+    let server_preserved = preserved.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut request = String::new();
+        TokioBufReader::new(reader)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        assert!(request.starts_with("GET /restart-admission"));
+        std::fs::rename(&lease_dir, &server_preserved).unwrap();
+        std::fs::write(&lease_dir, b"not a directory").unwrap();
+        writer
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"admission_closed\":false}")
+            .await
+            .unwrap();
+    });
+    let result = await_restart_admission(
+        socket.to_str().unwrap(),
+        &lease,
+        &HookReporter::new(OutputVisibility::None),
+    )
+    .await;
+    server.await.unwrap();
+    assert!(
+        result.is_err(),
+        "IPC readiness cannot replace durable phase publication"
+    );
+    let durable: DurableJobLease =
+        serde_json::from_slice(&std::fs::read(preserved.join("lease.json")).unwrap()).unwrap();
+    assert_eq!(durable.phase, "restart_admission_wait");
+    assert_eq!(lease.snapshot(), durable);
+    assert!(durable.identity.remote_build_id.is_none() && durable.worker_id.is_none());
+}
+
+#[tokio::test]
+async fn an_interrupted_restart_admission_probe_keeps_only_preadmission_wait_ownership() {
+    let retained = tempfile::tempdir().unwrap().keep();
+    let socket = retained.join("rchd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let lease = queued_selection_test_lease(retained.join("lease.json"));
+    let waiting_lease = lease.clone();
+    let waiting = tokio::spawn(async move {
+        await_restart_admission(
+            socket.to_str().unwrap(),
+            &waiting_lease,
+            &HookReporter::new(OutputVisibility::None),
+        )
+        .await
+    });
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("hook must issue its first admission probe")
+        .unwrap();
+    let mut request = String::new();
+    let mut reader = TokioBufReader::new(stream);
+    reader.read_line(&mut request).await.unwrap();
+    assert!(request.starts_with("GET /restart-admission"));
+    let observed = read_retry_lease(&lease);
+    assert_eq!(observed.phase, "restart_admission_wait");
+    assert!(observed.identity.remote_build_id.is_none());
+    assert!(observed.worker_id.is_none() && observed.recovery.is_none());
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+    assert_eq!(read_retry_lease(&lease), observed);
+    assert!(
+        !observed.terminal_acknowledged,
+        "interruption is not completion evidence"
+    );
+}
+
+#[test]
+fn restart_wait_cannot_conceal_active_or_uncertain_source_ownership() {
+    let retained = tempfile::tempdir().unwrap().keep();
+    for scenario in ["admitted", "source", "pending", "unconfirmed", "terminal"] {
+        let lease = queued_selection_test_lease(retained.join(format!("{scenario}.json")));
+        match scenario {
+            "admitted" => lease.admit(42, &WorkerId::new("builder")).unwrap(),
+            "source" => lease
+                .set_recovery(serde_json::json!({"source_released": false}))
+                .unwrap(),
+            "pending" => lease.heartbeat("selection_pending").unwrap(),
+            "unconfirmed" => lease.heartbeat("selection_unconfirmed").unwrap(),
+            "terminal" => lease.confirm_failed_before_admission().unwrap(),
+            _ => unreachable!(),
+        }
+        let before = read_retry_lease(&lease);
+        assert!(lease.begin_restart_admission_wait().is_err(), "{scenario}");
+        assert_eq!(read_retry_lease(&lease), before, "{scenario}");
+    }
+}
+
+#[test]
+fn refused_restart_preadmission_wait_retires_the_lease_without_a_remote_exit() {
+    let retained = tempfile::tempdir().unwrap().keep();
+    let lease = queued_selection_test_lease(retained.join("lease.json"));
+    lease.begin_restart_admission_wait().unwrap();
+    lease.confirm_failed_before_admission().unwrap();
+    let terminal = read_retry_lease(&lease);
+    assert_eq!(
+        terminal.state,
+        rch_common::job_identity::JobLifecycleState::FailedBeforeAdmission
+    );
+    assert!(terminal.terminal_acknowledged);
+    assert!(terminal.exit_code.is_none());
+    assert!(terminal.identity.remote_build_id.is_none());
+    assert!(lease.begin_restart_admission_wait().is_err());
 }
 
 #[test]

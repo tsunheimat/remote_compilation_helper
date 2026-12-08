@@ -16,18 +16,23 @@
 //! 5. on pass-through, `exec` the real rustc — the wrapper process
 //!    BECOMES the compiler, preserving exit codes, signals, and stdio.
 //!    An accepted hit instead awaits installation and replays the
-//!    transcript only after explicit compiler-skip authorization.
+//!    transcript after explicit compiler-skip authorization. A negotiated
+//!    metadata prefix can unblock Cargo before the remaining outputs finish.
 //!
 //! Failure philosophy: before hit acceptance, wrapper-side problems —
 //! no daemon, timeout, malformed reply, unreadable state file — degrade
 //! to local exec. After acceptance, the daemon may own output writes:
 //! uncertain delivery fails closed. Local exec resumes only after a
 //! complete, typed reply on the install connection explicitly
-//! confirms that the install writer has returned. A lost original caller
+//! confirms that the install writer has returned, and only before any
+//! metadata transcript exposure. A lost original caller
 //! is cancellation, not a cache failure: it never authorizes local fallback,
 //! a new compiler attempt, or acceptance of a cache installation.
 
 mod capture;
+mod metadata;
+mod remote;
+mod request_frame;
 mod singleflight;
 mod supervision;
 
@@ -39,10 +44,68 @@ use std::ffi::{OsStr, OsString};
 #[cfg(test)]
 use std::io::BufRead;
 use std::io::{self, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvocationKind {
+    Rustc,
+    NativeArchive,
+    NativeC,
+    NativeCxx,
+    NativeLink,
+}
+
+struct Invocation {
+    kind: InvocationKind,
+    program: OsString,
+    args: Vec<OsString>,
+}
+
+/// The canonical driver installs this same authenticated executable as
+/// `rabs-ar`/`rch-ar`, `rabs-cc`/`rch-cc`, `rabs-cxx`/`rch-cxx`, or
+/// `rabs-ld`/`rabs-link`/`rch-ld` and supplies the captured native program.
+/// Explicit modes preserve the original tool's argv for standalone launchers.
+fn invocation(
+    mut argv: impl Iterator<Item = OsString>,
+    real_native: impl FnOnce(InvocationKind) -> Option<OsString>,
+) -> Option<Invocation> {
+    let executable = argv.next()?;
+    let implicit = match Path::new(&executable).file_name().and_then(OsStr::to_str) {
+        Some("rabs-ar" | "rch-ar") => Some(InvocationKind::NativeArchive),
+        Some("rabs-cc" | "rch-cc") => Some(InvocationKind::NativeC),
+        Some("rabs-cxx" | "rch-cxx") => Some(InvocationKind::NativeCxx),
+        Some("rabs-ld" | "rabs-link" | "rch-ld") => Some(InvocationKind::NativeLink),
+        _ => None,
+    };
+    let (kind, program) = if let Some(kind) = implicit {
+        (kind, real_native(kind)?)
+    } else {
+        let first = argv.next()?;
+        match first.to_str() {
+            Some("--native-ar") => (InvocationKind::NativeArchive, argv.next()?),
+            Some("--native-cc") => (InvocationKind::NativeC, argv.next()?),
+            Some("--native-cxx") => (InvocationKind::NativeCxx, argv.next()?),
+            Some("--native-link") => (InvocationKind::NativeLink, argv.next()?),
+            _ => (InvocationKind::Rustc, first),
+        }
+    };
+    if program.is_empty() || program == executable {
+        return None;
+    }
+    Some(Invocation {
+        kind,
+        program,
+        args: argv.collect(),
+    })
+}
 
 /// Minimal JSON string encoder (quotes + escapes; no serde by design).
 fn json_string(text: &str) -> String {
@@ -342,7 +405,13 @@ fn socket_path() -> String {
 }
 
 /// Probes never consult: they are sub-millisecond cargo internals.
-fn is_probe(args: &[OsString]) -> bool {
+fn is_probe(kind: InvocationKind, args: &[OsString]) -> bool {
+    if kind != InvocationKind::Rustc {
+        return matches!(
+            args,
+            [option] if matches!(option.to_str(), Some("--version" | "-v" | "-V" | "--help" | "-h"))
+        );
+    }
     args.iter().any(|a| a == "-vV" || a == "-V")
         || args
             .windows(2)
@@ -353,14 +422,82 @@ fn is_probe(args: &[OsString]) -> bool {
 /// The shadow JSON protocol cannot represent arbitrary Unix argv bytes.
 /// Do not panic or substitute replacement characters: skip observation
 /// for such commands and exec the original OsStrings unchanged.
-fn shadow_argv(real_rustc: &OsStr, args: &[OsString]) -> Option<Vec<String>> {
-    if is_probe(args) {
+fn shadow_argv(kind: InvocationKind, real_rustc: &OsStr, args: &[OsString]) -> Option<Vec<String>> {
+    if is_probe(kind, args) {
         return None;
     }
     std::iter::once(real_rustc)
         .chain(args.iter().map(OsString::as_os_str))
         .map(|arg| arg.to_str().map(str::to_owned))
         .collect()
+}
+
+/// Bind the executable selected by this caller's PATH, without resolving
+/// symlinks (rustup dispatches on their spelling). A later admitted environment
+/// must not choose a different executable. Unknown lookup errors stay local.
+fn compiler_for_observation(
+    compiler: &OsStr,
+    search: Option<&OsStr>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    use nix::fcntl::{AT_FDCWD, AtFlags};
+    use nix::unistd::{AccessFlags, faccessat};
+
+    let program = Path::new(compiler);
+    if program.is_absolute() {
+        return Some(program.to_owned());
+    }
+    if compiler.is_empty() || !cwd.is_absolute() {
+        return None;
+    }
+    let executable = |path: &Path| -> io::Result<bool> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() {
+            return Ok(false);
+        }
+        match faccessat(AT_FDCWD, path, AccessFlags::X_OK, AtFlags::AT_EACCESS) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let error = io::Error::from(error);
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::PermissionDenied
+                ) {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    };
+    if compiler.as_bytes().contains(&b'/') {
+        let path = cwd.join(program);
+        return executable(&path).ok()?.then_some(path);
+    }
+    // An absent PATH has platform-specific exec defaults. Preserve the
+    // original direct exec instead of inventing an executable search policy.
+    for directory in std::env::split_paths(search?) {
+        let path = cwd.join(directory).join(program);
+        if executable(&path).ok()? {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn load_state(path: &str) -> BreakerState {
@@ -398,16 +535,26 @@ fn open_breaker_lock(path: &str) -> Option<std::fs::File> {
         .ok()
 }
 
-fn try_lock_breaker(path: &str) -> Option<std::fs::File> {
-    let lock = open_breaker_lock(path)?;
-    lock.try_lock().ok()?;
-    Some(lock)
+struct BreakerGuard(std::fs::File);
+
+impl Drop for BreakerGuard {
+    fn drop(&mut self) {
+        // A concurrently forked child can retain the open file description.
+        // End this transaction's lock when its owner finishes.
+        let _ = self.0.unlock();
+    }
 }
 
-fn try_read_breaker(path: &str) -> Option<std::fs::File> {
+fn try_lock_breaker(path: &str) -> Option<BreakerGuard> {
+    let lock = open_breaker_lock(path)?;
+    lock.try_lock().ok()?;
+    Some(BreakerGuard(lock))
+}
+
+fn try_read_breaker(path: &str) -> Option<BreakerGuard> {
     let lock = open_breaker_lock(path)?;
     lock.try_lock_shared().ok()?;
-    Some(lock)
+    Some(BreakerGuard(lock))
 }
 
 /// Publish one complete record with atomic rename. The caller owns the
@@ -485,6 +632,72 @@ const HELLO: &str = "{\"kind\":\"hello\",\
 /// to grow the wrapper's allocation indefinitely before sending one.
 const MAX_REPLY_BYTES: u64 = 64 * 1024;
 
+/// An unwind must not turn accepted work into an unrelated compiler retry.
+/// This fence belongs to the whole wrapper invocation, including reconnects
+/// and breaker bookkeeping after a response. Once set, it never reopens.
+/// Explicit, successfully parsed writer-return/settlement replies retain their
+/// existing normal fallback path; an unexpected panic gains no such authority.
+#[derive(Clone, Default)]
+struct PanicFence {
+    state: Arc<AtomicU8>,
+}
+
+impl PanicFence {
+    const RETRY_FORBIDDEN: u8 = 1;
+    const PANIC_RECORDED: u8 = 2;
+
+    fn forbid_retry(&self) {
+        self.state.fetch_or(Self::RETRY_FORBIDDEN, Ordering::SeqCst);
+    }
+
+    fn install_recording_hook(&self) {
+        let state = Arc::clone(&self.state);
+        // The hook also covers relay threads. Recording one bounded fact
+        // requires no allocation, lock or Cargo-visible write during a panic.
+        // A failed relay still disconnects its completion channel normally.
+        std::panic::set_hook(Box::new(move |_| {
+            state.fetch_or(Self::PANIC_RECORDED, Ordering::SeqCst);
+        }));
+    }
+
+    fn permits_panic_retry(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == Self::PANIC_RECORDED
+    }
+}
+
+// Fault injection exists only in the Rust test executable. Shipping wrappers
+// do not recognize a fault environment or expose an injection command.
+#[cfg(test)]
+std::thread_local! {
+    static PANIC_FIXTURE_SITE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static PANIC_FIXTURE_CALLER_LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn panic_fixture_selected(site: &str) -> bool {
+    PANIC_FIXTURE_SITE.with(|selected| selected.get() == Some(site))
+}
+
+#[cfg(test)]
+fn inject_panic_fixture(site: &str) -> ! {
+    let marker = std::env::var_os("RABS_PANIC_FAULT_MARKER").expect("fault marker configured");
+    std::fs::write(marker, site).expect("fault site recorded");
+    panic!("explicit wrapper panic fixture at {site}");
+}
+
+#[cfg(test)]
+fn panic_fixture(site: &str) {
+    if site == "before-consult" && panic_fixture_selected("caller-lost") {
+        // This is an explicit lost-caller oracle, not evidence of real procfs
+        // identity support on the host executing the regression.
+        PANIC_FIXTURE_CALLER_LOST.set(true);
+        inject_panic_fixture("caller-lost");
+    }
+    if panic_fixture_selected(site) {
+        inject_panic_fixture(site);
+    }
+}
+
 /// A socket timeout is an idle timeout for ONE system call. A peer that
 /// trickles bytes can therefore keep `read_line`/`write_all` alive forever
 /// if each call gets the original budget. Both handshake and decision,
@@ -492,6 +705,7 @@ const MAX_REPLY_BYTES: u64 = 64 * 1024;
 struct ConsultStream {
     stream: UnixStream,
     deadline: Instant,
+    panic_fence: PanicFence,
 }
 
 impl ConsultStream {
@@ -581,7 +795,7 @@ fn read_reply_bounded(reader: &mut BufReader<ConsultStream>, max_bytes: u64) -> 
 /// artifact on the request path; they get a larger (but still bounded)
 /// decision budget than a shadow consult. `RABS_LIVE_DECISION_MS`
 /// overrides it.
-const LIVE_DECISION_TIMEOUT_MS: u32 = 2_000;
+const LIVE_DECISION_TIMEOUT_MS: u32 = 15_000;
 /// A served reply carries the transcript (hex): bounded far above any
 /// capped-lint dependency transcript the daemon publishes.
 const MAX_LIVE_REPLY_BYTES: u64 = 4 * 1024 * 1024;
@@ -608,9 +822,15 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 enum Live {
     /// Run the real compiler as if RABS were absent.
     PassThrough,
-    /// Every declared output is installed and verified: replay stderr and
-    /// exit 0 WITHOUT running the compiler.
-    Served(Vec<u8>),
+    /// Every declared output is installed and verified: replay stdout/stderr and
+    /// exit 0 WITHOUT running the compiler or linker.
+    Served {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        /// Installation includes final transcript delivery. A terminal reply
+        /// cannot replace the original deadline with a fresh output budget.
+        install_deadline: Instant,
+    },
     /// Run the compiler as the admitted attempt with exactly `env`, then
     /// report completion on `session`.
     Execute {
@@ -620,6 +840,9 @@ enum Live {
     },
     /// An accepted hit with an unknown outcome, or a cancelled caller.
     FailClosed(String),
+    /// Metadata may have reached Cargo, or its stderr writer may still be
+    /// blocked. Exit without another stderr write or any compiler fallback.
+    FailClosedSilently,
 }
 
 fn live_decision_timeout_ms(breaker_budget_ms: u32) -> u32 {
@@ -634,41 +857,25 @@ fn live_decision_timeout_ms(breaker_budget_ms: u32) -> u32 {
 /// caller was captured, however, losing that exact birth identity is terminal.
 /// Never recapture a reparented wrapper as a new, apparently healthy request.
 fn caller_still_owned(owner: Option<supervision::Owner>) -> bool {
+    #[cfg(test)]
+    if PANIC_FIXTURE_CALLER_LOST.get() {
+        return false;
+    }
     owner.is_none_or(supervision::Owner::can_acknowledge_capture)
 }
 
 fn stop_if_caller_lost(owner: Option<supervision::Owner>) {
     if !caller_still_owned(owner) {
-        eprintln!("rabs-wrap: original compiler caller disappeared; refusing further work");
+        // The vanished caller may have left an open, unread stderr pipe.
+        // Reporting cancellation through it must not strand this wrapper.
         std::process::exit(1);
     }
-}
-
-/// The full live request, or `None` when it cannot be represented
-/// exactly (non-UTF-8 environment) or exceeds the frame bound — such
-/// requests stay names-only shadow consults.
-fn live_request_frame(args: &[String], cwd: &str) -> Option<String> {
-    let mut env = Vec::new();
-    for (name, value) in std::env::vars_os() {
-        let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) else {
-            return None;
-        };
-        env.push(format!("[{},{}]", json_string(&name), json_string(&value)));
-    }
-    let argv_json: Vec<String> = args.iter().map(|a| json_string(a)).collect();
-    let frame = format!(
-        "{{\"kind\":\"rustc-request\",\"argv\":[{}],\"cwd\":{},\"env\":[{}],\"wait_for_inflight\":true}}",
-        argv_json.join(","),
-        json_string(cwd),
-        env.join(","),
-    );
-    (frame.len() <= MAX_REQUEST_BYTES).then_some(frame)
 }
 
 /// Interpret a live decision. `Err(())` = the daemon failed us (breaker).
 fn live_outcome(
     reply: &reply_json::Value,
-    mut reader: BufReader<ConsultStream>,
+    reader: BufReader<ConsultStream>,
     owned: &impl Fn() -> bool,
 ) -> Result<Live, ()> {
     if !owned() {
@@ -676,6 +883,8 @@ fn live_outcome(
             "original compiler caller disappeared".into(),
         ));
     }
+    #[cfg(test)]
+    panic_fixture("before-decision");
     match reply.get("decision").and_then(reply_json::Value::as_str) {
         Some("pass-through") => Ok(Live::PassThrough),
         Some("execute") => {
@@ -697,63 +906,23 @@ fn live_outcome(
                 })
                 .collect::<Option<Vec<_>>>()
                 .ok_or(())?;
+            reader.get_ref().panic_fence.forbid_retry();
+            #[cfg(test)]
+            panic_fixture("local-execute-grant");
             Ok(Live::Execute {
                 session: Box::new(reader),
                 attempt: attempt.to_owned(),
                 env,
             })
         }
+        Some("remote") => remote::outcome(reply, reader, owned),
         Some("hit") => {
             // Decline before accepting output writes from an older daemon:
             // its publications belong to the pre-custody key namespace.
             if !capture::supported(reply) {
                 return Ok(Live::PassThrough);
             }
-            // Commit to waiting: from here on the daemon may write outputs,
-            // so this process must not run the compiler unless a complete,
-            // typed answer confirms that the install writer returned. Losing
-            // a connection does not prove that its daemon or writer died.
-            let Some(deadline) = Instant::now().checked_add(install_wait()) else {
-                return Ok(Live::FailClosed(
-                    "RABS install deadline is not representable".into(),
-                ));
-            };
-            if singleflight::write_owned(
-                &mut reader,
-                b"{\"kind\":\"rustc-accept\"}\n",
-                deadline,
-                owned,
-            )
-            .is_err()
-            {
-                return Ok(Live::FailClosed(
-                    "the RABS cache-hit acceptance could not be confirmed".into(),
-                ));
-            }
-            match singleflight::read_owned_reply(&mut reader, MAX_LIVE_REPLY_BYTES, deadline, owned)
-            {
-                Ok(line) => Ok(accepted_install_reply(&line)),
-                // A socket read timeout surfaces as WouldBlock (EAGAIN) on
-                // Linux and TimedOut elsewhere; both mean "still alive, no
-                // answer", which is never evidence that the writer returned.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    Ok(Live::FailClosed(
-                        "the RABS daemon accepted a cache hit but did not finish installing it"
-                            .into(),
-                    ))
-                }
-                // Caller loss, EOF/reset, invalid UTF-8, oversized or truncated
-                // frames all fail closed. Closing our connection does not stop
-                // an independently owned daemon writer or authorize fallback.
-                Err(error) => Ok(Live::FailClosed(format!(
-                    "the RABS cache-hit install outcome is unknown: {error}"
-                ))),
-            }
+            metadata::outcome(reply, reader, owned)
         }
         _ => Err(()),
     }
@@ -762,7 +931,7 @@ fn live_outcome(
 /// Decode an answer after the wrapper accepted a hit. This deliberately
 /// returns `Live`, never `Result`: malformed replies must not reach the breaker's
 /// ordinary error path, which runs the compiler over an uncertain output tree.
-fn accepted_install_reply(line: &str) -> Live {
+fn accepted_install_reply(line: &str, install_deadline: Instant) -> Live {
     let Some(answer) = reply_json::parse(line) else {
         return Live::FailClosed("malformed install answer".into());
     };
@@ -776,20 +945,33 @@ fn accepted_install_reply(line: &str) -> Live {
                 .and_then(reply_json::Value::as_bool)
                 == Some(true) =>
         {
+            let stdout = match answer.get("stdout_hex") {
+                None => Vec::new(),
+                Some(raw) => match raw.as_str().and_then(hex_decode) {
+                    Some(bytes) => bytes,
+                    None => return Live::FailClosed("malformed served stdout transcript".into()),
+                },
+            };
             answer
                 .get("stderr_hex")
                 .and_then(reply_json::Value::as_str)
                 .and_then(hex_decode)
                 .map_or_else(
                     || Live::FailClosed("malformed served transcript".into()),
-                    Live::Served,
+                    |stderr| Live::Served {
+                        stdout,
+                        stderr,
+                        install_deadline,
+                    },
                 )
         }
         Some("serve-failed")
             if answer
                 .get("writer_returned")
                 .and_then(reply_json::Value::as_bool)
-                == Some(true) =>
+                == Some(true)
+                && metadata::exposure_flag(&answer) == Some(false)
+                && metadata::output_exposure_flag(&answer) == Some(false) =>
         {
             Live::PassThrough
         }
@@ -797,8 +979,130 @@ fn accepted_install_reply(line: &str) -> Live {
     }
 }
 
+/// Authenticate the connected descriptor, including on singleflight reconnect.
+/// A path or a handshake field cannot establish who receives the compiler env.
+fn require_edge_owner(stream: &UnixStream, expected_uid: u32) -> io::Result<()> {
+    // Keep unsupported platforms warning-free without adding statements to
+    // cfg_select's expression arms (whose enclosing braces are stripped).
+    let _ = stream;
+    let peer_uid: io::Result<u32> = std::cfg_select! {
+        any(target_os = "linux", target_os = "android") => Ok(
+            nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)?.uid(),
+        ),
+        any(
+            target_vendor = "apple",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ) => Ok(nix::unistd::getpeereid(stream)?.0.as_raw()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no Unix peer credential adapter on this platform",
+        )),
+    };
+    if peer_uid? != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "RABS edge socket peer is owned by a different user",
+        ));
+    }
+    Ok(())
+}
+
+/// Establish a bounded socket connection without spawning an OS thread on Linux.
+/// Spawning a thread per compiler invocation under the 25ms connect budget
+/// suffers scheduler timeouts on busy build hosts; non-blocking AF_UNIX connect
+/// completes directly on the calling thread in microseconds while preserving
+/// exact deadline, backlog retry, peer-UID, and caller-ownership enforcement.
+#[cfg(target_os = "linux")]
+fn connect_owned(
+    socket: &str,
+    timeout: Duration,
+    owned: &impl Fn() -> bool,
+) -> io::Result<UnixStream> {
+    use nix::errno::Errno;
+    use nix::sys::socket::{
+        AddressFamily, SockFlag, SockType, UnixAddr, connect, getpeername, getsockopt,
+        socket as raw_socket, sockopt,
+    };
+    use std::os::fd::AsRawFd;
+
+    if !owned() {
+        return Err(io::Error::other("original compiler caller disappeared"));
+    }
+    let addr = UnixAddr::new(Path::new(socket)).map_err(io::Error::from)?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("RABS connect deadline overflow"))?;
+    let owner_uid = nix::unistd::geteuid().as_raw();
+    loop {
+        if !owned() {
+            return Err(io::Error::other("original compiler caller disappeared"));
+        }
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "RABS connect deadline",
+            ));
+        };
+        let fd = raw_socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+            None,
+        )
+        .map_err(io::Error::from)?;
+        match connect(fd.as_raw_fd(), &addr) {
+            Ok(()) => {
+                let stream = UnixStream::from(fd);
+                stream.set_nonblocking(false)?;
+                require_edge_owner(&stream, owner_uid)?;
+                return Ok(stream);
+            }
+            Err(Errno::EAGAIN | Errno::EINTR) => {
+                std::thread::sleep(remaining.min(Duration::from_millis(2)));
+            }
+            Err(Errno::EINPROGRESS) => loop {
+                if !owned() {
+                    return Err(io::Error::other("original compiler caller disappeared"));
+                }
+                let Some(left) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "RABS connect deadline",
+                    ));
+                };
+                match getpeername::<UnixAddr>(fd.as_raw_fd()) {
+                    Ok(_) => {
+                        let stream = UnixStream::from(fd);
+                        stream.set_nonblocking(false)?;
+                        require_edge_owner(&stream, owner_uid)?;
+                        return Ok(stream);
+                    }
+                    Err(Errno::ENOTCONN) => {
+                        match getsockopt(&fd, sockopt::SocketError).map_err(io::Error::from)? {
+                            0 => std::thread::sleep(left.min(Duration::from_millis(2))),
+                            code => return Err(io::Error::from_raw_os_error(code)),
+                        }
+                    }
+                    Err(error) => return Err(io::Error::from(error)),
+                }
+            },
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+}
+
 /// Establish a bounded socket connection. The helper thread has no authority
 /// to send protocol frames or accept an installation.
+#[cfg(not(target_os = "linux"))]
 fn connect_owned(
     socket: &str,
     timeout: Duration,
@@ -810,7 +1114,11 @@ fn connect_owned(
     let (sender, receiver) = std::sync::mpsc::channel();
     let socket_owned = socket.to_owned();
     std::thread::Builder::new().spawn(move || {
-        let _ = sender.send(UnixStream::connect(socket_owned));
+        let result = UnixStream::connect(socket_owned).and_then(|stream| {
+            require_edge_owner(&stream, nix::unistd::geteuid().as_raw())?;
+            Ok(stream)
+        });
+        let _ = sender.send(result);
     })?;
     let deadline = Instant::now()
         .checked_add(timeout)
@@ -842,8 +1150,9 @@ fn consult(
     socket: &str,
     connect_timeout_ms: u32,
     decision_timeout_ms: u32,
-    args: &[String],
+    request: &request_frame::RequestFrame,
     owned: &impl Fn() -> bool,
+    panic_fence: &PanicFence,
 ) -> Result<Live, ()> {
     if !owned() {
         return Err(());
@@ -854,86 +1163,68 @@ fn consult(
         owned,
     )
     .map_err(|_| ())?;
-    let cwd = std::env::current_dir()
-        .map_err(|_| ())?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| ())?;
-    let live_frame = live_request_frame(args, &cwd);
-    let may_wait = live_frame.is_some();
-    let budget = Duration::from_millis(u64::from(if live_frame.is_some() {
+    let budget = Duration::from_millis(u64::from(if request.live {
         live_decision_timeout_ms(decision_timeout_ms)
     } else {
         decision_timeout_ms
     }));
     let deadline = Instant::now().checked_add(budget).ok_or(())?;
-    let mut reader = BufReader::new(ConsultStream { stream, deadline });
+    let mut reader = BufReader::new(ConsultStream {
+        stream,
+        deadline,
+        panic_fence: panic_fence.clone(),
+    });
 
-    singleflight::write_owned(&mut reader, HELLO.as_bytes(), deadline, owned).map_err(|_| ())?;
-    singleflight::write_owned(&mut reader, b"\n", deadline, owned).map_err(|_| ())?;
-    let line = singleflight::read_owned_reply(&mut reader, MAX_REPLY_BYTES, deadline, owned)
-        .map_err(|_| ())?;
-    if !line.contains("hello-ok") {
-        return Err(());
-    }
+    singleflight::handshake(&mut reader, deadline, owned).map_err(|_| ())?;
 
-    // Live request (full argv, cwd and environment, so the daemon can key
-    // the exact action), or the names-only S4 shadow observation when the
-    // request cannot be represented exactly.
-    let frame = match live_frame {
-        Some(frame) => frame,
-        None => {
-            let argv_json: Vec<String> = args.iter().map(|a| json_string(a)).collect();
-            let env_names: Vec<String> = std::env::vars_os()
-                .filter_map(|(name, _)| name.into_string().ok())
-                .filter(|name| name.starts_with("CARGO") || name.starts_with("RUSTC"))
-                .map(|name| json_string(&name))
-                .collect();
-            format!(
-                "{{\"kind\":\"consult\",\"argv\":[{}],\"cwd\":{},\"env_names\":[{}]}}",
-                argv_json.join(","),
-                json_string(&cwd),
-                env_names.join(","),
-            )
-        }
-    };
+    let frame = &request.text;
     singleflight::write_owned(&mut reader, frame.as_bytes(), deadline, owned).map_err(|_| ())?;
     singleflight::write_owned(&mut reader, b"\n", deadline, owned).map_err(|_| ())?;
     singleflight::read_decision(
         reader,
-        &frame,
+        frame,
         budget,
-        may_wait,
+        request.live,
         socket,
         Duration::from_millis(u64::from(connect_timeout_ms)),
         owned,
     )
 }
 
-/// Did the daemon actually answer this consult, or only admit that it
-/// could not?
-///
-/// The breaker exists to notice a daemon that is not serving us. A
-/// `decision` frame in `shadow-error` mode is the daemon reporting its
-/// OWN failure — counting that as a healthy attempt keeps the breaker
-/// closed against a daemon that is answering nothing useful, so the
-/// wrapper pays the consult latency on every single rustc invocation for
-/// as long as the fault lasts. It is a failed attempt.
-///
-/// Deliberately string-shaped, not serde: the wrapper's whole budget is
-/// p95 <10 ms and it hand-rolls its JSON by design.
-fn consult_succeeded(reply: &str) -> bool {
-    if !reply.contains("\"kind\":\"decision\"") {
-        return false; // refusal, garbage, or a truncated line
+/// A shadow reply can confirm a healthy observation, including a degraded
+/// coordinator, but can only return the invocation to the local compiler.
+fn shadow_pass_through(reply: &reply_json::Value) -> bool {
+    use reply_json::Value;
+
+    reply.get("kind").and_then(Value::as_str) == Some("decision")
+        && reply.get("decision").and_then(Value::as_str) == Some("pass-through")
+        && matches!(
+            reply.get("mode").and_then(Value::as_str),
+            Some("shadow" | "shadow-coord-degraded" | "unshadowed")
+        )
+}
+
+/// Opt-in diagnostics for observations that never reached a cache action.
+/// Keep the original compiler environment intact, including the trace knob.
+fn trace_bypass(reason: &str, args: &[String]) {
+    if std::env::var_os("RABS_WRAP_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
     }
-    !reply.contains("\"mode\":\"shadow-error\"")
+    let unit = args
+        .windows(2)
+        .find(|pair| pair[0] == "--crate-name")
+        .map_or("?", |pair| pair[1].as_str());
+    let unit: String = unit.chars().take(80).collect();
+    eprintln!("rabs-wrap: observation bypass: {reason}; crate={unit:?}");
 }
 
 fn observe_with_breaker(
+    kind: InvocationKind,
     socket: &str,
     path: &str,
     args: &[String],
     owner: Option<supervision::Owner>,
+    panic_fence: &PanicFence,
 ) -> Live {
     let owned = || caller_still_owned(owner);
     if !owned() {
@@ -947,6 +1238,7 @@ fn observe_with_breaker(
     // whole window, which makes "one probe per cooldown" exact.
     let (probe_guard, probing_state, connect_timeout_ms, decision_timeout_ms) = {
         let Some(mut guard) = try_read_breaker(path) else {
+            trace_bypass("breaker-lock-busy", args);
             return Live::PassThrough;
         };
         let mut state = load_state(path);
@@ -964,7 +1256,10 @@ fn observe_with_breaker(
             now = now_ms();
         }
         match decide(&policy, &state, now) {
-            ConnectDecision::SkipToLocal => return Live::PassThrough,
+            ConnectDecision::SkipToLocal => {
+                trace_bypass("breaker-open", args);
+                return Live::PassThrough;
+            }
             ConnectDecision::Attempt {
                 connect_timeout_ms,
                 decision_timeout_ms,
@@ -972,37 +1267,58 @@ fn observe_with_breaker(
             ConnectDecision::Probe {
                 connect_timeout_ms,
                 decision_timeout_ms,
-            } => {
-                // Do not probe unless the reservation was actually published.
-                // Ignoring a write failure permits a storm of same-window probes.
-                let probing = state.probe_started(now);
-                if store_state(path, &probing).is_err() {
-                    return Live::PassThrough;
-                }
-                (
-                    Some(guard),
-                    Some(probing),
-                    connect_timeout_ms,
-                    decision_timeout_ms,
-                )
-            }
+            } => (
+                Some(guard),
+                Some(state.probe_started(now)),
+                connect_timeout_ms,
+                decision_timeout_ms,
+            ),
         }
     };
+    // An invocation too large for even a names-only observation stays local.
+    // It supplies no evidence of daemon health and consumes no probe window.
+    let request = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| request_frame::prepare(kind, args, cwd.to_str()?, std::env::vars_os));
+    let Some(request) = request else {
+        trace_bypass("request-unrepresentable", args);
+        return Live::PassThrough;
+    };
+    if let Some(probing) = &probing_state
+        && store_state(path, probing).is_err()
+    {
+        trace_bypass("probe-reservation-write-failed", args);
+        return Live::PassThrough;
+    }
     let outcome = consult(
         socket,
         connect_timeout_ms,
         decision_timeout_ms,
-        args,
+        &request,
         &owned,
+        panic_fence,
     );
+    #[cfg(test)]
+    panic_fixture("after-consult");
+    // A metadata writer can still be blocked on Cargo's stderr pipe. Neither
+    // cancellation reporting nor breaker bookkeeping may turn this into a
+    // fresh stderr write or a compiler retry.
+    if matches!(outcome, Ok(Live::FailClosedSilently)) {
+        return Live::FailClosedSilently;
+    }
     if !owned() {
         // Cancellation is neither daemon failure nor evidence of its health.
         // An abandoned probe keeps its already published cooldown reservation;
         // the lock still drops here, and no compiler or install is retried.
         return Live::FailClosed("original compiler caller disappeared".into());
     }
+    match &outcome {
+        Err(()) => trace_bypass("daemon-consult-failed", args),
+        Ok(Live::PassThrough) => trace_bypass("daemon-pass-through", args),
+        _ => {}
+    }
     let attempt = match &outcome {
-        Ok(Live::FailClosed(_)) | Err(()) => AttemptOutcome::Failed,
+        Ok(Live::FailClosed(_) | Live::FailClosedSilently) | Err(()) => AttemptOutcome::Failed,
         Ok(_) => AttemptOutcome::Succeeded,
     };
     match (probe_guard, probing_state) {
@@ -1011,9 +1327,11 @@ fn observe_with_breaker(
         }
         _ => {
             // Fold this outcome into the CURRENT record: concurrent attempts
-            // each contribute (success resets, failures count). A contended
-            // record is skipped — the breaker is advisory, never a queue.
-            if let Some(_guard) = try_lock_breaker(path) {
+            // each contribute (success resets, failures count). Skip lock and
+            // disk churn when a healthy attempt observes an already-fresh state.
+            if (attempt != AttemptOutcome::Succeeded || load_state(path) != BreakerState::fresh())
+                && let Some(_guard) = try_lock_breaker(path)
+            {
                 let current = load_state(path);
                 let _ = store_outcome(path, &on_outcome(&policy, &current, attempt, now_ms()));
             }
@@ -1083,7 +1401,6 @@ fn forward_compiler_bytes(sink: &mut impl Write, bytes: &[u8]) -> io::Result<()>
     }
 }
 
-const COMPILER_POLL: Duration = Duration::from_millis(20);
 /// This starts only AFTER the supervised compiler has stopped. It does not
 /// impose a new runtime limit on a healthy, still-executing compiler.
 const OUTPUT_DRAIN_BUDGET: Duration = Duration::from_secs(5);
@@ -1137,6 +1454,7 @@ fn collect_compiler_output(
     let mut drain_deadline = None;
     let mut out = None;
     let mut err = None;
+    let started = Instant::now();
     loop {
         if !owned() {
             return Err(io::Error::other("original compiler caller disappeared"));
@@ -1172,8 +1490,9 @@ fn collect_compiler_output(
                 });
             }
         }
-        let pause = drain_deadline.map_or(COMPILER_POLL, |deadline| {
-            COMPILER_POLL.min(deadline.saturating_duration_since(Instant::now()))
+        let poll = supervision::poll_interval(started.elapsed());
+        let pause = drain_deadline.map_or(poll, |deadline| {
+            poll.min(deadline.saturating_duration_since(Instant::now()))
         });
         std::thread::sleep(pause);
     }
@@ -1186,14 +1505,56 @@ fn exit_like(status: std::process::ExitStatus) -> ! {
         std::process::exit(code);
     }
     if let Some(signal) = status.signal() {
-        // Re-raise on ourselves (no unsafe, no extra dependency): the
-        // parent then observes the compiler's signal, not an exit code.
-        let _ = std::process::Command::new("kill")
-            .args(["-s", &signal.to_string(), &std::process::id().to_string()])
-            .status();
+        // Rust ignores SIGPIPE, and the caller can leave signals blocked or
+        // handled. Restore the default, unblock this signal, and raise it
+        // natively, without a PATH lookup or a helper process.
+        let _ = signal_hook::low_level::emulate_default_handler(signal);
+        // Some terminal signals are outside signal-hook's default-action
+        // table. Still try native delivery before the last-resort exit code.
+        let _ = signal_hook::low_level::raise(signal);
         std::process::exit(128 + signal);
     }
     std::process::exit(1);
+}
+
+fn is_executable_file_busy(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::ExecutableFileBusy || error.raw_os_error() == Some(26)
+}
+
+/// ETXTBSY means the compiler did not start. Before every new attempt,
+/// recheck the same caller. None is terminal cancellation and must stay silent.
+fn start_while_owned<T>(
+    owned: impl Fn() -> bool,
+    mut start: impl FnMut() -> io::Result<T>,
+) -> Option<io::Result<T>> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while owned() {
+        match start() {
+            Err(_) if !owned() => return None,
+            Err(error) if is_executable_file_busy(&error) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result => return Some(result),
+        }
+    }
+    None
+}
+
+fn exec_compiler(
+    real_rustc: &OsStr,
+    argv0: &OsStr,
+    args: &[OsString],
+    owner: Option<supervision::Owner>,
+) -> ! {
+    let mut command = std::process::Command::new(real_rustc);
+    command.arg0(argv0).args(args);
+    // A successful Unix exec never returns to the wrapper.
+    let start = || -> io::Result<()> { Err(command.exec()) };
+    let Some(Err(error)) = start_while_owned(|| caller_still_owned(owner), start) else {
+        std::process::exit(1);
+    };
+    eprintln!("rabs-wrap: exec {}: {error}", real_rustc.to_string_lossy());
+    std::process::exit(127);
 }
 
 /// Run the admitted compiler with exact environment and live streams, then
@@ -1201,24 +1562,27 @@ fn exit_like(status: std::process::ExitStatus) -> ! {
 /// Overflowed, abandoned or unacknowledged captures are never published.
 /// Cache-population failure preserves compiler status; incomplete IO delivery
 /// refuses an otherwise successful result. Nonzero compiler exits/signals win.
+#[allow(clippy::too_many_arguments)]
 fn run_attempt(
+    kind: InvocationKind,
     real_rustc: &OsStr,
+    argv0: &OsStr,
     args: &[OsString],
     mut session: BufReader<ConsultStream>,
     attempt: &str,
     env: &[(String, String)],
     owner: supervision::Owner,
 ) -> ! {
-    let mut child = match supervision::spawn(real_rustc, args, env, owner) {
+    // This stays set even if spawn fails: only the explicit, known-unstarted
+    // error branch below may choose the original compiler after admission.
+    session.get_ref().panic_fence.forbid_retry();
+    let mut child = match supervision::spawn(real_rustc, argv0, args, env, owner) {
         Ok(child) => child,
         Err(_) => {
             // No compiler started. Abandon admission and become the original
             // compiler, rather than leave an unsupervised observed child.
             drop(session);
-            stop_if_caller_lost(Some(owner));
-            let error = std::process::Command::new(real_rustc).args(args).exec();
-            eprintln!("rabs-wrap: exec {}: {error}", real_rustc.to_string_lossy());
-            std::process::exit(127);
+            exec_compiler(real_rustc, argv0, args, Some(owner));
         }
     };
     let stdout = child.stdout.take();
@@ -1287,7 +1651,7 @@ fn run_attempt(
         // A report is not publication consent. Hold Cargo's output lifetime
         // until capture is acknowledged, using one bounded deadline. No ACK
         // means no publication, including a receipt arriving after timeout.
-        let _ = capture::finish(&mut session, attempt, &frame, || {
+        let _ = capture::finish(kind, &mut session, attempt, &frame, || {
             owner.can_acknowledge_capture()
         });
     }
@@ -1296,35 +1660,143 @@ fn run_attempt(
 }
 
 fn main() {
+    if let Some(info) = rabs_protocol::release_authorization::build_info_for_args(
+        "rabs-wrap",
+        std::env::args_os().skip(1),
+    ) {
+        println!("{info}");
+        return;
+    }
     supervision::run_if_guard();
-    let mut argv = std::env::args_os().skip(1);
-    let Some(real_rustc) = argv.next() else {
-        eprintln!("rabs-wrap: usage: rabs-wrap <real-rustc> <args…>");
+    let Some(invocation) = invocation(std::env::args_os(), |kind| {
+        let (primary, sidecar) = match kind {
+            InvocationKind::NativeArchive => ("RABS_REAL_AR", "RCH_REAL_AR"),
+            InvocationKind::NativeC => ("RABS_REAL_CC", "RCH_REAL_CC"),
+            InvocationKind::NativeCxx => ("RABS_REAL_CXX", "RCH_REAL_CXX"),
+            InvocationKind::NativeLink => ("RABS_REAL_LD", "RCH_REAL_LD"),
+            InvocationKind::Rustc => unreachable!("rustc supplies its program in argv"),
+        };
+        std::env::var_os(primary).or_else(|| std::env::var_os(sidecar))
+    }) else {
+        eprintln!(
+            "rabs-wrap: usage: rabs-wrap <real-rustc> <args…> or rabs-wrap --native-ar|--native-cc|--native-cxx|--native-link <real-tool> <args…>; native entrypoints require their RABS_REAL_AR/CC/CXX/LD (or RCH_REAL_*) program"
+        );
         std::process::exit(2);
     };
-    let args: Vec<OsString> = argv.collect();
+    run_wrapper(invocation.kind, &invocation.program, &invocation.args);
+}
+
+/// Keep optional wrapper failures out of Cargo's diagnostic stream. The real
+/// compiler invocation is retained outside the unwind boundary byte-for-byte;
+/// a panic before any authority/exposure runs that exact original chain. An
+/// accepted operation, lost original caller, or uncertain ownership check
+/// instead exits silently, including when a relay still holds stderr's lock.
+fn run_wrapper(kind: InvocationKind, real_rustc: &OsStr, args: &[OsString]) -> ! {
+    if is_probe(kind, args) {
+        exec_compiler(real_rustc, real_rustc, args, None);
+    }
+    let panic_fence = PanicFence::default();
+    panic_fence.install_recording_hook();
+    // Capture once, before optional work. An incomplete capture is distinct
+    // from a completed, unsupported capture: a panic cannot adopt a new
+    // parent or treat uncertainty as permission to run another compiler.
+    let original_owner = std::cell::Cell::new(None);
+    let outcome: Result<(), _> = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(test)]
+        panic_fixture("owner-capture");
+        let owner = supervision::Owner::capture().ok();
+        original_owner.set(Some(owner));
+        // Terminal I/O, unsupported supervision, and unavailable procfs
+        // require the original compiler. A cache hit or remote offer would
+        // otherwise bypass that compiler before run_attempt checks ownership.
+        match owner {
+            Some(owner) => run_wrapper_inner(kind, real_rustc, args, owner, &panic_fence),
+            None => exec_compiler(real_rustc, real_rustc, args, None),
+        }
+    }));
+    let ownership = if outcome.is_err() && panic_fence.permits_panic_retry() {
+        original_owner
+            .get()
+            .map(|owner| catch_unwind(AssertUnwindSafe(|| caller_still_owned(owner))))
+    } else {
+        None
+    };
+    if matches!(ownership.as_ref(), Some(Ok(true))) {
+        exec_compiler(real_rustc, real_rustc, args, original_owner.get().flatten());
+    }
+    // Do not print, join relays, or drop an arbitrary panic payload here.
+    // Process exit releases the socket and lets the existing compiler guard
+    // settle any owned group; it never starts a replacement compiler.
+    std::process::exit(1);
+}
+
+fn run_wrapper_inner(
+    kind: InvocationKind,
+    real_rustc: &OsStr,
+    args: &[OsString],
+    owner: supervision::Owner,
+    panic_fence: &PanicFence,
+) -> ! {
+    #[cfg(test)]
+    panic_fixture("before-consult");
 
     // Probes and unrepresentable argv: no state, no socket, no consult.
-    if let Some(consult_argv) = shadow_argv(&real_rustc, &args) {
-        let owner = supervision::Owner::capture().ok();
-        stop_if_caller_lost(owner);
-        // The consult argv is the FULL command the compiler runs:
-        // argv[0] is the real tool (the daemon stats it for the
-        // toolchain-identity key component and records it as argv0),
-        // followed by every rustc argument. Sending only the args would
-        // leave the daemon statting `--crate-name` and mislabeling
-        // receipts.
-        let decision = observe_with_breaker(&socket_path(), &breaker_path(), &consult_argv, owner);
+    let observation = shadow_argv(kind, real_rustc, args).and_then(|mut argv| {
+        let selected = compiler_for_observation(
+            real_rustc,
+            std::env::var_os("PATH").as_deref(),
+            &std::env::current_dir().ok()?,
+        )?;
+        argv[0] = selected.to_str()?.to_owned();
+        Some((selected, argv))
+    });
+    if let Some((selected, consult_argv)) = observation {
+        stop_if_caller_lost(Some(owner));
+        // Name the selected executable before every original rustc argument.
+        // The daemon stats this absolute path for toolchain identity. The
+        // guard separately preserves Cargo's original argv[0] when executing
+        // that selected file. Sending only the rustc arguments would leave
+        // the daemon statting `--crate-name` and mislabeling receipts.
+        let decision = observe_with_breaker(
+            kind,
+            &socket_path(),
+            &breaker_path(),
+            &consult_argv,
+            Some(owner),
+            panic_fence,
+        );
+        if matches!(decision, Live::FailClosedSilently) {
+            std::process::exit(1);
+        }
         // Every return path, including errors, an open/contended breaker,
         // legacy decisions and writer-returned fallback, keeps this fence.
-        stop_if_caller_lost(owner);
+        stop_if_caller_lost(Some(owner));
         match decision {
             Live::PassThrough => {}
-            Live::Served(stderr) => {
+            Live::Served {
+                stdout,
+                stderr,
+                install_deadline,
+            } => {
+                panic_fence.forbid_retry();
                 // The daemon installed and verified every declared output;
-                // this is the compiler's exact transcript for this out-dir.
-                let mut sink = io::stderr();
-                if sink.write_all(&stderr).and_then(|()| sink.flush()).is_err() {
+                // this is the tool's exact transcript for this out-dir.
+                // Both stdout and stderr replay byte-identically under the
+                // original install budget; partial delivery is terminal and
+                // never runs another compiler or linker.
+                if !stdout.is_empty()
+                    && metadata::deliver_transcript(io::stdout(), stdout, install_deadline, &|| {
+                        caller_still_owned(Some(owner))
+                    })
+                    .is_err()
+                {
+                    std::process::exit(1);
+                }
+                if metadata::deliver_transcript(io::stderr(), stderr, install_deadline, &|| {
+                    caller_still_owned(Some(owner))
+                })
+                .is_err()
+                {
                     std::process::exit(1);
                 }
                 std::process::exit(0);
@@ -1334,27 +1806,43 @@ fn main() {
                 attempt,
                 env,
             } => {
-                if let Some(owner) = owner {
-                    run_attempt(&real_rustc, &args, *session, &attempt, &env, owner);
-                }
-                // No usable supervision evidence: drop the admission and exec
-                // normally. Never claim to have supervised or published it.
+                panic_fence.forbid_retry();
+                run_attempt(
+                    kind,
+                    selected.as_os_str(),
+                    real_rustc,
+                    args,
+                    *session,
+                    &attempt,
+                    &env,
+                    owner,
+                );
             }
             Live::FailClosed(reason) => {
-                eprintln!(
-                    "rabs-wrap: {reason}; refusing to run rustc over a possibly changing output tree"
-                );
+                panic_fence.forbid_retry();
+                // An unexposed protocol failure still has to terminate when
+                // Cargo stops reading. Best-effort reporting gets a bounded
+                // drain of its own, never another execution or install budget.
+                if let Some(deadline) = Instant::now().checked_add(OUTPUT_DRAIN_BUDGET) {
+                    let _ = metadata::deliver_transcript(
+                        io::stderr(),
+                        format!(
+                            "rabs-wrap: {reason}; refusing to run rustc over a possibly changing output tree\n"
+                        )
+                        .into_bytes(),
+                        deadline,
+                        &|| caller_still_owned(Some(owner)),
+                    );
+                }
                 std::process::exit(1);
             }
+            Live::FailClosedSilently => std::process::exit(1),
         }
-        stop_if_caller_lost(owner);
     }
 
     // Become the compiler. On success this never returns; exit codes,
     // signals, and stdio semantics are the real chain's, exactly.
-    let error = std::process::Command::new(&real_rustc).args(&args).exec();
-    eprintln!("rabs-wrap: exec {}: {error}", real_rustc.to_string_lossy());
-    std::process::exit(127);
+    exec_compiler(real_rustc, real_rustc, args, Some(owner));
 }
 
 #[cfg(test)]
@@ -1371,6 +1859,7 @@ mod tests {
         let mut source = ConsultStream {
             stream,
             deadline: Instant::now() + Duration::from_secs(2),
+            panic_fence: PanicFence::default(),
         };
         let mut actual = Vec::new();
         source.read_to_end(&mut actual).unwrap();
@@ -1392,6 +1881,7 @@ mod tests {
             4
         );
         assert_eq!(&buf, b"data");
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
         drop(peer);
         assert_eq!(
             drain_after_timeout_error(&mut stream, &mut buf, failure()).unwrap(),
@@ -1413,12 +1903,16 @@ mod tests {
             peer.write_all(reply.as_bytes()).unwrap();
             drop(peer);
             let deadline = Instant::now() + Duration::from_secs(2);
-            let mut reader = BufReader::new(ConsultStream { stream, deadline });
+            let mut reader = BufReader::new(ConsultStream {
+                stream,
+                deadline,
+                panic_fence: PanicFence::default(),
+            });
             let answer =
                 singleflight::read_owned_reply(&mut reader, MAX_REPLY_BYTES, deadline, &|| true);
             if reply == served {
                 assert!(
-                    matches!(accepted_install_reply(&answer.unwrap()), Live::Served(bytes) if bytes == b"\0\xff")
+                    matches!(accepted_install_reply(&answer.unwrap()), Live::Served { stdout, stderr, .. } if stdout.is_empty() && stderr == b"\0\xff")
                 );
             } else if let Ok(line) = answer {
                 assert!(matches!(accepted_install_reply(&line), Live::FailClosed(_)));
@@ -1433,12 +1927,48 @@ mod tests {
             } else {
                 Instant::now() + Duration::from_secs(2)
             };
-            let mut reader = BufReader::new(ConsultStream { stream, deadline });
+            let mut reader = BufReader::new(ConsultStream {
+                stream,
+                deadline,
+                panic_fence: PanicFence::default(),
+            });
             assert!(
                 singleflight::read_owned_reply(&mut reader, MAX_REPLY_BYTES, deadline, &|| owned)
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn a_busy_compiler_cannot_start_after_caller_loss() {
+        let owned = std::cell::Cell::new(true);
+        let mut attempts = 0;
+        let result = start_while_owned(
+            || owned.get(),
+            || {
+                attempts += 1;
+                owned.set(false);
+                Err::<(), _>(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            },
+        );
+        assert!(result.is_none());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn edge_identity_comes_from_the_connected_socket() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let owner = nix::unistd::geteuid().as_raw();
+        require_edge_owner(&stream, owner).unwrap();
+        let wrong_owner = owner.wrapping_add(1);
+        assert_eq!(
+            require_edge_owner(&stream, wrong_owner).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    fn accepted_install_reply(line: &str) -> Live {
+        super::accepted_install_reply(line, Instant::now() + Duration::from_secs(2))
     }
 
     fn delivered_stream(bytes: &[u8]) -> CompilerStream {
@@ -1452,6 +1982,62 @@ mod tests {
     fn compiler_status(code: i32) -> std::process::ExitStatus {
         use std::os::unix::process::ExitStatusExt;
         std::process::ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn exit_like_pending_signal_child() {
+        let Some(marker) = std::env::var_os("RABS_EXIT_LIKE_PENDING_MARKER") else {
+            return;
+        };
+        use nix::sys::signal::{SigSet, Signal};
+        use std::os::unix::process::ExitStatusExt;
+
+        // Obtain a real compiler wait status before changing our disposition.
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -USR1 \"$$\"; exit 99"])
+            .env_clear()
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(Signal::SIGUSR1 as i32));
+
+        // A pending signal must not run this old handler when exit_like resets
+        // the mask: the default disposition has to be restored first.
+        signal_hook::flag::register_conditional_shutdown(
+            Signal::SIGUSR1 as i32,
+            66,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .unwrap();
+        SigSet::from(Signal::SIGUSR1).thread_block().unwrap();
+        signal_hook::low_level::raise(Signal::SIGUSR1 as i32).unwrap();
+        std::fs::write(marker, b"compiler-waited").unwrap();
+        exit_like(status);
+    }
+
+    #[test]
+    fn exit_like_restores_default_before_unblocking_a_pending_signal() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("compiler-waited");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::exit_like_pending_signal_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RABS_EXIT_LIKE_PENDING_MARKER", &marker)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert_eq!(std::fs::read(marker).unwrap(), b"compiler-waited");
+        assert_eq!(
+            output.status.signal(),
+            Some(nix::sys::signal::Signal::SIGUSR1 as i32),
+            "{output:?}"
+        );
+        assert_eq!(output.status.code(), None);
     }
 
     #[test]
@@ -1727,10 +2313,16 @@ mod tests {
             ),
             Live::PassThrough
         ));
+        assert!(matches!(
+            accepted_install_reply(
+                r#"{"kind":"rustc-decision","decision":"serve-failed","writer_returned":true,"metadata_exposed":false,"output_exposed":false}"#
+            ),
+            Live::PassThrough
+        ));
         let served = accepted_install_reply(
             r#"{"kind":"rustc-decision","decision":"served","compiler_skip_authorized":true,"stderr_hex":"6f6b0a"}"#,
         );
-        assert!(matches!(served, Live::Served(bytes) if bytes == b"ok\n"));
+        assert!(matches!(served, Live::Served { stderr, .. } if stderr == b"ok\n"));
     }
 
     #[test]
@@ -1745,6 +2337,7 @@ mod tests {
             let reader = BufReader::new(ConsultStream {
                 stream,
                 deadline: Instant::now() + Duration::from_secs(2),
+                panic_fence: PanicFence::default(),
             });
             assert!(matches!(
                 live_outcome(&reply, reader, &|| false),
@@ -1853,7 +2446,7 @@ mod tests {
             );
             let replay = accepted_install_reply(&served);
             assert!(
-                matches!(replay, Live::Served(bytes) if bytes == b"ok\n"),
+                matches!(replay, Live::Served { stderr, .. } if stderr == b"ok\n"),
                 "valid ignored JSON must preserve authorized replay: {ignored}"
             );
         }
@@ -1875,6 +2468,7 @@ mod tests {
         let mut reader = BufReader::new(ConsultStream {
             stream,
             deadline: Instant::now() + Duration::from_secs(2),
+            panic_fence: PanicFence::default(),
         });
         let result = read_reply(&mut reader);
         drop(reader);
@@ -1900,6 +2494,7 @@ mod tests {
             let mut reader = BufReader::new(ConsultStream {
                 stream,
                 deadline: Instant::now() + Duration::from_secs(2),
+                panic_fence: PanicFence::default(),
             });
             assert!(read_reply(&mut reader).is_err());
         }
@@ -1951,6 +2546,7 @@ mod tests {
         let mut reader = BufReader::new(ConsultStream {
             stream,
             deadline: start + Duration::from_millis(100),
+            panic_fence: PanicFence::default(),
         });
         let error = read_reply(&mut reader).unwrap_err();
         drop(reader);
@@ -1972,6 +2568,7 @@ mod tests {
         let mut reader = BufReader::new(ConsultStream {
             stream,
             deadline: Instant::now() + Duration::from_secs(2),
+            panic_fence: PanicFence::default(),
         });
         assert_eq!(read_reply(&mut reader).unwrap(), "first\n");
         // Expire the SAME attempt between protocol stages, without a
@@ -1989,6 +2586,7 @@ mod tests {
         let mut stream = ConsultStream {
             stream,
             deadline: Instant::now(),
+            panic_fence: PanicFence::default(),
         };
         assert_eq!(
             stream.write_all(b"consult\n").unwrap_err().kind(),
@@ -2002,29 +2600,159 @@ mod tests {
     }
 
     #[test]
+    fn native_archive_invocation_preserves_the_original_program_and_arguments() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = OsString::from_vec(b"object-\xff.o".to_vec());
+        let original = vec!["rcsD".into(), "libfixture.a".into(), raw];
+        let implicit = invocation(
+            std::iter::once("/control/rabs-ar".into()).chain(original.clone()),
+            |_| Some("/toolchain/bin/llvm-ar".into()),
+        )
+        .unwrap();
+        assert_eq!(implicit.kind, InvocationKind::NativeArchive);
+        assert_eq!(implicit.program, OsStr::new("/toolchain/bin/llvm-ar"));
+        assert_eq!(implicit.args, original);
+        let explicit = invocation(
+            ["rabs-wrap", "--native-ar", "/toolchain/bin/llvm-ar"]
+                .into_iter()
+                .map(OsString::from)
+                .chain(original.clone()),
+            |_| panic!("explicit mode does not read the archive environment"),
+        )
+        .unwrap();
+        assert_eq!(explicit.kind, InvocationKind::NativeArchive);
+        assert_eq!(explicit.program, implicit.program);
+        assert_eq!(explicit.args, original);
+        assert!(shadow_argv(implicit.kind, &implicit.program, &implicit.args).is_none());
+    }
+
+    #[test]
+    fn native_archive_invocation_requires_an_unambiguous_real_program() {
+        assert!(invocation(["rabs-ar".into()].into_iter(), |_| None).is_none());
+        assert!(invocation(["rabs-ar".into()].into_iter(), |_| Some("".into())).is_none());
+        assert!(invocation(["rabs-ar".into()].into_iter(), |_| Some("rabs-ar".into())).is_none());
+        assert!(
+            invocation(
+                ["rabs-wrap", "--native-ar"].into_iter().map(OsString::from),
+                |_| None
+            )
+            .is_none()
+        );
+        let rustc = invocation(
+            ["rabs-wrap", "rustc", "--crate-name", "test"]
+                .into_iter()
+                .map(OsString::from),
+            |_| panic!("rustc does not read archive configuration"),
+        )
+        .unwrap();
+        assert_eq!(rustc.kind, InvocationKind::Rustc);
+        assert_eq!(rustc.program, OsStr::new("rustc"));
+        assert_eq!(rustc.args, ["--crate-name", "test"].map(OsString::from));
+    }
+
+    #[test]
+    fn native_archive_probes_stay_local_and_rustc_flags_do_not_hide_archive_work() {
+        for flag in ["--version", "-V", "--help", "-h"] {
+            assert!(is_probe(InvocationKind::NativeArchive, &[flag.into()]));
+            assert!(
+                shadow_argv(
+                    InvocationKind::NativeArchive,
+                    OsStr::new("ar"),
+                    &[flag.into()]
+                )
+                .is_none()
+            );
+        }
+        let args = ["rcsD", "libtest.a", "--print=file-names"].map(OsString::from);
+        assert!(!is_probe(InvocationKind::NativeArchive, &args));
+        assert_eq!(
+            shadow_argv(InvocationKind::NativeArchive, OsStr::new("ar"), &args),
+            Some(
+                ["ar", "rcsD", "libtest.a", "--print=file-names"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn native_link_and_rch_named_entrypoints_preserve_arguments_and_replay_stdout() {
+        let link_args = ["-o", "app", "main.o", "-T", "layout.ld"]
+            .map(OsString::from)
+            .to_vec();
+        let explicit = invocation(
+            ["rabs-wrap", "--native-link", "/usr/bin/cc"]
+                .into_iter()
+                .map(OsString::from)
+                .chain(link_args.clone()),
+            |_| panic!("explicit --native-link does not consult env"),
+        )
+        .unwrap();
+        assert_eq!(explicit.kind, InvocationKind::NativeLink);
+        assert_eq!(explicit.program, OsStr::new("/usr/bin/cc"));
+        assert_eq!(explicit.args, link_args);
+
+        for (exe, expected_kind) in [
+            ("/opt/rch/bin/rabs-ld", InvocationKind::NativeLink),
+            ("/opt/rch/bin/rabs-link", InvocationKind::NativeLink),
+            ("/opt/rch/bin/rch-ld", InvocationKind::NativeLink),
+            ("/opt/rch/bin/rch-cc", InvocationKind::NativeC),
+            ("/opt/rch/bin/rch-cxx", InvocationKind::NativeCxx),
+            ("/opt/rch/bin/rch-ar", InvocationKind::NativeArchive),
+        ] {
+            let parsed = invocation([exe.into(), "-o".into(), "out".into()].into_iter(), |k| {
+                assert_eq!(k, expected_kind);
+                Some("/usr/bin/real-tool".into())
+            })
+            .unwrap();
+            assert_eq!(parsed.kind, expected_kind);
+            assert_eq!(parsed.program, OsStr::new("/usr/bin/real-tool"));
+        }
+
+        for flag in ["--version", "-v", "-V", "--help", "-h"] {
+            assert!(is_probe(InvocationKind::NativeLink, &[flag.into()]));
+        }
+        assert!(!is_probe(InvocationKind::NativeLink, &link_args));
+
+        let served_with_stdout = accepted_install_reply(
+            r#"{"kind":"rustc-decision","decision":"served","compiler_skip_authorized":true,"stdout_hex":"6f75740a","stderr_hex":"7761726e0a"}"#,
+        );
+        assert!(matches!(
+            served_with_stdout,
+            Live::Served { stdout, stderr, .. } if stdout == b"out\n" && stderr == b"warn\n"
+        ));
+        let malformed_stdout = accepted_install_reply(
+            r#"{"kind":"rustc-decision","decision":"served","compiler_skip_authorized":true,"stdout_hex":"zz","stderr_hex":""}"#,
+        );
+        assert!(matches!(malformed_stdout, Live::FailClosed(_)));
+    }
+
+    #[test]
     fn probes_are_classified_and_never_consult() {
         let vv = vec!["-vV".into()];
-        assert!(is_probe(&vv));
+        assert!(is_probe(InvocationKind::Rustc, &vv));
         let cap_v = vec!["-V".into()];
-        assert!(is_probe(&cap_v));
+        assert!(is_probe(InvocationKind::Rustc, &cap_v));
         let target_info = vec![
             "--crate-name".into(),
             "___".into(),
             "--print=file-names".into(),
         ];
-        assert!(is_probe(&target_info));
+        assert!(is_probe(InvocationKind::Rustc, &target_info));
         let real = vec![
             "--crate-name".into(),
             "serde".into(),
             "--edition=2021".into(),
         ];
-        assert!(!is_probe(&real));
+        assert!(!is_probe(InvocationKind::Rustc, &real));
     }
 
     #[test]
     fn shadow_argv_preserves_utf8_and_includes_the_real_compiler() {
         assert_eq!(
             shadow_argv(
+                InvocationKind::Rustc,
                 OsStr::new("/toolchain/rustc"),
                 &["--crate-name".into(), "café".into(), "".into()]
             ),
@@ -2035,7 +2763,78 @@ mod tests {
                 String::new()
             ])
         );
-        assert!(shadow_argv(OsStr::new("rustc"), &["-vV".into()]).is_none());
+        assert!(shadow_argv(InvocationKind::Rustc, OsStr::new("rustc"), &["-vV".into()]).is_none());
+    }
+
+    #[test]
+    fn compiler_lookup_uses_path_order_and_effective_execute_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        for directory in ["directory", "denied", "first", "second"] {
+            std::fs::create_dir(root.path().join(directory)).unwrap();
+        }
+        std::fs::create_dir(root.path().join("directory/rustc")).unwrap();
+        for directory in ["denied", "first", "second"] {
+            let path = root.path().join(directory).join("rustc");
+            std::fs::write(&path, b"compiler fixture").unwrap();
+            std::fs::set_permissions(
+                path,
+                std::fs::Permissions::from_mode(if directory == "denied" { 0o600 } else { 0o700 }),
+            )
+            .unwrap();
+        }
+        let lookup = |search: &str| {
+            compiler_for_observation(OsStr::new("rustc"), Some(OsStr::new(search)), root.path())
+        };
+        assert_eq!(
+            lookup("missing:directory:denied:first:second"),
+            Some(root.path().join("first/rustc"))
+        );
+        assert_eq!(
+            lookup("second:first"),
+            Some(root.path().join("second/rustc"))
+        );
+        assert!(lookup("missing:directory:denied").is_none());
+        assert!(compiler_for_observation(OsStr::new("rustc"), None, root.path()).is_none());
+    }
+
+    #[test]
+    fn compiler_lookup_preserves_relative_and_symlink_spelling() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("selected");
+        std::fs::write(&target, b"compiler fixture").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&target, root.path().join("rustc")).unwrap();
+        for (program, search) in [("rustc", Some(OsStr::new(""))), ("./rustc", None)] {
+            let selected =
+                compiler_for_observation(OsStr::new(program), search, root.path()).unwrap();
+            assert_eq!(selected, root.path().join(program));
+            assert_ne!(
+                selected, target,
+                "a symlink basename must not become rustup"
+            );
+        }
+        let absolute = root.path().join("explicit/rustc");
+        assert_eq!(
+            compiler_for_observation(absolute.as_os_str(), None, root.path()),
+            Some(absolute)
+        );
+    }
+
+    #[test]
+    fn compiler_lookup_does_not_search_past_an_unknown_path_error() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("loop")).unwrap();
+        std::os::unix::fs::symlink("rustc", root.path().join("loop/rustc")).unwrap();
+        assert!(
+            compiler_for_observation(
+                OsStr::new("rustc"),
+                Some(OsStr::new("loop:/usr/bin:/bin")),
+                root.path(),
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2043,8 +2842,15 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let raw = OsString::from_vec(b"source-\xff.rs".to_vec());
-        assert!(shadow_argv(OsStr::new("rustc"), std::slice::from_ref(&raw)).is_none());
-        assert!(shadow_argv(&raw, &["source.rs".into()]).is_none());
+        assert!(
+            shadow_argv(
+                InvocationKind::Rustc,
+                OsStr::new("rustc"),
+                std::slice::from_ref(&raw)
+            )
+            .is_none()
+        );
+        assert!(shadow_argv(InvocationKind::Rustc, &raw, &["source.rs".into()]).is_none());
         assert_eq!(raw.into_vec(), b"source-\xff.rs".to_vec());
     }
 
@@ -2202,7 +3008,9 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 assert!(line.contains("\"kind\":\"hello\""));
-                stream.write_all(b"{\"kind\":\"hello-ok\"}\n").unwrap();
+                stream
+                    .write_all(b"{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n")
+                    .unwrap();
                 line.clear();
                 reader.read_line(&mut line).unwrap();
                 assert!(line.contains("/tc/bin/rustc"));
@@ -2212,10 +3020,12 @@ mod tests {
         for _ in 0..4 {
             assert!(matches!(
                 observe_with_breaker(
+                    InvocationKind::Rustc,
                     socket.to_str().unwrap(),
                     path,
                     &["/tc/bin/rustc".to_owned()],
-                    None
+                    None,
+                    &PanicFence::default(),
                 ),
                 Live::PassThrough
             ));
@@ -2234,6 +3044,7 @@ mod tests {
         let path = dir.path().join("breaker");
         let path = path.to_str().unwrap();
         let guard = try_lock_breaker(path).unwrap();
+        let inherited = guard.0.try_clone().unwrap();
         assert!(try_lock_breaker(path).is_none());
 
         let state = BreakerState::Open {
@@ -2247,6 +3058,7 @@ mod tests {
         assert!(try_lock_breaker(path).is_none());
         drop(guard);
         assert!(try_lock_breaker(path).is_some());
+        drop(inherited);
     }
 
     #[test]
@@ -2272,7 +3084,9 @@ mod tests {
             reader.read_line(&mut line).unwrap();
             entered.send(()).unwrap();
             released.recv().unwrap();
-            stream.write_all(b"{\"kind\":\"hello-ok\"}\n").unwrap();
+            stream
+                .write_all(b"{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n")
+                .unwrap();
             line.clear();
             reader.read_line(&mut line).unwrap();
             stream
@@ -2285,10 +3099,12 @@ mod tests {
         let wrapper_path = path_text.clone();
         let wrapper = std::thread::spawn(move || {
             observe_with_breaker(
+                InvocationKind::Rustc,
                 &socket_text,
                 &wrapper_path,
                 &["/tc/bin/rustc".to_owned()],
                 None,
+                &PanicFence::default(),
             )
         });
         mid_consult
@@ -2334,7 +3150,9 @@ mod tests {
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
             assert!(line.contains("\"kind\":\"hello\""));
-            stream.write_all(b"{\"kind\":\"hello-ok\"}\n").unwrap();
+            stream
+                .write_all(b"{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n")
+                .unwrap();
             line.clear();
             reader.read_line(&mut line).unwrap();
             assert!(line.contains("/tc/bin/rustc"));
@@ -2347,10 +3165,12 @@ mod tests {
 
         assert!(matches!(
             observe_with_breaker(
+                InvocationKind::Rustc,
                 socket.to_str().unwrap(),
                 path,
                 &["/tc/bin/rustc".to_owned()],
                 None,
+                &PanicFence::default(),
             ),
             Live::PassThrough
         ));
@@ -2374,7 +3194,14 @@ mod tests {
         store_state(path, &state).unwrap();
         let _reader = try_read_breaker(path).unwrap();
 
-        observe_with_breaker(socket.to_str().unwrap(), path, &[], None);
+        observe_with_breaker(
+            InvocationKind::Rustc,
+            socket.to_str().unwrap(),
+            path,
+            &[],
+            None,
+            &PanicFence::default(),
+        );
 
         assert_eq!(load_state(path), state);
         assert_eq!(
@@ -2397,13 +3224,45 @@ mod tests {
         };
         store_state(path, &state).unwrap();
 
-        observe_with_breaker(socket.to_str().unwrap(), path, &[], None);
+        observe_with_breaker(
+            InvocationKind::Rustc,
+            socket.to_str().unwrap(),
+            path,
+            &[],
+            None,
+            &PanicFence::default(),
+        );
 
         assert_eq!(load_state(path), state);
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn oversized_argv_never_consumes_a_probe_or_records_a_daemon_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("breaker");
+        let path = path.to_str().unwrap();
+        let policy = BreakerPolicy::default();
+        let overdue = BreakerState::Open {
+            opened_at_ms: now_ms().saturating_sub(policy.cooldown_ms * 2),
+            last_probe_started_at_ms: None,
+        };
+        for state in [BreakerState::fresh(), overdue] {
+            store_state(path, &state).unwrap();
+            let outcome = observe_with_breaker(
+                InvocationKind::Rustc,
+                "/nonexistent/rabsd.sock",
+                path,
+                &["x".repeat(MAX_REQUEST_BYTES)],
+                None,
+                &PanicFence::default(),
+            );
+            assert!(matches!(outcome, Live::PassThrough));
+            assert_eq!(load_state(path), state);
+        }
     }
 
     #[test]
@@ -2431,7 +3290,14 @@ mod tests {
             // No outcome publication: model an owner lost mid-consult.
         }
 
-        observe_with_breaker(socket.to_str().unwrap(), path, &[], None);
+        observe_with_breaker(
+            InvocationKind::Rustc,
+            socket.to_str().unwrap(),
+            path,
+            &[],
+            None,
+            &PanicFence::default(),
+        );
 
         assert_eq!(load_state(path), probing);
         assert_eq!(
@@ -2450,7 +3316,14 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
 
-        observe_with_breaker(socket.to_str().unwrap(), path.to_str().unwrap(), &[], None);
+        observe_with_breaker(
+            InvocationKind::Rustc,
+            socket.to_str().unwrap(),
+            path.to_str().unwrap(),
+            &[],
+            None,
+            &PanicFence::default(),
+        );
 
         assert_eq!(std::fs::read(parent).unwrap(), b"preserve me");
         assert_eq!(
@@ -2487,6 +3360,8 @@ mod tests {
 
     #[test]
     fn a_daemon_reporting_its_own_failure_is_a_failed_attempt() {
+        let consult_succeeded =
+            |line: &str| reply_json::parse(line).is_some_and(|reply| shadow_pass_through(&reply));
         // A real answer.
         assert!(consult_succeeded(
             "{\"kind\":\"decision\",\"decision\":\"pass-through\",\"mode\":\"shadow\",\
@@ -2507,6 +3382,15 @@ mod tests {
         assert!(!consult_succeeded(
             "{\"kind\":\"refusal\",\"reason\":\"unknown-frame\",\"detail\":\"consult\"}"
         ));
+        assert!(consult_succeeded(
+            r#"{ "kind": "decision", "decision": "pass-through", "mode": "unshadowed" }"#
+        ));
+        assert!(!consult_succeeded(
+            r#"{"kind":"refusal","detail":{"kind":"decision","decision":"pass-through","mode":"shadow"}}"#
+        ));
+        assert!(!consult_succeeded(
+            r#"{"kind":"decision","decision":"pass-through","mode":"shadow","mode":"shadow-error"}"#
+        ));
         assert!(!consult_succeeded(""));
         assert!(!consult_succeeded("{\"kind\":\"hello-ok\"}"));
     }
@@ -2514,12 +3398,358 @@ mod tests {
     #[test]
     fn consult_against_nothing_fails_within_budget() {
         let start = std::time::Instant::now();
-        let result = consult("/nonexistent/rabsd.sock", 25, 50, &[], &|| true);
+        let result = consult(
+            "/nonexistent/rabsd.sock",
+            25,
+            50,
+            &request_frame::prepare(InvocationKind::Rustc, &[], "/", std::iter::empty).unwrap(),
+            &|| true,
+            &PanicFence::default(),
+        );
         assert!(result.is_err());
         assert!(
             start.elapsed() < Duration::from_millis(200),
             "daemon-dead consult must fail fast: {:?}",
             start.elapsed()
         );
+    }
+
+    /// This subprocess enters the same containment and dispatch functions as
+    /// the installed wrapper. Only fault selection and its reachability marker
+    /// are test-only; neither is recognized by a shipping binary.
+    #[test]
+    fn panic_containment_child() {
+        let Ok(site) = std::env::var("RABS_PANIC_CASE") else {
+            return;
+        };
+        let site = match site.as_str() {
+            "before-consult" => "before-consult",
+            "owner-capture" => "owner-capture",
+            "before-decision" => "before-decision",
+            "local-execute-grant" => "local-execute-grant",
+            "remote-consent" => "remote-consent",
+            "install-consent" => "install-consent",
+            "metadata-delivered" => "metadata-delivered",
+            "metadata-relay" => "metadata-relay",
+            "after-consult" => "after-consult",
+            "caller-lost" => "caller-lost",
+            "no-panic" => "no-panic",
+            other => panic!("unknown panic fixture {other}"),
+        };
+        PANIC_FIXTURE_SITE.set(Some(site));
+        let compiler = std::env::var_os("RABS_PANIC_COMPILER").unwrap();
+        run_wrapper(
+            InvocationKind::Rustc,
+            &compiler,
+            &panic_compiler_arguments(),
+        );
+    }
+
+    fn panic_compiler_arguments() -> Vec<OsString> {
+        [
+            "--crate-name",
+            "demo",
+            "source with spaces.rs",
+            "literal$()`",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect()
+    }
+
+    #[derive(Clone, Copy)]
+    enum PanicPeer {
+        PassThrough,
+        Execute,
+        Remote,
+        Hit,
+        Metadata,
+        Served,
+        WriterReturned,
+        RemoteFailed,
+    }
+
+    const PANIC_METADATA: &[u8] =
+        b"{\"$message_type\":\"artifact\",\"artifact\":\"/fixture/libdemo.rmeta\"}\n";
+
+    /// Peer messages and the compiler are explicit protocol doubles. These
+    /// tests exercise native exec, sockets, writes and unwind behavior; they
+    /// do not claim real Cargo compilation or host procfs qualification.
+    fn panic_containment_case(
+        site: &str,
+        script: Option<PanicPeer>,
+        runs_compiler: bool,
+        stderr: &[u8],
+    ) -> Vec<serde_json::Value> {
+        use serde_json::{Value, json};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let compiler = root.path().join("compiler");
+        let marker = root.path().join("compiler-arguments");
+        let fault = root.path().join("fault-reached");
+        let socket = root.path().join("edge.sock");
+        std::fs::write(
+            &compiler,
+            b"#!/bin/sh\nprintf '%s\\0' \"$0\" \"$@\" \"$PRESERVED_VALUE\" >> \"$COMPILER_MARKER\"\nprintf 'compiler stdout\\n'\nprintf 'compiler stderr\\n' >&2\nexit 37\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let daemon = script.map(|script| {
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(5);
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < until, "wrapper never connected");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => panic!("fixture accept: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut peer = BufReader::new(stream);
+                let read = |peer: &mut BufReader<UnixStream>| -> Option<Value> {
+                    let mut line = String::new();
+                    (peer.read_line(&mut line).unwrap() != 0)
+                        .then(|| serde_json::from_str(&line).unwrap())
+                };
+                let send = |peer: &mut BufReader<UnixStream>, value: Value| {
+                    writeln!(peer.get_mut(), "{value}").unwrap();
+                };
+                assert_eq!(read(&mut peer).unwrap()["kind"], "hello");
+                send(
+                    &mut peer,
+                    json!({"kind":"hello-ok", "transport":1, "application":1}),
+                );
+                assert_eq!(read(&mut peer).unwrap()["kind"], "rustc-request");
+                let mut offer = json!({
+                    "kind":"rustc-decision", "decision":"hit", "capture_protocol":1,
+                    "action_key":"action", "compiler_skip_authorized":false,
+                });
+                match script {
+                    PanicPeer::PassThrough => offer["decision"] = json!("pass-through"),
+                    PanicPeer::Execute => {
+                        offer["decision"] = json!("execute");
+                        offer["attempt"] = json!("attempt");
+                        offer["env"] = json!([]);
+                    }
+                    PanicPeer::Remote | PanicPeer::RemoteFailed => {
+                        offer["decision"] = json!("remote");
+                        offer["remote_protocol"] = json!(1);
+                    }
+                    PanicPeer::Metadata => {
+                        offer["metadata_protocol"] = json!(1);
+                        offer["manifest_key"] = json!("manifest");
+                    }
+                    PanicPeer::Hit | PanicPeer::Served | PanicPeer::WriterReturned => {}
+                }
+                send(&mut peer, offer);
+                let mut received = Vec::new();
+                while let Some(frame) = read(&mut peer) {
+                    if frame["kind"] == "rustc-accept" {
+                        match script {
+                            PanicPeer::Metadata => send(
+                                &mut peer,
+                                json!({
+                                    "kind":"rustc-metadata", "metadata_protocol":1,
+                                    "action_key":"action", "manifest_key":"manifest",
+                                    "sequence":1, "stderr_hex":hex_encode(PANIC_METADATA),
+                                }),
+                            ),
+                            PanicPeer::Served => send(
+                                &mut peer,
+                                json!({
+                                    "kind":"rustc-decision", "decision":"served",
+                                    "compiler_skip_authorized":true, "stderr_hex":"6361636865640a",
+                                }),
+                            ),
+                            PanicPeer::WriterReturned => send(
+                                &mut peer,
+                                json!({
+                                    "kind":"rustc-decision", "decision":"serve-failed",
+                                    "writer_returned":true, "metadata_exposed":false,
+                                }),
+                            ),
+                            _ => {}
+                        }
+                    } else if frame["kind"] == "rustc-remote-accept"
+                        && matches!(script, PanicPeer::RemoteFailed)
+                    {
+                        send(
+                            &mut peer,
+                            json!({
+                                "kind":"rustc-decision", "decision":"remote-failed",
+                                "remote_protocol":1, "action_key":"action",
+                                "execution_finished":true, "writer_returned":true,
+                                "compiler_skip_authorized":false, "metadata_exposed":false,
+                            }),
+                        );
+                    }
+                    received.push(frame);
+                }
+                received
+            })
+        });
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::panic_containment_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RABS_PANIC_CASE", site)
+            .env("RABS_PANIC_COMPILER", &compiler)
+            .env("RABS_PANIC_FAULT_MARKER", &fault)
+            .env("COMPILER_MARKER", &marker)
+            .env("PRESERVED_VALUE", "literal environment $()` value")
+            .env("RABS_SOCKET_PATH", &socket)
+            .env("RABS_BREAKER_FILE", root.path().join("breaker"))
+            .env("RABS_LIVE_DECISION_MS", "2000")
+            .env("RABS_REMOTE_WAIT_MS", "1000")
+            .env("RABS_INSTALL_WAIT_MS", "1000")
+            .env("RUST_BACKTRACE", "1")
+            .env_remove("RABS_WRAP_TRACE")
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        let received = daemon.map_or_else(Vec::new, |daemon| daemon.join().unwrap());
+        if site == "no-panic" {
+            assert!(
+                !fault.exists(),
+                "ordinary settlement must not inject a panic"
+            );
+        } else {
+            assert_eq!(
+                std::fs::read(&fault).unwrap(),
+                site.as_bytes(),
+                "fault was reached"
+            );
+        }
+        assert_eq!(
+            output.status.code(),
+            Some(if runs_compiler { 37 } else { 1 })
+        );
+        assert_eq!(
+            output.stderr, stderr,
+            "no wrapper panic diagnostic may reach Cargo"
+        );
+        if runs_compiler {
+            let mut expected = Vec::new();
+            for argument in std::iter::once(compiler.into_os_string())
+                .chain(panic_compiler_arguments())
+                .chain(std::iter::once(OsString::from(
+                    "literal environment $()` value",
+                )))
+            {
+                expected.extend_from_slice(argument.as_bytes());
+                expected.push(0);
+            }
+            assert_eq!(
+                std::fs::read(marker).unwrap(),
+                expected,
+                "exactly one original exec"
+            );
+            // libtest writes its own banner before the child enters the real
+            // wrapper path; the exec'd compiler then writes directly to stdout.
+            assert!(output.stdout.ends_with(b"compiler stdout\n"));
+        } else {
+            assert!(!marker.exists(), "panic started a replacement compiler");
+            assert!(!output.stdout.ends_with(b"compiler stdout\n"));
+        }
+        received
+    }
+
+    #[test]
+    fn panic_containment_before_authority_execs_the_exact_original_compiler() {
+        assert!(
+            panic_containment_case("before-consult", None, true, b"compiler stderr\n").is_empty()
+        );
+        assert!(
+            panic_containment_case(
+                "before-decision",
+                Some(PanicPeer::Hit),
+                true,
+                b"compiler stderr\n",
+            )
+            .is_empty()
+        );
+        assert!(
+            panic_containment_case(
+                "after-consult",
+                Some(PanicPeer::PassThrough),
+                true,
+                b"compiler stderr\n",
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn panic_containment_never_restarts_accepted_execution_or_installation() {
+        assert!(
+            panic_containment_case("local-execute-grant", Some(PanicPeer::Execute), false, b"",)
+                .is_empty()
+        );
+        for (site, peer, kind) in [
+            ("remote-consent", PanicPeer::Remote, "rustc-remote-accept"),
+            ("install-consent", PanicPeer::Hit, "rustc-accept"),
+            ("after-consult", PanicPeer::Served, "rustc-accept"),
+        ] {
+            let received = panic_containment_case(site, Some(peer), false, b"");
+            assert_eq!(received.len(), 1, "no second consent or completion");
+            assert_eq!(received[0]["kind"], kind);
+        }
+    }
+
+    #[test]
+    fn panic_containment_preserves_metadata_exposure_and_relay_failure() {
+        for (site, expected) in [
+            ("metadata-delivered", PANIC_METADATA),
+            ("metadata-relay", b"".as_slice()),
+        ] {
+            let received = panic_containment_case(site, Some(PanicPeer::Metadata), false, expected);
+            assert_eq!(
+                received.len(),
+                1,
+                "panicked delivery cannot acknowledge metadata"
+            );
+            assert_eq!(received[0]["kind"], "rustc-accept");
+        }
+    }
+
+    #[test]
+    fn panic_containment_refuses_fallback_after_caller_loss() {
+        assert!(panic_containment_case("caller-lost", None, false, b"").is_empty());
+    }
+
+    #[test]
+    fn panic_containment_refuses_fallback_when_owner_capture_panics() {
+        assert!(panic_containment_case("owner-capture", None, false, b"").is_empty());
+    }
+
+    #[test]
+    fn panic_containment_preserves_explicit_settlement_without_reopening_the_panic_fence() {
+        for (peer, kind) in [
+            (PanicPeer::WriterReturned, "rustc-accept"),
+            (PanicPeer::RemoteFailed, "rustc-remote-accept"),
+        ] {
+            let received =
+                panic_containment_case("no-panic", Some(peer), true, b"compiler stderr\n");
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0]["kind"], kind);
+            let received = panic_containment_case("after-consult", Some(peer), false, b"");
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0]["kind"], kind);
+        }
     }
 }

@@ -28,7 +28,7 @@ use super::artifact_patterns::{
     sync_back_verified_zero_package_archives,
 };
 use super::artifact_triple::{describe_findings, foreign_target_artifacts};
-use super::cargo_output_contract::CargoOutputCapture;
+use super::cargo_output_contract::{CargoOutputCapture, CargoOutputContract};
 use super::cargo_target_dir::{
     cargo_target_env_allowlist, cargo_target_env_overrides, default_host_target_triple,
     explicit_target_triple_for_command, remote_cargo_pooled_target_dir_name,
@@ -36,9 +36,10 @@ use super::cargo_target_dir::{
 };
 use super::daemon_ipc::urlencoding_encode;
 use super::dependency_closure::{
-    SyncClosureMode, SyncClosurePlanEntry, SyncRootOutcome, build_owned_sync_closure_layout,
-    build_sync_closure_manifest, build_sync_closure_plan, merge_sync_result,
-    verify_remote_dependency_manifests, workspace_metadata_sync_patterns,
+    SyncClosureMode, SyncClosurePlanEntry, SyncRootOutcome, build_native_sync_closure_plan,
+    build_owned_sync_closure_layout, build_sync_closure_manifest, build_sync_closure_plan,
+    merge_sync_result, native_repository_source_root, verify_remote_dependency_manifests,
+    verify_selected_dependency_inputs, workspace_metadata_sync_patterns,
 };
 use super::formatting::{cache_hit, detect_target_label, emit_job_banner, render_compile_summary};
 use super::progress_reporting::{
@@ -47,16 +48,19 @@ use super::progress_reporting::{
 use super::remote_result::RemoteExecutionResult;
 use super::repo_updater::maybe_sync_repo_set_with_repo_updater;
 use super::source_fidelity::{
-    PreparedSourceContentRoot, bind_build_source_aliases, build_source_commit_env,
-    capture_build_source_stamp, finalize_owned_source_content_receipt,
-    finalize_source_content_receipt, guard_owned_source_content_cargo_config,
-    owned_source_content_freshness_identity, prepare_source_content_root,
-    reconcile_build_source_stamps, validate_owned_source_content_closure,
+    PreparedSourceContentRoot, attach_coalesced_source_roots, attach_prepared_attestation,
+    attach_prepared_state, bind_build_source_aliases, build_source_commit_env,
+    capture_build_source_stamp, coalesce_source_content_plan,
+    finalize_owned_source_content_receipt, finalize_source_content_receipt,
+    guard_owned_source_content_cargo_config, owned_source_content_freshness_identity,
+    prepare_clean_overlay_source_content_root, prepare_dependency_request,
+    prepare_source_content_root, reconcile_build_source_stamps,
+    validate_owned_source_content_closure, verify_coalesced_source_plan,
     verify_owned_source_content_roots, verify_source_content_roots,
 };
 use super::ssh::{
     acquire_clean_overlay_source_pair, ensure_worker_projects_topology,
-    remote_preflight_topology_policy, worker_projects_topology_requires_initialization,
+    remote_preflight_topology_policy,
 };
 use super::*;
 
@@ -75,6 +79,78 @@ pub(crate) mod recovery;
 
 #[path = "source_namespace.rs"]
 mod source_namespace;
+pub(super) use source_namespace::SourceTopologyIncompatible;
+
+fn source_sync_report<'a>(
+    roots: impl IntoIterator<Item = &'a SyncClosurePlanEntry>,
+) -> SourceSyncReport {
+    let mut roots: Vec<_> = roots
+        .into_iter()
+        .map(|entry| SourceSyncRoot {
+            local_root: entry.local_root.clone(),
+            remote_root: entry.remote_root.clone(),
+            mode: match entry.mode {
+                SyncClosureMode::Full => "full",
+                SyncClosureMode::WorkspaceMetadata => "workspace_metadata",
+            }
+            .to_owned(),
+        })
+        .collect();
+    roots.sort_by(|left, right| {
+        left.remote_root
+            .cmp(&right.remote_root)
+            .then_with(|| left.local_root.cmp(&right.local_root))
+    });
+    SourceSyncReport { roots }
+}
+
+fn completed_source_sync_report(
+    plan: &[SyncClosurePlanEntry],
+    outcomes: &[(SyncClosurePlanEntry, SyncRootOutcome)],
+) -> anyhow::Result<SourceSyncReport> {
+    for (entry, outcome) in outcomes {
+        match outcome {
+            SyncRootOutcome::Synced => {}
+            SyncRootOutcome::Skipped { reason } => anyhow::bail!(
+                "source-only preparation skipped required root {}: {reason}",
+                entry.local_root.display()
+            ),
+            SyncRootOutcome::Failed { error } => anyhow::bail!(
+                "source-only preparation failed required root {}: {error}",
+                entry.local_root.display()
+            ),
+        }
+    }
+    let report = source_sync_report(outcomes.iter().map(|(entry, _)| entry));
+    anyhow::ensure!(
+        !plan.is_empty() && report == source_sync_report(plan.iter()),
+        "source-only uploads do not exactly cover the required closure"
+    );
+    Ok(report)
+}
+
+async fn verify_uploaded_cargo_closure(
+    worker: &WorkerConfig,
+    root_outcomes: &[(SyncClosurePlanEntry, SyncRootOutcome)],
+    package_roots: &[PathBuf],
+    selected_manifest: bool,
+    policy: &PathTopologyPolicy,
+    reporter: &HookReporter,
+    source_identity: Option<&str>,
+) -> anyhow::Result<()> {
+    // Collapsed package transfers still require every original manifest.
+    // Preserve the actual uploaded mapping rather than inventing a manifest
+    // at the repository root for either execution or source-only work.
+    let manifest_outcomes;
+    let preflight_outcomes = if selected_manifest {
+        manifest_outcomes =
+            cargo_manifest::manifest_preflight_outcomes(root_outcomes, package_roots, policy)?;
+        &manifest_outcomes
+    } else {
+        root_outcomes
+    };
+    verify_remote_dependency_manifests(worker, preflight_outcomes, reporter, source_identity).await
+}
 
 /// Read the durable completion receipt after the execution SSH session exits.
 ///
@@ -87,26 +163,56 @@ async fn read_completion_with_retry(
     pipeline: &TransferPipeline,
     worker: &WorkerConfig,
 ) -> anyhow::Result<Option<i32>> {
-    retry_completion_probe(Duration::from_secs(1), async || {
-        pipeline.read_recovery_completion(worker).await
-    })
+    // Previously three 10-second reads plus 1/2-second backoffs: preserve
+    // that worst-case budget at scale 1, but let fast transport failures retry
+    // while time remains. The per-read deadline is scaled independently.
+    retry_completion_probe(
+        rch_common::timing::scale_duration(Duration::from_secs(33)),
+        Duration::from_secs(1),
+        async || pipeline.read_recovery_completion(worker).await,
+    )
     .await
 }
 
-/// Up to three probe attempts, sleeping `backoff` then twice that between
-/// failures (1 s and 2 s in production).
+/// Retry errors within one monotonic budget, including probe time and backoff.
+/// An absent receipt is evidence and returns immediately. Dropping an expired
+/// read also drops its owned SSH process group; retries never overlap readers.
 async fn retry_completion_probe(
+    budget: Duration,
     backoff: Duration,
     mut probe: impl AsyncFnMut() -> anyhow::Result<Option<i32>>,
 ) -> anyhow::Result<Option<i32>> {
-    const ATTEMPTS: u64 = 3;
-    let mut attempt = 1;
+    let budget = budget.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(budget)
+        .context("completion receipt retry deadline exceeds the clock range")?;
+    let mut attempt = 1_u64;
+    let mut delay = backoff.max(Duration::from_millis(1));
+    let max_delay = delay.saturating_mul(2);
     loop {
-        match probe().await {
-            Err(error) if attempt < ATTEMPTS => {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "completion receipt retry budget exhausted"
+        );
+        let result = tokio::time::timeout_at(deadline, probe())
+            .await
+            .map_err(|_| anyhow::anyhow!("completion receipt retry budget exhausted"))?;
+        // Tokio polls the reader before its timer. A reader that becomes ready
+        // at the deadline, or does not yield while collecting, is still late.
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "completion receipt retry budget exhausted"
+        );
+        match result {
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining <= delay {
+                    return Err(error.context("completion receipt retry budget exhausted"));
+                }
                 warn!(attempt, %error, "completion probe failed; retrying");
-                tokio::time::sleep(backoff * u32::try_from(attempt).unwrap_or(1)).await;
-                attempt += 1;
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2).min(max_delay);
+                attempt = attempt.saturating_add(1);
             }
             other => return other,
         }
@@ -131,6 +237,126 @@ fn confirm_source_pair_execution(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct CompileUiState {
+    progress: Option<CompilationProgress>,
+    pub(super) output: String,
+    pub(super) output_truncated: bool,
+    crates_compiled: Option<u32>,
+    warnings: Option<u32>,
+}
+
+impl CompileUiState {
+    pub(super) fn new(progress: Option<CompilationProgress>) -> Self {
+        Self {
+            progress,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn capture_stderr(
+        &mut self,
+        line: &str,
+        capture: &mut String,
+        diagnostic: bool,
+        mut emit: impl FnMut(&str),
+    ) {
+        if diagnostic {
+            // Attempt-bound failure causes must survive both UI truncation
+            // and an unconfirmed execution return before result processing.
+            emit(line);
+        } else if let Some(progress) = self.progress.as_mut() {
+            progress.update_from_line(line);
+            if !self.output_truncated {
+                const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+                if self.output.len() + line.len() <= MAX_OUTPUT_BYTES {
+                    self.output.push_str(line);
+                } else {
+                    self.output_truncated = true;
+                }
+            }
+        } else {
+            emit(line);
+        }
+        capture.push_str(line);
+    }
+}
+
+pub(super) fn capture_disk_budget_diagnostic(
+    pipeline: &TransferPipeline,
+    line: &str,
+    state: &mut CompileUiState,
+    capture: &mut String,
+    emit: impl FnMut(&str),
+) -> Option<crate::transfer::RemoteBuildDiskBudgetExceeded> {
+    let failure = pipeline.parse_disk_budget_marker(line)?;
+    state.capture_stderr(line, capture, true, emit);
+    Some(failure)
+}
+
+fn capture_cpu_budget_diagnostic(
+    pipeline: &TransferPipeline,
+    line: &str,
+    state: &mut CompileUiState,
+    capture: &mut String,
+    emit: impl FnMut(&str),
+) -> Option<crate::transfer::RemoteBuildCpuBudgetExceeded> {
+    let failure = pipeline.parse_cpu_budget_marker(line)?;
+    state.capture_stderr(line, capture, true, emit);
+    Some(failure)
+}
+
+/// Keep completion evidence separate from the measurements eligible for
+/// learning. Both streamed diagnostics and the durable receipt use this path.
+#[derive(Default)]
+struct DiskUsageCapture {
+    peak_output_bytes: Option<u64>,
+    observation: Option<rch_common::BuildDiskObservation>,
+    exit_code: Option<i32>,
+    output_complete: Option<bool>,
+    conflict: bool,
+}
+
+impl DiskUsageCapture {
+    fn capture(&mut self, pipeline: &TransferPipeline, line: &str) -> bool {
+        let Some(peak) = pipeline.parse_disk_usage_marker(line) else {
+            return false;
+        };
+        let status = pipeline.parse_disk_usage_exit_code(line);
+        let observation = pipeline.parse_disk_observation_marker(line);
+        let output_complete = pipeline.parse_disk_output_complete(line);
+        if (self.exit_code.is_some() && self.exit_code != status)
+            || (self.peak_output_bytes.is_some()
+                && (self.peak_output_bytes != Some(peak)
+                    || self.observation != observation
+                    || self.output_complete != output_complete))
+        {
+            self.conflict = true;
+        }
+        self.observation = observation;
+        self.exit_code = status;
+        self.output_complete = output_complete;
+        self.peak_output_bytes = Some(self.peak_output_bytes.unwrap_or(0).max(peak));
+        true
+    }
+
+    fn is_missing(&self) -> bool {
+        self.peak_output_bytes.is_none()
+    }
+
+    fn matches_exit(&self, exit_code: i32) -> bool {
+        !self.conflict && (self.is_missing() || self.exit_code == Some(exit_code))
+    }
+
+    fn learning_measurements(&self) -> (Option<u64>, Option<rch_common::BuildDiskObservation>) {
+        if !self.conflict && self.output_complete == Some(true) {
+            (self.peak_output_bytes, self.observation)
+        } else {
+            (None, None)
+        }
+    }
+}
+
 /// A holder can disappear while durable completion is being read. Recheck the
 /// actual guard before turning a setup refusal into permission to fail over.
 pub(super) fn ensure_remote_process_setup_after_completion(
@@ -140,6 +366,63 @@ pub(super) fn ensure_remote_process_setup_after_completion(
 ) -> anyhow::Result<()> {
     confirm_source_pair_execution(source_pair_lock, result.exit_code)?;
     pipeline.ensure_remote_process_setup(result)
+}
+
+/// A fresh custom-target pipeline must retain the same source grant as the
+/// execution pipeline. Its size/header probes and rsync sender are activities
+/// too: cancellation must drain them and fence queued reads before releasing
+/// the target pool to another invocation.
+fn bind_retrieval_source_authority(
+    pipeline: TransferPipeline,
+    source_identity: Option<&str>,
+) -> anyhow::Result<TransferPipeline> {
+    match source_identity {
+        Some(identity) => pipeline.with_source_authority(identity.to_owned()),
+        None => Ok(pipeline),
+    }
+}
+
+/// Whether delivery reached a final decision, so the invocation may record its
+/// return, retire the source tree and release the source pair. A transient
+/// transfer failure may not: recovery must finish that delivery first.
+///
+/// An E327 platform rejection is final. Recovery repeats the same rejection and
+/// then retires and releases (`recover_owned_job_until_retired`), so waiting only kept
+/// the pair claimed: that worker then refused every later job of the project as
+/// an "unfinished overlapping physical source owner" (bd-dxsx5).
+fn retrieval_reached_terminal_decision(
+    artifacts_failed: bool,
+    cargo_evidence_terminal: bool,
+    platform_rejected: bool,
+    all_result_dirs_retrieved: bool,
+) -> bool {
+    (!artifacts_failed || cargo_evidence_terminal || platform_rejected) && all_result_dirs_retrieved
+}
+
+/// Cargo can place a caller-owned test executable inside its build cache.
+/// Count it only when both Cargo's completed receipt and this transfer identify
+/// the file in the requested target's executable tree. Both collectors still
+/// verify all required staged files before publication.
+fn verified_zero_outputs_after_cargo_receipt(
+    manifest: &[String],
+    matched: Option<u32>,
+    kind: Option<CompilationKind>,
+    custom_target: bool,
+    pinned_triple: Option<&str>,
+    contract: Option<&CargoOutputContract>,
+) -> bool {
+    sync_back_verified_zero_build_outputs(manifest, matched, kind, custom_target)
+        && !contract.is_some_and(|contract| {
+            manifest.iter().any(|path| {
+                contract.required_files.contains(Path::new(path))
+                    && super::artifact_triple::in_scope_output_path(
+                        path,
+                        custom_target,
+                        pinned_triple,
+                    )
+                    .is_some()
+            })
+        })
 }
 
 /// A recovery request can interrupt collection, never execution. Keep the same
@@ -215,30 +498,85 @@ fn consume_recovery_request(path: &Path, identity: &JobIdentity) -> bool {
     }
 }
 
-fn clean_overlay_cargo_policy_failure(
+fn clean_overlay_source_policy_failure(
     root: &Path,
     worker: &str,
     detail: String,
+    cargo_sources: bool,
 ) -> DependencyPreflightFailure {
     DependencyPreflightFailure::from_report(super::dependency_closure::DependencyPreflightReport {
         schema_version: DEPENDENCY_PREFLIGHT_SCHEMA_VERSION,
         worker: worker.to_owned(),
         verified: false,
         reason_code: Some(DEPENDENCY_PREFLIGHT_CODE_POLICY),
-        remediation: Some(
-            "Clean-overlay requires selected Cargo inputs. Bind each external sibling Git root with --dependency-base PATH=REV; non-sibling layouts are refused.",
-        ),
+        remediation: Some(if cargo_sources {
+            "Clean-overlay requires selected Cargo inputs. Bind each external sibling Git root with --dependency-base PATH=REV; non-sibling layouts are refused."
+        } else {
+            "Clean-overlay requires all source paths and symlink targets to remain inside the selected source inventory; commit the required inputs or correct the pinned links."
+        }),
         evidence: vec![DependencyPreflightEvidence {
             root: root.display().to_string(),
-            manifest: "Cargo.toml".to_owned(),
+            manifest: if cargo_sources { "Cargo.toml" } else { "" }.to_owned(),
             required_path: root.display().to_string(),
-            required_kind: "selected_cargo_sources",
+            required_kind: if cargo_sources {
+                "selected_cargo_sources"
+            } else {
+                "selected_source_namespace"
+            },
             status: super::dependency_closure::DependencyPreflightStatus::PolicyViolation,
             reason_code: DEPENDENCY_PREFLIGHT_CODE_POLICY,
             detail,
             is_primary: true,
         }],
     })
+}
+
+/// Every compiler must see a closed selected namespace. Cargo additionally
+/// validates manifest/configuration references, but direct rustc, gcc and other
+/// clean-overlay commands must not follow a pinned symlink into ambient worker
+/// files merely because they do not use Cargo metadata.
+async fn validate_clean_overlay_source_inputs(
+    root: &Path,
+    spec: &CleanOverlaySpec,
+    command: &str,
+    cargo_sources: bool,
+) -> anyhow::Result<()> {
+    if cargo_sources {
+        return super::validate_clean_overlay_cargo_sources(root, spec, command).await;
+    }
+    let entries = super::selected_clean_overlay_source_tree(root, spec, false).await?;
+    rch_common::cargo_path_deps::validate_selected_cargo_path(&entries, Path::new("."))
+        .context("clean-overlay source namespace is not contained")?;
+    spec.verify_overlay_unchanged(root)
+}
+
+/// Go control files must belong to the whole selected source image. A live
+/// clean-overlay upload contains only its changed paths; unchanged controls
+/// still arrive through the pinned Git archive. Ordinary uploads retain their
+/// exact rsync/.rchignore selection, and receipt mode reuses its captured image.
+async fn go_source_files_for_transfer(
+    root: &Path,
+    pipeline: &TransferPipeline,
+    prepared: Option<&PreparedSourceContentRoot>,
+    clean_overlay: Option<&CleanOverlaySpec>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    if let Some(prepared) = prepared {
+        return Ok(prepared.selected_file_paths());
+    }
+    if let Some(spec) = clean_overlay {
+        return Ok(super::selected_clean_overlay_cargo_tree(root, spec, false)
+            .await?
+            .into_iter()
+            .filter_map(|(path, entry)| {
+                matches!(
+                    entry,
+                    rch_common::cargo_path_deps::SelectedCargoEntry::File(_)
+                )
+                .then_some(path)
+            })
+            .collect());
+    }
+    Ok(pipeline.enumerate_source_content_selection().await?.0)
 }
 
 pub(super) fn source_sync_terminal_summary(
@@ -278,13 +616,108 @@ pub(super) fn sync_progress_line(
     }
 }
 
+// Leave room for the source holder and an optional source/target pair holder
+// on one owned SSH transport (OpenSSH's default MaxSessions is ten).
+const MAX_CONCURRENT_SOURCE_UPLOADS: usize = 8;
+
+/// Admit roots in source-plan order while independent receivers make progress
+/// together. An ancestor/descendant pair never runs together, even when one
+/// entry currently selects only workspace metadata. The remote upload prefix
+/// independently enforces this exclusion; local ordering avoids lock waiters
+/// occupying the bounded SSH channel budget.
+///
+/// A failure stops admission, but every admitted future is awaited before the
+/// caller can cancel or release its source grant. These futures stay in this
+/// task so the dispatch-owned SSH transport is available to every upload.
+async fn run_bounded_source_uploads<T, F, Fut>(
+    roots: &[String],
+    limit: usize,
+    mut upload: F,
+) -> Vec<(usize, anyhow::Result<T>)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    use futures::StreamExt;
+    use futures::stream::FuturesUnordered;
+
+    let mut pending = FuturesUnordered::new();
+    let mut active = Vec::new();
+    let mut results = Vec::with_capacity(roots.len());
+    let mut next = 0;
+    let mut failed = false;
+    loop {
+        while !failed && next < roots.len() && pending.len() < limit.max(1) {
+            let root = Path::new(&roots[next]);
+            if active.iter().any(|&index: &usize| {
+                let other = Path::new(&roots[index]);
+                root.starts_with(other) || other.starts_with(root)
+            }) {
+                break;
+            }
+            let index = next;
+            next += 1;
+            active.push(index);
+            let future = upload(index);
+            pending.push(async move { (index, future.await) });
+        }
+        let Some((index, result)) = pending.next().await else {
+            break;
+        };
+        active.retain(|&current| current != index);
+        failed |= result.is_err();
+        results.push((index, result));
+    }
+    // Receipt ordinals and manifest diagnostics follow the source plan, not
+    // transfer completion timing.
+    results.sort_by_key(|(index, _)| *index);
+    results
+}
+
+/// Keep worker-fault evidence from all drained receivers. A sibling failure
+/// must not hide disk exhaustion or a live-checkout refusal merely because
+/// another root happened to fail first in source-plan order.
+fn combine_source_upload_errors(
+    errors: Vec<anyhow::Error>,
+    worker_id: &str,
+) -> Option<anyhow::Error> {
+    let live_checkout_refused = errors
+        .iter()
+        .any(crate::transfer::sync_refused_by_live_checkout);
+    let mut disk_roots = std::collections::BTreeSet::new();
+    for error in &errors {
+        if let Some(fault) = crate::transfer::find_remote_upload_disk_full(error)
+            && fault.worker_id == worker_id
+        {
+            disk_roots.extend(fault.roots.iter().cloned());
+        }
+    }
+    let mut errors = errors.into_iter();
+    let mut first = errors.next()?;
+    for error in errors {
+        first = first.context(format!("another source upload failed: {error:#}"));
+    }
+    if live_checkout_refused && !crate::transfer::sync_refused_by_live_checkout(&first) {
+        first = first.context(crate::transfer::LiveCheckoutRefused(
+            "a concurrent source receiver refused a live checkout".to_owned(),
+        ));
+    }
+    if !disk_roots.is_empty() {
+        first = first.context(crate::transfer::RemoteUploadDiskFull {
+            worker_id: worker_id.to_owned(),
+            roots: disk_roots.into_iter().collect(),
+        });
+    }
+    Some(first)
+}
+
 pub(super) fn apply_source_sync_integrity_policy(
     pipeline: TransferPipeline,
     exact_dependency_closure_sync: bool,
     source_content_receipt: bool,
 ) -> TransferPipeline {
-    // Exact Cargo closure sync is correctness-authoritative: rsync's default size-and-mtime
-    // quick check can otherwise retain stale dependency bytes with matching metadata.
+    // A selected source closure is correctness-authoritative: rsync's default
+    // size-and-mtime quick check can retain stale inputs with matching metadata.
     if exact_dependency_closure_sync || source_content_receipt {
         pipeline.with_sync_checksum(true)
     } else {
@@ -307,6 +740,20 @@ fn supports_owned_source_content_cargo(kind: Option<CompilationKind>, command: &
                 | CompilationKind::CargoBench
         )
     ) && rch_common::patterns::cargo_xwin_compilation_kind(command).is_none()
+}
+
+fn planned_source_pair(
+    container: Option<&str>,
+    has_target_pool: bool,
+    retained_root: Option<&str>,
+    identity: &str,
+) -> Option<(String, String)> {
+    (has_target_pool || retained_root.is_some()).then(|| {
+        (
+            container.expect("paired source container").to_owned(),
+            identity.to_owned(),
+        )
+    })
 }
 
 pub(super) fn wrap_command_with_telemetry(command: &str, worker_id: &WorkerId) -> String {
@@ -363,7 +810,7 @@ fn clean_overlay_source_pair_pool_name(legacy_name: &str, source_base: &str) -> 
 /// Bind freshness to the entire selected closure, including explicit overlays.
 /// The source-pair lease and fresh-root materialization remain prerequisites;
 /// this identity only permits reusing the prior source timestamp, not bytes.
-fn clean_overlay_freshness_identity(spec: &CleanOverlaySpec) -> String {
+pub(super) fn clean_overlay_freshness_identity(spec: &CleanOverlaySpec) -> String {
     fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
@@ -427,12 +874,51 @@ fn pooled_store_base_for<'a>(
         .or_else(|| clean_overlay.then(|| transfer_remote_base.trim_end_matches('/')))
 }
 
+/// The worker mirror of `root` for project lane `lane` (bd-sgvod): a sibling
+/// directory, so lane 0's canonical mirror is never touched.
+fn project_lane_remote_root(root: &str, lane: u32) -> String {
+    format!("{}.rch-lane-{lane}", root.trim_end_matches('/'))
+}
+
 fn stable_pooled_target_dir(remote_base: &str, project_id: &str, pooled_dir_name: &str) -> String {
     format!(
         "{}/{}/{}",
         remote_base.trim_end_matches('/'),
         project_id,
         pooled_dir_name
+    )
+}
+
+/// Go's caches and private compilation output must live outside every source
+/// root. The existing target authority owns this runtime directory through
+/// execution and recovery; lane and worker identity keep concurrent mirrors
+/// separate, while ordinary repeated builds can reuse Go's content-keyed cache.
+fn go_runtime_target_dir(
+    remote_base: &str,
+    project_id: &str,
+    source: &Path,
+    worker: &str,
+    lane: u32,
+    isolated_invocation: Option<&str>,
+) -> String {
+    let mut identity = blake3::Hasher::new();
+    identity.update(b"rch.go.runtime.v1\0");
+    identity.update(source.as_os_str().as_encoded_bytes());
+    identity.update(b"\0");
+    identity.update(worker.as_bytes());
+    identity.update(b"\0");
+    identity.update(&lane.to_le_bytes());
+    if let Some(invocation) = isolated_invocation {
+        identity.update(b"\0isolated\0");
+        identity.update(invocation.as_bytes());
+    }
+    stable_pooled_target_dir(
+        remote_base,
+        project_id,
+        &format!(
+            ".rch-target-go-pool-{}",
+            &identity.finalize().to_hex()[..32]
+        ),
     )
 }
 
@@ -566,6 +1052,48 @@ pub(super) fn dispatch_workload_line(
     }
 }
 
+/// Freeze the selected worker's staging base for the whole attempt before any
+/// SSH connection or ownership acquisition. Shared mirrors keep the configured
+/// canonical topology; only existing isolated and off-root modes may relocate.
+fn selected_transfer_config(
+    worker: &SelectedWorker,
+    mut transfer_config: TransferConfig,
+    topology_policy: &PathTopologyPolicy,
+    isolated_source: bool,
+) -> anyhow::Result<TransferConfig> {
+    let isolated_source = isolated_source || topology_policy.is_off_root();
+    if let Some(remote_base) = worker.remote_base.as_deref() {
+        rch_common::types::validate_worker_remote_base(remote_base, worker.declared_os.as_deref())
+            .map_err(anyhow::Error::msg)?;
+    }
+    let topology = rch_common::SourceTopology::for_worker_namespace(
+        topology_policy,
+        isolated_source,
+        &transfer_config.remote_base,
+    )
+    .and_then(|topology| {
+        topology.for_worker_remote_base(isolated_source, worker.remote_base.as_deref())
+    })
+    .map_err(anyhow::Error::msg)?;
+    if isolated_source {
+        transfer_config.remote_base = topology.canonical_root;
+    }
+    Ok(transfer_config)
+}
+
+/// Place managed Cargo caches beside the selected isolated worker's sources
+/// and default target pools. The attempt config already freezes and normalizes
+/// this worker's root, including when a retry selects a different worker.
+fn selected_managed_cargo_cache_base<'a>(
+    worker: &SelectedWorker,
+    transfer_config: &'a TransferConfig,
+    topology_policy: &PathTopologyPolicy,
+    isolated_source: bool,
+) -> Option<&'a str> {
+    (worker.remote_base.is_some() && (isolated_source || topology_policy.is_off_root()))
+        .then_some(transfer_config.remote_base.as_str())
+}
+
 /// Execute a compilation command on a remote worker.
 ///
 /// This function:
@@ -594,11 +1122,14 @@ pub(super) async fn execute_remote_compilation(
     topology_policy: &PathTopologyPolicy,
     clean_overlay: Option<&CleanOverlaySpec>,
     source_content_receipt: bool,
+    sync_only: bool,
     // Declared job result directories (bd-p0yoo), repository-relative.
     // Retrieved after the command completes on ANY exit code; a directory
     // that is missing or only partially transferable fails the invocation
     // loudly instead of surfacing the job's bare exit status.
     result_dirs: &[PathBuf],
+    result_destination: Option<&recovery::JobResultDestination>,
+    fresh_result_dirs: bool,
     // Resolved Layer 0 pack env pairs (bd-bqu38), forced onto the remote
     // build regardless of the ambient environment.
     layer0_env: &[(String, String)],
@@ -612,62 +1143,190 @@ pub(super) async fn execute_remote_compilation(
     invocation: Option<&InvocationOptions>,
     jobs: &rch_common::JobsConfig,
 ) -> anyhow::Result<RemoteExecutionResult> {
-    // The pipeline's state machine is large; held inline, debug builds moved
-    // it across a 2 MiB thread stack and overflowed (bd-uz82c). Keep it on
-    // the heap so every caller's future stays small.
-    let outcome = Box::pin(execute_remote_compilation_inner(
+    let transfer_config = selected_transfer_config(
         worker,
-        command,
         transfer_config,
-        environment,
-        execution_storage,
-        forwarded_cargo_target_dir,
-        compilation_config,
-        toolchain,
-        kind,
-        reporter,
-        socket_path,
-        color_mode,
-        build_id,
-        local_wrapper_id,
-        durable_lease,
         topology_policy,
-        clean_overlay,
-        source_content_receipt,
-        result_dirs,
-        layer0_env,
-        pooled_target_prune_idle_hours,
-        pooled_target_store_base,
-        invocation,
-        jobs,
-    ))
-    .await;
-    // The inner future has dropped every local holder before cleanup tries to
-    // reattach it. Cancellation drains remote mutation descriptors first; once
-    // execution may have started, its exact completion must resolve ownership.
-    if outcome.is_err()
-        && let Some(writer) = durable_lease.filter(|writer| writer.snapshot().recovery.is_some())
-    {
-        match recovery::cancel_preparation(writer).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return outcome
-                    .map_err(|error| error.context(crate::transfer::RemoteExecutionUnconfirmed));
-            }
-            Err(cleanup) => {
-                let detail = format!(
-                    "source ownership remains recoverable with rch jobs recover {}: {cleanup:#}",
-                    writer.snapshot().identity.local_wrapper_id
-                );
-                return outcome.map_err(|error| {
-                    error
-                        .context(detail)
-                        .context(crate::transfer::RemoteExecutionUnconfirmed)
-                });
+        clean_overlay.is_some() || source_content_receipt,
+    )?;
+    let connection_config = transfer_config.clone();
+    let operation = async {
+        // The pipeline's state machine is large; held inline, debug builds moved
+        // it across a 2 MiB thread stack and overflowed (bd-uz82c). Keep it on
+        // the heap so every caller's future stays small.
+        let mut outcome =
+            super::ssh::guard_offload_ssh_operation(Box::pin(execute_remote_compilation_inner(
+                worker,
+                command,
+                transfer_config,
+                environment,
+                execution_storage,
+                forwarded_cargo_target_dir,
+                compilation_config,
+                toolchain,
+                kind,
+                reporter,
+                socket_path,
+                color_mode,
+                build_id,
+                local_wrapper_id,
+                durable_lease,
+                topology_policy,
+                clean_overlay,
+                source_content_receipt,
+                sync_only,
+                result_dirs,
+                result_destination,
+                fresh_result_dirs,
+                layer0_env,
+                pooled_target_prune_idle_hours,
+                pooled_target_store_base,
+                invocation,
+                jobs,
+            )))
+            .await;
+        if let Err(error) = &mut outcome
+            && let Some(failure) =
+                error.downcast_mut::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+        {
+            failure.worker_id = worker.id.as_str().to_string();
+        }
+        // The inner future has dropped every local holder before cleanup tries to
+        // reattach it. Cancellation drains remote mutation descriptors first; once
+        // execution may have started, its exact completion must resolve ownership.
+        if outcome.is_err()
+            && let Some(writer) =
+                durable_lease.filter(|writer| writer.snapshot().recovery.is_some())
+        {
+            match recovery::cancel_preparation(writer).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return outcome.map_err(|error| {
+                        error.context(crate::transfer::RemoteExecutionUnconfirmed)
+                    });
+                }
+                Err(cleanup) => {
+                    let detail = format!(
+                        "source ownership remains recoverable with rch jobs recover {}: {cleanup:#}",
+                        writer.snapshot().identity.local_wrapper_id
+                    );
+                    return outcome.map_err(|error| {
+                        error
+                            .context(detail)
+                            .context(crate::transfer::RemoteExecutionUnconfirmed)
+                    });
+                }
             }
         }
+        outcome
+    };
+    super::ssh::with_owned_offload_ssh(
+        selected_worker_to_config(worker),
+        &connection_config,
+        socket_path,
+        build_id,
+        local_wrapper_id,
+        operation,
+    )
+    .await
+}
+
+/// Source upload and ownership retain the whole selected source root. Only after
+/// upload may execution and artifact retrieval adopt the caller's directory.
+/// Preserve the already granted target path and full-root disk supervision.
+fn invocation_execution_pipeline(
+    pipeline: TransferPipeline,
+    invocation_root: &Path,
+    remote_invocation_root: &str,
+) -> TransferPipeline {
+    let source_root = pipeline.remote_path();
+    let target_root = pipeline.remote_cargo_target_dir();
+    pipeline
+        .with_local_root(invocation_root.to_owned())
+        .with_retrieval_reference_root(invocation_root.to_owned())
+        .with_retrieval_filter_root(invocation_root.to_owned())
+        .with_remote_path_override(remote_invocation_root)
+        .with_remote_cargo_target_dir_override(target_root)
+        .with_disk_source_root(source_root)
+}
+
+fn admitted_execution_disk_budget(
+    returned: Option<rch_common::BuildDiskBudget>,
+    command: &str,
+    admitted_headroom_gib: u32,
+    min_free_gib: Option<f64>,
+) -> anyhow::Result<Option<rch_common::BuildDiskBudget>> {
+    use rch_common::BuildDiskBudget;
+    let floor = min_free_gib.unwrap_or(10.0);
+    anyhow::ensure!(
+        floor.is_finite() && floor >= 0.0,
+        "invalid execution disk floor"
+    );
+    // Older daemons admit the explicit disk-budget route but omit the budget
+    // from SelectedWorker. Enforce that admitted reservation, not the smaller
+    // cold estimate. Never enlarge a budget actually returned by the daemon.
+    let mut budget = returned.or_else(|| {
+        if admitted_headroom_gib > 0 {
+            Some(BuildDiskBudget {
+                max_growth_bytes: u64::from(admitted_headroom_gib) * BuildDiskBudget::GIB,
+                min_free_bytes: 0,
+                warm_policy: None,
+            })
+        } else {
+            BuildDiskBudget::cold_for_command(command)
+        }
+    });
+    if let Some(budget) = budget.as_mut() {
+        anyhow::ensure!(
+            budget
+                .warm_policy
+                .is_none_or(|policy| policy.valid_for_budget(budget.max_growth_bytes)),
+            "invalid conditional execution disk budget"
+        );
+        budget.min_free_bytes = budget
+            .min_free_bytes
+            .max((floor * BuildDiskBudget::GIB as f64).ceil() as u64);
     }
-    outcome
+    Ok(budget)
+}
+
+/// This refusal precedes source preparation and any content receipt. Receipt
+/// mode may safely request cold admission here without emitting two proofs.
+#[derive(Debug, thiserror::Error)]
+#[error("source preparation requires a cold disk reservation")]
+pub(super) struct ColdDiskPreparationRequired;
+
+fn require_guarded_warm_source_mode(
+    worker_id: &WorkerId,
+    budget: Option<rch_common::BuildDiskBudget>,
+    guarded: bool,
+) -> anyhow::Result<()> {
+    if guarded {
+        return Ok(());
+    }
+    let Some(budget) = budget.filter(|budget| budget.warm_policy.is_some()) else {
+        return Ok(());
+    };
+    let policy = budget
+        .warm_policy
+        .expect("conditional budget checked above");
+    Err(
+        anyhow::Error::new(crate::transfer::RemoteBuildDiskBudgetExceeded {
+            worker_id: worker_id.to_string(),
+            roots: Vec::new(),
+            reason: "cold_required".to_owned(),
+            free_bytes: 0,
+            growth_bytes: 0,
+            max_growth_bytes: budget.max_growth_bytes,
+            min_free_bytes: budget.min_free_bytes,
+            started: false,
+            peak_output_bytes: None,
+            required_growth_bytes: Some(policy.cold_growth_bytes),
+            detail: "this source preparation mode requires a cold reservation before uploading"
+                .to_owned(),
+        })
+        .context(ColdDiskPreparationRequired),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -690,7 +1349,10 @@ async fn execute_remote_compilation_inner(
     topology_policy: &PathTopologyPolicy,
     clean_overlay: Option<&CleanOverlaySpec>,
     source_content_receipt: bool,
+    sync_only: bool,
     result_dirs: &[PathBuf],
+    result_destination: Option<&recovery::JobResultDestination>,
+    fresh_result_dirs: bool,
     layer0_env: &[(String, String)],
     pooled_target_prune_idle_hours: u32,
     pooled_target_store_base: Option<&str>,
@@ -699,8 +1361,12 @@ async fn execute_remote_compilation_inner(
 ) -> anyhow::Result<RemoteExecutionResult> {
     if let Some(invocation) = invocation.filter(|value| value.workspace == WorkspaceMode::Shared) {
         anyhow::ensure!(
-            clean_overlay.is_none() && !source_content_receipt,
-            "shared workspaces cannot use mirror source overlays or source-content receipts"
+            clean_overlay.is_none()
+                && !source_content_receipt
+                && !sync_only
+                && result_destination.is_none()
+                && !fresh_result_dirs,
+            "shared workspaces cannot use mirror source overlays, source-content receipts, sync-only preparation, result destinations, or fresh result directories"
         );
         return Box::pin(shared_job::execute_shared_invocation(
             worker,
@@ -719,6 +1385,103 @@ async fn execute_remote_compilation_inner(
         .await;
     }
     let worker_config = selected_worker_to_config(worker);
+    if sync_only {
+        anyhow::ensure!(
+            durable_lease.is_some()
+                && !WorkerPlatform::from_worker(&worker_config).is_windows()
+                && !super::ssh::should_skip_remote_preflight(&worker_config)
+                && clean_overlay.is_none()
+                && !source_content_receipt
+                && kind.is_some_and(|kind| kind != CompilationKind::Job)
+                && result_dirs.is_empty()
+                && result_destination.is_none()
+                && !fresh_result_dirs,
+            "--sync-only requires an admitted Unix build closure without jobs, output collection, or owned source retirement"
+        );
+    }
+    if fresh_result_dirs {
+        anyhow::ensure!(
+            kind == Some(CompilationKind::Job)
+                && durable_lease.is_some()
+                && clean_overlay.is_none()
+                && !source_content_receipt
+                && !super::ssh::should_skip_remote_preflight(&worker_config),
+            "fresh result preparation requires a durable working-tree job with source ownership"
+        );
+        anyhow::ensure!(
+            rch_common::declared_os(&worker_config.tags).is_none_or(|os| os == "linux"),
+            "--fresh-result-dirs requires a Linux worker with native no-replace retention"
+        );
+        super::fresh_job_results::validate_directories(result_dirs)?;
+    }
+    if !sync_only
+        && !transfer_config.cargo_retrieval_exclude_dirs.is_empty()
+        && super::artifact_patterns::cargo_retrieval_exclusions_apply(artifact_delivery_kind(
+            kind,
+            Some(command),
+        ))
+    {
+        anyhow::ensure!(
+            forwarded_cargo_target_dir.is_some(),
+            "Cargo retrieval exclusions require a resolved target directory"
+        );
+        let baseline = get_custom_target_artifact_patterns(kind, Some(command));
+        anyhow::ensure!(
+            durable_lease.is_some()
+                && !WorkerPlatform::from_worker(&worker_config).is_windows()
+                && !super::ssh::should_skip_remote_preflight(&worker_config),
+            "Cargo retrieval exclusions require durable Unix execution and complete output evidence"
+        );
+        super::artifact_patterns::cargo_retrieval_patterns(&baseline, &transfer_config, None)?;
+        let capture = CargoOutputCapture::for_retrieval_policy(
+            kind,
+            command,
+            &baseline,
+            &transfer_config.cargo_retrieval_exclude_dirs,
+        )?
+        .context("Cargo retrieval exclusions require complete output capture")?;
+        anyhow::ensure!(
+            capture.supports_retrieval_exclusions(),
+            "Cargo retrieval exclusions require a supported complete Cargo output capture"
+        );
+    }
+    if let Some(destination) = result_destination {
+        anyhow::ensure!(
+            kind == Some(CompilationKind::Job)
+                && !result_dirs.is_empty()
+                && durable_lease.is_some(),
+            "--result-dest requires a durable job with declared result directories"
+        );
+        destination.verify()?;
+    }
+    // Validate before source transfer. Native schedulers otherwise default to
+    // all worker CPUs (or accept unlimited -j), independently of admission.
+    // Keep the original command for output discovery and durable recovery;
+    // only the execution command below consumes this bounded form.
+    let bounded_native_command =
+        super::command_parsing::bounded_native_build_command(kind, command, worker.reserved_slots)
+            .map_err(|error| TransferError::TransferSkipped {
+                // This is a caller/daemon admission limitation. Trying another worker
+                // cannot resolve opaque argv or a missing reservation in the reply.
+                reason: format!("native build job budget: {error}"),
+            })?;
+    let execution_disk_budget = admitted_execution_disk_budget(
+        worker.disk_budget,
+        command,
+        compilation_config.disk_headroom_gib,
+        crate::config::load_config()?.selection.min_free_gb,
+    )?;
+    let execution_cpu_slots = execution_disk_budget
+        .map(|_| {
+            worker
+                .reserved_slots
+                .filter(|slots| *slots > 0)
+                .ok_or_else(|| TransferError::TransferSkipped {
+                    reason: "worker CPU admission requires an exact positive daemon slot grant"
+                        .to_owned(),
+                })
+        })
+        .transpose()?;
     let caller_command = command;
     // The build is already registered. Source validation and fingerprinting can
     // outlast the stuck detector's deadline before any remote transfer begins.
@@ -754,7 +1517,8 @@ async fn execute_remote_compilation_inner(
         None
     };
 
-    // Get current working directory and normalize it to the canonical project root.
+    // Source authority covers the selected repository or declared workspace.
+    // The invocation cwd remains the command/artifact basis.
     let project_root =
         std::env::current_dir().map_err(|e| TransferError::NoProjectRoot { source: e })?;
     let normalized_project = normalize_project_path_with_policy(&project_root, topology_policy)
@@ -768,12 +1532,68 @@ async fn execute_remote_compilation_inner(
     for decision in normalized_project.decision_trace() {
         reporter.verbose(&format!("[RCH] project path normalized: {}", decision));
     }
-    let normalized_project_root = normalized_project.canonical_path().to_path_buf();
+    let normalized_invocation_root = normalized_project.canonical_path().to_path_buf();
+    let go_source_plan = if matches!(
+        kind,
+        Some(CompilationKind::GoBuild | CompilationKind::GoTest | CompilationKind::GoVet)
+    ) {
+        super::artifact_patterns::direct_compiler::discover_go_source(
+            command,
+            &normalized_invocation_root,
+            topology_policy,
+        )
+        .await?
+    } else {
+        None
+    };
+    let native_source_root = if clean_overlay.is_none() {
+        native_repository_source_root(&normalized_invocation_root, kind, topology_policy)?
+    } else {
+        None
+    };
+    let normalized_project_root = if let Some(spec) = clean_overlay {
+        anyhow::ensure!(
+            normalized_invocation_root == spec.invocation_root(),
+            "clean-overlay invocation directory changed after admission"
+        );
+        let root = normalize_project_path_with_policy(&spec.repository_root, topology_policy)
+            .context("selected Git root is outside the configured source topology")?;
+        anyhow::ensure!(
+            root.canonical_path() == spec.repository_root,
+            "clean-overlay Git root changed after admission"
+        );
+        if let Some(plan) = &go_source_plan {
+            anyhow::ensure!(
+                plan.source_root.starts_with(&spec.repository_root),
+                "Go source closure escapes its selected clean-overlay repository"
+            );
+        }
+        spec.repository_root.clone()
+    } else if let Some(plan) = &go_source_plan {
+        plan.source_root.clone()
+    } else if let Some(root) = &native_source_root {
+        root.clone()
+    } else {
+        super::node_workspace::source_root(&normalized_invocation_root, kind, topology_policy)?
+    };
 
     // Windows workers have no Unix canonical/alias projects topology and cargo
     // needs drive-letter paths, so their whole remote layout lives under the
     // Windows build base and syncs via tar-over-ssh (no rsync/streaming).
     let worker_is_windows = WorkerPlatform::from_worker(&worker_config).is_windows();
+    if go_source_plan.is_some() {
+        anyhow::ensure!(
+            !worker_is_windows
+                && durable_lease.is_some()
+                && !super::ssh::should_skip_remote_preflight(&worker_config),
+            "Go module/workspace source closure requires the durable Unix worker path"
+        );
+    }
+    anyhow::ensure!(
+        !worker_is_windows
+            || clean_overlay.is_none_or(|spec| spec.invocation_directory.as_os_str().is_empty()),
+        "clean-overlay invocation from a Git subdirectory requires a Unix worker"
+    );
     if reporter.cargo_json_stdout {
         anyhow::ensure!(
             !worker_is_windows
@@ -783,7 +1603,16 @@ async fn execute_remote_compilation_inner(
         );
     }
 
-    let go_build_environment = if kind == Some(CompilationKind::GoBuild) {
+    let go_test_output = kind == Some(CompilationKind::GoTest)
+        && (rch_common::patterns::go_test_invocation(command).is_some()
+            || rch_common::patterns::go_coverage_invocation(command).is_some());
+    let go_compilation_only = go_source_plan
+        .as_ref()
+        .and_then(|plan| plan.compilation_only());
+    let go_build_environment = if (kind == Some(CompilationKind::GoBuild)
+        && go_compilation_only.is_none())
+        || go_test_output
+    {
         anyhow::ensure!(
             !worker_is_windows
                 && durable_lease.is_some()
@@ -791,9 +1620,11 @@ async fn execute_remote_compilation_inner(
             "Go output delivery requires the durable Unix worker path"
         );
         Some(
-            super::artifact_patterns::direct_compiler::validate_go_build_output(
+            super::artifact_patterns::direct_compiler::validate_go_build_output_in_source(
                 command,
+                &normalized_invocation_root,
                 &normalized_project_root,
+                go_source_plan.as_ref(),
             )
             .await?,
         )
@@ -802,28 +1633,33 @@ async fn execute_remote_compilation_inner(
     };
 
     let clean_overlay_cargo = clean_overlay.is_some()
-        && (kind.is_some_and(|kind| kind.command_base() == "cargo")
+        && (kind.is_some_and(|kind| kind.command_base() == "cargo") // ubs:ignore[rust.security.constant-time-compare] — compares public allowlisted compiler names, never secret values.
             || classify_command(command)
                 .kind
                 .is_some_and(|kind| kind.command_base() == "cargo"));
     if clean_overlay_cargo && worker_is_windows {
-        return Err(clean_overlay_cargo_policy_failure(
+        return Err(clean_overlay_source_policy_failure(
             &normalized_project_root,
             &worker_config.id.to_string(),
             "Selected Cargo configuration validation requires a Unix worker".to_owned(),
+            true,
         )
         .into());
     }
     if let Some(spec) = clean_overlay
-        && clean_overlay_cargo
-        && let Err(error) =
-            super::validate_clean_overlay_cargo_sources(&normalized_project_root, spec, command)
-                .await
+        && let Err(error) = validate_clean_overlay_source_inputs(
+            &normalized_project_root,
+            spec,
+            command,
+            clean_overlay_cargo,
+        )
+        .await
     {
-        return Err(clean_overlay_cargo_policy_failure(
+        return Err(clean_overlay_source_policy_failure(
             &normalized_project_root,
             &worker_config.id.to_string(),
             format!("{error:#}"),
+            clean_overlay_cargo,
         )
         .into());
     }
@@ -850,6 +1686,8 @@ async fn execute_remote_compilation_inner(
         let mut roots = vec![normalized_project_root.clone()];
         roots.extend(spec.dependencies.iter().map(|(root, _)| root.clone()));
         roots
+    } else if native_source_root.is_some() {
+        vec![normalized_project_root.clone()]
     } else {
         let dependency_plan =
             build_dependency_runtime_plan(dependency_entry_root, kind, reporter, topology_policy);
@@ -865,13 +1703,13 @@ async fn execute_remote_compilation_inner(
                     report_json
                 ));
             }
-            if source_content_receipt || explicit_manifest_root.is_some() {
+            if sync_only || source_content_receipt || explicit_manifest_root.is_some() {
                 warn!(
-                    "Dependency planner could not prove the exact source closure on {} [{}]: refusing selected-manifest/receipt execution ({})",
+                    "Dependency planner could not prove the exact source closure on {} [{}]: refusing required closure preparation ({})",
                     worker_config.id, decision.reason_code, decision.remediation
                 );
                 reporter.verbose(&format!(
-                    "[RCH] dependency planner refusal [{}]: selected-manifest and receipt modes require an exact closure — {}",
+                    "[RCH] dependency planner refusal [{}]: selected source mode requires an exact closure — {}",
                     decision.reason_code, decision.remediation
                 ));
                 return Err(DependencyPreflightFailure::from_report(report).into());
@@ -900,6 +1738,19 @@ async fn execute_remote_compilation_inner(
         }
         dependency_plan.sync_roots
     };
+    // Only ordinary single-root Cargo uploads currently carry the same disk
+    // supervisor as execution. Other materializers keep cold admission until
+    // their writes can be charged throughout preparation, not just afterward.
+    require_guarded_warm_source_mode(
+        &worker_config.id,
+        execution_disk_budget,
+        !worker_is_windows
+            && durable_lease.is_some()
+            && clean_overlay.is_none()
+            && !source_content_receipt
+            && exact_dependency_closure_sync
+            && raw_sync_roots.len() == 1,
+    )?;
     let project_id = project_id_from_path(&normalized_project_root);
     if clean_overlay.is_some() && kind.is_some_and(|kind| kind.command_base() == "cargo") {
         // Reject unsupported command grammar before claiming a persistent
@@ -919,17 +1770,19 @@ async fn execute_remote_compilation_inner(
     // Probe before persisting an intent or mutating any worker path. Other Unix
     // platforms keep invocation-isolated source until their rename protocol is
     // implemented and qualified; a Linux capability failure is a refusal.
-    let owned_source_content_pair = if source_content_receipt
+    let ordinary_source_content_pair = source_content_receipt
         && clean_overlay.is_none()
         && exact_dependency_closure_sync
         && supports_owned_source_content_cargo(kind, command)
-        && !reuse_disabled
-    {
+        && !reuse_disabled;
+    let clean_overlay_retention =
+        source_content_receipt && clean_overlay.is_some() && !worker_is_windows;
+    let retain_source = if ordinary_source_content_pair || clean_overlay_retention {
         anyhow::ensure!(
             durable_lease.is_some()
                 && !super::ssh::should_skip_remote_preflight(&worker_config)
-                && forwarded_cargo_target_dir.is_some(),
-            "owned source-content staging requires a durable Unix Cargo target route"
+                && (!ordinary_source_content_pair || forwarded_cargo_target_dir.is_some()),
+            "retained source staging requires a durable Unix source route"
         );
         let probe = format!(
             "set -eu; if [ \"$(uname -s)\" = Linux ]; then {}; \
@@ -952,12 +1805,19 @@ async fn execute_remote_compilation_inner(
         );
         match output.stdout.as_slice() {
             b"RCH_SOURCE_RETENTION_CAPABLE\n" => true,
-            b"RCH_SOURCE_RETENTION_LEGACY_PLATFORM\n" => false,
+            b"RCH_SOURCE_RETENTION_LEGACY_PLATFORM\n" => {
+                anyhow::ensure!(
+                    !clean_overlay_retention,
+                    "source-qualified clean overlays require Linux source retention"
+                );
+                false
+            }
             _ => anyhow::bail!("owned source retention admission returned an invalid envelope"),
         }
     } else {
         false
     };
+    let owned_source_content_pair = ordinary_source_content_pair && retain_source;
     if owned_source_content_pair {
         // A managed build directory must win over ambient Cargo settings and
         // cannot be added safely to arbitrary shell grammar.
@@ -1015,19 +1875,31 @@ async fn execute_remote_compilation_inner(
     // Bind receipt provenance to this invocation. The legacy receipt route
     // also uses it for its isolated path; the owned pair instead preserves
     // compiler paths under a durable exclusive source/target lease.
-    let project_hash = if let Some(proof_build_id) = source_content_build_id {
-        blake3::hash(
-            format!(
-                "rch.source_content_remote_root.v1\0{}\0{}\0{}",
-                project_hash, proof_build_id, worker_config.id
+    let project_hash =
+        if let Some(proof_build_id) = source_content_build_id.filter(|_| clean_overlay.is_none()) {
+            blake3::hash(
+                format!(
+                    "rch.source_content_remote_root.v1\0{}\0{}\0{}",
+                    project_hash, proof_build_id, worker_config.id
+                )
+                .as_bytes(),
             )
-            .as_bytes(),
-        )
-        .to_hex()
-        .to_string()
-    } else {
-        project_hash
-    };
+            .to_hex()
+            .to_string()
+        } else {
+            project_hash
+        };
+    let transfer_config =
+        if clean_overlay.is_none() && normalized_project_root != normalized_invocation_root {
+            super::node_workspace::preserve_invocation_excludes(
+                transfer_config,
+                &normalized_project_root,
+                &normalized_invocation_root,
+                &project_hash,
+            )?
+        } else {
+            transfer_config
+        };
     let mut sync_plan = if clean_overlay.is_some() {
         // Explicit committed roots are the whole authority. The ordinary
         // planner reads ambient ancestor manifests and must not widen this set.
@@ -1042,6 +1914,8 @@ async fn execute_remote_compilation_inner(
                 mode: SyncClosureMode::Full,
             })
             .collect()
+    } else if native_source_root.is_some() {
+        build_native_sync_closure_plan(&normalized_project_root, &project_hash, topology_policy)?
     } else {
         build_sync_closure_plan(
             &raw_sync_roots,
@@ -1050,6 +1924,21 @@ async fn execute_remote_compilation_inner(
             topology_policy,
         )
     };
+    if go_source_plan.is_some() && clean_overlay.is_none() {
+        // Go's selected work/module graph already supplies the complete root.
+        // An unrelated enclosing Cargo workspace cannot add source authority.
+        sync_plan.retain(|entry| entry.is_primary);
+    }
+    let mut coalesced_source_roots = std::collections::BTreeMap::new();
+    if source_content_receipt && clean_overlay.is_none() {
+        (sync_plan, coalesced_source_roots) = coalesce_source_content_plan(
+            sync_plan,
+            &transfer_config,
+            WorkerPlatform::from_worker(&worker_config),
+            owned_source_content_pair,
+        )
+        .await?;
+    }
     // Ordinary Cargo invocations target shared canonical worker paths. Capture
     // those logical authorities before any proof/overlay/Windows relocation so
     // overlapping primary projects that share a path dependency take the same
@@ -1072,7 +1961,8 @@ async fn execute_remote_compilation_inner(
         source_pair_pool = Some(layout.pooled_target_name);
         overlay_remote_root = Some(layout.source_root);
         sync_plan = layout.plan;
-    } else if let Some(proof_build_id) = source_content_build_id {
+    } else if let Some(proof_build_id) = source_content_build_id.filter(|_| clean_overlay.is_none())
+    {
         let proof_base = format!(
             "{}/source-content-{}-{}",
             transfer_config.remote_base.trim_end_matches('/'),
@@ -1111,6 +2001,22 @@ async fn execute_remote_compilation_inner(
             .to_string();
         }
     }
+    verify_coalesced_source_plan(&sync_plan, &coalesced_source_roots)?;
+    if fresh_result_dirs {
+        for entry in &sync_plan {
+            super::fresh_job_results::protected_upload_dirs(
+                &normalized_invocation_root,
+                result_dirs,
+                &entry.local_root,
+            )?;
+        }
+    }
+    if let Some(destination) = result_destination {
+        // Recheck the final source closure before any source grant or transfer.
+        // Workspace metadata can live outside the command's invocation tree.
+        destination
+            .verify_source_roots(sync_plan.iter().map(|entry| entry.local_root.as_path()))?;
+    }
     if let Some(spec) = clean_overlay {
         anyhow::ensure!(
             sync_plan.iter().filter(|entry| entry.is_primary).count() == 1,
@@ -1133,7 +2039,33 @@ async fn execute_remote_compilation_inner(
         }
         overlay_remote_root = Some(container);
     }
-    let retained_source_root = owned_source_content_pair.then(|| {
+    // bd-sgvod: a build in project lane k > 0 owns a separate worker mirror of
+    // every closure root, so concurrent builds of one project on one worker
+    // never share a source tree, source lock or target dir. Clean-overlay and
+    // source-content runs already own isolated roots and ignore the lane.
+    let project_lane = worker.project_lane;
+    let ordinary_mirror =
+        clean_overlay.is_none() && !owned_source_content_pair && source_content_build_id.is_none();
+    if ordinary_mirror && !worker_is_windows && topology_policy.is_off_root() {
+        for entry in &mut sync_plan {
+            entry.remote_root = super::dependency_closure::map_offroot_sync_root_to_remote_root(
+                &entry.local_root,
+                &entry.project_id,
+                topology_policy,
+                &transfer_config.remote_base,
+            )?;
+        }
+    }
+    if project_lane > 0 && ordinary_mirror && !worker_is_windows {
+        for entry in &mut sync_plan {
+            entry.remote_root = project_lane_remote_root(&entry.remote_root, project_lane);
+        }
+        reporter.verbose(&format!(
+            "[RCH] project lane {project_lane} on {}: using a separate worker mirror",
+            worker_config.id
+        ));
+    }
+    let retained_source_root = retain_source.then(|| {
         format!(
             "{}.retained-{recovery_identity}",
             overlay_remote_root
@@ -1155,19 +2087,43 @@ async fn execute_remote_compilation_inner(
     // override above but applies to the whole plan. See rch#<NN>.
     if worker_is_windows {
         for entry in sync_plan.iter_mut() {
-            entry.remote_root = format!(
+            let root = format!(
                 "{}/{}/{}",
                 crate::transfer::WINDOWS_DEFAULT_REMOTE_BASE,
                 entry.project_id,
                 entry.root_hash
             );
+            entry.remote_root = if project_lane > 0 && ordinary_mirror {
+                project_lane_remote_root(&root, project_lane)
+            } else {
+                root
+            };
         }
     }
+    require_guarded_warm_source_mode(
+        &worker_config.id,
+        execution_disk_budget,
+        sync_plan.len() == 1,
+    )?;
     let sync_roots = sync_plan
         .iter()
         .map(|entry| entry.local_root.clone())
         .collect::<Vec<_>>();
     let sync_manifest = build_sync_closure_manifest(&sync_plan, &normalized_project_root);
+    let primary_remote_source_root = sync_plan
+        .iter()
+        .find(|entry| entry.is_primary)
+        .context("sync plan has no primary source root")?
+        .remote_root
+        .clone();
+    let remote_invocation_root = match clean_overlay {
+        Some(spec) => spec.remote_invocation_root(&primary_remote_source_root),
+        None => super::node_workspace::remote_invocation_root(
+            &primary_remote_source_root,
+            &normalized_project_root,
+            &normalized_invocation_root,
+        )?,
+    };
 
     let output_ctx = OutputContext::detect();
     let console = RchConsole::with_context(output_ctx);
@@ -1179,12 +2135,8 @@ async fn execute_remote_compilation_inner(
         && reporter.visibility != OutputVisibility::None
         && !worker_is_windows
         && !reporter.cargo_json_stdout;
-    let remote_pgid_file = build_id.and_then(|id| {
-        sync_plan
-            .iter()
-            .find(|entry| entry.is_primary)
-            .map(|entry| TransferPipeline::remote_pgid_file_path_for_root(&entry.remote_root, id))
-    });
+    let remote_pgid_file = build_id
+        .map(|id| TransferPipeline::remote_pgid_file_path_for_root(&remote_invocation_root, id));
     if let Some(loop_ref) = heartbeat_loop.as_ref() {
         loop_ref.set_remote_pgid_file(remote_pgid_file);
         loop_ref.update_phase(BuildHeartbeatPhase::SyncUp, Some("sync_start".to_string()));
@@ -1250,39 +2202,6 @@ async fn execute_remote_compilation_inner(
         &transfer_config.remote_base,
         &ownership_scan_roots,
     )?;
-    // bd-fbtws: reject live checkouts before ownership repair or repo-updater
-    // convergence can mutate them, not merely when rsync starts. The receiver
-    // repeats the guard immediately before pruning/upload under its grant.
-    if !worker_is_windows && !super::ssh::should_skip_remote_preflight(&worker_config) {
-        let guard = sync_plan
-            .iter()
-            .map(|entry| {
-                format!(
-                    "{} || exit 73;\n",
-                    crate::transfer::live_checkout_sync_guard(&entry.remote_root)
-                )
-            })
-            .collect::<String>();
-        let output = super::ssh::run_offload_ssh_command_with_stdin(
-            &worker_config,
-            "sh -s",
-            guard.as_bytes(),
-            Duration::from_secs(30),
-        )
-        .await?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(crate::transfer::destination_check_refusal(
-                format!(
-                    "source destination safety check refused on {} (status {:?}): {}",
-                    worker_config.id,
-                    output.status.code(),
-                    stderr.trim(),
-                ),
-                &stderr,
-            ));
-        }
-    }
     // Build transfer pipelines with color mode, command timeout, and compilation kind.
     // When the in-session watchdog is active it enforces the real build cap
     // remotely (same timeout_for_kind value). Give the local SSH stream a grace
@@ -1331,13 +2250,61 @@ async fn execute_remote_compilation_inner(
         clean_overlay.is_some() || owned_source_content_pair,
         &transfer_config.remote_base,
     );
-    let pooled_target_dir_override = if reuse_disabled {
+    let pooled_target_dir_override = if go_build_environment.is_some() || go_source_plan.is_some() {
+        let base = pooled_store_base_for(
+            false,
+            pooled_target_store_base,
+            true,
+            &transfer_config.remote_base,
+        )
+        .context("Go output delivery requires an external managed runtime base")?;
+        let target = go_runtime_target_dir(
+            base,
+            &project_id,
+            &normalized_project_root,
+            worker_config.id.as_str(),
+            project_lane,
+            reuse_disabled.then_some(recovery_identity.as_str()),
+        );
+        let target_path = Path::new(&target);
+        anyhow::ensure!(
+            target_path.is_absolute()
+                && target_path.components().all(|part| matches!(
+                    part,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                ))
+                && !target.chars().any(char::is_control),
+            "Go runtime target must be a normalized absolute worker path"
+        );
+        for source in sync_plan
+            .iter()
+            .map(|entry| entry.remote_root.as_str())
+            .chain(overlay_remote_root.as_deref())
+            .chain(retained_source_root.as_deref())
+        {
+            let source = Path::new(source);
+            anyhow::ensure!(
+                !target_path.starts_with(source) && !source.starts_with(target_path),
+                "Go runtime target overlaps a selected source or retirement root"
+            );
+        }
+        Some(target)
+    } else if reuse_disabled {
         None
     } else {
         pooled_store_base
             .zip(remote_cargo_target_dir_name_override.as_ref())
             .map(|(base, name)| {
-                let stable = stable_pooled_target_dir(base, &project_id, name);
+                // Lanes never share a pooled target (bd-sgvod).
+                let stable = if project_lane > 0 && ordinary_mirror {
+                    stable_pooled_target_dir(
+                        base,
+                        &project_id,
+                        &format!("{name}-lane-{project_lane}"),
+                    )
+                } else {
+                    stable_pooled_target_dir(base, &project_id, name)
+                };
                 let stable = if owned_source_content_pair {
                     super::ssh::canonical_source_authority_root(&stable)
                 } else {
@@ -1376,23 +2343,34 @@ async fn execute_remote_compilation_inner(
     // Initialize under the registry mutex before any job intent or pair/source
     // lock exists. Its bounded wait must not block exact-owner recovery.
     if durable_sources {
-        durable_lease.context(
+        let writer = durable_lease.context(
             "remote source ownership requires an admitted durable job lease; use rch exec",
         )?;
-        if worker_projects_topology_requires_initialization(&worker_config, &remote_topology_policy)
-            .await?
-        {
-            reporter
-                .verbose("[RCH] initializing shared path translation without claiming its bases");
-        }
         // Confirm the durable postcondition even when both paths already
         // exist: a prior initializer may have lost its final acknowledgment.
-        source_namespace::initialize_worker_namespace(
+        // The same RPC rejects live checkouts BEFORE any namespace write,
+        // ownership repair or repo convergence (bd-fbtws). Receivers repeat
+        // that guard under their grant immediately before pruning/upload.
+        let initialized = source_namespace::initialize_worker_namespace(
             &worker_config,
             &remote_topology_policy,
             &recovery_identity,
+            &ownership_scan_roots,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            writer.source_namespace_preflight_failed(
+                &worker_config.id,
+                build_id,
+                local_wrapper_id,
+                SourceNamespacePreflightStage::NamespaceInitialization,
+                error,
+            )
+        })?;
+        if initialized {
+            reporter
+                .verbose("[RCH] initialized shared path translation without claiming its bases");
+        }
     }
     let source_target_root = sync_plan
         .iter()
@@ -1410,27 +2388,43 @@ async fn execute_remote_compilation_inner(
         });
     // Keep the complete dependency closure, any already-locked pair container,
     // retirement/freshness siblings and target pool in the same immutable grant.
+    let planned_pair = planned_source_pair(
+        overlay_remote_root.as_deref(),
+        source_pair_pool.is_some(),
+        retained_source_root.as_deref(),
+        &recovery_identity,
+    );
     let mut mutable_source_authority_roots = source_namespace::build_source_roots(
         &sync_plan,
-        source_pair_pool
-            .as_ref()
-            .and(overlay_remote_root.as_deref()),
+        planned_pair.as_ref().map(|(root, _)| root.as_str()),
         retained_source_root.as_deref(),
         source_freshness_control.as_deref(),
-        source_target_root.as_deref(),
+        if sync_only {
+            None
+        } else {
+            source_target_root.as_deref()
+        },
     );
+    let fresh_results_request = fresh_result_dirs
+        .then(|| {
+            super::fresh_job_results::request(
+                &primary_remote_source_root,
+                &remote_invocation_root,
+                result_dirs,
+            )
+        })
+        .transpose()?;
+    if let Some(request) = &fresh_results_request {
+        // Retention mutates a sibling outside the upload root. It must be in
+        // the immutable source grant before the first receiver can start.
+        mutable_source_authority_roots.push(request.retention_root.clone());
+        mutable_source_authority_roots.sort();
+        mutable_source_authority_roots.dedup();
+    }
     if worker_is_windows {
         mutable_source_authority_roots.clear();
     }
     let source_identity = durable_sources.then_some(recovery_identity.as_str());
-    let planned_pair = source_pair_pool.as_ref().map(|_| {
-        (
-            overlay_remote_root
-                .clone()
-                .expect("paired source container"),
-            recovery_identity.clone(),
-        )
-    });
     if durable_sources {
         recovery::RecoverySession::begin(
             durable_lease.context(
@@ -1442,10 +2436,18 @@ async fn execute_remote_compilation_inner(
             overlay_remote_root.clone(),
             retained_source_root.clone(),
             transfer_config.clone(),
-            normalized_project_root.clone(),
+            normalized_invocation_root.clone(),
             recovery_identity.clone(),
         )?;
     }
+    let mut source_sync_session = if sync_only {
+        Some(recovery::RecoverySession::require_source_sync(
+            durable_lease.context("source-only preparation requires its durable admission")?,
+            source_sync_report(sync_plan.iter()),
+        )?)
+    } else {
+        None
+    };
     let mut source_pair_lock = if durable_sources {
         if let Some((root, token)) = planned_pair.as_ref() {
             reporter.verbose("[RCH] waiting for the owned source/target pair; same-pool jobs serialize through retrieval and source retirement");
@@ -1503,7 +2505,14 @@ async fn execute_remote_compilation_inner(
     // remote mutation. With a distinct source tree it could touch the original
     // shared checkout instead of the mirror. The exact rsync plan owns that
     // mirror's convergence; never authorize updater writes to the originals.
-    if clean_overlay.is_none() && !source_content_receipt && topology_policy.source_root().is_none()
+    // A lane's roots are private mirrors, never the canonical checkouts the
+    // repo updater converges (bd-sgvod).
+    if clean_overlay.is_none()
+        && !source_content_receipt
+        && topology_policy.source_root().is_none()
+        && project_lane == 0
+        && !topology_policy.is_off_root()
+        && execution_disk_budget.is_none_or(|budget| budget.warm_policy.is_none())
     {
         maybe_sync_repo_set_with_repo_updater(
             &worker_config,
@@ -1542,8 +2551,33 @@ async fn execute_remote_compilation_inner(
     let sync_heartbeat_state = heartbeat_loop
         .as_ref()
         .map(BuildHeartbeatLoop::shared_state);
+    // A configured rsync bandwidth limit has historically capped this entire
+    // sequential phase. Preserve it rather than multiplying the user's cap
+    // by the number of receivers. Ordinary Cargo uploads retain checksums;
+    // clean-overlay's shared archive cache and freshness operations remain
+    // serialized by their existing exclusive activity protocol.
+    let concurrent_uploads = durable_sources
+        && exact_dependency_closure_sync
+        && sync_plan.len() > 1
+        && !transfer_config.bwlimit_kbps.is_some_and(|limit| limit > 0);
+    let mut queued_uploads = Vec::new();
     let mut root_outcomes: Vec<(SyncClosurePlanEntry, SyncRootOutcome)> = Vec::new();
-    for entry in &sync_plan {
+    let dependency_selection_authorities = if exact_dependency_closure_sync
+        && !super::ssh::should_skip_remote_preflight(&worker_config)
+    {
+        if explicit_manifest_root.is_some() {
+            cargo_manifest::manifest_preflight_projection(
+                &sync_plan,
+                &raw_sync_roots,
+                topology_policy,
+            )?
+        } else {
+            sync_plan.iter().cloned().enumerate().collect()
+        }
+    } else {
+        Vec::new()
+    };
+    for (root_index, entry) in sync_plan.iter().enumerate() {
         let root_overlay = clean_overlay
             .map(|spec| {
                 if entry.is_primary {
@@ -1572,6 +2606,8 @@ async fn execute_remote_compilation_inner(
         .with_command_timeout(command_timeout)
         .with_compilation_config(compilation_config.clone())
         .with_compilation_kind(kind)
+        .with_go_test_output(go_test_output)
+        .with_go_source_closure(go_source_plan.is_some())
         .with_remote_path_override(entry.remote_root.clone())
         .with_worker_platform(WorkerPlatform::from_worker(&worker_config))
         .with_execution_environment(execution_storage.clone(), environment.remote.clone())?
@@ -1590,8 +2626,9 @@ async fn execute_remote_compilation_inner(
             root_pipeline = root_pipeline
                 .with_sync_include_patterns(clean_overlay_include_patterns(
                     &entry.local_root,
-                    spec.overlay_paths(),
+                    &spec.live_overlay_paths(),
                 )?)
+                .with_clean_overlay_deletions(&spec.overlay_deletions)?
                 .with_sync_delete(false)
                 .with_sync_checksum(true);
             if let Some(stable_pool) = pooled_target_dir_override.as_ref() {
@@ -1607,7 +2644,11 @@ async fn execute_remote_compilation_inner(
             root_pipeline = root_pipeline.with_env_allowlist(effective_env_allowlist.clone());
         }
         if entry.is_primary {
-            root_pipeline = root_pipeline.with_env_allowlist(effective_env_allowlist.clone());
+            root_pipeline = root_pipeline
+                .with_env_allowlist(effective_env_allowlist.clone())
+                .with_cargo_profile_forwarding(environment.forward_cargo_profile_settings)
+                .with_disk_budget(execution_disk_budget)
+                .with_cpu_slots(execution_cpu_slots);
             // The primary root's pipeline runs the command, so the Layer 0
             // pack belongs here. Until bd-hoxgn it rode only on
             // workspace-metadata roots, which never execute anything.
@@ -1625,27 +2666,98 @@ async fn execute_remote_compilation_inner(
                     root_pipeline.with_remote_cargo_target_dir_override(stable_pool.clone());
             }
         }
+        if fresh_result_dirs {
+            let protected = super::fresh_job_results::protected_upload_dirs(
+                &normalized_invocation_root,
+                result_dirs,
+                &entry.local_root,
+            )?;
+            root_pipeline = root_pipeline.with_protected_job_result_dirs(&protected)?;
+        }
         root_pipeline = apply_source_sync_integrity_policy(
             root_pipeline,
-            exact_dependency_closure_sync,
+            sync_only
+                || exact_dependency_closure_sync
+                || go_source_plan.is_some()
+                || native_source_root.is_some(),
             source_content_receipt,
         );
+        if root_overlay.is_some()
+            && durable_sources
+            && source_pair_lock.is_some()
+            && source_authority_lock.is_some()
+            && pooled_target_dir_override.is_some()
+        {
+            // All roots share the already-granted target but receive distinct
+            // repository slots. No archive cache exists in the source tree.
+            root_pipeline = root_pipeline.with_clean_overlay_archive_cache(
+                execution_disk_budget.map(|budget| budget.min_free_bytes),
+            )?;
+        }
 
         let prepared_source_root = if source_content_receipt {
-            Some(
-                prepare_source_content_root(prepared_source_roots.len(), entry, &root_pipeline)
-                    .await?,
+            let mut prepared = if let Some(spec) = root_overlay {
+                prepare_clean_overlay_source_content_root(root_index, entry, &root_pipeline, spec)
+                    .await?
+            } else {
+                prepare_source_content_root(root_index, entry, &root_pipeline).await?
+            };
+            attach_coalesced_source_roots(
+                &mut prepared,
+                coalesced_source_roots.remove(&entry.local_root),
             )
+            .await?;
+            Some(prepared)
         } else {
             None
         };
+
+        let authorities: Vec<_> = dependency_selection_authorities
+            .iter()
+            .filter(|(index, _)| *index == root_index)
+            .map(|(_, authority)| authority)
+            .collect();
+        if !authorities.is_empty() {
+            verify_selected_dependency_inputs(
+                &worker_config,
+                entry,
+                &authorities,
+                &root_pipeline,
+                prepared_source_root
+                    .as_ref()
+                    .map(|root| root.selected_file_paths()),
+            )
+            .await?;
+        }
+
+        if entry.is_primary
+            && let Some(plan) = &go_source_plan
+        {
+            let selected = go_source_files_for_transfer(
+                &entry.local_root,
+                &root_pipeline,
+                prepared_source_root.as_ref(),
+                root_overlay,
+            )
+            .await?;
+            super::artifact_patterns::direct_compiler::verify_go_source_selection(
+                plan,
+                &entry.local_root,
+                &selected,
+                topology_policy,
+            )?;
+        }
 
         if let Some(spec) = root_overlay {
             reporter.verbose(&format!(
                 "[RCH] clean-overlay transfer estimator bypassed for immutable base {}",
                 spec.base_commit()
             ));
-        } else if exact_dependency_closure_sync || source_content_receipt {
+        } else if sync_only
+            || exact_dependency_closure_sync
+            || source_content_receipt
+            || go_source_plan.is_some()
+        {
             reporter.verbose(&format!(
                 "[RCH] exact source sync required; bypassing transfer estimator for {}",
                 entry.local_root.display()
@@ -1683,11 +2795,29 @@ async fn execute_remote_compilation_inner(
             entry.local_root.display(),
             entry.remote_root.as_str()
         ));
+        if concurrent_uploads {
+            // Finish local capture and pipeline construction before admitting
+            // any receiver. In particular, receipt ordinals stay tied to the
+            // selected closure, never to completion order.
+            queued_uploads.push((entry.clone(), root_pipeline, prepared_source_root));
+            continue;
+        }
         let sync_attempt = if let Some(spec) = root_overlay {
             spec.verify_archive_attributes(&entry.local_root).await?;
             spec.verify_overlay_unchanged(&entry.local_root)?;
+            let submodule_archives = spec
+                .submodules
+                .iter()
+                .map(|submodule| (submodule.path.clone(), submodule.base_commit.clone()))
+                .collect::<Vec<_>>();
             let base_materialization = match root_pipeline
-                .materialize_git_archive(&worker_config, &entry.local_root, spec.base_commit())
+                .materialize_git_archive(
+                    &worker_config,
+                    &entry.local_root,
+                    spec.base_commit(),
+                    &submodule_archives,
+                    &spec.overlay_deletions,
+                )
                 .await
             {
                 Ok(materialization) => materialization,
@@ -1837,6 +2967,86 @@ async fn execute_remote_compilation_inner(
         }
     }
 
+    if !queued_uploads.is_empty() {
+        let identity = source_identity.context("concurrent uploads require their source grant")?;
+        let roots: Vec<_> = queued_uploads
+            .iter()
+            .map(|(entry, _, _)| entry.remote_root.clone())
+            .collect();
+        reporter.verbose(&format!(
+            "[RCH] syncing {} exact source roots with at most {} independent receivers",
+            roots.len(),
+            MAX_CONCURRENT_SOURCE_UPLOADS
+        ));
+        let upload_started = std::time::Instant::now();
+        let results = {
+            // The callback holds this mutex only while rendering one line;
+            // no lock guard crosses an await or hides heartbeat progress.
+            let progress = Mutex::new(&mut upload_progress);
+            run_bounded_source_uploads(&roots, MAX_CONCURRENT_SOURCE_UPLOADS, |index| {
+                let pipeline = &queued_uploads[index].1;
+                let progress = &progress;
+                let heartbeat = sync_heartbeat_state.as_ref();
+                let worker = &worker_config;
+                async move {
+                    pipeline
+                        .sync_to_remote_concurrent(worker, identity, |line| {
+                            let mut progress = progress
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            sync_progress_line(progress.as_mut(), heartbeat, line);
+                        })
+                        .await
+                }
+            })
+            .await
+        };
+        let duration_ms = u64::try_from(upload_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut errors = Vec::new();
+        let mut completed = Vec::with_capacity(results.len());
+        for (index, result) in results {
+            match result {
+                Ok(result) => completed.push((index, result)),
+                Err(error) => {
+                    reporter.summary(&format!(
+                        "[RCH] source sync failed for {} before remote Cargo execution; remote Cargo was not started: {error:#}",
+                        queued_uploads[index].0.local_root.display()
+                    ));
+                    errors.push(error);
+                }
+            }
+        }
+        if let Some(error) = combine_source_upload_errors(errors, worker_config.id.as_str()) {
+            // run_bounded_source_uploads has drained every admitted transfer.
+            // Only now may the outer recovery path cancel this grant and
+            // establish that no late receiver can race another preparation.
+            return Err(error);
+        }
+        anyhow::ensure!(
+            completed.len() == queued_uploads.len(),
+            "source upload scheduler returned an incomplete closure"
+        );
+        for ((entry, pipeline, prepared), (_, result)) in queued_uploads.into_iter().zip(completed)
+        {
+            aggregate_sync_result = Some(match &aggregate_sync_result {
+                Some(existing) => merge_sync_result(existing, &result),
+                None => result,
+            });
+            if entry.is_primary {
+                primary_pipeline = Some(pipeline);
+            }
+            if let Some(prepared) = prepared {
+                prepared_source_roots.push(prepared);
+            }
+            root_outcomes.push((entry, SyncRootOutcome::Synced));
+        }
+        if let Some(result) = &mut aggregate_sync_result {
+            // Summing receiver durations would overstate the elapsed sync
+            // phase once independent roots overlap.
+            result.duration_ms = duration_ms;
+        }
+    }
+
     // Emit structured partial-sync diagnostics when any dependency roots had issues.
     let failed_count = root_outcomes
         .iter()
@@ -1844,7 +3054,7 @@ async fn execute_remote_compilation_inner(
         .count();
     if failed_count > 0 {
         warn!(
-            "Partial sync: {}/{} closure roots had issues (build continues with available roots)",
+            "Partial sync: {}/{} closure roots had issues",
             failed_count,
             sync_plan.len()
         );
@@ -1870,12 +3080,94 @@ async fn execute_remote_compilation_inner(
     }
     let sync_result = aggregate_sync_result
         .ok_or_else(|| anyhow::anyhow!("dependency sync produced no transfer result"))?;
+    if let Some(mut session) = source_sync_session.take() {
+        let report = completed_source_sync_report(&sync_plan, &root_outcomes)?;
+        if exact_dependency_closure_sync {
+            verify_uploaded_cargo_closure(
+                &worker_config,
+                &root_outcomes,
+                &raw_sync_roots,
+                explicit_manifest_root.is_some(),
+                topology_policy,
+                reporter,
+                source_identity,
+            )
+            .await?;
+        }
+        source_authority_lock
+            .as_mut()
+            .context("source-only preparation lost its admitted source grant")?
+            .ensure_held()?;
+        // Every upload has settled. Persist that distinct operation boundary
+        // BEFORE release: recovery can finish the exact existing grant even
+        // if the release reply or local checkpoint is lost.
+        session.source_sync_uploaded(&report)?;
+        source_authority_lock
+            .take()
+            .context("source-only preparation lost its admitted source grant")?
+            .release()
+            .await?;
+        session.sources_released()?;
+        session.returned(0)?;
+        session.retired()?;
+        if let Some(progress) = &mut upload_progress {
+            progress.apply_summary(sync_result.bytes_transferred, sync_result.files_transferred);
+            progress.finish();
+        }
+        if let Some(loop_ref) = heartbeat_loop.take() {
+            // The daemon must never infer compiler execution from this job.
+            loop_ref
+                .finish(
+                    BuildHeartbeatPhase::SyncUp,
+                    Some("source_sync_complete".into()),
+                )
+                .await;
+        }
+        return Ok(RemoteExecutionResult {
+            deadline_triggered: false,
+            interrupted: false,
+            exit_code: 0,
+            stderr: String::new(),
+            duration_ms: 0,
+            timing: CommandTimingBreakdown {
+                sync_up: Some(Duration::from_millis(sync_result.duration_ms)),
+                ..Default::default()
+            },
+            result_dirs: Vec::new(),
+            disk_roots: mutable_source_authority_roots,
+            disk_peak_output_bytes: None,
+            disk_observation: None,
+            cargo_stdout: None,
+            source_sync: Some(report),
+        });
+    }
     let pipeline = primary_pipeline.ok_or_else(|| {
         anyhow::anyhow!(
             "dependency sync did not include primary project root {}",
             normalized_project_root.display()
         )
     })?;
+    let pipeline =
+        if clean_overlay.is_some() || normalized_project_root != normalized_invocation_root {
+            invocation_execution_pipeline(
+                pipeline,
+                &normalized_invocation_root,
+                &remote_invocation_root,
+            )
+        } else {
+            pipeline
+        };
+    let pipeline = pipeline.with_cargo_disk_cache(command, &worker_config.id);
+    let pipeline = if let Some(base) = selected_managed_cargo_cache_base(
+        worker,
+        &transfer_config,
+        topology_policy,
+        clean_overlay.is_some() || source_content_receipt,
+    ) {
+        pipeline.with_cargo_disk_cache_base(base)?
+    } else {
+        pipeline
+    };
     let owned_command = if owned_source_content_pair {
         Some(validate_owned_source_content_closure(
             &prepared_source_roots,
@@ -1921,6 +3213,16 @@ async fn execute_remote_compilation_inner(
     let command = owned_target_command
         .as_deref()
         .unwrap_or_else(|| command_plan.execution_command());
+    let target_bound_command = forwarded_cargo_target_dir
+        .as_ref()
+        .map(|_| {
+            super::cargo_target_dir::bind_remote_cargo_target_environment(
+                command,
+                &pipeline.remote_cargo_target_dir(),
+            )
+        })
+        .transpose()?;
+    let command = target_bound_command.as_deref().unwrap_or(command);
     let mut recovery_session =
         if !worker_is_windows && !super::ssh::should_skip_remote_preflight(&worker_config) {
             durable_lease
@@ -1942,7 +3244,7 @@ async fn execute_remote_compilation_inner(
                         overlay_remote_root.clone(),
                         retained_source_root.clone(),
                         transfer_config.clone(),
-                        normalized_project_root.clone(),
+                        normalized_invocation_root.clone(),
                         forwarded_cargo_target_dir.as_deref(),
                         kind,
                         policy_command,
@@ -1954,13 +3256,69 @@ async fn execute_remote_compilation_inner(
         } else {
             None
         };
+    if let Some(destination) = result_destination {
+        recovery_session
+            .as_mut()
+            .context("--result-dest requires guarded, recoverable result publication")?
+            .set_result_destination(destination)?;
+    }
+    if let Some(request) = &fresh_results_request {
+        recovery_session
+            .as_mut()
+            .context("fresh results lost their durable preparation owner")?
+            .require_fresh_job_results(request)?;
+    }
+    if let Some(environment) = go_build_environment.as_ref() {
+        let session = recovery_session
+            .as_mut()
+            .context("Go output delivery has no admitted recovery session")?;
+        session.require_go_outputs(environment.output_contract())?;
+        if let Some(capture) = environment.coverage_capture() {
+            session.require_go_coverage(capture)?;
+        }
+    }
+    if let Some(compilation) = go_compilation_only {
+        recovery_session
+            .as_mut()
+            .context("Go compilation-only execution has no admitted recovery session")?
+            .require_go_compilation_only(compilation.clone())?;
+    }
+    if kind == Some(CompilationKind::Rustc)
+        && let Some(session) = recovery_session.as_mut()
+        && let Some(discovery) =
+            super::artifact_patterns::direct_compiler::RustcOutputDiscovery::for_command(
+                policy_command,
+            )
+    {
+        let names = pipeline
+            .discover_compiler_outputs(&worker_config, discovery.query(), toolchain)
+            .await?;
+        session.require_native_outputs(discovery.resolve(&names)?)?;
+    }
+    if let Some(session) = recovery_session.as_mut()
+        && let Some(discovery) =
+            super::artifact_patterns::direct_compiler::NativeOutputDiscovery::for_command(
+                kind,
+                policy_command,
+            )
+    {
+        let target = pipeline
+            .discover_compiler_outputs(&worker_config, discovery.query(), toolchain)
+            .await?;
+        if let Some(contract) = discovery.resolve(&target)? {
+            session.require_native_outputs(contract)?;
+        }
+    }
     if reporter.cargo_json_stdout {
         recovery_session
             .as_mut()
             .context("caller Cargo JSON has no admitted recovery session")?
-            .request_caller_json(Path::new(&pipeline.remote_path()))?;
+            .request_caller_json(
+                Path::new(&primary_remote_source_root),
+                &normalized_project_root,
+            )?;
     }
-    let pipeline = match recovery_session.as_ref() {
+    let mut pipeline = match recovery_session.as_ref() {
         Some(session) => session.completion_pipeline(pipeline),
         None => pipeline,
     };
@@ -1969,7 +3327,8 @@ async fn execute_remote_compilation_inner(
     // command before adding the execution-only JSON option to a managed one.
     let cargo_output_capture = recovery_session
         .as_ref()
-        .and_then(|_| CargoOutputCapture::for_command(kind, policy_command));
+        .and_then(recovery::RecoverySession::cargo_output_capture)
+        .cloned();
     if reporter.cargo_json_stdout {
         anyhow::ensure!(
             cargo_output_capture
@@ -2020,27 +3379,57 @@ async fn execute_remote_compilation_inner(
     }
 
     if exact_dependency_closure_sync {
-        // Verify package authorities even when their transfers were collapsed
-        // into a manifest-less repository basis. Use the actual remote mapping
-        // and sync outcomes rather than inventing a root Cargo.toml (#70).
-        let manifest_outcomes;
-        let preflight_outcomes = if explicit_manifest_root.is_some() {
-            manifest_outcomes = cargo_manifest::manifest_preflight_outcomes(
-                &root_outcomes,
-                &raw_sync_roots,
-                topology_policy,
-            )?;
-            &manifest_outcomes
-        } else {
-            &root_outcomes
-        };
-        verify_remote_dependency_manifests(
+        verify_uploaded_cargo_closure(
             &worker_config,
-            preflight_outcomes,
+            &root_outcomes,
+            &raw_sync_roots,
+            explicit_manifest_root.is_some(),
+            topology_policy,
             reporter,
             source_identity,
         )
         .await?;
+    }
+
+    let dependency_request = source_content_build_id
+        .map(|build_id| {
+            prepare_dependency_request(
+                &prepared_source_roots,
+                &pipeline.remote_path(),
+                kind,
+                build_id,
+                &recovery_identity,
+                source_identity.unwrap_or_default(),
+                caller_command,
+            )
+        })
+        .transpose()?
+        .flatten();
+    if let Some(request) = dependency_request.as_ref() {
+        recovery_session
+            .as_mut()
+            .context("qualified dependency preparation requires durable recovery ownership")?
+            .require_prepared_dependencies(request)?;
+        let timeout = rch_common::timing::scale_duration(Duration::from_secs(180));
+        let script = pipeline.inspect_prepared_dependencies_script(request, timeout)?;
+        let output = super::ssh::run_offload_ssh_command_with_stdin(
+            &worker_config,
+            "sh -s",
+            script.as_bytes(),
+            timeout,
+        )
+        .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "retained dependency verification failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let state: Option<rch_common::prepared_dependencies::PreparedDependencyState> =
+            serde_json::from_slice(&output.stdout)
+                .context("worker returned an invalid retained dependency inventory")?;
+        if let Some(state) = state.as_ref() {
+            attach_prepared_state(&mut prepared_source_roots, request, state).await?;
+        }
     }
 
     if source_content_build_id.is_some() {
@@ -2104,11 +3493,83 @@ async fn execute_remote_compilation_inner(
                 .await?;
         }
     }
+    if let Some(request) = dependency_request.as_ref() {
+        reporter.verbose("[RCH] preparing and verifying frozen Node dependencies");
+        let (phase, timeout) = pipeline.dependency_preparation_phase()?;
+        let script = phase.install_prepared_dependencies_script(request, timeout)?;
+        let started = std::time::Instant::now();
+        let output = super::ssh::run_offload_ssh_command_with_stdin(
+            &worker_config,
+            "sh -s",
+            script.as_bytes(),
+            timeout,
+        )
+        .await
+        .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+        let mut result = rch_common::CommandResult {
+            exit_code: output
+                .status
+                .code()
+                .context(crate::transfer::RemoteExecutionUnconfirmed)?,
+            stdout: String::from_utf8(output.stdout)
+                .context("dependency attestation is not UTF-8")?,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+        // The complete phase receipt is outside the bounded SSH preview. It
+        // cannot be confused with the workload's independently named receipt.
+        if let Some(receipt) = phase.read_remote_disk_receipt(&worker_config).await? {
+            result.stderr.push_str(&receipt);
+        }
+        let growth_bytes = phase.confirm_dependency_preparation(&result)?;
+        let attestation: rch_common::prepared_dependencies::PreparedDependencyAttestation =
+            serde_json::from_str(&result.stdout)
+                .context("worker returned an invalid completed dependency attestation")?;
+        attach_prepared_attestation(&mut prepared_source_roots, request, &attestation).await?;
+        // This barrier detects installer writes anywhere in the source root,
+        // including unselected configuration outside the admitted runtime set.
+        verify_source_content_roots(&worker_config, &prepared_source_roots, source_identity)
+            .await?;
+        pipeline.accept_prepared_dependencies(request, &attestation, growth_bytes)?;
+        recovery_session
+            .as_mut()
+            .context("prepared dependencies lost their recovery owner")?
+            .accept_prepared_dependencies(request, &attestation)?;
+    }
     if let Some(lock) = source_authority_lock.as_mut() {
         lock.ensure_held()?;
     }
     if let Some(lock) = source_pair_lock.as_mut() {
         lock.ensure_held()?;
+    }
+
+    if let Some(request) = &fresh_results_request {
+        source_authority_lock
+            .as_mut()
+            .context("fresh results require an exclusive source-authority grant")?
+            .ensure_held()?;
+        // Recheck the caller's source index after upload: a newly tracked
+        // result subtree cannot become authority to move source on the worker.
+        super::fresh_job_results::validate_local_sources(&normalized_invocation_root, result_dirs)
+            .await?;
+        reporter.verbose(&format!(
+            "[RCH] preparing fresh job outputs; prior directories retained at {}",
+            request.retention_root
+        ));
+        let receipt = super::fresh_job_results::prepare(
+            &worker_config,
+            request,
+            source_identity.context("fresh results have no source activity identity")?,
+        )
+        .await?;
+        recovery_session
+            .as_mut()
+            .context("fresh results lost their durable preparation owner")?
+            .accept_fresh_job_results(&receipt)?;
+        source_authority_lock
+            .as_mut()
+            .context("fresh results lost their source-authority holder")?
+            .ensure_held()?;
     }
 
     let stamped_command = if let Some(before) = build_source_before.as_deref() {
@@ -2124,17 +3585,35 @@ async fn execute_remote_compilation_inner(
     // original contract already persisted in the recovery recipe above.
     let command = stamped_command.as_deref().unwrap_or(command);
     let guarded_go_command = if let Some(environment) = go_build_environment.as_ref() {
+        let runtime = pipeline
+            .managed_go_runtime_environment()
+            .context("Go execution lost its granted runtime environment")?;
         Some(
             super::artifact_patterns::direct_compiler::go_build_execution_command(
                 command,
                 environment,
+                Some(&runtime),
             )
             .context("Go build lost its validated file output contract")?,
+        )
+    } else if let Some(plan) = &go_source_plan {
+        let runtime = pipeline
+            .managed_go_runtime_environment()
+            .context("Go source closure lost its granted runtime environment")?;
+        Some(
+            super::artifact_patterns::direct_compiler::go_source_execution_command(
+                command,
+                &normalized_invocation_root,
+                &normalized_project_root,
+                plan,
+                &runtime,
+            )?,
         )
     } else {
         None
     };
     let command = guarded_go_command.as_deref().unwrap_or(command);
+    let command = bounded_native_command.as_deref().unwrap_or(command);
 
     // Step 2: Execute command remotely with streaming output
     // Mask sensitive data (API keys, tokens, passwords) before logging
@@ -2152,14 +3631,11 @@ async fn execute_remote_compilation_inner(
 
     let stderr_capture_cell = Rc::new(RefCell::new(String::new()));
     let deadline_triggered = Rc::new(Cell::new(false));
+    let disk_failure = Rc::new(RefCell::new(None));
+    let cpu_failure = Rc::new(RefCell::new(None));
+    let cpu_failure_conflict = Rc::new(Cell::new(false));
+    let disk_usage = Rc::new(RefCell::new(DiskUsageCapture::default()));
 
-    struct CompileUiState {
-        progress: Option<CompilationProgress>,
-        output: String,
-        output_truncated: bool,
-        crates_compiled: Option<u32>,
-        warnings: Option<u32>,
-    }
     let use_compile_progress = progress_enabled
         && matches!(
             kind,
@@ -2171,21 +3647,15 @@ async fn execute_remote_compilation_inner(
                     | CompilationKind::CargoBench
             )
         );
-    let ui_state = Rc::new(RefCell::new(CompileUiState {
-        progress: if use_compile_progress {
-            Some(CompilationProgress::new(
-                output_ctx,
-                worker_config.id.as_str().to_string(),
-                reporter.visibility == OutputVisibility::None,
-            ))
-        } else {
-            None
-        },
-        output: String::new(),
-        output_truncated: false,
-        crates_compiled: None,
-        warnings: None,
-    }));
+    let ui_state = Rc::new(RefCell::new(CompileUiState::new(if use_compile_progress {
+        Some(CompilationProgress::new(
+            output_ctx,
+            worker_config.id.as_str().to_string(),
+            reporter.visibility == OutputVisibility::None,
+        ))
+    } else {
+        None
+    })));
 
     // Add per-worker CARGO_HOME isolation to prevent cache lock contention
     let guarded_command = if owned_source_content_pair {
@@ -2195,7 +3665,12 @@ async fn execute_remote_compilation_inner(
         )?)
     } else {
         clean_overlay_cargo
-            .then(|| super::cargo_target_dir::guard_clean_overlay_cargo_config(command))
+            .then(|| {
+                super::cargo_target_dir::guard_clean_overlay_cargo_config(
+                    command,
+                    &primary_remote_source_root,
+                )
+            })
             .transpose()?
     };
     let guarded_command = guarded_command.as_deref().unwrap_or(command);
@@ -2206,6 +3681,7 @@ async fn execute_remote_compilation_inner(
     let isolated_command = add_cargo_isolation(
         command_to_isolate,
         &worker_config.id,
+        pipeline.uses_managed_cargo_cache(),
         execution_storage.cache_root().is_some() || environment.remote.contains_key("CARGO_HOME"),
         execution_storage.tmp_mode == rch_common::execution_storage::TmpMode::PrivateMount,
     );
@@ -2216,6 +3692,10 @@ async fn execute_remote_compilation_inner(
     let ui_state_stderr = Rc::clone(&ui_state);
     let stderr_capture_stderr = Rc::clone(&stderr_capture_cell);
     let deadline_triggered_stderr = Rc::clone(&deadline_triggered);
+    let disk_failure_stderr = Rc::clone(&disk_failure);
+    let cpu_failure_stderr = Rc::clone(&cpu_failure);
+    let cpu_failure_conflict_stderr = Rc::clone(&cpu_failure_conflict);
+    let disk_usage_stderr = Rc::clone(&disk_usage);
     let deadline_pipeline = pipeline.clone();
     let process_setup_marker = pipeline.remote_process_setup_marker();
     let heartbeat_state_stdout = heartbeat_loop
@@ -2226,8 +3706,13 @@ async fn execute_remote_compilation_inner(
         .map(BuildHeartbeatLoop::shared_state);
     let mut suppress_telemetry = false;
     let defer_cargo_stdout = reporter.cargo_json_stdout;
+    let go_coverage_stderr = go_build_environment
+        .as_ref()
+        .and_then(|environment| environment.coverage_capture());
 
+    pipeline.ensure_prepared_execution_time()?;
     if let Some(session) = recovery_session.as_mut() {
+        session.verify_publication_suitability().await?;
         session.starting_execution()?;
     }
     // Heap-pinned: the streaming execution future is large (bd-uz82c).
@@ -2284,34 +3769,79 @@ async fn execute_remote_compilation_inner(
             }
         },
         move |line| {
+            // Capture the attempt-bound control receipts before any bounded
+            // output/UI buffer can discard a late disk failure.
+            if deadline_pipeline.is_cpu_budget_marker(line)
+                && deadline_pipeline.parse_cpu_budget_marker(line).is_none()
+            {
+                cpu_failure_conflict_stderr.set(true);
+                ui_state_stderr.borrow_mut().capture_stderr(
+                    line,
+                    &mut stderr_capture_stderr.borrow_mut(),
+                    true,
+                    |line| eprint!("{line}"),
+                );
+                return;
+            }
+            if let Some(failure) = capture_cpu_budget_diagnostic(
+                &deadline_pipeline,
+                line,
+                &mut ui_state_stderr.borrow_mut(),
+                &mut stderr_capture_stderr.borrow_mut(),
+                |line| eprint!("{line}"),
+            ) {
+                let mut captured = cpu_failure_stderr.borrow_mut();
+                if captured
+                    .as_ref()
+                    .is_some_and(|previous| previous != &failure)
+                {
+                    cpu_failure_conflict_stderr.set(true);
+                }
+                *captured = Some(failure);
+                return;
+            }
+            if let Some(failure) = capture_disk_budget_diagnostic(
+                &deadline_pipeline,
+                line,
+                &mut ui_state_stderr.borrow_mut(),
+                &mut stderr_capture_stderr.borrow_mut(),
+                |line| eprint!("{line}"),
+            ) {
+                *disk_failure_stderr.borrow_mut() = Some(failure);
+                return;
+            }
+            if disk_usage_stderr
+                .borrow_mut()
+                .capture(&deadline_pipeline, line)
+            {
+                return;
+            }
             if deadline_pipeline.is_deadline_marker(line) {
                 deadline_triggered_stderr.set(true);
                 return;
             }
             if line.trim_end_matches(['\r', '\n']) == process_setup_marker {
+                // ubs:ignore[rust.security.constant-time-compare] — attempt setup sentinel display filter; guarded completion receipts remain independently required.
+                return;
+            }
+            if go_coverage_stderr
+                .as_ref()
+                .is_some_and(|capture| capture.suppress_line(line))
+            {
+                // Display filtering only. Collection trusts the complete,
+                // completion-bound supervisor log after writer settlement.
                 return;
             }
             if let Some(state) = heartbeat_state_stderr.as_ref() {
                 mark_heartbeat_progress(state);
             }
             // Write stderr lines to stderr and capture for analysis
-            let mut state = ui_state_stderr.borrow_mut();
-            if let Some(progress) = state.progress.as_mut() {
-                progress.update_from_line(line);
-                if !state.output_truncated {
-                    const MAX_OUTPUT_BYTES: usize = 256 * 1024;
-                    if state.output.len() + line.len() <= MAX_OUTPUT_BYTES {
-                        state.output.push_str(line);
-                    } else {
-                        state.output_truncated = true;
-                    }
-                }
-            } else {
-                eprint!("{}", line);
-            }
-            drop(state);
-
-            stderr_capture_stderr.borrow_mut().push_str(line);
+            ui_state_stderr.borrow_mut().capture_stderr(
+                line,
+                &mut stderr_capture_stderr.borrow_mut(),
+                false,
+                |line| eprint!("{line}"),
+            );
         },
     ))
     .await
@@ -2329,7 +3859,7 @@ async fn execute_remote_compilation_inner(
                     "SSH exit has no exact durable completion evidence; use jobs recover, never replay",
                 )?;
             anyhow::ensure!(
-                completed == result.exit_code,
+                completed == result.exit_code, // ubs:ignore[rust.security.constant-time-compare] — public i32 completion and SSH exit statuses; mismatch retains unconfirmed ownership.
                 "SSH status disagrees with durable completion"
             );
             session.completed(completed)?;
@@ -2337,6 +3867,106 @@ async fn execute_remote_compilation_inner(
         }
         .await
         .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+    }
+
+    let mut captured_disk_failure = disk_failure.borrow_mut().take();
+    let mut captured_cpu_failure = cpu_failure.borrow_mut().take();
+    // Mock transport never runs the remote disk supervisor, so it has neither
+    // a receipt to read nor usage to certify (as in `execute_remote`).
+    let disk_supervised = !crate::transfer::use_mock_transport(&worker_config);
+    if disk_supervised
+        && captured_disk_failure.is_none()
+        && captured_cpu_failure.is_none()
+        && disk_usage.borrow().is_missing()
+    {
+        // A full stderr pipe may drop control output. The immutable receipt
+        // remains available after confirmed completion and is attempt-bound.
+        if let Some(receipt) = pipeline
+            .read_remote_disk_receipt(&worker_config)
+            .await
+            .context(crate::transfer::RemoteExecutionUnconfirmed)?
+        {
+            for line in receipt.split_inclusive('\n') {
+                if pipeline.is_deadline_marker(line) {
+                    deadline_triggered.set(true);
+                }
+                if let Some(failure) = pipeline.parse_disk_budget_marker(line) {
+                    captured_disk_failure = Some(failure);
+                }
+                if let Some(failure) = pipeline.parse_cpu_budget_marker(line) {
+                    if captured_cpu_failure
+                        .as_ref()
+                        .is_some_and(|previous| previous != &failure)
+                    {
+                        cpu_failure_conflict.set(true);
+                    }
+                    captured_cpu_failure = Some(failure);
+                } else if pipeline.is_cpu_budget_marker(line) {
+                    cpu_failure_conflict.set(true);
+                }
+                disk_usage.borrow_mut().capture(&pipeline, line);
+            }
+        }
+    }
+    anyhow::ensure!(
+        !cpu_failure_conflict.get() && disk_usage.borrow().matches_exit(result.exit_code),
+        crate::transfer::RemoteExecutionUnconfirmed
+    );
+    if let Some(mut failure) = captured_cpu_failure {
+        // Capacity is checked before the payload starts. A contradictory
+        // completion or lost source owner cannot turn that claim into replay
+        // authority, even when another dispatcher has filled the worker.
+        confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code)?;
+        anyhow::ensure!(
+            result.exit_code == 120
+                && captured_disk_failure.is_none()
+                && disk_usage.borrow().is_missing(),
+            crate::transfer::RemoteExecutionUnconfirmed
+        );
+        failure.worker_id = worker.id.as_str().to_string();
+        if let Some(session) = recovery_session.as_mut() {
+            session
+                .returned(result.exit_code)
+                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+            drop(source_authority_lock.take());
+            drop(source_pair_lock.take());
+            session
+                .retire_returned()
+                .await
+                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+        }
+        return Err(failure.into());
+    }
+    if let Some(mut failure) = captured_disk_failure {
+        // The holder may have disappeared while its durable receipts were
+        // read. Recheck before turning pre-start evidence into a retry grant.
+        confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code)?;
+        anyhow::ensure!(
+            matches!(
+                (failure.started, result.exit_code),
+                (false, 120 | 125) | (true, 120 | 137)
+            ),
+            crate::transfer::RemoteExecutionUnconfirmed
+        );
+        failure.worker_id = worker.id.as_str().to_string();
+        if let Some(session) = recovery_session.as_mut() {
+            session
+                .returned(result.exit_code)
+                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+            drop(source_authority_lock.take());
+            drop(source_pair_lock.take());
+            session
+                .retire_returned()
+                .await
+                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+        }
+        return Err(failure.into());
+    }
+    if disk_supervised
+        && disk_usage.borrow().is_missing()
+        && !(result.exit_code == 137 && deadline_triggered.get())
+    {
+        pipeline.ensure_remote_disk_budget(&result)?;
     }
 
     // A setup refusal authorizes failover only after the execution and source
@@ -2350,10 +3980,15 @@ async fn execute_remote_compilation_inner(
             // This typed refusal follows an exact completion and proves the
             // workload never started. Finish source ownership before allowing
             // the caller's existing worker-failover path to select another job.
-            session.returned(result.exit_code)?;
+            session
+                .returned(result.exit_code)
+                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
             drop(source_authority_lock.take());
             drop(source_pair_lock.take());
-            session.retire_returned().await?;
+            session
+                .retire_returned()
+                .await
+                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
         }
         return Err(error);
     }
@@ -2406,7 +4041,11 @@ async fn execute_remote_compilation_inner(
             finalize_source_content_receipt(
                 &worker_config,
                 proof_build_id,
-                command,
+                if clean_overlay.is_some() {
+                    caller_command
+                } else {
+                    command
+                },
                 result.exit_code,
                 &prepared_source_roots,
                 source_identity,
@@ -2474,6 +4113,24 @@ async fn execute_remote_compilation_inner(
     let mut artifacts_result: Option<SyncResult> = None;
     let mut artifacts_failed = false;
     let mut cargo_evidence_terminal = false;
+    let mut go_evidence_terminal = false;
+    let go_coverage_present = if let Some(session) = recovery_session.as_mut() {
+        match session.collect_go_coverage(&pipeline, &worker_config).await {
+            Ok(present) => present,
+            Err(error) if error.is::<recovery::GoCoverageEvidenceRejected>() => {
+                artifacts_failed = true;
+                go_evidence_terminal = true;
+                eprintln!(
+                    "[RCH] Go coverage evidence was rejected: {error:#}; no report published \
+                     (exit {EXIT_ARTIFACT_TRANSFER_FAILED})"
+                );
+                false
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        false
+    };
     if reporter.cargo_json_stdout {
         recovery_session
             .as_mut()
@@ -2483,10 +4140,24 @@ async fn execute_remote_compilation_inner(
     }
     if result.success()
         && let Some(session) = recovery_session.as_mut()
+        && let Err(error) = session
+            .collect_build_system_outputs(&pipeline, &worker_config)
+            .await
+    {
+        artifacts_failed = true;
+        eprintln!(
+            "[RCH] cannot establish completed build-system outputs: {error:#}; \
+             no artifacts published; use jobs recover for this attempt"
+        );
+    }
+    if result.success()
+        && let Some(session) = recovery_session.as_mut()
         && let Some(remote_root) = session.cargo_artifact_remote_root().map(str::to_owned)
     {
         let evidence = if reporter.cargo_json_stdout {
             pipeline
+                .clone()
+                .with_remote_path_override(&primary_remote_source_root)
                 .read_cargo_stdout_evidence(&worker_config, &remote_root, 0)
                 .await
         } else {
@@ -2518,7 +4189,13 @@ async fn execute_remote_compilation_inner(
     }
     if reporter.cargo_json_stdout && !result.success() {
         let evidence = pipeline
-            .read_cargo_stdout_evidence(&worker_config, &pipeline.remote_path(), result.exit_code)
+            .clone()
+            .with_remote_path_override(&primary_remote_source_root)
+            .read_cargo_stdout_evidence(
+                &worker_config,
+                &primary_remote_source_root,
+                result.exit_code,
+            )
             .await?;
         recovery_session
             .as_mut()
@@ -2555,7 +4232,7 @@ async fn execute_remote_compilation_inner(
         kind_has_enumerable_output_contract(artifact_kind) && !foreign_artifact_gate_disabled();
     let mut platform_rejected = false;
     // Step 3: Retrieve artifacts
-    if result.success() && !artifacts_failed {
+    if (result.success() || go_coverage_present) && !artifacts_failed {
         if let Some(loop_ref) = heartbeat_loop.as_ref() {
             loop_ref.update_phase(
                 BuildHeartbeatPhase::SyncDown,
@@ -2573,7 +4250,7 @@ async fn execute_remote_compilation_inner(
         // build/doc/rustc the filtered list is empty, so the phase is skipped.
         let mut artifact_patterns = match recovery_session
             .as_ref()
-            .filter(|session| session.has_native_output_contract())
+            .filter(|session| session.has_project_output_contract())
         {
             // The persisted contract determines whether native retrieval is
             // required, including explicit outputs underneath target/.
@@ -2588,7 +4265,7 @@ async fn execute_remote_compilation_inner(
             if let Some(session) = recovery_session.as_ref() {
                 artifact_patterns = session.cargo_artifact_patterns("project")?;
             }
-            let retrieval_pipeline = match recovery_session.as_ref() {
+            let retrieval_pipeline = match recovery_session.as_mut() {
                 Some(session) => session.staging_pipeline("project", &pipeline)?,
                 None => pipeline.clone(),
             };
@@ -2741,7 +4418,7 @@ async fn execute_remote_compilation_inner(
             let remote_target_path = pipeline.remote_cargo_target_dir();
             let mut custom_patterns = if recovery_session
                 .as_ref()
-                .is_some_and(recovery::RecoverySession::has_native_output_contract)
+                .is_some_and(recovery::RecoverySession::has_project_output_contract)
             {
                 // Native compiler outputs belong to the project phase even
                 // when the caller forwards an unrelated CARGO_TARGET_DIR.
@@ -2768,13 +4445,16 @@ async fn execute_remote_compilation_inner(
                     ),
                     transfer_config.clone(),
                 )
+                .with_retrieval_filter_root(normalized_invocation_root.clone())
                 .with_color_mode(color_mode)
                 .with_command_timeout(command_timeout)
                 .with_compilation_config(compilation_config.clone())
                 .with_compilation_kind(kind)
                 .with_remote_path_override(remote_target_path.clone())
                 .with_worker_platform(WorkerPlatform::from_worker(&worker_config));
-                let target_pipeline = match recovery_session.as_ref() {
+                let target_pipeline =
+                    bind_retrieval_source_authority(target_pipeline, source_identity)?;
+                let target_pipeline = match recovery_session.as_mut() {
                     Some(session) => session.staging_pipeline("target", &target_pipeline)?,
                     None => target_pipeline,
                 };
@@ -2914,8 +4594,19 @@ async fn execute_remote_compilation_inner(
             loop_ref.flush().await;
         }
         for dir in result_dirs {
+            let remote_source = format!(
+                "{}/{}",
+                pipeline.remote_path().trim_end_matches('/'),
+                dir.display()
+            );
+            let local_destination = result_destination
+                .map(recovery::JobResultDestination::root)
+                .unwrap_or(&normalized_invocation_root)
+                .join(dir)
+                .display()
+                .to_string();
             let phase_name = format!("result:{}", dir.display());
-            let result_pipeline = match recovery_session.as_ref() {
+            let result_pipeline = match recovery_session.as_mut() {
                 Some(session) => session.staging_pipeline(&phase_name, &pipeline)?,
                 None => pipeline.clone(),
             };
@@ -2942,6 +4633,8 @@ async fn execute_remote_compilation_inner(
                     ));
                     exec_dir_stats.push(ExecResultDirStat {
                         path: dir.display().to_string(),
+                        remote_source,
+                        local_destination,
                         files: u64::from(retrieved.files_transferred),
                         bytes: retrieved.bytes_transferred,
                         status: "ok".to_string(),
@@ -2957,6 +4650,8 @@ async fn execute_remote_compilation_inner(
                     result_dir_failures.push(format!("{}: {}", dir.display(), e));
                     exec_dir_stats.push(ExecResultDirStat {
                         path: dir.display().to_string(),
+                        remote_source,
+                        local_destination,
                         files: 0,
                         bytes: 0,
                         status: "collection_failed".to_string(),
@@ -3120,9 +4815,18 @@ async fn execute_remote_compilation_inner(
             worker_config.id, result.exit_code, EXIT_ARTIFACT_TRANSFER_FAILED
         );
         EXIT_ARTIFACT_TRANSFER_FAILED
+    } else if go_evidence_terminal {
+        EXIT_ARTIFACT_TRANSFER_FAILED
+    } else if go_coverage_present && artifacts_failed {
+        eprintln!(
+            "[RCH] Go tests on {} exited {} but their fresh coverage report could not be \
+             published; use jobs recover for this attempt (exit {EXIT_ARTIFACT_TRANSFER_FAILED}).",
+            worker_config.id, result.exit_code,
+        );
+        EXIT_ARTIFACT_TRANSFER_FAILED
     } else if result.success() && platform_rejected {
-        // The preflight already reported E327 and preserved the remote output
-        // and durable lease. Do not replace it with a connectivity diagnosis.
+        // The preflight already reported E327 and left local outputs untouched.
+        // Do not replace it with a connectivity diagnosis.
         EXIT_ARTIFACT_TRANSFER_FAILED
     } else if result.success()
         && artifacts_failed
@@ -3149,11 +4853,15 @@ async fn execute_remote_compilation_inner(
         EXIT_ARTIFACT_TRANSFER_FAILED
     } else if result.success()
         && !artifacts_failed
-        && (sync_back_verified_zero_build_outputs(
+        && (verified_zero_outputs_after_cargo_receipt(
             &retrieval_manifest,
             retrieval_matched_regular,
             artifact_kind,
             retrieval_custom_target_basis,
+            pinned_triple.as_deref(),
+            recovery_session
+                .as_ref()
+                .and_then(|session| session.cargo_output_contract(retrieval_custom_target_basis)),
         ) || sync_back_verified_zero_package_archives(
             retrieval_matched_regular,
             policy_command,
@@ -3239,8 +4947,12 @@ async fn execute_remote_compilation_inner(
     } else {
         result.exit_code
     };
-    let retrieval_complete =
-        (!artifacts_failed || cargo_evidence_terminal) && result_dir_failures.is_empty();
+    let retrieval_complete = retrieval_reached_terminal_decision(
+        artifacts_failed,
+        cargo_evidence_terminal || go_evidence_terminal,
+        platform_rejected,
+        result_dir_failures.is_empty(),
+    );
     if retrieval_complete && let Some(session) = recovery_session.as_mut() {
         session.returned(exit_code)?;
     }
@@ -3329,11 +5041,12 @@ async fn execute_remote_compilation_inner(
         && result.exit_code == 113
         && stderr_capture.contains("RCH-E413 clean-overlay unselected Cargo configuration")
     {
-        return Err(clean_overlay_cargo_policy_failure(
+        return Err(clean_overlay_source_policy_failure(
             &normalized_project_root,
             &worker_config.id.to_string(),
             "Worker refused unselected Cargo home or ancestor configuration before starting Cargo"
                 .to_owned(),
+            true,
         )
         .into());
     }
@@ -3345,6 +5058,7 @@ async fn execute_remote_compilation_inner(
     disk_roots.push(pipeline.remote_cargo_target_dir());
     disk_roots.sort();
     disk_roots.dedup();
+    let (disk_peak_output_bytes, disk_observation) = disk_usage.borrow().learning_measurements();
     Ok(RemoteExecutionResult {
         interrupted: false,
         deadline_triggered: exit_code == 137 && deadline_triggered.get(),
@@ -3354,16 +5068,1669 @@ async fn execute_remote_compilation_inner(
         timing,
         result_dirs: exec_dir_stats,
         disk_roots,
+        disk_peak_output_bytes,
+        disk_observation,
         cargo_stdout,
+        source_sync: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_only_success_requires_every_original_root_and_mode() {
+        use super::*;
+
+        let entry = |name: &str, mode| SyncClosurePlanEntry {
+            local_root: PathBuf::from(format!("/caller/{name}")),
+            project_id: name.to_owned(),
+            root_hash: format!("hash-{name}"),
+            remote_root: format!("/worker/{name}"),
+            is_primary: name == "app",
+            mode,
+        };
+        let plan = vec![
+            entry("workspace", SyncClosureMode::WorkspaceMetadata),
+            entry("app", SyncClosureMode::Full),
+            entry("dependency", SyncClosureMode::Full),
+        ];
+        let complete: Vec<_> = plan
+            .iter()
+            .rev()
+            .cloned()
+            .map(|entry| (entry, SyncRootOutcome::Synced))
+            .collect();
+        let report = completed_source_sync_report(&plan, &complete).unwrap();
+        assert_eq!(report, source_sync_report(plan.iter()));
+        assert_eq!(report.roots.len(), 3);
+        assert_eq!(report.roots[2].mode, "workspace_metadata");
+        assert!(completed_source_sync_report(&plan, &complete[..2]).is_err());
+        for outcome in [
+            SyncRootOutcome::Skipped {
+                reason: "transfer estimate".into(),
+            },
+            SyncRootOutcome::Failed {
+                error: "receiver disconnected".into(),
+            },
+        ] {
+            let mut partial = complete.clone();
+            partial[0].1 = outcome;
+            assert!(completed_source_sync_report(&plan, &partial).is_err());
+        }
+        let mut duplicate = complete.clone();
+        duplicate.push(complete[0].clone());
+        assert!(completed_source_sync_report(&plan, &duplicate).is_err());
+        let mut remapped = complete.clone();
+        remapped[0].0.remote_root = "/worker/unadmitted".into();
+        assert!(completed_source_sync_report(&plan, &remapped).is_err());
+        let mut wrong_mode = complete;
+        wrong_mode[0].0.mode = SyncClosureMode::WorkspaceMetadata;
+        assert!(completed_source_sync_report(&plan, &wrong_mode).is_err());
+        assert!(completed_source_sync_report(&[], &[]).is_err());
+    }
+
+    fn staging_worker(remote_base: Option<&str>) -> super::SelectedWorker {
+        super::SelectedWorker {
+            id: super::WorkerId::new("staging-worker"),
+            host: "must-not-connect.invalid".into(),
+            user: "builder".into(),
+            identity_file: "/unused/key".into(),
+            remote_base: remote_base.map(str::to_owned),
+            slots_available: 8,
+            reserved_slots: Some(2),
+            speed_score: 90.0,
+            declared_os: Some("macos".into()),
+            project_lane: 0,
+            disk_budget: None,
+        }
+    }
+
+    #[test]
+    fn selected_remote_base_is_scoped_to_the_worker_and_isolated_attempt() {
+        use super::*;
+
+        let controller = PathTopologyPolicy::default();
+        let original = TransferConfig::default();
+        let mac = staging_worker(Some("/Users/builder/.cache/rch"));
+        let linux = staging_worker(Some("/srv/build/rch"));
+        let mac_attempt = selected_transfer_config(&mac, original.clone(), &controller, true)
+            .expect("selected POSIX staging base");
+        let linux_attempt = selected_transfer_config(&linux, original.clone(), &controller, true)
+            .expect("retry resolves its own worker independently");
+        assert_eq!(mac_attempt.remote_base, "/Users/builder/.cache/rch");
+        assert_eq!(linux_attempt.remote_base, "/srv/build/rch");
+        assert_eq!(original.remote_base, "/data/tmp/rch");
+        assert_eq!(
+            selected_managed_cargo_cache_base(&mac, &mac_attempt, &controller, true),
+            Some("/Users/builder/.cache/rch")
+        );
+        assert_eq!(
+            selected_managed_cargo_cache_base(&linux, &linux_attempt, &controller, true),
+            Some("/srv/build/rch"),
+            "a retry's managed cache follows the newly selected worker"
+        );
+        assert_eq!(
+            selected_managed_cargo_cache_base(&mac, &original, &controller, false),
+            None,
+            "shared mirrors retain the existing worker cache-base discovery"
+        );
+        assert_eq!(
+            selected_managed_cargo_cache_base(&staging_worker(None), &original, &controller, true,),
+            None,
+            "isolated workers without an override retain the existing cache policy"
+        );
+        let literal = staging_worker(Some("/Volumes/build disk/builder's rch/"));
+        let literal_attempt =
+            selected_transfer_config(&literal, original.clone(), &controller, true).unwrap();
+        assert_eq!(
+            selected_managed_cargo_cache_base(&literal, &literal_attempt, &controller, true),
+            Some("/Volumes/build disk/builder's rch"),
+            "the cache uses the normalized literal root frozen for this attempt"
+        );
+        assert_eq!(
+            selected_worker_to_config(&mac).remote_base,
+            Some(mac_attempt.remote_base.clone())
+        );
+        assert_eq!(
+            selected_transfer_config(&mac, original.clone(), &controller, false)
+                .unwrap()
+                .remote_base,
+            original.remote_base,
+            "shared mirrors do not silently gain staging semantics"
+        );
+        assert_eq!(
+            selected_transfer_config(&staging_worker(None), original.clone(), &controller, true)
+                .unwrap()
+                .remote_base,
+            original.remote_base,
+            "workers without an override retain the global staging base"
+        );
+
+        for (clean_overlay, source_content_receipt) in [(true, false), (false, true), (true, true)]
+        {
+            let roots = [
+                PathBuf::from(format!("{}/source/job/app", mac_attempt.remote_base)),
+                PathBuf::from(format!("{}/source/job/dependency", mac_attempt.remote_base)),
+            ];
+            let preflight = super::super::ssh::remote_preflight_topology_policy(
+                &controller,
+                clean_overlay,
+                source_content_receipt,
+                &mac_attempt.remote_base,
+                &roots,
+            )
+            .unwrap();
+            assert_eq!(
+                preflight.canonical_root(),
+                Path::new(&mac_attempt.remote_base)
+            );
+            assert_eq!(preflight.alias_root(), preflight.canonical_root());
+            let escaped = [roots[0].clone(), PathBuf::from("/data/projects/dependency")];
+            assert!(
+                super::super::ssh::remote_preflight_topology_policy(
+                    &controller,
+                    clean_overlay,
+                    source_content_receipt,
+                    &mac_attempt.remote_base,
+                    &escaped,
+                )
+                .is_err(),
+                "every dependency must share the selected worker's staging root"
+            );
+        }
+        assert_eq!(
+            pooled_store_base_for(false, None, true, &mac_attempt.remote_base),
+            Some("/Users/builder/.cache/rch")
+        );
+        assert_eq!(
+            pooled_store_base_for(
+                false,
+                Some("/Volumes/build/rch-pools"),
+                true,
+                &mac_attempt.remote_base
+            ),
+            Some("/Volumes/build/rch-pools"),
+            "an explicit target-store policy remains authoritative"
+        );
+    }
+
+    #[test]
+    fn selected_remote_base_maps_offroot_closure_and_project_lanes() {
+        use super::*;
+
+        let controller = PathTopologyPolicy::new(
+            PathBuf::from("/scratch/controller"),
+            PathBuf::from("/scratch/controller.rch-alias"),
+        )
+        .with_off_root(true);
+        let worker = staging_worker(Some("/Users/builder/.cache/rch"));
+        let transfer =
+            selected_transfer_config(&worker, TransferConfig::default(), &controller, false)
+                .expect("off-root source mode uses worker staging automatically");
+        assert_eq!(
+            selected_managed_cargo_cache_base(&worker, &transfer, &controller, false),
+            Some("/Users/builder/.cache/rch"),
+            "off-root source mode routes managed caches through the same worker base"
+        );
+        let mut roots = Vec::new();
+        for name in ["app", "dependency"] {
+            let remote = super::super::dependency_closure::map_offroot_sync_root_to_remote_root(
+                &controller.canonical_root().join(name),
+                name,
+                &controller,
+                &transfer.remote_base,
+            )
+            .unwrap();
+            let remote = project_lane_remote_root(&remote, 2);
+            assert!(remote.starts_with("/Users/builder/.cache/rch/offroot/"));
+            assert!(remote.ends_with(&format!("/{name}.rch-lane-2")));
+            roots.push(PathBuf::from(remote));
+        }
+        let preflight = super::super::ssh::remote_preflight_topology_policy(
+            &controller,
+            false,
+            false,
+            &transfer.remote_base,
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(preflight.canonical_root(), Path::new(&transfer.remote_base));
+        assert_eq!(preflight.alias_root(), preflight.canonical_root());
+    }
+
+    #[test]
+    fn selected_remote_base_rejects_unsafe_or_windows_overrides_before_ssh() {
+        use super::*;
+
+        let controller = PathTopologyPolicy::default();
+        for invalid in [
+            "/",
+            "/tmp",
+            "~/.cache/rch",
+            "/tmp/rch/../other",
+            "C:/rch",
+            "/tmp/rch\n",
+        ] {
+            assert!(
+                selected_transfer_config(
+                    &staging_worker(Some(invalid)),
+                    TransferConfig::default(),
+                    &controller,
+                    true
+                )
+                .is_err(),
+                "invalid selected staging base {invalid:?}"
+            );
+        }
+        let mut windows = staging_worker(Some("/Users/builder/.cache/rch"));
+        windows.declared_os = Some("windows".into());
+        assert!(
+            selected_transfer_config(&windows, TransferConfig::default(), &controller, true)
+                .is_err()
+        );
+        windows.remote_base = None;
+        assert!(
+            selected_transfer_config(&windows, TransferConfig::default(), &controller, true)
+                .is_ok()
+        );
+    }
+
+    fn disk_usage_capture_fixture() -> (super::TransferPipeline, serde_json::Value) {
+        use super::*;
+
+        let pipeline = TransferPipeline::new(
+            PathBuf::from("/tmp/disk-usage-capture"),
+            "disk-usage-capture".into(),
+            "abc123".into(),
+            TransferConfig::default(),
+        )
+        .with_disk_budget(Some(rch_common::BuildDiskBudget {
+            max_growth_bytes: 8 << 20,
+            min_free_bytes: 1 << 20,
+            warm_policy: None,
+        }));
+        let pool = rch_common::BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: 10 << 20,
+        };
+        let usage = serde_json::json!({
+            "max_growth_bytes": 8 << 20, "min_free_bytes": 1 << 20,
+            "peak_output_bytes": 30 << 20, "peak_growth_bytes": 1 << 20,
+            "output_complete": true, "complete": true, "exit_code": 0,
+            "incremental": rch_common::BuildDiskObservation {
+                version: rch_common::BuildDiskObservation::VERSION,
+                baseline_output_bytes: 10 << 20,
+                peak_added_output_bytes: 1 << 20,
+                peak_free_drop_bytes: 1 << 20,
+                baseline_pool: pool,
+                final_pool: rch_common::BuildDiskPool {
+                    state: [3; 32],
+                    retained_bytes: 11 << 20,
+                    ..pool
+                },
+            },
+        });
+        (pipeline, usage)
+    }
+
+    fn disk_usage_capture_line(
+        pipeline: &super::TransferPipeline,
+        usage: &serde_json::Value,
+    ) -> String {
+        let setup_marker = pipeline.remote_process_setup_marker();
+        let deadline = setup_marker.strip_suffix("_IDENTITY_UNAVAILABLE").unwrap();
+        format!("{deadline}_DISK_USAGE:{usage}\n")
+    }
+
+    #[test]
+    fn partial_disk_scans_confirm_completion_without_teaching_smaller_budgets() {
+        use super::*;
+
+        for output_complete in [Some(true), Some(false), None] {
+            for status in [0, 37] {
+                let (pipeline, mut usage) = disk_usage_capture_fixture();
+                usage["exit_code"] = status.into();
+                match output_complete {
+                    Some(complete) => usage["output_complete"] = complete.into(),
+                    None => {
+                        usage.as_object_mut().unwrap().remove("output_complete");
+                    }
+                }
+                if output_complete == Some(false) {
+                    usage["incremental"] = serde_json::Value::Null;
+                }
+                let line = disk_usage_capture_line(&pipeline, &usage);
+                let mut captured = DiskUsageCapture::default();
+                assert!(captured.capture(&pipeline, &line));
+                // Re-reading an identical durable receipt preserves the
+                // same completion as the streamed receipt.
+                assert!(captured.capture(&pipeline, &line));
+                assert!(!captured.is_missing());
+                assert!(captured.matches_exit(status));
+                assert!(!captured.matches_exit(137));
+                assert_eq!(captured.peak_output_bytes, Some(30 << 20));
+                let expected = if output_complete == Some(true) {
+                    (
+                        Some(30 << 20),
+                        Some(serde_json::from_value(usage["incremental"].clone()).unwrap()),
+                    )
+                } else {
+                    (None, None)
+                };
+                assert_eq!(captured.learning_measurements(), expected);
+                assert!(
+                    pipeline
+                        .ensure_remote_disk_budget(&rch_common::CommandResult {
+                            exit_code: status,
+                            stderr: line,
+                            stdout: String::new(),
+                            duration_ms: 0,
+                        })
+                        .is_ok()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disk_usage_capture_rejects_conflicting_raw_measurements_and_coverage() {
+        use super::*;
+
+        let (pipeline, usage) = disk_usage_capture_fixture();
+        for (field, replacement) in [
+            ("peak_output_bytes", serde_json::json!(31 << 20)),
+            ("exit_code", serde_json::json!(37)),
+            ("output_complete", serde_json::json!(false)),
+            ("incremental", serde_json::Value::Null),
+        ] {
+            let mut captured = DiskUsageCapture::default();
+            assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
+            let mut changed = usage.clone();
+            changed[field] = replacement;
+            assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &changed)));
+            assert!(captured.conflict, "{field} conflict was lost");
+            assert!(!captured.matches_exit(0));
+            assert_eq!(captured.learning_measurements(), (None, None));
+        }
+
+        // Partial scans are still compared using their real measured peaks,
+        // even though neither receipt is eligible for footprint learning.
+        let mut partial = usage;
+        partial["output_complete"] = false.into();
+        partial["incremental"] = serde_json::Value::Null;
+        let mut captured = DiskUsageCapture::default();
+        assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &partial)));
+        partial["peak_output_bytes"] = (31 << 20).into();
+        assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &partial)));
+        assert!(!captured.matches_exit(0));
+        assert_eq!(captured.peak_output_bytes, Some(31 << 20));
+        assert_eq!(captured.learning_measurements(), (None, None));
+    }
+
+    #[test]
+    fn disk_usage_capture_requires_boolean_coverage_and_valid_completion() {
+        use super::*;
+
+        let (pipeline, usage) = disk_usage_capture_fixture();
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!(1),
+            serde_json::json!("true"),
+        ] {
+            let mut changed = usage.clone();
+            changed["output_complete"] = invalid;
+            let mut captured = DiskUsageCapture::default();
+            assert!(!captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &changed)));
+            assert!(captured.is_missing());
+        }
+        let mut unfinished = usage.clone();
+        unfinished["complete"] = false.into();
+        let mut captured = DiskUsageCapture::default();
+        assert!(!captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &unfinished)));
+        assert!(captured.is_missing());
+        let (other, _) = disk_usage_capture_fixture();
+        assert!(!captured.capture(&other, &disk_usage_capture_line(&pipeline, &usage)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_clean_overlay_selection_includes_pinned_controls_without_receipt() {
+        use super::super::go_workspace::GoSourcePlan;
+        use super::*;
+
+        let storage = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let root = storage.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let manifest = "module example.invalid/selection\n\ngo 1.23\n";
+        std::fs::write(root.join("go.mod"), manifest).unwrap();
+        std::fs::write(root.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+        std::fs::write(root.join("removed.txt"), "selected deletion\n").unwrap();
+        git_output(&root, &["init", "-q", "-b", "main"])
+            .await
+            .unwrap();
+        git_output(&root, &["add", "."]).await.unwrap();
+        git_output(
+            &root,
+            &[
+                "-c",
+                "user.name=RCH Test",
+                "-c",
+                "user.email=rch-test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "selected Go base",
+            ],
+        )
+        .await
+        .unwrap();
+        std::fs::write(
+            root.join("main.go"),
+            "package main\nfunc main() { println(1) }\n",
+        )
+        .unwrap();
+        std::fs::rename(
+            root.join("removed.txt"),
+            storage.join("retained-removed.txt"),
+        )
+        .unwrap();
+        std::fs::write(root.join("ambient.go"), "unselected working-tree input\n").unwrap();
+        let spec = prepare_clean_overlay_spec(
+            &root,
+            Some("HEAD".into()),
+            true,
+            vec![PathBuf::from("main.go"), PathBuf::from("removed.txt")],
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let pipeline = TransferPipeline::new(
+            root.clone(),
+            "go-selection".into(),
+            "selection-hash".into(),
+            TransferConfig::default(),
+        )
+        .with_sync_include_patterns(
+            clean_overlay_include_patterns(&root, &spec.live_overlay_paths()).unwrap(),
+        )
+        .with_clean_overlay_deletions(&spec.overlay_deletions)
+        .unwrap()
+        .with_sync_delete(false)
+        .with_sync_checksum(true);
+        let overlay_only = pipeline
+            .enumerate_source_content_selection()
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(overlay_only, vec![PathBuf::from("main.go")]);
+        let selected = go_source_files_for_transfer(&root, &pipeline, None, Some(&spec))
+            .await
+            .unwrap();
+        assert!(selected.contains(&PathBuf::from("go.mod")));
+        assert!(selected.contains(&PathBuf::from("main.go")));
+        assert!(!selected.contains(&PathBuf::from("removed.txt")));
+        assert!(!selected.contains(&PathBuf::from("ambient.go")));
+        let plan = GoSourcePlan {
+            source_root: root.clone(),
+            selected_module: Some(root.join("go.mod")),
+            workspace: None,
+            vendor_directory: None,
+            required_files: [(root.join("go.mod"), manifest.to_owned())].into(),
+            absent_files: vec![root.join("go.sum")],
+            workspace_edit_args: Vec::new(),
+        };
+        let topology = PathTopologyPolicy::new(storage.clone(), storage.join("alias"));
+        super::super::artifact_patterns::direct_compiler::verify_go_source_selection(
+            &plan, &root, &selected, &topology,
+        )
+        .unwrap();
+        let base_only = prepare_clean_overlay_spec(&root, Some("HEAD".into()), true, vec![], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let base_selected = go_source_files_for_transfer(&root, &pipeline, None, Some(&base_only))
+            .await
+            .unwrap();
+        assert!(base_selected.contains(&PathBuf::from("go.mod")));
+        assert!(base_selected.contains(&PathBuf::from("removed.txt")));
+        assert!(!base_selected.contains(&PathBuf::from("ambient.go")));
+
+        // Expanding the overlay image must not admit an excluded control in
+        // the ordinary rsync path, nor relax byte and absent-file witnesses.
+        std::fs::write(root.join(".rchignore"), "go.mod\n").unwrap();
+        let ordinary = TransferPipeline::new(
+            root.clone(),
+            "go-selection".into(),
+            "selection-hash".into(),
+            TransferConfig::default(),
+        );
+        let ordinary_selected = go_source_files_for_transfer(&root, &ordinary, None, None)
+            .await
+            .unwrap();
+        assert!(!ordinary_selected.contains(&PathBuf::from("go.mod")));
+        assert!(
+            super::super::artifact_patterns::direct_compiler::verify_go_source_selection(
+                &plan,
+                &root,
+                &ordinary_selected,
+                &topology,
+            )
+            .is_err()
+        );
+        std::fs::write(root.join("go.mod"), "module example.invalid/changed\n").unwrap();
+        assert!(
+            super::super::artifact_patterns::direct_compiler::verify_go_source_selection(
+                &plan, &root, &selected, &topology,
+            )
+            .is_err()
+        );
+        std::fs::write(root.join("go.mod"), manifest).unwrap();
+        std::fs::write(root.join("go.sum"), "newly appeared\n").unwrap();
+        assert!(
+            super::super::artifact_patterns::direct_compiler::verify_go_source_selection(
+                &plan, &root, &selected, &topology,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn native_repository_plan_retains_full_source_authority_and_member_destinations() {
+        use super::*;
+
+        let storage = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let repository = storage.join("repository");
+        let first = repository.join("components/first");
+        let second = repository.join("components/second");
+        for directory in [&first, &second, &repository.join(".git")] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let topology =
+            PathTopologyPolicy::new(storage.clone(), storage.join("alias")).with_off_root(true);
+        let first_root =
+            native_repository_source_root(&first, Some(CompilationKind::Make), &topology)
+                .unwrap()
+                .unwrap();
+        let second_root =
+            native_repository_source_root(&second, Some(CompilationKind::Gcc), &topology)
+                .unwrap()
+                .unwrap();
+        assert_eq!(first_root, repository);
+        assert_eq!(second_root, first_root);
+        let mut plan =
+            build_native_sync_closure_plan(&first_root, "native-hash", &topology).unwrap();
+        assert_eq!(
+            plan,
+            build_native_sync_closure_plan(&second_root, "native-hash", &topology).unwrap(),
+            "sibling invocations must overlap on their complete source authority"
+        );
+        plan[0].remote_root =
+            super::super::dependency_closure::map_offroot_sync_root_to_remote_root(
+                &plan[0].local_root,
+                &plan[0].project_id,
+                &topology,
+                "/worker/staging",
+            )
+            .unwrap();
+        assert!(plan[0].remote_root.starts_with("/worker/staging/offroot/"));
+        assert!(plan[0].remote_root.ends_with("/repository"));
+        plan[0].remote_root = project_lane_remote_root(&plan[0].remote_root, 2);
+        let authority = source_namespace::build_source_roots(
+            &plan,
+            None,
+            None,
+            None,
+            Some("/worker/granted/target"),
+        );
+        assert!(authority.contains(&plan[0].remote_root));
+        assert!(authority.contains(&"/worker/granted/target".to_owned()));
+        assert_eq!(authority.len(), 2);
+        for invocation in [&first, &second] {
+            let remote_cwd = super::super::node_workspace::remote_invocation_root(
+                &plan[0].remote_root,
+                &first_root,
+                invocation,
+            )
+            .unwrap();
+            assert_eq!(
+                remote_cwd,
+                format!(
+                    "{}/{}",
+                    plan[0].remote_root,
+                    invocation.strip_prefix(&repository).unwrap().display()
+                )
+            );
+            assert!(!authority.contains(&remote_cwd));
+            let pipeline = TransferPipeline::new(
+                first_root.clone(),
+                plan[0].project_id.clone(),
+                "native-hash".into(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override(&plan[0].remote_root)
+            .with_remote_cargo_target_dir_override("/worker/granted/target")
+            .with_build_id(Some(42));
+            let execution = invocation_execution_pipeline(pipeline, invocation, &remote_cwd);
+            assert_eq!(execution.remote_path(), remote_cwd);
+            assert_eq!(
+                execution.remote_cargo_target_dir(),
+                "/worker/granted/target"
+            );
+            assert_eq!(
+                execution.remote_pgid_file_path(),
+                Some(TransferPipeline::remote_pgid_file_path_for_root(
+                    &remote_cwd,
+                    42
+                ))
+            );
+            let retrieval = execution.local_artifact_retrieval_for_test(
+                &WorkerConfig::default(),
+                &repository,
+                &["build/**".into()],
+            );
+            assert_eq!(
+                retrieval.as_std().get_args().last().unwrap(),
+                std::ffi::OsStr::new(&format!("{}/", invocation.display()))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_repository_source_sync_builds_fresh_siblings_without_exposing_excluded_inputs()
+    {
+        use super::*;
+        use rch_common::test_guard;
+        use tokio::process::Command;
+
+        async fn output(command: &mut Command) -> std::process::Output {
+            rch_common::ssh::capture_control_output(
+                command,
+                None,
+                64 * 1024,
+                64 * 1024,
+                tokio::time::Instant::now() + Duration::from_secs(20),
+            )
+            .await
+            .expect("real Git, rsync, Make and GCC must complete the native source regression")
+        }
+
+        fn make(directory: &Path) -> Command {
+            let mut command = Command::new("make");
+            command
+                .args(["--no-print-directory", "-j1"])
+                .current_dir(directory);
+            for variable in [
+                "MAKEFLAGS",
+                "MFLAGS",
+                "GNUMAKEFLAGS",
+                "MAKEFILES",
+                "DEPENDENCIES_OUTPUT",
+                "SUNPRO_DEPENDENCIES",
+            ] {
+                command.env_remove(variable);
+            }
+            command
+        }
+
+        let _guard = test_guard!();
+        let storage = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let repository = storage.join("native repository");
+        let invocation = repository.join("components/app[1]");
+        let shared = repository.join("components/shared");
+        let old_root = storage.join("worker-cwd-only");
+        let worker_root = storage.join("worker-repository");
+        let relative = Path::new("components/app[1]");
+        let old_cwd = old_root.join(relative);
+        let worker_cwd = worker_root.join(relative);
+        for directory in [
+            invocation.join("build"),
+            invocation.join("nested"),
+            shared.clone(),
+            old_cwd.clone(),
+            worker_cwd.clone(),
+            worker_root.join("components/shared"),
+        ] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        git_output(&repository, &["init", "-q"]).await.unwrap();
+        let main = b"#include <stdio.h>\nint value(void); int main(void) { printf(\"%d\\n\", value()); return 0; }\n";
+        std::fs::write(invocation.join("main.c"), main).unwrap();
+        std::fs::write(
+            invocation.join("Makefile"),
+            b"include ../shared/rules.mk\nbuild/result: main.c ../shared/helper.c ../shared/value.h\n\tmkdir -p build\n\tgcc $(CPPFLAGS) main.c ../shared/helper.c -o build/result\n",
+        )
+        .unwrap();
+        std::fs::write(shared.join("rules.mk"), b"CPPFLAGS := -I../shared\n").unwrap();
+        std::fs::write(
+            shared.join("helper.c"),
+            b"#include \"value.h\"\nint value(void) { return VALUE; }\n",
+        )
+        .unwrap();
+        std::fs::write(shared.join("value.h"), b"#define VALUE 37\n").unwrap();
+        std::fs::write(invocation.join("build/result"), b"stale caller output\n").unwrap();
+        for path in [
+            invocation.join("private.txt"),
+            invocation.join("config-private.txt"),
+            invocation.join("nested/private.txt"),
+            invocation.join("nested/key.pem"),
+            shared.join("private.pem"),
+            repository.join("root-private.txt"),
+            repository.join(".env"),
+        ] {
+            std::fs::write(path, b"private fixture bytes\n").unwrap();
+        }
+        std::fs::write(invocation.join(".rchignore"), b"/private.txt\n*.pem\n").unwrap();
+        std::fs::write(repository.join(".rchignore"), b"/root-private.txt\n").unwrap();
+        let mut settings = TransferConfig::default();
+        settings.exclude_patterns.push("/config-private.txt".into());
+        let original = TransferPipeline::new(
+            invocation.clone(),
+            "native-cwd".into(),
+            "native-hash".into(),
+            settings.clone(),
+        );
+        let worker = WorkerConfig::default();
+        let sent = output(&mut original.local_source_sync_for_test(&worker, &old_cwd)).await;
+        assert!(sent.status.success(), "{sent:?}");
+        assert!(!old_root.join("components/shared/rules.mk").exists());
+        let omitted = output(&mut make(&old_cwd)).await;
+        assert!(
+            !omitted.status.success(),
+            "cwd-only upload unexpectedly built: {omitted:?}"
+        );
+        assert!(!old_cwd.join("build/result").exists());
+
+        // A populated mirror is not enough: matching size/mtime must not keep
+        // obsolete sibling bytes when its repository is selected for upload.
+        let stale_header = worker_root.join("components/shared/value.h");
+        std::fs::write(&stale_header, b"#define VALUE 11\n").unwrap();
+        let source_header = std::fs::metadata(shared.join("value.h")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_header)
+            .unwrap()
+            .set_modified(source_header.modified().unwrap())
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&stale_header).unwrap().len(),
+            source_header.len()
+        );
+        assert_eq!(
+            std::fs::metadata(&stale_header)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            source_header.modified().unwrap()
+        );
+        let topology = PathTopologyPolicy::new(storage.clone(), storage.join("alias"));
+        let selected =
+            native_repository_source_root(&invocation, Some(CompilationKind::Make), &topology)
+                .unwrap()
+                .unwrap();
+        assert_eq!(selected, repository);
+        let mut plan = build_native_sync_closure_plan(&selected, "native-hash", &topology).unwrap();
+        plan[0].remote_root = worker_root.to_str().unwrap().to_owned();
+        let settings = super::super::node_workspace::preserve_invocation_excludes(
+            settings,
+            &selected,
+            &invocation,
+            "native-hash",
+        )
+        .unwrap();
+        let upload = apply_source_sync_integrity_policy(
+            TransferPipeline::new(
+                selected.clone(),
+                plan[0].project_id.clone(),
+                "native-hash".into(),
+                settings,
+            )
+            .with_remote_path_override(&plan[0].remote_root),
+            true,
+            false,
+        );
+        let sent = output(&mut upload.local_source_sync_for_test(&worker, &worker_root)).await;
+        assert!(sent.status.success(), "{sent:?}");
+        assert_eq!(std::fs::read(&stale_header).unwrap(), b"#define VALUE 37\n");
+        assert!(!worker_root.join(".git").exists());
+        for excluded in [
+            ".env",
+            "root-private.txt",
+            "components/shared/private.pem",
+            "components/app[1]/private.txt",
+            "components/app[1]/config-private.txt",
+            "components/app[1]/nested/key.pem",
+            "components/app[1]/build/result",
+        ] {
+            assert!(
+                !worker_root.join(excluded).exists(),
+                "excluded input arrived: {excluded}"
+            );
+        }
+        assert!(worker_cwd.join("nested/private.txt").is_file());
+        let remote_cwd = super::super::node_workspace::remote_invocation_root(
+            &plan[0].remote_root,
+            &selected,
+            &invocation,
+        )
+        .unwrap();
+        assert_eq!(Path::new(&remote_cwd), worker_cwd);
+        let execution = invocation_execution_pipeline(upload, &invocation, &remote_cwd);
+        let built = output(&mut make(Path::new(&execution.remote_path()))).await;
+        assert!(built.status.success(), "{built:?}");
+        let produced = output(&mut Command::new(worker_cwd.join("build/result"))).await;
+        assert!(produced.status.success(), "{produced:?}");
+        assert_eq!(produced.stdout, b"37\n");
+        let artifact = std::fs::read(worker_cwd.join("build/result")).unwrap();
+        std::fs::write(
+            worker_cwd.join("main.c"),
+            b"worker-side source must not return\n",
+        )
+        .unwrap();
+        let patterns =
+            get_project_artifact_patterns(Some(CompilationKind::Make), Some("make -j1"), false);
+        let returned = output(&mut execution.local_artifact_retrieval_for_test(
+            &worker,
+            &worker_cwd,
+            &patterns,
+        ))
+        .await;
+        assert!(returned.status.success(), "{returned:?}");
+        assert_eq!(
+            std::fs::read(invocation.join("build/result")).unwrap(),
+            artifact
+        );
+        let delivered = output(&mut Command::new(invocation.join("build/result"))).await;
+        assert!(delivered.status.success(), "{delivered:?}");
+        assert_eq!(delivered.stdout, b"37\n");
+        assert_eq!(std::fs::read(invocation.join("main.c")).unwrap(), main);
+        assert_eq!(
+            std::fs::read(invocation.join("private.txt")).unwrap(),
+            b"private fixture bytes\n"
+        );
+        assert!(
+            !repository.join("build/result").exists(),
+            "artifact destination moved to repository root"
+        );
+    }
+
+    #[test]
+    fn ordinary_node_workspace_plan_owns_full_root_and_rebases_execution_and_retrieval() {
+        use super::*;
+
+        let storage = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let root = storage.join("workspace");
+        let member = root.join("packages/app");
+        let invocation = member.join("src");
+        std::fs::create_dir_all(&invocation).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            br#"{"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("package-lock.json"), "frozen").unwrap();
+        std::fs::write(member.join("package.json"), br#"{"name":"app"}"#).unwrap();
+        std::fs::write(invocation.join(".rchignore"), "member-private/\n").unwrap();
+        let topology = PathTopologyPolicy::new(storage.clone(), storage.join("alias"));
+        let kind = Some(CompilationKind::Tsc);
+        let selected =
+            super::super::node_workspace::source_root(&invocation, kind, &topology).unwrap();
+        let runtime = build_dependency_runtime_plan(
+            &selected,
+            kind,
+            &HookReporter::new(OutputVisibility::None),
+            &topology,
+        );
+        assert_eq!(runtime.sync_roots, vec![root.clone()]);
+        let mut plan =
+            build_sync_closure_plan(&runtime.sync_roots, &selected, "workspace-hash", &topology);
+        assert_eq!(plan.len(), 1);
+        assert!(plan[0].is_primary);
+        assert_eq!(plan[0].mode, SyncClosureMode::Full);
+        assert_eq!(plan[0].local_root, root);
+        plan[0].remote_root = "/worker/granted/source".into();
+        let owned = source_namespace::build_source_roots(
+            &plan,
+            None,
+            None,
+            None,
+            Some("/worker/granted/target"),
+        );
+        assert_eq!(owned, ["/worker/granted/source", "/worker/granted/target"]);
+        let remote_cwd = super::super::node_workspace::remote_invocation_root(
+            &plan[0].remote_root,
+            &selected,
+            &invocation,
+        )
+        .unwrap();
+        let pipeline = TransferPipeline::new(
+            selected,
+            "workspace".into(),
+            "workspace-hash".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(&plan[0].remote_root)
+        .with_remote_cargo_target_dir_override("/worker/granted/target")
+        .with_build_id(Some(42));
+        let execution = invocation_execution_pipeline(pipeline, &invocation, &remote_cwd);
+        assert_eq!(
+            execution.remote_path(),
+            "/worker/granted/source/packages/app/src"
+        );
+        assert_eq!(
+            execution.remote_cargo_target_dir(),
+            "/worker/granted/target"
+        );
+        assert_eq!(
+            execution.remote_pgid_file_path(),
+            Some(TransferPipeline::remote_pgid_file_path_for_root(
+                &remote_cwd,
+                42
+            ))
+        );
+        let retrieval = execution.local_artifact_retrieval_for_test(
+            &WorkerConfig::default(),
+            &root,
+            &["reports/**".into()],
+        );
+        let args = retrieval
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args.last().unwrap().trim_end_matches('/'),
+            invocation.to_str().unwrap()
+        );
+        assert!(args.iter().any(|arg| arg == "member-private/"));
+    }
+
+    /// bd-dxsx5: an E327 rejection must not leave the source pair waiting for a
+    /// recovery that can only repeat the rejection. A transient transfer failure
+    /// (the planted negative) must still hold it, or a live transfer could lose
+    /// its source.
+    #[test]
+    fn only_final_delivery_decisions_release_the_source_pair() {
+        let decide = super::retrieval_reached_terminal_decision;
+        // (artifacts_failed, cargo_evidence_terminal, platform_rejected, result dirs ok)
+        assert!(decide(false, false, false, true), "clean delivery");
+        assert!(decide(true, false, true, true), "E327 is final");
+        assert!(decide(true, true, false, true), "terminal Cargo evidence");
+        assert!(
+            !decide(true, false, false, true),
+            "a transient transfer failure stays recoverable"
+        );
+        assert!(
+            !decide(true, false, true, false),
+            "missing result dirs still need recovery after E327"
+        );
+        assert!(
+            !decide(false, false, false, false),
+            "missing result dirs need recovery"
+        );
+    }
+
+    #[test]
+    fn concurrent_source_errors_retain_every_worker_fault() {
+        use crate::transfer::{
+            LiveCheckoutRefused, RemoteExecutionUnconfirmed, RemoteUploadDiskFull,
+            find_remote_upload_disk_full, sync_refused_by_live_checkout,
+        };
+
+        assert!(super::combine_source_upload_errors(Vec::new(), "worker").is_none());
+        let error = super::combine_source_upload_errors(
+            vec![
+                anyhow::anyhow!("first root transport failed"),
+                anyhow::Error::new(RemoteUploadDiskFull {
+                    worker_id: "worker".into(),
+                    roots: vec!["/sources/b".into(), "/sources/a".into()],
+                }),
+                anyhow::Error::new(LiveCheckoutRefused("live checkout".into())),
+                anyhow::Error::new(RemoteUploadDiskFull {
+                    worker_id: "worker".into(),
+                    roots: vec!["/sources/b".into(), "/sources/c".into()],
+                }),
+                anyhow::Error::new(RemoteUploadDiskFull {
+                    worker_id: "other-worker".into(),
+                    roots: vec!["/unrelated".into()],
+                }),
+            ],
+            "worker",
+        )
+        .unwrap();
+        assert!(sync_refused_by_live_checkout(&error));
+        let disk = find_remote_upload_disk_full(&error).unwrap();
+        assert_eq!(disk.worker_id, "worker");
+        assert_eq!(disk.roots, ["/sources/a", "/sources/b", "/sources/c"]);
+        assert!(format!("{error:#}").contains("first root transport failed"));
+
+        // Recovery uncertainty remains authoritative over observed worker
+        // faults; the outer dispatch adds this context only after all local
+        // upload futures have drained and cancellation cannot be confirmed.
+        let unconfirmed = error.context(RemoteExecutionUnconfirmed);
+        assert!(super::super::is_remote_execution_unconfirmed(&unconfirmed));
+        assert!(find_remote_upload_disk_full(&unconfirmed).is_some());
+        assert!(sync_refused_by_live_checkout(&unconfirmed));
+    }
+
+    #[test]
+    fn admitted_execution_disk_budget_preserves_reservation_and_floor() {
+        use rch_common::BuildDiskBudget;
+        let gib = BuildDiskBudget::GIB;
+        let legacy =
+            super::admitted_execution_disk_budget(None, "cargo test --workspace", 100, Some(20.0))
+                .unwrap()
+                .unwrap();
+        assert_eq!(legacy.max_growth_bytes, 100 * gib);
+        assert_eq!(legacy.min_free_bytes, 20 * gib);
+        let returned = super::admitted_execution_disk_budget(
+            Some(BuildDiskBudget {
+                max_growth_bytes: 80 * gib,
+                min_free_bytes: 30 * gib,
+                warm_policy: None,
+            }),
+            "cargo test --workspace",
+            100,
+            Some(20.0),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(returned.max_growth_bytes, 80 * gib);
+        assert_eq!(returned.min_free_bytes, 30 * gib);
+        let cold =
+            super::admitted_execution_disk_budget(None, "cargo test --workspace", 0, Some(20.0))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            cold.max_growth_bytes,
+            BuildDiskBudget::cold_for_command("cargo test --workspace")
+                .unwrap()
+                .max_growth_bytes
+        );
+        assert_eq!(cold.min_free_bytes, 20 * gib);
+        assert!(
+            super::admitted_execution_disk_budget(None, "echo hello", 0, Some(20.0))
+                .unwrap()
+                .is_none()
+        );
+        for invalid in [f64::NAN, f64::INFINITY, -1.0] {
+            assert!(
+                super::admitted_execution_disk_budget(None, "cargo test", 100, Some(invalid))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn unguarded_source_modes_require_cold_admission_before_preparation() {
+        use rch_common::{BuildDiskBudget, BuildDiskPool, BuildDiskWarmPolicy, WorkerId};
+        let gib = BuildDiskBudget::GIB;
+        let pool = BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: 80 * gib,
+        };
+        let warm = BuildDiskBudget {
+            max_growth_bytes: 3 * gib,
+            min_free_bytes: 10 * gib,
+            warm_policy: Some(BuildDiskWarmPolicy {
+                cold_growth_bytes: 103 * gib,
+                pools: [Some(pool), None, None, None, None, None, None, None],
+            }),
+        };
+        let worker = WorkerId::new("source-mode-worker");
+        super::require_guarded_warm_source_mode(&worker, Some(warm), true).unwrap();
+        let error =
+            super::require_guarded_warm_source_mode(&worker, Some(warm), false).unwrap_err();
+        assert!(error.is::<super::ColdDiskPreparationRequired>());
+        let refusal = error
+            .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
+            .unwrap();
+        assert!(!refusal.started);
+        assert_eq!(refusal.reason, "cold_required");
+        assert_eq!(refusal.worker_id, worker.as_str());
+        assert_eq!(refusal.required_growth_bytes, Some(103 * gib));
+        assert_eq!(refusal.max_growth_bytes, 3 * gib);
+        assert!(
+            refusal.peak_output_bytes.is_none(),
+            "no source or output scan occurred"
+        );
+        let cold = BuildDiskBudget {
+            max_growth_bytes: 103 * gib,
+            warm_policy: None,
+            ..warm
+        };
+        super::require_guarded_warm_source_mode(&worker, Some(cold), false).unwrap();
+        super::require_guarded_warm_source_mode(&worker, None, false).unwrap();
+    }
+
     use super::clean_overlay_remote_project_hash;
     use super::clean_overlay_source_pair_pool_name;
     use super::foreign_artifact_gate_disabled_from_value;
     use super::{CleanOverlaySpec, clean_overlay_freshness_identity};
+    use std::path::PathBuf;
+
+    #[cfg(unix)]
+    async fn retained_direct_submodule_fixture(target: &str) -> (PathBuf, PathBuf) {
+        use super::super::git_output;
+
+        let fixture = tempfile::Builder::new()
+            .prefix("rch-direct-submodule-")
+            .tempdir()
+            .unwrap()
+            .keep();
+        let app = fixture.join("app");
+        let upstream = fixture.join("upstream");
+        for root in [&app, &upstream] {
+            std::fs::create_dir(root).unwrap();
+            git_output(root, &["init", "-q", "-b", "main"])
+                .await
+                .unwrap();
+            for (key, value) in [
+                ("user.name", "RCH Test"),
+                ("user.email", "rch-test@example.invalid"),
+                ("core.hooksPath", "/dev/null"),
+            ] {
+                git_output(root, &["config", key, value]).await.unwrap();
+            }
+        }
+        std::fs::write(upstream.join("data.txt"), "pinned submodule bytes\n").unwrap();
+        std::os::unix::fs::symlink(target, upstream.join("value")).unwrap();
+        git_output(&upstream, &["add", "."]).await.unwrap();
+        git_output(
+            &upstream,
+            &["commit", "-q", "--no-gpg-sign", "-m", "selected pin"],
+        )
+        .await
+        .unwrap();
+        std::fs::write(
+            app.join("main.rs"),
+            "fn main() { print!(\"{}\", include_str!(\"vendor/dep/value\")); }\n",
+        )
+        .unwrap();
+        git_output(
+            &app,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                upstream.to_str().unwrap(),
+                "vendor/dep",
+            ],
+        )
+        .await
+        .unwrap();
+        git_output(&app, &["add", "."]).await.unwrap();
+        git_output(
+            &app,
+            &["commit", "-q", "--no-gpg-sign", "-m", "select submodule"],
+        )
+        .await
+        .unwrap();
+        let module = app.join("vendor/dep");
+        (app, module)
+    }
+
+    #[cfg(unix)]
+    async fn run_direct_overlay_rustc(root: &std::path::Path) -> Vec<u8> {
+        let output = root.join("selected-bin");
+        let compile = tokio::process::Command::new("rustc")
+            .current_dir(root)
+            .args(["main.rs", "--crate-name", "selected_submodule"])
+            .arg("-o")
+            .arg(&output)
+            .output()
+            .await
+            .unwrap();
+        assert!(compile.status.success(), "{compile:?}");
+        let execution = tokio::process::Command::new(&output)
+            .output()
+            .await
+            .unwrap();
+        assert!(execution.status.success(), "{execution:?}");
+        execution.stdout
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_clean_overlay_compiles_pinned_symlink_despite_dirty_checkout() {
+        use super::super::prepare_clean_overlay_spec;
+        use super::{TransferPipeline, validate_clean_overlay_source_inputs};
+
+        let (app, module) = retained_direct_submodule_fixture("data.txt").await;
+        // A direct compiler has no Cargo manifest to trigger metadata validation.
+        assert!(!app.join("Cargo.toml").exists());
+        let spec = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(module.join("data.txt"), "unselected local bytes\n").unwrap();
+        std::fs::rename(module.join("value"), module.join("parked-value")).unwrap();
+        std::os::unix::fs::symlink("/unselected/ambient-input", module.join("value")).unwrap();
+        validate_clean_overlay_source_inputs(&app, &spec, "rustc main.rs", false)
+            .await
+            .unwrap();
+
+        let selected = spec
+            .submodules
+            .iter()
+            .map(|module| (module.path.clone(), module.base_commit.clone()))
+            .collect::<Vec<_>>();
+        let archive = TransferPipeline::create_selected_git_archive(
+            &app,
+            spec.base_commit(),
+            &selected,
+            &spec.overlay_deletions,
+        )
+        .await
+        .unwrap();
+        let delivered = tempfile::tempdir().unwrap().keep();
+        tar::Archive::new(archive.reopen().unwrap())
+            .unpack(&delivered)
+            .unwrap();
+        assert_eq!(
+            run_direct_overlay_rustc(&delivered).await,
+            b"pinned submodule bytes\n"
+        );
+        assert_eq!(
+            std::fs::read_link(delivered.join("vendor/dep/value")).unwrap(),
+            std::path::Path::new("data.txt")
+        );
+        assert_eq!(
+            std::fs::read_to_string(module.join("data.txt")).unwrap(),
+            "unselected local bytes\n"
+        );
+        assert_eq!(
+            std::fs::read_link(module.join("value")).unwrap(),
+            std::path::Path::new("/unselected/ambient-input")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_clean_overlay_rejects_escaping_missing_and_cyclic_pinned_links() {
+        use super::super::prepare_clean_overlay_spec;
+        use super::validate_clean_overlay_source_inputs;
+
+        for (target, diagnostic) in [
+            ("/unselected/ambient-input", "absolute path"),
+            ("../../../ambient-input", "escapes the selected root"),
+            ("missing.txt", "missing selected path"),
+            ("value", "symlink cycle"),
+        ] {
+            let (app, _) = retained_direct_submodule_fixture(target).await;
+            let spec = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+                .await
+                .unwrap()
+                .unwrap();
+            let error = validate_clean_overlay_source_inputs(&app, &spec, "rustc main.rs", false)
+                .await
+                .expect_err("direct compiler admission must validate the selected namespace");
+            assert!(
+                format!("{error:#}").contains(diagnostic),
+                "target {target}: {error:#}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_clean_overlay_namespace_honors_explicit_sibling_sources() {
+        use super::super::{
+            bind_clean_overlay_dependencies, git_output, prepare_clean_overlay_spec,
+        };
+        use super::{TransferPipeline, validate_clean_overlay_source_inputs};
+
+        let (app, _) = retained_direct_submodule_fixture("../../../shared/data.txt").await;
+        let mut spec = prepare_clean_overlay_spec(&app, Some("HEAD".into()), true, vec![], true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            validate_clean_overlay_source_inputs(&app, &spec, "rustc main.rs", false)
+                .await
+                .is_err()
+        );
+        // The source validator uses the same combined layout as Cargo's explicit
+        // sibling selection; it must not apply a smaller per-archive boundary.
+        let sibling = app.parent().unwrap().join("shared");
+        std::fs::create_dir(&sibling).unwrap();
+        git_output(&sibling, &["init", "-q", "-b", "main"])
+            .await
+            .unwrap();
+        std::fs::write(sibling.join("data.txt"), "selected sibling bytes\n").unwrap();
+        git_output(&sibling, &["add", "."]).await.unwrap();
+        git_output(
+            &sibling,
+            &[
+                "-c",
+                "user.name=RCH Test",
+                "-c",
+                "user.email=rch-test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "select sibling file",
+            ],
+        )
+        .await
+        .unwrap();
+        bind_clean_overlay_dependencies(&app, &mut spec, &["../shared=HEAD".into()])
+            .await
+            .unwrap();
+        validate_clean_overlay_source_inputs(&app, &spec, "rustc main.rs", false)
+            .await
+            .unwrap();
+        let delivered = tempfile::tempdir().unwrap().keep();
+        for (root, selected_spec, relative) in [
+            (&app, &spec, "app"),
+            (&sibling, &spec.dependencies[0].1, "shared"),
+        ] {
+            let selected = selected_spec
+                .submodules
+                .iter()
+                .map(|module| (module.path.clone(), module.base_commit.clone()))
+                .collect::<Vec<_>>();
+            let archive = TransferPipeline::create_selected_git_archive(
+                root,
+                selected_spec.base_commit(),
+                &selected,
+                &selected_spec.overlay_deletions,
+            )
+            .await
+            .unwrap();
+            tar::Archive::new(archive.reopen().unwrap())
+                .unpack(delivered.join(relative))
+                .unwrap();
+        }
+        assert_eq!(
+            run_direct_overlay_rustc(&delivered.join("app")).await,
+            b"selected sibling bytes\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn custom_target_retrieval_retains_exact_source_activity() {
+        use super::*;
+        use rch_common::ssh::OwnedProcessGroup;
+        use sha2::{Digest as _, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        const IDENTITY: &str = "a124a124a124a124a124a124a124a124";
+        const OTHER: &str = "b124b124b124b124b124b124b124b124";
+        const CHILD: &str = "RCH_CUSTOM_TARGET_ACTIVITY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let fixture = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let rsync = rch_common::rsync_flavor::resolve_rsync(None).unwrap();
+            let ssh = fixture.path().join("ssh");
+            // The only transport substitution is SSH. Execute its remote
+            // command with real flock, shell and rsync, translating the
+            // worker's registry into this fixture's private filesystem.
+            std::fs::write(
+                &ssh,
+                r#"#!/usr/bin/env python3
+import os, sys, tempfile
+for index, arg in enumerate(sys.argv[1:], 1):
+    if arg in ("fixture.invalid", "worker@fixture.invalid"):
+        command = " ".join(sys.argv[index + 1:])
+        worker_registry = "/var/tmp/rch-source-authority-locks/claims-v1"
+        registry = os.environ["RCH_CUSTOM_TARGET_REGISTRY"]
+        command = command.replace(worker_registry, registry)
+        script = b""
+        if command == "sh -s":
+            # Header probes carry their authority wrapper on stdin. Only
+            # translate shell-script input; rsync's binary stream stays intact.
+            script = sys.stdin.buffer.read().replace(worker_registry.encode(), registry.encode())
+            payload = tempfile.TemporaryFile()
+            payload.write(script)
+            payload.seek(0)
+            os.dup2(payload.fileno(), 0)
+        identity = os.environ["RCH_CUSTOM_TARGET_IDENTITY"]
+        if identity in command or identity.encode() in script:
+            with open(os.environ["RCH_CUSTOM_TARGET_STARTED"], "a") as started:
+                started.write(str(os.getpid()) + "\n")
+        os.execvp("sh", ["sh", "-c", command])
+sys.exit(99)
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("custom_target_retrieval_retains_exact_source_activity")
+                .arg("--nocapture")
+                .arg("--test-threads=1")
+                .env(CHILD, "1")
+                .env("RCH_MOCK_SSH", "0")
+                .env(
+                    "RCH_WKR_BIN",
+                    crate::transfer::native_control_worker_for_test(),
+                )
+                .env("RCH_CUSTOM_TARGET_ROOT", fixture.path())
+                .env(
+                    "RCH_CUSTOM_TARGET_REGISTRY",
+                    fixture.path().join("registry"),
+                )
+                .env("RCH_CUSTOM_TARGET_STARTED", fixture.path().join("started"))
+                .env("RCH_CUSTOM_TARGET_IDENTITY", IDENTITY)
+                .env("RCH_CUSTOM_TARGET_RSYNC", &rsync.path)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        fixture.path().display(),
+                        std::env::var("PATH").unwrap()
+                    ),
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = OwnedProcessGroup::spawn(&mut command).unwrap();
+            let mut stdout = child.take_stdout().unwrap();
+            let mut stderr = child.take_stderr().unwrap();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let (status, output, error) = tokio::time::timeout(Duration::from_secs(45), async {
+                tokio::join!(
+                    child.wait(),
+                    stdout.read_to_end(&mut out),
+                    stderr.read_to_end(&mut err)
+                )
+            })
+            .await
+            .expect("custom target activity fixture timed out");
+            output.unwrap();
+            error.unwrap();
+            assert!(
+                status.unwrap().success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            return;
+        }
+
+        let root = PathBuf::from(std::env::var_os("RCH_CUSTOM_TARGET_ROOT").unwrap());
+        let registry = root.join("registry");
+        let source = root.join("worker-target");
+        let local = root.join("local-target");
+        let other_source = root.join("other-worker-target");
+        let other_local = root.join("other-local-target");
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::create_dir_all(source.join("debug")).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(other_source.join("debug")).unwrap();
+        std::fs::create_dir_all(&other_local).unwrap();
+        let bytes = b"exact output from the completed invocation\n";
+        let other_bytes = b"a different invocation's completed output\n";
+        std::fs::write(source.join("debug/tool"), bytes).unwrap();
+        std::fs::write(other_source.join("debug/tool"), other_bytes).unwrap();
+        let claim = format!("{}\n", source.display());
+        let digest = Sha256::digest(claim.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let other_claim = format!("{}\n", other_source.display());
+        let other_digest = Sha256::digest(other_claim.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let record = registry.join(format!("{IDENTITY}.{digest}.claim"));
+        let other_record = registry.join(format!("{OTHER}.{other_digest}.claim"));
+        std::fs::write(&other_record, &other_claim).unwrap();
+        let worker = WorkerConfig {
+            id: WorkerId::new("custom-target-activity"),
+            host: "fixture.invalid".into(),
+            user: "worker".into(),
+            identity_file: "/unused/test-key".into(),
+            remote_base: None,
+            total_slots: 1,
+            priority: 100,
+            tags: Vec::new(),
+            tools: Vec::new(),
+        };
+        let rsync = rch_common::rsync_flavor::resolve_rsync(Some(
+            &std::env::var("RCH_CUSTOM_TARGET_RSYNC").unwrap(),
+        ))
+        .unwrap();
+        let pipeline = |identity: Option<&str>, remote: &Path, destination: &Path| {
+            bind_retrieval_source_authority(
+                TransferPipeline::new(
+                    destination.to_owned(),
+                    "custom-target".into(),
+                    "custom-target".into(),
+                    TransferConfig {
+                        max_transfer_time_ms: Some(10_000),
+                        retrieval_min_free_bytes: 0,
+                        retry: rch_common::RetryConfig {
+                            max_attempts: 1,
+                            total_timeout_ms: 10_000,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .with_rsync(rsync.clone())
+                .with_remote_path_override(remote.to_str().unwrap()),
+                identity,
+            )
+            .unwrap()
+        };
+        let patterns = vec!["debug/**".to_owned()];
+
+        // Another invocation's active grant cannot authorize this invocation's
+        // read. The old fresh custom-target pipeline downloads it anyway.
+        let absent = pipeline(Some(IDENTITY), &source, &local)
+            .retrieve_artifacts(&worker, &patterns)
+            .await;
+        assert!(
+            absent.is_err(),
+            "retrieval borrowed another invocation's grant"
+        );
+        assert!(!local.join("debug/tool").exists());
+        assert_eq!(std::fs::read_to_string(&other_record).unwrap(), other_claim);
+
+        std::fs::write(&record, &claim).unwrap();
+        let activity = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(registry.join(format!("{IDENTITY}.activity.lock")))
+            .unwrap();
+        activity.lock().unwrap();
+        let started = root.join("started");
+        let previous = std::fs::read_to_string(&started)
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        let queued_pipeline = pipeline(Some(IDENTITY), &source, &local);
+        let queued_worker = worker.clone();
+        let queued_patterns = patterns.clone();
+        let mut queued = tokio::spawn(async move {
+            queued_pipeline
+                .retrieve_artifacts(&queued_worker, &queued_patterns)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let entered = std::fs::read_to_string(&started)
+                    .map(|text| text.lines().count())
+                    .unwrap_or(0);
+                if entered > previous {
+                    break;
+                }
+                tokio::select! {
+                    result = &mut queued => panic!("retrieval bypassed its activity lock: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+                }
+            }
+        })
+        .await
+        .expect("retrieval never reached its remote activity admission");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut queued)
+                .await
+                .is_err(),
+            "retrieval crossed a held activity lock"
+        );
+
+        // An unrelated admitted reader can still inspect and collect its
+        // exact bytes while this invocation's activity is blocked.
+        let other = pipeline(Some(OTHER), &other_source, &other_local);
+        let headers = other
+            .artifact_header_probe(&worker, &patterns, |path| path == "debug/tool")
+            .await
+            .unwrap();
+        assert_eq!(
+            headers,
+            vec![("debug/tool".to_owned(), other_bytes.to_vec())]
+        );
+        other.retrieve_artifacts(&worker, &patterns).await.unwrap();
+        assert_eq!(
+            std::fs::read(other_local.join("debug/tool")).unwrap(),
+            other_bytes
+        );
+        assert!(!local.join("debug/tool").exists());
+
+        // Cancellation can arrive while a transport is queued. It must be
+        // rechecked AFTER acquiring the exact activity lock, before reading
+        // the target pool, including the dry-run size probe.
+        std::fs::write(
+            registry.join(format!("{IDENTITY}.{digest}.cancelling")),
+            &claim,
+        )
+        .unwrap();
+        drop(activity);
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            cancelled.is_err(),
+            "queued cancelled retrieval read the pool"
+        );
+        assert!(!local.join("debug/tool").exists());
+        assert_eq!(
+            std::fs::read(other_local.join("debug/tool")).unwrap(),
+            other_bytes
+        );
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), claim);
+        assert_eq!(std::fs::read_to_string(&other_record).unwrap(), other_claim);
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -3394,6 +6761,10 @@ mod tests {
                 .arg("--test-threads=1")
                 .env("RCH110_PREFLIGHT_CHILD", "1")
                 .env("RCH_MOCK_SSH", "0")
+                .env(
+                    "RCH_WKR_BIN",
+                    crate::transfer::native_control_worker_for_test(),
+                )
                 .env(
                     "PATH",
                     format!(
@@ -3434,6 +6805,7 @@ mod tests {
             host: "fixture.invalid".into(),
             user: "worker".into(),
             identity_file: "/unused/test-key".into(),
+            remote_base: None,
             total_slots: 1,
             priority: 100,
             tags: Vec::new(),
@@ -3610,17 +6982,17 @@ mod tests {
         }
     }
 
-    /// A finished build must not be stranded by one transient SSH failure on
-    /// its receipt read; a persistent failure still surfaces after 3 tries,
-    /// and an absent receipt is returned at once (it is evidence, not noise).
-    #[tokio::test]
+    /// Fast errors can recover after the old three-attempt ceiling, while
+    /// missing receipts return immediately and persistent failures stay bounded.
+    #[tokio::test(start_paused = true)]
     async fn completion_probe_retries_transport_errors_only() {
         use std::cell::Cell;
-        let fast = std::time::Duration::from_millis(1);
+        let budget = std::time::Duration::from_secs(33);
+        let backoff = std::time::Duration::from_secs(1);
         let calls = Cell::new(0);
-        let flaky = super::retry_completion_probe(fast, async || {
+        let flaky = super::retry_completion_probe(budget, backoff, async || {
             calls.set(calls.get() + 1);
-            if calls.get() < 3 {
+            if calls.get() < 4 {
                 anyhow::bail!("completion probe SSH failed")
             } else {
                 Ok(Some(0))
@@ -3628,19 +7000,21 @@ mod tests {
         })
         .await;
         assert_eq!(flaky.unwrap(), Some(0));
-        assert_eq!(calls.get(), 3);
+        assert_eq!(calls.get(), 4);
 
         calls.set(0);
-        let down = super::retry_completion_probe(fast, async || {
+        let started = tokio::time::Instant::now();
+        let down = super::retry_completion_probe(budget, backoff, async || {
             calls.set(calls.get() + 1);
             anyhow::bail!("completion probe SSH failed")
         })
         .await;
         assert!(down.is_err());
-        assert_eq!(calls.get(), 3);
+        assert!(calls.get() > 3);
+        assert!(started.elapsed() <= budget);
 
         calls.set(0);
-        let absent = super::retry_completion_probe(fast, async || {
+        let absent = super::retry_completion_probe(budget, backoff, async || {
             calls.set(calls.get() + 1);
             Ok(None)
         })
@@ -3649,13 +7023,122 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn completion_probe_budget_includes_slow_reads_and_cancellation() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let base = Duration::from_secs(10);
+        let extended = rch_common::timing::TimingScale::try_from(2.0)
+            .unwrap()
+            .duration(base);
+        let backoff = Duration::from_secs(1);
+        async fn slow_read() -> anyhow::Result<Option<i32>> {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            Ok(Some(0))
+        }
+        assert!(
+            super::retry_completion_probe(base, backoff, async || slow_read().await)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            super::retry_completion_probe(extended, backoff, async || slow_read().await)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+
+        struct Dropped<'a>(&'a Cell<bool>);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let dropped = Cell::new(false);
+        let started = tokio::time::Instant::now();
+        let result = super::retry_completion_probe(base, backoff, async || {
+            let _reader = Dropped(&dropped);
+            std::future::pending::<anyhow::Result<Option<i32>>>().await
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(
+            dropped.get(),
+            "expired read must release its owned transport"
+        );
+        assert_eq!(started.elapsed(), base);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completion_probe_refuses_expired_and_unrepresentable_budgets() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let calls = Cell::new(0);
+        let result = super::retry_completion_probe(Duration::ZERO, Duration::ZERO, async || {
+            calls.set(calls.get() + 1);
+            Ok(Some(0))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 0, "an expired budget must not start a reader");
+
+        let started = tokio::time::Instant::now();
+        let result = super::retry_completion_probe(Duration::MAX, Duration::ZERO, async || {
+            std::future::pending::<anyhow::Result<Option<i32>>>().await
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(started.elapsed(), rch_common::timing::MAX_CONTROL_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completion_probe_rejects_receipt_or_absence_at_deadline() {
+        use std::time::Duration;
+        let budget = Duration::from_secs(10);
+        for receipt in [None, Some(0), Some(17)] {
+            let started = tokio::time::Instant::now();
+            let result =
+                super::retry_completion_probe(budget, Duration::from_secs(1), async || {
+                    tokio::time::sleep(budget).await;
+                    Ok(receipt)
+                })
+                .await;
+            assert!(result.is_err(), "late receipt {receipt:?} was accepted");
+            assert_eq!(started.elapsed(), budget);
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_probe_rejects_a_non_yielding_late_reader() {
+        use std::time::Duration;
+        let result = super::retry_completion_probe(
+            Duration::from_millis(10),
+            Duration::from_millis(1),
+            async || {
+                // Deliberately starve the timer: a ready inner future wins
+                // Tokio's poll ordering unless the caller checks elapsed time.
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(Some(0))
+            },
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a late ready reader is not timely evidence"
+        );
+    }
+
     #[test]
     fn source_pair_freshness_identity_binds_overlays_and_canonical_dependency_closure() {
         let leaf = CleanOverlaySpec {
+            repository_root: PathBuf::from("/fixture"),
+            invocation_directory: PathBuf::new(),
             base_commit: "a".repeat(40),
             tree_object: "b".repeat(40),
             overlay_paths: Vec::new(),
+            overlay_deletions: Vec::new(),
             overlay_fingerprint: "c".repeat(64),
+            submodules: Vec::new(),
             dependencies: Vec::new(),
             primary_directory: None,
         };
@@ -3821,9 +7304,72 @@ mod tests {
         );
     }
 
+    #[test]
+    fn go_runtime_targets_reuse_only_the_same_source_worker_and_lane() {
+        use super::go_runtime_target_dir;
+        use std::path::Path;
+
+        let root = Path::new("/data/projects/service");
+        let base = "/data/tmp/rch";
+        let shared = go_runtime_target_dir(base, "service", root, "worker-a", 0, None);
+        assert_eq!(
+            shared,
+            go_runtime_target_dir("/data/tmp/rch/", "service", root, "worker-a", 0, None)
+        );
+        assert!(shared.starts_with("/data/tmp/rch/service/.rch-target-go-pool-"));
+        assert!(!Path::new(&shared).starts_with(root));
+        for other in [
+            go_runtime_target_dir(base, "service", root, "worker-b", 0, None),
+            go_runtime_target_dir(base, "service", root, "worker-a", 1, None),
+            go_runtime_target_dir(
+                base,
+                "service",
+                Path::new("/data/projects/another/service"),
+                "worker-a",
+                0,
+                None,
+            ),
+            go_runtime_target_dir(base, "service", root, "worker-a", 0, Some("attempt-a")),
+        ] {
+            assert_ne!(shared, other);
+        }
+        assert_ne!(
+            go_runtime_target_dir(base, "service", root, "worker-a", 0, Some("attempt-a")),
+            go_runtime_target_dir(base, "service", root, "worker-a", 0, Some("attempt-b"))
+        );
+    }
+
     /// Issue #64: the default (no `store_base`, no clean overlay) keeps the
     /// pooled store inside the project mirror — nobody's paths move until the
     /// setting is written.
+    /// bd-sgvod: a lane's mirror is a sibling of the canonical one, so lane 0
+    /// is never touched, and a daemon that predates lanes means lane 0.
+    #[test]
+    fn project_lane_mirrors_are_siblings_and_old_daemons_mean_lane_zero() {
+        use super::project_lane_remote_root;
+
+        assert_eq!(
+            project_lane_remote_root("/data/projects/music_theory_data_tool", 2),
+            "/data/projects/music_theory_data_tool.rch-lane-2"
+        );
+        assert_eq!(
+            project_lane_remote_root("/data/projects/mtdt/", 1),
+            "/data/projects/mtdt.rch-lane-1"
+        );
+        let old: rch_common::SelectedWorker = serde_json::from_value(serde_json::json!({
+            "id": "hz3", "host": "h", "user": "u", "identity_file": "k",
+            "slots_available": 1, "speed_score": 50.0
+        }))
+        .unwrap();
+        assert_eq!(old.project_lane, 0);
+        let lane: rch_common::SelectedWorker = serde_json::from_value(serde_json::json!({
+            "id": "hz3", "host": "h", "user": "u", "identity_file": "k",
+            "slots_available": 1, "speed_score": 50.0, "project_lane": 2
+        }))
+        .unwrap();
+        assert_eq!(lane.project_lane, 2);
+    }
+
     #[test]
     fn pooled_store_stays_in_the_mirror_without_a_store_base() {
         use super::pooled_store_base_for;
@@ -3903,4 +7449,423 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.contains("/.rch-target-") && a.contains("-pool-"));
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod concurrent_upload_tests {
+    use super::run_bounded_source_uploads;
+    use crate::transfer::{SyncResult, TransferPipeline};
+    use rch_common::ssh::OwnedProcessGroup;
+    use rch_common::{TransferConfig, WorkerConfig, WorkerId};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    const CHILD: &str = "RCH_CONCURRENT_UPLOAD_CHILD";
+
+    tokio::task_local! {
+        static UPLOAD_SCOPE: &'static str;
+    }
+
+    struct Fixture {
+        directory: PathBuf,
+        local: Vec<PathBuf>,
+        roots: Vec<String>,
+        pipelines: Vec<TransferPipeline>,
+        identity: String,
+        worker: WorkerConfig,
+    }
+
+    impl Fixture {
+        fn new(name: &str, names: &[&str], fail: Option<usize>) -> Self {
+            let base = PathBuf::from(std::env::var_os("RCH_UPLOAD_FIXTURE").unwrap());
+            let directory = base.join(name);
+            fs::create_dir_all(&directory).unwrap();
+            let roots: Vec<_> = names
+                .iter()
+                .map(|name| directory.join("remote source ' quoted").join(name))
+                .map(|path| path.to_str().unwrap().to_owned())
+                .collect();
+            let identity = Sha256::digest(directory.as_os_str().as_encoded_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let mut claimed = roots.clone();
+            claimed.sort();
+            claimed.dedup();
+            let claim = format!("{}\n", claimed.join("\n"));
+            let registry = base.join("registry");
+            let digest = Sha256::digest(claim.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            fs::write(registry.join(format!("{identity}.{digest}.claim")), claim).unwrap();
+            let rsync = rch_common::rsync_flavor::resolve_rsync(Some(
+                &std::env::var("RCH_UPLOAD_REAL_RSYNC").unwrap(),
+            ))
+            .unwrap();
+            let mut local = Vec::new();
+            let mut pipelines = Vec::new();
+            let mut rules = serde_json::Map::new();
+            for (index, root) in roots.iter().enumerate() {
+                let source = directory.join(format!("local source {index}"));
+                fs::create_dir_all(source.join("empty/nested")).unwrap();
+                fs::create_dir_all(root).unwrap();
+                fs::write(source.join("input.txt"), b"selected\n").unwrap();
+                fs::write(source.join("run.sh"), b"#!/bin/sh\nexit 0\n").unwrap();
+                fs::set_permissions(source.join("run.sh"), fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                symlink("input.txt", source.join("input-link")).unwrap();
+                rules.insert(
+                    root.clone(),
+                    serde_json::json!({
+                        "label": index,
+                        "directory": directory,
+                        "fail": fail == Some(index),
+                    }),
+                );
+                let pipeline = TransferPipeline::new(
+                    source.clone(),
+                    format!("source-{index}"),
+                    identity.clone(),
+                    TransferConfig {
+                        sync_timeout_ms: Some(20_000),
+                        source_sync_silence_timeout_secs: 15,
+                        max_transfer_time_ms: Some(25_000),
+                        ..Default::default()
+                    },
+                )
+                .with_rsync(rsync.clone())
+                .with_remote_path_override(root.clone())
+                .with_sync_checksum(true)
+                .with_source_authority(identity.clone())
+                .unwrap();
+                local.push(source);
+                pipelines.push(pipeline);
+            }
+            fs::write(
+                base.join("receivers.json"),
+                serde_json::to_vec(&rules).unwrap(),
+            )
+            .unwrap();
+            Self {
+                directory,
+                local,
+                roots,
+                pipelines,
+                identity,
+                worker: WorkerConfig {
+                    id: WorkerId::new("concurrent-upload-loopback"),
+                    host: "concurrent-upload.invalid".into(),
+                    user: "worker".into(),
+                    identity_file: "/unused/concurrent-upload-key".into(),
+                    ..WorkerConfig::default()
+                },
+            }
+        }
+
+        fn marker(&self, index: usize, state: &str) -> PathBuf {
+            self.directory.join(format!("{index}.{state}"))
+        }
+
+        async fn entered(&self, index: usize) {
+            wait_for(&self.marker(index, "entered")).await;
+        }
+
+        fn release(&self, index: usize) {
+            fs::write(self.marker(index, "release"), b"proceed\n").unwrap();
+        }
+
+        async fn upload(&self, limit: usize) -> Vec<(usize, anyhow::Result<SyncResult>)> {
+            UPLOAD_SCOPE
+                .scope("dispatch transport", async {
+                    run_bounded_source_uploads(&self.roots, limit, |index| async move {
+                        assert_eq!(UPLOAD_SCOPE.get(), "dispatch transport");
+                        let mut progress_lines = 0;
+                        let result = self.pipelines[index]
+                            .sync_to_remote_concurrent(&self.worker, &self.identity, |_| {
+                                assert_eq!(UPLOAD_SCOPE.get(), "dispatch transport");
+                                progress_lines += 1;
+                            })
+                            .await;
+                        if result.is_ok() {
+                            assert!(
+                                progress_lines > 0,
+                                "successful upload lost progress callbacks"
+                            );
+                        }
+                        fs::write(self.marker(index, "client-finished"), b"observed\n").unwrap();
+                        result
+                    })
+                    .await
+                })
+                .await
+        }
+
+        fn assert_bytes(&self, index: usize) {
+            let remote = Path::new(&self.roots[index]);
+            assert_eq!(
+                fs::read(remote.join("input.txt")).unwrap(),
+                fs::read(self.local[index].join("input.txt")).unwrap(),
+            );
+            assert!(remote.join("empty/nested").is_dir());
+            assert_eq!(
+                fs::read_link(remote.join("input-link")).unwrap(),
+                Path::new("input.txt")
+            );
+            assert_ne!(
+                fs::metadata(remote.join("run.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0
+            );
+        }
+
+        fn maximum_receivers(&self) -> usize {
+            let events = fs::read_to_string(self.directory.join("receivers.log")).unwrap();
+            let mut active = std::collections::BTreeSet::new();
+            let mut maximum = 0;
+            for line in events.lines() {
+                let (event, receiver) = line.split_once(' ').unwrap();
+                match event {
+                    "enter" => assert!(active.insert(receiver)),
+                    "exit" => assert!(active.remove(receiver)),
+                    _ => panic!("unknown receiver event {line}"),
+                }
+                maximum = maximum.max(active.len());
+            }
+            assert!(
+                active.is_empty(),
+                "source upload returned while a receiver was live"
+            );
+            maximum
+        }
+    }
+
+    async fn wait_for(path: &Path) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("receiver did not reach {}", path.display()));
+    }
+
+    // SSH is bridged to a local shell in an isolated child. The rsync protocol,
+    // production upload supervisor, actual kernel locks, streaming runner and
+    // bounded scheduler all execute. A seeded claim exercises per-activity
+    // authority; the separate source-lock tests cover durable grant acquisition.
+    #[tokio::test]
+    async fn concurrent_source_uploads_compose_real_receivers_and_failure_drain() {
+        if std::env::var_os(CHILD).is_none() {
+            let fixture = tempfile::Builder::new()
+                .prefix("rch-concurrent-upload-")
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            fs::create_dir(fixture.path().join("registry")).unwrap();
+            let rsync = rch_common::rsync_flavor::resolve_rsync(None).unwrap();
+            for (name, contents) in [("ssh", SSH), ("rsync", RECEIVER)] {
+                let path = fixture.path().join(name);
+                fs::write(&path, contents).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "concurrent_source_uploads_compose_real_receivers_and_failure_drain",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("RCH_MOCK_SSH", "0")
+                .env("RCH_UPLOAD_FIXTURE", fixture.path())
+                .env("RCH_UPLOAD_REAL_RSYNC", &rsync.path)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        fixture.path().display(),
+                        std::env::var("PATH").unwrap()
+                    ),
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = OwnedProcessGroup::spawn(&mut command).unwrap();
+            let mut stdout = child.take_stdout().unwrap();
+            let mut stderr = child.take_stderr().unwrap();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let (status, output, error) = tokio::time::timeout(Duration::from_secs(90), async {
+                tokio::join!(
+                    child.wait(),
+                    stdout.read_to_end(&mut out),
+                    stderr.read_to_end(&mut err)
+                )
+            })
+            .await
+            .expect("concurrent upload fixture timed out");
+            output.unwrap();
+            error.unwrap();
+            assert!(
+                status.unwrap().success(),
+                "stdout={}\nstderr={}\nfixture={}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err),
+                fixture.path().display()
+            );
+            return;
+        }
+
+        let parallel = Fixture::new("parallel", &["left", "right", "third"], None);
+        let control = async {
+            parallel.entered(0).await;
+            parallel.entered(1).await;
+            assert!(
+                !parallel.marker(2, "entered").exists(),
+                "upload bound exceeded"
+            );
+            parallel.release(1);
+            parallel.entered(2).await;
+            assert!(!parallel.marker(0, "exited").exists());
+            parallel.release(0);
+            parallel.release(2);
+        };
+        let (result, ()) = tokio::join!(parallel.upload(2), control);
+        assert_eq!(result.len(), 3);
+        for (expected, (index, result)) in result.into_iter().enumerate() {
+            assert_eq!(index, expected, "completion order changed source ordinals");
+            result.unwrap();
+            parallel.assert_bytes(index);
+        }
+        assert_eq!(
+            parallel.maximum_receivers(),
+            2,
+            "disjoint receivers did not overlap"
+        );
+
+        // A warm edit that preserves rsync's quick-check metadata must still
+        // refresh exact bytes through the concurrent path's checksum policy.
+        let input = parallel.local[0].join("input.txt");
+        let before = fs::metadata(&input).unwrap();
+        fs::write(&input, b"modified\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&input)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
+            .unwrap();
+        assert_eq!(before.len(), fs::metadata(&input).unwrap().len());
+        assert_eq!(
+            before.modified().unwrap(),
+            fs::metadata(&input).unwrap().modified().unwrap()
+        );
+        parallel.pipelines[0]
+            .sync_to_remote_concurrent(&parallel.worker, &parallel.identity, |_| {})
+            .await
+            .unwrap();
+        parallel.assert_bytes(0);
+
+        // Authority and lock keys are canonical even when an ordinary remote
+        // override spells the same receiver destination with duplicate slashes.
+        let raw_root = parallel.roots[0].replace("/remote source", "//remote source");
+        assert_ne!(raw_root, parallel.roots[0]);
+        parallel.pipelines[0]
+            .clone()
+            .with_remote_path_override(raw_root)
+            .sync_to_remote_concurrent(&parallel.worker, &parallel.identity, |_| {})
+            .await
+            .unwrap();
+        parallel.assert_bytes(0);
+
+        let overlap = Fixture::new("overlap", &["parent", "parent/child"], None);
+        fs::write(overlap.local[1].join("input.txt"), b"child wins\n").unwrap();
+        let control = async {
+            overlap.entered(0).await;
+            assert!(!overlap.marker(1, "entered").exists());
+            overlap.release(0);
+            overlap.entered(1).await;
+            assert!(overlap.marker(0, "exited").exists());
+            overlap.release(1);
+        };
+        let (result, ()) = tokio::join!(overlap.upload(2), control);
+        assert_eq!(result.len(), 2);
+        for (_, result) in result {
+            result.unwrap();
+        }
+        assert_eq!(overlap.maximum_receivers(), 1);
+        overlap.assert_bytes(0);
+        overlap.assert_bytes(1);
+
+        let failure = Fixture::new("failure", &["bad", "drain", "unstarted"], Some(0));
+        let control = async {
+            failure.entered(0).await;
+            failure.entered(1).await;
+            failure.release(0);
+            wait_for(&failure.marker(0, "client-finished")).await;
+            assert!(!failure.marker(1, "exited").exists());
+            assert!(!failure.marker(2, "entered").exists());
+            failure.release(1);
+        };
+        let (result, ()) = tokio::join!(failure.upload(2), control);
+        assert_eq!(result.len(), 2, "failure admitted an additional upload");
+        assert!(result[0].1.is_err());
+        assert!(result[1].1.is_ok());
+        assert!(failure.marker(1, "exited").exists());
+        assert!(!failure.marker(2, "entered").exists());
+        assert_eq!(failure.maximum_receivers(), 2);
+        failure.assert_bytes(1);
+    }
+
+    const SSH: &str = r#"#!/usr/bin/env python3
+import os, sys
+for index, argument in enumerate(sys.argv[1:], 1):
+    if argument in ("concurrent-upload.invalid", "worker@concurrent-upload.invalid"):
+        command = " ".join(sys.argv[index + 1:])
+        command = command.replace("/var/tmp/rch-source-authority-locks/claims-v1",
+                                  os.path.join(os.environ["RCH_UPLOAD_FIXTURE"], "registry"))
+        os.execvp("sh", ["sh", "-c", command])
+sys.exit(99)
+"#;
+
+    const RECEIVER: &str = r#"#!/usr/bin/env python3
+import fcntl, json, os, pathlib, subprocess, sys, time
+base = pathlib.Path(os.environ["RCH_UPLOAD_FIXTURE"])
+with (base / "receivers.json").open() as source:
+    rules = json.load(source)
+rule = rules[os.path.normpath(sys.argv[-1])]
+directory = pathlib.Path(rule["directory"])
+label = str(rule["label"])
+def record(event):
+    with (directory / "receivers.log").open("a") as log:
+        fcntl.flock(log.fileno(), fcntl.LOCK_EX)
+        log.write(event + " " + label + "\n")
+        log.flush()
+record("enter")
+(directory / (label + ".entered")).touch()
+status = 99
+try:
+    deadline = time.monotonic() + 15
+    while not (directory / (label + ".release")).exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError("fixture did not release receiver " + label)
+        time.sleep(0.01)
+    if rule["fail"]:
+        sys.stderr.write("injected source receiver failure\n")
+        status = 23
+    else:
+        status = subprocess.call([os.environ["RCH_UPLOAD_REAL_RSYNC"], *sys.argv[1:]])
+finally:
+    record("exit")
+    (directory / (label + ".exited")).touch()
+sys.exit(status)
+"#;
 }

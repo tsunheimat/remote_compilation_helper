@@ -8,7 +8,7 @@ fn source_lock_holder_process_protocol() {
     let output = std::process::Command::new("python3")
         .arg("-I")
         .arg(script)
-        .env("RCH_WKR_BIN", env!("CARGO_BIN_EXE_rch"))
+        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
         .output()
         .expect("python3 is required for source-holder process tests");
     assert!(
@@ -26,6 +26,7 @@ fn source_claim_registry_process_protocol() {
         .join("../scripts/tests/test_source_claim_registry.py");
     let output = std::process::Command::new("python3")
         .arg(script)
+        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
         .output()
         .expect("python3 is required for source-registry process tests");
     assert!(

@@ -10,6 +10,7 @@ transport, or recovery journal integration.
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 import shlex
 import signal
@@ -38,6 +39,8 @@ def build_native_renderer(directory: Path) -> Path:
     # separately implemented Python formatter would not test the same program.
     helpers = []
     for declaration in (
+        'fn shell_command_with_literal_script(',
+        'fn command_with_literal_script_descriptor(',
         'pub(crate) fn file_fsync_command(',
         'fn directory_fsync_command(',
         'fn completion_records_fsync_command(',
@@ -52,9 +55,13 @@ def build_native_renderer(directory: Path) -> Path:
     (directory / 'Cargo.toml').write_text(
         '[package]\nname = "durable-renderer"\nversion = "0.0.0"\nedition = "2024"\n'
         '[workspace]\n[dependencies]\nshell-escape = "=0.1.5"\n'
+        'uuid = { version = "1", features = ["v4"] }\n'
     )
     (directory / 'src/main.rs').write_text(
         'use std::borrow::Cow;\nuse std::path::Path;\nuse shell_escape::escape;\n'
+        'mod rch_common { pub mod wkr_locate {\n'
+        'pub const WKR_LOCATE_SHELL: &str = include_str!('
+        + json.dumps(str(SOURCE.parents[2] / 'rch-common/src/wkr_locate.sh')) + ');\n}}\n'
         + '\n'.join(helpers) + '\n'
         'struct InvocationOptions { interactive: bool }\n'
         'struct TransferPipeline { recovery_completion: Option<(String, String)>, invocation_options: Option<InvocationOptions> }\n'

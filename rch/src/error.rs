@@ -1644,7 +1644,7 @@ mod tests {
 
     #[test]
     fn test_daemon_socket_not_found() {
-        let socket_path = rch_common::default_socket_path();
+        let socket_path = "/tmp/rch-test.sock".to_owned();
         let err = DaemonError::SocketNotFound {
             socket_path: socket_path.clone(),
         };

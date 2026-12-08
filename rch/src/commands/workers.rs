@@ -14,10 +14,14 @@ use rch_common::{
 use rch_common::{SshClient, SshOptions};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use crate::source_topology_probe;
+#[cfg(any(unix, test))]
+use crate::source_topology_probe::{SourceTopologyOutcome, SourceTopologyProbe};
 use crate::status_types::{
     DaemonFullStatusResponse, SpeedScoreListResponseFromApi, SpeedScoreResponseFromApi,
-    SpeedScoreViewFromApi, WorkerCapabilitiesFromApi, WorkerCapabilitiesResponseFromApi,
-    WorkerStatusFromApi, extract_json_body,
+    SpeedScoreViewFromApi, WorkerCapabilitiesFromApi, WorkerCapabilitiesRefreshFromApi,
+    WorkerCapabilitiesResponseFromApi, WorkerStatusFromApi, extract_json_body,
 };
 use crate::ui::context::OutputContext;
 use crate::ui::progress::MultiProgressManager;
@@ -30,9 +34,12 @@ use super::helpers::{
     ssh_error_code, urlencoding_encode,
 };
 use super::helpers::{config_dir, load_workers_from_config};
+#[cfg(any(unix, test))]
+use super::types::{DisableReviewOutcome, WorkerDisableReview};
 use super::types::{
-    WorkerActionResponse, WorkerBenchmarkResult, WorkerDiskInfo, WorkerInfo, WorkerProbeResult,
-    WorkerProbeSummary, WorkersCapabilitiesReport, WorkersListResponse, WorkersProbeResponse,
+    DisabledWorkerCheck, WorkerActionResponse, WorkerBenchmarkResult, WorkerDiskInfo, WorkerInfo,
+    WorkerProbeResult, WorkerProbeSummary, WorkersCapabilitiesReport, WorkersListResponse,
+    WorkersProbeResponse,
 };
 
 use crate::hook::required_runtime_for_kind;
@@ -51,32 +58,54 @@ pub(super) fn has_any_capabilities(capabilities: &WorkerCapabilities) -> bool {
         || capabilities.npm_version.is_some()
         || !capabilities.tools_present.is_empty()
         || !capabilities.tools_absent.is_empty()
+        || !capabilities.tools_pending.is_empty()
 }
 
-/// Operator-declared named tools, rendered as verified/failed (bd-ceewf).
+/// Operator-declared named tools, rendered as verified/failed/pending (bd-ceewf).
 ///
-/// Both halves are shown: a worker whose declared probe FAILED is a different
-/// operational state from one that was never asked, and only the first is
-/// actionable.
+/// Keep unfinished probes visible without describing them as failed or never
+/// declared. Conflicting snapshots use the same conservative precedence as
+/// admission, so a pending or failed tool is never displayed as verified.
 fn format_named_tool_matrix(capabilities: &WorkerCapabilities) -> String {
-    if capabilities.tools_present.is_empty() && capabilities.tools_absent.is_empty() {
+    if capabilities.tools_present.is_empty()
+        && capabilities.tools_absent.is_empty()
+        && capabilities.tools_pending.is_empty()
+    {
         return "none declared".to_string();
     }
+    let present = capabilities
+        .tools_present
+        .iter()
+        .filter(|tool| {
+            !capabilities.tools_pending.contains(*tool)
+                && !capabilities.tools_absent.contains(*tool)
+        })
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let absent = capabilities
+        .tools_absent
+        .iter()
+        .filter(|tool| !capabilities.tools_pending.contains(*tool))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
     let mut parts = Vec::new();
-    if !capabilities.tools_present.is_empty() {
-        parts.push(format!(
-            "verified: {}",
-            capabilities.tools_present.join(", ")
-        ));
+    if !present.is_empty() {
+        parts.push(format!("verified: {}", present.join(", ")));
     }
-    if !capabilities.tools_absent.is_empty() {
-        parts.push(format!("failed: {}", capabilities.tools_absent.join(", ")));
+    if !absent.is_empty() {
+        parts.push(format!("failed: {}", absent.join(", ")));
+    }
+    if !capabilities.tools_pending.is_empty() {
+        parts.push(format!(
+            "pending: {}",
+            capabilities.tools_pending.join(", ")
+        ));
     }
     parts.join("; ")
 }
 
 #[cfg(unix)]
-async fn probe_connected_worker_capabilities(client: &mut SshClient) -> Result<WorkerCapabilities> {
+async fn probe_connected_worker_capabilities(client: &SshClient) -> Result<WorkerCapabilities> {
     let output = client
         .execute("if command -v rch-wkr >/dev/null 2>&1; then rch-wkr capabilities; else ~/.local/bin/rch-wkr capabilities; fi")
         .await
@@ -89,6 +118,46 @@ async fn probe_connected_worker_capabilities(client: &mut SshClient) -> Result<W
         );
     }
     serde_json::from_str(&output.stdout).context("worker capability JSON was invalid")
+}
+
+#[cfg(any(unix, test))]
+fn probe_readiness(
+    capability_error: Option<&str>,
+    missing_components: &[String],
+    declared_toolchain: Option<&str>,
+    topology: &SourceTopologyProbe,
+) -> (String, Option<String>, Option<String>) {
+    if topology.outcome.is_defect() || topology.outcome == SourceTopologyOutcome::Unavailable {
+        let status = if topology.outcome.is_defect() {
+            "topology_incompatible"
+        } else {
+            "topology_unknown"
+        };
+        return (
+            status.to_string(),
+            Some(topology.describe()),
+            Some(ErrorCode::WorkerHealthCheckFailed.code_string()),
+        );
+    }
+    if let Some(error) = capability_error {
+        (
+            "capability_unknown".to_string(),
+            Some(error.to_string()),
+            Some(ErrorCode::WorkerMissingToolchain.code_string()),
+        )
+    } else if !missing_components.is_empty() {
+        let toolchain = declared_toolchain.unwrap_or("<unknown>");
+        (
+            "capability_missing".to_string(),
+            Some(format!(
+                "missing rustup component(s) for {toolchain}: {}",
+                missing_components.join(", ")
+            )),
+            Some(ErrorCode::WorkerMissingToolchain.code_string()),
+        )
+    } else {
+        ("ok".to_string(), None, None)
+    }
 }
 
 fn missing_declared_components(
@@ -337,6 +406,19 @@ pub(super) fn collect_refresh_warnings(workers: &[WorkerCapabilitiesFromApi]) ->
         .collect()
 }
 
+fn source_topology_warnings(
+    worker_id: &str,
+    mismatches: &[rch_common::SourceTopologyMismatch],
+) -> Vec<String> {
+    mismatches
+        .iter()
+        .map(|mismatch| {
+            let hint = crate::status_types::source_topology_remediation(worker_id, mismatch);
+            format!("{}; {}", hint.message, hint.suggested_action)
+        })
+        .collect()
+}
+
 fn workers_list_verbose_enabled(ctx: &OutputContext) -> bool {
     ctx.is_verbose() && !ctx.is_json()
 }
@@ -353,6 +435,249 @@ async fn query_worker_disk_status() -> Option<DaemonFullStatusResponse> {
         }
         Ok(Err(_)) | Err(_) => None,
     }
+}
+
+fn review_time_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(any(unix, test))]
+fn matching_worker_status<'a>(
+    worker: &WorkerConfig,
+    status: Option<&'a DaemonFullStatusResponse>,
+) -> Option<&'a WorkerStatusFromApi> {
+    status?.workers.iter().find(|live| {
+        live.id == worker.id.as_str() && live.host == worker.host && live.user == worker.user
+    })
+}
+
+#[cfg(any(unix, test))]
+fn validate_disable_review(
+    check: Option<DisabledWorkerCheck>,
+    min_free_gib: Option<f64>,
+) -> Result<()> {
+    match (check, min_free_gib) {
+        (Some(DisabledWorkerCheck::Disk), Some(minimum))
+            if minimum.is_finite() && minimum > 0.0 =>
+        {
+            Ok(())
+        }
+        (Some(DisabledWorkerCheck::Disk), _) => {
+            anyhow::bail!("--verify-disabled disk requires a finite positive --min-free-gib")
+        }
+        (_, Some(_)) => anyhow::bail!("--min-free-gib requires --verify-disabled disk"),
+        (_, None) => Ok(()),
+    }
+}
+
+/// The operator selects the criterion. Free-form reason text never chooses a
+/// probe or grants permission to change administrative intent.
+#[cfg(any(unix, test))]
+fn evaluate_disable_condition(
+    check: DisabledWorkerCheck,
+    min_free_gib: Option<f64>,
+    result: &WorkerProbeResult,
+) -> (DisableReviewOutcome, String) {
+    use DisableReviewOutcome::{ConditionCleared, ConditionPresent, Unknown};
+    if check == DisabledWorkerCheck::Connectivity {
+        return if result.latency_ms.is_some() {
+            (
+                ConditionCleared,
+                "SSH and the worker health command answered this probe".into(),
+            )
+        } else {
+            (
+                ConditionPresent,
+                "this probe did not establish working SSH and worker health".into(),
+            )
+        };
+    }
+    let Some(capabilities) = result
+        .capabilities
+        .as_ref()
+        .filter(|_| result.latency_ms.is_some())
+    else {
+        return (
+            Unknown,
+            "no fresh worker capability result; cached daemon evidence is not used".into(),
+        );
+    };
+    match check {
+        DisabledWorkerCheck::Connectivity => unreachable!("handled above"),
+        DisabledWorkerCheck::CpuV3 => match capabilities.cpu_microarch_level {
+            Some(1 | 2) => (
+                ConditionPresent,
+                "fresh CPU evidence does not satisfy x86-64-v3".into(),
+            ),
+            Some(level @ (3 | 4)) => (
+                ConditionCleared,
+                format!(
+                    "fresh CPU evidence satisfies x86-64-v{level}; this does not diagnose every possible SIGILL cause"
+                ),
+            ),
+            _ => (
+                Unknown,
+                "x86-64 baseline is unknown or unsupported; no CPU capability conclusion".into(),
+            ),
+        },
+        DisabledWorkerCheck::Disk => {
+            let Some(minimum) = min_free_gib.filter(|value| value.is_finite() && *value > 0.0)
+            else {
+                return (
+                    Unknown,
+                    "disk verification has no valid free-space requirement".into(),
+                );
+            };
+            let mounts = [
+                (
+                    "tightest filesystem",
+                    capabilities.disk_free_gb,
+                    capabilities.disk_total_gb,
+                ),
+                (
+                    "build filesystem",
+                    capabilities.build_disk_free_gb,
+                    capabilities.build_disk_total_gb,
+                ),
+                (
+                    "temporary filesystem",
+                    capabilities.tmp_disk_free_gb,
+                    capabilities.tmp_disk_total_gb,
+                ),
+            ];
+            let mut missing = Vec::new();
+            for (name, free, total) in mounts {
+                match free.zip(total).filter(|(free, total)| {
+                    free.is_finite()
+                        && total.is_finite()
+                        && *free >= 0.0
+                        && *total > 0.0
+                        && free <= total
+                }) {
+                    Some((free, _)) if free < minimum => {
+                        return (
+                            ConditionPresent,
+                            format!(
+                                "{name} has {free:.2} GiB free, below the requested {minimum:.2} GiB"
+                            ),
+                        );
+                    }
+                    Some(_) => {}
+                    None => missing.push(name),
+                }
+            }
+            if missing.is_empty() {
+                (
+                    ConditionCleared,
+                    format!(
+                        "all three fresh filesystem measurements meet {minimum:.2} GiB; this is not admission for an unbudgeted build"
+                    ),
+                )
+            } else {
+                (
+                    Unknown,
+                    format!(
+                        "fresh measurements missing or invalid for {}; cached pressure is not substituted",
+                        missing.join(", ")
+                    ),
+                )
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+fn attach_disable_review(
+    worker: &WorkerConfig,
+    before: Option<&WorkerStatusFromApi>,
+    after: Option<&WorkerStatusFromApi>,
+    check: Option<DisabledWorkerCheck>,
+    min_free_gib: Option<f64>,
+    result: &mut WorkerProbeResult,
+    now_unix_ms: u64,
+) {
+    let same_endpoint = |live: &&WorkerStatusFromApi| {
+        live.id == worker.id.as_str() && live.host == worker.host && live.user == worker.user
+    };
+    let before = before.filter(same_endpoint);
+    let after = after.filter(same_endpoint);
+    result.admin_disable_status_known = after.is_some_and(|live| {
+        live.admin_disable
+            .as_ref()
+            .is_some_and(|record| record.worker_id == live.id)
+            || (live.admin_disable.is_none()
+                && matches!(
+                    live.status.as_str(),
+                    "healthy" | "degraded" | "unreachable" | "draining" | "drained"
+                ))
+    });
+    // Keep an older hold visible when the current daemon snapshot is unavailable
+    // or incomplete, but mark its currency unknown. A successful SSH probe cannot
+    // silently erase it. An affirmative current no-hold snapshot clears history.
+    result.admin_disable = after
+        .and_then(|live| {
+            live.admin_disable
+                .as_ref()
+                .filter(|record| record.worker_id == live.id)
+                .cloned()
+        })
+        .or_else(|| {
+            if result.admin_disable_status_known {
+                None
+            } else {
+                before.and_then(|live| {
+                    live.admin_disable
+                        .as_ref()
+                        .filter(|record| record.worker_id == live.id)
+                        .cloned()
+                })
+            }
+        });
+    if matches!(result.status.as_str(), "ok" | "healthy")
+        && after.is_some_and(|live| {
+            live.status == "disabled"
+                || live
+                    .admin_disable
+                    .as_ref()
+                    .is_some_and(|record| record.worker_id == live.id)
+        })
+    {
+        // Older daemons can report the hold without its durable record. Keep
+        // that worker out of the healthy count even though its review is unknown.
+        result.status = "disabled".to_owned();
+    } else if matches!(result.status.as_str(), "ok" | "healthy")
+        && !result.admin_disable_status_known
+    {
+        result.status = "administrative_state_unknown".to_owned();
+    }
+    let Some(check) = check else { return };
+    let (outcome, detail) = if !result.admin_disable_status_known {
+        (
+            DisableReviewOutcome::Unknown,
+            "current administrative state is unavailable or inconsistent; no enable recommendation"
+                .into(),
+        )
+    } else if before.map(|live| &live.admin_disable) != after.map(|live| &live.admin_disable) {
+        (DisableReviewOutcome::Unknown, "administrative intent changed or was unavailable during the probe; repeat the explicit review".into())
+    } else if result.admin_disable.is_none() {
+        (
+            DisableReviewOutcome::NotDisabled,
+            "the matching current daemon snapshot has no administrative hold".into(),
+        )
+    } else {
+        evaluate_disable_condition(check, min_free_gib, result)
+    };
+    result.disable_review = Some(WorkerDisableReview {
+        check,
+        outcome,
+        reviewed_unix_ms: now_unix_ms,
+        min_free_gib,
+        detail,
+    });
 }
 
 fn valid_disk_free(value: Option<f64>) -> Option<f64> {
@@ -454,6 +779,28 @@ fn apply_live_worker_slots(
             worker.total_slots = live.total_slots;
         }
     }
+}
+
+fn worker_info_with_status(
+    worker: &WorkerConfig,
+    daemon_status: Option<&DaemonFullStatusResponse>,
+) -> WorkerInfo {
+    let live = daemon_status.and_then(|status| {
+        status
+            .workers
+            .iter()
+            .find(|entry| entry.id == worker.id.as_str())
+    });
+    let mut info = WorkerInfo::from(worker);
+    info.disk = disk_info_from_daemon(live);
+    info.source_topology_mismatches = live
+        .map(|worker| worker.source_topology_mismatches.clone())
+        .unwrap_or_default();
+    info.admin_disable = live
+        .filter(|live| live.host == worker.host && live.user == worker.user)
+        .and_then(|live| live.admin_disable.clone())
+        .filter(|record| record.worker_id == worker.id.as_str());
+    info
 }
 
 fn render_worker_verbose_lines(
@@ -580,18 +927,58 @@ pub(super) fn summarize_capabilities(capabilities: &WorkerCapabilities) -> Strin
 /// Query the daemon for worker capabilities.
 pub(super) async fn query_workers_capabilities(
     refresh: bool,
+    worker_id: Option<&str>,
 ) -> Result<WorkerCapabilitiesResponseFromApi> {
-    let command = if refresh {
-        "GET /workers/capabilities?refresh=true\n"
-    } else {
-        "GET /workers/capabilities\n"
-    };
-    let response = send_daemon_command(command).await?;
+    let command = workers_capabilities_request(refresh, worker_id);
+    let response = send_daemon_command(&command).await?;
     let json = extract_json_body(&response)
         .ok_or_else(|| anyhow::anyhow!("Invalid response format from daemon"))?;
     let capabilities: WorkerCapabilitiesResponseFromApi =
         serde_json::from_str(json).context("Failed to parse worker capabilities response")?;
     Ok(capabilities)
+}
+
+fn workers_capabilities_request(refresh: bool, worker_id: Option<&str>) -> String {
+    let mut command = format!("GET /workers/capabilities?refresh={refresh}");
+    if let Some(id) = worker_id {
+        command.push_str("&worker=");
+        command.push_str(&urlencoding_encode(id));
+    }
+    command.push('\n');
+    command
+}
+
+/// A direct CLI probe never publishes its own observations into daemon state.
+/// Only a fresh daemon-owned probe of its current worker may clear old verdicts.
+/// Report that independent outcome without conflating it with build admission.
+fn daemon_refresh_after_probe(
+    worker: &WorkerConfig,
+    response: Result<WorkerCapabilitiesResponseFromApi>,
+) -> WorkerCapabilitiesRefreshFromApi {
+    let failed = |message| WorkerCapabilitiesRefreshFromApi {
+        attempted: true,
+        live: false,
+        source: "unverified".into(),
+        message: Some(message),
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => return failed(format!("daemon capability refresh failed: {error}")),
+    };
+    let Some(current) = response
+        .workers
+        .into_iter()
+        .find(|current| current.id == worker.id.as_str())
+    else {
+        return failed("worker is absent from the daemon's current configuration".into());
+    };
+    if current.host != worker.host || current.user != worker.user {
+        return failed("daemon refreshed a different worker endpoint; reload the configuration and probe again".into());
+    }
+    match current.refresh {
+        Some(refresh) if refresh.attempted => refresh,
+        _ => failed("daemon did not confirm a capability refresh".into()),
+    }
 }
 
 /// Query the daemon for all worker SpeedScores.
@@ -628,13 +1015,10 @@ pub async fn workers_list(show_speedscore: bool, ctx: &OutputContext) -> Result<
         query_worker_disk_status().await
     };
     apply_live_worker_slots(&mut workers, daemon_status.as_ref());
-    let mut worker_infos: Vec<WorkerInfo> = workers.iter().map(WorkerInfo::from).collect();
-    for info in &mut worker_infos {
-        let live = daemon_status
-            .as_ref()
-            .and_then(|status| status.workers.iter().find(|worker| worker.id == info.id));
-        info.disk = disk_info_from_daemon(live);
-    }
+    let mut worker_infos: Vec<WorkerInfo> = workers
+        .iter()
+        .map(|worker| worker_info_with_status(worker, daemon_status.as_ref()))
+        .collect();
 
     // JSON output mode
     if ctx.is_json() {
@@ -720,6 +1104,15 @@ pub async fn workers_list(show_speedscore: bool, ctx: &OutputContext) -> Result<
 
         println!("{}", stats_line);
         println!("    {}", format_worker_disk(&info.disk));
+        if let Some(disabled) = info.admin_disable.as_ref() {
+            println!(
+                "    {}",
+                style.warning(&disabled.describe(review_time_unix_ms()))
+            );
+        }
+        for warning in source_topology_warnings(&info.id, &info.source_topology_mismatches) {
+            println!("    {}", style.warning(&warning));
+        }
 
         if !worker.tags.is_empty() {
             println!(
@@ -755,7 +1148,7 @@ pub async fn workers_capabilities(
     ctx: &OutputContext,
 ) -> Result<()> {
     let style = ctx.theme();
-    let response = query_workers_capabilities(refresh).await?;
+    let response = query_workers_capabilities(refresh, None).await?;
     let workers = response.workers;
     let local_capabilities = probe_local_capabilities().await;
     let local_has_any = has_any_capabilities(&local_capabilities);
@@ -811,6 +1204,12 @@ pub async fn workers_capabilities(
         ));
     }
     warnings.extend(collect_refresh_warnings(&workers));
+    for worker in &workers {
+        warnings.extend(source_topology_warnings(
+            &worker.id,
+            &worker.source_topology_mismatches,
+        ));
+    }
 
     if ctx.is_json() {
         let report = WorkersCapabilitiesReport {
@@ -932,6 +1331,8 @@ pub async fn workers_capabilities(
 pub async fn workers_probe(
     _worker_id: Option<String>,
     _all: bool,
+    _verify_disabled: Option<DisabledWorkerCheck>,
+    _min_free_gib: Option<f64>,
     _ctx: &OutputContext,
 ) -> Result<()> {
     Err(PlatformError::UnixOnly {
@@ -944,8 +1345,11 @@ pub async fn workers_probe(
 pub async fn workers_probe(
     worker_id: Option<String>,
     all: bool,
+    verify_disabled: Option<DisabledWorkerCheck>,
+    min_free_gib: Option<f64>,
     ctx: &OutputContext,
 ) -> Result<()> {
+    validate_disable_review(verify_disabled, min_free_gib)?;
     let workers = load_workers_from_config()?;
     let style = ctx.theme();
     let project_root = std::env::current_dir().ok();
@@ -1016,6 +1420,7 @@ pub async fn workers_probe(
     }
 
     let daemon_status = query_worker_disk_status().await;
+    let requested_topology = source_topology_probe::load_requested_topology();
     let mut results = Vec::new();
 
     if !ctx.is_json() {
@@ -1051,9 +1456,23 @@ pub async fn workers_probe(
                     Ok(true) => {
                         let latency =
                             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        let capability_result =
-                            probe_connected_worker_capabilities(&mut client).await;
+                        let (capability_result, source_topology) = tokio::join!(
+                            probe_connected_worker_capabilities(&client),
+                            source_topology_probe::probe_connected(
+                                &client,
+                                worker,
+                                &requested_topology,
+                            ),
+                        );
                         let capabilities = capability_result.as_ref().ok().cloned();
+                        let daemon_refresh = if capability_result.is_ok() {
+                            Some(daemon_refresh_after_probe(
+                                worker,
+                                query_workers_capabilities(true, Some(worker.id.as_str())).await,
+                            ))
+                        } else {
+                            None
+                        };
                         let disk = disk_info_from_probe(capabilities.as_ref(), daemon_worker);
                         let missing_components = capabilities.as_ref().map_or_else(
                             || declared_components.clone(),
@@ -1067,25 +1486,12 @@ pub async fn workers_probe(
                         );
                         let capability_error =
                             capability_result.as_ref().err().map(ToString::to_string);
-                        let (status, error, error_code) = if let Some(error) = capability_error {
-                            (
-                                "capability_unknown".to_string(),
-                                Some(error),
-                                Some(ErrorCode::WorkerMissingToolchain.code_string()),
-                            )
-                        } else if !missing_components.is_empty() {
-                            let toolchain = declared_toolchain.as_deref().unwrap_or("<unknown>");
-                            (
-                                "capability_missing".to_string(),
-                                Some(format!(
-                                    "missing rustup component(s) for {toolchain}: {}",
-                                    missing_components.join(", ")
-                                )),
-                                Some(ErrorCode::WorkerMissingToolchain.code_string()),
-                            )
-                        } else {
-                            ("ok".to_string(), None, None)
-                        };
+                        let (status, error, error_code) = probe_readiness(
+                            capability_error.as_deref(),
+                            &missing_components,
+                            declared_toolchain.as_deref(),
+                            &source_topology,
+                        );
                         results.push(WorkerProbeResult {
                             id: worker.id.as_str().to_string(),
                             host: worker.host.clone(),
@@ -1094,7 +1500,12 @@ pub async fn workers_probe(
                             error: error.clone(),
                             error_code: error_code.clone(),
                             capabilities: capabilities.clone(),
+                            daemon_refresh: daemon_refresh.clone(),
+                            source_topology: Some(source_topology.clone()),
                             missing_components: missing_components.clone(),
+                            admin_disable: None,
+                            admin_disable_status_known: false,
+                            disable_review: None,
                             disk: disk.clone(),
                         });
                         if !ctx.is_json() {
@@ -1106,10 +1517,15 @@ pub async fn workers_probe(
                                     format_worker_disk(&disk)
                                 );
                             } else {
+                                let label = match status.as_str() {
+                                    "topology_incompatible" => "TOPOLOGY_INCOMPATIBLE",
+                                    "topology_unknown" => "TOPOLOGY_UNKNOWN",
+                                    "capability_unknown" => "CAPABILITY_UNKNOWN",
+                                    _ => "CAPABILITY_MISSING",
+                                };
                                 println!(
                                     "{} ({}ms) [{}]  {}",
-                                    StatusIndicator::Warning
-                                        .with_label(style, "CAPABILITY_MISSING"),
+                                    StatusIndicator::Warning.with_label(style, label),
                                     style.muted(&latency.to_string()),
                                     style.highlight(error_code.as_deref().unwrap_or("RCH-E205")),
                                     format_worker_disk(&disk)
@@ -1118,6 +1534,11 @@ pub async fn workers_probe(
                                     println!("    {}", style.warning(error));
                                 }
                             }
+                            println!(
+                                "    {} {}",
+                                style.key("Source namespace:"),
+                                style.value(&source_topology.describe())
+                            );
                             if let Some(capabilities) = capabilities.as_ref() {
                                 println!(
                                     "    {} {}",
@@ -1137,6 +1558,16 @@ pub async fn workers_probe(
                                     );
                                 }
                             }
+                            if let Some(refresh) = daemon_refresh.as_ref() {
+                                let message = if refresh.live {
+                                    style.value("refreshed; the next build rechecks its toolchain")
+                                } else {
+                                    style.warning(refresh.message.as_deref().unwrap_or(
+                                        "refresh not confirmed; run rch workers capabilities --refresh",
+                                    ))
+                                };
+                                println!("    {} {}", style.key("Daemon capabilities:"), message);
+                            }
                         }
                     }
                     Ok(false) => {
@@ -1152,7 +1583,12 @@ pub async fn workers_probe(
                             error: Some("Health check failed".to_string()),
                             error_code: Some(code),
                             capabilities: None,
+                            daemon_refresh: None,
+                            source_topology: None,
                             missing_components: Vec::new(),
+                            admin_disable: None,
+                            admin_disable_status_known: false,
+                            disable_review: None,
                             disk: disk_info_from_probe(None, daemon_worker),
                         });
                         if !ctx.is_json() {
@@ -1175,7 +1611,12 @@ pub async fn workers_probe(
                             error: Some(report.clone()),
                             error_code: Some(code.clone()),
                             capabilities: None,
+                            daemon_refresh: None,
+                            source_topology: None,
                             missing_components: Vec::new(),
+                            admin_disable: None,
+                            admin_disable_status_known: false,
+                            disable_review: None,
                             disk: disk_info_from_probe(None, daemon_worker),
                         });
                         if !ctx.is_json() {
@@ -1203,7 +1644,12 @@ pub async fn workers_probe(
                     error: Some(report.clone()),
                     error_code: Some(code.clone()),
                     capabilities: None,
+                    daemon_refresh: None,
+                    source_topology: None,
                     missing_components: Vec::new(),
+                    admin_disable: None,
+                    admin_disable_status_known: false,
+                    disable_review: None,
                     disk: disk_info_from_probe(None, daemon_worker),
                 });
                 if !ctx.is_json() {
@@ -1219,6 +1665,70 @@ pub async fn workers_probe(
         }
     }
 
+    // Reload after probing, so an enable/re-disable or endpoint replacement
+    // cannot turn old evidence into a current review of a different hold.
+    let after_status = query_worker_disk_status().await;
+    let reviewed_unix_ms = review_time_unix_ms();
+    for result in &mut results {
+        let Some(worker) = workers
+            .iter()
+            .find(|worker| worker.id.as_str() == result.id)
+        else {
+            continue;
+        };
+        attach_disable_review(
+            worker,
+            matching_worker_status(worker, daemon_status.as_ref()),
+            matching_worker_status(worker, after_status.as_ref()),
+            verify_disabled,
+            min_free_gib,
+            result,
+            reviewed_unix_ms,
+        );
+        if !ctx.is_json() {
+            if let Some(disabled) = result.admin_disable.as_ref() {
+                println!(
+                    "  {}: {}",
+                    style.highlight(&result.id),
+                    style.warning(&disabled.describe(reviewed_unix_ms))
+                );
+                if !result.admin_disable_status_known {
+                    println!(
+                        "    Administrative snapshot is from before the probe; current state is unknown."
+                    );
+                }
+            } else if result.status == "disabled" {
+                println!(
+                    "  {}: administratively disabled; durable reason and age are unavailable.",
+                    style.highlight(&result.id)
+                );
+            } else if result.status == "administrative_state_unknown" {
+                println!(
+                    "  {}: direct checks passed; current administrative eligibility is unknown.",
+                    style.highlight(&result.id)
+                );
+            }
+            if let Some(review) = result.disable_review.as_ref() {
+                let outcome = match review.outcome {
+                    DisableReviewOutcome::ConditionPresent => "selected condition still present",
+                    DisableReviewOutcome::ConditionCleared => "selected condition cleared",
+                    DisableReviewOutcome::Unknown => "verification inconclusive",
+                    DisableReviewOutcome::NotDisabled => "no administrative hold",
+                };
+                println!(
+                    "    {}: {} — {}",
+                    style.highlight(&result.id),
+                    outcome,
+                    review.detail
+                );
+                if result.admin_disable.is_some() {
+                    println!(
+                        "    Administrative disable remains unchanged; review the full reason before an explicit enable."
+                    );
+                }
+            }
+        }
+    }
     let summary = summarize_probe_results(&results);
 
     if ctx.is_json() {
@@ -1241,8 +1751,11 @@ pub(crate) fn summarize_probe_results(results: &[WorkerProbeResult]) -> WorkerPr
     };
     for result in results {
         match result.status.as_str() {
+            "disabled" => summary.admin_disabled += 1,
+            "administrative_state_unknown" => summary.admin_unknown += 1,
+            "ok" | "healthy" if result.admin_disable.is_some() => summary.admin_disabled += 1,
             "ok" | "healthy" => summary.healthy += 1,
-            "unhealthy" => summary.unhealthy += 1,
+            "unhealthy" | "topology_incompatible" => summary.unhealthy += 1,
             "capability_missing" | "capability_unknown" => summary.capability_missing += 1,
             _ => summary.failed += 1,
         }
@@ -1270,6 +1783,18 @@ fn format_probe_summary_line(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push(format!("{} healthy", summary.healthy));
+    if summary.admin_disabled > 0 {
+        parts.push(format!(
+            "{} reachable but administratively disabled",
+            summary.admin_disabled
+        ));
+    }
+    if summary.admin_unknown > 0 {
+        parts.push(format!(
+            "{} administrative state unknown",
+            summary.admin_unknown
+        ));
+    }
     if summary.capability_missing > 0 {
         parts.push(format!(
             "{} capability missing/unknown",
@@ -1806,6 +2331,7 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
                             action: "drain".to_string(),
                             success: false,
                             message: Some(failure),
+                            expires_unix_ms: None,
                         },
                     ));
                 } else {
@@ -1822,6 +2348,7 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
                         worker_id: worker_id.to_string(),
                         action: "drain".to_string(),
                         success: true,
+                        expires_unix_ms: None,
                         message: Some("Worker is now draining".to_string()),
                     },
                 ));
@@ -1886,6 +2413,78 @@ fn worker_action_failure(response: &str) -> Option<String> {
     }
 }
 
+fn worker_disable_request(
+    worker_id: &str,
+    reason: Option<&str>,
+    drain_first: bool,
+    for_secs: Option<u64>,
+) -> Result<String> {
+    if for_secs.is_some_and(|seconds| seconds == 0 || seconds.checked_mul(1000).is_none()) {
+        anyhow::bail!("Timed worker disable requires a positive, representable duration");
+    }
+    let mut url = format!("POST /workers/{}/disable", urlencoding_encode(worker_id));
+    let mut query_parts = Vec::new();
+    if let Some(reason) = reason {
+        query_parts.push(format!("reason={}", urlencoding_encode(reason)));
+    }
+    if drain_first {
+        query_parts.push("drain=true".to_string());
+    }
+    if let Some(seconds) = for_secs {
+        query_parts.push(format!("for_secs={seconds}"));
+    }
+    if !query_parts.is_empty() {
+        url.push('?');
+        url.push_str(&query_parts.join("&"));
+    }
+    url.push('\n');
+    Ok(url)
+}
+
+fn worker_disable_response(worker_id: &str, timed: bool, response: &str) -> WorkerActionResponse {
+    let body = extract_json_body(response).unwrap_or(response).trim();
+    let value = serde_json::from_str::<serde_json::Value>(body).ok();
+    let expires_unix_ms = value
+        .as_ref()
+        .and_then(|value| value.get("expires_unix_ms"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|deadline| *deadline > 0);
+    let failure = worker_action_failure(response).or_else(|| {
+        (timed && expires_unix_ms.is_none()).then(|| {
+            "Daemon did not confirm a durable timed disable. The worker may remain disabled; update the daemon or explicitly enable the worker."
+                .to_string()
+        })
+    });
+    let success = failure.is_none();
+    let message = failure.or_else(|| {
+        value
+            .as_ref()
+            .and_then(|value| value.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    });
+    WorkerActionResponse {
+        worker_id: worker_id.to_string(),
+        action: "disable".to_string(),
+        success,
+        message: message.or_else(|| Some("Worker is now disabled".to_string())),
+        expires_unix_ms: success.then_some(expires_unix_ms).flatten(),
+    }
+}
+
+fn worker_disable_timing(deadline: u64) -> String {
+    let at = i64::try_from(deadline)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis);
+    match at {
+        Some(at) => format!(
+            "Recovery checks may resume at {}; scheduling resumes only after they pass.",
+            at.format("%Y-%m-%d %H:%M:%S UTC")
+        ),
+        None => "Timed disable saved; fresh recovery checks must pass after its deadline.".into(),
+    }
+}
+
 /// Enable a worker (requires daemon).
 pub async fn workers_enable(worker_id: &str, ctx: &OutputContext) -> Result<()> {
     let style = ctx.theme();
@@ -1926,6 +2525,7 @@ pub async fn workers_enable(worker_id: &str, ctx: &OutputContext) -> Result<()> 
                             action: "enable".to_string(),
                             success: false,
                             message: Some(failure),
+                            expires_unix_ms: None,
                         },
                     ));
                 } else {
@@ -1943,6 +2543,7 @@ pub async fn workers_enable(worker_id: &str, ctx: &OutputContext) -> Result<()> 
                         action: "enable".to_string(),
                         success: true,
                         message: Some("Worker is now enabled".to_string()),
+                        expires_unix_ms: None,
                     },
                 ));
             } else {
@@ -1983,10 +2584,12 @@ pub async fn workers_disable(
     worker_id: &str,
     reason: Option<String>,
     drain_first: bool,
+    for_secs: Option<u64>,
     skip_confirm: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
     let style = ctx.theme();
+    let url = worker_disable_request(worker_id, reason.as_deref(), drain_first, for_secs)?;
 
     let socket_path_str = configured_socket_path()?;
     if !Path::new(&socket_path_str).exists() {
@@ -2023,6 +2626,12 @@ pub async fn workers_disable(
                 StatusIndicator::Info.display(style)
             );
         }
+        if let Some(seconds) = for_secs {
+            println!(
+                "  {} Recovery checks may resume after {seconds} seconds; scheduling resumes only after they pass.",
+                StatusIndicator::Info.display(style)
+            );
+        }
         let confirmed = confirm_or_explain_non_interactive("Disable this worker?")?;
         if !confirmed {
             println!("{} Aborted.", StatusIndicator::Info.display(style));
@@ -2030,57 +2639,25 @@ pub async fn workers_disable(
         }
     }
 
-    // Build the request URL with optional reason and drain flag
-    let mut url = format!("POST /workers/{}/disable", urlencoding_encode(worker_id));
-    let mut query_parts = Vec::new();
-    if let Some(ref r) = reason {
-        query_parts.push(format!("reason={}", urlencoding_encode(r)));
-    }
-    if drain_first {
-        query_parts.push("drain=true".to_string());
-    }
-    if !query_parts.is_empty() {
-        url = format!("{}?{}", url, query_parts.join("&"));
-    }
-    url.push('\n');
-
-    let mut failed = false;
+    let failed;
 
     match send_daemon_command(&url).await {
         Ok(response) => {
-            if let Some(failure) = worker_action_failure(&response) {
-                failed = true;
-                if ctx.is_json() {
-                    let _ = ctx.json(&ApiResponse::ok(
-                        "workers disable",
-                        WorkerActionResponse {
-                            worker_id: worker_id.to_string(),
-                            action: "disable".to_string(),
-                            success: false,
-                            message: Some(failure),
-                        },
-                    ));
-                } else {
-                    println!(
-                        "{} Failed to disable worker: {}",
-                        StatusIndicator::Error.display(style),
-                        style.muted(&failure)
-                    );
-                }
-            } else if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::ok(
-                    "workers disable",
-                    WorkerActionResponse {
-                        worker_id: worker_id.to_string(),
-                        action: "disable".to_string(),
-                        success: true,
-                        message: Some(if drain_first {
-                            "Worker is draining before disable".to_string()
-                        } else {
-                            "Worker is now disabled".to_string()
-                        }),
-                    },
-                ));
+            let response = worker_disable_response(worker_id, for_secs.is_some(), &response);
+            failed = !response.success;
+            if ctx.is_json() {
+                let _ = ctx.json(&ApiResponse::ok("workers disable", response));
+            } else if failed {
+                println!(
+                    "{} Failed to disable worker: {}",
+                    StatusIndicator::Error.display(style),
+                    style.muted(
+                        response
+                            .message
+                            .as_deref()
+                            .unwrap_or("unknown daemon error")
+                    )
+                );
             } else if drain_first {
                 println!(
                     "{} Worker {} is draining before disable.",
@@ -2098,6 +2675,13 @@ pub async fn workers_disable(
                         style.muted(r)
                     );
                 }
+                if let Some(deadline) = response.expires_unix_ms {
+                    println!(
+                        "  {} {}",
+                        StatusIndicator::Info.display(style),
+                        worker_disable_timing(deadline)
+                    );
+                }
             } else {
                 println!(
                     "{} Worker {} is now disabled.",
@@ -2113,6 +2697,13 @@ pub async fn workers_disable(
                         "  {} Reason: {}",
                         StatusIndicator::Info.display(style),
                         style.muted(r)
+                    );
+                }
+                if let Some(deadline) = response.expires_unix_ms {
+                    println!(
+                        "  {} {}",
+                        StatusIndicator::Info.display(style),
+                        worker_disable_timing(deadline)
                     );
                 }
             }
@@ -2147,6 +2738,176 @@ mod probe_summary_tests {
     use crate::ui::writer::SharedOutputBuffer;
     use rch_common::WorkerId;
 
+    #[test]
+    fn timed_disable_request_preserves_duration_and_escapes_administrative_text() {
+        assert_eq!(
+            worker_disable_request("css", None, false, None).unwrap(),
+            "POST /workers/css/disable\n"
+        );
+        assert_eq!(
+            worker_disable_request(
+                "worker&for_secs=1",
+                Some("maintenance&drain=false"),
+                true,
+                Some(7200)
+            )
+            .unwrap(),
+            "POST /workers/worker%26for_secs%3D1/disable?reason=maintenance%26drain%3Dfalse&drain=true&for_secs=7200\n"
+        );
+        for seconds in [0, u64::MAX] {
+            assert!(worker_disable_request("css", None, false, Some(seconds)).is_err());
+        }
+    }
+
+    #[test]
+    fn timed_disable_requires_confirmed_durable_expiry_and_preserves_daemon_errors() {
+        let permanent = r#"{"status":"ok","message":"Worker disabled"}"#;
+        assert!(worker_disable_response("css", false, permanent).success);
+        let unconfirmed = worker_disable_response("css", true, permanent);
+        assert!(!unconfirmed.success);
+        assert!(unconfirmed.message.unwrap().contains("may remain disabled"));
+
+        for expiry in ["null", "0", "-1", "\"7200\""] {
+            let response = format!(r#"{{"status":"ok","expires_unix_ms":{expiry}}}"#);
+            assert!(!worker_disable_response("css", true, &response).success);
+        }
+        let saved = worker_disable_response(
+            "css",
+            true,
+            "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\",\"message\":\"Draining before disable\",\"expires_unix_ms\":1795478400000}",
+        );
+        assert!(saved.success);
+        assert_eq!(saved.expires_unix_ms, Some(1795478400000));
+        assert_eq!(saved.message.as_deref(), Some("Draining before disable"));
+        assert_eq!(
+            serde_json::to_value(saved).unwrap()["expires_unix_ms"],
+            1795478400000_u64
+        );
+
+        let failed = worker_disable_response(
+            "css",
+            true,
+            r#"{"status":"error","message":"durable state could not be saved","expires_unix_ms":1795478400000}"#,
+        );
+        assert!(!failed.success);
+        assert!(failed.expires_unix_ms.is_none());
+        assert_eq!(
+            failed.message.as_deref(),
+            Some("durable state could not be saved")
+        );
+    }
+
+    #[test]
+    fn probe_refresh_request_targets_one_worker_and_cannot_change_refresh_policy() {
+        assert_eq!(
+            workers_capabilities_request(true, Some("worker-1")),
+            "GET /workers/capabilities?refresh=true&worker=worker-1\n",
+        );
+        assert_eq!(
+            workers_capabilities_request(true, Some("worker&refresh=false")),
+            "GET /workers/capabilities?refresh=true&worker=worker%26refresh%3Dfalse\n",
+        );
+        assert_eq!(
+            workers_capabilities_request(false, None),
+            "GET /workers/capabilities?refresh=false\n",
+        );
+    }
+
+    #[test]
+    fn probe_refresh_reports_only_matching_daemon_evidence_and_preserves_failures() {
+        let worker = WorkerConfig {
+            id: WorkerId::new("worker-1"),
+            host: "current.example".into(),
+            user: "builder".into(),
+            identity_file: "~/.ssh/id_rsa".into(),
+            total_slots: 8,
+            priority: 100,
+            tags: Vec::new(),
+            tools: Vec::new(),
+            remote_base: None,
+        };
+        let response = |id: &str, host: &str, user: &str, attempted, live| {
+            Ok(WorkerCapabilitiesResponseFromApi {
+                workers: vec![WorkerCapabilitiesFromApi {
+                    id: id.into(),
+                    host: host.into(),
+                    user: user.into(),
+                    capabilities: WorkerCapabilities::mock_with_rust(),
+                    source_topology_mismatches: Vec::new(),
+                    refresh: Some(WorkerCapabilitiesRefreshFromApi {
+                        attempted,
+                        live,
+                        source: if live { "live_probe" } else { "cached" }.into(),
+                        message: (!live).then(|| "probe remains unavailable".into()),
+                    }),
+                }],
+            })
+        };
+
+        let live = daemon_refresh_after_probe(
+            &worker,
+            response("worker-1", "current.example", "builder", true, true),
+        );
+        assert!(live.live);
+        assert!(live.attempted);
+        for (id, host, user, attempted, live) in [
+            ("other-worker", "current.example", "builder", true, true),
+            ("worker-1", "replacement.example", "builder", true, true),
+            (
+                "worker-1",
+                "current.example",
+                "replacement-user",
+                true,
+                true,
+            ),
+            ("worker-1", "current.example", "builder", false, true),
+            ("worker-1", "current.example", "builder", true, false),
+        ] {
+            let refresh =
+                daemon_refresh_after_probe(&worker, response(id, host, user, attempted, live));
+            assert!(!refresh.live);
+            assert!(refresh.message.is_some());
+        }
+        let mut probe = mk("ok", None, None);
+        probe.daemon_refresh = Some(daemon_refresh_after_probe(
+            &worker,
+            Err(anyhow::anyhow!("daemon socket unavailable")),
+        ));
+        let json = serde_json::to_value(&probe).unwrap();
+        assert_eq!(
+            json["status"], "ok",
+            "direct probe remains independently reported"
+        );
+        assert_eq!(json["daemon_refresh"]["live"], false);
+        assert!(
+            json["daemon_refresh"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("socket unavailable")
+        );
+    }
+
+    #[test]
+    fn pending_named_tools_remain_visible_without_becoming_verified_or_absent() {
+        assert_eq!(
+            format_named_tool_matrix(&WorkerCapabilities::default()),
+            "none declared"
+        );
+        let mut capabilities = WorkerCapabilities {
+            tools_pending: vec!["clang".into()],
+            ..Default::default()
+        };
+        assert!(has_any_capabilities(&capabilities));
+        assert_eq!(format_named_tool_matrix(&capabilities), "pending: clang");
+
+        capabilities.tools_present = vec!["cargo-check".into(), "clang".into(), "ld.lld".into()];
+        capabilities.tools_absent = vec!["ld.lld".into(), "clang".into()];
+        assert_eq!(
+            format_named_tool_matrix(&capabilities),
+            "verified: cargo-check; failed: ld.lld; pending: clang"
+        );
+    }
+
     fn mk(status: &str, error_code: Option<&str>, error: Option<&str>) -> WorkerProbeResult {
         WorkerProbeResult {
             id: "w".to_string(),
@@ -2156,9 +2917,99 @@ mod probe_summary_tests {
             error: error.map(String::from),
             error_code: error_code.map(String::from),
             capabilities: None,
+            daemon_refresh: None,
+            source_topology: None,
             missing_components: Vec::new(),
+            admin_disable: None,
+            admin_disable_status_known: false,
+            disable_review: None,
             disk: WorkerDiskInfo::default(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatcher_namespace_conflict_overrides_healthy_worker_defaults_in_probe_json() {
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir().unwrap();
+        let physical = fixture.path().join("worker-projects");
+        let canonical = fixture.path().join("dispatcher-projects");
+        let alias = fixture.path().join("alias");
+        std::fs::create_dir(&physical).unwrap();
+        std::fs::create_dir(&canonical).unwrap();
+        symlink(&physical, &alias).unwrap();
+        let physical_resolved = std::fs::canonicalize(&physical).unwrap();
+        let requested = rch_common::SourceTopology {
+            canonical_root: canonical.to_str().unwrap().to_string(),
+            alias_root: alias.to_str().unwrap().to_string(),
+        };
+        let topology = source_topology_probe::probe_local_for_test(&requested, fixture.path());
+        let (status, error, error_code) = probe_readiness(None, &[], None, &topology);
+        assert_eq!(status, "topology_incompatible");
+        let mut result = mk(&status, error_code.as_deref(), error.as_deref());
+        result.capabilities = Some(WorkerCapabilities {
+            projects_root_ok: Some(true),
+            projects_root_topology: Some(rch_common::SourceTopology {
+                canonical_root: physical.to_str().unwrap().to_string(),
+                alias_root: requested.alias_root.clone(),
+            }),
+            ..Default::default()
+        });
+        result.source_topology = Some(topology);
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["capabilities"]["projects_root_ok"], true);
+        assert_eq!(json["source_topology"]["outcome"], "conflicting_alias_base");
+        assert_eq!(
+            json["source_topology"]["topology"]["canonical_root"],
+            requested.canonical_root
+        );
+        assert_eq!(
+            json["source_topology"]["alias_physical"],
+            physical_resolved.to_str().unwrap()
+        );
+        let summary = summarize_probe_results(&[result]);
+        assert_eq!(summary.healthy, 0);
+        assert_eq!(summary.unhealthy, 1);
+        assert_eq!(summary.by_error_code.get("RCH-E202"), Some(&1));
+
+        // A matching dispatcher mapping on this same worker remains ready.
+        let matching = rch_common::SourceTopology {
+            canonical_root: physical.to_str().unwrap().to_string(),
+            alias_root: requested.alias_root,
+        };
+        let probe = source_topology_probe::probe_local_for_test(&matching, fixture.path());
+        assert_eq!(
+            probe_readiness(None, &[], None, &probe),
+            ("ok".to_string(), None, None)
+        );
+    }
+
+    #[test]
+    fn unavailable_namespace_cannot_report_a_healthy_worker() {
+        let probe = SourceTopologyProbe::unavailable(None, "dispatcher config is invalid");
+        let (status, error, error_code) = probe_readiness(None, &[], None, &probe);
+        assert_eq!(status, "topology_unknown");
+        assert!(
+            error
+                .as_deref()
+                .unwrap()
+                .contains("dispatcher config is invalid")
+        );
+        let result = mk(&status, error_code.as_deref(), error.as_deref());
+        let summary = summarize_probe_results(&[result]);
+        assert_eq!(summary.healthy, 0);
+        assert_eq!(summary.failed, 1);
+    }
+
+    #[test]
+    fn skipped_namespace_does_not_hide_missing_runtime_capabilities() {
+        let mut probe = SourceTopologyProbe::unavailable(None, "Windows single-root layout");
+        probe.outcome = SourceTopologyOutcome::Skipped;
+        let (status, _, _) =
+            probe_readiness(None, &["rust-src".to_string()], Some("nightly"), &probe);
+        assert_eq!(status, "capability_missing");
+        let (status, _, _) = probe_readiness(Some("capability command failed"), &[], None, &probe);
+        assert_eq!(status, "capability_unknown");
     }
 
     #[test]
@@ -2243,6 +3094,7 @@ mod probe_summary_tests {
             priority: 100,
             tags: vec!["rust".to_string()],
             tools: Vec::new(),
+            remote_base: None,
         }
     }
 
@@ -2291,6 +3143,363 @@ mod probe_summary_tests {
         let stdout = SharedOutputBuffer::new().as_writer(true);
         let stderr = SharedOutputBuffer::new().as_writer(true);
         OutputContext::with_writers(config, stdout, stderr)
+    }
+
+    fn held_status() -> DaemonFullStatusResponse {
+        let mut status = make_daemon_status();
+        status.workers[0].status = "disabled".into();
+        status.workers[0].admin_disable = Some(rch_common::bypass_record::AdminDisableRecord {
+            worker_id: "builder-1".into(),
+            reason: Some("operator review: do not infer a check from this text".into()),
+            disabled_unix_ms: 1000,
+            expires_unix_ms: None,
+        });
+        status
+    }
+
+    #[test]
+    fn disabled_review_requires_an_explicit_valid_disk_floor() {
+        assert!(validate_disable_review(None, None).is_ok());
+        assert!(validate_disable_review(Some(DisabledWorkerCheck::Connectivity), None).is_ok());
+        assert!(validate_disable_review(Some(DisabledWorkerCheck::CpuV3), None).is_ok());
+        assert!(validate_disable_review(Some(DisabledWorkerCheck::Disk), Some(16.0)).is_ok());
+        for invalid in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            assert!(validate_disable_review(Some(DisabledWorkerCheck::Disk), invalid).is_err());
+        }
+        for check in [
+            None,
+            Some(DisabledWorkerCheck::Connectivity),
+            Some(DisabledWorkerCheck::CpuV3),
+        ] {
+            assert!(validate_disable_review(check, Some(16.0)).is_err());
+        }
+    }
+
+    #[test]
+    fn disabled_review_reports_fresh_cpu_evidence_without_changing_the_hold() {
+        let worker = make_worker();
+        let status = held_status();
+        let before = status.workers[0].admin_disable.clone();
+        let mut result = mk("ok", None, None);
+        result.latency_ms = Some(5);
+        result.capabilities = Some(WorkerCapabilities {
+            cpu_microarch_level: Some(3),
+            ..Default::default()
+        });
+        attach_disable_review(
+            &worker,
+            Some(&status.workers[0]),
+            Some(&status.workers[0]),
+            Some(DisabledWorkerCheck::CpuV3),
+            None,
+            &mut result,
+            45 * 86_400_000,
+        );
+        assert_eq!(
+            result.disable_review.as_ref().unwrap().outcome,
+            DisableReviewOutcome::ConditionCleared
+        );
+        assert!(result.admin_disable_status_known);
+        assert_eq!(result.admin_disable, before);
+        assert_eq!(status.workers[0].admin_disable, before);
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["disable_review"]["check"], "cpu_v3");
+        assert_eq!(json["disable_review"]["outcome"], "condition_cleared");
+        assert_eq!(json["admin_disable"]["disabled_unix_ms"], 1000);
+        let summary = summarize_probe_results(&[result]);
+        assert_eq!(summary.healthy, 0);
+        assert_eq!(summary.admin_disabled, 1);
+        let inventory = worker_info_with_status(&worker, Some(&status));
+        assert_eq!(inventory.admin_disable, before);
+        assert!(
+            inventory
+                .admin_disable
+                .unwrap()
+                .describe(45 * 86_400_000)
+                .contains("stale hold")
+        );
+    }
+
+    #[test]
+    fn disabled_cpu_and_connectivity_reviews_do_not_substitute_cached_evidence() {
+        let mut result = mk("ok", None, None);
+        result.latency_ms = Some(5);
+        for (level, expected) in [
+            (None, DisableReviewOutcome::Unknown),
+            (Some(0), DisableReviewOutcome::Unknown),
+            (Some(1), DisableReviewOutcome::ConditionPresent),
+            (Some(2), DisableReviewOutcome::ConditionPresent),
+            (Some(3), DisableReviewOutcome::ConditionCleared),
+            (Some(4), DisableReviewOutcome::ConditionCleared),
+            (Some(5), DisableReviewOutcome::Unknown),
+        ] {
+            result.capabilities = Some(WorkerCapabilities {
+                cpu_microarch_level: level,
+                ..Default::default()
+            });
+            assert_eq!(
+                evaluate_disable_condition(DisabledWorkerCheck::CpuV3, None, &result).0,
+                expected
+            );
+        }
+        result.capabilities = None;
+        assert_eq!(
+            evaluate_disable_condition(DisabledWorkerCheck::CpuV3, None, &result).0,
+            DisableReviewOutcome::Unknown
+        );
+        assert_eq!(
+            evaluate_disable_condition(DisabledWorkerCheck::Connectivity, None, &result).0,
+            DisableReviewOutcome::ConditionCleared
+        );
+        result.latency_ms = None;
+        result.capabilities = Some(WorkerCapabilities {
+            cpu_microarch_level: Some(4),
+            ..Default::default()
+        });
+        assert_eq!(
+            evaluate_disable_condition(DisabledWorkerCheck::CpuV3, None, &result).0,
+            DisableReviewOutcome::Unknown
+        );
+        assert_eq!(
+            evaluate_disable_condition(DisabledWorkerCheck::Connectivity, None, &result).0,
+            DisableReviewOutcome::ConditionPresent
+        );
+    }
+
+    #[test]
+    fn disabled_disk_review_requires_every_fresh_mount_and_preserves_low_space_failure() {
+        let mut result = mk("ok", None, None);
+        result.latency_ms = Some(5);
+        let complete = WorkerCapabilities {
+            disk_free_gb: Some(16.0),
+            disk_total_gb: Some(100.0),
+            build_disk_free_gb: Some(16.0),
+            build_disk_total_gb: Some(100.0),
+            tmp_disk_free_gb: Some(16.0),
+            tmp_disk_total_gb: Some(100.0),
+            ..Default::default()
+        };
+        result.capabilities = Some(complete.clone());
+        assert_eq!(
+            evaluate_disable_condition(DisabledWorkerCheck::Disk, Some(16.0), &result).0,
+            DisableReviewOutcome::ConditionCleared
+        );
+        for free in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(-1.0),
+            Some(101.0),
+        ] {
+            result.capabilities = Some(WorkerCapabilities {
+                tmp_disk_free_gb: free,
+                ..complete.clone()
+            });
+            assert_eq!(
+                evaluate_disable_condition(DisabledWorkerCheck::Disk, Some(16.0), &result).0,
+                DisableReviewOutcome::Unknown
+            );
+        }
+        result.capabilities = Some(WorkerCapabilities {
+            disk_free_gb: None,
+            tmp_disk_free_gb: Some(8.0),
+            ..complete
+        });
+        assert_eq!(
+            evaluate_disable_condition(DisabledWorkerCheck::Disk, Some(16.0), &result).0,
+            DisableReviewOutcome::ConditionPresent
+        );
+        result.capabilities = None;
+        result.disk.disk_free_gb = Some(1000.0);
+        result.disk.disk_pressure_state = Some("healthy".into());
+        result.disk.disk_measurement_source = Some("daemon");
+        assert_eq!(
+            evaluate_disable_condition(DisabledWorkerCheck::Disk, Some(16.0), &result).0,
+            DisableReviewOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn disabled_review_refuses_changed_or_unknown_administrative_ownership() {
+        let worker = make_worker();
+        let before = held_status();
+        let mut changed_reason = before.workers[0].clone();
+        changed_reason.admin_disable.as_mut().unwrap().reason =
+            Some("new operator decision".into());
+        let mut changed_time = before.workers[0].clone();
+        changed_time
+            .admin_disable
+            .as_mut()
+            .unwrap()
+            .disabled_unix_ms += 1;
+        let mut changed_endpoint = before.workers[0].clone();
+        changed_endpoint.host = "replacement".into();
+        let mut invalid_record = before.workers[0].clone();
+        invalid_record.admin_disable.as_mut().unwrap().worker_id = "different-worker".into();
+        let mut legacy_disabled = before.workers[0].clone();
+        legacy_disabled.admin_disable = None;
+        for after in [
+            None,
+            Some(&changed_reason),
+            Some(&changed_time),
+            Some(&changed_endpoint),
+            Some(&invalid_record),
+            Some(&legacy_disabled),
+        ] {
+            let mut result = mk("ok", None, None);
+            result.latency_ms = Some(5);
+            attach_disable_review(
+                &worker,
+                Some(&before.workers[0]),
+                after,
+                Some(DisabledWorkerCheck::Connectivity),
+                None,
+                &mut result,
+                2000,
+            );
+            assert_eq!(
+                result.disable_review.as_ref().unwrap().outcome,
+                DisableReviewOutcome::Unknown
+            );
+            if !result.admin_disable_status_known {
+                assert_eq!(
+                    result.admin_disable, before.workers[0].admin_disable,
+                    "the earlier hold must remain visible as historical evidence"
+                );
+            }
+        }
+        let mut result = mk("ok", None, None);
+        result.latency_ms = Some(5);
+        attach_disable_review(
+            &worker,
+            None,
+            Some(&before.workers[0]),
+            Some(DisabledWorkerCheck::Connectivity),
+            None,
+            &mut result,
+            2000,
+        );
+        assert_eq!(
+            result.disable_review.as_ref().unwrap().outcome,
+            DisableReviewOutcome::Unknown
+        );
+        attach_disable_review(
+            &worker,
+            Some(&before.workers[0]),
+            None,
+            Some(DisabledWorkerCheck::Connectivity),
+            None,
+            &mut result,
+            2000,
+        );
+        assert!(!result.admin_disable_status_known);
+        assert!(
+            result.admin_disable.is_some(),
+            "an unavailable daemon cannot silently erase the earlier hold"
+        );
+        let mut unavailable = mk("ok", None, None);
+        unavailable.latency_ms = Some(5);
+        attach_disable_review(
+            &worker,
+            Some(&before.workers[0]),
+            None,
+            None,
+            None,
+            &mut unavailable,
+            2000,
+        );
+        assert_eq!(unavailable.status, "administrative_state_unknown");
+        assert_eq!(unavailable.admin_disable, before.workers[0].admin_disable);
+        let summary = summarize_probe_results(&[unavailable]);
+        assert_eq!(summary.healthy, 0);
+        assert_eq!(summary.admin_disabled, 0);
+        assert_eq!(summary.admin_unknown, 1);
+        let healthy = make_daemon_status();
+        attach_disable_review(
+            &worker,
+            Some(&healthy.workers[0]),
+            Some(&healthy.workers[0]),
+            Some(DisabledWorkerCheck::Connectivity),
+            None,
+            &mut result,
+            2000,
+        );
+        assert_eq!(
+            result.disable_review.as_ref().unwrap().outcome,
+            DisableReviewOutcome::NotDisabled
+        );
+        assert!(result.admin_disable.is_none());
+        let mut legacy = mk("ok", None, None);
+        legacy.latency_ms = Some(5);
+        attach_disable_review(
+            &worker,
+            Some(&legacy_disabled),
+            Some(&legacy_disabled),
+            None,
+            None,
+            &mut legacy,
+            2000,
+        );
+        assert_eq!(legacy.status, "disabled");
+        assert!(!legacy.admin_disable_status_known);
+        let summary = summarize_probe_results(&[legacy]);
+        assert_eq!(summary.healthy, 0);
+        assert_eq!(summary.admin_disabled, 1);
+
+        let mut unknown = mk("ok", None, None);
+        unknown.latency_ms = Some(5);
+        attach_disable_review(&worker, None, None, None, None, &mut unknown, 2000);
+        assert_eq!(unknown.status, "administrative_state_unknown");
+        let summary = summarize_probe_results(&[unknown]);
+        assert_eq!(summary.healthy, 0);
+        assert_eq!(summary.admin_unknown, 1);
+
+        for lifecycle in ["", "unknown", "new_state"] {
+            let mut unrecognized = healthy.workers[0].clone();
+            unrecognized.status = lifecycle.into();
+            let mut result = mk("ok", None, None);
+            result.latency_ms = Some(5);
+            attach_disable_review(
+                &worker,
+                Some(&unrecognized),
+                Some(&unrecognized),
+                Some(DisabledWorkerCheck::Connectivity),
+                None,
+                &mut result,
+                2000,
+            );
+            assert!(!result.admin_disable_status_known);
+            assert!(result.admin_disable.is_none());
+            assert_eq!(result.status, "administrative_state_unknown");
+            assert_eq!(
+                result.disable_review.as_ref().unwrap().outcome,
+                DisableReviewOutcome::Unknown
+            );
+            let summary = summarize_probe_results(&[result]);
+            assert_eq!(summary.healthy, 0);
+            assert_eq!(summary.admin_unknown, 1);
+
+            let mut historical = mk("ok", None, None);
+            historical.latency_ms = Some(5);
+            attach_disable_review(
+                &worker,
+                Some(&before.workers[0]),
+                Some(&unrecognized),
+                None,
+                None,
+                &mut historical,
+                2000,
+            );
+            assert!(!historical.admin_disable_status_known);
+            assert_eq!(historical.status, "administrative_state_unknown");
+            assert_eq!(historical.admin_disable, before.workers[0].admin_disable);
+        }
     }
 
     #[test]
@@ -2556,6 +3765,59 @@ mod probe_summary_tests {
         status.workers[0].total_slots = 0;
         apply_live_worker_slots(&mut workers, Some(&status));
         assert_eq!(workers[0].total_slots, 8);
+    }
+
+    #[test]
+    fn source_topology_list_and_capabilities_render_scoped_refusal() {
+        let mut status = make_daemon_status();
+        let mismatch: rch_common::SourceTopologyMismatch = serde_json::from_value(
+            serde_json::json!({
+                "topology": {"canonical_root": "/Users/dispatcher/projects", "alias_root": "/dp"},
+                "detail": "canonical resolves to /Users/dispatcher/projects; alias resolves to /data/projects"
+            }),
+        )
+        .unwrap();
+        status.workers[0].source_topology_mismatches = vec![mismatch.clone()];
+        let worker = make_worker();
+        let info = worker_info_with_status(&worker, Some(&status));
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(
+            json["source_topology_mismatches"][0]["topology"]["alias_root"],
+            "/dp"
+        );
+        assert_eq!(info.total_slots, worker.total_slots);
+        let warnings = source_topology_warnings(&info.id, &info.source_topology_mismatches);
+        assert_eq!(warnings.len(), 1);
+        for expected in [
+            worker.id.as_str(),
+            "/Users/dispatcher/projects",
+            "/dp",
+            "/data/projects",
+            "Choose a compatible worker",
+            "rch workers capabilities --refresh",
+        ] {
+            assert!(warnings[0].contains(expected), "{}", warnings[0]);
+        }
+        let capabilities: WorkerCapabilitiesFromApi = serde_json::from_value(serde_json::json!({
+            "id": worker.id.as_str(), "host": worker.host, "user": worker.user,
+            "capabilities": {}, "source_topology_mismatches": [mismatch]
+        }))
+        .unwrap();
+        assert_eq!(
+            source_topology_warnings(&capabilities.id, &capabilities.source_topology_mismatches),
+            warnings,
+        );
+        status.workers[0].id = "another-worker".into();
+        assert!(
+            worker_info_with_status(&worker, Some(&status))
+                .source_topology_mismatches
+                .is_empty()
+        );
+        assert!(
+            worker_info_with_status(&worker, None)
+                .source_topology_mismatches
+                .is_empty()
+        );
     }
 
     #[test]

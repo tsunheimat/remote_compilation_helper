@@ -1,6 +1,7 @@
 //! Configuration command implementations.
 
 use anyhow::{Context, Result};
+use rch_common::timing::TimingScaleError;
 use rch_common::{ApiResponse, ConfigValueSource, RchConfig};
 use std::path::{Path, PathBuf};
 
@@ -14,11 +15,17 @@ use super::types::{
     ConfigCircuitSection, ConfigCompilationSection, ConfigDiffEntry, ConfigDiffResponse,
     ConfigEnvironmentSection, ConfigGeneralSection, ConfigGetResponse, ConfigLintResponse,
     ConfigOutputSection, ConfigResetResponse, ConfigSelfHealingSection, ConfigSetResponse,
-    ConfigShowResponse, ConfigTransferSection, ConfigValidationIssue, ConfigValidationResponse,
-    ConfigValueSourceInfo, LintIssue, LintSeverity,
+    ConfigShowResponse, ConfigTimeoutsSection, ConfigTransferSection, ConfigValidationIssue,
+    ConfigValidationResponse, ConfigValueSourceInfo, LintIssue, LintSeverity,
 };
 
-const SUPPORTED_CONFIG_KEYS: &str = "general.role, general.enabled, general.force_local, general.force_remote, general.log_level, general.socket_path, compilation.confidence_threshold, compilation.min_local_time_ms, compilation.remote_speedup_threshold, compilation.local_slots, compilation.build_slots, compilation.test_slots, compilation.check_slots, compilation.build_timeout_sec, compilation.test_timeout_sec, compilation.bun_timeout_sec, compilation.external_timeout_enabled, compilation.allow_local_fallback, compilation.remote_build_jobs, selection.disk_gb_per_slot, selection.weights.disk, transfer.compression_level, transfer.exclude_patterns, environment.allowlist, environment.remote.<KEY>, execution.storage.root, execution.storage.cache_root, execution.storage.tmp_root, execution.storage.home_root, execution.storage.tmp_mode, execution.storage.tmp_retention_hours, output.visibility, output.first_run_complete, self_healing.hook_starts_daemon, self_healing.daemon_installs_hooks, self_healing.auto_start_cooldown_secs, self_healing.auto_start_timeout_secs, path_topology.source_root, path_topology.canonical_root, path_topology.alias_root, layer0.enabled, layer0.release_lto_thin, layer0.release_codegen_units_1, layer0.debug_line_tables_only, api.bind, api.token, api.token_file, api.no_token, api.allow_any_addr, dashboard.url";
+const SUPPORTED_CONFIG_KEYS: &str = concat!(
+    "timeouts.scale, ",
+    "environment.remote.<KEY>, execution.storage.root, execution.storage.cache_root, execution.storage.tmp_root, execution.storage.home_root, execution.storage.tmp_mode, execution.storage.tmp_retention_hours, path_topology.source_root, ",
+    "general.role, general.enabled, general.force_local, general.force_remote, general.log_level, general.socket_path, compilation.confidence_threshold, compilation.min_local_time_ms, compilation.remote_speedup_threshold, compilation.local_slots, compilation.build_slots, compilation.test_slots, compilation.check_slots, compilation.build_timeout_sec, compilation.test_timeout_sec, compilation.bun_timeout_sec, compilation.external_timeout_enabled, compilation.allow_local_fallback, compilation.remote_build_jobs, selection.disk_gb_per_slot, selection.weights.disk, transfer.compression_level, transfer.exclude_patterns, transfer.exclude_defaults_acknowledged, environment.allowlist, environment.forward_cargo_profile_settings, output.visibility, output.first_run_complete, self_healing.hook_starts_daemon, self_healing.daemon_installs_hooks, self_healing.auto_start_cooldown_secs, self_healing.auto_start_timeout_secs, path_topology.canonical_root, path_topology.alias_root, layer0.enabled, layer0.release_lto_thin, layer0.release_codegen_units_1, layer0.debug_line_tables_only, api.bind, api.token, api.token_file, api.no_token, api.allow_any_addr, dashboard.url, ",
+    "selection.disk_warning_free_ratio, selection.disk_warning_ratio_cap_gb, selection.disk_critical_free_ratio, selection.disk_critical_ratio_cap_gb, ",
+    "circuit.failure_threshold, circuit.down_after_failures, circuit.success_threshold, circuit.error_rate_threshold, circuit.window_secs, circuit.open_cooldown_secs, circuit.half_open_max_probes, circuit.command_failure_threshold, circuit.open_cooldown_max_secs, circuit.recovery_probe_interval_secs"
+);
 
 fn print_file_validation(
     label: &str,
@@ -119,6 +126,9 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
                 log_level: config.general.log_level.clone(),
                 socket_path: config.general.socket_path.clone(),
             },
+            timeouts: ConfigTimeoutsSection {
+                scale: f64::from(config.timeouts.scale),
+            },
             compilation: ConfigCompilationSection {
                 confidence_threshold: config.compilation.confidence_threshold,
                 min_local_time_ms: config.compilation.min_local_time_ms,
@@ -139,6 +149,7 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
                 retrieval_min_free_bytes: config.transfer.retrieval_min_free_bytes,
                 compression_level: config.transfer.compression_level,
                 exclude_patterns: config.transfer.exclude_patterns.clone(),
+                cargo_retrieval_exclude_dirs: config.transfer.cargo_retrieval_exclude_dirs.clone(),
                 remote_base: config.transfer.remote_base.clone(),
                 sync_timeout_ms: config.transfer.sync_timeout_ms,
                 // Transfer optimization (bd-3hho)
@@ -158,6 +169,7 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
             environment: ConfigEnvironmentSection {
                 allowlist: config.environment.allowlist.clone(),
                 remote_keys: config.environment.remote.keys().cloned().collect(),
+                forward_cargo_profile_settings: config.environment.forward_cargo_profile_settings,
             },
             execution_storage: config.execution.storage.clone(),
             circuit: ConfigCircuitSection {
@@ -167,6 +179,9 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
                 window_secs: config.circuit.window_secs,
                 open_cooldown_secs: config.circuit.open_cooldown_secs,
                 half_open_max_probes: config.circuit.half_open_max_probes,
+                command_failure_threshold: config.circuit.command_failure_threshold,
+                open_cooldown_max_secs: config.circuit.open_cooldown_max_secs,
+                recovery_probe_interval_secs: config.circuit.recovery_probe_interval_secs,
             },
             output: ConfigOutputSection {
                 visibility: config.output.visibility,
@@ -243,6 +258,17 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
         format_with_source(
             "general.socket_path",
             &style.value(&format!("\"{}\"", config.general.socket_path)),
+            &value_sources
+        )
+    );
+
+    println!("\n{}", style.highlight("[timeouts]"));
+    println!(
+        "  {} = {}",
+        style.key("scale"),
+        format_with_source(
+            "timeouts.scale",
+            &style.value(&config.timeouts.scale.env_value()),
             &value_sources
         )
     );
@@ -392,6 +418,43 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
     println!("  ]");
     println!(
         "  {} = {}",
+        style.key("cargo_retrieval_exclude_dirs"),
+        format_with_source(
+            "transfer.cargo_retrieval_exclude_dirs",
+            &style.value(&format!(
+                "{:?}",
+                config.transfer.cargo_retrieval_exclude_dirs
+            )),
+            &value_sources
+        )
+    );
+    if !config.transfer.exclude_defaults_acknowledged.is_empty() {
+        println!(
+            "  {} = {}",
+            style.key("exclude_defaults_acknowledged"),
+            format_with_source(
+                "transfer.exclude_defaults_acknowledged",
+                &style.value(&format!(
+                    "{:?}",
+                    config.transfer.exclude_defaults_acknowledged
+                )),
+                &value_sources
+            )
+        );
+    }
+    let omitted = config.transfer.unacknowledged_omitted_default_excludes();
+    if !omitted.is_empty() {
+        println!(
+            "  {}",
+            style.muted(&format!(
+                "# omits built-in defaults {} (this list replaces the defaults: add them, \
+                 or list deliberate omissions in exclude_defaults_acknowledged)",
+                omitted.join(", ")
+            ))
+        );
+    }
+    println!(
+        "  {} = {}",
         style.key("remote_base"),
         format_with_source(
             "transfer.remote_base",
@@ -409,6 +472,20 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
     );
 
     println!("\n{}", style.highlight("[environment]"));
+    println!(
+        "  {} = {}",
+        style.key("forward_cargo_profile_settings"),
+        format_with_source(
+            "environment.forward_cargo_profile_settings",
+            &style.value(
+                &config
+                    .environment
+                    .forward_cargo_profile_settings
+                    .to_string()
+            ),
+            &value_sources,
+        )
+    );
     let allowlist_source = source_label("environment.allowlist", &value_sources);
     if let Some(source) = allowlist_source {
         println!(
@@ -501,6 +578,30 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
             &value_sources
         )
     );
+    for (key, value) in [
+        (
+            "command_failure_threshold",
+            config.circuit.command_failure_threshold.to_string(),
+        ),
+        (
+            "open_cooldown_max_secs",
+            config.circuit.open_cooldown_max_secs.to_string(),
+        ),
+        (
+            "recovery_probe_interval_secs",
+            config.circuit.recovery_probe_interval_secs.to_string(),
+        ),
+    ] {
+        println!(
+            "  {} = {}",
+            style.key(key),
+            format_with_source(
+                &format!("circuit.{key}"),
+                &style.value(&value),
+                &value_sources
+            )
+        );
+    }
 
     println!("\n{}", style.highlight("[output]"));
     println!(
@@ -751,6 +852,7 @@ pub fn config_get(key: &str, show_sources: bool, ctx: &OutputContext) -> Result<
 
     let normalized_key = match key {
         "first_run_complete" => "output.first_run_complete",
+        "circuit.down_after_failures" => "circuit.failure_threshold",
         _ => key,
     };
 
@@ -844,6 +946,12 @@ pub(super) fn collect_value_sources(
     );
     push_value_source(
         &mut values,
+        "timeouts.scale",
+        config.timeouts.scale.env_value(),
+        sources,
+    );
+    push_value_source(
+        &mut values,
         "compilation.confidence_threshold",
         config.compilation.confidence_threshold.to_string(),
         sources,
@@ -928,6 +1036,36 @@ pub(super) fn collect_value_sources(
     );
     push_value_source(
         &mut values,
+        "selection.disk_warning_free_ratio",
+        config.selection.disk_warning_free_ratio.to_string(),
+        sources,
+    );
+    push_value_source(
+        &mut values,
+        "selection.disk_warning_ratio_cap_gb",
+        config
+            .selection
+            .disk_warning_ratio_cap_gb
+            .map_or_else(|| "uncapped".to_string(), |cap| cap.to_string()),
+        sources,
+    );
+    push_value_source(
+        &mut values,
+        "selection.disk_critical_free_ratio",
+        config.selection.disk_critical_free_ratio.to_string(),
+        sources,
+    );
+    push_value_source(
+        &mut values,
+        "selection.disk_critical_ratio_cap_gb",
+        config
+            .selection
+            .disk_critical_ratio_cap_gb
+            .map_or_else(|| "uncapped".to_string(), |cap| cap.to_string()),
+        sources,
+    );
+    push_value_source(
+        &mut values,
         "selection.weights.disk",
         config.selection.weights.disk.to_string(),
         sources,
@@ -946,8 +1084,29 @@ pub(super) fn collect_value_sources(
     );
     push_value_source(
         &mut values,
+        "transfer.cargo_retrieval_exclude_dirs",
+        format!("{:?}", config.transfer.cargo_retrieval_exclude_dirs),
+        sources,
+    );
+    push_value_source(
+        &mut values,
+        "transfer.exclude_defaults_acknowledged",
+        format!("{:?}", config.transfer.exclude_defaults_acknowledged),
+        sources,
+    );
+    push_value_source(
+        &mut values,
         "environment.allowlist",
         format!("{:?}", config.environment.allowlist),
+        sources,
+    );
+    push_value_source(
+        &mut values,
+        "environment.forward_cargo_profile_settings",
+        config
+            .environment
+            .forward_cargo_profile_settings
+            .to_string(),
         sources,
     );
     push_value_source(
@@ -984,6 +1143,24 @@ pub(super) fn collect_value_sources(
         &mut values,
         "circuit.half_open_max_probes",
         config.circuit.half_open_max_probes.to_string(),
+        sources,
+    );
+    push_value_source(
+        &mut values,
+        "circuit.command_failure_threshold",
+        config.circuit.command_failure_threshold.to_string(),
+        sources,
+    );
+    push_value_source(
+        &mut values,
+        "circuit.open_cooldown_max_secs",
+        config.circuit.open_cooldown_max_secs.to_string(),
+        sources,
+    );
+    push_value_source(
+        &mut values,
+        "circuit.recovery_probe_interval_secs",
+        config.circuit.recovery_probe_interval_secs.to_string(),
         sources,
     );
     push_value_source(
@@ -1378,6 +1555,16 @@ pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Re
     };
 
     match key {
+        "timeouts.scale" => {
+            config.timeouts.scale =
+                value
+                    .parse()
+                    .map_err(|error: TimingScaleError| ConfigError::InvalidValue {
+                        field: key.to_string(),
+                        reason: error.to_string(),
+                        suggestion: "Use a finite scale from 1.0 through 10.0".to_string(),
+                    })?;
+        }
         "general.role" => {
             config.general.role = match value.trim().trim_matches('"') {
                 "dispatcher" => rch_common::BoxRole::Dispatcher,
@@ -1510,8 +1697,34 @@ pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Re
             }
             config.selection.disk_gb_per_slot = budget;
         }
+        "selection.disk_warning_free_ratio" => {
+            config.selection.disk_warning_free_ratio = parse_f64(value, key)?;
+        }
+        "selection.disk_warning_ratio_cap_gb" => {
+            config.selection.disk_warning_ratio_cap_gb = parse_disk_ratio_cap(value, key, 25.0)?;
+        }
+        "selection.disk_critical_free_ratio" => {
+            config.selection.disk_critical_free_ratio = parse_f64(value, key)?;
+        }
+        "selection.disk_critical_ratio_cap_gb" => {
+            config.selection.disk_critical_ratio_cap_gb = parse_disk_ratio_cap(value, key, 10.0)?;
+        }
         "transfer.exclude_patterns" => {
             config.transfer.exclude_patterns = parse_string_list(value, key)?;
+        }
+        "transfer.cargo_retrieval_exclude_dirs" => {
+            config.transfer.cargo_retrieval_exclude_dirs = parse_string_list(value, key)?;
+            config
+                .transfer
+                .validate_cargo_retrieval_exclude_dirs()
+                .map_err(|reason| ConfigError::InvalidValue {
+                    field: key.to_string(),
+                    reason,
+                    suggestion: "Use literal target-relative directories, such as debug/.wrapper-shims, or [] to clear the policy".to_string(),
+                })?;
+        }
+        "transfer.exclude_defaults_acknowledged" => {
+            config.transfer.exclude_defaults_acknowledged = parse_string_list(value, key)?;
         }
         "environment.allowlist" => {
             config.environment.allowlist = parse_string_list(value, key)?;
@@ -1535,6 +1748,36 @@ pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Re
                 .environment
                 .remote
                 .insert(key["environment.remote.".len()..].into(), value.into());
+        }
+        "environment.forward_cargo_profile_settings" => {
+            config.environment.forward_cargo_profile_settings = parse_bool(value, key)?;
+        }
+        "circuit.failure_threshold" | "circuit.down_after_failures" => {
+            config.circuit.failure_threshold = parse_u32(value, key)?;
+        }
+        "circuit.success_threshold" => {
+            config.circuit.success_threshold = parse_u32(value, key)?;
+        }
+        "circuit.error_rate_threshold" => {
+            config.circuit.error_rate_threshold = parse_f64(value, key)?;
+        }
+        "circuit.window_secs" => {
+            config.circuit.window_secs = parse_u64(value, key)?;
+        }
+        "circuit.open_cooldown_secs" => {
+            config.circuit.open_cooldown_secs = parse_u64(value, key)?;
+        }
+        "circuit.half_open_max_probes" => {
+            config.circuit.half_open_max_probes = parse_u32(value, key)?;
+        }
+        "circuit.command_failure_threshold" => {
+            config.circuit.command_failure_threshold = parse_u32(value, key)?;
+        }
+        "circuit.open_cooldown_max_secs" => {
+            config.circuit.open_cooldown_max_secs = parse_u64(value, key)?;
+        }
+        "circuit.recovery_probe_interval_secs" => {
+            config.circuit.recovery_probe_interval_secs = parse_u64(value, key)?;
         }
         "output.visibility" => {
             let trimmed = value.trim().trim_matches(|c| c == '"');
@@ -1639,6 +1882,11 @@ pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Re
         .map_err(anyhow::Error::msg)?;
     rch_common::execution_storage::validate_remote_environment(&config.environment.remote)
         .map_err(anyhow::Error::msg)?;
+    if key.starts_with("circuit.") {
+        let errors = config::circuit_validation_errors(&config.circuit);
+        anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
+    }
+    validate_disk_free_ratios(&config.selection, key)?;
     let contents = toml::to_string_pretty(&config)?;
     std::fs::write(config_path, format!("{}\n", contents))
         .with_context(|| format!("Failed to write {:?}", config_path))?;
@@ -1698,6 +1946,10 @@ fn config_reset_at(config_path: &Path, key: &str, ctx: &OutputContext) -> Result
                 .remote
                 .remove(&key["environment.remote.".len()..]);
             "(unset)".into()
+        }
+        "timeouts.scale" => {
+            config.timeouts = defaults.timeouts;
+            config.timeouts.scale.env_value()
         }
         "general.role" => {
             config.general.role = defaults.general.role;
@@ -1781,6 +2033,30 @@ fn config_reset_at(config_path: &Path, key: &str, ctx: &OutputContext) -> Result
             config.selection.disk_gb_per_slot = defaults.selection.disk_gb_per_slot;
             config.selection.disk_gb_per_slot.to_string()
         }
+        "selection.disk_warning_free_ratio" => {
+            config.selection.disk_warning_free_ratio = defaults.selection.disk_warning_free_ratio;
+            config.selection.disk_warning_free_ratio.to_string()
+        }
+        "selection.disk_warning_ratio_cap_gb" => {
+            config.selection.disk_warning_ratio_cap_gb =
+                defaults.selection.disk_warning_ratio_cap_gb;
+            config
+                .selection
+                .disk_warning_ratio_cap_gb
+                .map_or_else(|| "uncapped".to_string(), |cap| cap.to_string())
+        }
+        "selection.disk_critical_free_ratio" => {
+            config.selection.disk_critical_free_ratio = defaults.selection.disk_critical_free_ratio;
+            config.selection.disk_critical_free_ratio.to_string()
+        }
+        "selection.disk_critical_ratio_cap_gb" => {
+            config.selection.disk_critical_ratio_cap_gb =
+                defaults.selection.disk_critical_ratio_cap_gb;
+            config
+                .selection
+                .disk_critical_ratio_cap_gb
+                .map_or_else(|| "uncapped".to_string(), |cap| cap.to_string())
+        }
         "selection.weights.disk" => {
             config.selection.weights.disk = defaults.selection.weights.disk;
             config.selection.weights.disk.to_string()
@@ -1793,9 +2069,64 @@ fn config_reset_at(config_path: &Path, key: &str, ctx: &OutputContext) -> Result
             config.transfer.exclude_patterns = defaults.transfer.exclude_patterns;
             format!("{:?}", config.transfer.exclude_patterns)
         }
+        "transfer.cargo_retrieval_exclude_dirs" => {
+            config.transfer.cargo_retrieval_exclude_dirs =
+                defaults.transfer.cargo_retrieval_exclude_dirs;
+            format!("{:?}", config.transfer.cargo_retrieval_exclude_dirs)
+        }
+        "transfer.exclude_defaults_acknowledged" => {
+            config.transfer.exclude_defaults_acknowledged =
+                defaults.transfer.exclude_defaults_acknowledged;
+            format!("{:?}", config.transfer.exclude_defaults_acknowledged)
+        }
         "environment.allowlist" => {
             config.environment.allowlist = defaults.environment.allowlist;
             format!("{:?}", config.environment.allowlist)
+        }
+        "environment.forward_cargo_profile_settings" => {
+            config.environment.forward_cargo_profile_settings =
+                defaults.environment.forward_cargo_profile_settings;
+            config
+                .environment
+                .forward_cargo_profile_settings
+                .to_string()
+        }
+        "circuit.failure_threshold" | "circuit.down_after_failures" => {
+            config.circuit.failure_threshold = defaults.circuit.failure_threshold;
+            config.circuit.failure_threshold.to_string()
+        }
+        "circuit.success_threshold" => {
+            config.circuit.success_threshold = defaults.circuit.success_threshold;
+            config.circuit.success_threshold.to_string()
+        }
+        "circuit.error_rate_threshold" => {
+            config.circuit.error_rate_threshold = defaults.circuit.error_rate_threshold;
+            config.circuit.error_rate_threshold.to_string()
+        }
+        "circuit.window_secs" => {
+            config.circuit.window_secs = defaults.circuit.window_secs;
+            config.circuit.window_secs.to_string()
+        }
+        "circuit.open_cooldown_secs" => {
+            config.circuit.open_cooldown_secs = defaults.circuit.open_cooldown_secs;
+            config.circuit.open_cooldown_secs.to_string()
+        }
+        "circuit.half_open_max_probes" => {
+            config.circuit.half_open_max_probes = defaults.circuit.half_open_max_probes;
+            config.circuit.half_open_max_probes.to_string()
+        }
+        "circuit.command_failure_threshold" => {
+            config.circuit.command_failure_threshold = defaults.circuit.command_failure_threshold;
+            config.circuit.command_failure_threshold.to_string()
+        }
+        "circuit.open_cooldown_max_secs" => {
+            config.circuit.open_cooldown_max_secs = defaults.circuit.open_cooldown_max_secs;
+            config.circuit.open_cooldown_max_secs.to_string()
+        }
+        "circuit.recovery_probe_interval_secs" => {
+            config.circuit.recovery_probe_interval_secs =
+                defaults.circuit.recovery_probe_interval_secs;
+            config.circuit.recovery_probe_interval_secs.to_string()
         }
         "output.visibility" => {
             config.output.visibility = defaults.output.visibility;
@@ -1882,6 +2213,7 @@ fn config_reset_at(config_path: &Path, key: &str, ctx: &OutputContext) -> Result
         .storage
         .validate()
         .map_err(anyhow::Error::msg)?;
+    validate_disk_free_ratios(&config.selection, key)?;
     let contents = toml::to_string_pretty(&config)?;
     std::fs::write(config_path, format!("{}\n", contents))
         .with_context(|| format!("Failed to write {:?}", config_path))?;
@@ -1912,6 +2244,10 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
             println!("# RCH configuration export");
             println!("# Source this file: source <(rch config export)");
             println!();
+            println!(
+                "export RCH_TIMING_SCALE={}",
+                config.timeouts.scale.env_value()
+            );
             println!("export RCH_ENABLED={}", config.general.enabled);
             println!("export RCH_LOG_LEVEL=\"{}\"", config.general.log_level);
             println!("export RCH_VISIBILITY=\"{}\"", config.output.visibility);
@@ -1955,12 +2291,17 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
                 "export RCH_ENV_ALLOWLIST=\"{}\"",
                 config.environment.allowlist.join(",")
             );
+            println!(
+                "export RCH_FORWARD_CARGO_PROFILE_SETTINGS={}",
+                config.environment.forward_cargo_profile_settings
+            );
         }
         "env" => {
             // .env file format
             println!("# RCH configuration");
             println!("# Save to .rch.env in your project");
             println!();
+            println!("RCH_TIMING_SCALE={}", config.timeouts.scale.env_value());
             println!("RCH_ENABLED={}", config.general.enabled);
             println!("RCH_LOG_LEVEL={}", config.general.log_level);
             println!("RCH_VISIBILITY={}", config.output.visibility);
@@ -2001,12 +2342,17 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
                 "RCH_ENV_ALLOWLIST={}",
                 config.environment.allowlist.join(",")
             );
+            println!(
+                "RCH_FORWARD_CARGO_PROFILE_SETTINGS={}",
+                config.environment.forward_cargo_profile_settings
+            );
         }
         "json" => {
             // JSON format (ignore ctx.is_json() since user explicitly requested JSON)
             ctx.json_force(&ApiResponse::ok(
                 "config export",
                 serde_json::json!({
+                    "timeouts": config.timeouts,
                     "general": {
                         "enabled": config.general.enabled,
                         "log_level": config.general.log_level,
@@ -2032,9 +2378,11 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
                     "transfer": {
                         "compression_level": config.transfer.compression_level,
                         "exclude_patterns": config.transfer.exclude_patterns,
+                        "cargo_retrieval_exclude_dirs": config.transfer.cargo_retrieval_exclude_dirs,
                     },
                     "environment": {
                         "allowlist": config.environment.allowlist,
+                        "forward_cargo_profile_settings": config.environment.forward_cargo_profile_settings,
                     },
                     // Redacted so any operator paths (proof store, incident
                     // ledger, disk roots, remote base) never leak into an export
@@ -2490,6 +2838,13 @@ pub fn config_diff(ctx: &OutputContext) -> Result<()> {
         "general.socket_path"
     );
 
+    diff_field!(
+        "timeouts.scale",
+        config.timeouts.scale.env_value(),
+        defaults.timeouts.scale.env_value(),
+        "timeouts.scale"
+    );
+
     // Compilation section
     diff_field!(
         "compilation.confidence_threshold",
@@ -2588,6 +2943,21 @@ pub fn config_diff(ctx: &OutputContext) -> Result<()> {
         });
     }
 
+    if config.transfer.cargo_retrieval_exclude_dirs
+        != defaults.transfer.cargo_retrieval_exclude_dirs
+    {
+        let source = sources
+            .get("transfer.cargo_retrieval_exclude_dirs")
+            .map(|source| format!("{source:?}"))
+            .unwrap_or_else(|| "unknown".to_string());
+        entries.push(ConfigDiffEntry {
+            key: "transfer.cargo_retrieval_exclude_dirs".to_string(),
+            current: format!("{:?}", config.transfer.cargo_retrieval_exclude_dirs),
+            default: format!("{:?}", defaults.transfer.cargo_retrieval_exclude_dirs),
+            source,
+        });
+    }
+
     // Circuit breaker section
     diff_field!(
         "circuit.failure_threshold",
@@ -2624,6 +2994,24 @@ pub fn config_diff(ctx: &OutputContext) -> Result<()> {
         config.circuit.half_open_max_probes,
         defaults.circuit.half_open_max_probes,
         "circuit.half_open_max_probes"
+    );
+    diff_field!(
+        "circuit.command_failure_threshold",
+        config.circuit.command_failure_threshold,
+        defaults.circuit.command_failure_threshold,
+        "circuit.command_failure_threshold"
+    );
+    diff_field!(
+        "circuit.open_cooldown_max_secs",
+        config.circuit.open_cooldown_max_secs,
+        defaults.circuit.open_cooldown_max_secs,
+        "circuit.open_cooldown_max_secs"
+    );
+    diff_field!(
+        "circuit.recovery_probe_interval_secs",
+        config.circuit.recovery_probe_interval_secs,
+        defaults.circuit.recovery_probe_interval_secs,
+        "circuit.recovery_probe_interval_secs"
     );
 
     // Output section
@@ -2688,6 +3076,13 @@ pub fn config_diff(ctx: &OutputContext) -> Result<()> {
         config.self_healing.auto_start_timeout_secs,
         defaults.self_healing.auto_start_timeout_secs,
         "self_healing.auto_start_timeout_secs"
+    );
+
+    diff_field!(
+        "environment.forward_cargo_profile_settings",
+        config.environment.forward_cargo_profile_settings,
+        defaults.environment.forward_cargo_profile_settings,
+        "environment.forward_cargo_profile_settings"
     );
 
     // Environment allowlist (compare as sets)
@@ -2871,6 +3266,52 @@ fn parse_f64(value: &str, key: &str) -> Result<f64> {
         }
         .into()
     })
+}
+
+fn parse_disk_ratio_cap(value: &str, key: &str, floor_gib: f64) -> Result<Option<f64>> {
+    if value.trim().trim_matches('"') == "uncapped" {
+        return Ok(None);
+    }
+    let cap = parse_f64(value, key)?;
+    if !cap.is_finite() || cap < floor_gib {
+        return Err(ConfigError::InvalidValue {
+            field: key.to_string(),
+            reason: format!("value {cap} is below the {floor_gib} GiB floor or is not finite"),
+            suggestion: format!(
+                "Use a finite cap of at least {floor_gib} GiB, or uncapped for the unconditional ratio rule"
+            ),
+        }
+        .into());
+    }
+    Ok(Some(cap))
+}
+
+fn validate_disk_free_ratios(selection: &rch_common::SelectionConfig, key: &str) -> Result<()> {
+    if !matches!(
+        key,
+        "selection.disk_warning_free_ratio" | "selection.disk_critical_free_ratio"
+    ) {
+        return Ok(());
+    }
+    let warning = selection.disk_warning_free_ratio;
+    let critical = selection.disk_critical_free_ratio;
+    if !warning.is_finite()
+        || !critical.is_finite()
+        || critical <= 0.0
+        || critical >= warning
+        || warning >= 1.0
+    {
+        return Err(ConfigError::InvalidValue {
+            field: key.to_string(),
+            reason: format!(
+                "critical ratio {critical} and warning ratio {warning} must satisfy 0 < critical < warning < 1"
+            ),
+            suggestion: "Use finite ratios and keep the warning ratio above the critical ratio"
+                .to_string(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn parse_string_list(value: &str, key: &str) -> Result<Vec<String>> {
@@ -3117,6 +3558,138 @@ mod tests {
     }
 
     #[test]
+    fn cargo_retrieval_exclude_dirs_set_get_reset_preserves_upload_policy() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let key = "transfer.cargo_retrieval_exclude_dirs";
+        apply_config_set(
+            &path,
+            "transfer.exclude_patterns",
+            "[\"target/\", \".git/\"]",
+        )
+        .unwrap();
+        apply_config_set(
+            &path,
+            key,
+            "[\"debug/.wrapper-shims\", \"debug/cache partagé\"]",
+        )
+        .unwrap();
+        let config: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config.transfer.exclude_patterns, ["target/", ".git/"]);
+        assert_eq!(
+            config.transfer.cargo_retrieval_exclude_dirs,
+            ["debug/.wrapper-shims", "debug/cache partagé"]
+        );
+        let source = ConfigValueSource::UserConfig(path.clone());
+        let sources = config::ConfigSourceMap::from([(key.to_string(), source.clone())]);
+        let values = collect_value_sources(&config, &sources);
+        let entry = values.iter().find(|entry| entry.key == key).unwrap();
+        assert_eq!(
+            entry.value,
+            format!("{:?}", config.transfer.cargo_retrieval_exclude_dirs)
+        );
+        assert_eq!(entry.source, source.label());
+
+        config_reset_at(&path, key, &plain_context()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("cargo_retrieval_exclude_dirs = []"));
+        let reset: RchConfig = toml::from_str(&text).unwrap();
+        assert!(reset.transfer.cargo_retrieval_exclude_dirs.is_empty());
+        assert_eq!(reset.transfer.exclude_patterns, ["target/", ".git/"]);
+    }
+
+    #[test]
+    fn cargo_retrieval_exclude_dirs_set_rejects_invalid_policy_without_writing() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let key = "transfer.cargo_retrieval_exclude_dirs";
+        let supported: Vec<_> = (0..128)
+            .map(|index| format!("debug/cache-{index}"))
+            .collect();
+        apply_config_set(&path, key, &serde_json::to_string(&supported).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for invalid in [
+            "",
+            "/debug/cache",
+            "debug/cache/",
+            "debug//cache",
+            "debug/./cache",
+            "debug/../deps",
+            "debug/*",
+            "debug/ca?he",
+            "debug/[cache]",
+            "debug\\cache",
+            "C:/cache",
+            " debug/cache",
+            "debug/cache ",
+            "debug/cache\n",
+        ] {
+            let value = serde_json::to_string(&[invalid]).unwrap();
+            assert!(apply_config_set(&path, key, &value).is_err(), "{invalid:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        for invalid in [vec!["a".repeat(4097)], vec!["debug/cache".to_string(); 129]] {
+            assert!(
+                apply_config_set(&path, key, &serde_json::to_string(&invalid).unwrap()).is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn timing_scale_set_get_reset_and_rejected_values_preserve_config() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let key = "timeouts.scale";
+        apply_config_set(&path, "compilation.build_timeout_sec", "777").unwrap();
+        for value in ["1", "2.5", "10"] {
+            apply_config_set(&path, key, value).unwrap();
+            let bytes = std::fs::read_to_string(&path).unwrap();
+            let current: RchConfig = toml::from_str(&bytes).unwrap();
+            let sources = config::ConfigSourceMap::from([(
+                key.to_string(),
+                ConfigValueSource::UserConfig(path.clone()),
+            )]);
+            let values = collect_value_sources(&current, &sources);
+            let entry = values.iter().find(|entry| entry.key == key).unwrap();
+            assert_eq!(entry.value, value);
+            assert_eq!(
+                entry.source,
+                ConfigValueSource::UserConfig(path.clone()).label()
+            );
+            assert_eq!(current.compilation.build_timeout_sec, 777);
+            for invalid in ["", "NaN", "inf", "-inf", "0", "-1", "0.5", "11"] {
+                assert!(apply_config_set(&path, key, invalid).is_err(), "{invalid}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+            }
+        }
+        config_reset_at(&path, key, &plain_context()).unwrap();
+        let reset: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reset.timeouts.scale.env_value(), "1");
+        assert_eq!(reset.compilation.build_timeout_sec, 777);
+    }
+
+    #[test]
+    fn collect_value_sources_includes_timing_scale_environment_attribution() {
+        let mut config = RchConfig::default();
+        config.timeouts.scale = "3.5".parse().unwrap();
+        let sources = config::ConfigSourceMap::from([(
+            "timeouts.scale".to_string(),
+            ConfigValueSource::EnvVar("RCH_TIMING_SCALE".to_string()),
+        )]);
+        let values = collect_value_sources(&config, &sources);
+        let entry = values
+            .iter()
+            .find(|entry| entry.key == "timeouts.scale")
+            .unwrap();
+        assert_eq!(entry.value, "3.5");
+        assert_eq!(entry.source, "env:RCH_TIMING_SCALE");
+    }
+
+    #[test]
     fn collect_value_sources_includes_remote_speedup_threshold() {
         let _guard = test_guard!();
         let mut config = RchConfig::default();
@@ -3228,6 +3801,115 @@ mod tests {
         let config: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(config.execution.storage.root.is_none());
         assert!(config.environment.remote.is_empty());
+    }
+
+    #[test]
+    fn cargo_profile_forwarding_config_set_get_reset_and_invalid_value() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir").keep();
+        let path = dir.join("config.toml");
+        let key = "environment.forward_cargo_profile_settings";
+        apply_config_set(
+            &path,
+            "environment.allowlist",
+            "TMPDIR,CARGO_TARGET_DIR,RUSTUP_TOOLCHAIN",
+        )
+        .unwrap();
+        apply_config_set(&path, key, "false").unwrap();
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        let config: RchConfig = toml::from_str(&bytes).unwrap();
+        assert!(!config.environment.forward_cargo_profile_settings);
+        assert_eq!(config.environment.allowlist.len(), 3);
+        let values = collect_value_sources(&config, &Default::default());
+        assert_eq!(
+            values.iter().find(|value| value.key == key).unwrap().value,
+            "false"
+        );
+        assert!(apply_config_set(&path, key, "maybe").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        config_reset_at(&path, key, &plain_context()).unwrap();
+        let reset: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(reset.environment.forward_cargo_profile_settings);
+        assert_eq!(reset.environment.allowlist, config.environment.allowlist);
+    }
+
+    #[test]
+    fn offline_worker_config_set_get_reset_and_invalid_values() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let settings = [
+            ("circuit.failure_threshold", "7"),
+            ("circuit.success_threshold", "4"),
+            ("circuit.error_rate_threshold", "0.75"),
+            ("circuit.window_secs", "120"),
+            ("circuit.open_cooldown_secs", "900"),
+            ("circuit.half_open_max_probes", "2"),
+            ("circuit.command_failure_threshold", "5"),
+            ("circuit.open_cooldown_max_secs", "1800"),
+            ("circuit.recovery_probe_interval_secs", "600"),
+        ];
+        for (key, value) in settings {
+            apply_config_set(&path, key, value).unwrap();
+            let current: RchConfig =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let values = collect_value_sources(&current, &Default::default());
+            assert_eq!(
+                values.iter().find(|entry| entry.key == key).unwrap().value,
+                value
+            );
+        }
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        for (key, _) in settings {
+            let bad = if key == "circuit.error_rate_threshold" {
+                "NaN"
+            } else if matches!(
+                key,
+                "circuit.failure_threshold" | "circuit.recovery_probe_interval_secs"
+            ) {
+                "0"
+            } else {
+                "-1"
+            };
+            assert!(apply_config_set(&path, key, bad).is_err(), "{key}={bad}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+        for value in ["-1", "1.5", "18446744073709551616"] {
+            assert!(
+                apply_config_set(&path, "circuit.recovery_probe_interval_secs", value).is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+        let defaults = collect_value_sources(&RchConfig::default(), &Default::default());
+        for (key, _) in settings {
+            config_reset_at(&path, key, &plain_context()).unwrap();
+            let current: RchConfig =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let values = collect_value_sources(&current, &Default::default());
+            assert_eq!(
+                values.iter().find(|entry| entry.key == key).unwrap().value,
+                defaults
+                    .iter()
+                    .find(|entry| entry.key == key)
+                    .unwrap()
+                    .value,
+            );
+        }
+        apply_config_set(&path, "circuit.down_after_failures", "8").unwrap();
+        let current: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current.circuit.failure_threshold, 8);
+        config_reset_at(&path, "circuit.down_after_failures", &plain_context()).unwrap();
+        let current: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            current.circuit.failure_threshold,
+            RchConfig::default().circuit.failure_threshold
+        );
+        // Zero circuit cooldown remains valid for diagnostics; the separate
+        // offline recovery interval still prevents repeated reconnects.
+        apply_config_set(&path, "circuit.open_cooldown_secs", "0").unwrap();
+        let current: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current.circuit.open_cooldown_secs, 0);
+        assert_eq!(current.circuit.recovery_probe_interval().as_secs(), 300);
     }
 
     /// `[layer0]` keys are settable, resettable and readable from the CLI, so
@@ -3466,6 +4148,169 @@ mod tests {
             assert!(config_set_at(&config_path, key, invalid, &ctx).is_err());
             assert_eq!(std::fs::read(&config_path).expect("read config"), before);
         }
+    }
+
+    #[test]
+    fn config_disk_ratio_policy_roundtrip_get_and_reset() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let ctx = plain_context();
+        let warning_ratio_key = "selection.disk_warning_free_ratio";
+        let warning_cap_key = "selection.disk_warning_ratio_cap_gb";
+        let ratio_key = "selection.disk_critical_free_ratio";
+        let cap_key = "selection.disk_critical_ratio_cap_gb";
+        config_set_at(&config_path, warning_ratio_key, "0.2", &ctx).unwrap();
+        config_set_at(&config_path, ratio_key, "0.03", &ctx).unwrap();
+
+        for (value, expected_cap, warning_value, expected_warning_cap) in [
+            ("15", Some(15.0), "25", Some(25.0)),
+            ("30", Some(30.0), "100", Some(100.0)),
+            ("uncapped", None, "uncapped", None),
+        ] {
+            config_set_at(&config_path, cap_key, value, &ctx).unwrap();
+            config_set_at(&config_path, warning_cap_key, warning_value, &ctx).unwrap();
+            // Setting an unrelated key must not reset an explicit uncapped
+            // policy to the default when the entire config is serialized.
+            config_set_at(&config_path, "selection.disk_gb_per_slot", "5", &ctx).unwrap();
+            let config: RchConfig =
+                toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(config.selection.disk_critical_ratio_cap_gb, expected_cap);
+            assert_eq!(config.selection.disk_critical_free_ratio, 0.03);
+            assert_eq!(
+                config.selection.disk_warning_ratio_cap_gb,
+                expected_warning_cap
+            );
+            assert_eq!(config.selection.disk_warning_free_ratio, 0.2);
+            let values = collect_value_sources(&config, &Default::default());
+            assert_eq!(
+                values
+                    .iter()
+                    .find(|entry| entry.key == cap_key)
+                    .unwrap()
+                    .value,
+                value
+            );
+            assert_eq!(
+                values
+                    .iter()
+                    .find(|entry| entry.key == ratio_key)
+                    .unwrap()
+                    .value,
+                "0.03"
+            );
+            assert_eq!(
+                values
+                    .iter()
+                    .find(|entry| entry.key == warning_cap_key)
+                    .unwrap()
+                    .value,
+                warning_value
+            );
+            assert_eq!(
+                values
+                    .iter()
+                    .find(|entry| entry.key == warning_ratio_key)
+                    .unwrap()
+                    .value,
+                "0.2"
+            );
+        }
+
+        config_reset_at(&config_path, warning_cap_key, &ctx).unwrap();
+        config_reset_at(&config_path, warning_ratio_key, &ctx).unwrap();
+        config_reset_at(&config_path, cap_key, &ctx).unwrap();
+        config_reset_at(&config_path, ratio_key, &ctx).unwrap();
+        let config: RchConfig =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(config.selection.disk_critical_ratio_cap_gb, Some(25.0));
+        assert_eq!(config.selection.disk_critical_free_ratio, 0.05);
+        assert_eq!(config.selection.disk_warning_ratio_cap_gb, None);
+        assert_eq!(config.selection.disk_warning_free_ratio, 0.12);
+        assert_eq!(config.selection.disk_gb_per_slot, 5.0);
+    }
+
+    #[test]
+    fn config_disk_ratio_policy_rejects_invalid_values_without_changing_file() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let ctx = plain_context();
+        let warning_ratio_key = "selection.disk_warning_free_ratio";
+        let warning_cap_key = "selection.disk_warning_ratio_cap_gb";
+        let cap_key = "selection.disk_critical_ratio_cap_gb";
+        config_set_at(&config_path, cap_key, "25", &ctx).unwrap();
+        let before = std::fs::read(&config_path).unwrap();
+        for (key, invalid) in [
+            (cap_key, "0"),
+            (cap_key, "9.99"),
+            (cap_key, "-1"),
+            (cap_key, "NaN"),
+            (cap_key, "inf"),
+            (cap_key, "-inf"),
+            (cap_key, "none"),
+            (warning_cap_key, "0"),
+            (warning_cap_key, "24.99"),
+            (warning_cap_key, "-1"),
+            (warning_cap_key, "NaN"),
+            (warning_cap_key, "inf"),
+            (warning_cap_key, "-inf"),
+            (warning_cap_key, "none"),
+            (warning_ratio_key, "0"),
+            (warning_ratio_key, "0.05"),
+            (warning_ratio_key, "-0.01"),
+            (warning_ratio_key, "1"),
+            (warning_ratio_key, "NaN"),
+            (warning_ratio_key, "inf"),
+            ("selection.disk_critical_free_ratio", "0"),
+            ("selection.disk_critical_free_ratio", "-0.01"),
+            ("selection.disk_critical_free_ratio", "0.12"),
+            ("selection.disk_critical_free_ratio", "1"),
+            ("selection.disk_critical_free_ratio", "NaN"),
+            ("selection.disk_critical_free_ratio", "inf"),
+        ] {
+            assert!(
+                config_set_at(&config_path, key, invalid, &ctx).is_err(),
+                "{key} = {invalid}"
+            );
+            assert_eq!(std::fs::read(&config_path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn config_disk_ratios_use_current_thresholds_and_reject_invalid_resets() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let ctx = plain_context();
+        let warning_key = "selection.disk_warning_free_ratio";
+        let critical_key = "selection.disk_critical_free_ratio";
+
+        // Raising the warning ratio permits a critical ratio above the old
+        // hardcoded 0.12 limit, but resetting the warning alone is invalid.
+        config_set_at(&path, warning_key, "0.3", &ctx).unwrap();
+        config_set_at(&path, critical_key, "0.2", &ctx).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for (key, value) in [(warning_key, "0.19"), (critical_key, "0.3")] {
+            assert!(config_set_at(&path, key, value, &ctx).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        assert!(config_reset_at(&path, warning_key, &ctx).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        config_reset_at(&path, critical_key, &ctx).unwrap();
+        config_reset_at(&path, warning_key, &ctx).unwrap();
+
+        // Lowered warning ratios also constrain a critical-ratio reset.
+        config_set_at(&path, critical_key, "0.02", &ctx).unwrap();
+        config_set_at(&path, warning_key, "0.03", &ctx).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(config_reset_at(&path, critical_key, &ctx).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        config_reset_at(&path, warning_key, &ctx).unwrap();
+        config_reset_at(&path, critical_key, &ctx).unwrap();
+        let restored: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(restored.selection.disk_warning_free_ratio, 0.12);
+        assert_eq!(restored.selection.disk_critical_free_ratio, 0.05);
     }
 
     #[test]

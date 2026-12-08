@@ -1,13 +1,16 @@
 //! Durable source ownership and identity-bound collection. Never replays a command.
+use super::super::artifact_patterns::build_system::{BuildSystemOutputDiscovery, merge_patterns};
 use super::super::artifact_patterns::direct_compiler::{
-    NativeOutputContract, native_output_contract,
+    GoCompilationOnly, GoCoverageCapture, NativeOutputContract, NativeOutputPlatform,
+    native_output_contract,
 };
+use super::super::artifact_patterns::{cargo_retrieval_exclusions_apply, cargo_retrieval_patterns};
 use super::super::cargo_output_contract::{
     CargoCallerPaths, CargoOutputCapture, CargoOutputContract,
 };
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 
@@ -20,12 +23,23 @@ use publication_copy::prepare_output_temporary;
 #[path = "publication_runtime.rs"]
 mod publication_runtime;
 use publication_runtime::PublicationPoint;
+#[path = "publication_journal.rs"]
+mod publication_journal;
+#[path = "publication_state.rs"]
+mod publication_state;
+use publication_state::{decode_recipe_value, decode_recipe_value_for_override};
 #[cfg(all(test, unix))]
 #[path = "publication_runtime_tests.rs"]
 mod publication_runtime_tests;
 
 #[path = "recovery_completion.rs"]
 mod recovery_completion;
+pub(crate) use recovery_completion::{daemon_absence_is_conclusive, unix_ms_now};
+#[cfg(unix)]
+#[path = "recovery_custody.rs"]
+mod recovery_custody;
+#[cfg(unix)]
+pub(in crate::hook) use recovery_custody::completed_custody_release;
 #[path = "recovery_owner.rs"]
 pub(in crate::hook) mod recovery_owner;
 #[path = "result_recovery.rs"]
@@ -50,6 +64,15 @@ pub(crate) struct RecoveryRecipe {
     identity: String,
     completion: String,
     source_roots: Vec<String>,
+    /// Current admissions record this before any worker request. Legacy
+    /// journals discover one exact registry and persist it before recovery
+    /// mutates a claim, pair, source tree, or cancellation receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_authority_namespace: Option<SourceAuthorityNamespace>,
+    /// Version 3 is a source-only admission. Older readers must refuse it,
+    /// rather than canceling successful preparation as an unstarted build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_sync: Option<SourceSyncState>,
     pair: Option<(String, String)>,
     retire_root: Option<String>,
     /// An owned source pair retires by moving to this exact sibling. Persist
@@ -61,7 +84,23 @@ pub(crate) struct RecoveryRecipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained_materialized: Option<bool>,
     transfer: TransferConfig,
+    /// Created and synchronized before the first retrieval writes. Old stages
+    /// without this evidence are never adopted for automatic reclamation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staging_ownership: Option<StagingOwnership>,
+    /// Keep the small owned root and marker after payload reclamation. This
+    /// durable tombstone makes later retries leave newly added bytes alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    staging_released: bool,
     project_root: PathBuf,
+    /// An explicit caller-owned result root is pinned before admission. Recovery
+    /// may deliver only into that same directory, never a replacement at its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result_destination: Option<JobResultDestination>,
+    /// Declared before worker mutation. A complete, same-plan receipt is
+    /// required before execution; recovery never repeats output preparation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fresh_job_results: Option<crate::hook::fresh_job_results::Preparation>,
     kind: Option<CompilationKind>,
     expected_triple: String,
     pinned_triple: Option<String>,
@@ -71,6 +110,24 @@ pub(crate) struct RecoveryRecipe {
     /// until its complete, same-attempt Cargo receipt supplies the output set.
     #[serde(default)]
     cargo_output_capture: Option<CargoOutputCapture>,
+    /// The completed graph extends the existing artifact policy with named
+    /// files, never recursive authority over an arbitrary build directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_system_output_capture: Option<BuildSystemOutputCapture>,
+    /// A running Go test can publish coverage even when its exit is nonzero.
+    /// Persist same-attempt presence before collecting; absence never selects
+    /// an old file still present in the worker source tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    go_coverage_capture: Option<GoCoverageCapture>,
+    /// Compiler-observed selection promises no executable. This is explicit
+    /// authority to finish without retrieval, not an empty file-output glob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    go_compilation_only: Option<GoCompilationOnly>,
+    /// A required source-qualified dependency phase must be accepted before
+    /// execution. Recovery retains this binding but never reconstructs a
+    /// source receipt from post-workload files or ordinary delivery success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_dependencies: Option<PreparedDependencyRequirement>,
     /// Complete same-attempt stdout retained outside disposable staging trees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cargo_stdout: Option<RetainedCargoStdout>,
@@ -81,6 +138,11 @@ pub(crate) struct RecoveryRecipe {
     /// recovery cannot downgrade it to ordinary glob-only Cargo delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     caller_json_policy: Option<PathBuf>,
+    /// Selected source namespace used to project Cargo manifest/source paths.
+    /// Execution and output phases keep `project_root` as the invocation cwd.
+    /// Missing in legacy journals, whose source root was their invocation root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller_json_local_source_root: Option<PathBuf>,
     /// Persist the first caller-visible paths and bytes before worker release.
     /// Recovery must not project a later build's shared target files instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +170,12 @@ pub(crate) struct RecoveryRecipe {
     execution_started: bool,
     #[serde(default)]
     preparation_cancelled: bool,
+    /// Cancellation is not settled by a local terminal acknowledgement. False
+    /// is persisted before worker cancellation; true follows an exact worker
+    /// receipt under its activity and metadata locks. None also covers legacy
+    /// preparation cancellations, which still need that reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_cancellation_settled: Option<bool>,
     #[serde(default)]
     sources_released: bool,
     #[serde(default)]
@@ -123,15 +191,25 @@ impl RecoveryRecipe {
         anyhow::ensure!(
             self.backend != RecoveryBackend::Shared
                 || (self.phases.is_empty()
+                    && self.source_sync.is_none()
                     && self.retire_root.is_none()
                     && self.pair.is_none()
                     && self.kind.is_none()
                     && self.retained_root.is_none()
                     && self.retained_materialized.is_none()
+                    && self.staging_ownership.is_none()
+                    && !self.staging_released
+                    && self.result_destination.is_none()
+                    && self.fresh_job_results.is_none()
                     && self.cargo_output_capture.is_none()
+                    && self.build_system_output_capture.is_none()
+                    && self.go_coverage_capture.is_none()
+                    && self.go_compilation_only.is_none()
+                    && self.prepared_dependencies.is_none()
                     && self.cargo_stdout.is_none()
                     && self.cargo_stderr.is_none()
                     && self.caller_json_policy.is_none()
+                    && self.caller_json_local_source_root.is_none()
                     && self.caller_delivery.is_none()),
             "shared recovery cannot publish artifacts or retire a shared tree"
         );
@@ -155,6 +233,960 @@ impl RecoveryRecipe {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceSyncState {
+    /// Persisted before source acquisition; the completion checkpoint must
+    /// cover this exact local-to-worker closure under the original grant.
+    report: SourceSyncReport,
+    uploads_complete: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildSystemOutputCapture {
+    command: String,
+    resolved: bool,
+    graph_available: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedDependencyRequirement {
+    request_digest: String,
+    source_content_root: String,
+    command_sha256: String,
+    source_root: String,
+    project_relative: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preparation_relative: Option<String>,
+    attestation_digest: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StagingOwnership {
+    base: PathBuf,
+    base_device: u64,
+    base_inode: u64,
+    stage_device: u64,
+    stage_inode: u64,
+    marker: String,
+}
+
+/// The caller's explicit result root, captured before any remote admission.
+/// Resolve an intentional root alias once; descendants remain relative and
+/// cannot redirect publication outside this exact directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JobResultDestination {
+    root: PathBuf,
+    device: u64,
+    inode: u64,
+    owner: u32,
+}
+
+impl JobResultDestination {
+    pub(crate) fn resolve(root: &Path) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            root.is_absolute()
+                && !root
+                    .components()
+                    .any(|part| { matches!(part, std::path::Component::ParentDir) })
+                && root
+                    .to_str()
+                    .is_some_and(|path| !path.chars().any(char::is_control)),
+            "--result-dest requires an absolute directory without traversal or control characters"
+        );
+        let root = root.canonicalize().with_context(|| {
+            format!(
+                "--result-dest must name an existing directory: {}",
+                root.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(&root)?;
+            let destination = Self {
+                root,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                owner: metadata.uid(),
+            };
+            destination.verify()?;
+            Ok(destination)
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("--result-dest requires Unix directory identity support")
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn validate_contract(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.root.is_absolute()
+                && self.root.components().all(|part| {
+                    matches!(
+                        part,
+                        std::path::Component::RootDir | std::path::Component::Normal(_)
+                    )
+                })
+                && self
+                    .root
+                    .to_str()
+                    .is_some_and(|path| !path.chars().any(char::is_control)),
+            "mapped result root has an invalid persisted path"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify(&self) -> anyhow::Result<()> {
+        self.validate_contract()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(&self.root)
+                .context("mapped result root disappeared; original destination retained")?;
+            anyhow::ensure!(
+                metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && metadata.dev() == self.device
+                    && metadata.ino() == self.inode
+                    && metadata.uid() == self.owner
+                    && self.owner == rustix::process::geteuid().as_raw()
+                    && metadata.mode() & 0o022 == 0
+                    && self.root.canonicalize()? == self.root,
+                "mapped result root identity, ownership or permissions changed; refusing publication into {}",
+                self.root.display()
+            );
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("mapped results require Unix directory identity support")
+    }
+
+    /// Source and control files must never become declared output authority.
+    pub(crate) fn verify_separate_from(&self, protected: &Path) -> anyhow::Result<()> {
+        self.verify()?;
+        let protected = output_lock_root_identity(protected)?;
+        anyhow::ensure!(
+            !self.root.starts_with(&protected) && !protected.starts_with(&self.root),
+            "--result-dest overlaps source, lease or retrieval state: {}",
+            protected.display()
+        );
+        Ok(())
+    }
+
+    /// Protect every local source authority, including workspace metadata
+    /// outside the invocation directory. Checking cwd alone would let mapped
+    /// results replace inputs transferred from a sibling workspace owner.
+    pub(crate) fn verify_source_roots<'a>(
+        &self,
+        source_roots: impl IntoIterator<Item = &'a Path>,
+    ) -> anyhow::Result<()> {
+        self.verify()?;
+        for root in source_roots {
+            self.verify_separate_from(root)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+const STAGING_OWNERSHIP_MARKER: &str = ".rch-staging-ownership";
+
+#[cfg(unix)]
+struct HeldRetrievalStage {
+    base: File,
+    stage: File,
+    evidence: StagingOwnership,
+    identity: String,
+    phase_count: usize,
+}
+
+#[cfg(unix)]
+impl HeldRetrievalStage {
+    fn directory_flags() -> rustix::fs::OFlags {
+        use rustix::fs::OFlags;
+        OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::CLOEXEC
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::NOCTTY
+    }
+
+    /// The caller just created this empty directory exclusively. Merely
+    /// finding a directory (even an empty one) never grants this authority.
+    fn record_created(
+        base: File,
+        stage: File,
+        root: &Path,
+        recipe: &RecoveryRecipe,
+    ) -> anyhow::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+        let base_metadata = base.metadata()?;
+        let stage_metadata = stage.metadata()?;
+        let evidence = StagingOwnership {
+            base: root.to_owned(),
+            base_device: base_metadata.dev(),
+            base_inode: base_metadata.ino(),
+            stage_device: stage_metadata.dev(),
+            stage_inode: stage_metadata.ino(),
+            marker: format!(
+                "{}:{}:{}:{}",
+                recipe.wrapper_id,
+                recipe.build_id,
+                recipe.identity,
+                uuid::Uuid::new_v4().simple()
+            ),
+        };
+        let held = Self {
+            base,
+            stage,
+            evidence,
+            identity: recipe.identity.clone(),
+            phase_count: recipe.phases.len(),
+        };
+        held.verify_names()?;
+        let mut entries = rustix::fs::Dir::read_from(&held.stage)?;
+        entries.rewind();
+        while let Some(entry) = entries.read() {
+            let entry = entry?;
+            anyhow::ensure!(
+                matches!(entry.file_name().to_bytes(), b"." | b".."),
+                "new retrieval staging directory is not empty; existing bytes retained"
+            );
+        }
+        let mut marker = File::from(rustix::fs::openat(
+            &held.stage,
+            STAGING_OWNERSHIP_MARKER,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        marker.write_all(held.evidence.marker.as_bytes())?;
+        marker.sync_all()?;
+        held.stage.sync_all()?;
+        held.base.sync_all()?;
+        held.verify_empty()?;
+        Ok(held)
+    }
+
+    fn open(recipe: &RecoveryRecipe, evidence: &StagingOwnership) -> anyhow::Result<Self> {
+        use rustix::fs::Mode;
+        let base = File::from(rustix::fs::open(
+            &evidence.base,
+            Self::directory_flags(),
+            Mode::empty(),
+        )?);
+        let stage = File::from(rustix::fs::openat(
+            &base,
+            recipe.identity.as_str(),
+            Self::directory_flags(),
+            Mode::empty(),
+        )?);
+        let held = Self {
+            base,
+            stage,
+            evidence: evidence.clone(),
+            identity: recipe.identity.clone(),
+            phase_count: recipe.phases.len(),
+        };
+        held.verify()?;
+        Ok(held)
+    }
+
+    fn verify_names(&self) -> anyhow::Result<()> {
+        use rustix::fs::Mode;
+        use std::os::unix::fs::MetadataExt;
+        let base = self.base.metadata()?;
+        let named_base = std::fs::symlink_metadata(&self.evidence.base)?;
+        let stage = self.stage.metadata()?;
+        let named_stage = File::from(rustix::fs::openat(
+            &self.base,
+            self.identity.as_str(),
+            Self::directory_flags(),
+            Mode::empty(),
+        )?)
+        .metadata()?;
+        let uid = rustix::process::geteuid().as_raw();
+        anyhow::ensure!(
+            base.is_dir()
+                && named_base.is_dir()
+                && stage.is_dir()
+                && named_stage.is_dir()
+                && base.dev() == self.evidence.base_device
+                && base.ino() == self.evidence.base_inode
+                && named_base.dev() == self.evidence.base_device
+                && named_base.ino() == self.evidence.base_inode
+                && stage.dev() == self.evidence.stage_device
+                && stage.ino() == self.evidence.stage_inode
+                && named_stage.dev() == self.evidence.stage_device
+                && named_stage.ino() == self.evidence.stage_inode
+                && base.uid() == uid
+                && named_base.uid() == uid
+                && stage.uid() == uid
+                && base.mode() & 0o022 == 0
+                && named_base.mode() & 0o022 == 0
+                && stage.mode() & 0o077 == 0,
+            "retired retrieval stage is not its original directory; all replacement bytes retained"
+        );
+        Ok(())
+    }
+
+    fn verify(&self) -> anyhow::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+        self.verify_names()?;
+        let marker = File::from(rustix::fs::openat(
+            &self.stage,
+            STAGING_OWNERSHIP_MARKER,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+        let metadata = marker.metadata()?;
+        anyhow::ensure!(
+            metadata.is_file()
+                && metadata.nlink() == 1
+                && metadata.uid() == rustix::process::geteuid().as_raw()
+                && metadata.mode() & 0o077 == 0
+                && metadata.len() == self.evidence.marker.len() as u64,
+            "retrieval staging ownership marker changed; all staging retained"
+        );
+        let mut contents = Vec::new();
+        marker
+            .take(self.evidence.marker.len() as u64 + 1)
+            .read_to_end(&mut contents)?;
+        anyhow::ensure!(
+            contents == self.evidence.marker.as_bytes(),
+            "retrieval staging ownership marker changed; all staging retained"
+        );
+        self.verify_names()
+    }
+
+    /// Fresh-stage handoff must still contain only the exact private marker.
+    /// A concurrent writer cannot turn an empty preparation into adopted data.
+    fn verify_empty(&self) -> anyhow::Result<()> {
+        self.verify()?;
+        let mut entries = rustix::fs::Dir::read_from(&self.stage)?;
+        entries.rewind();
+        while let Some(entry) = entries.read() {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            anyhow::ensure!(
+                matches!(name, b"." | b"..") || name == STAGING_OWNERSHIP_MARKER.as_bytes(),
+                "prepared retrieval staging is no longer empty; retained entries were not changed"
+            );
+        }
+        self.verify()
+    }
+
+    fn release_payloads(
+        &self,
+        observe: &mut impl FnMut(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.verify()?;
+        self.release_directory(&self.stage, Path::new(""), observe)?;
+        // The root and marker stay live even if this sync or the subsequent
+        // journal tombstone fails. A retry cannot mistake a reused inode for
+        // this stage, and never needs a path-based recursive remove.
+        self.stage.sync_all()?;
+        self.verify_empty()
+    }
+
+    fn release_directory(
+        &self,
+        directory: &File,
+        relative: &Path,
+        observe: &mut impl FnMut(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        use rustix::fs::{AtFlags, FileType, Mode};
+        use std::os::unix::ffi::OsStrExt;
+        anyhow::ensure!(
+            relative.components().count() < 256,
+            "retrieval staging nesting exceeds release bound; remaining bytes retained"
+        );
+        let stage_device = rustix::fs::fstat(&self.stage)?.st_dev;
+        let mut entries = rustix::fs::Dir::read_from(directory)?;
+        entries.rewind();
+        while let Some(entry) = entries.read() {
+            let entry = entry?;
+            let bytes = entry.file_name().to_bytes();
+            if matches!(bytes, b"." | b"..")
+                || (relative.as_os_str().is_empty() && bytes == STAGING_OWNERSHIP_MARKER.as_bytes())
+            {
+                continue;
+            }
+            let name = std::ffi::OsStr::from_bytes(bytes);
+            if relative.as_os_str().is_empty() {
+                anyhow::ensure!(
+                    name.to_str()
+                        .and_then(|name| name.parse::<usize>().ok())
+                        .is_some_and(|index| index < self.phase_count
+                            && index.to_string().as_bytes() == bytes),
+                    "unrecognized retrieval staging entry; remaining bytes retained"
+                );
+            }
+            let path = relative.join(name);
+            self.verify()?;
+            let initial = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            anyhow::ensure!(
+                initial.st_dev == stage_device,
+                "retrieval staging crossed a filesystem boundary; remaining bytes retained"
+            );
+            let kind = FileType::from_raw_mode(initial.st_mode);
+            anyhow::ensure!(
+                matches!(
+                    kind,
+                    FileType::Directory | FileType::RegularFile | FileType::Symlink
+                ),
+                "unexpected retrieval staging entry; remaining bytes retained"
+            );
+            observe(&path)?;
+            let same = |actual: &rustix::fs::Stat| {
+                anyhow::ensure!(
+                    initial.st_dev == actual.st_dev
+                        && initial.st_ino == actual.st_ino
+                        && FileType::from_raw_mode(actual.st_mode) == kind,
+                    "retrieval staging entry changed during release; replacement bytes retained"
+                );
+                Ok::<(), anyhow::Error>(())
+            };
+            if kind == FileType::Directory {
+                let child = File::from(rustix::fs::openat(
+                    directory,
+                    name,
+                    Self::directory_flags(),
+                    Mode::empty(),
+                )?);
+                same(&rustix::fs::fstat(&child)?)?;
+                self.release_directory(&child, &path, observe)?;
+                child.sync_all()?;
+                self.verify()?;
+                same(&rustix::fs::statat(
+                    directory,
+                    name,
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )?)?;
+                rustix::fs::unlinkat(directory, name, AtFlags::REMOVEDIR)?;
+            } else {
+                self.verify()?;
+                same(&rustix::fs::statat(
+                    directory,
+                    name,
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )?)?;
+                rustix::fs::unlinkat(directory, name, AtFlags::empty())?;
+            }
+        }
+        directory.sync_all()?;
+        self.verify()
+    }
+}
+
+impl RecoveryRecipe {
+    fn validate_operation(&self) -> anyhow::Result<()> {
+        self.validate_backend()?;
+        let Some(sync) = &self.source_sync else {
+            anyhow::ensure!(self.version == 2, "unsupported recovery operation version");
+            return Ok(());
+        };
+        anyhow::ensure!(
+            self.version == 3
+                && self.source_authority_namespace == Some(SourceAuthorityNamespace::Current)
+                && !WorkerPlatform::from_worker(&self.worker).is_windows()
+                && !self.prepared
+                && !self.execution_started
+                && self.exit_code.is_none()
+                && self.kind.is_none()
+                && self.expected_triple.is_empty()
+                && self.pinned_triple.is_none()
+                && !self.allow_foreign
+                && !self.package_archive
+                && self.pair.is_none()
+                && self.retire_root.is_none()
+                && self.retained_root.is_none()
+                && self.retained_materialized.is_none()
+                && self.staging_ownership.is_none()
+                && !self.staging_released
+                && self.result_destination.is_none()
+                && self.fresh_job_results.is_none()
+                && self.cargo_output_capture.is_none()
+                && self.build_system_output_capture.is_none()
+                && self.go_coverage_capture.is_none()
+                && self.go_compilation_only.is_none()
+                && self.prepared_dependencies.is_none()
+                && self.cargo_stdout.is_none()
+                && self.cargo_stderr.is_none()
+                && self.caller_json_policy.is_none()
+                && self.caller_json_local_source_root.is_none()
+                && self.caller_delivery.is_none()
+                && self.phases.is_empty(),
+            "source-only recovery contradicts its admitted operation or owns execution/output state"
+        );
+        super::super::ssh::validate_source_authority_intent(&self.source_roots, &self.identity)?;
+        let mut local_roots = BTreeSet::new();
+        let mut remote_roots = BTreeSet::new();
+        for root in &sync.report.roots {
+            anyhow::ensure!(
+                root.local_root.is_absolute()
+                    && root.local_root.components().all(|part| matches!(
+                        part,
+                        std::path::Component::RootDir | std::path::Component::Normal(_)
+                    ))
+                    && !root
+                        .local_root
+                        .to_string_lossy()
+                        .chars()
+                        .any(char::is_control)
+                    && matches!(root.mode.as_str(), "full" | "workspace_metadata")
+                    && local_roots.insert(root.local_root.clone())
+                    && remote_roots.insert(root.remote_root.clone()),
+                "source-only closure has invalid, duplicate, or ambiguous roots"
+            );
+        }
+        anyhow::ensure!(
+            !sync.report.roots.is_empty()
+                && remote_roots.len() == self.source_roots.len()
+                && remote_roots == self.source_roots.iter().cloned().collect()
+                && sync.report.roots.iter().any(|root| {
+                    root.mode == "full" && self.project_root.starts_with(&root.local_root)
+                }),
+            "source-only closure does not exactly cover its admitted grant and invocation root"
+        );
+        if sync.uploads_complete {
+            anyhow::ensure!(
+                !self.preparation_cancelled
+                    && self.source_cancellation_settled.is_none()
+                    && !self.tree_retired
+                    && !self.pair_released
+                    && self.returned.is_none_or(|exit| exit == 0)
+                    && (self.returned.is_none() || self.sources_released)
+                    && (!self.retired || (self.sources_released && self.returned == Some(0))),
+                "completed source-only preparation contradicts release, cancellation, or retirement"
+            );
+        } else {
+            anyhow::ensure!(
+                self.returned.is_none_or(|exit| exit != 0)
+                    && (self.preparation_cancelled
+                        || (self.returned.is_none()
+                            && self.source_cancellation_settled.is_none()
+                            && !self.sources_released
+                            && !self.tree_retired
+                            && !self.pair_released
+                            && !self.retired))
+                    && (!self.retired
+                        || (self.source_resources_retired()
+                            && self.returned.is_some_and(|exit| exit != 0)
+                            && self.source_cancellation_settled == Some(true))),
+                "incomplete source-only preparation cannot acknowledge success or release without cancellation"
+            );
+        }
+        Ok(())
+    }
+
+    fn source_sync_complete(&self) -> bool {
+        self.source_sync
+            .as_ref()
+            .is_some_and(|sync| sync.uploads_complete)
+    }
+
+    pub(super) fn validate_fresh_job_results_contract(&self) -> anyhow::Result<()> {
+        let Some(preparation) = &self.fresh_job_results else {
+            return Ok(());
+        };
+        let request = &preparation.request;
+        request.validate().map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            self.prepared
+                && self.kind == Some(CompilationKind::Job)
+                && self.source_authority_namespace == Some(SourceAuthorityNamespace::Current)
+                && self.source_roots.contains(&request.source_root)
+                && self.source_roots.contains(&request.retention_root)
+                && rch_common::declared_os(&self.worker.tags).is_none_or(|os| os == "linux")
+                && self.phases.len() == request.result_dirs.len(),
+            "fresh result preparation contradicts its admitted job and source grant"
+        );
+        for (phase, relative) in self.phases.iter().zip(&request.result_dirs) {
+            let directory = phase
+                .result_dir
+                .as_deref()
+                .context("fresh result preparation cannot replace a compiler artifact phase")?;
+            let normalized =
+                crate::hook::normalize_repository_relative_path("--result-dir", directory)?;
+            anyhow::ensure!(
+                normalized == directory
+                    && phase.name == format!("result:{}", directory.display())
+                    && !crate::transfer::is_internal_transfer_data(directory)
+                    && Path::new(&phase.remote).join(directory)
+                        == Path::new(&request.source_root).join(relative)
+                    && !phase.custom_target
+                    && !phase.output_gate
+                    && phase.patterns.is_empty()
+                    && phase.cargo_outputs.is_none()
+                    && phase.native_outputs.is_none(),
+                "fresh result preparation differs from the admitted result directories"
+            );
+        }
+        if let Some(receipt) = &preparation.receipt {
+            receipt.validate_for(request).map_err(anyhow::Error::msg)?;
+        }
+        anyhow::ensure!(
+            !self.execution_started || preparation.receipt.is_some(),
+            "fresh result execution has no confirmed preparation receipt"
+        );
+        Ok(())
+    }
+
+    fn validate_result_destination_contract(&self) -> anyhow::Result<()> {
+        let Some(destination) = &self.result_destination else {
+            return Ok(());
+        };
+        destination.validate_contract()?;
+        anyhow::ensure!(
+            self.prepared
+                && self.kind == Some(CompilationKind::Job)
+                && !self.phases.is_empty()
+                && !WorkerPlatform::from_worker(&self.worker).is_windows(),
+            "mapped result destination requires a prepared Unix job with declared results"
+        );
+        let mut directories: Vec<&Path> = Vec::new();
+        for phase in &self.phases {
+            let directory = phase
+                .result_dir
+                .as_deref()
+                .context("mapped result destination cannot change an artifact publication phase")?;
+            let normalized =
+                crate::hook::normalize_repository_relative_path("--result-dir", directory)?;
+            anyhow::ensure!(
+                normalized == directory
+                    && !crate::transfer::is_internal_transfer_data(directory)
+                    && phase.name == format!("result:{}", directory.display())
+                    && phase.local == destination.root
+                    && Path::new(&phase.remote).is_absolute()
+                    && !phase.remote.chars().any(char::is_control)
+                    && !Path::new(&phase.remote)
+                        .components()
+                        .any(|part| { matches!(part, std::path::Component::ParentDir) })
+                    && !phase.custom_target
+                    && !phase.output_gate
+                    && phase.patterns.is_empty()
+                    && phase.cargo_outputs.is_none()
+                    && phase.native_outputs.is_none(),
+                "mapped result phase contradicts its admitted source/destination contract"
+            );
+            anyhow::ensure!(
+                directories.iter().all(|prior| {
+                    !directory.starts_with(prior) && !prior.starts_with(directory)
+                }),
+                "mapped result directories overlap"
+            );
+            for relative in phase
+                .baseline
+                .keys()
+                .chain(phase.published.keys())
+                .chain(phase.pending.as_ref().map(|(relative, _)| relative))
+            {
+                validate_result_member(directory, relative)?;
+            }
+            directories.push(directory);
+        }
+        Ok(())
+    }
+
+    fn validate_cargo_retrieval_policy(&self) -> anyhow::Result<()> {
+        self.transfer
+            .validate_cargo_retrieval_exclude_dirs()
+            .map_err(anyhow::Error::msg)?;
+        if !self.prepared {
+            return Ok(());
+        }
+        let capture_baseline = self
+            .cargo_output_capture
+            .as_ref()
+            .and_then(CargoOutputCapture::retrieval_baseline);
+        let automatic_complete_outputs = self
+            .cargo_output_capture
+            .as_ref()
+            .is_some_and(CargoOutputCapture::automatic_complete_outputs);
+        if !cargo_retrieval_exclusions_apply(self.kind) {
+            anyhow::ensure!(
+                capture_baseline.is_none() && !automatic_complete_outputs,
+                "Cargo retrieval capture belongs to an unrelated command"
+            );
+            return Ok(());
+        }
+        if self.transfer.cargo_retrieval_exclude_dirs.is_empty() && !automatic_complete_outputs {
+            anyhow::ensure!(
+                capture_baseline.is_none(),
+                "Cargo retrieval capture lost its admitted exclusions"
+            );
+            return Ok(());
+        }
+        if automatic_complete_outputs {
+            anyhow::ensure!(
+                self.transfer.cargo_retrieval_exclude_dirs.is_empty()
+                    && self.kind == Some(CompilationKind::CargoBuild),
+                "automatic Cargo output capture contradicts its admitted build policy"
+            );
+        }
+        anyhow::ensure!(
+            self.cargo_output_capture
+                .as_ref()
+                .is_some_and(CargoOutputCapture::supports_retrieval_exclusions),
+            "Cargo delivery requires a supported complete Cargo output capture"
+        );
+        let mut phases = self
+            .phases
+            .iter()
+            .filter(|phase| phase.custom_target && !phase.patterns.is_empty());
+        let phase = phases
+            .next()
+            .context("complete Cargo delivery lost its target phase")?;
+        let baseline = capture_baseline.context("Cargo delivery lacks complete output capture")?;
+        let required = phase.cargo_outputs.as_ref().map(|outputs| {
+            outputs
+                .required_files
+                .union(&outputs.required_directories)
+                .cloned()
+                .collect()
+        });
+        let expected = cargo_retrieval_patterns(baseline, &self.transfer, required.as_ref())?;
+        anyhow::ensure!(
+            phases.next().is_none()
+                && phase.output_gate
+                && phase.result_dir.is_none()
+                && phase.native_outputs.is_none()
+                && !WorkerPlatform::from_worker(&self.worker).is_windows()
+                && phase.patterns.ends_with(&expected),
+            "Cargo delivery contradicts its admitted target selection"
+        );
+        // Once exact priority rules are installed, none may override a
+        // configured exclusion. Recovery validates this before any transfer.
+        cargo_retrieval_patterns(&phase.patterns, &self.transfer, None)?;
+        Ok(())
+    }
+
+    fn go_output_phase(&self) -> anyhow::Result<&RecoveryPhase> {
+        let mut phases = self.phases.iter().filter(|phase| phase.name == "project");
+        let phase = phases
+            .next()
+            .context("Go execution has no project output phase")?;
+        let contract = phase
+            .native_outputs
+            .as_ref()
+            .context("Go execution requires its discovered executable output")?;
+        anyhow::ensure!(
+            phases.next().is_none()
+                && contract.required_files.len() == 1
+                && phase.patterns == contract.patterns()?
+                && phase.local == self.project_root
+                && phase.result_dir.is_none()
+                && !phase.custom_target
+                && phase.cargo_outputs.is_none()
+                && !self.phases.iter().any(|phase| phase.custom_target)
+                && !WorkerPlatform::from_worker(&self.worker).is_windows(),
+            "Go execution requires exactly one bound project executable"
+        );
+        Ok(phase)
+    }
+
+    fn validate_go_compilation_only(&self) -> anyhow::Result<()> {
+        let Some(compilation) = &self.go_compilation_only else {
+            return Ok(());
+        };
+        compilation.validate()?;
+        anyhow::ensure!(
+            self.prepared
+                && self.kind == Some(CompilationKind::GoBuild)
+                && self.phases.is_empty()
+                && self.go_coverage_capture.is_none()
+                && self.cargo_output_capture.is_none()
+                && self.build_system_output_capture.is_none()
+                && self.result_destination.is_none()
+                && self.fresh_job_results.is_none()
+                && !WorkerPlatform::from_worker(&self.worker).is_windows(),
+            "Go compilation-only execution conflicts with a file-output contract"
+        );
+        Ok(())
+    }
+
+    fn validate_go_delivery(&self, returned: Option<i32>) -> anyhow::Result<()> {
+        self.validate_go_compilation_only()?;
+        if self.kind == Some(CompilationKind::GoBuild) {
+            if self.go_compilation_only.is_some() {
+                anyhow::ensure!(
+                    returned != Some(0) || (self.execution_started && self.exit_code == Some(0)),
+                    "Go compilation-only success requires a completed execution"
+                );
+                return Ok(());
+            }
+            if returned == Some(0) {
+                let phase = self.go_output_phase()?;
+                anyhow::ensure!(
+                    self.execution_started && self.exit_code == Some(0) && phase.complete,
+                    "Go success requires a completed execution and its published output"
+                );
+                publication_state::validate_sealed_phase(phase)?;
+            } else if self.execution_started {
+                self.go_output_phase()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_go_coverage_contract(&self) -> anyhow::Result<()> {
+        let Some(capture) = &self.go_coverage_capture else {
+            return Ok(());
+        };
+        capture.validate(self.exit_code)?;
+        anyhow::ensure!(
+            self.prepared
+                && self.kind == Some(CompilationKind::GoBuild)
+                && self.cargo_output_capture.is_none()
+                && self.build_system_output_capture.is_none(),
+            "Go coverage cannot replace another output contract"
+        );
+        let phase = self.go_output_phase()?;
+        anyhow::ensure!(
+            ((capture.present().is_none() && capture.rejection().is_none())
+                || self.execution_started)
+                && (capture.rejection().is_none()
+                    || self
+                        .returned
+                        .is_none_or(|exit| exit == EXIT_ARTIFACT_TRANSFER_FAILED))
+                && (capture.present() == Some(true)
+                    || (!phase.complete && phase.pending.is_none() && phase.published.is_empty())),
+            "Go coverage publication lacks confirmed fresh report evidence"
+        );
+        Ok(())
+    }
+
+    fn caller_local_source_root(&self) -> &Path {
+        self.caller_json_local_source_root
+            .as_deref()
+            .unwrap_or(&self.project_root)
+    }
+
+    fn source_resources_retired(&self) -> bool {
+        (self.source_roots.is_empty() || self.sources_released)
+            && (self.pair.is_none() || self.pair_released)
+            && (self.retire_root.is_none() || self.tree_retired)
+    }
+
+    /// A successful delivery no longer needs the disposable local payloads.
+    /// Required caller JSON must already have its retained first reply.
+    fn successful_delivery_complete(&self) -> bool {
+        self.exit_code == Some(0)
+            && self.returned == Some(0)
+            && !self.phases.is_empty()
+            && self.phases.iter().all(|phase| {
+                phase.complete && phase.pending.is_none() && phase.missing_result.is_none()
+            })
+            && (self.caller_json_policy.is_none() || self.caller_delivery.is_some())
+    }
+
+    fn retain_failed_delivery_evidence(&self) -> bool {
+        result_recovery::has_missing_results(self)
+            || (self.go_coverage_capture.as_ref().is_some_and(|capture| {
+                capture.present() == Some(true) || capture.rejection().is_some()
+            }) && self
+                .phases
+                .iter()
+                .any(|phase| phase.name == "project" && !phase.complete))
+            || (self.exit_code == Some(0)
+                && self
+                    .build_system_output_capture
+                    .as_ref()
+                    .is_some_and(|capture| !capture.resolved))
+            || (self.exit_code == Some(0)
+                && self
+                    .phases
+                    .iter()
+                    .any(|phase| phase.native_outputs.is_some() && !phase.complete))
+            || (self.cargo_output_capture.is_some()
+                && self.exit_code == Some(0)
+                && self
+                    .phases
+                    .iter()
+                    .any(|phase| phase.output_gate && !phase.complete))
+            || (self.exit_code == Some(0)
+                && self.returned == Some(EXIT_ARTIFACT_TRANSFER_FAILED)
+                && self.phases.iter().any(|phase| !phase.complete))
+    }
+
+    fn retain_staging_evidence(&self) -> bool {
+        (self.retained_root.is_some() && !self.successful_delivery_complete())
+            || self.retain_failed_delivery_evidence()
+    }
+
+    fn staging_release_pending(&self) -> bool {
+        cfg!(unix)
+            && self.staging_ownership.is_some()
+            && !self.staging_released
+            && !self.retain_staging_evidence()
+    }
+}
+
+/// Remote execution and source retirement are already accounted for. A local
+/// cleanup error retains this invocation without accusing the worker of an
+/// unobservable process or authorizing another execution of its command.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "local staging retirement remains pending; run rch jobs recover {wrapper_id}; command must not be replayed"
+)]
+pub(in crate::hook) struct LocalRetirementPending {
+    wrapper_id: String,
+}
+
+/// Readmission and acknowledgement use raw lease snapshots while holding the
+/// writer mutex. Reuse the collector's exact retention policy without reading
+/// the journal again or treating an intentionally retained failed/legacy stage
+/// as unfinished cleanup. Malformed owned-stage evidence remains recoverable.
+pub(in crate::hook) fn ensure_local_retirement_complete(
+    lease: &DurableJobLease,
+    ownership: Option<&recovery_owner::RecoveryOwnership>,
+) -> anyhow::Result<()> {
+    let Some(value) = lease.recovery.as_ref().filter(|value| {
+        value.get("version").and_then(serde_json::Value::as_u64) == Some(3)
+            || value.get("source_sync").is_some_and(|sync| !sync.is_null())
+            || value
+                .get("staging_ownership")
+                .is_some_and(|ownership| !ownership.is_null())
+            || value
+                .get("phases")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|phases| {
+                    phases.iter().any(|phase| {
+                        phase
+                            .get("publication_journal")
+                            .is_some_and(|journal| !journal.is_null())
+                    })
+                })
+    }) else {
+        return Ok(());
+    };
+    let pending = || LocalRetirementPending {
+        wrapper_id: lease.identity.local_wrapper_id.clone(),
+    };
+    let recipe = decode_recipe_value(value.clone(), ownership).with_context(pending)?;
+    if recipe.version == 3 || recipe.source_sync.is_some() {
+        recipe.validate_operation()?;
+        anyhow::ensure!(
+            recipe.wrapper_id == lease.identity.local_wrapper_id
+                && recipe.build_id > 0
+                && Some(recipe.build_id) == lease.identity.remote_build_id
+                && lease.worker_id.as_deref() == Some(recipe.worker.id.as_str()),
+            "source-only terminal evidence has a different admission identity"
+        );
+    }
+    anyhow::ensure!(!recipe.staging_release_pending(), pending());
+    Ok(())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -243,6 +1275,7 @@ impl RetainedCargoDelivery {
         );
         CargoOutputContract {
             required_files: self.files.keys().cloned().collect(),
+            ..Default::default()
         }
         .verify_staged(&self.output_root)?;
         for (relative, expected) in &self.files {
@@ -344,6 +1377,10 @@ struct RecoveryPhase {
     published: BTreeMap<PathBuf, String>,
     #[serde(default)]
     pending: Option<(PathBuf, String)>,
+    /// Progress lives beside the lease. Inline maps remain the complete runtime
+    /// view, but compact storage omits them whenever this reference is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication_journal: Option<publication_journal::JournalRef>,
     complete: bool,
     /// A failed delivery is terminal evidence, not a completed publication.
     #[serde(default)]
@@ -361,7 +1398,15 @@ pub(crate) struct RecoverySession {
 #[error("invalid Cargo executable evidence: {0:#}")]
 pub(super) struct CargoOutputContractRejected(anyhow::Error);
 
-fn fingerprint(path: &Path) -> anyhow::Result<Option<String>> {
+/// A completed immutable log cannot establish a usable coverage report.
+/// Retain the evidence and finish delivery as failed; retrying this receipt
+/// cannot repair it. Transport and local journal errors remain retryable.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid Go coverage evidence: {0:#}")]
+pub(super) struct GoCoverageEvidenceRejected(anyhow::Error);
+
+/// Apply publication's existing-leaf rule without reading predecessor bytes.
+fn existing_output_metadata(path: &Path) -> anyhow::Result<Option<std::fs::Metadata>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -372,6 +1417,13 @@ fn fingerprint(path: &Path) -> anyhow::Result<Option<String>> {
         "output is not a regular file: {}",
         path.display()
     );
+    Ok(Some(metadata))
+}
+
+fn fingerprint(path: &Path) -> anyhow::Result<Option<String>> {
+    if existing_output_metadata(path)?.is_none() {
+        return Ok(None);
+    }
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut bytes = [0u8; 65536];
@@ -427,6 +1479,20 @@ fn validate_output_ancestors(root: &Path, relative: &Path) -> anyhow::Result<()>
         }
         ancestor = path.parent();
     }
+    Ok(())
+}
+
+fn validate_result_member(directory: &Path, relative: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        relative.starts_with(directory)
+            && relative != directory
+            && relative
+                .components()
+                .all(|part| { matches!(part, std::path::Component::Normal(_)) })
+            && !crate::transfer::is_internal_transfer_data(relative),
+        "mapped result output is outside its declared directory: {}",
+        relative.display()
+    );
     Ok(())
 }
 
@@ -796,6 +1862,10 @@ const OUTPUT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(600
 /// missing suffixes keep the same identity after another job creates them.
 /// Resolve a symlink before applying a following `..`, as the filesystem does.
 fn output_lock_root_identity(root: &Path) -> anyhow::Result<PathBuf> {
+    Ok(output_root_identity_and_existing_prefix(root)?.0)
+}
+
+fn output_root_identity_and_existing_prefix(root: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
     use std::path::Component;
 
     let absolute = if root.is_absolute() {
@@ -804,16 +1874,34 @@ fn output_lock_root_identity(root: &Path) -> anyhow::Result<PathBuf> {
         std::env::current_dir()?.join(root)
     };
     let mut resolved = PathBuf::new();
+    let mut existing = PathBuf::new();
+    let mut missing_suffix = false;
     for component in absolute.components() {
         match component {
             Component::Prefix(_) => anyhow::bail!(
                 "output publication requires a Unix directory path: {}",
                 root.display()
             ),
-            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::RootDir => {
+                resolved.push(component.as_os_str());
+                existing.push(component.as_os_str());
+            }
             Component::CurDir => {}
             Component::ParentDir => {
                 resolved.pop();
+                if missing_suffix && resolved.exists() {
+                    let canonical = std::fs::canonicalize(&resolved)?;
+                    anyhow::ensure!(
+                        std::fs::metadata(&canonical)?.is_dir(),
+                        "output publication root has a non-directory component: {}",
+                        resolved.display()
+                    );
+                    resolved = canonical;
+                    existing = resolved.clone();
+                    missing_suffix = false;
+                } else if !missing_suffix {
+                    existing = resolved.clone();
+                }
             }
             Component::Normal(name) => {
                 resolved.push(name);
@@ -825,6 +1913,8 @@ fn output_lock_root_identity(root: &Path) -> anyhow::Result<PathBuf> {
                             resolved.display()
                         );
                         resolved = canonical;
+                        existing = resolved.clone();
+                        missing_suffix = false;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         // A missing directory is allowed, but a dangling
@@ -832,7 +1922,9 @@ fn output_lock_root_identity(root: &Path) -> anyhow::Result<PathBuf> {
                         // it as one would assign a different lock from its
                         // eventual target when that target appears.
                         match std::fs::symlink_metadata(&resolved) {
-                            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                                missing_suffix = true;
+                            }
                             Ok(_) => {
                                 return Err(error).with_context(|| {
                                     format!(
@@ -849,7 +1941,12 @@ fn output_lock_root_identity(root: &Path) -> anyhow::Result<PathBuf> {
             }
         }
     }
-    Ok(resolved)
+    anyhow::ensure!(
+        !existing.as_os_str().is_empty(),
+        "output publication root has no existing ancestor directory: {}",
+        root.display()
+    );
+    Ok((resolved, existing))
 }
 
 /// Exclusive ownership of one local output root for the duration of a single
@@ -976,21 +2073,32 @@ impl RecoverySession {
             identity,
             completion,
             source_roots,
+            source_authority_namespace: Some(SourceAuthorityNamespace::Current),
+            source_sync: None,
             pair,
             retire_root,
             retained_root,
             retained_materialized: None,
             transfer,
+            staging_ownership: None,
+            staging_released: false,
             project_root,
+            result_destination: None,
+            fresh_job_results: None,
             kind: None,
             expected_triple: String::new(),
             pinned_triple: None,
             allow_foreign: false,
             package_archive: false,
             cargo_output_capture: None,
+            build_system_output_capture: None,
+            go_coverage_capture: None,
+            go_compilation_only: None,
+            prepared_dependencies: None,
             cargo_stdout: None,
             cargo_stderr: None,
             caller_json_policy: None,
+            caller_json_local_source_root: None,
             caller_delivery: None,
             phases: Vec::new(),
             shared_result_dirs: Vec::new(),
@@ -1002,12 +2110,127 @@ impl RecoverySession {
             prepared: false,
             execution_started: false,
             preparation_cancelled: false,
+            source_cancellation_settled: None,
             sources_released: false,
             tree_retired: false,
             pair_released: false,
             retired: false,
         };
-        writer.set_recovery(serde_json::to_value(recipe)?)
+        writer.set_recovery(recipe.storage_value()?)
+    }
+
+    /// Distinguish preparation from execution before any source grant exists.
+    /// The immutable report is also the exact granted root set: source-only
+    /// work receives no target, output, retirement, or pair authority.
+    pub(in crate::hook) fn require_source_sync(
+        writer: &DurableLeaseWriter,
+        report: SourceSyncReport,
+    ) -> anyhow::Result<Self> {
+        let mut recipe = load_recipe(writer)?;
+        anyhow::ensure!(
+            recipe.version == 2
+                && recipe.source_sync.is_none()
+                && !recipe.preparation_cancelled
+                && recipe.returned.is_none()
+                && !recipe.sources_released
+                && !recipe.tree_retired
+                && !recipe.pair_released
+                && !recipe.retired,
+            "source-only operation requires a fresh admitted preparation"
+        );
+        recipe.version = 3;
+        recipe.source_sync = Some(SourceSyncState {
+            report,
+            uploads_complete: false,
+        });
+        recipe.validate_operation()?;
+        let session = Self {
+            recipe,
+            writer: writer.clone(),
+        };
+        session.persist()?;
+        Ok(session)
+    }
+
+    /// Called only after all admitted upload futures have settled while the
+    /// original source guard is still live. A subset or changed mapping may
+    /// never become a successful source-only receipt.
+    pub(in crate::hook) fn source_sync_uploaded(
+        &mut self,
+        report: &SourceSyncReport,
+    ) -> anyhow::Result<()> {
+        self.recipe.validate_operation()?;
+        let sync = self
+            .recipe
+            .source_sync
+            .as_ref()
+            .context("no source-only admission")?;
+        anyhow::ensure!(
+            !sync.uploads_complete
+                && !self.recipe.preparation_cancelled
+                && self.recipe.returned.is_none()
+                && &sync.report == report,
+            "source-only upload completion does not match the original required closure"
+        );
+        let mut next = self.recipe.clone();
+        next.source_sync
+            .as_mut()
+            .expect("validated source-only admission")
+            .uploads_complete = true;
+        self.persist_next_recipe(next)
+    }
+
+    async fn finish_source_sync(&mut self) -> anyhow::Result<()> {
+        self.finish_source_sync_with(async |worker, roots, identity, namespace| {
+            if !super::super::ssh::remote_source_authority_was_released(
+                worker, roots, identity, namespace,
+            )
+            .await?
+            {
+                // Recovery reattaches only the identical live intent. It may
+                // not acquire a fresh grant or reopen prepared source paths.
+                let guard = super::super::ssh::recover_remote_source_authority_lock(
+                    worker,
+                    roots,
+                    None,
+                    identity,
+                    Duration::from_secs(15),
+                    namespace,
+                )
+                .await?;
+                guard.release().await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn finish_source_sync_with(
+        &mut self,
+        mut release: impl AsyncFnMut(
+            &WorkerConfig,
+            &[String],
+            &str,
+            SourceAuthorityNamespace,
+        ) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.recipe.validate_operation()?;
+        anyhow::ensure!(
+            self.recipe.source_sync_complete(),
+            "source-only preparation is not complete; cancellation must drain partial uploads"
+        );
+        if !self.recipe.sources_released {
+            release(
+                &self.recipe.worker,
+                &self.recipe.source_roots,
+                &self.recipe.identity,
+                SourceAuthorityNamespace::Current,
+            )
+            .await?;
+            self.sources_released()?;
+        }
+        self.returned(0)?;
+        self.retired()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1035,16 +2258,19 @@ impl RecoverySession {
         // executables the live retrieval fetched (bd-b7lot, seen live).
         let delivery_kind = artifact_delivery_kind(kind, Some(command));
         let lease = writer.snapshot();
-        let intent: RecoveryRecipe = serde_json::from_value(
+        let intent = decode_recipe_value(
             lease
                 .recovery
                 .clone()
                 .context("output preparation requires the persisted source intent")?,
+            writer.recovery_ownership.as_deref(),
         )?;
         anyhow::ensure!(
             intent.version == 2
                 && intent.backend == RecoveryBackend::Mirror
+                && intent.source_sync.is_none()
                 && intent.identity == identity
+                && intent.source_authority_namespace == Some(SourceAuthorityNamespace::Current)
                 && intent.wrapper_id == lease.identity.local_wrapper_id
                 && Some(intent.build_id) == lease.identity.remote_build_id
                 && intent.worker.id == worker.id
@@ -1071,14 +2297,18 @@ impl RecoverySession {
         );
         let mut phases = Vec::new();
         let native_outputs = (!WorkerPlatform::from_worker(worker).is_windows())
-            .then(|| native_output_contract(kind, command, true))
+            .then(|| native_output_contract(kind, command, NativeOutputPlatform::Posix))
             .flatten();
         let project_patterns = match &native_outputs {
             Some(contract) => contract.patterns()?,
             None => get_project_artifact_patterns(kind, Some(command), target.is_some()),
         };
-        let native_project_outputs = native_outputs.is_some();
-        if !project_patterns.is_empty() {
+        // Implicit Go executable names are resolved before execution. Retain
+        // the project destination now, even though no glob can yet authorize
+        // a file. The execution gate requires the exact discovered contract.
+        let pending_go_output = delivery_kind == Some(CompilationKind::GoBuild);
+        let native_project_outputs = native_outputs.is_some() || pending_go_output;
+        if !project_patterns.is_empty() || pending_go_output {
             phases.push(RecoveryPhase {
                 name: "project".into(),
                 local: project_root.clone(),
@@ -1092,6 +2322,7 @@ impl RecoverySession {
                 baseline: BTreeMap::new(),
                 published: BTreeMap::new(),
                 pending: None,
+                publication_journal: None,
                 complete: false,
                 missing_result: None,
             });
@@ -1112,6 +2343,7 @@ impl RecoverySession {
                     baseline: BTreeMap::new(),
                     published: BTreeMap::new(),
                     pending: None,
+                    publication_journal: None,
                     complete: false,
                     missing_result: None,
                 });
@@ -1131,6 +2363,7 @@ impl RecoverySession {
                 baseline: BTreeMap::new(),
                 published: BTreeMap::new(),
                 pending: None,
+                publication_journal: None,
                 complete: false,
                 missing_result: None,
             });
@@ -1141,7 +2374,39 @@ impl RecoverySession {
         // Observe only the admitted staged set under the publication lock,
         // before its first write. Old journals still resolve pending renames
         // against their original predecessor before any baseline is refreshed.
-        let cargo_output_capture = CargoOutputCapture::for_command(kind, command);
+        let target_baseline = phases
+            .iter()
+            .find(|phase| phase.custom_target)
+            .map(|phase| phase.patterns.as_slice())
+            .unwrap_or(&[]);
+        let restricted = cargo_retrieval_exclusions_apply(delivery_kind);
+        let excluded_directories: &[String] = if restricted {
+            &transfer.cargo_retrieval_exclude_dirs
+        } else {
+            &[]
+        };
+        // Complete default-output proof uses the Unix publication contract.
+        // Preserve Windows' existing named-capture lane until its transfer
+        // supports that proof. Explicit exclusions still require the complete
+        // contract and are refused by validation on Windows.
+        let cargo_output_capture = if WorkerPlatform::from_worker(worker).is_windows()
+            && excluded_directories.is_empty()
+        {
+            CargoOutputCapture::for_command(kind, command)
+        } else {
+            CargoOutputCapture::for_retrieval_policy(
+                kind,
+                command,
+                target_baseline,
+                excluded_directories,
+            )?
+        };
+        for phase in phases
+            .iter_mut()
+            .filter(|phase| restricted && phase.custom_target)
+        {
+            phase.patterns = cargo_retrieval_patterns(&phase.patterns, &transfer, None)?;
+        }
         anyhow::ensure!(
             cargo_output_capture.is_none()
                 || phases.iter().filter(|phase| phase.output_gate).count() == 1,
@@ -1157,12 +2422,18 @@ impl RecoverySession {
             identity,
             completion,
             source_roots,
+            source_authority_namespace: Some(SourceAuthorityNamespace::Current),
+            source_sync: None,
             pair,
             retire_root,
             retained_root,
             retained_materialized: None,
             transfer,
+            staging_ownership: None,
+            staging_released: false,
             project_root,
+            result_destination: None,
+            fresh_job_results: None,
             kind: delivery_kind,
             expected_triple: pinned_triple
                 .clone()
@@ -1171,9 +2442,21 @@ impl RecoverySession {
             allow_foreign: foreign_artifact_gate_disabled(),
             package_archive: sync_back_verified_zero_package_archives(Some(0), command),
             cargo_output_capture,
+            build_system_output_capture: (!WorkerPlatform::from_worker(worker).is_windows())
+                .then(|| BuildSystemOutputDiscovery::for_command(kind, command))
+                .flatten()
+                .map(|_| BuildSystemOutputCapture {
+                    command: command.to_owned(),
+                    resolved: false,
+                    graph_available: false,
+                }),
+            go_coverage_capture: None,
+            go_compilation_only: None,
+            prepared_dependencies: None,
             cargo_stdout: None,
             cargo_stderr: None,
             caller_json_policy: None,
+            caller_json_local_source_root: None,
             caller_delivery: None,
             phases,
             shared_result_dirs: Vec::new(),
@@ -1185,6 +2468,7 @@ impl RecoverySession {
             prepared: true,
             execution_started: false,
             preparation_cancelled: false,
+            source_cancellation_settled: None,
             sources_released: false,
             tree_retired: false,
             pair_released: false,
@@ -1194,6 +2478,7 @@ impl RecoverySession {
             recipe,
             writer: writer.clone(),
         };
+        session.recipe.validate_cargo_retrieval_policy()?;
         session.persist()?;
         Ok(session)
     }
@@ -1242,6 +2527,112 @@ impl RecoverySession {
         Ok(())
     }
 
+    pub(crate) fn require_fresh_job_results(
+        &mut self,
+        request: &rch_common::job_results::JobResultsPreparationRequest,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.recipe.fresh_job_results.is_none()
+                && !self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && !self.recipe.sources_released
+                && !self.recipe.retired,
+            "fresh result preparation requires an unconsumed source grant"
+        );
+        let mut next = self.recipe.clone();
+        next.fresh_job_results = Some(crate::hook::fresh_job_results::Preparation {
+            request: request.clone(),
+            receipt: None,
+        });
+        next.validate_fresh_job_results_contract()?;
+        self.persist_next_recipe(next)
+    }
+
+    pub(crate) fn accept_fresh_job_results(
+        &mut self,
+        receipt: &rch_common::job_results::JobResultsPreparationResponse,
+    ) -> anyhow::Result<()> {
+        let pending = self
+            .recipe
+            .fresh_job_results
+            .as_ref()
+            .context("fresh result receipt has no persisted preparation intent")?;
+        anyhow::ensure!(
+            pending.receipt.is_none()
+                && !self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && !self.recipe.sources_released
+                && !self.recipe.retired,
+            "fresh result receipt cannot replace a prior receipt or execution"
+        );
+        receipt
+            .validate_for(&pending.request)
+            .map_err(anyhow::Error::msg)?;
+        let mut next = self.recipe.clone();
+        next.fresh_job_results
+            .as_mut()
+            .expect("checked pending preparation")
+            .receipt = Some(receipt.clone());
+        next.validate_fresh_job_results_contract()?;
+        self.persist_next_recipe(next)
+    }
+
+    /// Bind the caller's previously resolved root before execution. The
+    /// ordinary staged publisher and its failure/recovery state machine stay
+    /// authoritative; rsync never writes directly into the declared root.
+    pub(crate) fn set_result_destination(
+        &mut self,
+        destination: &JobResultDestination,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.recipe.prepared
+                && self.recipe.result_destination.is_none()
+                && !self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && !self.recipe.sources_released
+                && !self.recipe.pair_released
+                && !self.recipe.tree_retired
+                && !self.recipe.retired
+                && self.recipe.exit_code.is_none()
+                && self.recipe.returned.is_none()
+                && self.recipe.phases.iter().all(|phase| {
+                    !phase.complete
+                        && phase.baseline.is_empty()
+                        && phase.published.is_empty()
+                        && phase.pending.is_none()
+                        && phase.missing_result.is_none()
+                }),
+            "result destination must be bound before execution or publication"
+        );
+        destination.verify_separate_from(&self.recipe.project_root)?;
+        destination.verify_separate_from(&default_job_lease_directory())?;
+        destination.verify_separate_from(
+            self.writer
+                .path
+                .parent()
+                .context("job lease has no parent")?,
+        )?;
+        destination.verify_separate_from(
+            self.stage(0)
+                .parent()
+                .context("retrieval stage has no owner root")?,
+        )?;
+        let mut next = self.recipe.clone();
+        next.result_destination = Some(destination.clone());
+        for phase in &mut next.phases {
+            phase.local = destination.root.clone();
+        }
+        next.validate_result_destination_contract()?;
+        self.persist_next_recipe(next)
+    }
+
+    fn verify_result_destination(&self) -> anyhow::Result<()> {
+        if let Some(destination) = &self.recipe.result_destination {
+            destination.verify()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn declare_rtk_output(
         &mut self,
         output: Option<super::shared_job::RtkOutput>,
@@ -1285,14 +2676,15 @@ impl RecoverySession {
 
     fn persist(&self) -> anyhow::Result<()> {
         self.recipe.validate_backend()?;
-        self.writer
-            .set_recovery(serde_json::to_value(&self.recipe)?)
+        self.recipe.validate_operation()?;
+        self.writer.set_recovery(self.recipe.storage_value()?)
     }
     /// A failed journal publication must not install a successful lifecycle
     /// boundary in this session. Same-session retries use these exact flags.
     fn persist_next_recipe(&mut self, next_recipe: RecoveryRecipe) -> anyhow::Result<()> {
-        self.writer
-            .set_recovery(serde_json::to_value(&next_recipe)?)?;
+        next_recipe.validate_backend()?;
+        next_recipe.validate_operation()?;
+        self.writer.set_recovery(next_recipe.storage_value()?)?;
         self.recipe = next_recipe;
         Ok(())
     }
@@ -1304,6 +2696,9 @@ impl RecoverySession {
         index: usize,
         pending: Option<(PathBuf, String)>,
     ) -> anyhow::Result<()> {
+        if self.recipe.phases[index].publication_journal.is_some() {
+            return self.append_publication_intent(index, pending);
+        }
         let previous = std::mem::replace(&mut self.recipe.phases[index].pending, pending);
         if let Err(error) = self.persist() {
             self.recipe.phases[index].pending = previous;
@@ -1318,6 +2713,9 @@ impl RecoverySession {
         relative: PathBuf,
         hash: String,
     ) -> anyhow::Result<()> {
+        if self.recipe.phases[index].publication_journal.is_some() {
+            return self.append_publication_commit(index, relative, hash);
+        }
         let phase = &mut self.recipe.phases[index];
         let previous_hash = phase.published.insert(relative.clone(), hash);
         let previous_pending = phase.pending.take();
@@ -1402,6 +2800,12 @@ impl RecoverySession {
             };
             previous.push((relative, old));
         }
+        // A journaled Pending record retains its exact predecessor. Untouched
+        // observations belong only to this locked publication epoch; recovery
+        // refreshes them after settling the one pending rename.
+        if self.recipe.phases[index].publication_journal.is_some() {
+            return Ok(());
+        }
         if let Err(error) = self.persist() {
             let phase = &mut self.recipe.phases[index];
             for (relative, hash) in previous.into_iter().rev() {
@@ -1427,7 +2831,12 @@ impl RecoverySession {
                 .any(|phase| phase.output_gate && phase.cargo_outputs.is_none())
     }
 
-    pub(crate) fn request_caller_json(&mut self, remote_project_root: &Path) -> anyhow::Result<()> {
+    pub(crate) fn request_caller_json(
+        &mut self,
+        remote_project_root: &Path,
+        local_source_root: &Path,
+    ) -> anyhow::Result<()> {
+        let canonical_local_source_root = local_source_root.canonicalize()?;
         anyhow::ensure!(
             !self.recipe.execution_started
                 && self.recipe.exit_code.is_none()
@@ -1440,11 +2849,22 @@ impl RecoverySession {
                 && !remote_project_root
                     .to_string_lossy()
                     .chars()
-                    .any(char::is_control),
+                    .any(char::is_control)
+                && local_source_root.is_absolute()
+                && !local_source_root
+                    .to_string_lossy()
+                    .chars()
+                    .any(char::is_control)
+                && self
+                    .recipe
+                    .project_root
+                    .canonicalize()?
+                    .starts_with(&canonical_local_source_root),
             "caller Cargo JSON requires a fresh admitted named-binary contract"
         );
         let mut next_recipe = self.recipe.clone();
         next_recipe.caller_json_policy = Some(remote_project_root.to_owned());
+        next_recipe.caller_json_local_source_root = Some(local_source_root.to_owned());
         self.persist_next_recipe(next_recipe)
     }
 
@@ -1501,6 +2921,21 @@ impl RecoverySession {
             .find(|phase| phase.output_gate)
             .map(|phase| phase.remote.as_str())
     }
+    pub(in crate::hook) fn cargo_output_capture(&self) -> Option<&CargoOutputCapture> {
+        self.recipe.cargo_output_capture.as_ref()
+    }
+
+    pub(super) fn cargo_output_contract(
+        &self,
+        custom_target: bool,
+    ) -> Option<&CargoOutputContract> {
+        self.recipe
+            .phases
+            .iter()
+            .find(|phase| phase.output_gate && phase.custom_target == custom_target)
+            .and_then(|phase| phase.cargo_outputs.as_ref())
+    }
+
     /// Complete Cargo evidence authorizes the selected binary executables that
     /// this exact invocation emitted. Persist the contract and transfer policy
     /// together, before either live collection or detached recovery begins.
@@ -1532,14 +2967,20 @@ impl RecoverySession {
             if let Some(project) = self.recipe.caller_json_policy.as_deref() {
                 let receipt = self.recipe.cargo_stdout.as_ref().context("caller Cargo output requires complete retained producer evidence before publication")?;
                 anyhow::ensure!(receipt.exit_code == 0 && receipt.blake3 == blake3::hash(stdout).to_hex().to_string(), "caller Cargo output contradicts its retained producer receipt");
-                let source_root = self.recipe.project_root.canonicalize()?;
-                contract.required_files.extend(capture.validate_caller_metadata(
+                let source_root = self.recipe.caller_local_source_root().canonicalize()?;
+                for relative in capture.validate_caller_metadata(
                     stdout,
                     &[Path::new(configured_root), canonical_remote_root],
                     &[project, receipt.remote_project_root.as_deref()
                         .context("caller Cargo output has no retained verified source root")?],
                     &source_root,
-                )?);
+                )? {
+                    if relative.extension().is_some_and(|extension| extension == "dSYM") {
+                        contract.required_directories.insert(relative);
+                    } else {
+                        contract.required_files.insert(relative);
+                    }
+                }
             }
             let index = self
                 .recipe
@@ -1548,9 +2989,21 @@ impl RecoverySession {
                 .position(|phase| phase.output_gate)
                 .context("captured Cargo execution has no artifact output root")?;
             let phase = &self.recipe.phases[index];
+            if phase.custom_target {
+                let required = contract
+                    .required_files
+                    .union(&contract.required_directories)
+                    .cloned()
+                    .collect();
+                cargo_retrieval_patterns(
+                    &phase.patterns,
+                    &self.recipe.transfer,
+                    Some(&required),
+                )?;
+            }
             if let Some(existing) = &phase.cargo_outputs {
                 anyhow::ensure!(
-                    existing.required_files == contract.required_files,
+                    existing == &contract,
                     "Cargo output evidence contradicts the persisted required output set"
                 );
                 return Ok(None);
@@ -1560,7 +3013,14 @@ impl RecoverySession {
                 "Cargo output evidence must precede every artifact publication"
             );
             let mut exact_patterns = Vec::new();
-            for relative in &contract.required_files {
+            let baseline_filters = capture.retrieval_baseline()
+                .map(crate::transfer::ArtifactFilters::from_patterns).transpose()?;
+            for (relative, directory) in contract
+                .required_files
+                .iter()
+                .map(|path| (path, false))
+                .chain(contract.required_directories.iter().map(|path| (path, true)))
+            {
                 // A project-root collection must never promote a source file
                 // through the priority include below. With a custom Cargo
                 // target, the phase root already is the designated output
@@ -1572,6 +3032,13 @@ impl RecoverySession {
                     relative.display()
                 );
                 let name = relative.to_str().context("non-UTF-8 Cargo output path")?;
+                if !directory && baseline_filters.as_ref().is_some_and(|filters| filters.selects(name)) {
+                    // Full builds can contain thousands of library outputs.
+                    // Their existing include already selects them; retain
+                    // required-file validation without expanding rsync argv
+                    // or overriding a local .rchignore directory rule.
+                    continue;
+                }
                 let mut literal = String::with_capacity(name.len());
                 for character in name.chars() {
                     if matches!(character, '\\' | '*' | '?' | '[' | ']') {
@@ -1580,6 +3047,11 @@ impl RecoverySession {
                     literal.push(character);
                 }
                 exact_patterns.push(format!("+ {literal}"));
+                if directory {
+                    // A bundle's root alone is not its deliverable. Preserve
+                    // every descendant, then validate the complete staged tree.
+                    exact_patterns.push(format!("+ {literal}/**"));
+                }
             }
             exact_patterns.extend(phase.patterns.iter().cloned());
             Ok(Some((index, contract, exact_patterns)))
@@ -1592,8 +3064,7 @@ impl RecoverySession {
         let phase = &mut next_recipe.phases[index];
         phase.patterns = patterns;
         phase.cargo_outputs = Some(contract);
-        self.writer
-            .set_recovery(serde_json::to_value(&next_recipe)?)?;
+        self.writer.set_recovery(next_recipe.storage_value()?)?;
         self.recipe = next_recipe;
         Ok(())
     }
@@ -1654,8 +3125,7 @@ impl RecoverySession {
             remote_project_root: remote_project_root.map(Path::to_path_buf),
             exit_code,
         });
-        self.writer
-            .set_recovery(serde_json::to_value(&next_recipe)?)?;
+        self.writer.set_recovery(next_recipe.storage_value()?)?;
         self.recipe = next_recipe;
         Ok(())
     }
@@ -1703,15 +3173,15 @@ impl RecoverySession {
         receipt.read()?;
         let mut next_recipe = self.recipe.clone();
         next_recipe.cargo_stderr = Some(receipt);
-        self.writer
-            .set_recovery(serde_json::to_value(&next_recipe)?)?;
+        self.writer.set_recovery(next_recipe.storage_value()?)?;
         self.recipe = next_recipe;
         Ok(())
     }
 
     /// A success record may reach compiler stdout only after actual delivery.
-    /// Check the exact publication fingerprints again under the same physical
-    /// output-root lock, so an ambient old executable cannot satisfy the API.
+    /// Copy the original staged bytes against their publication fingerprints.
+    /// A later build may already own the shared target; it cannot substitute
+    /// its outputs for this invocation's first caller delivery.
     pub(crate) async fn caller_cargo_json(&mut self) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(
             self.recipe.returned == Some(0) && self.recipe.exit_code == Some(0),
@@ -1735,11 +3205,12 @@ impl RecoverySession {
             .as_deref()
             .context("caller Cargo JSON has no persisted source policy")?;
         let stdout = receipt.read()?;
-        let phase = self
+        let (index, phase) = self
             .recipe
             .phases
             .iter()
-            .find(|phase| phase.output_gate)
+            .enumerate()
+            .find(|(_, phase)| phase.output_gate)
             .context("caller Cargo JSON has no output phase")?;
         anyhow::ensure!(
             phase.complete && phase.pending.is_none(),
@@ -1747,21 +3218,36 @@ impl RecoverySession {
         );
         let _publication = lock_output_root(&phase.local).await?;
         let local_root = phase.local.canonicalize()?;
+        let stage = self.stage(index);
+        let delivery_source = match std::fs::symlink_metadata(&stage) {
+            Ok(_) => stage,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Older ordinary jobs removed staging at phase completion.
+                // Only actual absence permits their shared-output fallback;
+                // dangling ancestors or a present invalid stage fail closed.
+                let (resolved, existing) = output_root_identity_and_existing_prefix(&stage)?;
+                anyhow::ensure!(
+                    resolved != existing,
+                    "caller Cargo staging appeared while selecting delivery inputs"
+                );
+                local_root.clone()
+            }
+            Err(error) => return Err(error).context("inspect caller Cargo staging"),
+        };
         phase
             .cargo_outputs
             .as_ref()
             .context("caller Cargo JSON has no output contract")?
-            .verify_staged(&local_root)?;
-        let source_root = self.recipe.project_root.canonicalize()?;
+            .verify_staged(&delivery_source)?;
+        let source_root = self.recipe.caller_local_source_root().canonicalize()?;
         let capture = self
             .recipe
             .cargo_output_capture
             .as_ref()
             .context("caller Cargo JSON has no capture policy")?;
-        // Other builds can legitimately publish into the shared target root
-        // after this lock is released. Give this invocation independent copies
-        // before advertising paths, so later atomic replacements cannot change
-        // the bytes an installer is about to consume.
+        // Other builds can legitimately replace shared outputs before or after
+        // this lock is acquired. Give this invocation independent copies of
+        // its staged inputs before advertising paths to an installer.
         let caller_parent = if phase.custom_target {
             local_root.clone()
         } else {
@@ -1814,15 +3300,16 @@ impl RecoverySession {
         )?;
         CargoOutputContract {
             required_files: projected.files.clone(),
+            ..Default::default()
         }
-        .verify_staged(&local_root)?;
+        .verify_staged(&delivery_source)?;
         for relative in &projected.files {
             let expected = phase
                 .published
                 .get(relative)
                 .context("caller Cargo filename lacks a publication fingerprint")?;
             copy_published_output(
-                &local_root.join(relative),
+                &delivery_source.join(relative),
                 &caller_root.join(relative),
                 expected,
             )?;
@@ -1831,6 +3318,7 @@ impl RecoverySession {
         File::open(&caller_parent)?.sync_all()?;
         CargoOutputContract {
             required_files: projected.files.clone(),
+            ..Default::default()
         }
         .verify_staged(&caller_root)?;
         let limit = super::super::cargo_output_contract::MAX_CARGO_OUTPUT_RECEIPT_BYTES
@@ -1864,8 +3352,7 @@ impl RecoverySession {
         delivery.read(receipt)?;
         let mut next_recipe = self.recipe.clone();
         next_recipe.caller_delivery = Some(delivery);
-        self.writer
-            .set_recovery(serde_json::to_value(&next_recipe)?)?;
+        self.writer.set_recovery(next_recipe.storage_value()?)?;
         self.recipe = next_recipe;
         Ok(projected.stdout)
     }
@@ -1907,13 +3394,440 @@ impl RecoverySession {
             .iter()
             .any(|phase| phase.native_outputs.is_some())
     }
+
+    pub(crate) fn has_project_output_contract(&self) -> bool {
+        self.has_native_output_contract()
+            || self
+                .recipe
+                .build_system_output_capture
+                .as_ref()
+                .is_some_and(|capture| capture.resolved && capture.graph_available)
+    }
+
+    /// Resolve after successful execution: Ninja may have regenerated its
+    /// manifest during the build. Detached recovery repeats only this read-only
+    /// query, never a build, and checkpoints the selection before publication.
+    pub(crate) async fn collect_build_system_outputs(
+        &mut self,
+        pipeline: &TransferPipeline,
+        worker: &WorkerConfig,
+    ) -> anyhow::Result<()> {
+        let Some(capture) = self.recipe.build_system_output_capture.as_ref() else {
+            return Ok(());
+        };
+        if capture.resolved || self.recipe.exit_code != Some(0) {
+            return Ok(());
+        }
+        let discovery = BuildSystemOutputDiscovery::for_command(self.recipe.kind, &capture.command)
+            .context("persisted build output discovery is invalid")?;
+        let remote = self
+            .recipe
+            .phases
+            .iter()
+            .find(|phase| phase.name == "project")
+            .context("build output discovery has no project phase")?
+            .remote
+            .clone();
+        let query_pipeline = pipeline.clone().with_remote_path_override(remote);
+        let listing = query_pipeline
+            .discover_build_system_outputs(worker, discovery.query())
+            .await?;
+        if let Some(listing) = listing.as_deref() {
+            // Validate the authoritative inventory before attempting optional
+            // scope evidence. Its own errors must still retain unresolved
+            // publication authority.
+            discovery.resolve(listing)?;
+            let scoped: anyhow::Result<Option<Vec<String>>> = async {
+                let Some(query) = discovery.selection_query() else {
+                    return Ok(None);
+                };
+                let Some(graph) = query_pipeline
+                    .discover_build_system_outputs(worker, query)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let Some(query) = discovery.scope_query(listing, &graph)? else {
+                    return Ok(None);
+                };
+                let Some(scope) = query_pipeline
+                    .discover_build_system_outputs(worker, &query)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                discovery
+                    .resolve_with_scope(listing, &graph, &scope)
+                    .map(Some)
+            }
+            .await;
+            match scoped {
+                Ok(Some(patterns)) => return self.install_build_system_outputs(Some(patterns)),
+                Ok(None) => {}
+                Err(error) => {
+                    debug!(%error, "Retaining established build outputs after optional Ninja scope probe");
+                }
+            }
+        }
+        self.complete_build_system_output_query(&discovery, Ok(listing))
+    }
+
+    fn complete_build_system_output_query(
+        &mut self,
+        discovery: &BuildSystemOutputDiscovery,
+        listing: anyhow::Result<Option<Vec<u8>>>,
+    ) -> anyhow::Result<()> {
+        let listing = listing?;
+        let patterns = listing
+            .as_deref()
+            .map(|listing| discovery.resolve(listing))
+            .transpose()?;
+        self.install_build_system_outputs(patterns)
+    }
+
+    fn install_build_system_outputs(
+        &mut self,
+        patterns: Option<Vec<String>>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.recipe.execution_started
+                && self.recipe.exit_code == Some(0)
+                && !self.recipe.sources_released
+                && !self.recipe.retired,
+            "build output graph requires a completed owned execution"
+        );
+        let mut next = self.recipe.clone();
+        let capture = next
+            .build_system_output_capture
+            .as_mut()
+            .context("build output graph was not requested before execution")?;
+        anyhow::ensure!(!capture.resolved, "build output graph is already bound");
+        anyhow::ensure!(
+            next.phases
+                .iter()
+                .filter(|phase| phase.result_dir.is_none())
+                .all(|phase| !phase.complete
+                    && phase.pending.is_none()
+                    && phase.published.is_empty()),
+            "build output graph cannot change after publication begins"
+        );
+        capture.resolved = true;
+        capture.graph_available = patterns.is_some();
+        if let Some(patterns) = patterns {
+            let phase = next
+                .phases
+                .iter_mut()
+                .find(|phase| phase.name == "project")
+                .context("build output graph has no project phase")?;
+            anyhow::ensure!(
+                phase.native_outputs.is_none()
+                    && phase.cargo_outputs.is_none()
+                    && !phase.custom_target,
+                "build output graph cannot replace another output contract"
+            );
+            // Ninja omits some compiler side effects and configure-time
+            // headers. Preserve the prior policy while adding only the
+            // graph's named files and excluding worker regeneration files.
+            phase.patterns = merge_patterns(&phase.patterns, &patterns);
+            phase.complete = phase.patterns.is_empty();
+            // The graph's paths are relative to the invocation/project root,
+            // including explicit target/ names. Cargo's ambient target setting
+            // must not move these files into another local directory.
+            // Staging paths use phase ordinals. Reports may already have
+            // staged bytes or a pending publication from an earlier failed
+            // graph query, so retire the unrelated target phase in place.
+            for phase in next.phases.iter_mut().filter(|phase| phase.custom_target) {
+                phase.patterns.clear();
+                phase.complete = true;
+            }
+        }
+        self.persist_next_recipe(next)
+    }
+
+    /// Bind the one executable selected by Go's package/output preflight.
+    /// An explicit -o is already in the recipe and must agree exactly; an
+    /// implicit name may fill only its still-empty project publication phase.
+    /// Recovery retains this file contract without querying or rerunning Go.
+    pub(crate) fn require_go_outputs(
+        &mut self,
+        contract: NativeOutputContract,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.recipe.kind == Some(CompilationKind::GoBuild)
+                && self.recipe.prepared
+                && !self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && self.recipe.exit_code.is_none()
+                && !self.recipe.sources_released
+                && !self.recipe.retired
+                && self.recipe.go_compilation_only.is_none()
+                && !self.recipe.phases.iter().any(|phase| phase.custom_target)
+                && contract.required_files.len() == 1,
+            "Go output binding requires an unconsumed project-output session"
+        );
+        let patterns = contract.patterns()?;
+        let mut next = self.recipe.clone();
+        let phase = next
+            .phases
+            .iter_mut()
+            .find(|phase| phase.name == "project")
+            .context("Go output binding has no project publication phase")?;
+        anyhow::ensure!(
+            phase.cargo_outputs.is_none()
+                && !phase.complete
+                && phase.pending.is_none()
+                && phase.published.is_empty()
+                && phase.baseline.is_empty(),
+            "Go output binding cannot replace consumed publication state"
+        );
+        if let Some(existing) = &phase.native_outputs {
+            anyhow::ensure!(
+                existing == &contract && phase.patterns == patterns,
+                "Go discovery differs from its already bound executable output"
+            );
+            return self.recipe.go_output_phase().map(|_| ());
+        }
+        anyhow::ensure!(
+            phase.patterns.is_empty(),
+            "Go output binding cannot replace an existing artifact selection"
+        );
+        phase.patterns = patterns;
+        phase.native_outputs = Some(contract);
+        next.go_output_phase()?;
+        self.persist_next_recipe(next)
+    }
+
+    /// Bind a compiler-observed build which creates no project file. The
+    /// initial empty phase is only a placeholder: consume it before execution
+    /// and persist the observation, so recovery never guesses or reruns Go.
+    pub(crate) fn require_go_compilation_only(
+        &mut self,
+        compilation: GoCompilationOnly,
+    ) -> anyhow::Result<()> {
+        compilation.validate()?;
+        anyhow::ensure!(
+            self.recipe.kind == Some(CompilationKind::GoBuild)
+                && self.recipe.prepared
+                && !self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && self.recipe.exit_code.is_none()
+                && !self.recipe.sources_released
+                && !self.recipe.retired,
+            "Go compilation-only binding requires an unconsumed prepared session"
+        );
+        if let Some(existing) = &self.recipe.go_compilation_only {
+            anyhow::ensure!(
+                existing == &compilation,
+                "Go compilation-only selection changed after admission"
+            );
+            return self.recipe.validate_go_compilation_only();
+        }
+        let [phase] = self.recipe.phases.as_slice() else {
+            anyhow::bail!("Go compilation-only binding requires one empty project phase");
+        };
+        anyhow::ensure!(
+            phase.name == "project"
+                && phase.local == self.recipe.project_root
+                && phase.result_dir.is_none()
+                && !phase.custom_target
+                && !phase.complete
+                && phase.patterns.is_empty()
+                && phase.native_outputs.is_none()
+                && phase.cargo_outputs.is_none()
+                && phase.pending.is_none()
+                && phase.published.is_empty()
+                && phase.baseline.is_empty()
+                && phase.publication_journal.is_none()
+                && phase.missing_result.is_none(),
+            "Go compilation-only binding cannot replace an existing output selection"
+        );
+        let mut next = self.recipe.clone();
+        next.phases.clear();
+        next.go_compilation_only = Some(compilation);
+        next.validate_go_compilation_only()?;
+        self.persist_next_recipe(next)
+    }
+
+    pub(crate) fn require_go_coverage(&mut self, capture: GoCoverageCapture) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.recipe.prepared
+                && !self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && self.recipe.exit_code.is_none()
+                && !self.recipe.sources_released
+                && !self.recipe.retired
+                && capture.present().is_none()
+                && capture.rejection().is_none()
+                && self
+                    .recipe
+                    .go_coverage_capture
+                    .as_ref()
+                    .is_none_or(|previous| previous == &capture),
+            "Go coverage binding requires an unconsumed output session"
+        );
+        let mut next = self.recipe.clone();
+        next.go_coverage_capture = Some(capture);
+        next.validate_go_coverage_contract()?;
+        self.persist_next_recipe(next)
+    }
+
+    fn accept_go_coverage(&mut self, stderr: &[u8]) -> anyhow::Result<bool> {
+        if let Some(reason) = self
+            .recipe
+            .go_coverage_capture
+            .as_ref()
+            .and_then(GoCoverageCapture::rejection)
+        {
+            return Err(GoCoverageEvidenceRejected(anyhow::anyhow!(reason.to_owned())).into());
+        }
+        let exit = self
+            .recipe
+            .exit_code
+            .context("Go coverage has no confirmed completion")?;
+        let mut next = self.recipe.clone();
+        let capture = next
+            .go_coverage_capture
+            .as_mut()
+            .context("Go coverage was not admitted")?;
+        if let Err(error) = capture.accept(stderr, exit) {
+            return self.reject_go_coverage(error);
+        }
+        let present = capture
+            .present()
+            .context("Go coverage outcome remains unknown")?;
+        next.validate_go_coverage_contract()?;
+        self.persist_next_recipe(next)?;
+        Ok(present)
+    }
+
+    fn reject_go_coverage(&mut self, error: anyhow::Error) -> anyhow::Result<bool> {
+        let exit = self
+            .recipe
+            .exit_code
+            .context("Go coverage has no confirmed completion")?;
+        let mut next = self.recipe.clone();
+        next.go_coverage_capture
+            .as_mut()
+            .context("Go coverage was not admitted")?
+            .reject(exit, &format!("{error:#}"))?;
+        next.validate_go_coverage_contract()?;
+        self.persist_next_recipe(next)?;
+        Err(GoCoverageEvidenceRejected(error).into())
+    }
+
+    pub(crate) async fn collect_go_coverage(
+        &mut self,
+        pipeline: &TransferPipeline,
+        worker: &WorkerConfig,
+    ) -> anyhow::Result<bool> {
+        let Some(capture) = &self.recipe.go_coverage_capture else {
+            return Ok(false);
+        };
+        if let Some(reason) = capture.rejection() {
+            self.recipe.validate_go_coverage_contract()?;
+            return Err(GoCoverageEvidenceRejected(anyhow::anyhow!(reason.to_owned())).into());
+        }
+        if let Some(present) = capture.present() {
+            self.recipe.validate_go_coverage_contract()?;
+            return Ok(present);
+        }
+        let exit = self
+            .recipe
+            .exit_code
+            .context("Go coverage has no confirmed completion")?;
+        let remote = self
+            .recipe
+            .phases
+            .iter()
+            .find(|phase| phase.name == "project")
+            .context("Go coverage has no executed source root")?
+            .remote
+            .clone();
+        let stderr = match pipeline
+            .clone()
+            .with_remote_path_override(remote)
+            .read_cargo_stderr_evidence(worker, exit)
+            .await
+        {
+            Ok(stderr) => stderr,
+            Err(error) if error.is::<crate::transfer::CargoArtifactEvidenceRejected>() => {
+                return self.reject_go_coverage(error);
+            }
+            Err(error) => return Err(error),
+        };
+        self.accept_go_coverage(&stderr)
+    }
+
+    /// Install compiler-resolved Rust/C/C++ outputs before execution. Replacing
+    /// broad fallback globs makes every native output and sidecar mandatory,
+    /// even if Cargo target settings are present in the caller's environment.
+    pub(crate) fn require_native_outputs(
+        &mut self,
+        contract: NativeOutputContract,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(
+                self.recipe.kind,
+                Some(
+                    CompilationKind::Rustc
+                        | CompilationKind::Gcc
+                        | CompilationKind::Gpp
+                        | CompilationKind::Clang
+                        | CompilationKind::Clangpp
+                )
+            ) && self.recipe.prepared
+                && !self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && self.recipe.exit_code.is_none()
+                && !self.recipe.sources_released
+                && !self.recipe.retired
+                && self.recipe.phases.iter().all(|phase| !phase.complete
+                    && phase.pending.is_none()
+                    && phase.published.is_empty()),
+            "native output discovery requires an unconsumed project-output session"
+        );
+        let patterns = contract.patterns()?;
+        let mut next = self.recipe.clone();
+        let phase = next
+            .phases
+            .iter_mut()
+            .find(|phase| phase.name == "project")
+            .context("native output discovery has no project publication phase")?;
+        anyhow::ensure!(
+            phase.native_outputs.is_none()
+                && phase.cargo_outputs.is_none()
+                && !phase.complete
+                && phase.pending.is_none()
+                && phase.published.is_empty(),
+            "native output discovery cannot replace a previously bound output contract"
+        );
+        phase.patterns = patterns;
+        phase.native_outputs = Some(contract);
+        // Keep the legacy target fallback until the selected compiler has
+        // actually established its native naming convention. A non-Linux
+        // target may decline discovery without losing a prepared phase; a
+        // resolved native contract instead owns only project-relative files.
+        next.phases.retain(|phase| !phase.custom_target);
+        self.persist_next_recipe(next)
+    }
+
     fn verify_native_outputs(&self, index: usize) -> anyhow::Result<()> {
+        if self.recipe.phases[index].name == "project"
+            && let Some(capture) = &self.recipe.go_coverage_capture
+        {
+            capture.validate(self.recipe.exit_code)?;
+            anyhow::ensure!(
+                capture.present() == Some(true),
+                "Go coverage publication requires this attempt's confirmed fresh report"
+            );
+        }
         if let Some(contract) = &self.recipe.phases[index].native_outputs {
             contract.verify_staged(&self.stage(index))?;
         }
         Ok(())
     }
     fn verify_cargo_outputs(&self, index: usize) -> anyhow::Result<()> {
+        self.recipe.validate_cargo_retrieval_policy()?;
         let phase = &self.recipe.phases[index];
         if self.recipe.cargo_output_capture.is_none() || !phase.output_gate {
             return Ok(());
@@ -1943,14 +3857,268 @@ impl RecoverySession {
         next_recipe.exit_code = Some(exit);
         self.persist_next_recipe(next_recipe)
     }
-    pub(crate) fn starting_execution(&mut self) -> anyhow::Result<()> {
+    /// Short-lived pre-execution suitability check of every local publication
+    /// root and already-declared destination parent. Reuses the output-root
+    /// lock, final publication ancestry checks, and exclusive `0600`
+    /// ownership/UID probe before crossing `starting_execution`. This does not
+    /// inventory broad artifact globs or reserve outputs across the build.
+    /// Final publication revalidation remains unchanged.
+    pub(crate) async fn verify_publication_suitability(&mut self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        let expected_uid = rustix::process::geteuid().as_raw();
+        #[cfg(not(unix))]
+        let expected_uid = 0;
+        self.verify_publication_suitability_with(expected_uid, |_| Ok(()))
+            .await
+    }
+
+    pub(super) async fn verify_publication_suitability_with<F>(
+        &mut self,
+        expected_uid: u32,
+        observe: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(&Path) -> anyhow::Result<()> + Send + 'static,
+    {
+        self.verify_result_destination()?;
         anyhow::ensure!(
             self.recipe.prepared
                 && !self.recipe.execution_started
                 && !self.recipe.preparation_cancelled
-                && !self.recipe.sources_released,
+                && !self.recipe.sources_released
+                && !self.recipe.pair_released
+                && !self.recipe.tree_retired
+                && !self.recipe.retired
+                && self.recipe.exit_code.is_none()
+                && self.recipe.returned.is_none()
+                && self.recipe.phases.iter().all(|phase| {
+                    !phase.complete
+                        && phase.published.is_empty()
+                        && phase.pending.is_none()
+                        && phase.missing_result.is_none()
+                }),
+            "pre-execution publication suitability requires an unconsumed prepared session"
+        );
+        let mut roots = Vec::new();
+        for phase in &self.recipe.phases {
+            if !roots.contains(&phase.local) {
+                roots.push(phase.local.clone());
+            }
+        }
+        let observe = std::sync::Arc::new(std::sync::Mutex::new(observe));
+        for root in roots {
+            let publication = lock_output_root(&root).await?;
+            let observe = std::sync::Arc::clone(&observe);
+            publication_runtime::run(self, publication, move |session| {
+                publication_runtime::checkpoint()?;
+                session.verify_result_destination()?;
+                let directories = session.declared_publication_directories(&root)?;
+                let mut identities = Vec::with_capacity(directories.len());
+                let mut existing_directories = BTreeSet::new();
+                for directory in directories {
+                    publication_runtime::checkpoint()?;
+                    let (identity, existing) =
+                        output_root_identity_and_existing_prefix(&directory)?;
+                    existing_directories.insert(existing.clone());
+                    identities.push((directory, identity, existing));
+                }
+                // Several declared outputs can share the same parent, or the
+                // same existing prefix when their suffixes do not exist yet.
+                // Probe that directory once, without creating any suffix.
+                #[cfg(unix)]
+                let mut probed_directories = Vec::with_capacity(existing_directories.len());
+                for existing in existing_directories {
+                    publication_runtime::checkpoint()?;
+                    #[cfg(unix)]
+                    {
+                        let directory = File::from(rustix::fs::open(
+                            &existing,
+                            rustix::fs::OFlags::RDONLY
+                                | rustix::fs::OFlags::DIRECTORY
+                                | rustix::fs::OFlags::NOFOLLOW
+                                | rustix::fs::OFlags::CLOEXEC
+                                | rustix::fs::OFlags::NONBLOCK,
+                            rustix::fs::Mode::empty(),
+                        )?);
+                        let metadata = directory.metadata()?;
+                        anyhow::ensure!(
+                            metadata.is_dir(),
+                            "output publication prefix is not a directory: {}",
+                            existing.display()
+                        );
+                        publication_copy::probe_output_directory(
+                            &existing,
+                            &session.recipe.identity,
+                            expected_uid,
+                            |temporary| {
+                                observe.lock().map_err(|_| {
+                                    anyhow::anyhow!("publication suitability observer poisoned")
+                                })?(temporary)
+                            },
+                        )?;
+                        // Keep the inode pinned until every sibling probe has
+                        // finished; a later probe may replace an earlier path.
+                        probed_directories.push((existing, directory, metadata));
+                    }
+                    #[cfg(not(unix))]
+                    let _ = (&existing, expected_uid, &observe);
+                }
+                // A successful probe is only a momentary suitability check.
+                // Recheck the caller's exact paths before admitting execution;
+                // final publication will acquire the same root lock again.
+                session.declared_publication_directories(&root)?;
+                #[cfg(unix)]
+                for (path, directory, original) in probed_directories {
+                    use std::os::unix::fs::MetadataExt;
+
+                    publication_runtime::checkpoint()?;
+                    let held = directory.metadata()?;
+                    let named = std::fs::symlink_metadata(&path)?;
+                    anyhow::ensure!(
+                        held.is_dir()
+                            && named.is_dir()
+                            && held.dev() == original.dev()
+                            && held.ino() == original.ino()
+                            && named.dev() == original.dev()
+                            && named.ino() == original.ino(),
+                        "output publication directory changed during suitability probe: {}",
+                        path.display()
+                    );
+                }
+                for (directory, identity, existing) in identities {
+                    publication_runtime::checkpoint()?;
+                    let (after_identity, after_existing) =
+                        output_root_identity_and_existing_prefix(&directory)?;
+                    anyhow::ensure!(
+                        after_identity == identity && after_existing == existing,
+                        "output publication root changed during suitability probe: {}",
+                        directory.display()
+                    );
+                }
+                session.verify_result_destination()?;
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn declared_publication_directories(&self, root: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
+        let mut directories = BTreeSet::from([root.to_owned()]);
+        for phase in self
+            .recipe
+            .phases
+            .iter()
+            .filter(|phase| phase.local == root)
+        {
+            if let Some(contract) = &phase.native_outputs {
+                for relative in &contract.required_files {
+                    publication_runtime::checkpoint()?;
+                    validate_output_ancestors(root, relative)?;
+                    let _ = existing_output_metadata(&root.join(relative))?;
+                    let parent = relative
+                        .parent()
+                        .context("native output has no publication parent")?;
+                    directories.insert(root.join(parent));
+                }
+            }
+            if let Some(directory) = &phase.result_dir {
+                publication_runtime::checkpoint()?;
+                // Validate the declared directory itself as well as its
+                // parents. This sentinel is only an ancestry-check input;
+                // no artifact or directory with this name is created.
+                validate_output_ancestors(root, &directory.join(".rch-publication-suitability"))?;
+                directories.insert(root.join(directory));
+            }
+        }
+        Ok(directories)
+    }
+
+    pub(crate) fn require_prepared_dependencies(
+        &mut self,
+        request: &rch_common::prepared_dependencies::PreparedDependencyRequest,
+    ) -> anyhow::Result<()> {
+        request.validate()?;
+        anyhow::ensure!(
+            self.recipe.prepared
+                && !self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && !self.recipe.sources_released
+                && self.recipe.prepared_dependencies.is_none()
+                && request.attempt_id == self.recipe.identity
+                && request.source_owner == self.recipe.identity
+                && request.build_id == self.recipe.build_id.to_string()
+                && self.recipe.source_roots.contains(&request.source_root),
+            "dependency preparation requires the current unconsumed source grant"
+        );
+        let mut next_recipe = self.recipe.clone();
+        next_recipe.prepared_dependencies = Some(PreparedDependencyRequirement {
+            request_digest: request.digest()?,
+            source_content_root: request.source_content_root.clone(),
+            command_sha256: request.command_sha256.clone(),
+            source_root: request.source_root.clone(),
+            project_relative: request.project_relative.clone(),
+            preparation_relative: request.preparation_relative.clone(),
+            attestation_digest: None,
+        });
+        self.persist_next_recipe(next_recipe)
+    }
+
+    pub(crate) fn accept_prepared_dependencies(
+        &mut self,
+        request: &rch_common::prepared_dependencies::PreparedDependencyRequest,
+        attestation: &rch_common::prepared_dependencies::PreparedDependencyAttestation,
+    ) -> anyhow::Result<()> {
+        attestation.validate_for(request)?;
+        let required = self
+            .recipe
+            .prepared_dependencies
+            .as_ref()
+            .context("dependency attestation has no persisted requirement")?;
+        anyhow::ensure!(
+            !self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && !self.recipe.sources_released
+                && required.attestation_digest.is_none()
+                && required.request_digest == request.digest()?,
+            "dependency attestation does not match the pending preparation"
+        );
+        let mut next_recipe = self.recipe.clone();
+        next_recipe
+            .prepared_dependencies
+            .as_mut()
+            .context("dependency requirement disappeared")?
+            .attestation_digest = Some(attestation.digest()?);
+        self.persist_next_recipe(next_recipe)
+    }
+
+    pub(crate) fn starting_execution(&mut self) -> anyhow::Result<()> {
+        self.verify_result_destination()?;
+        self.recipe.validate_fresh_job_results_contract()?;
+        anyhow::ensure!(
+            self.recipe.prepared
+                && !self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && !self.recipe.sources_released
+                && self
+                    .recipe
+                    .fresh_job_results
+                    .as_ref()
+                    .is_none_or(|preparation| preparation.receipt.is_some())
+                && self
+                    .recipe
+                    .prepared_dependencies
+                    .as_ref()
+                    .is_none_or(|required| { required.attestation_digest.is_some() }),
             "execution requires an unconsumed prepared source grant"
         );
+        self.recipe.validate_go_compilation_only()?;
+        if self.recipe.kind == Some(CompilationKind::GoBuild)
+            && self.recipe.go_compilation_only.is_none()
+        {
+            self.recipe.go_output_phase()?;
+        }
+        self.recipe.validate_go_coverage_contract()?;
         let mut next_recipe = self.recipe.clone();
         next_recipe.execution_started = true;
         self.persist_next_recipe(next_recipe)
@@ -1974,12 +4142,129 @@ impl RecoverySession {
     }
     fn stage(&self, index: usize) -> PathBuf {
         self.recipe
-            .transfer
-            .retrieval_staging_dir
-            .clone()
+            .staging_ownership
+            .as_ref()
+            .map(|ownership| ownership.base.clone())
+            .or_else(|| self.recipe.transfer.retrieval_staging_dir.clone())
             .unwrap_or_else(|| default_job_lease_directory().join("retrieval"))
             .join(&self.recipe.identity)
             .join(index.to_string())
+    }
+
+    /// Ownership evidence demands a base nobody else can write. `DirBuilder`
+    /// applies its private mode only to a directory it creates, so the default
+    /// base keeps whatever mode an older client's umask gave it, and staging
+    /// runs after the remote build: refusing it there fails a finished job.
+    /// That directory belongs to rch, so clear those bits here. An operator
+    /// may point `retrieval_staging_dir` at a shared directory, whose mode is
+    /// not ours to change: refuse it before creating anything beneath it.
+    #[cfg(unix)]
+    fn ensure_private_staging_base(&self, base: &File, path: &Path) -> anyhow::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = base.metadata()?;
+        if metadata.mode() & 0o022 == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.recipe.transfer.retrieval_staging_dir.is_none()
+                && metadata.uid() == rustix::process::geteuid().as_raw(),
+            "retrieval staging base must be owned by this user and not writable by group or others: {}",
+            path.display()
+        );
+        base.set_permissions(std::fs::Permissions::from_mode(metadata.mode() & 0o7755))?;
+        Ok(())
+    }
+
+    /// Acquire reclamation evidence only for a directory that this call just
+    /// created. An existing legacy tree remains usable, but is never promoted
+    /// into deletion authority from its current path, contents or permissions.
+    fn prepare_staging(&mut self, index: usize) -> anyhow::Result<()> {
+        let stage = self.stage(index);
+        if let Some(destination) = &self.recipe.result_destination {
+            destination.verify_separate_from(&stage)?;
+        }
+        anyhow::ensure!(
+            stage.is_absolute() && !self.recipe.staging_released && !self.recipe.retired,
+            "retrieval staging requires an absolute, unreleased live stage"
+        );
+        let mut identity = Path::new(&self.recipe.identity).components();
+        anyhow::ensure!(
+            matches!(identity.next(), Some(std::path::Component::Normal(_)))
+                && identity.next().is_none(),
+            "retrieval staging requires one exact identity directory"
+        );
+        #[cfg(unix)]
+        {
+            use rustix::fs::Mode;
+            use std::os::unix::fs::DirBuilderExt;
+            let held = if let Some(evidence) = &self.recipe.staging_ownership {
+                Some(HeldRetrievalStage::open(&self.recipe, evidence)?)
+            } else {
+                let base_path = stage
+                    .parent()
+                    .and_then(Path::parent)
+                    .context("retrieval stage has no base directory")?;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(base_path)?;
+                let base = File::from(rustix::fs::open(
+                    base_path,
+                    HeldRetrievalStage::directory_flags(),
+                    Mode::empty(),
+                )?);
+                self.ensure_private_staging_base(&base, base_path)?;
+                match rustix::fs::mkdirat(
+                    &base,
+                    self.recipe.identity.as_str(),
+                    Mode::RUSR | Mode::WUSR | Mode::XUSR,
+                ) {
+                    Ok(()) => {
+                        let directory = File::from(rustix::fs::openat(
+                            &base,
+                            self.recipe.identity.as_str(),
+                            HeldRetrievalStage::directory_flags(),
+                            Mode::empty(),
+                        )?);
+                        let held = HeldRetrievalStage::record_created(
+                            base,
+                            directory,
+                            base_path,
+                            &self.recipe,
+                        )?;
+                        let mut next = self.recipe.clone();
+                        next.staging_ownership = Some(held.evidence.clone());
+                        self.persist_next_recipe(next)?;
+                        held.verify_empty()?;
+                        Some(held)
+                    }
+                    Err(rustix::io::Errno::EXIST) => None,
+                    Err(error) => return Err(error).context("create owned retrieval stage"),
+                }
+            };
+            if let Some(held) = held {
+                held.verify()?;
+                let phase = index.to_string();
+                match rustix::fs::mkdirat(
+                    &held.stage,
+                    phase.as_str(),
+                    Mode::RUSR | Mode::WUSR | Mode::XUSR,
+                ) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(error).context("create owned retrieval phase"),
+                }
+                let _phase = rustix::fs::openat(
+                    &held.stage,
+                    phase.as_str(),
+                    HeldRetrievalStage::directory_flags(),
+                    Mode::empty(),
+                )?;
+                held.stage.sync_all()?;
+                return held.verify();
+            }
+        }
+        std::fs::create_dir_all(stage)?;
+        Ok(())
     }
 
     /// Apply operator recovery settings under the exclusive journal claim.
@@ -2017,15 +4302,30 @@ impl RecoverySession {
                 "transfer.retrieval_staging_dir must be absolute"
             );
             if next.transfer.retrieval_staging_dir.as_ref() != Some(root) {
+                let graph_disables_target = next
+                    .build_system_output_capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.resolved && capture.graph_available);
                 anyhow::ensure!(
                     !next.sources_released
                         && next.returned.is_none()
-                        && next.phases.iter().all(|phase| !phase.complete
+                        && next.phases.iter().all(|phase| (!phase.complete
+                            || (graph_disables_target
+                                && phase.custom_target
+                                && phase.patterns.is_empty()))
                             && phase.published.is_empty()
                             && phase.pending.is_none()),
                     "cannot change retrieval staging after publication began; retained staging and ownership are unchanged"
                 );
                 next.transfer.retrieval_staging_dir = Some(root.clone());
+                if next
+                    .staging_ownership
+                    .as_ref()
+                    .is_some_and(|owned| &owned.base != root)
+                {
+                    next.staging_ownership = None;
+                    next.staging_released = false;
+                }
             }
         }
         next.transfer.retrieval_min_free_bytes = next
@@ -2035,7 +4335,7 @@ impl RecoverySession {
         self.persist_next_recipe(next)
     }
     pub(crate) fn staging_pipeline(
-        &self,
+        &mut self,
         name: &str,
         pipeline: &TransferPipeline,
     ) -> anyhow::Result<TransferPipeline> {
@@ -2045,12 +4345,8 @@ impl RecoverySession {
             .iter()
             .position(|phase| phase.name == name)
             .context("missing retrieval phase")?;
+        self.prepare_staging(index)?;
         let stage = self.stage(index);
-        anyhow::ensure!(
-            stage.is_absolute(),
-            "retrieval staging directory must be absolute"
-        );
-        std::fs::create_dir_all(&stage)?;
         Ok(pipeline
             .clone()
             .with_retrieval_reference_root(self.recipe.phases[index].local.clone())
@@ -2078,6 +4374,7 @@ impl RecoverySession {
         if self.recipe.phases[index].complete {
             return Ok(());
         }
+        self.verify_result_destination()?;
         // Keep the asynchronous, cancellable lock wait. The worker owns the
         // acquired descriptor until it stops, including on future cancellation.
         let publication = lock_output_root(&self.recipe.phases[index].local).await?;
@@ -2093,6 +4390,22 @@ impl RecoverySession {
         mut observe: impl FnMut(PublicationPoint, &Path) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         publication_runtime::checkpoint()?;
+        // The worker's mandatory replay can discover a durable terminal seal
+        // absent from the caller's cached lease. Its staging may already have
+        // been retired; historical delivery needs no second publication.
+        if self.recipe.phases[index].complete {
+            return Ok(());
+        }
+        self.verify_result_destination()?;
+        anyhow::ensure!(
+            self.recipe.phases[index].result_dir.is_some()
+                || self
+                    .recipe
+                    .build_system_output_capture
+                    .as_ref()
+                    .is_none_or(|capture| capture.resolved),
+            "build outputs cannot publish before their final graph is discovered"
+        );
         // Validate the entire required set before the first journal/output
         // mutation. One executable or support library cannot satisfy another
         // selected Cargo target, and existing destination files are no proof.
@@ -2111,14 +4424,17 @@ impl RecoverySession {
             // pending rename can observe a redirected descendant as ours.
             validate_output_ancestors(&phase.local, relative)?;
         }
-        if phase.result_dir.is_some() {
+        if let Some(directory) = &phase.result_dir {
             anyhow::ensure!(
                 phase.pending.as_ref().is_none_or(|(relative, _)| {
-                    !crate::transfer::is_internal_source_archive(relative)
+                    !crate::transfer::is_internal_transfer_data(relative)
                 }),
                 "internal source archive has a pending publication; retained evidence requires inspection"
             );
-            files.retain(|relative| !crate::transfer::is_internal_source_archive(relative));
+            files.retain(|relative| !crate::transfer::is_internal_transfer_data(relative));
+            for relative in &files {
+                validate_result_member(directory, relative)?;
+            }
         } else {
             // A resumed transfer can retain files selected by an older
             // collector. Ownership fingerprints alone do not authorize a
@@ -2135,6 +4451,12 @@ impl RecoverySession {
             );
             let (admitted, outside) =
                 policy.partition_staged_artifact_paths(&files, &phase.patterns)?;
+            if let Some(contract) = &phase.cargo_outputs {
+                // Complete staging cannot prove delivery if current filters
+                // remove a required file or any part of a required bundle.
+                // Refuse before changing the publication journal or outputs.
+                contract.validate_publication_selection(&outside)?;
+            }
             for path in &outside {
                 publication_runtime::checkpoint()?;
                 // Warn: a skip means collector and recipe disagree about the
@@ -2159,7 +4481,42 @@ impl RecoverySession {
             }
         }
         publication_runtime::checkpoint()?;
+        if phase.publication_journal.is_none() {
+            // Refuse an unsafe selected destination before migrating legacy
+            // evidence or changing the lease. The locked baseline below is
+            // still refreshed after the original pending rename is settled.
+            for relative in &files {
+                if !phase.published.contains_key(relative) {
+                    validate_output_ancestors(&phase.local, relative)?;
+                    fingerprint(&phase.local.join(relative))?;
+                    publication_runtime::checkpoint()?;
+                }
+            }
+        }
+        self.ensure_publication_journal(index)?;
+        if self.recipe.phases[index].complete {
+            return Ok(());
+        }
         if let Some((relative, hash)) = self.recipe.phases[index].pending.clone() {
+            self.verify_result_destination()?;
+            // Journal replay can discover an intent whose append completed
+            // just before a previous publisher failed. Validate that hydrated
+            // intent at the same boundary as an inline legacy checkpoint.
+            let phase = &self.recipe.phases[index];
+            validate_output_ancestors(&phase.local, &relative)?;
+            if let Some(directory) = &phase.result_dir {
+                validate_result_member(directory, &relative)?;
+            } else if phase.baseline.contains_key(&relative)
+                || fingerprint(&phase.local.join(&relative))?.as_ref() != Some(&hash)
+            {
+                TransferPipeline::new(
+                    phase.local.clone(),
+                    "recovery-publication".into(),
+                    self.recipe.identity.clone(),
+                    self.recipe.transfer.clone(),
+                )
+                .validate_staged_artifact_paths(std::slice::from_ref(&relative), &phase.patterns)?;
+            }
             let destination = self.recipe.phases[index].local.join(&relative);
             let parent = destination
                 .parent()
@@ -2173,8 +4530,11 @@ impl RecoverySession {
                     destination.display()
                 );
                 let prepared = PreparedOutput::existing(File::open(parent)?, &temporary, &hash)?;
+                self.verify_result_destination()?;
+                validate_output_ancestors(&self.recipe.phases[index].local, &relative)?;
                 prepared.publish(&destination)?;
             }
+            self.verify_result_destination()?;
             self.persist_published_output(index, relative, hash)?;
         }
         // Observe the predecessors of this admitted staged set while holding
@@ -2184,6 +4544,7 @@ impl RecoverySession {
         self.persist_publication_baseline(index, &files)?;
         for relative in files {
             publication_runtime::checkpoint()?;
+            self.verify_result_destination()?;
             let phase = &self.recipe.phases[index];
             if phase.published.contains_key(&relative) {
                 continue;
@@ -2191,6 +4552,7 @@ impl RecoverySession {
             let destination = phase.local.join(&relative);
             observe(PublicationPoint::BeforeFile, &destination)?;
             publication_runtime::checkpoint()?;
+            self.verify_result_destination()?;
             validate_output_ancestors(&phase.local, &relative)?;
             let source = stage.join(&relative);
             let hash = fingerprint(&source)?.context("staged output disappeared")?;
@@ -2204,9 +4566,12 @@ impl RecoverySession {
             let temporary = parent.join(format!(".rch-return-{}", self.recipe.identity));
             let prepared = prepare_output_temporary(&source, &temporary, &hash)?;
             prepared.directory.sync_all()?;
+            self.verify_result_destination()?;
             self.persist_pending_output(index, Some((relative.clone(), hash.clone())))?;
             observe(PublicationPoint::PendingDurable, &destination)?;
             publication_runtime::checkpoint()?;
+            self.verify_result_destination()?;
+            validate_output_ancestors(&self.recipe.phases[index].local, &relative)?;
             anyhow::ensure!(
                 fingerprint(&destination)?.as_ref()
                     == self.recipe.phases[index].baseline.get(&relative),
@@ -2216,17 +4581,27 @@ impl RecoverySession {
             prepared.publish(&destination)?;
             observe(PublicationPoint::Renamed, &destination)?;
             publication_runtime::checkpoint()?;
+            self.verify_result_destination()?;
             self.persist_published_output(index, relative, hash)?;
             observe(PublicationPoint::PublishedDurable, &destination)?;
         }
         publication_runtime::checkpoint()?;
+        self.verify_result_destination()?;
+        self.seal_publication(index)?;
         let mut next_recipe = self.recipe.clone();
         next_recipe.phases[index].complete = true;
         self.persist_next_recipe(next_recipe)?;
-        // Ordinary successful delivery can release its duplicate staging.
-        // A retained-source intent also protects its original delivery inputs,
-        // including out-of-policy files kept private in this stage.
-        if !self.retain_source_lifecycle_evidence() && publication_runtime::checkpoint().is_ok() {
+        // First caller-JSON delivery still needs this invocation's original
+        // bytes if another build replaces the shared outputs. Ordinary jobs
+        // release these duplicates at their existing retirement boundary.
+        // Retained-source intent also protects out-of-policy staging inputs.
+        let caller_delivery_pending = self.recipe.caller_json_policy.is_some()
+            && self.recipe.caller_delivery.is_none()
+            && self.recipe.phases[index].output_gate;
+        if !self.retain_source_lifecycle_evidence()
+            && !caller_delivery_pending
+            && publication_runtime::checkpoint().is_ok()
+        {
             let _ = std::fs::remove_dir_all(&stage);
         }
         Ok(())
@@ -2235,6 +4610,50 @@ impl RecoverySession {
         if self.recipe.backend == RecoveryBackend::Shared && exit != EXIT_ARTIFACT_TRANSFER_FAILED {
             self.validate_shared_results()?;
         }
+        self.recipe.validate_go_delivery(Some(exit))?;
+        anyhow::ensure!(
+            self.recipe
+                .go_coverage_capture
+                .as_ref()
+                .is_none_or(|capture| capture.rejection().is_none())
+                || exit == EXIT_ARTIFACT_TRANSFER_FAILED,
+            "rejected Go coverage evidence must remain a delivery failure"
+        );
+        anyhow::ensure!(
+            exit == EXIT_ARTIFACT_TRANSFER_FAILED
+                || self
+                    .recipe
+                    .go_coverage_capture
+                    .as_ref()
+                    .is_none_or(|capture| {
+                        capture.present() != Some(true)
+                            || self
+                                .recipe
+                                .phases
+                                .iter()
+                                .filter(|phase| phase.name == "project")
+                                .all(|phase| phase.complete)
+                    }),
+            "Go test failure cannot acknowledge an undelivered coverage report"
+        );
+        anyhow::ensure!(
+            exit != 0
+                || self
+                    .recipe
+                    .build_system_output_capture
+                    .as_ref()
+                    .is_none_or(|capture| {
+                        capture.resolved
+                            && (!capture.graph_available
+                                || self
+                                    .recipe
+                                    .phases
+                                    .iter()
+                                    .filter(|phase| phase.name == "project")
+                                    .all(|phase| phase.complete))
+                    }),
+            "build-system execution cannot succeed before discovered outputs are published"
+        );
         anyhow::ensure!(
             exit != 0
                 || self
@@ -2323,6 +4742,551 @@ impl RecoverySession {
         next_recipe.sources_released = true;
         self.persist_next_recipe(next_recipe)
     }
+
+    async fn bind_source_namespace(&mut self) -> anyhow::Result<SourceAuthorityNamespace> {
+        self.bind_source_namespace_with(async |worker, roots, identity| {
+            super::super::ssh::locate_remote_source_authority_namespace(worker, roots, identity)
+                .await
+        })
+        .await
+    }
+
+    async fn bind_source_namespace_with(
+        &mut self,
+        mut locate: impl AsyncFnMut(
+            &WorkerConfig,
+            &[String],
+            &str,
+        ) -> anyhow::Result<SourceAuthorityNamespace>,
+    ) -> anyhow::Result<SourceAuthorityNamespace> {
+        if let Some(namespace) = self.recipe.source_authority_namespace {
+            return Ok(namespace);
+        }
+        anyhow::ensure!(
+            !self.recipe.source_roots.is_empty(),
+            "legacy source namespace has no complete source intent; refusing to guess from pair metadata"
+        );
+        let before = self.writer.snapshot();
+        anyhow::ensure!(
+            serde_json::to_value(load_recipe(&self.writer)?)?
+                == serde_json::to_value(&self.recipe)?,
+            "source recovery recipe changed before namespace discovery"
+        );
+        if let Some(owner) = &self.writer.recovery_ownership {
+            owner.verify()?;
+        }
+        let namespace = locate(
+            &self.recipe.worker,
+            &self.recipe.source_roots,
+            &self.recipe.identity,
+        )
+        .await?;
+        let mut latest = self.writer.snapshot();
+        latest.heartbeat_unix_ms = before.heartbeat_unix_ms;
+        latest.phase.clone_from(&before.phase);
+        anyhow::ensure!(
+            latest == before,
+            "journal changed during source namespace discovery"
+        );
+        if let Some(owner) = &self.writer.recovery_ownership {
+            owner.verify()?;
+        }
+        // Add only the discovered binding. Preserve unknown legacy custody
+        // fields and original path spellings rather than reserializing them.
+        let mut recovery = before
+            .recovery
+            .context("source recovery recipe disappeared")?;
+        recovery
+            .as_object_mut()
+            .context("source recovery recipe is not an object")?
+            .insert(
+                "source_authority_namespace".into(),
+                serde_json::to_value(namespace)?,
+            );
+        self.writer.set_recovery(recovery)?;
+        self.recipe.source_authority_namespace = Some(namespace);
+        Ok(namespace)
+    }
+
+    async fn reconcile_source_cancellation(&mut self) -> anyhow::Result<()> {
+        if self.recipe.source_cancellation_settled == Some(true)
+            || (!self.recipe.preparation_cancelled
+                && self.recipe.source_cancellation_settled.is_none())
+        {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.recipe.returned.is_some_and(|exit| exit != 0)
+                && self.recipe.source_resources_retired(),
+            "source cancellation settlement requires durable failed delivery and complete resource retirement"
+        );
+        let namespace = if self.recipe.source_roots.is_empty() {
+            SourceAuthorityNamespace::Current // No worker operation is performed.
+        } else {
+            self.bind_source_namespace().await?
+        };
+        self.reconcile_source_cancellation_with(async |worker, roots, identity| {
+            super::super::ssh::settle_remote_source_cancellation(worker, roots, identity, namespace)
+                .await
+        })
+        .await
+    }
+
+    /// Older executed cancellations could finish without recording either
+    /// preparation_cancelled or the newer settlement obligation. Explicit
+    /// recovery may discover that obligation from exact worker evidence only
+    /// after the original journal proves complete retirement. This includes
+    /// the crash frontier before daemon acknowledgement: an acknowledgement
+    /// is not worker retirement evidence and must not hide this obligation.
+    /// This path never grants source access or reopens a source/pair tree.
+    async fn discover_terminal_source_cancellation(&mut self) -> anyhow::Result<()> {
+        self.discover_terminal_source_cancellation_with(
+            async |worker, roots, identity, recorded_namespace| {
+                let namespace = match recorded_namespace {
+                    Some(namespace) => namespace,
+                    None => {
+                        let Some(namespace) =
+                            super::super::ssh::discover_remote_source_authority_namespace(
+                                worker, roots, identity,
+                            )
+                            .await?
+                        else {
+                            return Ok(None);
+                        };
+                        namespace
+                    }
+                };
+                if super::super::ssh::remote_source_intent_has_cancellation(
+                    worker, roots, identity, namespace,
+                )
+                .await?
+                {
+                    Ok(Some(namespace))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn discover_terminal_source_cancellation_with(
+        &mut self,
+        mut observe: impl AsyncFnMut(
+            &WorkerConfig,
+            &[String],
+            &str,
+            Option<SourceAuthorityNamespace>,
+        ) -> anyhow::Result<Option<SourceAuthorityNamespace>>,
+    ) -> anyhow::Result<bool> {
+        if self.recipe.preparation_cancelled
+            || self.recipe.source_cancellation_settled.is_some()
+            || self.recipe.source_roots.is_empty()
+            || self.recipe.returned == Some(0)
+        {
+            return Ok(false);
+        }
+        let ownership = self
+            .writer
+            .recovery_ownership
+            .as_ref()
+            .context("terminal cancellation discovery has no journal owner")?;
+        ownership.verify()?;
+        let before = self.writer.snapshot();
+        anyhow::ensure!(
+            before.state != rch_common::job_identity::JobLifecycleState::FailedBeforeAdmission
+                && (!before.terminal_acknowledged
+                    || before.state == rch_common::job_identity::JobLifecycleState::Finished)
+                && self.recipe.build_id > 0
+                && !self.recipe.worker.id.as_str().is_empty()
+                && self.recipe.returned.is_some_and(|exit| exit != 0)
+                && before.exit_code == self.recipe.returned
+                && self.recipe.retired
+                && self.recipe.source_resources_retired()
+                && serde_json::to_value(load_recipe(&self.writer)?)?
+                    == serde_json::to_value(&self.recipe)?,
+            "retired cancellation discovery lacks exact failed delivery and complete retirement"
+        );
+        super::super::ssh::validate_source_authority_intent(
+            &self.recipe.source_roots,
+            &self.recipe.identity,
+        )?;
+        self.validate_cancellation_pair()?;
+        let namespace = observe(
+            &self.recipe.worker,
+            &self.recipe.source_roots,
+            &self.recipe.identity,
+            self.recipe.source_authority_namespace,
+        )
+        .await?;
+        ownership.verify()?;
+        anyhow::ensure!(
+            self.writer.snapshot() == before,
+            "journal changed during terminal cancellation discovery; evidence retained"
+        );
+        let Some(namespace) = namespace else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            self.recipe
+                .source_authority_namespace
+                .is_none_or(|recorded| recorded == namespace),
+            "terminal cancellation discovery changed the source namespace"
+        );
+        // An absent observation writes nothing. A positive observation adds
+        // only the namespace and outstanding obligation, preserving historical
+        // spelling and unknown custody fields. Settlement remains a separate,
+        // activity-drained worker acknowledgement, including after restart.
+        let mut recovery = before
+            .recovery
+            .context("terminal recovery recipe disappeared")?;
+        let object = recovery
+            .as_object_mut()
+            .context("terminal recovery recipe is not an object")?;
+        object.insert(
+            "source_authority_namespace".into(),
+            serde_json::to_value(namespace)?,
+        );
+        object.insert(
+            "source_cancellation_settled".into(),
+            serde_json::json!(false),
+        );
+        self.writer.set_recovery(recovery)?;
+        self.recipe.source_authority_namespace = Some(namespace);
+        self.recipe.source_cancellation_settled = Some(false);
+        Ok(true)
+    }
+
+    async fn reconcile_source_cancellation_with(
+        &mut self,
+        mut settle: impl AsyncFnMut(&WorkerConfig, &[String], &str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if self.recipe.source_cancellation_settled == Some(true)
+            || (!self.recipe.preparation_cancelled
+                && self.recipe.source_cancellation_settled.is_none())
+        {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.recipe.returned.is_some_and(|exit| exit != 0)
+                && self.recipe.source_resources_retired(),
+            "source cancellation settlement requires durable failed delivery and complete resource retirement"
+        );
+        let before = self.writer.snapshot();
+        anyhow::ensure!(
+            serde_json::to_value(load_recipe(&self.writer)?)?
+                == serde_json::to_value(&self.recipe)?,
+            "source cancellation recipe changed before worker reconciliation"
+        );
+        if let Some(owner) = &self.writer.recovery_ownership {
+            owner.verify()?;
+        }
+        if !self.recipe.source_roots.is_empty() {
+            // This is metadata reconciliation only. The worker independently
+            // drains activity, verifies the exact identity/closure and keeps
+            // the anti-replay fence. No output or source path is reopened.
+            settle(
+                &self.recipe.worker,
+                &self.recipe.source_roots,
+                &self.recipe.identity,
+            )
+            .await?;
+        }
+        let mut latest = self.writer.snapshot();
+        // The live heartbeat loop can have one spawn_blocking publication in
+        // flight when cancellation begins. Its final phase/time observation
+        // cannot change admission, result or recovery authority. Preserve it
+        // when checkpointing instead of mistaking progress for a new owner.
+        latest.heartbeat_unix_ms = before.heartbeat_unix_ms;
+        latest.phase.clone_from(&before.phase);
+        anyhow::ensure!(
+            latest == before,
+            "job journal changed during source cancellation settlement; acknowledgement refused"
+        );
+        // A terminal reconciliation adds one fact. Preserve the rest of the
+        // original JSON, including legacy root spellings and unknown custody
+        // fields; parsing defaults must not rewrite historical evidence.
+        let mut recovery = before.recovery.context("cancellation recipe disappeared")?;
+        recovery
+            .as_object_mut()
+            .context("cancellation recipe is not an object")?
+            .insert(
+                "source_cancellation_settled".into(),
+                serde_json::json!(true),
+            );
+        self.writer.set_recovery(recovery)?;
+        self.recipe.source_cancellation_settled = Some(true);
+        Ok(())
+    }
+
+    /// A cancellation may use a pair only for this same identity and exact
+    /// retirement root. Legacy non-retained recipes do not have the retained
+    /// tree validator's stronger binding, so check before any cancellation
+    /// checkpoint or RPC can select a cleanup pair for another source grant.
+    fn validate_cancellation_pair(&self) -> anyhow::Result<()> {
+        let Some((root, token)) = self.recipe.pair.as_ref() else {
+            return Ok(());
+        };
+        super::super::ssh::validate_source_authority_intent(
+            &self.recipe.source_roots,
+            &self.recipe.identity,
+        )?;
+        let canonical_root = super::super::ssh::canonical_source_authority_root(root);
+        super::super::ssh::validate_source_authority_intent(
+            std::slice::from_ref(&canonical_root),
+            token,
+        )?;
+        anyhow::ensure!(
+            token == &self.recipe.identity
+                && self.recipe.source_roots.contains(&canonical_root)
+                && self
+                    .recipe
+                    .retire_root
+                    .as_deref()
+                    .map(super::super::ssh::canonical_source_authority_root)
+                    .as_ref()
+                    == Some(&canonical_root),
+            "source-pair cancellation does not match its source identity and retirement root"
+        );
+        Ok(())
+    }
+
+    /// The caller has read this attempt's exact durable completion. Observe
+    /// an old cancellation fence before normal recovery could reattach the
+    /// grant, and checkpoint its outstanding cleanup before the first RPC.
+    /// A fence is intent only: cancel_source_grant must still drain activity,
+    /// acquire the actual cleanup grant, and retire every owned resource.
+    async fn checkpoint_completed_source_cancellation_with(
+        &mut self,
+        exit: i32,
+        mut has_cancellation: impl AsyncFnMut(&WorkerConfig, &[String], &str) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        let cancellation_started = self.recipe.source_cancellation_settled == Some(false);
+        if !cancellation_started
+            && self.recipe.pair.is_none()
+            && self.recipe.source_roots.is_empty()
+        {
+            return Ok(false);
+        }
+        let ownership = self
+            .writer
+            .recovery_ownership
+            .as_ref()
+            .context("completed source cancellation has no journal owner")?;
+        ownership.verify()?;
+        let before = self.writer.snapshot();
+        anyhow::ensure!(
+            self.recipe.execution_started
+                && self.recipe.returned.is_none()
+                && !before.terminal_acknowledged
+                && self.recipe.source_authority_namespace.is_some()
+                && serde_json::to_value(load_recipe(&self.writer)?)?
+                    == serde_json::to_value(&self.recipe)?,
+            "completed source cancellation lacks its exact unfinished execution recipe"
+        );
+        self.validate_cancellation_pair()?;
+        let cancellation = cancellation_started
+            || has_cancellation(
+                &self.recipe.worker,
+                &self.recipe.source_roots,
+                &self.recipe.identity,
+            )
+            .await?;
+        ownership.verify()?;
+        anyhow::ensure!(
+            self.writer.snapshot() == before,
+            "recovery journal changed during completed cancellation discovery"
+        );
+        if !cancellation {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            self.recipe
+                .exit_code
+                .is_none_or(|observed| observed == exit),
+            "remote completion contradicts the recorded command outcome; ownership retained"
+        );
+        anyhow::ensure!(
+            before.exit_code != Some(0),
+            "source cancellation contradicts the recorded successful wrapper result"
+        );
+        let mut next = self.recipe.clone();
+        next.exit_code = Some(exit);
+        next.source_cancellation_settled = Some(false);
+        self.persist_next_recipe(next)?;
+        Ok(true)
+    }
+
+    /// Resume cancellation after the tree was durably retired, without
+    /// reacquiring source access or reading pooled source contents. A crash can leave the
+    /// pair released while finish-cancel, its reply, or the local checkpoint
+    /// is still outstanding. Normal pair recovery must refuse that old owner.
+    async fn resume_retired_source_pair_cancellation(&mut self) -> anyhow::Result<Option<i32>> {
+        if self.recipe.pair.is_none()
+            || self.recipe.source_roots.is_empty()
+            || !self.recipe.execution_started
+            || !self.recipe.tree_retired
+            || self.recipe.returned.is_some()
+        {
+            return Ok(None);
+        }
+        let namespace = self.bind_source_namespace().await?;
+        self.resume_retired_source_pair_cancellation_with(
+            async |worker, roots, identity| {
+                super::super::ssh::remote_source_intent_has_cancellation(
+                    worker, roots, identity, namespace,
+                )
+                .await
+            },
+            async |worker, root, token| {
+                super::super::ssh::clean_overlay_source_pair_was_released(
+                    worker, root, token, namespace,
+                )
+                .await
+            },
+            async |worker, roots, identity| {
+                // The local cancellation checkpoint precedes the first RPC.
+                // Re-establish its fence if that RPC never arrived, or its
+                // receipt if retention collected it. This helper consumes no
+                // cleanup authority even when the active claim still exists.
+                if super::super::ssh::cancel_remote_source_authority_intent(
+                    worker, roots, identity, namespace,
+                )
+                .await?
+                {
+                    super::super::ssh::finish_cancel_remote_source_authority_intent(
+                        worker, roots, identity, namespace,
+                    )
+                    .await?;
+                }
+                Ok(())
+            },
+            async |session| session.reconcile_source_cancellation().await,
+        )
+        .await
+    }
+
+    async fn resume_retired_source_pair_cancellation_with(
+        &mut self,
+        mut has_cancellation: impl AsyncFnMut(&WorkerConfig, &[String], &str) -> anyhow::Result<bool>,
+        mut pair_was_released: impl AsyncFnMut(&WorkerConfig, &str, &str) -> anyhow::Result<bool>,
+        mut finish: impl AsyncFnMut(&WorkerConfig, &[String], &str) -> anyhow::Result<()>,
+        mut reconcile: impl AsyncFnMut(&mut RecoverySession) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<i32>> {
+        let Some((root, token)) = self.recipe.pair.clone() else {
+            return Ok(None);
+        };
+        if self.recipe.source_roots.is_empty()
+            || !self.recipe.execution_started
+            || !self.recipe.tree_retired
+            || self.recipe.returned.is_some()
+        {
+            return Ok(None);
+        }
+        let ownership = self
+            .writer
+            .recovery_ownership
+            .as_ref()
+            .context("source-pair cancellation recovery has no journal owner")?;
+        ownership.verify()?;
+        anyhow::ensure!(
+            self.recipe.source_authority_namespace.is_some()
+                && serde_json::to_value(load_recipe(&self.writer)?)?
+                    == serde_json::to_value(&self.recipe)?,
+            "source-pair cancellation recovery lacks its exact bound recipe"
+        );
+        self.validate_cancellation_pair()?;
+        let before = self.writer.snapshot();
+        anyhow::ensure!(
+            !before.terminal_acknowledged,
+            "source-pair cancellation cannot replace an acknowledged result"
+        );
+        let cancellation_started = self.recipe.source_cancellation_settled == Some(false);
+        if !cancellation_started {
+            // Old journals did not persist the cancellation obligation. An
+            // exact worker fence proves cancellation was requested even when
+            // finish-cancel never ran or its receipt was collected. That
+            // observation grants no cleanup or retirement: the durable tree
+            // checkpoint and exact pair release below are still required.
+            let cancellation = has_cancellation(
+                &self.recipe.worker,
+                &self.recipe.source_roots,
+                &self.recipe.identity,
+            )
+            .await?;
+            ownership.verify()?;
+            anyhow::ensure!(
+                self.writer.snapshot() == before,
+                "source-pair recovery journal changed during cancellation discovery"
+            );
+            if !cancellation {
+                return Ok(None);
+            }
+        }
+        anyhow::ensure!(
+            before.exit_code != Some(0),
+            "source-pair cancellation contradicts the recorded successful wrapper result"
+        );
+        if !self.recipe.pair_released {
+            let released = pair_was_released(&self.recipe.worker, &root, &token).await?;
+            ownership.verify()?;
+            anyhow::ensure!(
+                self.writer.snapshot() == before,
+                "source-pair recovery journal changed during pair reconciliation"
+            );
+            if !released {
+                // The tree checkpoint can precede pair release, including in
+                // a legacy journal without a cancellation-obligation field.
+                // No retirement is proved here. Only the later execution-
+                // complete or execution-lost path can resume cleanup with an
+                // exact live pair guard; missing/changed owners still refuse.
+                return Ok(None);
+            }
+        }
+        ownership.verify()?;
+        anyhow::ensure!(
+            self.writer.snapshot() == before,
+            "source-pair recovery journal changed before cancellation resumption"
+        );
+        let exit = if result_recovery::has_missing_results(&self.recipe) {
+            EXIT_ARTIFACT_TRANSFER_FAILED
+        } else {
+            before.exit_code.unwrap_or(EXIT_BUILD_ERROR)
+        };
+        if !cancellation_started {
+            let mut next = self.recipe.clone();
+            next.source_cancellation_settled = Some(false);
+            self.persist_next_recipe(next)?;
+        }
+        let cancellation_before = self.writer.snapshot();
+        finish(
+            &self.recipe.worker,
+            &self.recipe.source_roots,
+            &self.recipe.identity,
+        )
+        .await?;
+        self.writer
+            .recovery_ownership
+            .as_ref()
+            .context("source-pair cancellation recovery lost its journal owner")?
+            .verify()?;
+        anyhow::ensure!(
+            self.writer.snapshot() == cancellation_before,
+            "source-pair recovery journal changed during worker cancellation"
+        );
+        // No source or pair is reacquired. The tree checkpoint, exact pair
+        // receipt and drained cancellation prove only these retirement facts.
+        let mut next = self.recipe.clone();
+        next.pair_released = true;
+        next.sources_released = true;
+        self.persist_next_recipe(next)?;
+        self.returned(exit)?;
+        reconcile(self).await?;
+        self.retired()?;
+        Ok(Some(exit))
+    }
+
     pub(crate) fn retired(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.recipe.returned.is_some(),
@@ -2340,33 +5304,193 @@ impl RecoverySession {
             self.recipe.source_roots.is_empty() || self.recipe.sources_released,
             "remote source release is outstanding"
         );
+        anyhow::ensure!(
+            self.recipe.source_cancellation_settled != Some(false)
+                && (!self.recipe.preparation_cancelled
+                    || self.recipe.source_roots.is_empty()
+                    || self.recipe.source_cancellation_settled == Some(true)),
+            "worker source cancellation settlement is outstanding"
+        );
         let mut next_recipe = self.recipe.clone();
         next_recipe.retired = true;
         self.persist_next_recipe(next_recipe)?;
-        // Retained invocations and failed required-output deliveries keep
-        // staging for inspection. Ordinary retired jobs can release duplicates.
-        if !self.retain_source_lifecycle_evidence()
-            && !self.retain_failed_delivery_evidence()
-            && let Some(stages) = self.stage(0).parent()
-        {
-            let _ = std::fs::remove_dir_all(stages);
+        self.release_retired_staging()
+    }
+
+    /// Retirement is durable before any staging bytes are discarded. Recovery
+    /// must repeat this step before terminal acknowledgement: a process can
+    /// stop after that journal write or partway through directory removal.
+    fn release_retired_staging(&mut self) -> anyhow::Result<()> {
+        self.release_retired_staging_with(&mut |_| Ok(()))
+            .with_context(|| LocalRetirementPending {
+                wrapper_id: self.recipe.wrapper_id.clone(),
+            })
+    }
+
+    fn release_retired_staging_with(
+        &mut self,
+        observe: &mut impl FnMut(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if !self.recipe.retired {
+            return Ok(());
         }
+        let mut writer = self.writer.clone();
+        // Live Unix writers already retain this gate. Older test/legacy
+        // writers acquire it here too, so cleanup never races another owner
+        // publishing an unfinished or relocated recipe for this wrapper.
+        if writer.recovery_ownership.is_none() {
+            writer.recovery_ownership = Some(std::sync::Arc::new(recovery_owner::acquire_gate(
+                &writer.path,
+            )?));
+        }
+        let ownership = writer
+            .recovery_ownership
+            .as_deref()
+            .context("staging release requires exclusive journal ownership")?;
+        ownership.verify()?;
+        let mut observed = ownership.read(&writer.wrapper_id())?;
+        let latest = writer.snapshot();
+        // A live writer's progress heartbeat can advance while cleanup reads
+        // its journal; every lifecycle, identity and recipe field must match.
+        observed.heartbeat_unix_ms = latest.heartbeat_unix_ms;
+        observed.phase.clone_from(&latest.phase);
+        anyhow::ensure!(
+            observed == latest,
+            "journal changed before staging release; retained staging is unchanged"
+        );
+        let durable = Self {
+            recipe: load_recipe(&writer)?,
+            writer: writer.clone(),
+        };
+        anyhow::ensure!(
+            durable.recipe.wrapper_id == self.recipe.wrapper_id
+                && durable.recipe.build_id == self.recipe.build_id
+                && durable.recipe.identity == self.recipe.identity
+                && durable.recipe.transfer.retrieval_staging_dir
+                    == self.recipe.transfer.retrieval_staging_dir
+                && durable.recipe.staging_ownership == self.recipe.staging_ownership,
+            "retired staging identity changed; reload the original journal"
+        );
+        anyhow::ensure!(
+            durable.recipe.retired
+                && durable.recipe.returned.is_some()
+                && durable.recipe.source_resources_retired()
+                && durable.recipe.source_cancellation_settled != Some(false)
+                && (!durable.recipe.preparation_cancelled
+                    || durable.recipe.source_roots.is_empty()
+                    || durable.recipe.source_cancellation_settled == Some(true)),
+            "staging release requires complete durable retirement"
+        );
+        // Whole-stage removal also discards unpublished collector inputs. The
+        // owner decided (bd-ra5aw, 2026-10-30) that a retained-source job's
+        // local stage is not custody once a successful delivery is complete:
+        // the worker's retained tree stays and the caller holds the published
+        // bytes. Failed or unfinished deliveries keep their stage as evidence.
+        if durable.recipe.retain_staging_evidence() {
+            return Ok(());
+        }
+        if durable.recipe.staging_released {
+            self.recipe.staging_released = true;
+            return Ok(());
+        }
+        let Some(evidence) = durable.recipe.staging_ownership.as_ref() else {
+            // Legacy or pre-existing staging has no creation-time ownership
+            // receipt. Its path and successful job are not deletion authority.
+            return Ok(());
+        };
+        let mut identity = Path::new(&durable.recipe.identity).components();
+        anyhow::ensure!(
+            matches!(identity.next(), Some(std::path::Component::Normal(_)))
+                && identity.next().is_none(),
+            "staging release requires one exact identity directory"
+        );
+        #[cfg(unix)]
+        {
+            let held = HeldRetrievalStage::open(&durable.recipe, evidence)
+                .context("retired retrieval stage is not its original directory")?;
+            let resolved =
+                output_lock_root_identity(&evidence.base.join(&durable.recipe.identity))?;
+            for protected in std::iter::once(durable.recipe.project_root.as_path())
+                .chain(
+                    durable
+                        .recipe
+                        .phases
+                        .iter()
+                        .map(|phase| phase.local.as_path()),
+                )
+                .chain(writer.path.parent())
+                .chain(
+                    durable
+                        .recipe
+                        .cargo_stdout
+                        .iter()
+                        .filter_map(|receipt| receipt.path.parent()),
+                )
+                .chain(
+                    durable
+                        .recipe
+                        .cargo_stderr
+                        .iter()
+                        .filter_map(|receipt| receipt.path.parent()),
+                )
+                .chain(durable.recipe.caller_delivery.iter().flat_map(|delivery| {
+                    delivery
+                        .path
+                        .parent()
+                        .into_iter()
+                        .chain(std::iter::once(delivery.output_root.as_path()))
+                }))
+            {
+                anyhow::ensure!(
+                    !output_lock_root_identity(protected)?.starts_with(&resolved),
+                    "retired retrieval stage contains caller outputs or retained receipts"
+                );
+            }
+            ownership.verify()?;
+            held.release_payloads(observe)?;
+            // Tests interrupt here after the payload unlink/sync, before the
+            // completion tombstone. The original root and marker still prove
+            // ownership of an empty retry; no missing path needs to be adopted.
+            observe(Path::new(""))?;
+            ownership.verify()?;
+            held.verify_empty()?;
+            let mut next = durable.recipe.clone();
+            next.staging_released = true;
+            writer.set_recovery(next.storage_value()?)?;
+            self.recipe = next;
+            ownership.verify()?;
+        }
+        #[cfg(not(unix))]
+        let _ = (evidence, observe);
         Ok(())
     }
     pub(crate) async fn retire_returned(&mut self) -> anyhow::Result<()> {
         self.recipe.validate_backend()?;
         if self.recipe.retired {
-            return Ok(());
+            self.reconcile_source_cancellation().await?;
+            return self.release_retired_staging();
         }
         anyhow::ensure!(
             self.recipe.returned.is_some(),
             "cannot retire outputs before durable return"
         );
+        let namespace = if (!self.recipe.sources_released && !self.recipe.source_roots.is_empty())
+            || (!self.recipe.pair_released && self.recipe.pair.is_some())
+            || (!self.recipe.tree_retired && self.recipe.retire_root.is_some())
+        {
+            self.bind_source_namespace().await?
+        } else {
+            self.recipe
+                .source_authority_namespace
+                .unwrap_or(SourceAuthorityNamespace::Current)
+        };
         let worker = self.recipe.worker.clone();
         let mut pair = if !self.recipe.pair_released {
             if let Some((root, token)) = self.recipe.pair.clone() {
-                if super::super::ssh::clean_overlay_source_pair_was_released(&worker, &root, &token)
-                    .await?
+                if super::super::ssh::clean_overlay_source_pair_was_released(
+                    &worker, &root, &token, namespace,
+                )
+                .await?
                 {
                     self.pair_released()?;
                     None
@@ -2377,6 +5501,7 @@ impl RecoverySession {
                             &root,
                             &token,
                             Duration::from_secs(15),
+                            namespace,
                         )
                         .await?,
                     )
@@ -2393,6 +5518,7 @@ impl RecoverySession {
             &worker,
             &self.recipe.source_roots,
             &self.recipe.identity,
+            namespace,
         )
         .await?
         {
@@ -2412,6 +5538,7 @@ impl RecoverySession {
                     pair.as_mut(),
                     &self.recipe.identity,
                     Duration::from_secs(15),
+                    namespace,
                 )
                 .await?,
             )
@@ -2437,7 +5564,7 @@ impl RecoverySession {
                         self.recipe.identity.clone(),
                         self.recipe.transfer.clone(),
                     )
-                    .with_source_authority(self.recipe.identity.clone())?,
+                    .with_source_authority_in(self.recipe.identity.clone(), namespace)?,
                 );
                 self.collect_cargo_stderr(&pipeline, &worker).await?;
             }
@@ -2448,7 +5575,7 @@ impl RecoverySession {
                 self.recipe.identity.clone(),
                 self.recipe.transfer.clone(),
             )
-            .with_source_authority(self.recipe.identity.clone())?;
+            .with_source_authority_in(self.recipe.identity.clone(), namespace)?;
             self.retire_source_tree(&pipeline).await?;
         }
         if let Some(sources) = sources.take() {
@@ -2459,6 +5586,7 @@ impl RecoverySession {
             pair.release().await?;
         }
         self.pair_released()?;
+        self.reconcile_source_cancellation().await?;
         self.retired()?;
         self.discard_completion_receipts().await;
         Ok(())
@@ -2471,20 +5599,7 @@ impl RecoverySession {
     }
 
     fn retain_failed_delivery_evidence(&self) -> bool {
-        result_recovery::has_missing_results(&self.recipe)
-            || (self.recipe.exit_code == Some(0)
-                && self
-                    .recipe
-                    .phases
-                    .iter()
-                    .any(|phase| phase.native_outputs.is_some() && !phase.complete))
-            || (self.recipe.cargo_output_capture.is_some()
-                && self.recipe.exit_code == Some(0)
-                && self
-                    .recipe
-                    .phases
-                    .iter()
-                    .any(|phase| phase.output_gate && !phase.complete))
+        self.recipe.retain_failed_delivery_evidence()
     }
     async fn discard_completion_receipts(&self) {
         // Retained source custody protects the original completion too. Keep
@@ -2509,10 +5624,11 @@ impl RecoverySession {
 
 fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
     let lease = writer.snapshot();
-    let mut recipe: RecoveryRecipe = serde_json::from_value(
+    let mut recipe = decode_recipe_value(
         lease
             .recovery
             .context("job has no durable source/retrieval recipe")?,
+        writer.recovery_ownership.as_deref(),
     )?;
     recipe.validate_backend()?;
     // Leases written before bd-4d1hs may carry a trailing-slash root that the
@@ -2522,11 +5638,22 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
         *root = super::super::ssh::canonical_source_authority_root(root);
     }
     anyhow::ensure!(
-        recipe.version == 2
-            && recipe.wrapper_id == lease.identity.local_wrapper_id
+        recipe.wrapper_id == lease.identity.local_wrapper_id
             && Some(recipe.build_id) == lease.identity.remote_build_id
             && lease.worker_id.as_deref() == Some(recipe.worker.id.as_str()),
         "recovery recipe identity mismatch or unsupported source ownership version"
+    );
+    recipe.validate_operation()?;
+    // Structural validation only: an unavailable output root must not prevent
+    // cancellation or retirement of a job that has not exposed any outputs.
+    // Publication rechecks the original physical root before every write.
+    recipe.validate_result_destination_contract()?;
+    recipe.validate_fresh_job_results_contract()?;
+    recipe.validate_cargo_retrieval_policy()?;
+    anyhow::ensure!(
+        recipe.source_cancellation_settled != Some(true)
+            || (recipe.returned.is_some_and(|exit| exit != 0) && recipe.source_resources_retired()),
+        "source cancellation settlement contradicts failed delivery or resource retirement evidence"
     );
     validate_retained_source_intent(
         &recipe.source_roots,
@@ -2542,6 +5669,31 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
             .as_ref()
             .is_none_or(|path| path.is_absolute()),
         "persisted retrieval staging directory must be absolute"
+    );
+    if let Some(staging) = &recipe.staging_ownership {
+        let marker_prefix = format!(
+            "{}:{}:{}:",
+            recipe.wrapper_id, recipe.build_id, recipe.identity
+        );
+        anyhow::ensure!(
+            staging.base.is_absolute()
+                && recipe
+                    .transfer
+                    .retrieval_staging_dir
+                    .as_ref()
+                    .is_none_or(|base| base == &staging.base)
+                && staging
+                    .marker
+                    .strip_prefix(&marker_prefix)
+                    .is_some_and(|nonce| {
+                        nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }),
+            "retrieval staging ownership does not match its original recipe"
+        );
+    }
+    anyhow::ensure!(
+        !recipe.staging_released || (recipe.retired && recipe.staging_ownership.is_some()),
+        "retrieval staging release has no durable retirement and ownership proof"
     );
     anyhow::ensure!(
         recipe.retained_materialized.is_none() || recipe.retained_root.is_some(),
@@ -2575,10 +5727,14 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
         "Cargo output evidence is attached to an unrelated recovery phase"
     );
     if let Some(project) = recipe.caller_json_policy.as_ref() {
+        let local_source = recipe.caller_local_source_root();
         anyhow::ensure!(
             recipe.prepared
                 && project.is_absolute()
                 && !project.to_string_lossy().chars().any(char::is_control)
+                && local_source.is_absolute()
+                && !local_source.to_string_lossy().chars().any(char::is_control)
+                && recipe.project_root.starts_with(local_source)
                 && !WorkerPlatform::from_worker(&recipe.worker).is_windows()
                 && recipe
                     .cargo_output_capture
@@ -2588,7 +5744,9 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
         );
     } else {
         anyhow::ensure!(
-            recipe.cargo_stderr.is_none() && recipe.caller_delivery.is_none(),
+            recipe.cargo_stderr.is_none()
+                && recipe.caller_delivery.is_none()
+                && recipe.caller_json_local_source_root.is_none(),
             "retained caller Cargo output has no original opt-in policy"
         );
     }
@@ -2627,6 +5785,44 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
         );
     }
     result_recovery::validate_missing_results(&recipe)?;
+    if let Some(capture) = &recipe.build_system_output_capture {
+        let mut projects = recipe.phases.iter().filter(|phase| phase.name == "project");
+        let project = projects
+            .next()
+            .context("build output capture has no project phase")?;
+        anyhow::ensure!(
+            recipe.prepared
+                && projects.next().is_none()
+                && BuildSystemOutputDiscovery::for_command(recipe.kind, &capture.command).is_some()
+                && !WorkerPlatform::from_worker(&recipe.worker).is_windows()
+                && project.local == recipe.project_root
+                && !project.custom_target
+                && project.result_dir.is_none()
+                && project.native_outputs.is_none()
+                && project.cargo_outputs.is_none()
+                && (!capture.graph_available
+                    || (capture.resolved
+                        && recipe
+                            .phases
+                            .iter()
+                            .filter(|phase| phase.custom_target)
+                            .all(|phase| {
+                                phase.complete
+                                    && phase.patterns.is_empty()
+                                    && phase.pending.is_none()
+                                    && phase.published.is_empty()
+                            })))
+                && (capture.resolved
+                    || (!project.complete
+                        && project.pending.is_none()
+                        && project.published.is_empty()
+                        && recipe.returned != Some(0)))
+                && (!capture.resolved || (recipe.execution_started && recipe.exit_code == Some(0))),
+            "build output capture contradicts its admitted publication state"
+        );
+    }
+    recipe.validate_go_delivery(recipe.returned)?;
+    recipe.validate_go_coverage_contract()?;
     for phase in &recipe.phases {
         if let Some(contract) = &phase.native_outputs {
             anyhow::ensure!(
@@ -2649,7 +5845,19 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
 /// Once execution might have started, only its exact completion can retire it.
 pub(crate) async fn cancel_preparation(writer: &DurableLeaseWriter) -> anyhow::Result<bool> {
     let recipe = load_recipe(writer)?;
+    // A complete source-only upload is an independent successful operation.
+    // Lost release acknowledgments must retain that checkpoint for exact
+    // release recovery, never turn it into cancelled preparation.
+    if recipe.source_sync_complete() {
+        return Ok(false);
+    }
     if recipe.retired {
+        RecoverySession {
+            recipe,
+            writer: writer.clone(),
+        }
+        .reconcile_source_cancellation()
+        .await?;
         return Ok(true);
     }
     if recipe.execution_started {
@@ -2667,14 +5875,23 @@ pub(crate) async fn cancel_preparation(writer: &DurableLeaseWriter) -> anyhow::R
 
 /// Cancel the job's source grant (and pair), reap its remote tree, and retire
 /// the recipe with a build-error exit. Callers must have proven that nothing
-/// of the job can still run remotely: execution never started, or the probe in
-/// `remote_execution_lost` found it gone.
+/// of the job can still run remotely: execution never started, its exact
+/// completion was read, or `remote_execution_lost` found it gone.
 async fn cancel_source_grant(mut session: RecoverySession) -> anyhow::Result<bool> {
+    session.validate_cancellation_pair()?;
+    // Preserve the obligation even when SSH loses the cancellation reply or
+    // the wrapper dies after worker retirement. Executed-but-lost attempts use
+    // this path too, so preparation_cancelled alone cannot identify it.
+    let mut next_recipe = session.recipe.clone();
+    next_recipe.source_cancellation_settled = Some(false);
+    session.persist_next_recipe(next_recipe)?;
+    let namespace = session.bind_source_namespace().await?;
     let worker = session.recipe.worker.clone();
     let owned = super::super::ssh::cancel_remote_source_authority_intent(
         &worker,
         &session.recipe.source_roots,
         &session.recipe.identity,
+        namespace,
     )
     .await?;
     let mut pair = if let Some((root, token)) = session.recipe.pair.clone() {
@@ -2683,6 +5900,7 @@ async fn cancel_source_grant(mut session: RecoverySession) -> anyhow::Result<boo
             &root,
             &token,
             Duration::from_secs(15),
+            namespace,
         )
         .await?
     } else {
@@ -2692,6 +5910,23 @@ async fn cancel_source_grant(mut session: RecoverySession) -> anyhow::Result<boo
         owned || pair.is_none(),
         "cancelled intent without a source grant cannot acquire a source pair"
     );
+    if let Some((root, token)) = &session.recipe.pair
+        && pair.is_none()
+        && (owned || session.recipe.execution_started)
+    {
+        anyhow::ensure!(
+            session.recipe.tree_retired,
+            "source cancellation cannot retire an unverified tree without its exact pair guard"
+        );
+        anyhow::ensure!(
+            session.recipe.pair_released
+                || super::super::ssh::clean_overlay_source_pair_was_released(
+                    &worker, root, token, namespace,
+                )
+                .await?,
+            "source cancellation has no exact pair release receipt; ownership retained"
+        );
+    }
     if owned {
         if let Some(pair) = pair.as_mut() {
             pair.ensure_held()?;
@@ -2705,7 +5940,7 @@ async fn cancel_source_grant(mut session: RecoverySession) -> anyhow::Result<boo
             session.recipe.identity.clone(),
             session.recipe.transfer.clone(),
         )
-        .with_source_authority_cleanup(session.recipe.identity.clone())?;
+        .with_source_authority_cleanup(session.recipe.identity.clone(), namespace)?;
         session.retire_source_tree(&pipeline).await?;
         if let Some(pair) = pair.take() {
             pair.release().await?;
@@ -2714,6 +5949,7 @@ async fn cancel_source_grant(mut session: RecoverySession) -> anyhow::Result<boo
             &worker,
             &session.recipe.source_roots,
             &session.recipe.identity,
+            namespace,
         )
         .await?;
     }
@@ -2733,6 +5969,7 @@ async fn cancel_source_grant(mut session: RecoverySession) -> anyhow::Result<boo
     session.pair_released()?;
     session.sources_released()?;
     session.returned(EXIT_BUILD_ERROR)?;
+    session.reconcile_source_cancellation().await?;
     session.retired()?;
     if session.recipe.preparation_cancelled && !session.recipe.execution_started {
         // Inert upload bytes use the same identity-bound receipt namespace.
@@ -2757,6 +5994,64 @@ pub(crate) async fn recover_job(
     Ok((exit, owned))
 }
 
+/// Complete only local daemon accounting after all worker obligations have
+/// already settled. The daemon may admit this operation while a worker is
+/// offline or explicitly disabled, so no worker recovery path is reachable.
+pub(crate) async fn recover_job_locally(
+    writer: &DurableLeaseWriter,
+) -> anyhow::Result<(i32, DurableLeaseWriter)> {
+    let owned = recovery_owner::claim_journal(writer).await?;
+    let mut socket = None;
+    let exit = recover_owned_job_locally_with_daemon(&owned, async |command: &str| {
+        if socket.is_none() {
+            let config = crate::config::load_config()?;
+            socket = Some(shellexpand::tilde(&config.general.socket_path).into_owned());
+        }
+        recovery_completion::request(socket.as_deref().expect("resolved socket"), command).await
+    })
+    .await?;
+    Ok((exit, owned))
+}
+
+async fn recover_owned_job_locally_with_daemon(
+    writer: &DurableLeaseWriter,
+    daemon: impl AsyncFnMut(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<i32> {
+    let ownership = writer
+        .recovery_ownership
+        .as_ref()
+        .context("local recovery has no journal owner")?;
+    ownership.verify()?;
+    let before = writer.snapshot();
+    // Selection happened before the child acquired the journal. Recheck the
+    // freshly claimed snapshot so a new cancellation or unfinished source
+    // obligation cannot turn a local admission into an SSH recovery attempt.
+    anyhow::ensure!(
+        rch_common::job_identity::local_terminal_settlement_candidate(&before),
+        "local recovery requires exact retired delivery and settled worker obligations; journal retained"
+    );
+    let mut session = RecoverySession {
+        recipe: load_recipe(writer)?,
+        writer: writer.clone(),
+    };
+    let exit = session
+        .recipe
+        .returned
+        .context("local recovery has no retained delivery result")?;
+    if exit == 0 {
+        // Reuse the original producer binding check, without opening any
+        // released worker path or replacing absent legacy receipt evidence.
+        session.retained_cargo_artifact_evidence()?;
+    }
+    writer.record_exit(exit)?;
+    session.release_retired_staging()?;
+    if !before.terminal_acknowledged {
+        recovery_completion::finish(writer, daemon).await?;
+    }
+    ownership.verify()?;
+    Ok(exit)
+}
+
 async fn recover_owned_job(writer: &DurableLeaseWriter) -> anyhow::Result<i32> {
     // The recipe is reloaded after claim. Persist extensions before collection
     // so a subsequent retry keeps them even without the invocation config.
@@ -2770,8 +6065,9 @@ async fn recover_owned_job(writer: &DurableLeaseWriter) -> anyhow::Result<i32> {
             session.apply_retrieval_config(&config.transfer)?;
         }
     }
-    // Resolve lazily so an already acknowledged journal stays a read-only
-    // operation, but pin the chosen endpoint across the entire handoff.
+    // Resolve lazily: an acknowledged cancellation reconciles worker metadata,
+    // but does not need to reopen completed daemon accounting. Ordinary
+    // acknowledged delivery remains a local operation.
     let mut socket = None;
     Box::pin(recover_owned_job_with_daemon(
         writer,
@@ -2881,10 +6177,227 @@ async fn recover_job_with_daemon(
     Ok(exit)
 }
 
+async fn retire_already_released_source_grant(
+    session: &mut RecoverySession,
+    writer: &DurableLeaseWriter,
+    observed_exit: Option<i32>,
+) -> anyhow::Result<i32> {
+    retire_already_released_source_grant_with(session, writer, observed_exit, async |session| {
+        session.reconcile_source_cancellation().await
+    })
+    .await
+}
+
+async fn retire_already_released_source_grant_with(
+    session: &mut RecoverySession,
+    writer: &DurableLeaseWriter,
+    observed_exit: Option<i32>,
+    mut reconcile: impl AsyncFnMut(&mut RecoverySession) -> anyhow::Result<()>,
+) -> anyhow::Result<i32> {
+    if let Some(exit) = observed_exit {
+        session.completed(exit)?;
+    }
+    let retired_exit = if result_recovery::has_missing_results(&session.recipe) {
+        EXIT_ARTIFACT_TRANSFER_FAILED
+    } else if let Some(existing) = writer.snapshot().exit_code.filter(|code| *code != 0) {
+        existing
+    } else if observed_exit == Some(0) || session.recipe.exit_code == Some(0) {
+        EXIT_ARTIFACT_TRANSFER_FAILED
+    } else {
+        observed_exit
+            .or(session.recipe.exit_code)
+            .unwrap_or(EXIT_BUILD_ERROR)
+    };
+    tracing::warn!(
+        identity = %session.recipe.identity,
+        worker = %session.recipe.worker.id,
+        ?observed_exit,
+        retired_exit,
+        "source grant was already released before outputs were returned; retiring lease without reopening worker paths"
+    );
+    if !session.recipe.tree_retired {
+        session.tree_retired()?;
+    }
+    if !session.recipe.pair_released {
+        session.pair_released()?;
+    }
+    if !session.recipe.sources_released {
+        session.sources_released()?;
+    }
+    session.returned(retired_exit)?;
+    // Cancellation may have durably released the worker before the process
+    // died between sources_released and returned. Complete its remaining
+    // metadata obligation before the retirement/acknowledgement gates.
+    reconcile(session).await?;
+    session.retired()?;
+    session.discard_completion_receipts().await;
+    Ok(retired_exit)
+}
+
+async fn settle_already_released_source_grant(
+    session: &mut RecoverySession,
+    writer: &DurableLeaseWriter,
+    observed_exit: Option<i32>,
+) -> anyhow::Result<Option<i32>> {
+    if session.recipe.returned.is_some()
+        || session.recipe.source_roots.is_empty()
+        || (session.recipe.retained_root.is_some() && !session.recipe.tree_retired)
+    {
+        return Ok(None);
+    }
+    let worker = session.recipe.worker.clone();
+    let namespace = session.bind_source_namespace().await?;
+    if !session.recipe.sources_released
+        && !super::super::ssh::remote_source_authority_was_released(
+            &worker,
+            &session.recipe.source_roots,
+            &session.recipe.identity,
+            namespace,
+        )
+        .await?
+    {
+        return Ok(None);
+    }
+    if !session.recipe.pair_released
+        && let Some((root, token)) = session.recipe.pair.clone()
+        && !super::super::ssh::clean_overlay_source_pair_was_released(
+            &worker, &root, &token, namespace,
+        )
+        .await?
+    {
+        return Ok(None);
+    }
+    retire_already_released_source_grant(session, writer, observed_exit)
+        .await
+        .map(Some)
+}
+
+/// Whether a local `session.publish` error in detached recovery (`recover_owned_job_with_daemon`)
+/// is a permanent local output-tree / `.rch-return` refusal that cannot improve on retry.
+///
+/// Transient or environmental errors (cancellation, lock contention, alias race while waiting
+/// for the lock, storage exhaustion, or journal write failures) return `false` so recovery
+/// keeps the source claim and remains retryable. Permanent local output-tree refusals
+/// (e.g. a dangling symlink in `phase.local`, a pre-`96ca9bf3` `0644` `.rch-return-<id>`
+/// temporary, a symlinked ancestor inside the output root, or conflicting local ownership)
+/// return `true` so `recover_owned_job_with_daemon` can retire the build as
+/// `EXIT_ARTIFACT_TRANSFER_FAILED`, release the worker source claim, and retain the staged
+/// outputs locally (`bd-7e3bt`).
+fn publication_failure_is_terminal_in_recovery(error: &anyhow::Error) -> bool {
+    if error.is::<publication_runtime::PublicationCancelled>() {
+        return false;
+    }
+    let detail = format!("{error:#}");
+    const TERMINAL_REFUSALS: &[&str] = &[
+        "cannot resolve existing output root entry ",
+        "output publication root has a non-directory component:",
+        "output publication requires a Unix directory path:",
+        "retained output is not a private partial copy or a complete correctly-permissioned copy",
+        "retained publication copy is not the exact staged prefix",
+        "publication copy identity, length, permissions or links changed",
+        "publication copy directory changed",
+        "retained publication prefix changed during validation",
+        "publication copy changed before writable open",
+        "retained temporary is not a regular file",
+        "retained output temporary is not a regular file:",
+        "retained output temporary permissions or links changed:",
+        "retained output temporary permissions changed",
+        "held retained temporary permissions differ from staged output",
+        "prepared output is not a regular file",
+        "prepared output identity, permissions or links changed",
+        "prepared output bytes changed:",
+        "prepared output length changed",
+        "output ownership changed at ",
+        "interrupted output publication cannot prove ownership at ",
+        "output changed while publishing ",
+        "output is not a regular file:",
+        "output ancestor is a symlink:",
+        "output ancestor is not a directory:",
+        "output ancestor escaped its phase root",
+        "output parent is not a directory",
+        "output publication requires a root-relative file path",
+        "internal source archive has a pending publication",
+        "outside the artifact policy",
+    ];
+    TERMINAL_REFUSALS
+        .iter()
+        .any(|needle| detail.contains(needle))
+}
+
 async fn recover_owned_job_with_daemon(
     writer: &DurableLeaseWriter,
-    mut daemon: impl AsyncFnMut(&str) -> anyhow::Result<String>,
+    daemon: impl AsyncFnMut(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<i32> {
+    recover_owned_job_with_reconciliation(writer, daemon, async |session| {
+        session.discover_terminal_source_cancellation().await?;
+        session.reconcile_source_cancellation().await
+    })
+    .await
+}
+
+async fn recover_owned_job_with_reconciliation(
+    writer: &DurableLeaseWriter,
+    daemon: impl AsyncFnMut(&str) -> anyhow::Result<String>,
+    reconcile: impl AsyncFnMut(&mut RecoverySession) -> anyhow::Result<()>,
+) -> anyhow::Result<i32> {
+    let exit = Box::pin(recover_owned_job_until_retired(writer)).await?;
+    finish_recovered_delivery_with(writer, exit, daemon, reconcile).await
+}
+
+/// Every detached recovery outcome passes this boundary. A legacy cancellation
+/// can have retired its resources and returned a failure before its process
+/// died or daemon accounting failed. Discover/checkpoint that worker obligation
+/// before acknowledgement removes the lease from background recovery selection.
+/// Existing terminal retries use the same proof without reopening accounting.
+async fn finish_recovered_delivery_with(
+    writer: &DurableLeaseWriter,
+    exit: i32,
+    mut daemon: impl AsyncFnMut(&str) -> anyhow::Result<String>,
+    mut reconcile: impl AsyncFnMut(&mut RecoverySession) -> anyhow::Result<()>,
+) -> anyhow::Result<i32> {
+    let ownership = writer
+        .recovery_ownership
+        .as_ref()
+        .context("recovery completion has no journal owner")?;
+    ownership.verify()?;
+    let before = writer.snapshot();
+    let recipe = load_recipe(writer)?;
+    anyhow::ensure!(
+        recipe.retired
+            && recipe.returned == Some(exit)
+            && recipe.source_resources_retired()
+            && recipe.build_id > 0
+            && !recipe.worker.id.as_str().is_empty()
+            && before.state != rch_common::job_identity::JobLifecycleState::FailedBeforeAdmission
+            && (!before.terminal_acknowledged
+                || (before.state == rch_common::job_identity::JobLifecycleState::Finished
+                    && before.exit_code == Some(exit))),
+        "recovery completion contradicts exact delivery or applicable resource retirement"
+    );
+    writer.record_exit(exit)?;
+    let mut session = RecoverySession {
+        recipe,
+        writer: writer.clone(),
+    };
+    reconcile(&mut session).await?;
+    ownership.verify()?;
+    let after = writer.snapshot();
+    anyhow::ensure!(
+        after.identity == before.identity
+            && after.worker_id == before.worker_id
+            && after.exit_code == Some(exit)
+            && after.terminal_acknowledged == before.terminal_acknowledged,
+        "recovery completion changed during source reconciliation"
+    );
+    session.release_retired_staging()?;
+    if !before.terminal_acknowledged {
+        recovery_completion::finish(writer, &mut daemon).await?;
+    }
+    ownership.verify()?;
+    Ok(exit)
+}
+
+async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow::Result<i32> {
     // Hold one journal owner across the ENTIRE detached recovery, including
     // worker probes, source release and final daemon reservation reconciliation.
     // claim reloads the latest disk state after acquisition and never mistakes
@@ -2919,28 +6432,52 @@ async fn recover_owned_job_with_daemon(
             .returned
             .context("terminal recovery lacks a delivery result")?;
         anyhow::ensure!(
-            session.recipe.retired && lease.exit_code == Some(exit),
+            session.recipe.retired
+                && lease.state == rch_common::job_identity::JobLifecycleState::Finished
+                && lease.exit_code == Some(exit)
+                && (session.recipe.source_roots.is_empty() || session.recipe.sources_released)
+                && (session.recipe.pair.is_none() || session.recipe.pair_released)
+                && (session.recipe.retire_root.is_none() || session.recipe.tree_retired),
             "terminal recovery contradicts its retained delivery/retirement evidence"
         );
         let worker = session.recipe.worker.clone();
         session.collect_rtk_output(&worker).await?;
         return Ok(exit);
     }
+    if session.recipe.retired {
+        // Source/tree/pair work is already checkpointed. The common completion
+        // boundary validates that proof and settles remaining metadata before
+        // daemon acknowledgement, including a retry with a pending obligation.
+        return session
+            .recipe
+            .returned
+            .context("retired recovery lacks a delivery result");
+    }
+    if session.recipe.source_sync_complete() {
+        session.finish_source_sync().await?;
+        return Ok(0);
+    }
     if !session.recipe.execution_started {
         cancel_preparation(writer).await?;
-        writer.record_exit(EXIT_BUILD_ERROR)?;
-        recovery_completion::finish(writer, &mut daemon).await?;
         return Ok(EXIT_BUILD_ERROR);
     }
     if let Some(exit) = session.recipe.returned {
         let worker = session.recipe.worker.clone();
         session.collect_rtk_output(&worker).await?;
         session.retire_returned().await?;
-        writer.record_exit(exit)?;
-        recovery_completion::finish(writer, &mut daemon).await?;
         return Ok(exit);
     }
+    if let Some(exit) = session.resume_retired_source_pair_cancellation().await? {
+        return Ok(exit);
+    }
+    if session.recipe.sources_released
+        && (session.recipe.pair.is_none() || session.recipe.pair_released)
+        && (session.recipe.retained_root.is_none() || session.recipe.tree_retired)
+    {
+        return retire_already_released_source_grant(&mut session, writer, None).await;
+    }
     let worker = session.recipe.worker.clone();
+    let namespace = session.bind_source_namespace().await?;
     let base = TransferPipeline::new(
         session.recipe.project_root.clone(),
         "recovery".into(),
@@ -2958,48 +6495,55 @@ async fn recover_owned_job_with_daemon(
                 &worker,
                 &session.recipe.identity,
                 &session.recipe.completion,
+                namespace,
             )
             .await?
         {
+            if let Some(retired_exit) =
+                settle_already_released_source_grant(&mut session, writer, None).await?
+            {
+                return Ok(retired_exit);
+            }
             tracing::warn!(
                 identity = %session.recipe.identity,
                 worker = %worker.id,
                 "remote execution ended without a completion receipt; retiring it as failed"
             );
             cancel_source_grant(session).await?;
-            writer.record_exit(EXIT_BUILD_ERROR)?;
-            recovery_completion::finish(writer, &mut daemon).await?;
             return Ok(EXIT_BUILD_ERROR);
         }
-        anyhow::bail!(
-            "same-id remote execution has no durable completion yet; command was not replayed"
-        );
+        // This observation is expected when a wrapper dies before its worker
+        // settles. Keep the source claim and retry without replaying the job.
+        // The daemon distinguishes this typed pending state from failures so
+        // an early safe probe does not impose a ten-minute failure backoff.
+        return Err(rch_common::job_recovery::WorkerSettlementPending.into());
     };
-    // The grant can be cancelled after execution completed: a wrapper that
-    // dies between finish-cancel and persisting its retirement leaves the
-    // worker receipt and this journal behind. Reattaching the cancelled grant
-    // is refused forever, so every recovery failed and the lease never
-    // settled (bd-ey7fr). finish-cancel ran only after the tree was retired,
-    // so no outputs remain to collect: retire the job as failed instead.
-    if session.recipe.pair.is_none()
-        && !session.recipe.source_roots.is_empty()
-        && super::super::ssh::remote_source_intent_was_cancelled(
-            &worker,
-            &session.recipe.source_roots,
-            &session.recipe.identity,
-        )
+    // A legacy cancellation can stop before finish-cancel or lose its
+    // completed receipt to retention. Its exact marker still denies normal
+    // recovery. This completion proves the execution ended, but only the
+    // drained cancellation protocol below can grant cleanup and retire it.
+    if session
+        .checkpoint_completed_source_cancellation_with(exit, async |worker, roots, identity| {
+            super::super::ssh::remote_source_intent_has_cancellation(
+                worker, roots, identity, namespace,
+            )
+            .await
+        })
         .await?
     {
         tracing::warn!(
             identity = %session.recipe.identity,
             worker = %worker.id,
             remote_exit = exit,
-            "source grant was cancelled after execution; retiring it as failed without collecting outputs"
+            "resuming source cancellation after execution; retiring it as failed without collecting outputs"
         );
         cancel_source_grant(session).await?;
-        writer.record_exit(EXIT_BUILD_ERROR)?;
-        recovery_completion::finish(writer, &mut daemon).await?;
         return Ok(EXIT_BUILD_ERROR);
+    }
+    if let Some(retired_exit) =
+        settle_already_released_source_grant(&mut session, writer, Some(exit)).await?
+    {
+        return Ok(retired_exit);
     }
     let mut pair = if let Some((root, token)) = &session.recipe.pair {
         Some(
@@ -3008,6 +6552,7 @@ async fn recover_owned_job_with_daemon(
                 root,
                 token,
                 Duration::from_secs(15),
+                namespace,
             )
             .await?,
         )
@@ -3020,12 +6565,34 @@ async fn recover_owned_job_with_daemon(
         pair.as_mut(),
         &session.recipe.identity,
         Duration::from_secs(15),
+        namespace,
     )
     .await?;
-    let base = base.with_source_authority(session.recipe.identity.clone())?;
+    let base = base.with_source_authority_in(session.recipe.identity.clone(), namespace)?;
     session.completed(exit)?;
     session.collect_rtk_output(&worker).await?;
     let command_exit = exit;
+    let mut rejected_go_coverage = false;
+    let go_coverage_present = match session.collect_go_coverage(&base, &worker).await {
+        Ok(present) => present,
+        Err(error) if error.is::<GoCoverageEvidenceRejected>() => {
+            eprintln!(
+                "[RCH] recovered Go coverage evidence was rejected: {error:#}; \
+                 no report published (exit {EXIT_ARTIFACT_TRANSFER_FAILED})"
+            );
+            rejected_go_coverage = true;
+            exit = EXIT_ARTIFACT_TRANSFER_FAILED;
+            false
+        }
+        Err(error) => return Err(error),
+    };
+    // A failed graph probe must not withhold separately declared reports.
+    // Publish those phases below, then retain this retryable discovery error
+    // before retirement can release the source grant or completion receipt.
+    let build_output_error = session
+        .collect_build_system_outputs(&base, &worker)
+        .await
+        .err();
     session.collect_cargo_stderr(&base, &worker).await?;
     if let Err(error) = session.validate_shared_results() {
         eprintln!(
@@ -3127,7 +6694,11 @@ async fn recover_owned_job_with_daemon(
     for index in 0..session.recipe.phases.len() {
         let phase = session.recipe.phases[index].clone();
         if phase.complete
-            || ((command_exit != 0 || rejected_cargo_evidence) && phase.result_dir.is_none())
+            || (((command_exit != 0 && !(go_coverage_present && phase.name == "project"))
+                || rejected_go_coverage
+                || rejected_cargo_evidence
+                || build_output_error.is_some())
+                && phase.result_dir.is_none())
         {
             continue;
         }
@@ -3140,7 +6711,7 @@ async fn recover_owned_job_with_daemon(
             .with_remote_path_override(phase.remote.clone())
             .with_retrieval_reference_root(phase.local.clone())
             .with_local_root(session.stage(index));
-        std::fs::create_dir_all(session.stage(index))?;
+        session.prepare_staging(index)?;
         if phase.result_dir.is_some() {
             // The completion receipt and recovered source grant above fence
             // the producer. Absence is now a failed output contract, not an
@@ -3212,11 +6783,13 @@ async fn recover_owned_job_with_daemon(
                 // every retry. Publish nothing further, then retire normally.
                 let rejection = if let Err(error) = session.verify_cargo_outputs(index) {
                     Some(format!("recovered Cargo outputs are incomplete: {error:#}"))
-                } else if sync_back_verified_zero_build_outputs(
+                } else if verified_zero_outputs_after_cargo_receipt(
                     &retrieved.manifest_regular_files,
                     retrieved.matched_regular_files,
                     session.recipe.kind,
                     phase.custom_target,
+                    session.recipe.pinned_triple.as_deref(),
+                    phase.cargo_outputs.as_ref(),
                 ) || (session.recipe.package_archive
                     && retrieved.matched_regular_files == Some(0))
                 {
@@ -3250,7 +6823,21 @@ async fn recover_owned_job_with_daemon(
                 }
             }
         }
-        session.publish(&phase.name).await?;
+        if let Err(error) = session.publish(&phase.name).await {
+            if !publication_failure_is_terminal_in_recovery(&error) {
+                return Err(error);
+            }
+            eprintln!(
+                "[RCH] recovered output publication refused ({}): {error:#}; \
+                 treating the recovered build as failed (exit {EXIT_ARTIFACT_TRANSFER_FAILED})",
+                phase.name
+            );
+            exit = EXIT_ARTIFACT_TRANSFER_FAILED;
+            break;
+        }
+    }
+    if let Some(error) = build_output_error {
+        return Err(error.context("build output discovery remains pending after result collection"));
     }
     // Publication is the durable terminal boundary. Retirement can be retried
     // independently and must never cause a second output write.
@@ -3265,8 +6852,6 @@ async fn recover_owned_job_with_daemon(
     session.sources_released()?;
     session.retired()?;
     session.discard_completion_receipts().await;
-    writer.record_exit(exit)?;
-    recovery_completion::finish(writer, &mut daemon).await?;
     Ok(exit)
 }
 
@@ -3301,6 +6886,7 @@ mod tests {
             host: "unreachable.invalid".into(),
             user: "worker".into(),
             identity_file: "/unused/test-key".into(),
+            remote_base: None,
             total_slots: 1,
             priority: 100,
             tags: Vec::new(),
@@ -3345,6 +6931,1696 @@ mod tests {
         )
         .unwrap();
         (directory, writer, worker)
+    }
+
+    fn fresh_results_fixture() -> (
+        tempfile::TempDir,
+        RecoverySession,
+        rch_common::job_results::JobResultsPreparationRequest,
+    ) {
+        let (directory, writer, worker) = admitted_preparation_fixture();
+        let remote = "/data/projects/source-recovery";
+        let result_dirs = vec![PathBuf::from("reports"), PathBuf::from("out/shards")];
+        let request =
+            crate::hook::fresh_job_results::request(remote, remote, &result_dirs).unwrap();
+        let roots = vec![remote.to_owned(), request.retention_root.clone()];
+        RecoverySession::begin(
+            &writer,
+            &worker,
+            roots.clone(),
+            None,
+            None,
+            None,
+            TransferConfig::default(),
+            directory.path().to_owned(),
+            "abc123".into(),
+        )
+        .unwrap();
+        let pipeline = TransferPipeline::new(
+            directory.path().to_owned(),
+            "fresh-result-recovery".into(),
+            "fresh-result-recovery".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(remote);
+        let session = RecoverySession::prepare(
+            &writer,
+            &worker,
+            &pipeline,
+            roots,
+            None,
+            None,
+            None,
+            TransferConfig::default(),
+            directory.path().to_owned(),
+            None,
+            Some(CompilationKind::Job),
+            "./run-gate",
+            &result_dirs,
+            "abc123".into(),
+        )
+        .unwrap();
+        (directory, session, request)
+    }
+
+    fn fresh_results_receipt(
+        request: &rch_common::job_results::JobResultsPreparationRequest,
+    ) -> rch_common::job_results::JobResultsPreparationResponse {
+        use rch_common::job_results::{
+            JobResultsPreparationResponse, JobResultsPreparationResult, PreviousResultDirectory,
+            SCHEMA_VERSION,
+        };
+        JobResultsPreparationResponse {
+            schema_version: SCHEMA_VERSION,
+            request: request.clone(),
+            results: request
+                .result_dirs
+                .iter()
+                .map(|directory| JobResultsPreparationResult {
+                    result_dir: directory.clone(),
+                    previous: PreviousResultDirectory::Retained,
+                    retained_path: Some(format!("{}/old/{directory}", request.retention_root)),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn fresh_job_results_require_durable_exact_receipt_before_execution() {
+        let (_directory, mut session, request) = fresh_results_fixture();
+        session.require_fresh_job_results(&request).unwrap();
+        let mut restored = reload_publication(&session);
+        let before = restored.writer.snapshot().recovery;
+        assert!(restored.starting_execution().is_err());
+        assert_eq!(restored.writer.snapshot().recovery, before);
+        assert!(!restored.recipe.execution_started);
+
+        let receipt = fresh_results_receipt(&request);
+        let mut unrelated = receipt.clone();
+        unrelated.results.reverse();
+        assert!(restored.accept_fresh_job_results(&unrelated).is_err());
+        assert_eq!(restored.writer.snapshot().recovery, before);
+        restored.accept_fresh_job_results(&receipt).unwrap();
+        let mut ready = reload_publication(&restored);
+        assert_eq!(
+            ready.recipe.fresh_job_results.as_ref().unwrap().receipt,
+            Some(receipt.clone())
+        );
+        ready.starting_execution().unwrap();
+        let mut started = reload_publication(&ready);
+        assert!(started.recipe.execution_started);
+        let before = started.writer.snapshot().recovery;
+        assert!(started.accept_fresh_job_results(&receipt).is_err());
+        assert!(started.require_fresh_job_results(&request).is_err());
+        assert_eq!(started.writer.snapshot().recovery, before);
+    }
+
+    #[test]
+    fn fresh_job_results_refuse_unbound_grants_outputs_and_platforms() {
+        for invalid in ["grant", "output", "kind", "platform", "namespace"] {
+            let (_directory, mut session, request) = fresh_results_fixture();
+            match invalid {
+                "grant" => session
+                    .recipe
+                    .source_roots
+                    .retain(|root| root != &request.retention_root),
+                "output" => session.recipe.phases[0].result_dir = Some("unrelated".into()),
+                "kind" => session.recipe.kind = Some(CompilationKind::CargoBuild),
+                "platform" => session.recipe.worker.tags.push("os:macos".into()),
+                "namespace" => session.recipe.source_authority_namespace = None,
+                _ => unreachable!(),
+            }
+            let before = session.writer.snapshot().recovery;
+            assert!(
+                session.require_fresh_job_results(&request).is_err(),
+                "{invalid}"
+            );
+            assert!(session.recipe.fresh_job_results.is_none(), "{invalid}");
+            assert_eq!(session.writer.snapshot().recovery, before, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn fresh_job_results_recovery_refuses_missing_or_forged_execution_receipts() {
+        for forge_receipt in [false, true] {
+            let (_directory, mut session, request) = fresh_results_fixture();
+            session.require_fresh_job_results(&request).unwrap();
+            if forge_receipt {
+                let receipt = fresh_results_receipt(&request);
+                session.accept_fresh_job_results(&receipt).unwrap();
+                session
+                    .recipe
+                    .fresh_job_results
+                    .as_mut()
+                    .unwrap()
+                    .receipt
+                    .as_mut()
+                    .unwrap()
+                    .results[0]
+                    .retained_path = Some("/another/job".into());
+            }
+            session.recipe.execution_started = true;
+            // Corrupt on-disk evidence must fail the normal decoder as well as
+            // the full recovery loader; neither may reinterpret this as an
+            // ordinary merge-style job after a client restart.
+            session.persist().unwrap();
+            assert!(load_recipe(&session.writer).is_err());
+            assert!(
+                publication_state::decode_recipe_value(
+                    session.writer.snapshot().recovery.unwrap(),
+                    None,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_job_results_cancelled_preparation_rejects_late_receipt() {
+        let (_directory, mut session, request) = fresh_results_fixture();
+        session.require_fresh_job_results(&request).unwrap();
+        session.recipe.preparation_cancelled = true;
+        session.persist().unwrap();
+        let mut cancelled = reload_publication(&session);
+        let before = cancelled.writer.snapshot().recovery;
+        assert!(
+            cancelled
+                .accept_fresh_job_results(&fresh_results_receipt(&request))
+                .is_err()
+        );
+        assert!(cancelled.starting_execution().is_err());
+        assert_eq!(cancelled.writer.snapshot().recovery, before);
+    }
+
+    #[test]
+    fn diagnostic_recovery_skips_automatic_artifacts_but_keeps_declared_results() {
+        let _guard = test_guard!();
+        for (kind, command) in [
+            (CompilationKind::CargoCheck, "cargo check --workspace"),
+            (
+                CompilationKind::CargoClippy,
+                "cargo clippy --all-targets -- -D warnings",
+            ),
+        ] {
+            for forwarded_target in [false, true] {
+                for declared_results in [false, true] {
+                    let (directory, writer, worker) = preparation_fixture();
+                    let remote_source = "/data/projects/source-recovery";
+                    let target = directory.path().join("separate-target");
+                    let result_dirs = if declared_results {
+                        vec![PathBuf::from("reports")]
+                    } else {
+                        Vec::new()
+                    };
+                    let pipeline = TransferPipeline::new(
+                        directory.path().to_owned(),
+                        "diagnostic-recovery".into(),
+                        "diagnostic-recovery".into(),
+                        TransferConfig::default(),
+                    )
+                    .with_remote_path_override(remote_source);
+                    let session = RecoverySession::prepare(
+                        &writer,
+                        &worker,
+                        &pipeline,
+                        vec![remote_source.into()],
+                        None,
+                        None,
+                        None,
+                        TransferConfig::default(),
+                        directory.path().to_owned(),
+                        forwarded_target.then_some(target.as_path()),
+                        Some(kind),
+                        command,
+                        &result_dirs,
+                        "abc123".into(),
+                    )
+                    .unwrap();
+                    let restored: RecoveryRecipe = serde_json::from_value(
+                        writer.snapshot().recovery.expect("persisted output policy"),
+                    )
+                    .unwrap();
+                    for recipe in [&session.recipe, &restored] {
+                        assert!(recipe.prepared);
+                        assert_eq!(recipe.kind, Some(kind));
+                        assert_eq!(recipe.source_roots, [remote_source]);
+                        assert!(!recipe.sources_released);
+                        assert!(!recipe.retired);
+                        assert!(recipe.cargo_output_capture.is_none());
+                        assert_eq!(recipe.phases.len(), usize::from(declared_results));
+                        if declared_results {
+                            let phase = &recipe.phases[0];
+                            assert_eq!(phase.name, "result:reports");
+                            assert_eq!(phase.result_dir.as_deref(), Some(Path::new("reports")));
+                            assert_eq!(phase.local, directory.path());
+                            assert_eq!(phase.remote, remote_source);
+                            assert!(!phase.complete);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_remote_base_recovery_keeps_source_authority_and_cwd_outputs_separate() {
+        let _guard = test_guard!();
+        let (directory, writer, mut worker) = admitted_preparation_fixture();
+        let selected_base = "/Users/builder/.cache/rch";
+        worker.remote_base = Some(selected_base.into());
+        let transfer = TransferConfig {
+            remote_base: selected_base.into(),
+            max_transfer_time_ms: Some(138_000),
+            ..TransferConfig::default()
+        };
+        let repository_root = directory.path().join("checkout");
+        let spec = CleanOverlaySpec {
+            repository_root: repository_root.clone(),
+            invocation_directory: "crates/app/src".into(),
+            base_commit: "a".repeat(40),
+            tree_object: "b".repeat(40),
+            overlay_paths: Vec::new(),
+            overlay_deletions: Vec::new(),
+            overlay_fingerprint: "c".repeat(64),
+            submodules: Vec::new(),
+            dependencies: Vec::new(),
+            primary_directory: None,
+        };
+        std::fs::create_dir_all(spec.invocation_root()).unwrap();
+        let remote_source = "/Users/builder/.cache/rch/selected/app";
+        let remote_target = "/Users/builder/.cache/rch/targets/subdirectory-pool";
+        let source_roots = vec![remote_source.to_owned(), remote_target.to_owned()];
+        let identity = "0123456789abcdef0123456789abcdef";
+        RecoverySession::begin(
+            &writer,
+            &worker,
+            source_roots.clone(),
+            None,
+            Some(remote_source.into()),
+            None,
+            transfer.clone(),
+            spec.invocation_root(),
+            identity.into(),
+        )
+        .unwrap();
+        let source = TransferPipeline::new(
+            repository_root,
+            "subdirectory".into(),
+            identity.into(),
+            transfer.clone(),
+        )
+        .with_build_id(Some(41))
+        .with_remote_path_override(remote_source)
+        .with_remote_cargo_target_dir_override(remote_target);
+        let remote_invocation_root = spec.remote_invocation_root(remote_source);
+        let pipeline =
+            invocation_execution_pipeline(source, &spec.invocation_root(), &remote_invocation_root);
+        let remote_cwd = format!("{remote_source}/crates/app/src");
+        assert_eq!(pipeline.remote_path(), remote_cwd);
+        assert_eq!(pipeline.remote_cargo_target_dir(), remote_target);
+        assert_eq!(
+            pipeline.remote_pgid_file_path(),
+            Some(TransferPipeline::remote_pgid_file_path_for_root(
+                &remote_cwd,
+                41
+            ))
+        );
+        assert_ne!(
+            pipeline.remote_pgid_file_path(),
+            Some(TransferPipeline::remote_pgid_file_path_for_root(
+                remote_source,
+                41
+            ))
+        );
+        let local_target = spec.invocation_root().join("../../../returned-target");
+        let mut session = RecoverySession::prepare(
+            &writer,
+            &worker,
+            &pipeline,
+            source_roots.clone(),
+            None,
+            Some(remote_source.into()),
+            None,
+            transfer,
+            spec.invocation_root(),
+            Some(&local_target),
+            Some(CompilationKind::CargoBuild),
+            "cargo build --manifest-path ../Cargo.toml --target-dir ../../../returned-target",
+            &["results".into()],
+            identity.into(),
+        )
+        .unwrap();
+        // Configuration reloads may extend retrieval time or move local staging,
+        // but must never redirect the old worker grant or its completion marker.
+        worker.remote_base = Some("/Volumes/new-worker-store/rch".into());
+        let current = TransferConfig {
+            remote_base: "/srv/new-dispatcher-store/rch".into(),
+            max_transfer_time_ms: Some(900_000),
+            ..TransferConfig::default()
+        };
+        session.apply_retrieval_config(&current).unwrap();
+        let persisted = reload_publication(&session).recipe;
+        assert_eq!(persisted.worker.remote_base.as_deref(), Some(selected_base));
+        assert_ne!(persisted.worker.remote_base, worker.remote_base);
+        assert_eq!(persisted.transfer.remote_base, selected_base);
+        assert_ne!(persisted.transfer.remote_base, current.remote_base);
+        assert_eq!(persisted.transfer.max_transfer_time_ms, Some(900_000));
+        assert_eq!(
+            persisted.completion,
+            format!("{selected_base}/recovery-41-{identity}.done")
+        );
+        assert_eq!(persisted.project_root, spec.invocation_root());
+        assert_eq!(persisted.source_roots, source_roots);
+        assert_eq!(persisted.retire_root.as_deref(), Some(remote_source));
+        let target = persisted
+            .phases
+            .iter()
+            .find(|phase| phase.name == "target")
+            .unwrap();
+        assert_eq!(target.remote, remote_target);
+        assert_eq!(target.local, local_target);
+        let results = persisted
+            .phases
+            .iter()
+            .find(|phase| phase.name == "result:results")
+            .unwrap();
+        assert_eq!(results.remote, remote_cwd);
+        assert_eq!(results.local, spec.invocation_root());
+        assert_eq!(results.result_dir.as_deref(), Some(Path::new("results")));
+    }
+
+    #[tokio::test]
+    async fn new_source_intent_is_bound_before_worker_admission() {
+        let (_directory, writer, _) = preparation_fixture();
+        assert_eq!(
+            writer.snapshot().recovery.as_ref().unwrap()["source_authority_namespace"],
+            "current"
+        );
+        let before = std::fs::read(&writer.path).unwrap();
+        let mut session = RecoverySession {
+            recipe: load_recipe(&writer).unwrap(),
+            writer: writer.clone(),
+        };
+        assert_eq!(
+            session
+                .bind_source_namespace_with(async |_, _, _| {
+                    panic!("a persisted admission binding must never rediscover another namespace")
+                })
+                .await
+                .unwrap(),
+            SourceAuthorityNamespace::Current
+        );
+        assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_namespace_binding_preserves_original_evidence_and_survives_reload() {
+        for namespace in [
+            SourceAuthorityNamespace::Current,
+            SourceAuthorityNamespace::Legacy,
+        ] {
+            let (_directory, writer) = terminal_cancellation_fixture();
+            let mut original = writer.snapshot().recovery.unwrap();
+            original
+                .as_object_mut()
+                .unwrap()
+                .remove("source_authority_namespace");
+            original["source_roots"] = serde_json::json!(["/data//projects/source-recovery/"]);
+            original["future_custody"] = serde_json::json!({"keep": true});
+            writer.set_recovery(original.clone()).unwrap();
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            assert_eq!(
+                session
+                    .bind_source_namespace_with(async |_, roots, identity| {
+                        assert_eq!(roots, &["/data/projects/source-recovery"]);
+                        assert_eq!(identity, "0123456789abcdef0123456789abcdef");
+                        Ok(namespace)
+                    })
+                    .await
+                    .unwrap(),
+                namespace
+            );
+            original["source_authority_namespace"] = serde_json::to_value(namespace).unwrap();
+            assert_eq!(owned.snapshot().recovery.unwrap(), original);
+            drop(session);
+            drop(owned);
+            let reloaded = DurableLeaseWriter {
+                path: writer.path.clone(),
+                recovery_ownership: None,
+                lease: Arc::new(Mutex::new(
+                    DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id()).unwrap(),
+                )),
+            };
+            let owned = recovery_owner::claim(&reloaded).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            assert_eq!(
+                session
+                    .bind_source_namespace_with(async |_, _, _| {
+                        panic!("restart must reuse the recorded namespace")
+                    })
+                    .await
+                    .unwrap(),
+                namespace
+            );
+            assert_eq!(owned.snapshot().recovery.unwrap(), original);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn namespace_binding_refuses_ambiguous_inventory_changed_journal_and_lost_owner() {
+        for failure in ["inventory", "journal", "owner"] {
+            let (directory, writer) = terminal_cancellation_fixture();
+            let mut original = writer.snapshot().recovery.unwrap();
+            original
+                .as_object_mut()
+                .unwrap()
+                .remove("source_authority_namespace");
+            writer.set_recovery(original.clone()).unwrap();
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let before = std::fs::read(&writer.path).unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            let result = session
+                .bind_source_namespace_with(async |_, _, _| {
+                    match failure {
+                        "inventory" => anyhow::bail!("ambiguous worker identity"),
+                        "journal" => {
+                            let mut changed = original.clone();
+                            changed["identity"] = serde_json::json!("abcdef");
+                            owned.set_recovery(changed)?;
+                        }
+                        "owner" => {
+                            std::fs::hard_link(
+                                owned.path.with_extension("recovery.lock"),
+                                directory.path().join("extra-owner-link"),
+                            )?;
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(SourceAuthorityNamespace::Legacy)
+                })
+                .await;
+            assert!(result.is_err(), "{failure}");
+            assert_eq!(session.recipe.source_authority_namespace, None);
+            assert!(
+                owned.snapshot().recovery.as_ref().unwrap()["source_authority_namespace"].is_null()
+            );
+            if failure != "journal" {
+                assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_source_namespace_never_enters_recovery() {
+        for value in [
+            serde_json::json!("tmp"),
+            serde_json::json!(true),
+            serde_json::json!({"current": true}),
+        ] {
+            let (_directory, writer, _) = preparation_fixture();
+            let mut recipe = writer.snapshot().recovery.unwrap();
+            recipe["source_authority_namespace"] = value;
+            writer.set_recovery(recipe).unwrap();
+            assert!(load_recipe(&writer).is_err());
+        }
+    }
+
+    fn terminal_cancellation_fixture() -> (tempfile::TempDir, DurableLeaseWriter) {
+        let (directory, writer, _) =
+            preparation_fixture_with_identity("0123456789abcdef0123456789abcdef");
+        let mut recipe = load_recipe(&writer).unwrap();
+        // Deliberately model an older acknowledged cancellation. These are
+        // local lifecycle facts, not a substitute worker quiescence proof.
+        recipe.preparation_cancelled = true;
+        recipe.sources_released = true;
+        recipe.tree_retired = true;
+        recipe.pair_released = true;
+        recipe.returned = Some(EXIT_BUILD_ERROR);
+        recipe.retired = true;
+        writer
+            .set_recovery(serde_json::to_value(recipe).unwrap())
+            .unwrap();
+        writer.record_exit(EXIT_BUILD_ERROR).unwrap();
+        // Old binaries acknowledged without the worker settlement field.
+        // Today's acknowledgement gate must refuse creating that state.
+        writer.lease.lock().unwrap().acknowledge_terminal(1);
+        writer.persist().unwrap();
+        (directory, writer)
+    }
+
+    fn terminal_legacy_cancellation_fixture(
+        namespace: Option<SourceAuthorityNamespace>,
+        paired: bool,
+    ) -> (tempfile::TempDir, DurableLeaseWriter) {
+        let (directory, writer) = terminal_cancellation_fixture();
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.preparation_cancelled = false;
+        recipe.prepared = true;
+        recipe.execution_started = true;
+        recipe.exit_code = Some(137);
+        recipe.source_authority_namespace = namespace;
+        if paired {
+            let root = recipe.source_roots[0].clone();
+            recipe.pair = Some((format!("{root}/./"), recipe.identity.clone()));
+            recipe.retire_root = Some(format!("{root}//"));
+        }
+        let mut original = serde_json::to_value(recipe).unwrap();
+        original["source_roots"] = serde_json::json!(["/data//projects/source-recovery/"]);
+        original["future_custody"] = serde_json::json!({"original": true});
+        writer.set_recovery(original).unwrap();
+        (directory, writer)
+    }
+
+    #[cfg(unix)]
+    fn retired_legacy_cancellation_fixture(
+        namespace: Option<SourceAuthorityNamespace>,
+        paired: bool,
+        recorded_exit: Option<i32>,
+    ) -> (tempfile::TempDir, DurableLeaseWriter) {
+        let (directory, writer) = terminal_legacy_cancellation_fixture(namespace, paired);
+        let mut original_owner = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let owner_pid = original_owner.id();
+        assert!(original_owner.wait().unwrap().success());
+        {
+            let mut lease = writer.lease.lock().unwrap();
+            lease.wrapper_pid = owner_pid;
+            lease.process_start_ticks = None;
+            lease.boot_id = None;
+            lease.process_birth = None;
+            lease.state = rch_common::job_identity::JobLifecycleState::Running;
+            lease.terminal_acknowledged = false;
+            lease.exit_code = recorded_exit;
+            lease.phase = "retired_before_daemon_ack".into();
+        }
+        writer.persist().unwrap();
+        if !paired {
+            let mut original = writer.snapshot().recovery.unwrap();
+            // Old recipes may omit these booleans because they never owned a
+            // pair or retirement tree. Preserve absence, not invented ACKs.
+            let fields = original.as_object_mut().unwrap();
+            fields.remove("tree_retired");
+            fields.remove("pair_released");
+            writer.set_recovery(original).unwrap();
+        }
+        (directory, writer)
+    }
+
+    #[cfg(unix)]
+    fn local_settlement_fixture(exit: i32) -> (tempfile::TempDir, DurableLeaseWriter) {
+        let (directory, writer) = retired_legacy_cancellation_fixture(
+            Some(SourceAuthorityNamespace::Current),
+            true,
+            None,
+        );
+        let mut recipe = writer.snapshot().recovery.unwrap();
+        recipe["exit_code"] = serde_json::json!(if exit == 0 { 0 } else { 137 });
+        recipe["returned"] = serde_json::json!(exit);
+        recipe["source_cancellation_settled"] = if exit == 0 {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(true)
+        };
+        writer.set_recovery(recipe).unwrap();
+        (directory, writer)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_worker_local_settlement_reloads_before_rejecting_new_worker_obligations() {
+        for changed in [
+            "unretired",
+            "unreleased",
+            "pending-cancellation",
+            "legacy-failure",
+        ] {
+            let (_directory, writer) = local_settlement_fixture(0);
+            let observed = DurableLeaseWriter {
+                path: writer.path.clone(),
+                recovery_ownership: None,
+                lease: Arc::new(Mutex::new(writer.snapshot())),
+            };
+            assert!(
+                rch_common::job_identity::local_terminal_settlement_candidate(&observed.snapshot())
+            );
+            let mut recipe = writer.snapshot().recovery.unwrap();
+            match changed {
+                "unretired" => recipe["retired"] = serde_json::json!(false),
+                "unreleased" => recipe["sources_released"] = serde_json::json!(false),
+                "pending-cancellation" => {
+                    recipe["source_cancellation_settled"] = serde_json::json!(false);
+                }
+                "legacy-failure" => {
+                    recipe["exit_code"] = serde_json::json!(137);
+                    recipe["returned"] = serde_json::json!(EXIT_BUILD_ERROR);
+                }
+                _ => unreachable!(),
+            }
+            writer.set_recovery(recipe).unwrap();
+            let before = std::fs::read(&writer.path).unwrap();
+            let error = recover_job_locally(&observed)
+                .await
+                .err()
+                .expect("new worker obligations must refuse local settlement");
+            assert!(
+                error
+                    .to_string()
+                    .contains("local recovery requires exact retired delivery"),
+                "{changed}: {error:#}"
+            );
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{changed}");
+            assert!(!observed.snapshot().terminal_acknowledged);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_worker_local_settlement_preserves_exact_result_and_excludes_concurrent_recovery()
+     {
+        for exit in [0, EXIT_BUILD_ERROR] {
+            let (_directory, writer) = local_settlement_fixture(exit);
+            let original = writer.snapshot().recovery.unwrap();
+            let daemon_exit = if exit == 0 { 0 } else { 130 };
+            let owned = recovery_owner::claim_journal(&writer).await.unwrap();
+            let mut requests = Vec::new();
+            let settled = recover_owned_job_locally_with_daemon(&owned, async |request: &str| {
+                assert!(recovery_owner::claim_journal(&writer).await.is_err());
+                assert!(!owned.snapshot().terminal_acknowledged);
+                requests.push(request.to_owned());
+                let status = match requests.len() {
+                    1 => serde_json::json!({
+                        "status": "active",
+                        "active": {"id": 41, "worker_id": "source-recovery",
+                            "local_wrapper_id": owned.wrapper_id(), "slots": 3}
+                    }),
+                    2 => {
+                        assert!(request.starts_with("POST /release-worker?"));
+                        assert!(request.contains("slots=3&build_id=41&"));
+                        // A lost release reply must still be followed by exact
+                        // terminal readback before local acknowledgement.
+                        anyhow::bail!("release reply lost after daemon settlement");
+                    }
+                    3 => serde_json::json!({
+                        "status": "completed", "local_wrapper_id": owned.wrapper_id(),
+                        "record": {"id": 41, "worker_id": "source-recovery", "exit_code": daemon_exit}
+                    }),
+                    _ => panic!("unexpected repeated daemon settlement: {request}"),
+                };
+                Ok(format!("HTTP/1.1 200 OK\r\n\r\n{status}"))
+            })
+            .await
+            .unwrap();
+            assert_eq!(settled, exit);
+            assert_eq!(requests.len(), 3);
+            assert!(owned.snapshot().terminal_acknowledged);
+            let mut expected = original;
+            expected["daemon_exit_code"] = serde_json::json!(daemon_exit);
+            assert_eq!(owned.snapshot().recovery.unwrap(), expected);
+            assert_eq!(owned.snapshot().exit_code, Some(exit));
+            assert_eq!(
+                load_recipe(&owned).unwrap().exit_code,
+                Some(if exit == 0 { 0 } else { 137 })
+            );
+            let acknowledged = std::fs::read(&writer.path).unwrap();
+            drop(owned);
+
+            // A restart/retry uses the terminal receipt without reopening the
+            // worker or releasing the same reservation for a second time.
+            let reopened = recovery_owner::claim_journal(&writer).await.unwrap();
+            assert_eq!(
+                recover_owned_job_locally_with_daemon(&reopened, async |_request: &str| {
+                    panic!("acknowledged local recovery must not contact the daemon")
+                })
+                .await
+                .unwrap(),
+                exit
+            );
+            assert_eq!(std::fs::read(&writer.path).unwrap(), acknowledged);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_failed_recovery_settles_before_daemon_ack_and_survives_restart() {
+        let _guard = test_guard!();
+        for recorded in [
+            None,
+            Some(SourceAuthorityNamespace::Current),
+            Some(SourceAuthorityNamespace::Legacy),
+        ] {
+            for paired in [false, true] {
+                let (_directory, writer) = retired_legacy_cancellation_fixture(
+                    recorded,
+                    paired,
+                    paired.then_some(EXIT_ARTIFACT_TRANSFER_FAILED),
+                );
+                let original = writer.snapshot().recovery.unwrap();
+                let owned = recovery_owner::claim(&writer).await.unwrap();
+                let selected = recorded.unwrap_or(SourceAuthorityNamespace::Legacy);
+                let events = std::cell::RefCell::new(Vec::new());
+                let error = recover_owned_job_with_reconciliation(
+                    &owned,
+                    async |_request: &str| {
+                        panic!("daemon acknowledgement preceded exact worker settlement")
+                    },
+                    async |session| {
+                        assert!(!owned.snapshot().terminal_acknowledged);
+                        assert_eq!(owned.snapshot().exit_code, Some(EXIT_BUILD_ERROR));
+                        session
+                            .discover_terminal_source_cancellation_with(
+                                async |worker, roots, identity, namespace| {
+                                    assert_eq!(worker.id.as_str(), "source-recovery");
+                                    assert_eq!(roots, &["/data/projects/source-recovery"]);
+                                    assert_eq!(identity, "0123456789abcdef0123456789abcdef");
+                                    assert_eq!(namespace, recorded);
+                                    assert!(recovery_owner::claim(&writer).await.is_err());
+                                    events.borrow_mut().push("discover");
+                                    Ok(Some(selected))
+                                },
+                            )
+                            .await?;
+                        session
+                            .reconcile_source_cancellation_with(async |_, _, _| {
+                                let durable = DurableLeaseWriter::read_journal(
+                                    &writer.path,
+                                    &writer.wrapper_id(),
+                                )?;
+                                assert!(!durable.terminal_acknowledged);
+                                assert_eq!(durable.exit_code, Some(EXIT_BUILD_ERROR));
+                                assert_eq!(
+                                    durable.recovery.unwrap()["source_cancellation_settled"],
+                                    false
+                                );
+                                events.borrow_mut().push("lost settlement reply");
+                                anyhow::bail!("worker settlement reply was interrupted")
+                            })
+                            .await
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("settlement reply was interrupted")
+                );
+                assert_eq!(*events.borrow(), ["discover", "lost settlement reply"]);
+                assert!(!owned.snapshot().terminal_acknowledged);
+                let mut pending = original.clone();
+                pending["source_authority_namespace"] = serde_json::to_value(selected).unwrap();
+                pending["source_cancellation_settled"] = serde_json::json!(false);
+                assert_eq!(owned.snapshot().recovery.unwrap(), pending);
+                drop(owned);
+
+                let reloaded = DurableLeaseWriter {
+                    path: writer.path.clone(),
+                    recovery_ownership: None,
+                    lease: Arc::new(Mutex::new(
+                        DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id())
+                            .unwrap(),
+                    )),
+                };
+                let owned = recovery_owner::claim(&reloaded).await.unwrap();
+                let exit = recover_owned_job_with_reconciliation(
+                    &owned,
+                    async |request: &str| {
+                        assert!(request.starts_with("GET /builds/41?"));
+                        let current = owned.snapshot();
+                        assert!(!current.terminal_acknowledged);
+                        assert_eq!(
+                            current.recovery.unwrap()["source_cancellation_settled"],
+                            true
+                        );
+                        events.borrow_mut().push("daemon");
+                        Ok(format!(
+                            "HTTP/1.1 200 OK\r\n\r\n{}",
+                            serde_json::json!({
+                                "status": "completed",
+                                "local_wrapper_id": owned.wrapper_id(),
+                                "record": {"id": 41, "worker_id": "source-recovery", "exit_code": 1}
+                            })
+                        ))
+                    },
+                    async |session| {
+                        session
+                            .discover_terminal_source_cancellation_with(async |_, _, _, _| {
+                                panic!("restart lost its durable cancellation obligation")
+                            })
+                            .await?;
+                        session
+                            .reconcile_source_cancellation_with(async |_, _, _| {
+                                assert!(recovery_owner::claim(&reloaded).await.is_err());
+                                events.borrow_mut().push("settle");
+                                Ok(())
+                            })
+                            .await
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(exit, EXIT_BUILD_ERROR);
+                assert_eq!(
+                    *events.borrow(),
+                    ["discover", "lost settlement reply", "settle", "daemon"]
+                );
+                assert!(owned.snapshot().terminal_acknowledged);
+                pending["source_cancellation_settled"] = serde_json::json!(true);
+                pending["daemon_exit_code"] = serde_json::json!(1);
+                assert_eq!(owned.snapshot().recovery.unwrap(), pending);
+                assert_eq!(load_recipe(&owned).unwrap().exit_code, Some(137));
+                let finished = std::fs::read(&writer.path).unwrap();
+                assert_eq!(
+                    recover_owned_job_with_daemon(&owned, async |_request: &str| {
+                        panic!("settled terminal retry reopened daemon accounting")
+                    })
+                    .await
+                    .unwrap(),
+                    EXIT_BUILD_ERROR
+                );
+                assert_eq!(std::fs::read(&writer.path).unwrap(), finished);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_failed_recovery_preserves_absence_and_unconfirmed_discovery() {
+        let _guard = test_guard!();
+        for unconfirmed in [false, true] {
+            let (_directory, writer) =
+                retired_legacy_cancellation_fixture(None, false, Some(EXIT_BUILD_ERROR));
+            let original = writer.snapshot().recovery.unwrap();
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let daemon_calls = std::cell::Cell::new(0);
+            let result = recover_owned_job_with_reconciliation(
+                &owned,
+                async |_request: &str| {
+                    assert!(
+                        !unconfirmed,
+                        "uncertain discovery must retain recovery scheduling"
+                    );
+                    daemon_calls.set(daemon_calls.get() + 1);
+                    assert_eq!(owned.snapshot().recovery.as_ref(), Some(&original));
+                    Ok(format!(
+                        "HTTP/1.1 200 OK\r\n\r\n{}",
+                        serde_json::json!({
+                            "status": "completed",
+                            "local_wrapper_id": owned.wrapper_id(),
+                            "record": {"id": 41, "worker_id": "source-recovery", "exit_code": 1}
+                        })
+                    ))
+                },
+                async |session| {
+                    session
+                        .discover_terminal_source_cancellation_with(async |_, _, _, _| {
+                            if unconfirmed {
+                                anyhow::bail!("worker cancellation evidence is incomplete");
+                            }
+                            Ok(None)
+                        })
+                        .await?;
+                    assert_eq!(owned.snapshot().recovery.as_ref(), Some(&original));
+                    session
+                        .reconcile_source_cancellation_with(async |_, _, _| {
+                            panic!("absent cancellation evidence grants no settlement authority")
+                        })
+                        .await
+                },
+            )
+            .await;
+            let mut expected = original;
+            if unconfirmed {
+                assert!(result.is_err());
+                assert_eq!(daemon_calls.get(), 0);
+                assert!(!owned.snapshot().terminal_acknowledged);
+            } else {
+                assert_eq!(result.unwrap(), EXIT_BUILD_ERROR);
+                assert_eq!(daemon_calls.get(), 1);
+                assert!(owned.snapshot().terminal_acknowledged);
+                expected["daemon_exit_code"] = serde_json::json!(1);
+            }
+            assert_eq!(owned.snapshot().recovery.unwrap(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recovered_delivery_can_replace_an_unacknowledged_transfer_failure() {
+        let _guard = test_guard!();
+        let (_directory, writer) =
+            retired_legacy_cancellation_fixture(None, false, Some(EXIT_ARTIFACT_TRANSFER_FAILED));
+        let mut recipe = writer.snapshot().recovery.unwrap();
+        recipe["exit_code"] = serde_json::json!(0);
+        recipe["returned"] = serde_json::json!(0);
+        writer.set_recovery(recipe.clone()).unwrap();
+        let owned = recovery_owner::claim(&writer).await.unwrap();
+        let exit = recover_owned_job_with_reconciliation(
+            &owned,
+            async |_request: &str| {
+                assert_eq!(owned.snapshot().exit_code, Some(0));
+                assert!(!owned.snapshot().terminal_acknowledged);
+                Ok(format!(
+                    "HTTP/1.1 200 OK\r\n\r\n{}",
+                    serde_json::json!({
+                        "status": "completed",
+                        "local_wrapper_id": owned.wrapper_id(),
+                        "record": {"id": 41, "worker_id": "source-recovery", "exit_code": EXIT_ARTIFACT_TRANSFER_FAILED}
+                    })
+                ))
+            },
+            async |session| {
+                session
+                    .discover_terminal_source_cancellation_with(async |_, _, _, _| {
+                        panic!("verified successful delivery must not discover cancellation")
+                    })
+                    .await?;
+                session
+                    .reconcile_source_cancellation_with(async |_, _, _| {
+                        panic!("verified successful delivery has no cancellation obligation")
+                    })
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit, 0);
+        let terminal = owned.snapshot();
+        assert!(terminal.terminal_acknowledged);
+        assert_eq!(terminal.exit_code, Some(0));
+        recipe["daemon_exit_code"] = serde_json::json!(EXIT_ARTIFACT_TRANSFER_FAILED);
+        assert_eq!(terminal.recovery.unwrap(), recipe);
+        let recovered = load_recipe(&owned).unwrap();
+        assert_eq!(recovered.exit_code, Some(0));
+        assert_eq!(recovered.returned, Some(0));
+        assert_eq!(
+            recovered.daemon_exit_code,
+            Some(EXIT_ARTIFACT_TRANSFER_FAILED)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_legacy_cancellation_discovery_survives_lost_settlement_and_restart() {
+        let _guard = test_guard!();
+        for recorded in [
+            None,
+            Some(SourceAuthorityNamespace::Current),
+            Some(SourceAuthorityNamespace::Legacy),
+        ] {
+            for paired in [false, true] {
+                let (_directory, writer) = terminal_legacy_cancellation_fixture(recorded, paired);
+                let original = writer.snapshot();
+                let owned = recovery_owner::claim(&writer).await.unwrap();
+                let mut session = RecoverySession {
+                    recipe: load_recipe(&owned).unwrap(),
+                    writer: owned.clone(),
+                };
+                let selected = recorded.unwrap_or(SourceAuthorityNamespace::Legacy);
+                assert!(
+                    session
+                        .discover_terminal_source_cancellation_with(
+                            async |worker, roots, identity, namespace| {
+                                assert_eq!(worker.id.as_str(), "source-recovery");
+                                assert_eq!(roots, &["/data/projects/source-recovery"]);
+                                assert_eq!(identity, "0123456789abcdef0123456789abcdef");
+                                assert_eq!(namespace, recorded);
+                                assert!(recovery_owner::claim(&writer).await.is_err());
+                                assert_eq!(owned.snapshot(), original);
+                                Ok(Some(selected))
+                            },
+                        )
+                        .await
+                        .unwrap()
+                );
+                let mut expected = original.clone();
+                let recipe = expected.recovery.as_mut().unwrap();
+                recipe["source_authority_namespace"] = serde_json::to_value(selected).unwrap();
+                recipe["source_cancellation_settled"] = serde_json::json!(false);
+                assert_eq!(owned.snapshot(), expected);
+                assert!(writer.ensure_released_for_retry().is_err());
+                assert!(owned.ensure_released_for_retry().is_err());
+                let pending = std::fs::read(&writer.path).unwrap();
+                assert!(
+                    session
+                        .reconcile_source_cancellation_with(async |_, _, _| {
+                            anyhow::bail!("lost worker settlement reply")
+                        })
+                        .await
+                        .is_err()
+                );
+                assert_eq!(std::fs::read(&writer.path).unwrap(), pending);
+                assert_eq!(session.recipe.source_cancellation_settled, Some(false));
+                drop(session);
+                drop(owned);
+
+                let reloaded = DurableLeaseWriter {
+                    path: writer.path.clone(),
+                    recovery_ownership: None,
+                    lease: Arc::new(Mutex::new(
+                        DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id())
+                            .unwrap(),
+                    )),
+                };
+                let owned = recovery_owner::claim(&reloaded).await.unwrap();
+                let mut session = RecoverySession {
+                    recipe: load_recipe(&owned).unwrap(),
+                    writer: owned.clone(),
+                };
+                assert!(
+                    !session
+                        .discover_terminal_source_cancellation_with(async |_, _, _, _| {
+                            panic!("restart must retain the discovered cancellation obligation")
+                        })
+                        .await
+                        .unwrap()
+                );
+                session
+                    .reconcile_source_cancellation_with(async |_, _, _| Ok(()))
+                    .await
+                    .unwrap();
+                expected.recovery.as_mut().unwrap()["source_cancellation_settled"] =
+                    serde_json::json!(true);
+                assert_eq!(owned.snapshot(), expected);
+                let settled = std::fs::read(&writer.path).unwrap();
+                assert_eq!(
+                    recover_owned_job_with_daemon(&owned, async |_request: &str| {
+                        panic!("terminal settlement must not reopen daemon accounting")
+                    })
+                    .await
+                    .unwrap(),
+                    EXIT_BUILD_ERROR
+                );
+                assert_eq!(std::fs::read(&writer.path).unwrap(), settled);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_legacy_cancellation_discovery_preserves_absent_and_unconfirmed_evidence() {
+        let _guard = test_guard!();
+        for recorded in [
+            None,
+            Some(SourceAuthorityNamespace::Current),
+            Some(SourceAuthorityNamespace::Legacy),
+        ] {
+            for unconfirmed in [false, true] {
+                let (_directory, writer) = terminal_legacy_cancellation_fixture(recorded, true);
+                let owned = recovery_owner::claim(&writer).await.unwrap();
+                let mut session = RecoverySession {
+                    recipe: load_recipe(&owned).unwrap(),
+                    writer: owned.clone(),
+                };
+                let before = std::fs::read(&writer.path).unwrap();
+                let result = session
+                    .discover_terminal_source_cancellation_with(async |_, _, _, namespace| {
+                        assert_eq!(namespace, recorded);
+                        if unconfirmed {
+                            anyhow::bail!("worker cancellation evidence is conflicting")
+                        }
+                        Ok(None)
+                    })
+                    .await;
+                if unconfirmed {
+                    assert!(result.is_err());
+                } else {
+                    assert!(!result.unwrap());
+                }
+                assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+                assert_eq!(session.recipe.source_authority_namespace, recorded);
+                assert_eq!(session.recipe.source_cancellation_settled, None);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_legacy_cancellation_discovery_refuses_changed_proof_and_owner() {
+        let _guard = test_guard!();
+        for case in ["changed-recipe", "changed-gate", "changed-namespace"] {
+            let (directory, writer) =
+                terminal_legacy_cancellation_fixture(Some(SourceAuthorityNamespace::Current), true);
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            let before = std::fs::read(&writer.path).unwrap();
+            let changed = std::cell::RefCell::new(None);
+            assert!(
+                session
+                    .discover_terminal_source_cancellation_with(async |_, _, _, _| {
+                        match case {
+                            "changed-recipe" => {
+                                let mut next = owned.snapshot().recovery.unwrap();
+                                next["future_custody"] = serde_json::json!({"changed": true});
+                                owned.set_recovery(next)?;
+                                *changed.borrow_mut() = Some(std::fs::read(&writer.path)?);
+                            }
+                            "changed-gate" => {
+                                std::fs::hard_link(
+                                    writer.path.with_extension("recovery.lock"),
+                                    directory.path().join("aliased-gate.lock"),
+                                )?;
+                            }
+                            "changed-namespace" => {
+                                return Ok(Some(SourceAuthorityNamespace::Legacy));
+                            }
+                            _ => unreachable!(),
+                        }
+                        Ok(Some(SourceAuthorityNamespace::Current))
+                    })
+                    .await
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read(&writer.path).unwrap(),
+                changed.into_inner().unwrap_or(before),
+                "{case}"
+            );
+            assert_eq!(session.recipe.source_cancellation_settled, None);
+            assert_eq!(
+                load_recipe(&owned).unwrap().source_cancellation_settled,
+                None
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_legacy_cancellation_discovery_requires_exact_failed_retirement() {
+        let _guard = test_guard!();
+        for case in [
+            "source-unreleased",
+            "tree-unretired",
+            "pair-unreleased",
+            "unretired",
+            "no-returned-outcome",
+            "contradictory-exit",
+            "wrong-state",
+            "failed-before-admission",
+            "invalid-source-intent",
+            "other-pair-token",
+            "missing-retirement-root",
+            "other-retirement-root",
+        ] {
+            let (_directory, writer) = terminal_legacy_cancellation_fixture(None, true);
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut recipe = load_recipe(&owned).unwrap();
+            match case {
+                "source-unreleased" => recipe.sources_released = false,
+                "tree-unretired" => recipe.tree_retired = false,
+                "pair-unreleased" => recipe.pair_released = false,
+                "unretired" => recipe.retired = false,
+                "no-returned-outcome" => recipe.returned = None,
+                "invalid-source-intent" => recipe.source_roots.push("/data/../other".into()),
+                "other-pair-token" => recipe.pair.as_mut().unwrap().1 = "abcdef".into(),
+                "missing-retirement-root" => recipe.retire_root = None,
+                "other-retirement-root" => recipe.retire_root = Some("/data/another-source".into()),
+                _ => {}
+            }
+            owned
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            {
+                let mut lease = owned.lease.lock().unwrap();
+                match case {
+                    "contradictory-exit" => lease.exit_code = Some(130),
+                    "wrong-state" => {
+                        lease.state = rch_common::job_identity::JobLifecycleState::Running
+                    }
+                    "failed-before-admission" => {
+                        lease.terminal_acknowledged = false;
+                        lease.state =
+                            rch_common::job_identity::JobLifecycleState::FailedBeforeAdmission;
+                    }
+                    _ => {}
+                }
+            }
+            owned.persist().unwrap();
+            let before = std::fs::read(&writer.path).unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned,
+            };
+            assert!(
+                session
+                    .discover_terminal_source_cancellation_with(async |_, _, _, _| {
+                        panic!("{case}: contradictory terminal evidence must not contact worker")
+                    })
+                    .await
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{case}");
+        }
+
+        let (_directory, writer) = terminal_legacy_cancellation_fixture(None, false);
+        let mut session = RecoverySession {
+            recipe: load_recipe(&writer).unwrap(),
+            writer: writer.clone(),
+        };
+        let before = std::fs::read(&writer.path).unwrap();
+        assert!(
+            session
+                .discover_terminal_source_cancellation_with(async |_, _, _, _| {
+                    panic!("unowned journal must not contact worker")
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_legacy_cancellation_discovery_keeps_success_and_known_obligations_local() {
+        let _guard = test_guard!();
+        for case in [
+            "success",
+            "known-preparation",
+            "pending",
+            "settled",
+            "no-source",
+        ] {
+            let (_directory, writer) = terminal_legacy_cancellation_fixture(None, false);
+            let mut recipe = load_recipe(&writer).unwrap();
+            match case {
+                "success" => {
+                    recipe.returned = Some(0);
+                    recipe.exit_code = Some(0);
+                }
+                "known-preparation" => recipe.preparation_cancelled = true,
+                "pending" => recipe.source_cancellation_settled = Some(false),
+                "settled" => recipe.source_cancellation_settled = Some(true),
+                "no-source" => recipe.source_roots.clear(),
+                _ => unreachable!(),
+            }
+            writer
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            let before = std::fs::read(&writer.path).unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&writer).unwrap(),
+                writer: writer.clone(),
+            };
+            assert!(
+                !session
+                    .discover_terminal_source_cancellation_with(async |_, _, _, _| {
+                        panic!("{case}: no unknown cancellation needs discovery")
+                    })
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{case}");
+        }
+    }
+
+    #[test]
+    fn terminal_acknowledgement_refuses_unsettled_source_cancellation() {
+        for settled in [None, Some(false), Some(true)] {
+            let (_directory, writer, worker) = preparation_fixture();
+            let mut recipe = load_recipe(&writer).unwrap();
+            recipe.preparation_cancelled = true;
+            recipe.source_cancellation_settled = settled;
+            recipe.sources_released = true;
+            recipe.tree_retired = true;
+            recipe.pair_released = true;
+            recipe.returned = Some(EXIT_BUILD_ERROR);
+            recipe.retired = true;
+            writer
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            writer.record_exit(EXIT_BUILD_ERROR).unwrap();
+            let before = std::fs::read(&writer.path).unwrap();
+            if settled != Some(true) {
+                assert!(writer.ensure_released_for_retry().is_err());
+                assert!(writer.begin_retry_selection(true).is_err());
+                assert!(writer.admit(42, &worker.id).is_err());
+                assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+            }
+            let result = writer.acknowledge_terminal();
+            if settled != Some(true) {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("cancellation settlement")
+                );
+                assert!(!writer.snapshot().terminal_acknowledged);
+                assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+            } else {
+                result.unwrap();
+                assert!(writer.snapshot().terminal_acknowledged);
+            }
+        }
+        for malformed in [serde_json::json!("true"), serde_json::json!(1)] {
+            let (_directory, writer) = terminal_cancellation_fixture();
+            let mut recipe = writer.snapshot().recovery.unwrap();
+            recipe["source_cancellation_settled"] = malformed;
+            writer.set_recovery(recipe).unwrap();
+            let before = std::fs::read(&writer.path).unwrap();
+            assert!(writer.acknowledge_terminal().is_err());
+            assert!(writer.ensure_released_for_retry().is_err());
+            assert!(load_recipe(&writer).is_err());
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn settled_cancellation_refuses_contradictory_terminal_evidence() {
+        for (key, value) in [
+            ("returned", serde_json::json!(0)),
+            ("returned", serde_json::Value::Null),
+            ("returned", serde_json::json!(i64::from(i32::MAX) + 1)),
+            ("sources_released", serde_json::json!(false)),
+            ("tree_retired", serde_json::json!(false)),
+            ("pair_released", serde_json::json!(false)),
+            ("tree_retired", serde_json::Value::Null),
+            ("pair_released", serde_json::json!("true")),
+        ] {
+            let (_directory, writer, worker) = preparation_fixture();
+            let mut recipe = load_recipe(&writer).unwrap();
+            let root = recipe.source_roots[0].clone();
+            recipe.pair = Some((root.clone(), recipe.identity.clone()));
+            recipe.retire_root = Some(root);
+            recipe.preparation_cancelled = true;
+            recipe.source_cancellation_settled = Some(true);
+            recipe.sources_released = true;
+            recipe.tree_retired = true;
+            recipe.pair_released = true;
+            recipe.returned = Some(EXIT_BUILD_ERROR);
+            recipe.retired = true;
+            let mut contradictory = serde_json::to_value(recipe).unwrap();
+            contradictory[key] = value;
+            assert!(
+                !DurableLeaseWriter::cancellation_allows_retirement(&contradictory),
+                "{key}"
+            );
+            writer.set_recovery(contradictory).unwrap();
+            writer.record_exit(EXIT_BUILD_ERROR).unwrap();
+            let before = std::fs::read(&writer.path).unwrap();
+            assert!(load_recipe(&writer).is_err(), "{key}");
+            assert!(writer.acknowledge_terminal().is_err(), "{key}");
+            assert!(writer.ensure_released_for_retry().is_err(), "{key}");
+            assert!(writer.begin_retry_selection(true).is_err(), "{key}");
+            assert!(writer.admit(42, &worker.id).is_err(), "{key}");
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{key}");
+        }
+
+        let (_directory, writer, _) = preparation_fixture();
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.preparation_cancelled = true;
+        recipe.source_cancellation_settled = Some(true);
+        recipe.sources_released = true;
+        recipe.tree_retired = true;
+        recipe.pair_released = true;
+        recipe.returned = Some(EXIT_BUILD_ERROR);
+        // Settlement is published immediately before retired, so that exact
+        // interrupted checkpoint must remain readable after a restart.
+        assert!(!recipe.retired);
+        writer
+            .set_recovery(serde_json::to_value(&recipe).unwrap())
+            .unwrap();
+        assert!(load_recipe(&writer).is_ok());
+        assert!(DurableLeaseWriter::cancellation_allows_retirement(
+            &writer.snapshot().recovery.unwrap()
+        ));
+
+        // Ordinary legacy delivery has no cancellation-settlement obligation.
+        recipe.source_cancellation_settled = None;
+        recipe.preparation_cancelled = false;
+        recipe.returned = Some(0);
+        recipe.sources_released = false;
+        recipe.tree_retired = false;
+        recipe.pair_released = false;
+        writer
+            .set_recovery(serde_json::to_value(recipe).unwrap())
+            .unwrap();
+        assert!(load_recipe(&writer).is_ok());
+        assert!(DurableLeaseWriter::cancellation_allows_retirement(
+            &writer.snapshot().recovery.unwrap()
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_cancellation_retries_worker_settlement_after_restart_without_replaying() {
+        let (_directory, writer) = terminal_cancellation_fixture();
+        let owned = recovery_owner::claim(&writer).await.unwrap();
+        let mut session = RecoverySession {
+            recipe: load_recipe(&owned).unwrap(),
+            writer: owned.clone(),
+        };
+        let before = std::fs::read(&writer.path).unwrap();
+        let error = session
+            .reconcile_source_cancellation_with(async |worker, roots, identity| {
+                assert_eq!(worker.id.as_str(), "source-recovery");
+                assert_eq!(roots, &["/data/projects/source-recovery"]);
+                assert_eq!(identity, "0123456789abcdef0123456789abcdef");
+                anyhow::bail!("worker activity is still held")
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("worker activity is still held"));
+        assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+        assert_eq!(session.recipe.source_cancellation_settled, None);
+        drop(session);
+        drop(owned);
+
+        // A new writer reloads the retained journal. The remote verdict here
+        // is a supplied unit input; shell tests separately exercise its locks.
+        let reloaded = DurableLeaseWriter {
+            path: writer.path.clone(),
+            recovery_ownership: None,
+            lease: Arc::new(Mutex::new(
+                DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id()).unwrap(),
+            )),
+        };
+        let owned = recovery_owner::claim(&reloaded).await.unwrap();
+        let mut session = RecoverySession {
+            recipe: load_recipe(&owned).unwrap(),
+            writer: owned.clone(),
+        };
+        let calls = std::cell::Cell::new(0);
+        session
+            .reconcile_source_cancellation_with(async |_, _, _| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            load_recipe(&owned).unwrap().source_cancellation_settled,
+            Some(true)
+        );
+        let after = std::fs::read(&writer.path).unwrap();
+        session
+            .reconcile_source_cancellation_with(async |_, _, _| {
+                panic!("already settled cancellation must not contact the worker")
+            })
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&writer.path).unwrap(), after);
+        assert_eq!(owned.snapshot().identity, writer.snapshot().identity);
+        assert_eq!(owned.snapshot().exit_code, Some(EXIT_BUILD_ERROR));
+        assert!(owned.snapshot().terminal_acknowledged);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_cancellation_requires_complete_retirement_before_worker_contact() {
+        for missing in ["sources", "tree", "pair", "returned"] {
+            let (_directory, writer) = terminal_cancellation_fixture();
+            let mut recipe = load_recipe(&writer).unwrap();
+            let root = recipe.source_roots[0].clone();
+            recipe.pair = Some((root.clone(), recipe.identity.clone()));
+            recipe.retire_root = Some(root);
+            match missing {
+                "sources" => recipe.sources_released = false,
+                "tree" => recipe.tree_retired = false,
+                "pair" => recipe.pair_released = false,
+                "returned" => recipe.returned = None,
+                _ => unreachable!(),
+            }
+            writer
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let before = std::fs::read(&writer.path).unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned,
+            };
+            let error = session
+                .reconcile_source_cancellation_with(async |_, _, _| {
+                    panic!("incomplete retirement must not contact the worker")
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("complete resource retirement"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{missing}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_cancellation_checkpoint_preserves_original_recipe_evidence() {
+        let (_directory, writer) = terminal_cancellation_fixture();
+        let mut original = writer.snapshot().recovery.unwrap();
+        original["source_roots"] = serde_json::json!(["/data//projects/source-recovery/"]);
+        original["future_custody"] = serde_json::json!({"original": true});
+        writer.set_recovery(original.clone()).unwrap();
+        let owned = recovery_owner::claim(&writer).await.unwrap();
+        let mut session = RecoverySession {
+            recipe: load_recipe(&owned).unwrap(),
+            writer: owned.clone(),
+        };
+        session
+            .reconcile_source_cancellation_with(async |_, roots, _| {
+                assert_eq!(roots, &["/data/projects/source-recovery"]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        original["source_cancellation_settled"] = serde_json::json!(true);
+        assert_eq!(owned.snapshot().recovery.unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_settlement_preserves_late_heartbeat_but_refuses_changed_recipe() {
+        for change_recipe in [false, true] {
+            let (_directory, writer) = terminal_cancellation_fixture();
+            {
+                let mut lease = writer.lease.lock().unwrap();
+                lease.terminal_acknowledged = false;
+                lease.state = rch_common::job_identity::JobLifecycleState::Running;
+            }
+            writer.persist().unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&writer).unwrap(),
+                writer: writer.clone(),
+            };
+            let result = session
+                .reconcile_source_cancellation_with(async |_, _, _| {
+                    writer.heartbeat("release_unconfirmed")?;
+                    if change_recipe {
+                        let mut changed = writer.snapshot().recovery.unwrap();
+                        changed["identity"] = serde_json::json!("1123456789abcdef0123456789abcdef");
+                        writer.set_recovery(changed)?;
+                    }
+                    Ok(())
+                })
+                .await;
+            let current = writer.snapshot();
+            assert_eq!(current.phase, "release_unconfirmed");
+            assert!(current.heartbeat_unix_ms > 1);
+            assert!(!current.terminal_acknowledged);
+            if change_recipe {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("job journal changed")
+                );
+                assert_eq!(session.recipe.source_cancellation_settled, None);
+                assert_eq!(
+                    current.recovery.unwrap()["identity"],
+                    "1123456789abcdef0123456789abcdef"
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    load_recipe(&writer).unwrap().source_cancellation_settled,
+                    Some(true)
+                );
+                writer.acknowledge_terminal().unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_terminal_cancellation_recovery_keeps_one_journal_owner() {
+        let (_directory, writer) = terminal_cancellation_fixture();
+        let stale = DurableLeaseWriter {
+            path: writer.path.clone(),
+            recovery_ownership: None,
+            lease: Arc::new(Mutex::new(writer.snapshot())),
+        };
+        let owned = recovery_owner::claim(&writer).await.unwrap();
+        let mut session = RecoverySession {
+            recipe: load_recipe(&owned).unwrap(),
+            writer: owned.clone(),
+        };
+        session
+            .reconcile_source_cancellation_with(async |_, _, _| {
+                assert!(recovery_owner::claim(&stale).await.is_err());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(session);
+        drop(owned);
+        let next = recovery_owner::claim(&stale).await.unwrap();
+        assert_eq!(
+            load_recipe(&next).unwrap().source_cancellation_settled,
+            Some(true)
+        );
+        let mut session = RecoverySession {
+            recipe: load_recipe(&next).unwrap(),
+            writer: next,
+        };
+        session
+            .reconcile_source_cancellation_with(async |_, _, _| {
+                panic!("the second dispatcher must observe the settled journal")
+            })
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_cancellation_receipt_does_not_advance_a_failed_journal_publication() {
+        let (directory, writer) = terminal_cancellation_fixture();
+        let owned = recovery_owner::claim(&writer).await.unwrap();
+        let mut session = RecoverySession {
+            recipe: load_recipe(&owned).unwrap(),
+            writer: owned.clone(),
+        };
+        let before = std::fs::read(&writer.path).unwrap();
+        let gate = writer.path.with_extension("recovery.lock");
+        let alias = directory.path().join("changed-gate.lock");
+        let error = session
+            .reconcile_source_cancellation_with(async |_, _, _| {
+                std::fs::hard_link(&gate, &alias)?;
+                Ok(())
+            })
+            .await;
+        assert!(error.is_err());
+        assert_eq!(session.recipe.source_cancellation_settled, None);
+        assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+        assert_eq!(
+            load_recipe(&owned).unwrap().source_cancellation_settled,
+            None
+        );
     }
 
     fn retained_preparation_fixture() -> (PathBuf, DurableLeaseWriter, WorkerConfig) {
@@ -3417,6 +8693,22 @@ mod tests {
             .set_recovery(serde_json::to_value(&recipe).unwrap())
             .unwrap();
         assert!(load_recipe(&writer).is_err());
+        recipe.kind = None;
+        recipe.staging_released = true;
+        writer
+            .set_recovery(serde_json::to_value(&recipe).unwrap())
+            .unwrap();
+        assert!(load_recipe(&writer).is_err());
+        recipe.staging_released = false;
+        recipe.build_system_output_capture = Some(BuildSystemOutputCapture {
+            command: "ninja".into(),
+            resolved: false,
+            graph_available: false,
+        });
+        writer
+            .set_recovery(serde_json::to_value(&recipe).unwrap())
+            .unwrap();
+        assert!(load_recipe(&writer).is_err());
     }
 
     #[test]
@@ -3426,6 +8718,841 @@ mod tests {
         value.as_object_mut().unwrap().remove("backend");
         writer.set_recovery(value).unwrap();
         assert!(load_recipe(&writer).unwrap().backend == RecoveryBackend::Mirror);
+    }
+
+    #[cfg(unix)]
+    fn retired_pair_cancellation_fixture(
+        cancellation_started: bool,
+    ) -> (PathBuf, DurableLeaseWriter) {
+        let (directory, writer, _) = retained_preparation_fixture();
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.prepared = true;
+        recipe.execution_started = true;
+        recipe.tree_retired = true;
+        recipe.retained_materialized = Some(true);
+        recipe.source_cancellation_settled = cancellation_started.then_some(false);
+        writer
+            .set_recovery(serde_json::to_value(recipe).unwrap())
+            .unwrap();
+        let mut wrapper = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let wrapper_pid = wrapper.id();
+        assert!(wrapper.wait().unwrap().success());
+        {
+            let mut lease = writer.lease.lock().unwrap();
+            lease.wrapper_pid = wrapper_pid;
+            lease.process_start_ticks = None;
+            lease.boot_id = None;
+            lease.process_birth = None;
+        }
+        writer.persist().unwrap();
+        (directory, writer)
+    }
+
+    #[cfg(unix)]
+    fn completed_cancellation_fixture() -> (PathBuf, DurableLeaseWriter) {
+        let (directory, writer, _) = preparation_fixture();
+        let directory = directory.keep();
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.prepared = true;
+        recipe.execution_started = true;
+        recipe.source_authority_namespace = Some(SourceAuthorityNamespace::Legacy);
+        writer
+            .set_recovery(serde_json::to_value(recipe).unwrap())
+            .unwrap();
+        let mut wrapper = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let wrapper_pid = wrapper.id();
+        assert!(wrapper.wait().unwrap().success());
+        {
+            let mut lease = writer.lease.lock().unwrap();
+            lease.wrapper_pid = wrapper_pid;
+            lease.process_start_ticks = None;
+            lease.boot_id = None;
+            lease.process_birth = None;
+        }
+        writer.persist().unwrap();
+        (directory, writer)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completed_source_cancellation_remains_pending_across_journal_restart() {
+        let _guard = test_guard!();
+        for (pending, paired) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_directory, writer) = completed_cancellation_fixture();
+            let mut recipe = load_recipe(&writer).unwrap();
+            recipe.source_cancellation_settled = pending.then_some(false);
+            if paired {
+                let root = recipe.source_roots[0].clone();
+                recipe.pair = Some((root.clone(), recipe.identity.clone()));
+                recipe.retire_root = Some(root);
+            }
+            writer
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            let original = session.recipe.clone();
+            assert!(session.recipe.exit_code.is_none());
+            assert!(
+                session
+                    .checkpoint_completed_source_cancellation_with(
+                        0,
+                        async |worker, roots, token| {
+                            assert!(!pending, "an existing obligation needs no rediscovery");
+                            assert_eq!(worker.id, original.worker.id);
+                            assert_eq!(roots, original.source_roots);
+                            assert_eq!(token, original.identity);
+                            // A supplied exact marker, not a completed receipt.
+                            // The native registry tests exercise that distinction.
+                            Ok(true)
+                        }
+                    )
+                    .await
+                    .unwrap()
+            );
+            let checkpoint = load_recipe(&owned).unwrap();
+            assert_eq!(checkpoint.exit_code, Some(0));
+            assert_eq!(checkpoint.source_cancellation_settled, Some(false));
+            assert_eq!(
+                checkpoint.source_authority_namespace,
+                original.source_authority_namespace
+            );
+            assert!(checkpoint.returned.is_none());
+            assert!(!checkpoint.tree_retired && !checkpoint.pair_released);
+            assert!(!checkpoint.sources_released && !checkpoint.retired);
+            assert!(owned.snapshot().exit_code.is_none());
+            assert!(owned.acknowledge_terminal().is_err());
+            assert!(owned.ensure_released_for_retry().is_err());
+            assert!(recovery_owner::claim(&writer).await.is_err());
+            drop(session);
+            drop(owned);
+
+            // Crash before the first cancel RPC: the next owner must resume
+            // cleanup, even if discovery would now be unavailable. It cannot
+            // advertise return or retirement from this checkpoint alone.
+            let reloaded = DurableLeaseWriter {
+                path: writer.path.clone(),
+                recovery_ownership: None,
+                lease: Arc::new(Mutex::new(
+                    DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id()).unwrap(),
+                )),
+            };
+            let owned = recovery_owner::claim(&reloaded).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            assert!(
+                session
+                    .checkpoint_completed_source_cancellation_with(0, async |_, _, _| {
+                        panic!("restart must resume the durably pending cancellation")
+                    })
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(session.recipe.source_cancellation_settled, Some(false));
+            assert!(session.recipe.returned.is_none());
+            assert!(!session.recipe.sources_released && !session.recipe.retired);
+            assert!(!owned.snapshot().terminal_acknowledged);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completed_source_cancellation_preserves_unconfirmed_and_changed_evidence() {
+        let _guard = test_guard!();
+        for case in [
+            "absent",
+            "unconfirmed",
+            "changed-journal",
+            "changed-owner",
+            "conflicting-completion",
+            "recorded-success",
+            "unstarted",
+            "paired-absent",
+            "paired-unconfirmed",
+        ] {
+            let (directory, writer) = completed_cancellation_fixture();
+            let mut recipe = load_recipe(&writer).unwrap();
+            match case {
+                "conflicting-completion" => recipe.exit_code = Some(137),
+                "unstarted" => recipe.execution_started = false,
+                "paired-absent" | "paired-unconfirmed" => {
+                    let root = recipe.source_roots[0].clone();
+                    recipe.pair = Some((root.clone(), recipe.identity.clone()));
+                    recipe.retire_root = Some(root);
+                }
+                _ => {}
+            }
+            writer
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            if case == "recorded-success" {
+                writer.record_exit(0).unwrap();
+            }
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            let before = std::fs::read(&writer.path).unwrap();
+            let changed = std::cell::RefCell::new(None);
+            let result = session
+                .checkpoint_completed_source_cancellation_with(0, async |_, _, _| {
+                    assert_ne!(case, "unstarted");
+                    match case {
+                        "absent" | "paired-absent" => return Ok(false),
+                        "unconfirmed" | "paired-unconfirmed" => {
+                            anyhow::bail!("unconfirmed worker cancellation")
+                        }
+                        "changed-journal" => {
+                            let mut next = owned.snapshot().recovery.unwrap();
+                            next["identity"] = serde_json::json!("abcdef1234");
+                            owned.set_recovery(next)?;
+                            *changed.borrow_mut() = Some(std::fs::read(&writer.path)?);
+                        }
+                        "changed-owner" => {
+                            std::fs::hard_link(
+                                writer.path.with_extension("recovery.lock"),
+                                directory.join("changed-recovery-gate.lock"),
+                            )?;
+                        }
+                        _ => {}
+                    }
+                    Ok(true)
+                })
+                .await;
+            if matches!(case, "absent" | "paired-absent") {
+                assert!(!result.unwrap(), "{case}");
+            } else {
+                assert!(result.is_err(), "{case}");
+            }
+            assert_eq!(
+                std::fs::read(&writer.path).unwrap(),
+                changed.borrow().as_ref().unwrap_or(&before).clone(),
+                "{case}"
+            );
+            assert_eq!(session.recipe.source_cancellation_settled, None);
+            assert!(session.recipe.returned.is_none());
+            assert!(!session.recipe.sources_released && !session.recipe.retired);
+            assert!(!owned.snapshot().terminal_acknowledged);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paired_cancellation_recovery_requires_the_exact_cleanup_binding() {
+        let _guard = test_guard!();
+        for pending in [false, true] {
+            for case in [
+                "other-token",
+                "pair-outside-closure",
+                "other-retirement-root",
+                "missing-retirement-root",
+                "invalid-pair-root",
+                "corrupt-source-closure",
+                "empty-source-closure",
+                "unbound-namespace",
+                "returned-outcome",
+            ] {
+                let (_directory, writer) = completed_cancellation_fixture();
+                let mut recipe = load_recipe(&writer).unwrap();
+                let root = recipe.source_roots[0].clone();
+                recipe.pair = Some((root.clone(), recipe.identity.clone()));
+                recipe.retire_root = Some(root);
+                recipe.source_cancellation_settled = pending.then_some(false);
+                match case {
+                    "other-token" => recipe.pair.as_mut().unwrap().1 = "abcdef1234".into(),
+                    "pair-outside-closure" => {
+                        let other = "/data/projects/another-source".to_string();
+                        recipe.pair.as_mut().unwrap().0 = other.clone();
+                        recipe.retire_root = Some(other);
+                    }
+                    "other-retirement-root" => {
+                        recipe.retire_root = Some("/data/projects/another-source".into());
+                    }
+                    "missing-retirement-root" => recipe.retire_root = None,
+                    "invalid-pair-root" => {
+                        recipe.pair.as_mut().unwrap().0 = "../source-recovery".into();
+                    }
+                    "corrupt-source-closure" => {
+                        recipe.source_roots.push("/data/projects/../other".into());
+                    }
+                    "empty-source-closure" => recipe.source_roots.clear(),
+                    "unbound-namespace" => recipe.source_authority_namespace = None,
+                    "returned-outcome" => recipe.returned = Some(EXIT_BUILD_ERROR),
+                    _ => unreachable!(),
+                }
+                writer
+                    .set_recovery(serde_json::to_value(recipe).unwrap())
+                    .unwrap();
+                let owned = recovery_owner::claim(&writer).await.unwrap();
+                let mut session = RecoverySession {
+                    recipe: load_recipe(&owned).unwrap(),
+                    writer: owned.clone(),
+                };
+                let before = std::fs::read(&writer.path).unwrap();
+                assert!(
+                    session
+                        .checkpoint_completed_source_cancellation_with(137, async |_, _, _| {
+                            panic!("{case}: inconsistent ownership cannot query another intent")
+                        })
+                        .await
+                        .is_err(),
+                    "{case}, pending={pending}"
+                );
+                assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{case}");
+                if !matches!(case, "unbound-namespace" | "returned-outcome") {
+                    // Pre-execution and execution-lost callers can enter
+                    // directly. They must reject the same invalid binding
+                    // before publishing intent or contacting the worker.
+                    assert!(cancel_source_grant(session).await.is_err(), "{case}");
+                    assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{case}");
+                }
+                assert!(!owned.snapshot().terminal_acknowledged, "{case}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paired_cancellation_recovery_checks_canonical_binding_without_rewriting_evidence() {
+        let _guard = test_guard!();
+        for namespace in [
+            SourceAuthorityNamespace::Current,
+            SourceAuthorityNamespace::Legacy,
+        ] {
+            let (_directory, writer) = completed_cancellation_fixture();
+            let mut recipe = load_recipe(&writer).unwrap();
+            let root = recipe.source_roots[0].clone();
+            recipe.source_roots[0] = format!("{root}/");
+            recipe.pair = Some((format!("{root}/./"), recipe.identity.clone()));
+            recipe.retire_root = Some(format!("{root}//"));
+            recipe.source_authority_namespace = Some(namespace);
+            writer
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            let before = std::fs::read(&writer.path).unwrap();
+            assert!(
+                !session
+                    .checkpoint_completed_source_cancellation_with(137, async |_, roots, _| {
+                        assert_eq!(roots, std::slice::from_ref(&root));
+                        Ok(false)
+                    })
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+            assert_eq!(session.recipe.source_authority_namespace, Some(namespace));
+            assert_eq!(
+                session.recipe.pair.as_ref().unwrap().0,
+                format!("{root}/./")
+            );
+            assert_eq!(session.recipe.retire_root, Some(format!("{root}//")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paired_cancellation_recovery_defers_unreleased_pair_to_guarded_cleanup() {
+        let _guard = test_guard!();
+        for pending in [false, true] {
+            for tree_retired in [false, true] {
+                let (_directory, writer) = retired_pair_cancellation_fixture(pending);
+                let mut recipe = load_recipe(&writer).unwrap();
+                recipe.tree_retired = tree_retired;
+                recipe.retained_materialized = tree_retired.then_some(true);
+                writer
+                    .set_recovery(serde_json::to_value(recipe).unwrap())
+                    .unwrap();
+                let owned = recovery_owner::claim(&writer).await.unwrap();
+                let mut session = RecoverySession {
+                    recipe: load_recipe(&owned).unwrap(),
+                    writer: owned.clone(),
+                };
+                let original = session.recipe.clone();
+                let before = std::fs::read(&writer.path).unwrap();
+                assert_eq!(
+                    session
+                        .resume_retired_source_pair_cancellation_with(
+                            async |_, roots, token| {
+                                assert!(tree_retired && !pending);
+                                assert_eq!(roots, original.source_roots);
+                                assert_eq!(token, original.identity);
+                                Ok(true)
+                            },
+                            async |_, root, token| {
+                                assert!(tree_retired);
+                                assert_eq!(root, original.pair.as_ref().unwrap().0);
+                                assert_eq!(token, original.identity);
+                                Ok(false)
+                            },
+                            async |_, _, _| panic!("the pair has no release proof"),
+                            async |_| panic!("cleanup has not retired the pair"),
+                        )
+                        .await
+                        .unwrap(),
+                    None
+                );
+                assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+                // A false release probe grants no source access. The exact
+                // execution completion must instead durably route this
+                // journal to cancel_source_grant's real cleanup guard.
+                assert!(
+                    session
+                        .checkpoint_completed_source_cancellation_with(137, async |_, _, _| {
+                            assert!(!pending);
+                            Ok(true)
+                        })
+                        .await
+                        .unwrap()
+                );
+                let checkpoint = load_recipe(&owned).unwrap();
+                assert_eq!(checkpoint.exit_code, Some(137));
+                assert_eq!(checkpoint.source_cancellation_settled, Some(false));
+                assert_eq!(checkpoint.tree_retired, tree_retired);
+                assert_eq!(
+                    checkpoint.retained_materialized,
+                    tree_retired.then_some(true)
+                );
+                assert_eq!(checkpoint.pair, original.pair);
+                assert_eq!(checkpoint.retire_root, original.retire_root);
+                assert!(!checkpoint.pair_released && !checkpoint.sources_released);
+                assert!(checkpoint.returned.is_none() && !checkpoint.retired);
+                assert!(owned.acknowledge_terminal().is_err());
+                assert!(recovery_owner::claim(&writer).await.is_err());
+                drop(session);
+                drop(owned);
+
+                let reloaded = DurableLeaseWriter {
+                    path: writer.path.clone(),
+                    recovery_ownership: None,
+                    lease: Arc::new(Mutex::new(
+                        DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id())
+                            .unwrap(),
+                    )),
+                };
+                let owned = recovery_owner::claim(&reloaded).await.unwrap();
+                let mut session = RecoverySession {
+                    recipe: load_recipe(&owned).unwrap(),
+                    writer: owned.clone(),
+                };
+                assert!(
+                    session
+                        .checkpoint_completed_source_cancellation_with(137, async |_, _, _| {
+                            panic!("restart must retain the cleanup obligation")
+                        })
+                        .await
+                        .unwrap()
+                );
+                assert_eq!(session.recipe.tree_retired, tree_retired);
+                assert_eq!(
+                    session.recipe.retained_materialized,
+                    tree_retired.then_some(true)
+                );
+                assert!(!session.recipe.pair_released && !session.recipe.sources_released);
+                assert!(session.recipe.returned.is_none() && !session.recipe.retired);
+                assert!(!owned.snapshot().terminal_acknowledged);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paired_cancellation_recovery_settles_before_acknowledgement_and_survives_reload() {
+        let _guard = test_guard!();
+        for (started, recorded_pair_release, observed_exit) in [
+            (false, false, None),
+            (true, false, Some(137)),
+            (true, true, None),
+        ] {
+            let (_directory, writer) = retired_pair_cancellation_fixture(started);
+            let mut recipe = load_recipe(&writer).unwrap();
+            recipe.pair_released = recorded_pair_release;
+            recipe.source_authority_namespace = Some(SourceAuthorityNamespace::Legacy);
+            writer
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            if let Some(exit) = observed_exit {
+                writer.record_exit(exit).unwrap();
+            }
+            let expected_exit = observed_exit.unwrap_or(EXIT_BUILD_ERROR);
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            let original = session.recipe.clone();
+            let calls = std::cell::RefCell::new(Vec::new());
+            let result = session
+                .resume_retired_source_pair_cancellation_with(
+                    async |worker, roots, identity| {
+                        assert!(!started);
+                        assert_eq!(worker.id, original.worker.id);
+                        assert_eq!(roots, original.source_roots);
+                        assert_eq!(identity, original.identity);
+                        calls.borrow_mut().push("cancellation evidence");
+                        Ok(true)
+                    },
+                    async |worker, root, token| {
+                        assert!(!recorded_pair_release);
+                        assert_eq!(worker.id, original.worker.id);
+                        assert_eq!(
+                            (root, token),
+                            (
+                                original.pair.as_ref().unwrap().0.as_str(),
+                                original.identity.as_str()
+                            )
+                        );
+                        calls.borrow_mut().push("pair receipt");
+                        Ok(true)
+                    },
+                    async |worker, roots, identity| {
+                        assert_eq!(worker.id, original.worker.id);
+                        assert_eq!(roots, original.source_roots);
+                        assert_eq!(identity, original.identity);
+                        assert_eq!(
+                            load_recipe(&owned)?.source_cancellation_settled,
+                            Some(false)
+                        );
+                        assert!(owned.acknowledge_terminal().is_err());
+                        assert!(recovery_owner::claim(&writer).await.is_err());
+                        calls.borrow_mut().push("cancel and finish");
+                        Ok(())
+                    },
+                    async |session| {
+                        assert_eq!(session.recipe.returned, Some(expected_exit));
+                        assert!(session.recipe.tree_retired && session.recipe.pair_released);
+                        assert!(session.recipe.sources_released);
+                        session
+                            .reconcile_source_cancellation_with(async |_, _, _| {
+                                calls.borrow_mut().push("settlement");
+                                Ok(())
+                            })
+                            .await
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result, Some(expected_exit));
+            let mut expected_calls = Vec::new();
+            if !started {
+                expected_calls.push("cancellation evidence");
+            }
+            if !recorded_pair_release {
+                expected_calls.push("pair receipt");
+            }
+            expected_calls.extend(["cancel and finish", "settlement"]);
+            assert_eq!(*calls.borrow(), expected_calls);
+            assert!(!owned.snapshot().terminal_acknowledged);
+            assert_eq!(
+                session.recipe.source_authority_namespace,
+                original.source_authority_namespace
+            );
+            assert_eq!(session.recipe.retained_root, original.retained_root);
+            assert_eq!(session.recipe.retained_materialized, Some(true));
+            assert_eq!(
+                session.recipe.exit_code, None,
+                "metadata retirement must not invent execution completion"
+            );
+            owned.record_exit(expected_exit).unwrap();
+            let wrapper_id = owned.wrapper_id();
+            recovery_completion::finish(&owned, async |_request: &str| {
+                Ok(format!(
+                    "HTTP/1.1 200 OK\r\n\r\n{}",
+                    serde_json::json!({
+                        "status": "completed",
+                        "local_wrapper_id": wrapper_id,
+                        "record": {"id": 41, "worker_id": "source-recovery", "exit_code": 130}
+                    })
+                ))
+            })
+            .await
+            .unwrap();
+            assert!(owned.snapshot().terminal_acknowledged);
+            assert_eq!(load_recipe(&owned).unwrap().daemon_exit_code, Some(130));
+            let acknowledged = std::fs::read(&writer.path).unwrap();
+            drop(session);
+            drop(owned);
+
+            let reloaded = DurableLeaseWriter {
+                path: writer.path.clone(),
+                recovery_ownership: None,
+                lease: Arc::new(Mutex::new(
+                    DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id()).unwrap(),
+                )),
+            };
+            let owned = recovery_owner::claim(&reloaded).await.unwrap();
+            assert_eq!(
+                recover_owned_job_with_daemon(&owned, async |_request: &str| {
+                    panic!("settled cancellation must not reopen daemon accounting")
+                })
+                .await
+                .unwrap(),
+                expected_exit
+            );
+            assert_eq!(std::fs::read(&writer.path).unwrap(), acknowledged);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paired_cancellation_recovery_preserves_missing_and_conflicting_evidence() {
+        let _guard = test_guard!();
+        for case in [
+            "legacy-no-cancellation",
+            "legacy-unconfirmed-cancellation",
+            "legacy-no-pair-receipt",
+            "pending-live-pair",
+            "pair-transport-error",
+            "unretired-tree",
+            "unbound-namespace",
+            "other-pair-token",
+            "recorded-success",
+            "no-journal-owner",
+        ] {
+            let started = !case.starts_with("legacy-");
+            let (_directory, writer) = retired_pair_cancellation_fixture(started);
+            let mut recipe = load_recipe(&writer).unwrap();
+            match case {
+                "unretired-tree" => {
+                    recipe.tree_retired = false;
+                    recipe.retained_materialized = None;
+                }
+                "unbound-namespace" => recipe.source_authority_namespace = None,
+                "other-pair-token" => {
+                    recipe.retained_root = None;
+                    recipe.retained_materialized = None;
+                    recipe.pair.as_mut().unwrap().1 = "1123456789abcdef0123456789abcdef".into();
+                }
+                _ => {}
+            }
+            writer
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            if case == "recorded-success" {
+                writer.record_exit(0).unwrap();
+            }
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: if case == "no-journal-owner" {
+                    writer.clone()
+                } else {
+                    owned.clone()
+                },
+            };
+            let before = std::fs::read(&writer.path).unwrap();
+            let result = session
+                .resume_retired_source_pair_cancellation_with(
+                    async |_, _, _| {
+                        if case == "legacy-unconfirmed-cancellation" {
+                            anyhow::bail!("worker cancellation evidence is unconfirmed")
+                        }
+                        Ok(case != "legacy-no-cancellation")
+                    },
+                    async |_, _, _| {
+                        assert_ne!(case, "legacy-no-cancellation");
+                        assert_ne!(case, "legacy-unconfirmed-cancellation");
+                        if case == "pair-transport-error" {
+                            anyhow::bail!("unconfirmed pair receipt")
+                        }
+                        Ok(false)
+                    },
+                    async |_, _, _| panic!("{case}: no worker mutation is authorized"),
+                    async |_| panic!("{case}: no settlement is authorized"),
+                )
+                .await;
+            if matches!(
+                case,
+                "legacy-no-cancellation"
+                    | "legacy-no-pair-receipt"
+                    | "pending-live-pair"
+                    | "unretired-tree"
+            ) {
+                assert_eq!(result.unwrap(), None, "{case}");
+            } else {
+                assert!(result.is_err(), "{case}");
+            }
+            assert!(!owned.snapshot().terminal_acknowledged, "{case}");
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{case}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paired_cancellation_recovery_reloads_legacy_fence_after_lost_reply() {
+        let _guard = test_guard!();
+        for lost_reply in ["cancellation", "settlement"] {
+            let (_directory, writer) = retired_pair_cancellation_fixture(false);
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            assert!(
+                owned
+                    .snapshot()
+                    .recovery
+                    .as_ref()
+                    .unwrap()
+                    .get("source_cancellation_settled")
+                    .is_none(),
+                "the old journal has no cancellation-obligation checkpoint"
+            );
+            // The supplied worker observation is a matching marker without
+            // a completed receipt. Native registry/SSH tests exercise those
+            // bytes and locks; this test checks durable journal restart after
+            // discovery, and must not treat the marker as release authority.
+            let worker_finished = std::cell::Cell::new(false);
+            let result = session
+                .resume_retired_source_pair_cancellation_with(
+                    async |_, _, _| {
+                        assert!(!worker_finished.get());
+                        Ok(true)
+                    },
+                    async |_, _, _| {
+                        assert!(!worker_finished.get());
+                        Ok(true)
+                    },
+                    async |_, _, _| {
+                        assert_eq!(
+                            load_recipe(&owned)?.source_cancellation_settled,
+                            Some(false)
+                        );
+                        worker_finished.set(true);
+                        if lost_reply == "cancellation" {
+                            anyhow::bail!("worker cancelled but its reply was lost")
+                        }
+                        Ok(())
+                    },
+                    async |session| {
+                        assert!(worker_finished.get());
+                        session
+                            .reconcile_source_cancellation_with(async |_, _, _| {
+                                anyhow::bail!("worker settled but its reply was lost")
+                            })
+                            .await
+                    },
+                )
+                .await;
+            assert!(result.is_err());
+            let checkpoint = load_recipe(&owned).unwrap();
+            assert_eq!(checkpoint.source_cancellation_settled, Some(false));
+            assert!(worker_finished.get());
+            assert_eq!(checkpoint.returned.is_some(), lost_reply == "settlement");
+            assert!(!checkpoint.retired && !owned.snapshot().terminal_acknowledged);
+            drop(session);
+            drop(owned);
+
+            let reloaded = DurableLeaseWriter {
+                path: writer.path.clone(),
+                recovery_ownership: None,
+                lease: Arc::new(Mutex::new(
+                    DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id()).unwrap(),
+                )),
+            };
+            let owned = recovery_owner::claim(&reloaded).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            if lost_reply == "cancellation" {
+                assert_eq!(
+                    session
+                        .resume_retired_source_pair_cancellation_with(
+                            async |_, _, _| panic!(
+                                "the durable cancellation obligation survives restart"
+                            ),
+                            async |_, _, _| Ok(true),
+                            async |_, _, _| Ok(()),
+                            async |session| session
+                                .reconcile_source_cancellation_with(async |_, _, _| Ok(()))
+                                .await,
+                        )
+                        .await
+                        .unwrap(),
+                    Some(EXIT_BUILD_ERROR)
+                );
+            } else {
+                // Production's returned-result branch reaches the same final
+                // reconciliation; all tree/pair/source retirement is durable,
+                // so no worker content or pair acquisition remains to repeat.
+                assert!(
+                    session.recipe.tree_retired
+                        && session.recipe.pair_released
+                        && session.recipe.sources_released
+                );
+                session
+                    .reconcile_source_cancellation_with(async |_, _, _| Ok(()))
+                    .await
+                    .unwrap();
+                session.retired().unwrap();
+            }
+            let settled = load_recipe(&owned).unwrap();
+            assert_eq!(settled.returned, Some(EXIT_BUILD_ERROR));
+            assert_eq!(settled.source_cancellation_settled, Some(true));
+            assert!(settled.retired);
+            assert!(
+                !owned.snapshot().terminal_acknowledged,
+                "daemon acknowledgement is still a separate gate"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paired_cancellation_recovery_refuses_changed_journal_and_failed_publication() {
+        let _guard = test_guard!();
+        for failure in ["identity", "journal-gate"] {
+            let (directory, writer) = retired_pair_cancellation_fixture(true);
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            let before = std::fs::read(&writer.path).unwrap();
+            let changed = std::cell::RefCell::new(None);
+            let result = session
+                .resume_retired_source_pair_cancellation_with(
+                    async |_, _, _| panic!("current cancellation is already durable"),
+                    async |_, _, _| Ok(true),
+                    async |_, _, _| {
+                        if failure == "identity" {
+                            let mut next = owned.snapshot().recovery.unwrap();
+                            next["identity"] =
+                                serde_json::json!("1123456789abcdef0123456789abcdef");
+                            owned.set_recovery(next)?;
+                            *changed.borrow_mut() = Some(std::fs::read(&writer.path)?);
+                        } else {
+                            std::fs::hard_link(
+                                writer.path.with_extension("recovery.lock"),
+                                directory.join("changed-recovery-gate.lock"),
+                            )?;
+                        }
+                        Ok(())
+                    },
+                    async |_| panic!("changed evidence cannot advance to settlement"),
+                )
+                .await;
+            assert!(result.is_err(), "{failure}");
+            assert!(!session.recipe.sources_released && !session.recipe.pair_released);
+            assert!(session.recipe.returned.is_none());
+            assert!(!owned.snapshot().terminal_acknowledged);
+            assert_eq!(
+                std::fs::read(&writer.path).unwrap(),
+                changed.borrow().as_ref().unwrap_or(&before).clone(),
+                "{failure}: recovery overwrote unverified evidence"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -3451,6 +9578,8 @@ mod tests {
                     "GOARCH=",
                     "CGO_ENABLED=0",
                     "GOMAXPROCS=1",
+                    "GOPROXY=off",
+                    "GOSUMDB=off",
                 ])
                 .chain(environment.iter().copied())
                 .chain(std::iter::once(go))
@@ -3563,6 +9692,1027 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct GoImplicitFixture {
+        module: &'static str,
+        args: &'static [&'static str],
+        output: &'static str,
+        source: &'static str,
+        tagged: bool,
+        expected_stdout: &'static [u8],
+    }
+
+    #[cfg(unix)]
+    fn go_implicit_fixtures() -> [GoImplicitFixture; 5] {
+        [
+            GoImplicitFixture {
+                module: "fixture.invalid/bare-command",
+                args: &["build"],
+                output: "bare-command",
+                source: "main.go",
+                tagged: false,
+                expected_stdout: b"go-implicit-ok\n",
+            },
+            GoImplicitFixture {
+                module: "fixture.invalid/dot-command",
+                args: &["build", "-p=1", "-trimpath", "."],
+                output: "dot-command",
+                source: "main.go",
+                tagged: false,
+                expected_stdout: b"go-implicit-ok\n",
+            },
+            GoImplicitFixture {
+                module: "fixture.invalid/named-files",
+                args: &["build", "-p=1", "helper.go", "entry.go"],
+                // The first named Go file determines the executable name,
+                // even when the main function is in a different source file.
+                output: "helper",
+                source: "entry.go",
+                tagged: false,
+                expected_stdout: b"go-implicit-ok\n",
+            },
+            GoImplicitFixture {
+                module: "fixture.invalid/versioned-command/v2",
+                args: &[
+                    "build",
+                    "-p=1",
+                    "-tags=selected",
+                    "-ldflags",
+                    "-s -w -X main.label=go-tagged-ok",
+                    ".",
+                ],
+                output: "versioned-command",
+                source: "main.go",
+                tagged: true,
+                expected_stdout: b"go-tagged-ok\n",
+            },
+            GoImplicitFixture {
+                module: "fixture.invalid/glob-command",
+                args: &["build", "-p=1", "./..."],
+                output: "glob-command",
+                source: "main.go",
+                tagged: false,
+                expected_stdout: b"go-implicit-ok\n",
+            },
+        ]
+    }
+
+    #[cfg(unix)]
+    fn write_go_implicit_fixture(root: &Path, fixture: &GoImplicitFixture) {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(
+            root.join("go.mod"),
+            format!("module {}\n\ngo 1.20\n", fixture.module),
+        )
+        .unwrap();
+        let tag = if fixture.tagged {
+            "//go:build selected\n\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            root.join(fixture.source),
+            format!(
+                "{tag}package main\nimport \"fmt\"\nvar label = \"go-implicit-ok\"\nfunc main() {{ fmt.Println(label) }}\n"
+            ),
+        )
+        .unwrap();
+        if fixture.source == "entry.go" {
+            std::fs::write(root.join("helper.go"), b"package main\nfunc helper() {}\n").unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn go_fixture_tree(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        fn visit(root: &Path, relative: &Path, tree: &mut BTreeMap<PathBuf, (u32, Vec<u8>)>) {
+            for entry in std::fs::read_dir(root.join(relative)).unwrap() {
+                let entry = entry.unwrap();
+                let relative = relative.join(entry.file_name());
+                let path = root.join(&relative);
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
+                let bytes = if metadata.file_type().is_symlink() {
+                    std::fs::read_link(&path)
+                        .unwrap()
+                        .as_os_str()
+                        .as_bytes()
+                        .to_vec()
+                } else if metadata.is_file() {
+                    std::fs::read(&path).unwrap()
+                } else {
+                    assert!(metadata.is_dir(), "unexpected Go fixture path: {path:?}");
+                    Vec::new()
+                };
+                tree.insert(relative.clone(), (metadata.mode(), bytes));
+                if metadata.is_dir() {
+                    visit(root, &relative, tree);
+                }
+            }
+        }
+
+        let mut tree = BTreeMap::new();
+        visit(root, Path::new(""), &mut tree);
+        tree
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_implicit_output_discovery_matches_native_names_without_source_mutation() {
+        use super::super::artifact_patterns::direct_compiler::{
+            go_build_execution_command, validate_go_build_output,
+        };
+        use tokio::process::Command;
+
+        for fixture in go_implicit_fixtures() {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let root = directory.path();
+            write_go_implicit_fixture(root, &fixture);
+            std::fs::write(
+                root.join(fixture.output),
+                b"old executable must not qualify",
+            )
+            .unwrap();
+            let before = go_fixture_tree(root);
+            // The install target's directory is a machine-local property.
+            // Only its compiler-selected basename defines this build output.
+            let caller_bin = format!("GOBIN={}", root.join("caller-bin").display());
+            let worker_bin = format!("GOBIN={}", root.join("worker-bin").display());
+            let command = go_fixture_command("go", fixture.args, &[&caller_bin]);
+            assert_eq!(
+                rch_common::classify_command(&command).kind,
+                Some(CompilationKind::GoBuild),
+                "{command}"
+            );
+            let environment = validate_go_build_output(&command, root, root)
+                .await
+                .unwrap();
+            assert_eq!(go_fixture_tree(root), before, "query changed {command}");
+            let contract = environment.output_contract();
+            assert_eq!(
+                contract.required_files,
+                std::collections::BTreeSet::from([PathBuf::from(fixture.output)]),
+                "{command}"
+            );
+            let worker_command = go_fixture_command("go", fixture.args, &[&worker_bin]);
+            let guarded = go_build_execution_command(&worker_command, &environment, None).unwrap();
+            let mut compiler = Command::new("sh");
+            compiler.args(["-c", &guarded]).current_dir(root);
+            let output = run_go_fixture(&mut compiler).await;
+            assert!(output.status.success(), "{command}: {output:?}");
+            contract.verify_staged(root).unwrap();
+            let mut executable = Command::new(root.join(fixture.output));
+            let output = run_go_fixture(&mut executable).await;
+            assert!(output.status.success(), "{command}: {output:?}");
+            assert_eq!(output.stdout, fixture.expected_stdout, "{command}");
+            let mut after = go_fixture_tree(root);
+            after.insert(
+                PathBuf::from(fixture.output),
+                before[Path::new(fixture.output)].clone(),
+            );
+            assert_eq!(
+                after, before,
+                "build changed inputs or added outputs: {command}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_explicit_output_still_preserves_embedded_old_input_and_exact_delivery() {
+        use super::super::artifact_patterns::direct_compiler::{
+            go_build_execution_command, validate_go_build_output,
+        };
+        use tokio::process::Command;
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let root = directory.path();
+        std::fs::write(
+            root.join("go.mod"),
+            b"module fixture.invalid/explicit\n\ngo 1.20\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.go"),
+            b"package main\nimport (\"fmt\"; _ \"embed\")\nvar label = \"unset\"\n//go:embed explicit-app\nvar previous string\nfunc main() { fmt.Println(label + \":\" + previous) }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("explicit-app"), b"old executable input").unwrap();
+        let before = go_fixture_tree(root);
+        let command = go_fixture_command(
+            "go",
+            &[
+                "build",
+                "-p=1",
+                "-o=explicit-app",
+                "-ldflags",
+                "-s -w -X main.label=go-explicit-ok",
+                "main.go",
+            ],
+            &[],
+        );
+        assert_eq!(
+            rch_common::classify_command(&command).kind,
+            Some(CompilationKind::GoBuild)
+        );
+        let environment = validate_go_build_output(&command, root, root)
+            .await
+            .unwrap();
+        assert_eq!(go_fixture_tree(root), before);
+        let contract = environment.output_contract();
+        assert_eq!(
+            contract.required_files,
+            std::collections::BTreeSet::from([PathBuf::from("explicit-app")])
+        );
+        let guarded = go_build_execution_command(&command, &environment, None).unwrap();
+        let mut compiler = Command::new("sh");
+        compiler.args(["-c", &guarded]).current_dir(root);
+        let output = run_go_fixture(&mut compiler).await;
+        assert!(output.status.success(), "{output:?}");
+        contract.verify_staged(root).unwrap();
+        let mut executable = Command::new(root.join("explicit-app"));
+        let output = run_go_fixture(&mut executable).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"go-explicit-ok:old executable input\n");
+        let mut after = go_fixture_tree(root);
+        after.insert(
+            PathBuf::from("explicit-app"),
+            before[Path::new("explicit-app")].clone(),
+        );
+        assert_eq!(after, before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_implicit_package_probe_preserves_project_local_go_cache() {
+        use super::super::artifact_patterns::direct_compiler::{
+            go_build_execution_command, validate_go_build_output,
+        };
+        use std::os::unix::fs::symlink;
+        use tokio::process::Command;
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let checkout = directory.path().join("checkout");
+        let root = checkout.as_path();
+        let fixture = go_implicit_fixtures().into_iter().next().unwrap();
+        write_go_implicit_fixture(root, &fixture);
+        // Go can skip file-hash cache writes for files created less than two
+        // seconds ago. Age the owned fixture deterministically so the probe
+        // must also preserve the usual stable-checkout case, without sleeping.
+        let modified = std::time::SystemTime::now() - Duration::from_secs(10);
+        for relative in ["go.mod", fixture.source] {
+            std::fs::File::open(root.join(relative))
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+        let cache = root.join("local-go-cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join("sentinel"), b"existing caller cache bytes").unwrap();
+        let cache_environment = format!("GOCACHE={}", cache.display());
+        let command = go_fixture_command("go", fixture.args, &[&cache_environment]);
+        let before = go_fixture_tree(root);
+        let environment = validate_go_build_output(&command, root, root)
+            .await
+            .unwrap();
+        assert_eq!(
+            environment.output_contract().required_files,
+            std::collections::BTreeSet::from([PathBuf::from(fixture.output)])
+        );
+        let after = go_fixture_tree(root);
+        assert!(
+            after == before,
+            "package discovery changed the caller tree ({} entries before, {} after); first changed paths: {:?}",
+            before.len(),
+            after.len(),
+            after
+                .iter()
+                .filter(|(path, value)| before.get(*path) != Some(*value))
+                .map(|(path, _)| path)
+                .take(8)
+                .collect::<Vec<_>>()
+        );
+
+        // Module downloads and zip extraction can mutate GOMODCACHE even for
+        // list -find with readonly go.mod/go.sum. Reject overlap with the
+        // complete selected source tree before either endpoint asks for a
+        // package, including a missing suffix under an outside symlink.
+        let modules = root.join("local-module-cache");
+        std::fs::create_dir(&modules).unwrap();
+        std::fs::write(modules.join("sentinel"), b"existing module cache bytes").unwrap();
+        let alias = directory.path().join("outside-module-cache-alias");
+        symlink(&modules, &alias).unwrap();
+        let invocation = root.join("nested-command");
+        std::fs::create_dir(&invocation).unwrap();
+        std::fs::write(
+            invocation.join("main.go"),
+            b"package main\nfunc main() {}\n",
+        )
+        .unwrap();
+        for (cwd, module_cache) in [
+            (root.to_path_buf(), modules.clone()),
+            (root.to_path_buf(), root.join("missing-module-cache")),
+            (root.to_path_buf(), alias.join("missing-child")),
+            (invocation, modules),
+        ] {
+            let environment = validate_go_build_output(&command, &cwd, root)
+                .await
+                .unwrap();
+            let module_cache_environment = format!("GOMODCACHE={}", module_cache.display());
+            let refused = go_fixture_command(
+                "go",
+                fixture.args,
+                &[&cache_environment, &module_cache_environment],
+            );
+            let before = go_fixture_tree(directory.path());
+            let error = validate_go_build_output(&refused, &cwd, root)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("module cache"), "{error:#}");
+            assert_eq!(go_fixture_tree(directory.path()), before);
+            let guarded = go_build_execution_command(&refused, &environment, None).unwrap();
+            let mut compiler = Command::new("sh");
+            compiler.args(["-c", &guarded]).current_dir(&cwd);
+            let output = run_go_fixture(&mut compiler).await;
+            assert_eq!(output.status.code(), Some(113), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("module cache"),
+                "{output:?}"
+            );
+            assert_eq!(go_fixture_tree(directory.path()), before);
+        }
+
+        // Toolchain selection runs before most Go commands, including env
+        // GOMODCACHE. Its downloader must not reach a protected source cache
+        // before the cheap cache-location guard has rejected that overlap.
+        let future = root.join("future-toolchain");
+        std::fs::create_dir(&future).unwrap();
+        std::fs::write(
+            future.join("go.mod"),
+            b"module fixture.invalid/future\n\ngo 1.99.0\n\ntoolchain go1.99.1\n",
+        )
+        .unwrap();
+        std::fs::write(future.join("main.go"), b"package main\nfunc main() {}\n").unwrap();
+        let module_cache_environment =
+            format!("GOMODCACHE={}", root.join("local-module-cache").display());
+        let future_command = go_fixture_command(
+            "go",
+            fixture.args,
+            &[
+                "GOTOOLCHAIN=auto",
+                "GOPROXY=off",
+                &cache_environment,
+                &module_cache_environment,
+            ],
+        );
+        let before = go_fixture_tree(directory.path());
+        let error = validate_go_build_output(&future_command, &future, root)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("module cache"), "{error:#}");
+        assert_eq!(go_fixture_tree(directory.path()), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_implicit_output_guards_refuse_changed_packages_and_stale_files() {
+        use super::super::artifact_patterns::direct_compiler::{
+            go_build_execution_command, validate_go_build_output,
+        };
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use tokio::process::Command;
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let root = directory.path();
+        let fixture = GoImplicitFixture {
+            module: "fixture.invalid/guard-main",
+            args: &["build", "-p=1", "."],
+            output: "guard-main",
+            source: "main.go",
+            tagged: false,
+            expected_stdout: b"go-implicit-ok\n",
+        };
+        write_go_implicit_fixture(root, &fixture);
+        for (name, source) in [
+            (
+                "library",
+                "package library\nfunc Value() int { return 37 }\n",
+            ),
+            ("other", "package main\nfunc main() {}\n"),
+        ] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("main.go"), source).unwrap();
+        }
+        std::fs::write(root.join(fixture.output), b"old executable must survive").unwrap();
+        std::fs::set_permissions(root.join("go.mod"), std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+
+        // This recording wrapper runs the authentic Go env/list commands.
+        // Its marker detects a workload invocation on a refusal path; it is
+        // not an alternate implementation of package discovery or compilation.
+        let mut real_env = Command::new("sh");
+        real_env
+            .args(["-c", &go_fixture_command("go", &["env", "GOROOT"], &[])])
+            .current_dir(root);
+        let output = run_go_fixture(&mut real_env).await;
+        assert!(output.status.success(), "{output:?}");
+        let real_go =
+            PathBuf::from(String::from_utf8(output.stdout).unwrap().trim()).join("bin/go");
+        let real_go = shell_escape::escape(real_go.to_string_lossy());
+        let shim = root.join("bin/go");
+        std::fs::create_dir(shim.parent().unwrap()).unwrap();
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\nenv|list) exec {real_go} \"$@\";;\nbuild) printf '%s\\n' invoked > workload-invoked; exec {real_go} \"$@\";;\nesac\nexit 114\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = go_fixture_command(shim.to_str().unwrap(), fixture.args, &[]);
+        let before = go_fixture_tree(root);
+        let environment = validate_go_build_output(&command, root, root)
+            .await
+            .unwrap();
+        assert_eq!(go_fixture_tree(root), before);
+        for args in [
+            vec!["build", "-p=1", "./library"],
+            vec!["build", "-p=1", ".", "./other"],
+            vec!["build", "-p=1", ".", "./library"],
+            vec!["build", "-p=1", "./..."],
+            vec!["build", "-p=1", "./missing"],
+        ] {
+            let refused = go_fixture_command(shim.to_str().unwrap(), &args, &[]);
+            assert!(
+                validate_go_build_output(&refused, root, root)
+                    .await
+                    .is_err(),
+                "{refused}"
+            );
+            assert_eq!(go_fixture_tree(root), before, "query changed {refused}");
+        }
+        // A workspace can write go.work.sum even under -mod=readonly. Keep
+        // that path outside implicit output discovery before any build runs.
+        let workspace = root.join("go.work");
+        std::fs::write(&workspace, b"go 1.20\nuse .\n").unwrap();
+        let workspace_env = format!("GOWORK={}", workspace.display());
+        let workspace_command =
+            go_fixture_command(shim.to_str().unwrap(), fixture.args, &[&workspace_env]);
+        let with_workspace = go_fixture_tree(root);
+        assert!(
+            validate_go_build_output(&workspace_command, root, root)
+                .await
+                .is_err()
+        );
+        assert_eq!(go_fixture_tree(root), with_workspace);
+
+        let guarded = go_build_execution_command(&command, &environment, None).unwrap();
+        let original_source = std::fs::read(root.join("main.go")).unwrap();
+        for source in [
+            b"package library\nfunc Value() int { return 1 }\n".as_slice(),
+            b"this is not a Go package declaration\n".as_slice(),
+        ] {
+            std::fs::write(root.join("main.go"), source).unwrap();
+            let changed = go_fixture_tree(root);
+            let mut compiler = Command::new("sh");
+            compiler.args(["-c", &guarded]).current_dir(root);
+            let output = run_go_fixture(&mut compiler).await;
+            assert_eq!(output.status.code(), Some(113), "{output:?}");
+            assert_eq!(go_fixture_tree(root), changed);
+        }
+        std::fs::write(root.join("main.go"), original_source).unwrap();
+        // A renamed module changes the default executable even when the
+        // package remains main. Admission cannot be reused for that name.
+        let module = std::fs::read(root.join("go.mod")).unwrap();
+        std::fs::set_permissions(root.join("go.mod"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        std::fs::write(
+            root.join("go.mod"),
+            b"module fixture.invalid/renamed\n\ngo 1.20\n",
+        )
+        .unwrap();
+        let renamed = go_fixture_tree(root);
+        let mut compiler = Command::new("sh");
+        compiler.args(["-c", &guarded]).current_dir(root);
+        let output = run_go_fixture(&mut compiler).await;
+        assert_eq!(output.status.code(), Some(113), "{output:?}");
+        assert_eq!(go_fixture_tree(root), renamed);
+        std::fs::write(root.join("go.mod"), module).unwrap();
+
+        // Failure injection only: real package discovery still succeeds, but
+        // a zero-status compiler that produces no new output cannot publish
+        // the stale file. The missing-output guard remains mandatory.
+        std::fs::write(
+            &shim,
+            format!("#!/bin/sh\ncase \"$1\" in env|list) exec {real_go} \"$@\";; esac\nexit 0\n"),
+        )
+        .unwrap();
+        let no_output = go_fixture_tree(root);
+        let mut compiler = Command::new("sh");
+        compiler.args(["-c", &guarded]).current_dir(root);
+        let output = run_go_fixture(&mut compiler).await;
+        assert_eq!(output.status.code(), Some(113), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("without its required output file")
+        );
+        assert_eq!(go_fixture_tree(root), no_output);
+        assert!(!root.join("workload-invoked").exists());
+
+        // Both admission and final staged verification reject a symlink
+        // bearing the discovered name, even when its referent is regular.
+        let linked = root.join("linked-checkout");
+        write_go_implicit_fixture(&linked, &fixture);
+        symlink(root.join(fixture.output), linked.join(fixture.output)).unwrap();
+        let linked_before = go_fixture_tree(&linked);
+        assert!(
+            validate_go_build_output(&command, &linked, &linked)
+                .await
+                .is_err()
+        );
+        assert!(
+            environment
+                .output_contract()
+                .verify_staged(&linked)
+                .is_err()
+        );
+        assert_eq!(go_fixture_tree(&linked), linked_before);
+
+        std::fs::rename(root.join(fixture.output), root.join("retained-old-output")).unwrap();
+        symlink(root.join("retained-old-output"), root.join(fixture.output)).unwrap();
+        let changed_destination = go_fixture_tree(root);
+        let mut compiler = Command::new("sh");
+        compiler.args(["-c", &guarded]).current_dir(root);
+        let output = run_go_fixture(&mut compiler).await;
+        assert_eq!(output.status.code(), Some(113), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
+        assert_eq!(go_fixture_tree(root), changed_destination);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rustc_implicit_outputs_survive_recovery_and_require_complete_publication() {
+        use super::super::artifact_patterns::direct_compiler::RustcOutputDiscovery;
+        use tokio::process::Command;
+
+        async fn run(command: &mut Command) -> std::process::Output {
+            rch_common::ssh::capture_control_output(
+                command,
+                None,
+                1024 * 1024,
+                64 * 1024,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await
+            .expect("owned Rust output fixture failed or exceeded its deadline")
+        }
+
+        let _guard = test_guard!();
+        for command in [
+            "rustc main.rs",
+            "rustc main.rs --crate-type=rlib --emit=link,metadata,dep-info --out-dir dist",
+            "rustc main.rs -o dist/explicit",
+            "rustc main.rs --emit=link,dep-info -o dist/adapted.bin",
+            "rustc main.rs --crate-type=rlib,cdylib --emit=link,dep-info -o dist/libraries.bin",
+        ] {
+            let identity = uuid::Uuid::new_v4().to_string();
+            let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
+            let base = writer.path.parent().unwrap();
+            let local = base.join("checkout");
+            let remote = base.join("worker");
+            let incomplete = base.join("incomplete");
+            for root in [&local, &remote, &incomplete] {
+                std::fs::create_dir_all(root.join("dist")).unwrap();
+            }
+            std::fs::write(remote.join("main.rs"),
+                "#![crate_name = \"selected_crate\"]\npub fn value() -> u32 { 37 }\nfn main() { println!(\"rustc-delivery-ok\"); }\n"
+            ).unwrap();
+            std::fs::write(local.join("main.rs"), b"local source sentinel\n").unwrap();
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "rustc-fixture".into(),
+                identity.clone(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override(remote.to_str().unwrap().to_owned());
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                local.clone(),
+                None,
+                Some(CompilationKind::Rustc),
+                command,
+                &[],
+                identity,
+            )
+            .unwrap();
+            if let Some(discovery) = RustcOutputDiscovery::for_command(command) {
+                let mut query = Command::new("sh");
+                query.args(["-c", discovery.query()]).current_dir(&remote);
+                let output = run(&mut query).await;
+                assert!(output.status.success(), "{command}: {output:?}");
+                let contract = discovery.resolve(&output.stdout).unwrap();
+                session.require_native_outputs(contract.clone()).unwrap();
+                assert!(session.require_native_outputs(contract).is_err());
+            }
+            assert!(session.has_native_output_contract());
+            assert_eq!(session.recipe.phases.len(), 1);
+            let required = session.recipe.phases[0]
+                .native_outputs
+                .as_ref()
+                .unwrap()
+                .required_files
+                .clone();
+            assert!(!required.is_empty());
+            for relative in &required {
+                std::fs::create_dir_all(local.join(relative).parent().unwrap()).unwrap();
+                std::fs::write(local.join(relative), b"stale local output\n").unwrap();
+            }
+            session.starting_execution().unwrap();
+            let mut compiler = Command::new("sh");
+            compiler.args(["-c", command]).current_dir(&remote);
+            let output = run(&mut compiler).await;
+            assert!(output.status.success(), "{command}: {output:?}");
+            assert!(output.stdout.is_empty());
+            session.completed(0).unwrap();
+            session = reload_publication(&session);
+            assert_eq!(
+                session.recipe.phases[0]
+                    .native_outputs
+                    .as_ref()
+                    .unwrap()
+                    .required_files,
+                required
+            );
+            // A valid returned library cannot substitute for a missing depfile
+            // or executable. Only the exact complete staged set may publish.
+            if required.len() > 1 {
+                let one = required.first().unwrap();
+                std::fs::create_dir_all(incomplete.join(one).parent().unwrap()).unwrap();
+                std::fs::copy(remote.join(one), incomplete.join(one)).unwrap();
+            }
+            for complete in [false, true] {
+                let staged = session.staging_pipeline("project", &pipeline).unwrap();
+                let patterns = session.cargo_artifact_patterns("project").unwrap();
+                let mut rsync = staged.local_artifact_retrieval_for_test(
+                    &worker,
+                    if complete { &remote } else { &incomplete },
+                    &patterns,
+                );
+                let output = run(&mut rsync).await;
+                assert!(output.status.success(), "{output:?}");
+                let before = std::fs::read(&writer.path).unwrap();
+                if complete {
+                    session.publish("project").await.unwrap();
+                    session.returned(0).unwrap();
+                    session = reload_publication(&session);
+                    session.publish("project").await.unwrap();
+                    for relative in &required {
+                        assert_eq!(
+                            std::fs::read(local.join(relative)).unwrap(),
+                            std::fs::read(remote.join(relative)).unwrap()
+                        );
+                    }
+                } else {
+                    assert!(session.publish("project").await.is_err());
+                    assert!(session.returned(0).is_err());
+                    assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+                    for relative in &required {
+                        assert_eq!(
+                            std::fs::read(local.join(relative)).unwrap(),
+                            b"stale local output\n"
+                        );
+                    }
+                    session = reload_publication(&session);
+                }
+            }
+            assert_eq!(
+                std::fs::read(local.join("main.rs")).unwrap(),
+                b"local source sentinel\n"
+            );
+            if !command.contains("--crate-type") {
+                let mut executable = Command::new(local.join(required.first().unwrap()));
+                let output = run(&mut executable).await;
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(output.stdout, b"rustc-delivery-ok\n");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_compilation_only_binding_survives_recovery_without_a_file_phase() {
+        let _guard = test_guard!();
+        for (packages, exit) in [
+            ("", 0),
+            ("library\nexample.invalid/library\n", 0),
+            (
+                "main\nexample.invalid/first\nmain\nexample.invalid/second\n",
+                0,
+            ),
+            ("library\nexample.invalid/library\n", 1),
+        ] {
+            let identity = uuid::Uuid::new_v4().to_string();
+            let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
+            let base = writer.path.parent().unwrap();
+            let local = base.join("checkout");
+            let unrelated_target = base.join("cargo-target");
+            std::fs::create_dir(&local).unwrap();
+            std::fs::create_dir(&unrelated_target).unwrap();
+            std::fs::write(local.join("source.go"), b"source sentinel").unwrap();
+            std::fs::write(unrelated_target.join("sentinel"), b"unrelated target").unwrap();
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "go-compilation-only".into(),
+                identity.clone(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override("/data/projects/source-recovery");
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                local.clone(),
+                Some(&unrelated_target),
+                Some(CompilationKind::GoBuild),
+                "go build ./...",
+                &[],
+                identity,
+            )
+            .unwrap();
+            let load_changed = |session: &RecoverySession, edit: fn(&mut serde_json::Value)| {
+                let mut changed = session.writer.snapshot();
+                edit(changed.recovery.as_mut().unwrap());
+                load_recipe(&DurableLeaseWriter {
+                    path: session.writer.path.clone(),
+                    recovery_ownership: None,
+                    lease: Arc::new(Mutex::new(changed)),
+                })
+            };
+            let selection: GoCompilationOnly = serde_json::from_value(serde_json::json!({
+                "packages": packages
+            }))
+            .unwrap();
+            assert_eq!(session.recipe.phases.len(), 1);
+            let pending = std::fs::read(&writer.path).unwrap();
+            assert!(session.starting_execution().is_err());
+            assert!(session.returned(0).is_err());
+            let main: GoCompilationOnly = serde_json::from_value(serde_json::json!({
+                "packages": "main\nexample.invalid/server\n"
+            }))
+            .unwrap();
+            assert!(session.require_go_compilation_only(main).is_err());
+            assert_eq!(std::fs::read(&writer.path).unwrap(), pending);
+
+            session
+                .require_go_compilation_only(selection.clone())
+                .unwrap();
+            assert!(session.recipe.phases.is_empty());
+            assert!(!session.has_native_output_contract());
+            let bound = std::fs::read(&writer.path).unwrap();
+            session
+                .require_go_compilation_only(selection.clone())
+                .unwrap();
+            assert_eq!(std::fs::read(&writer.path).unwrap(), bound);
+            let changed: GoCompilationOnly = serde_json::from_value(serde_json::json!({
+                "packages": "other\nexample.invalid/other\n"
+            }))
+            .unwrap();
+            assert!(session.require_go_compilation_only(changed).is_err());
+            let executable = NativeOutputContract {
+                required_files: std::collections::BTreeSet::from([PathBuf::from("server")]),
+            };
+            assert!(session.require_go_outputs(executable).is_err());
+            assert!(session.returned(0).is_err());
+            assert_eq!(std::fs::read(&writer.path).unwrap(), bound);
+            session = reload_publication(&session);
+            assert_eq!(
+                session.recipe.go_compilation_only.as_ref(),
+                Some(&selection)
+            );
+            assert!(session.recipe.phases.is_empty());
+            session.starting_execution().unwrap();
+            assert!(session.require_go_compilation_only(selection).is_err());
+            assert!(session.returned(0).is_err());
+
+            // A recovered running build must retain its no-file observation.
+            // Missing or contradictory state cannot downgrade a file contract.
+            assert!(
+                load_changed(&session, |recipe| {
+                    recipe["go_compilation_only"] = serde_json::Value::Null;
+                })
+                .is_err()
+            );
+            assert!(
+                load_changed(&session, |recipe| {
+                    recipe["go_compilation_only"]["packages"] =
+                        "main\nexample.invalid/server\n".into();
+                })
+                .is_err()
+            );
+            session.completed(exit).unwrap();
+            session = reload_publication(&session);
+            if exit != 0 {
+                assert!(session.returned(0).is_err());
+            }
+            session.returned(exit).unwrap();
+            session = reload_publication(&session);
+            assert_eq!(session.recipe.returned, Some(exit));
+            assert!(session.recipe.phases.is_empty());
+            assert_eq!(
+                std::fs::read(local.join("source.go")).unwrap(),
+                b"source sentinel"
+            );
+            assert_eq!(
+                std::fs::read(unrelated_target.join("sentinel")).unwrap(),
+                b"unrelated target"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_build_implicit_outputs_are_bound_before_execution_and_survive_recovery() {
+        use super::super::artifact_patterns::direct_compiler::{
+            go_build_execution_command, validate_go_build_output,
+        };
+        use tokio::process::Command;
+
+        let _guard = test_guard!();
+        for fixture in go_implicit_fixtures() {
+            let identity = uuid::Uuid::new_v4().to_string();
+            let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
+            let base = writer.path.parent().unwrap();
+            let local = base.join("checkout");
+            let remote = base.join("worker");
+            let missing = base.join("missing-worker");
+            let unrelated_target = base.join("cargo-target");
+            for root in [&local, &remote] {
+                write_go_implicit_fixture(root, &fixture);
+                std::fs::write(root.join(fixture.output), b"stale executable").unwrap();
+            }
+            std::fs::create_dir(&missing).unwrap();
+            std::fs::create_dir(&unrelated_target).unwrap();
+            std::fs::write(unrelated_target.join("sentinel"), b"unrelated Cargo target").unwrap();
+            let command = go_fixture_command("go", fixture.args, &[]);
+            assert_eq!(
+                rch_common::classify_command(&command).kind,
+                Some(CompilationKind::GoBuild),
+                "{command}"
+            );
+            let before = go_fixture_tree(&local);
+            let environment = validate_go_build_output(&command, &local, &local)
+                .await
+                .unwrap();
+            assert_eq!(go_fixture_tree(&local), before);
+            let contract = environment.output_contract();
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "go-implicit-fixture".into(),
+                identity.clone(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override(remote.to_str().unwrap().to_owned());
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                local.clone(),
+                Some(&unrelated_target),
+                Some(CompilationKind::GoBuild),
+                &command,
+                &[],
+                identity,
+            )
+            .unwrap();
+            assert_eq!(session.recipe.phases.len(), 1);
+            assert_eq!(session.recipe.phases[0].name, "project");
+            assert!(!session.has_native_output_contract());
+            let pending = std::fs::read(&writer.path).unwrap();
+            assert!(session.starting_execution().is_err());
+            assert!(session.returned(0).is_err());
+            assert_eq!(std::fs::read(&writer.path).unwrap(), pending);
+            let load_changed = |session: &RecoverySession, edit: fn(&mut serde_json::Value)| {
+                let mut changed = session.writer.snapshot();
+                edit(changed.recovery.as_mut().unwrap());
+                load_recipe(&DurableLeaseWriter {
+                    path: session.writer.path.clone(),
+                    recovery_ownership: None,
+                    lease: Arc::new(Mutex::new(changed)),
+                })
+            };
+            assert!(load_changed(&session, |recipe| recipe["returned"] = 0.into()).is_err());
+            session = reload_publication(&session);
+            session.require_go_outputs(contract.clone()).unwrap();
+            let bound = std::fs::read(&writer.path).unwrap();
+            session.require_go_outputs(contract.clone()).unwrap();
+            assert_eq!(std::fs::read(&writer.path).unwrap(), bound);
+            let different = NativeOutputContract {
+                required_files: std::collections::BTreeSet::from([PathBuf::from("other-output")]),
+            };
+            assert!(session.require_go_outputs(different).is_err());
+            assert_eq!(std::fs::read(&writer.path).unwrap(), bound);
+            session = reload_publication(&session);
+            session.starting_execution().unwrap();
+            assert!(session.require_go_outputs(contract.clone()).is_err());
+
+            // A recovered execution must retain the exact publication
+            // contract. Dropping it cannot turn Go into glob-only delivery.
+            assert!(
+                load_changed(&session, |recipe| {
+                    recipe["phases"][0]["native_outputs"] = serde_json::Value::Null;
+                })
+                .is_err()
+            );
+
+            let guarded = go_build_execution_command(&command, &environment, None).unwrap();
+            let mut compiler = Command::new("sh");
+            compiler.args(["-c", &guarded]).current_dir(&remote);
+            let output = run_go_fixture(&mut compiler).await;
+            assert!(output.status.success(), "{command}: {output:?}");
+            session.completed(0).unwrap();
+            session = reload_publication(&session);
+            assert_eq!(session.recipe.phases[0].native_outputs, Some(contract));
+            for complete in [false, true] {
+                let staged = session.staging_pipeline("project", &pipeline).unwrap();
+                let patterns = session.cargo_artifact_patterns("project").unwrap();
+                let mut rsync = staged.local_artifact_retrieval_for_test(
+                    &worker,
+                    if complete { &remote } else { &missing },
+                    &patterns,
+                );
+                let output = run_go_fixture(&mut rsync).await;
+                assert!(output.status.success(), "{command}: {output:?}");
+                let journal = std::fs::read(&writer.path).unwrap();
+                if complete {
+                    session.publish("project").await.unwrap();
+                    session.returned(0).unwrap();
+                    session = reload_publication(&session);
+                    assert!(
+                        load_changed(&session, |recipe| recipe["exit_code"] = 1.into()).is_err()
+                    );
+                    assert!(
+                        load_changed(&session, |recipe| {
+                            recipe["phases"][0]["published"] = serde_json::json!({});
+                        })
+                        .is_err()
+                    );
+                    session.publish("project").await.unwrap();
+                    let mut executable = Command::new(local.join(fixture.output));
+                    let output = run_go_fixture(&mut executable).await;
+                    assert!(output.status.success(), "{command}: {output:?}");
+                    assert_eq!(output.stdout, fixture.expected_stdout);
+                } else {
+                    assert!(session.publish("project").await.is_err());
+                    assert!(session.returned(0).is_err());
+                    assert!(session.retain_failed_delivery_evidence());
+                    assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
+                    assert_eq!(go_fixture_tree(&local), before);
+                    session = reload_publication(&session);
+                    assert!(!session.recipe.phases[0].complete);
+                    assert!(session.recipe.phases[0].published.is_empty());
+                }
+            }
+            let mut after = go_fixture_tree(&local);
+            after.insert(
+                PathBuf::from(fixture.output),
+                before[Path::new(fixture.output)].clone(),
+            );
+            assert_eq!(after, before);
+            assert_eq!(
+                std::fs::read(unrelated_target.join("sentinel")).unwrap(),
+                b"unrelated Cargo target"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn go_build_explicit_output_survives_recovery_and_missing_delivery() {
         use super::super::artifact_patterns::direct_compiler::{
@@ -3631,7 +10781,9 @@ mod tests {
                 rch_common::classify_command(&command).kind,
                 Some(CompilationKind::GoBuild)
             );
-            let environment = validate_go_build_output(&command, &local).await.unwrap();
+            let environment = validate_go_build_output(&command, &local, &local)
+                .await
+                .unwrap();
             assert_eq!(
                 std::fs::read(local.join(relative)).unwrap(),
                 b"old local output"
@@ -3661,11 +10813,14 @@ mod tests {
             )
             .unwrap();
             assert!(session.has_native_output_contract());
+            session
+                .require_go_outputs(environment.output_contract())
+                .unwrap();
             assert_eq!(session.recipe.phases.len(), 1);
             assert_eq!(session.recipe.phases[0].name, "project");
             assert!(session.returned(0).is_err());
             session.starting_execution().unwrap();
-            let guarded = go_build_execution_command(&command, &environment).unwrap();
+            let guarded = go_build_execution_command(&command, &environment, None).unwrap();
             let mut compiler = Command::new("sh");
             compiler.args(["-c", &guarded]).current_dir(&remote);
             let output = run_go_fixture(&mut compiler).await;
@@ -3744,6 +10899,948 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_go_test_output_fixture(root: &Path, external_tests: bool) {
+        write_go_test_package_fixture(
+            root,
+            "fixture.invalid/test-output",
+            "fixture",
+            external_tests,
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_go_test_package_fixture(
+        root: &Path,
+        module: &str,
+        package: &str,
+        external_tests: bool,
+    ) {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("go.mod"), format!("module {module}\n\ngo 1.20\n")).unwrap();
+        std::fs::write(
+            root.join("value.go"),
+            format!("package {package}\nfunc Value() int {{ return 37 }}\n"),
+        )
+        .unwrap();
+        let (package, import, value) = if external_tests {
+            (
+                format!("{package}_test"),
+                format!("fixture \"{module}\""),
+                "fixture.Value()",
+            )
+        } else {
+            (package.to_owned(), String::new(), "Value()")
+        };
+        std::fs::write(
+            root.join("value_test.go"),
+            format!(
+                r#"package {package}
+import ("os"; "testing"; {import})
+func TestMain(m *testing.M) {{
+    marker := os.Getenv("RCH_GO_TEST_EXECUTION_MARKER")
+    if marker == "" {{ os.Exit(91) }}
+    if err := os.WriteFile(marker, []byte("explicit-test-execution\n"), 0600); err != nil {{ os.Exit(92) }}
+    os.Exit(m.Run())
+}}
+func TestValue(t *testing.T) {{
+    if {value} != 37 {{ t.Fatal("incorrect compiled test input") }}
+    t.Log("go-test-output-ok")
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_compile_only_test_binary_survives_recovery_without_running_tests() {
+        use super::super::artifact_patterns::direct_compiler::{
+            go_build_execution_command, validate_go_build_output,
+        };
+        use tokio::process::Command;
+
+        let _guard = test_guard!();
+        struct Fixture {
+            relative: &'static str,
+            module: &'static str,
+            package: &'static str,
+            external_tests: bool,
+            legacy_gopath: bool,
+            args: &'static [&'static str],
+        }
+        for fixture in [
+            Fixture {
+                relative: "fixture.test",
+                module: "fixture.invalid/test-output",
+                package: "fixture",
+                external_tests: false,
+                legacy_gopath: false,
+                args: &["test", "-p=1", "-c", ".", "-o", "fixture.test"],
+            },
+            Fixture {
+                relative: "products/test [dev]*?",
+                module: "fixture.invalid/test-output",
+                package: "fixture",
+                external_tests: true,
+                legacy_gopath: false,
+                args: &["test", "-p=1", "-c", ".", "-o=products/test [dev]*?"],
+            },
+            Fixture {
+                relative: "test-output.test",
+                module: "fixture.invalid/test-output",
+                package: "fixture",
+                external_tests: true,
+                legacy_gopath: false,
+                args: &["test", "-p=1", "-c"],
+            },
+            Fixture {
+                relative: "versioned-output.test",
+                module: "fixture.invalid/versioned-output/v2",
+                package: "fixture",
+                external_tests: false,
+                legacy_gopath: false,
+                args: &["test", "-p=1", "-c", "-trimpath", "."],
+            },
+            Fixture {
+                relative: "command-output.test",
+                module: "fixture.invalid/command-output",
+                package: "main",
+                external_tests: false,
+                legacy_gopath: false,
+                args: &["test", "-p=1", ".", "-c=true"],
+            },
+            Fixture {
+                relative: "fixture.test",
+                module: "fixture.invalid/named-test-inputs",
+                package: "fixture",
+                external_tests: false,
+                legacy_gopath: false,
+                args: &["test", "-p=1", "-c", "value.go", "value_test.go"],
+            },
+            Fixture {
+                relative: "v2.test",
+                module: "fixture.invalid/legacy-output/v2",
+                package: "fixture",
+                external_tests: false,
+                legacy_gopath: true,
+                args: &["test", "-p=1", "-c", "."],
+            },
+        ] {
+            let relative = fixture.relative;
+            let identity = uuid::Uuid::new_v4().to_string();
+            let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
+            let base = writer.path.parent().unwrap();
+            let project = |name: &str| {
+                let root = base.join(name);
+                if fixture.legacy_gopath {
+                    root.join("src").join(fixture.module)
+                } else {
+                    root
+                }
+            };
+            let local = project("checkout");
+            let remote = project("worker");
+            let stock = project("stock");
+            let missing = base.join("missing-worker");
+            let unrelated_target = base.join("unrelated-cargo-target");
+            for root in [&local, &remote, &stock] {
+                write_go_test_package_fixture(
+                    root,
+                    fixture.module,
+                    fixture.package,
+                    fixture.external_tests,
+                );
+            }
+            for root in [&local, &remote, &missing, &unrelated_target] {
+                std::fs::create_dir_all(root.join("products")).unwrap();
+            }
+            std::fs::write(local.join(relative), b"old local test executable").unwrap();
+            std::fs::write(remote.join(relative), b"old worker test executable").unwrap();
+            std::fs::write(local.join("foreign.o"), b"other job's object").unwrap();
+            std::fs::write(unrelated_target.join("sentinel"), b"unrelated Cargo target").unwrap();
+            let remote_marker = remote.join("tests-ran");
+            let marker_assignment =
+                format!("RCH_GO_TEST_EXECUTION_MARKER={}", remote_marker.display());
+            let fixture_command = |name: &str| {
+                if fixture.legacy_gopath {
+                    let gopath = format!("GOPATH={}", base.join(name).display());
+                    go_fixture_command(
+                        "go",
+                        fixture.args,
+                        &[&marker_assignment, "GO111MODULE=off", &gopath],
+                    )
+                } else {
+                    go_fixture_command("go", fixture.args, &[&marker_assignment, "GO111MODULE=on"])
+                }
+            };
+            let command = fixture_command("checkout");
+            assert_eq!(
+                rch_common::classify_command(&command).kind,
+                Some(CompilationKind::GoTest)
+            );
+            let explicit = rch_common::patterns::go_test_invocation(&command)
+                .unwrap()
+                .output
+                .is_some();
+            if !explicit {
+                // Check the default name against the actual unwrapped Go
+                // compiler, including library, main, v2, and named-file
+                // selections, and GOPATH mode where /v2 remains the basename.
+                let stock_before = go_fixture_tree(&stock);
+                let mut compiler = Command::new("sh");
+                compiler
+                    .args(["-c", &fixture_command("stock")])
+                    .current_dir(&stock);
+                let output = run_go_fixture(&mut compiler).await;
+                assert!(output.status.success(), "{command}: {output:?}");
+                let mut stock_after = go_fixture_tree(&stock);
+                assert!(
+                    stock_after.remove(Path::new(relative)).is_some(),
+                    "{command}"
+                );
+                assert_eq!(stock_after, stock_before, "unexpected stock Go output");
+                assert!(!remote_marker.exists(), "stock compile-only ran tests");
+            }
+            let before = go_fixture_tree(&local);
+            let environment = validate_go_build_output(&command, &local, &local)
+                .await
+                .unwrap();
+            assert_eq!(
+                go_fixture_tree(&local),
+                before,
+                "test discovery changed source"
+            );
+            assert!(!remote_marker.exists());
+            let contract = environment.output_contract();
+            assert_eq!(
+                contract.required_files,
+                std::collections::BTreeSet::from([PathBuf::from(relative)])
+            );
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "go-test-fixture".into(),
+                identity.clone(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override(remote.to_str().unwrap().to_owned());
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                local.clone(),
+                Some(&unrelated_target),
+                Some(CompilationKind::GoTest),
+                &command,
+                &[],
+                identity,
+            )
+            .unwrap();
+            assert_eq!(session.has_native_output_contract(), explicit);
+            if !explicit {
+                assert!(session.starting_execution().is_err());
+            }
+            session.require_go_outputs(contract.clone()).unwrap();
+            assert!(session.has_native_output_contract());
+            assert_eq!(session.recipe.phases.len(), 1);
+            assert_eq!(session.recipe.phases[0].name, "project");
+            assert!(session.returned(0).is_err());
+            session.starting_execution().unwrap();
+            let guarded =
+                go_build_execution_command(&fixture_command("worker"), &environment, None).unwrap();
+            let mut compiler = Command::new("sh");
+            compiler.args(["-c", &guarded]).current_dir(&remote);
+            let output = run_go_fixture(&mut compiler).await;
+            assert!(output.status.success(), "{command}: {output:?}");
+            assert!(
+                !remote_marker.exists(),
+                "compile-only command executed the tests"
+            );
+            contract.verify_staged(&remote).unwrap();
+            session.completed(0).unwrap();
+            let mut session = reload_publication(&session);
+            assert_eq!(
+                session.recipe.phases[0].native_outputs.as_ref(),
+                Some(&contract)
+            );
+            for root in [&remote, &missing] {
+                std::fs::write(root.join("foreign.o"), b"unrelated remote object").unwrap();
+                std::fs::write(root.join("source.go"), b"unselected remote source").unwrap();
+                std::fs::write(root.join("products/test d-decoy"), b"wildcard decoy").unwrap();
+            }
+            for complete in [false, true] {
+                let stage = session.stage(0);
+                let staged = session.staging_pipeline("project", &pipeline).unwrap();
+                let patterns = session.cargo_artifact_patterns("project").unwrap();
+                let mut rsync = staged.local_artifact_retrieval_for_test(
+                    &worker,
+                    if complete { &remote } else { &missing },
+                    &patterns,
+                );
+                let output = run_go_fixture(&mut rsync).await;
+                assert!(output.status.success(), "{output:?}");
+                for unselected in ["foreign.o", "source.go", "products/test d-decoy"] {
+                    assert!(!stage.join(unselected).exists(), "retrieved {unselected}");
+                }
+                let journal = std::fs::read(&writer.path).unwrap();
+                if !complete {
+                    assert!(session.publish("project").await.is_err());
+                    assert!(session.returned(0).is_err());
+                    assert!(session.retain_failed_delivery_evidence());
+                    assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
+                    assert_eq!(go_fixture_tree(&local), before);
+                    session = reload_publication(&session);
+                    assert!(!session.recipe.phases[0].complete);
+                    assert!(session.recipe.phases[0].published.is_empty());
+                } else {
+                    session.publish("project").await.unwrap();
+                    session.returned(0).unwrap();
+                    session = reload_publication(&session);
+                    assert!(session.recipe.phases[0].complete);
+                    session.publish("project").await.unwrap();
+                    assert_eq!(
+                        std::fs::read(local.join(relative)).unwrap(),
+                        std::fs::read(remote.join(relative)).unwrap()
+                    );
+                }
+            }
+            assert!(!remote_marker.exists(), "delivery or recovery ran tests");
+            let mut after = go_fixture_tree(&local);
+            after.insert(PathBuf::from(relative), before[Path::new(relative)].clone());
+            assert_eq!(after, before, "publication changed unselected caller files");
+            assert_eq!(
+                std::fs::read(unrelated_target.join("sentinel")).unwrap(),
+                b"unrelated Cargo target"
+            );
+            // The delivered file is a real test executable. It starts only
+            // when the caller explicitly invokes it after durable recovery.
+            let local_marker = local.join("explicit-tests-ran");
+            let mut executable = Command::new(local.join(relative));
+            executable
+                .args(["-test.v", "-test.run=^TestValue$"])
+                .env("RCH_GO_TEST_EXECUTION_MARKER", &local_marker)
+                .current_dir(&local);
+            let output = run_go_fixture(&mut executable).await;
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("go-test-output-ok"));
+            assert_eq!(
+                std::fs::read(local_marker).unwrap(),
+                b"explicit-test-execution\n"
+            );
+            assert!(!remote_marker.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_compile_only_gopath_runtime_refuses_rebound_package_without_touching_output() {
+        use super::super::artifact_patterns::direct_compiler::{
+            go_build_execution_command, validate_go_build_output,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::process::Command;
+
+        let _guard = test_guard!();
+        let owner = tempfile::tempdir().unwrap();
+        let base = owner.path();
+        let caller_gopath = base.join("caller-gopath");
+        let source = caller_gopath.join("src/fixture.invalid/legacy-output/v2");
+        write_go_test_package_fixture(
+            &source,
+            "fixture.invalid/legacy-output/v2",
+            "fixture",
+            false,
+        );
+        std::fs::write(source.join("v2.test"), b"prior implicit test executable").unwrap();
+        let mut goroot = Command::new("sh");
+        goroot
+            .args(["-c", &go_fixture_command("go", &["env", "GOROOT"], &[])])
+            .current_dir(base);
+        let output = run_go_fixture(&mut goroot).await;
+        assert!(output.status.success(), "{output:?}");
+        let real_go =
+            PathBuf::from(String::from_utf8(output.stdout).unwrap().trim()).join("bin/go");
+        let real_go = shell_escape::escape(real_go.to_string_lossy());
+        let shim = base.join("toolbin/go");
+        std::fs::create_dir(shim.parent().unwrap()).unwrap();
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in env|list) exec {real_go} \"$@\";; test) printf started > workload-invoked; exec {real_go} \"$@\";; esac\nexit 114\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = go_fixture_command(
+            shim.to_str().unwrap(),
+            &["test", "-p=1", "-c", "."],
+            &[
+                "GO111MODULE=off",
+                &format!("GOPATH={}", caller_gopath.display()),
+            ],
+        );
+        let before = go_fixture_tree(&source);
+        let environment = validate_go_build_output(&command, &source, &source)
+            .await
+            .unwrap();
+        assert_eq!(
+            environment.output_contract().required_files,
+            std::collections::BTreeSet::from([PathBuf::from("v2.test")])
+        );
+
+        // Production pins GOPATH below granted runtime storage, rather than
+        // placing synchronized sources inside GOPATH/src. That changes the
+        // legacy package import identity even though its basename is still
+        // v2. The worker must refuse, not treat a helper-only naming fixture
+        // with a manually rewritten GOPATH as portable source authority.
+        let target = base.join("granted-runtime");
+        let pipeline = TransferPipeline::new(
+            source.clone(),
+            "gopath-refusal".into(),
+            "gopath-refusal-identity".into(),
+            TransferConfig::default(),
+        )
+        .with_compilation_kind(Some(CompilationKind::GoTest))
+        .with_go_test_output(true)
+        .with_remote_path_override(source.to_str().unwrap())
+        .with_remote_cargo_target_dir_override(target.to_str().unwrap());
+        let runtime = pipeline.managed_go_runtime_environment().unwrap();
+        assert_ne!(Path::new(&runtime["GOPATH"]), caller_gopath.as_path());
+        for path in runtime.values() {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let guarded = go_build_execution_command(&command, &environment, Some(&runtime)).unwrap();
+        let mut compiler = Command::new("sh");
+        compiler.args(["-c", &guarded]).current_dir(&source);
+        let output = run_go_fixture(&mut compiler).await;
+        assert_eq!(output.status.code(), Some(113), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("worker Go test package selection differs")
+        );
+        assert!(!source.join("workload-invoked").exists());
+        assert_eq!(go_fixture_tree(&source), before);
+        assert_eq!(
+            std::fs::read(source.join("v2.test")).unwrap(),
+            b"prior implicit test executable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_compile_only_test_guards_reject_absent_or_changed_test_packages() {
+        use super::super::artifact_patterns::direct_compiler::{
+            go_build_execution_command, validate_go_build_output,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::process::Command;
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let root = directory.path();
+        write_go_test_output_fixture(root, false);
+        std::fs::write(root.join("fixture.test"), b"prior test executable").unwrap();
+        std::fs::write(
+            root.join("test-output.test"),
+            b"prior implicit test executable",
+        )
+        .unwrap();
+        for name in ["no-tests", "other"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::write(
+                root.join(name).join("value.go"),
+                b"package fixture\nfunc Value() int { return 37 }\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("other/value_test.go"),
+            b"package fixture\nimport \"testing\"\nfunc TestOther(t *testing.T) {}\n",
+        )
+        .unwrap();
+        let mut goroot = Command::new("sh");
+        goroot
+            .args(["-c", &go_fixture_command("go", &["env", "GOROOT"], &[])])
+            .current_dir(root);
+        let output = run_go_fixture(&mut goroot).await;
+        assert!(output.status.success(), "{output:?}");
+        let real_go =
+            PathBuf::from(String::from_utf8(output.stdout).unwrap().trim()).join("bin/go");
+        let real_go = shell_escape::escape(real_go.to_string_lossy());
+        let shim = root.join("bin/go");
+        std::fs::create_dir(shim.parent().unwrap()).unwrap();
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in env|list) exec {real_go} \"$@\";; test) printf started > workload-invoked; exec {real_go} \"$@\";; esac\nexit 114\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = go_fixture_command(
+            shim.to_str().unwrap(),
+            &["test", "-p=1", "-c", "-o", "fixture.test", "."],
+            &[],
+        );
+        let before = go_fixture_tree(root);
+        let environment = validate_go_build_output(&command, root, root)
+            .await
+            .unwrap();
+        let implicit_command =
+            go_fixture_command(shim.to_str().unwrap(), &["test", "-p=1", "-c", "."], &[]);
+        let implicit_environment = validate_go_build_output(&implicit_command, root, root)
+            .await
+            .unwrap();
+        assert_eq!(go_fixture_tree(root), before);
+        for packages in [
+            vec!["./no-tests"],
+            vec![".", "./other"],
+            vec!["./..."],
+            vec!["./missing/..."],
+        ] {
+            for explicit in [false, true] {
+                let mut args = vec!["test", "-p=1", "-c"];
+                if explicit {
+                    args.extend(["-o", "fixture.test"]);
+                }
+                args.extend(packages.iter().copied());
+                let refused = go_fixture_command(shim.to_str().unwrap(), &args, &[]);
+                assert!(
+                    validate_go_build_output(&refused, root, root)
+                        .await
+                        .is_err(),
+                    "{refused}"
+                );
+                assert_eq!(go_fixture_tree(root), before, "refusal changed {refused}");
+            }
+        }
+        let guarded_commands = [
+            go_build_execution_command(&command, &environment, None).unwrap(),
+            go_build_execution_command(&implicit_command, &implicit_environment, None).unwrap(),
+        ];
+        let module = std::fs::read(root.join("go.mod")).unwrap();
+        std::fs::write(
+            root.join("go.mod"),
+            b"module fixture.invalid/changed-test-selection\n\ngo 1.20\n",
+        )
+        .unwrap();
+        let changed = go_fixture_tree(root);
+        for guarded in &guarded_commands {
+            let mut compiler = Command::new("sh");
+            compiler.args(["-c", guarded]).current_dir(root);
+            let output = run_go_fixture(&mut compiler).await;
+            assert_eq!(output.status.code(), Some(113), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("test package selection differs")
+            );
+            assert_eq!(go_fixture_tree(root), changed);
+        }
+        std::fs::write(root.join("go.mod"), module).unwrap();
+
+        // A matching package identity without any selected test file must
+        // refuse before test compilation, including after an upload race.
+        std::fs::write(
+            root.join("value_test.go"),
+            b"//go:build rch_unselected_test\n\npackage fixture\nimport \"testing\"\nfunc TestHidden(t *testing.T) {}\n",
+        )
+        .unwrap();
+        let changed = go_fixture_tree(root);
+        for guarded in &guarded_commands {
+            let mut compiler = Command::new("sh");
+            compiler.args(["-c", guarded]).current_dir(root);
+            let output = run_go_fixture(&mut compiler).await;
+            assert_eq!(output.status.code(), Some(113), "{output:?}");
+            assert_eq!(go_fixture_tree(root), changed);
+        }
+        assert!(!root.join("workload-invoked").exists());
+        assert_eq!(
+            std::fs::read(root.join("fixture.test")).unwrap(),
+            b"prior test executable"
+        );
+        assert_eq!(
+            std::fs::read(root.join("test-output.test")).unwrap(),
+            b"prior implicit test executable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_compile_only_test_compile_failure_preserves_previous_executable() {
+        use super::super::artifact_patterns::direct_compiler::{
+            go_build_execution_command, validate_go_build_output,
+        };
+        use tokio::process::Command;
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let root = directory.path();
+        write_go_test_output_fixture(root, false);
+        std::fs::write(root.join("fixture.test"), b"prior test executable").unwrap();
+        std::fs::write(
+            root.join("test-output.test"),
+            b"prior implicit test executable",
+        )
+        .unwrap();
+        // go list -find loads test metadata but does not typecheck this body.
+        // The real compiler must fail, leaving the prior caller output intact.
+        std::fs::write(
+            root.join("value_test.go"),
+            b"package fixture\nimport \"testing\"\nfunc TestBroken(t *testing.T) { UndefinedFixtureSymbol() }\n",
+        )
+        .unwrap();
+        let before = go_fixture_tree(root);
+        for args in [
+            vec!["test", "-p=1", "-c", "-o", "fixture.test", "."],
+            vec!["test", "-p=1", "-c", "."],
+        ] {
+            let command = go_fixture_command("go", &args, &[]);
+            let environment = validate_go_build_output(&command, root, root)
+                .await
+                .unwrap();
+            assert_eq!(go_fixture_tree(root), before);
+            let guarded = go_build_execution_command(&command, &environment, None).unwrap();
+            let mut compiler = Command::new("sh");
+            compiler.args(["-c", &guarded]).current_dir(root);
+            let output = run_go_fixture(&mut compiler).await;
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("UndefinedFixtureSymbol"));
+            assert_eq!(go_fixture_tree(root), before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_coverage_reports_preserve_success_failure_absence_and_restarted_publication() {
+        use super::super::artifact_patterns::direct_compiler::{
+            go_build_execution_command, validate_go_build_output,
+        };
+        use tokio::process::Command;
+
+        let _guard = test_guard!();
+        let relative = "target/coverage [part]*.out";
+        let old = b"previous coverage must not stand in for this attempt\n";
+        for case in ["pass", "test-failure", "compile-failure", "invalid-count"] {
+            let identity = uuid::Uuid::new_v4().to_string();
+            let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
+            let base = writer.path.parent().unwrap();
+            let local = base.join("checkout");
+            let remote = base.join("worker");
+            let direct = base.join("ordinary-go");
+            let unrelated_target = base.join("unrelated-cargo-target");
+            std::fs::create_dir_all(&unrelated_target).unwrap();
+            std::fs::write(unrelated_target.join("sentinel"), b"other output").unwrap();
+            for root in [&local, &remote, &direct] {
+                std::fs::create_dir_all(root.join("target")).unwrap();
+                std::fs::write(root.join(relative), old).unwrap();
+                std::fs::write(
+                    root.join("go.mod"),
+                    b"module fixture.invalid/coverage\n\ngo 1.20\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    root.join("add.go"),
+                    b"package coverage\nfunc Add(a, b int) int { return a+b }\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    root.join("add_test.go"),
+                    b"package coverage\nimport (\"testing\"; \"os\")\nfunc TestAdd(t *testing.T) { if Add(1,2) != 3 || os.Getenv(\"RCH_GO_TEST_FAILURE\") == \"1\" { t.Fatal(\"intentional coverage failure\") } }\n",
+                ).unwrap();
+                if case == "compile-failure" {
+                    std::fs::write(
+                        root.join("broken.go"),
+                        b"package coverage\nfunc Broken() { UndefinedCoverageFixtureSymbol() }\n",
+                    )
+                    .unwrap();
+                }
+            }
+            std::fs::write(
+                remote.join("target/coverage p-decoy.out"),
+                b"unselected report",
+            )
+            .unwrap();
+            let count = if case == "invalid-count" {
+                "not-an-integer"
+            } else {
+                "1"
+            };
+            let environment = if case == "test-failure" {
+                vec!["RCH_GO_TEST_FAILURE=1"]
+            } else {
+                vec!["RCH_GO_TEST_FAILURE="]
+            };
+            let command = go_fixture_command(
+                "go",
+                &[
+                    "test",
+                    "-p=1",
+                    "-count",
+                    count,
+                    "-coverprofile",
+                    relative,
+                    ".",
+                ],
+                &environment,
+            );
+            assert_eq!(
+                rch_common::classify_command(&command).kind,
+                Some(CompilationKind::GoTest)
+            );
+            let planned = validate_go_build_output(&command, &local, &local)
+                .await
+                .unwrap();
+            let mut ordinary = Command::new("sh");
+            ordinary.args(["-c", &command]).current_dir(&direct);
+            let ordinary = run_go_fixture(&mut ordinary).await;
+            let expected_exit = ordinary.status.code().unwrap();
+            assert_eq!(expected_exit == 0, case == "pass", "{case}: {ordinary:?}");
+            let expected_report = std::fs::read(direct.join(relative)).unwrap();
+            let expected_present = expected_report != old;
+            assert_eq!(
+                expected_present,
+                case != "invalid-count",
+                "{case}: {ordinary:?}"
+            );
+
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "coverage-fixture".into(),
+                identity.clone(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override(remote.to_str().unwrap());
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                local.clone(),
+                Some(&unrelated_target),
+                Some(CompilationKind::GoTest),
+                &command,
+                &[],
+                identity,
+            )
+            .unwrap();
+            session
+                .require_go_outputs(planned.output_contract())
+                .unwrap();
+            session
+                .require_go_coverage(planned.coverage_capture().unwrap())
+                .unwrap();
+            assert_eq!(session.recipe.phases.len(), 1);
+            session.starting_execution().unwrap();
+            let guarded = go_build_execution_command(&command, &planned, None).unwrap();
+            let mut execution = Command::new("sh");
+            execution.args(["-c", &guarded]).current_dir(&remote);
+            let output = run_go_fixture(&mut execution).await;
+            assert_eq!(
+                output.status.code(),
+                Some(expected_exit),
+                "{case}: {output:?}"
+            );
+            if case == "test-failure" {
+                assert!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .contains("intentional coverage failure")
+                );
+            }
+            if case == "compile-failure" {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("UndefinedCoverageFixtureSymbol")
+                );
+            }
+            session.completed(expected_exit).unwrap();
+            let mut session = reload_publication(&session);
+            let stage = session.staging_pipeline("project", &pipeline).unwrap();
+            std::fs::create_dir_all(session.stage(0).join("target")).unwrap();
+            std::fs::write(session.stage(0).join(relative), old).unwrap();
+            let journal = std::fs::read(&writer.path).unwrap();
+            assert!(
+                session.publish("project").await.is_err(),
+                "unproven old stage: {case}"
+            );
+            assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
+            assert_eq!(std::fs::read(local.join(relative)).unwrap(), old);
+            assert_eq!(
+                session.accept_go_coverage(&output.stderr).unwrap(),
+                expected_present
+            );
+            let mut session = reload_publication(&session);
+            // Once journaled, a restart needs no compiler, receipt replay or SSH.
+            assert_eq!(
+                session
+                    .collect_go_coverage(&pipeline, &worker)
+                    .await
+                    .unwrap(),
+                expected_present
+            );
+            if expected_present {
+                assert!(
+                    session.returned(expected_exit).is_err(),
+                    "report must be delivered on failure too"
+                );
+                let patterns = session.cargo_artifact_patterns("project").unwrap();
+                let mut rsync =
+                    stage.local_artifact_retrieval_for_test(&worker, &remote, &patterns);
+                let transfer = run_go_fixture(&mut rsync).await;
+                assert!(transfer.status.success(), "{case}: {transfer:?}");
+                assert!(
+                    !session
+                        .stage(0)
+                        .join("target/coverage p-decoy.out")
+                        .exists()
+                );
+                session.publish("project").await.unwrap();
+                assert_eq!(
+                    std::fs::read(local.join(relative)).unwrap(),
+                    expected_report,
+                    "{case}"
+                );
+            } else {
+                assert!(
+                    session.publish("project").await.is_err(),
+                    "absence cannot publish stale bytes"
+                );
+                assert_eq!(std::fs::read(local.join(relative)).unwrap(), old);
+                assert_eq!(std::fs::read(remote.join(relative)).unwrap(), old);
+            }
+            session.returned(expected_exit).unwrap();
+            let session = reload_publication(&session);
+            assert_eq!(session.recipe.exit_code, Some(expected_exit));
+            assert_eq!(session.recipe.returned, Some(expected_exit));
+            assert_eq!(session.recipe.phases[0].complete, expected_present);
+            assert_eq!(
+                std::fs::read(unrelated_target.join("sentinel")).unwrap(),
+                b"other output"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_coverage_rejected_receipts_are_terminal_and_retain_evidence_after_restart() {
+        let _guard = test_guard!();
+        let token = "a".repeat(32);
+        for (exit, bad_log) in [
+            (137, Vec::new()),
+            (
+                1,
+                format!("RCH_GO_COVERAGE_V1 {} 1 present\n", "b".repeat(32)).into_bytes(),
+            ),
+            (
+                0,
+                format!("RCH_GO_COVERAGE_V1 {token} 0 absent\n").into_bytes(),
+            ),
+            (
+                1,
+                format!(
+                    "RCH_GO_COVERAGE_V1 {token} 1 present\nRCH_GO_COVERAGE_V1 {token} 1 absent\n"
+                )
+                .into_bytes(),
+            ),
+        ] {
+            let identity = uuid::Uuid::new_v4().to_string();
+            let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
+            let local = writer.path.parent().unwrap().join("checkout");
+            std::fs::create_dir_all(&local).unwrap();
+            std::fs::write(local.join("coverage.out"), b"old caller report").unwrap();
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "rejected-coverage".into(),
+                identity.clone(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override("/data/projects/coverage");
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                local.clone(),
+                None,
+                Some(CompilationKind::GoTest),
+                "go test -coverprofile coverage.out .",
+                &[],
+                identity,
+            )
+            .unwrap();
+            let capture: GoCoverageCapture = serde_json::from_value(serde_json::json!({
+                "token": token, "outcome": null,
+            }))
+            .unwrap();
+            session.require_go_coverage(capture).unwrap();
+            session.starting_execution().unwrap();
+            session.completed(exit).unwrap();
+            session.staging_pipeline("project", &pipeline).unwrap();
+            std::fs::write(
+                session.stage(0).join("coverage.out"),
+                b"unproven staged report",
+            )
+            .unwrap();
+            let error = session.accept_go_coverage(&bad_log).unwrap_err();
+            assert!(error.is::<GoCoverageEvidenceRejected>(), "{error:#}");
+            let mut session = reload_publication(&session);
+            let rejected = std::fs::read(&writer.path).unwrap();
+            let valid_later = format!("RCH_GO_COVERAGE_V1 {token} {exit} present\n");
+            assert!(
+                session
+                    .accept_go_coverage(valid_later.as_bytes())
+                    .unwrap_err()
+                    .is::<GoCoverageEvidenceRejected>()
+            );
+            // A rejected immutable log never triggers another worker request.
+            assert!(
+                session
+                    .collect_go_coverage(&pipeline, &worker)
+                    .await
+                    .unwrap_err()
+                    .is::<GoCoverageEvidenceRejected>()
+            );
+            assert!(session.publish("project").await.is_err());
+            assert!(session.returned(exit).is_err());
+            assert_eq!(std::fs::read(&writer.path).unwrap(), rejected);
+            assert_eq!(
+                std::fs::read(local.join("coverage.out")).unwrap(),
+                b"old caller report"
+            );
+            assert!(session.retain_failed_delivery_evidence());
+            session.returned(EXIT_ARTIFACT_TRANSFER_FAILED).unwrap();
+            // Model the separately fenced source-release checkpoint, then
+            // prove delivery can retire without resolving an impossible log.
+            session.sources_released().unwrap();
+            session.retired().unwrap();
+            let session = reload_publication(&session);
+            assert!(session.recipe.retired);
+            assert_eq!(session.recipe.exit_code, Some(exit));
+            assert_eq!(session.recipe.returned, Some(EXIT_ARTIFACT_TRANSFER_FAILED));
+            assert!(session.retain_failed_delivery_evidence());
+            assert_eq!(
+                std::fs::read(session.stage(0).join("coverage.out")).unwrap(),
+                b"unproven staged report"
+            );
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn go_output_guards_preserve_old_files_on_invalid_or_empty_builds() {
         use super::super::artifact_patterns::direct_compiler::{
@@ -3785,7 +11882,7 @@ mod tests {
         };
         let baseline_command =
             go_fixture_command("go", &["build", "-p=1", "-o", "app", "main.go"], &[]);
-        let baseline = validate_go_build_output(&baseline_command, root)
+        let baseline = validate_go_build_output(&baseline_command, root, root)
             .await
             .unwrap();
         for (output_path, environment, reason) in [
@@ -3802,22 +11899,25 @@ mod tests {
                 &["build", "-p=1", "-o", output_path, "main.go"],
                 &environment,
             );
-            let error = validate_go_build_output(&command, root).await.unwrap_err();
+            let error = validate_go_build_output(&command, root, root)
+                .await
+                .unwrap_err();
             assert!(format!("{error:#}").contains(reason), "{error:#}");
-            let guarded = go_build_execution_command(&command, &baseline).unwrap();
-            let mut process = Command::new("sh");
-            process.args(["-c", &guarded]).current_dir(root);
-            let output = run_go_fixture(&mut process).await;
-            assert_eq!(output.status.code(), Some(113), "{output:?}");
-            let remote_reason = if environment.is_empty() {
-                reason
+            if output_path == "app" {
+                let guarded = go_build_execution_command(&command, &baseline, None).unwrap();
+                let mut process = Command::new("sh");
+                process.args(["-c", &guarded]).current_dir(root);
+                let output = run_go_fixture(&mut process).await;
+                assert_eq!(output.status.code(), Some(113), "{output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("settings differ"),
+                    "{output:?}"
+                );
             } else {
-                "settings differ"
-            };
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains(remote_reason),
-                "{output:?}"
-            );
+                // A captured explicit contract cannot authorize another
+                // destination. Refuse before even constructing its command.
+                assert!(go_build_execution_command(&command, &baseline, None).is_none());
+            }
             assert_eq!(
                 std::fs::read(root.join("app")).unwrap(),
                 b"old output must survive"
@@ -3832,8 +11932,10 @@ mod tests {
         for changed in ["CGO_ENABLED=1", "GOEXPERIMENT=none", "GOAMD64=v2"] {
             let command =
                 go_fixture_command("go", &["build", "-p=1", "-o", "app", "main.go"], &[changed]);
-            validate_go_build_output(&command, root).await.unwrap();
-            let guarded = go_build_execution_command(&command, &baseline).unwrap();
+            validate_go_build_output(&command, root, root)
+                .await
+                .unwrap();
+            let guarded = go_build_execution_command(&command, &baseline, None).unwrap();
             let mut process = Command::new("sh");
             process.args(["-c", &guarded]).current_dir(root);
             let output = run_go_fixture(&mut process).await;
@@ -3851,8 +11953,10 @@ mod tests {
             &["build", "-p=1", "-o", "cgo-enabled-app", "main.go"],
             &["CGO_ENABLED=1"],
         );
-        let cgo_environment = validate_go_build_output(&cgo_command, root).await.unwrap();
-        let guarded = go_build_execution_command(&cgo_command, &cgo_environment).unwrap();
+        let cgo_environment = validate_go_build_output(&cgo_command, root, root)
+            .await
+            .unwrap();
+        let guarded = go_build_execution_command(&cgo_command, &cgo_environment, None).unwrap();
         let mut process = Command::new("sh");
         process.args(["-c", &guarded]).current_dir(root);
         let output = run_go_fixture(&mut process).await;
@@ -3863,8 +11967,10 @@ mod tests {
         // case. Neither may replace a previous successful build's output.
         for package in ["broken.go", "./missing/..."] {
             let command = go_fixture_command("go", &["build", "-p=1", "-o", "app", package], &[]);
-            let environment = validate_go_build_output(&command, root).await.unwrap();
-            let guarded = go_build_execution_command(&command, &environment).unwrap();
+            let environment = validate_go_build_output(&command, root, root)
+                .await
+                .unwrap();
+            let guarded = go_build_execution_command(&command, &environment, None).unwrap();
             let mut process = Command::new("sh");
             process.args(["-c", &guarded]).current_dir(root);
             let output = run_go_fixture(&mut process).await;
@@ -3920,8 +12026,10 @@ mod tests {
             .unwrap();
             assert!(!project.join("new-products").exists());
             let command = go_fixture_command("go", &["build", "-p=1", "-o", output_path, "."], &[]);
-            let environment = validate_go_build_output(&command, &project).await.unwrap();
-            let guarded = go_build_execution_command(&command, &environment).unwrap();
+            let environment = validate_go_build_output(&command, &project, &project)
+                .await
+                .unwrap();
+            let guarded = go_build_execution_command(&command, &environment, None).unwrap();
             let mut compiler = Command::new("sh");
             compiler.args(["-c", &guarded]).current_dir(&project);
             let output = run_go_fixture(&mut compiler).await;
@@ -3962,8 +12070,10 @@ mod tests {
             &["build", "-o", "app", "main.go"],
             &[],
         );
-        let environment = validate_go_build_output(&command, root).await.unwrap();
-        let guarded = go_build_execution_command(&command, &environment).unwrap();
+        let environment = validate_go_build_output(&command, root, root)
+            .await
+            .unwrap();
+        let guarded = go_build_execution_command(&command, &environment, None).unwrap();
         let mut process = Command::new("sh");
         process.args(["-c", &guarded]).current_dir(root);
         let output = run_go_fixture(&mut process).await;
@@ -3984,9 +12094,466 @@ mod tests {
         }));
     }
 
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn refused_cmake_query_keeps_broad_backend_staging_unpublishable_after_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::process::Command;
+
+        let _guard = test_guard!();
+        for failure in ["old-worker", "truncated-cache", "partial-listing"] {
+            let identity = uuid::Uuid::new_v4().to_string();
+            let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
+            let base = writer.path.parent().unwrap();
+            let local = base.join("checkout");
+            let remote = base.join("worker");
+            for root in [&local, &remote] {
+                std::fs::create_dir_all(root.join("build")).unwrap();
+            }
+            let paths = [
+                "build/Makefile",
+                "build/CMakeCache.txt",
+                "build/cmake_install.cmake",
+                "build/app",
+                "build/source.c",
+            ];
+            for path in paths {
+                std::fs::write(local.join(path), b"caller sentinel\n").unwrap();
+            }
+            std::fs::write(
+                remote.join("build/CMakeCache.txt"),
+                if failure == "truncated-cache" {
+                    "CMAKE_GENERATOR:INTERNAL=Unix Makefiles"
+                } else {
+                    "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n"
+                },
+            )
+            .unwrap();
+            let binary = base.join("worker-capability");
+            let script = if failure == "partial-listing" {
+                format!(
+                    "#!/bin/sh\nif [ \"$2\" = probe ]; then printf '%s\\n' {}; else printf '%s\\n' {} {} {} 'build/app: cmake_link'; exit 73; fi\n",
+                    shell_words::quote(rch_common::cmake_outputs::PROBE_REPLY),
+                    shell_words::quote(rch_common::cmake_outputs::OUTPUT_HEADER),
+                    shell_words::quote(remote.to_str().unwrap()),
+                    shell_words::quote(remote.to_str().unwrap()),
+                )
+            } else {
+                "#!/bin/sh\nexit 2\n".to_owned()
+            };
+            std::fs::write(&binary, script).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let command = "cmake --build build";
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "cmake-refusal".into(),
+                identity.clone(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override(remote.to_str().unwrap());
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                local.clone(),
+                None,
+                Some(CompilationKind::CmakeBuild),
+                command,
+                &[],
+                identity,
+            )
+            .unwrap();
+            session.starting_execution().unwrap();
+            session.completed(0).unwrap();
+            session.staging_pipeline("project", &pipeline).unwrap();
+            let stage = session.stage(0);
+            std::fs::create_dir_all(stage.join("build")).unwrap();
+            for path in paths {
+                std::fs::write(stage.join(path), b"worker backend or output\n").unwrap();
+            }
+            assert!(
+                session.recipe.phases[0]
+                    .patterns
+                    .contains(&"build/**".into())
+            );
+            let journal = std::fs::read(&writer.path).unwrap();
+            let discovery =
+                BuildSystemOutputDiscovery::for_command(Some(CompilationKind::CmakeBuild), command)
+                    .unwrap();
+            // Exercise the actual query and the production reply/collection
+            // boundary locally. No SSH ownership or transfer is simulated:
+            // even an already-populated broad stage must remain unpublished.
+            let output = rch_common::ssh::capture_control_output(
+                Command::new("sh")
+                    .args(["-c", discovery.query()])
+                    .env("RCH_WKR_BIN", &binary)
+                    .current_dir(&remote),
+                None,
+                1024 * 1024,
+                64 * 1024,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+            assert_eq!(output.status.code(), Some(73), "{failure}: {output:?}");
+            assert_eq!(output.stdout.is_empty(), failure != "partial-listing");
+            let reply = TransferPipeline::build_system_output_reply(output);
+            assert!(reply.is_err());
+            assert!(
+                session
+                    .complete_build_system_output_query(&discovery, reply)
+                    .is_err()
+            );
+            for recovered in [false, true] {
+                if recovered {
+                    session = reload_publication(&session);
+                }
+                assert_eq!(session.recipe.exit_code, Some(0));
+                assert!(session.recipe.execution_started);
+                assert!(session.retain_failed_delivery_evidence());
+                assert!(
+                    !session
+                        .recipe
+                        .build_system_output_capture
+                        .as_ref()
+                        .unwrap()
+                        .resolved
+                );
+                assert!(session.publish("project").await.is_err());
+                assert!(session.returned(0).is_err());
+                assert!(session.recipe.phases[0].published.is_empty());
+                assert!(!session.recipe.phases[0].complete);
+                assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
+                for path in paths {
+                    assert_eq!(
+                        std::fs::read(local.join(path)).unwrap(),
+                        b"caller sentinel\n"
+                    );
+                    assert_eq!(
+                        std::fs::read(stage.join(path)).unwrap(),
+                        b"worker backend or output\n"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn build_system_custom_directory_recovery_preserves_project_mapping() {
+        let _guard = test_guard!();
+        for (kind, command) in [
+            (CompilationKind::CmakeBuild, "cmake --build target/native"),
+            (CompilationKind::Ninja, "ninja -C target/native"),
+            (CompilationKind::Meson, "meson compile -C target/native"),
+        ] {
+            let identity = uuid::Uuid::new_v4().to_string();
+            let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
+            let base = writer.path.parent().unwrap();
+            let local = base.join("checkout");
+            let remote = base.join("worker");
+            let cargo_target = base.join("unrelated-cargo-target");
+            for directory in [&local, &remote, &cargo_target] {
+                std::fs::create_dir_all(directory).unwrap();
+            }
+            std::fs::write(local.join("source.c"), b"caller source\n").unwrap();
+            std::fs::write(cargo_target.join("sentinel"), b"unrelated Cargo outputs\n").unwrap();
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "build-tree".into(),
+                identity.clone(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override(remote.to_str().unwrap().to_owned());
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                local.clone(),
+                Some(&cargo_target),
+                Some(kind),
+                command,
+                &[],
+                identity,
+            )
+            .unwrap();
+            assert_eq!(session.recipe.phases.len(), 2);
+            assert_eq!(session.recipe.phases[0].name, "project");
+            assert_eq!(session.recipe.phases[0].remote, remote.to_str().unwrap());
+            assert!(session.returned(0).is_err());
+            session.starting_execution().unwrap();
+            session.completed(0).unwrap();
+            session = reload_publication(&session);
+            assert!(session.retain_failed_delivery_evidence());
+            assert!(session.returned(0).is_err());
+            session.staging_pipeline("project", &pipeline).unwrap();
+            let stage = session.stage(0);
+            std::fs::create_dir_all(stage.join("target/native")).unwrap();
+            std::fs::write(stage.join("target/native/app"), b"current build output\n").unwrap();
+            std::fs::create_dir_all(local.join("target/native")).unwrap();
+            std::fs::write(
+                local.join("target/native/source.c"),
+                b"caller in-tree source\n",
+            )
+            .unwrap();
+            std::fs::write(
+                stage.join("target/native/source.c"),
+                b"stale worker source\n",
+            )
+            .unwrap();
+            assert!(session.publish("project").await.is_err());
+            let discovery = BuildSystemOutputDiscovery::for_command(Some(kind), command).unwrap();
+            let patterns = discovery
+                .resolve(b"RCH_NINJA_OUTPUTS_V1\n/worker/project\n/worker/project\napp: cc\nsource.c: phony\nall: phony\n")
+                .unwrap();
+            session
+                .install_build_system_outputs(Some(patterns.clone()))
+                .unwrap();
+            assert!(
+                session
+                    .install_build_system_outputs(Some(patterns))
+                    .is_err()
+            );
+            session = reload_publication(&session);
+            assert_eq!(session.recipe.phases.len(), 2);
+            assert!(session.recipe.phases[1].complete);
+            assert!(session.recipe.phases[1].patterns.is_empty());
+            assert!(session.has_project_output_contract());
+            let patterns = session.cargo_artifact_patterns("project").unwrap();
+            assert!(
+                patterns
+                    .iter()
+                    .any(|pattern| pattern == "target/native/app")
+            );
+            assert!(patterns.iter().any(|pattern| pattern == "build/**"));
+            assert!(!patterns.iter().any(|pattern| pattern == "target/native/**"));
+            session.publish("project").await.unwrap();
+            session.returned(0).unwrap();
+            assert_eq!(
+                std::fs::read(local.join("target/native/app")).unwrap(),
+                b"current build output\n"
+            );
+            assert_eq!(
+                std::fs::read(local.join("source.c")).unwrap(),
+                b"caller source\n"
+            );
+            assert_eq!(
+                std::fs::read(local.join("target/native/source.c")).unwrap(),
+                b"caller in-tree source\n"
+            );
+            assert_eq!(
+                std::fs::read(cargo_target.join("sentinel")).unwrap(),
+                b"unrelated Cargo outputs\n"
+            );
+            assert!(!cargo_target.join("native/app").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn build_system_result_directories_publish_before_graph_discovery() {
+        let _guard = test_guard!();
+        for (exit, interrupted_report) in [(0, false), (0, true), (1, false)] {
+            let identity = uuid::Uuid::new_v4().to_string();
+            let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
+            let local = writer.path.parent().unwrap().join("checkout");
+            let cargo_target = writer.path.parent().unwrap().join("cargo-target");
+            std::fs::create_dir(&local).unwrap();
+            std::fs::create_dir(&cargo_target).unwrap();
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "build-tree".into(),
+                identity.clone(),
+                TransferConfig::default(),
+            );
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                local.clone(),
+                Some(&cargo_target),
+                Some(CompilationKind::Ninja),
+                "ninja -C generated",
+                &[PathBuf::from("reports")],
+                identity,
+            )
+            .unwrap();
+            session.starting_execution().unwrap();
+            session.completed(exit).unwrap();
+            session
+                .staging_pipeline("result:reports", &pipeline)
+                .unwrap();
+            let result_index = session
+                .recipe
+                .phases
+                .iter()
+                .position(|phase| phase.result_dir.is_some())
+                .unwrap();
+            let stage = session.stage(result_index);
+            assert_eq!(result_index, 2);
+            std::fs::create_dir_all(stage.join("reports")).unwrap();
+            std::fs::write(stage.join("reports/result.txt"), b"build diagnostics\n").unwrap();
+            if interrupted_report {
+                assert!(
+                    session
+                        .publish_with_observer("result:reports", |point, _| {
+                            if point == PublicationPoint::PendingDurable {
+                                anyhow::bail!("interrupted result publication");
+                            }
+                            Ok(())
+                        })
+                        .await
+                        .is_err()
+                );
+                assert!(session.recipe.phases[result_index].pending.is_some());
+            } else {
+                session.publish("result:reports").await.unwrap();
+            }
+            let mut session = reload_publication(&session);
+            assert_eq!(
+                session.recipe.phases[result_index].complete,
+                !interrupted_report
+            );
+            assert!(
+                !session
+                    .recipe
+                    .build_system_output_capture
+                    .as_ref()
+                    .unwrap()
+                    .resolved
+            );
+            if exit == 0 {
+                assert!(session.returned(0).is_err());
+                session
+                    .install_build_system_outputs(Some(Vec::new()))
+                    .unwrap();
+                let mut session = reload_publication(&session);
+                assert_eq!(session.stage(result_index), stage);
+                assert_eq!(session.recipe.phases[result_index].name, "result:reports");
+                session.staging_pipeline("project", &pipeline).unwrap();
+                session.publish("project").await.unwrap();
+                session.publish("result:reports").await.unwrap();
+                session.returned(0).unwrap();
+            } else {
+                assert!(session.install_build_system_outputs(None).is_err());
+                session.returned(exit).unwrap();
+            }
+            assert_eq!(
+                std::fs::read(local.join("reports/result.txt")).unwrap(),
+                b"build diagnostics\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_system_empty_graph_and_absent_backend_have_distinct_recovery_states() {
+        let _guard = test_guard!();
+        for exact_empty in [false, true] {
+            let identity = uuid::Uuid::new_v4().to_string();
+            let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
+            let base = writer.path.parent().unwrap();
+            let local = base.join("checkout");
+            let target = base.join("cargo-target");
+            std::fs::create_dir_all(&local).unwrap();
+            std::fs::create_dir_all(&target).unwrap();
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "build-tree".into(),
+                identity.clone(),
+                TransferConfig::default(),
+            );
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                local,
+                Some(&target),
+                Some(CompilationKind::CmakeBuild),
+                "cmake --build generated",
+                &[],
+                identity,
+            )
+            .unwrap();
+            let original_patterns: Vec<_> = session
+                .recipe
+                .phases
+                .iter()
+                .map(|phase| phase.patterns.clone())
+                .collect();
+            assert!(session.install_build_system_outputs(None).is_err());
+            session.starting_execution().unwrap();
+            session.completed(0).unwrap();
+            assert!(session.returned(0).is_err());
+            session
+                .install_build_system_outputs(exact_empty.then(Vec::new))
+                .unwrap();
+            let mut session = reload_publication(&session);
+            if exact_empty {
+                assert_eq!(session.recipe.phases.len(), 2);
+                assert!(session.recipe.phases[1].complete);
+                assert!(session.recipe.phases[1].patterns.is_empty());
+                assert!(!session.recipe.phases[0].complete);
+                assert_eq!(session.recipe.phases[0].patterns, original_patterns[0]);
+                assert!(session.has_project_output_contract());
+                assert!(session.returned(0).is_err());
+                let relocated = TransferConfig {
+                    retrieval_staging_dir: Some(base.join("available-staging")),
+                    ..TransferConfig::default()
+                };
+                session.apply_retrieval_config(&relocated).unwrap();
+                session.staging_pipeline("project", &pipeline).unwrap();
+                let stage = session.stage(0);
+                std::fs::create_dir_all(stage.join("build")).unwrap();
+                std::fs::write(
+                    stage.join("build/generated-header.h"),
+                    b"generated header\n",
+                )
+                .unwrap();
+                session.publish("project").await.unwrap();
+                assert_eq!(
+                    std::fs::read(session.recipe.project_root.join("build/generated-header.h"))
+                        .unwrap(),
+                    b"generated header\n"
+                );
+                session.returned(0).unwrap();
+            } else {
+                assert!(!session.has_project_output_contract());
+                assert_eq!(
+                    session
+                        .recipe
+                        .phases
+                        .iter()
+                        .map(|phase| phase.patterns.clone())
+                        .collect::<Vec<_>>(),
+                    original_patterns
+                );
+                assert!(session.recipe.phases.iter().all(|phase| !phase.complete));
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn real_native_outputs_are_complete_before_publication_and_survive_recovery() {
+        use super::super::artifact_patterns::direct_compiler::NativeOutputDiscovery;
         use tokio::process::Command;
         async fn run(command: &mut Command) -> std::process::Output {
             command.stdin(Stdio::null()).kill_on_drop(true);
@@ -3999,8 +12566,28 @@ mod tests {
         }
 
         let _guard = test_guard!();
-        for (argv, expected, missing_index) in [
+        let ordinary = [
             (vec!["main.c", "lib/helper.c"], vec!["a.out"], 0),
+            (
+                vec!["-E", "-P", "main.c", "-o", "products/preprocessed.i"],
+                vec!["products/preprocessed.i"],
+                0,
+            ),
+            (
+                vec!["-E", "-P", "empty.c", "-o", "products/empty.i"],
+                vec!["products/empty.i"],
+                0,
+            ),
+            (
+                vec!["-MM", "main.c", "-MF", "products/headers.d"],
+                vec!["products/headers.d"],
+                0,
+            ),
+            (
+                vec!["-M", "main.c", "-o", "products/dependencies.txt"],
+                vec!["products/dependencies.txt"],
+                0,
+            ),
             (
                 vec!["-c", "main.c", "lib/helper.c"],
                 vec!["helper.o", "main.o"],
@@ -4037,7 +12624,44 @@ mod tests {
                 vec!["target/app.d", "target/app[dev]*?"],
                 0,
             ),
-        ] {
+        ];
+        // The debug-link/split-DWARF extension is qualified against native
+        // Linux driver targets. Keep all original POSIX cases on other hosts.
+        let linux_debug = [
+            (
+                vec!["-g", "main.c", "lib/helper.c", "-o", "application"],
+                vec!["application"],
+                0,
+            ),
+            (
+                vec!["-c", "-ggdb3", "main.c", "-o", "products/main.o", "-MMD"],
+                vec!["products/main.d", "products/main.o"],
+                1,
+            ),
+            (
+                vec![
+                    "-c",
+                    "-g",
+                    "-gsplit-dwarf",
+                    "main.c",
+                    "-o",
+                    "products/main.o",
+                    "-MMD",
+                ],
+                vec!["products/main.d", "products/main.dwo", "products/main.o"],
+                1,
+            ),
+            (
+                vec!["-c", "-g", "-gsplit-dwarf", "main.c", "lib/helper.c"],
+                vec!["helper.dwo", "helper.o", "main.dwo", "main.o"],
+                0,
+            ),
+        ];
+        for (argv, expected, missing_index) in ordinary.into_iter().chain(
+            linux_debug
+                .into_iter()
+                .filter(|_| cfg!(target_os = "linux")),
+        ) {
             let identity = uuid::Uuid::new_v4().to_string();
             let (_owner, writer, worker) = preparation_fixture_with_identity(&identity);
             let base = writer.path.parent().unwrap();
@@ -4052,6 +12676,7 @@ mod tests {
             std::fs::create_dir(remote.join("lib")).unwrap();
             std::fs::write(remote.join("main.c"),
                 b"#include <stdio.h>\nint helper(void); int main(void) { printf(\"native-%d\\n\", helper()); return 0; }\n").unwrap();
+            std::fs::write(remote.join("empty.c"), b"").unwrap();
             std::fs::write(
                 remote.join("lib/helper.c"),
                 b"int helper(void) { return 37; }\n",
@@ -4088,6 +12713,37 @@ mod tests {
                 identity,
             )
             .unwrap();
+            if let Some(discovery) =
+                NativeOutputDiscovery::for_command(Some(CompilationKind::Gcc), &command)
+            {
+                // Declining a non-Linux target must preserve both prepared
+                // fallback phases, including a forwarded Cargo target. Only
+                // a positively resolved contract may remove that phase.
+                assert!(!session.has_native_output_contract());
+                assert!(
+                    discovery
+                        .resolve(b"x86_64-apple-darwin24\n")
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    !session
+                        .cargo_artifact_patterns("target")
+                        .unwrap()
+                        .is_empty()
+                );
+                let mut query = Command::new("sh");
+                query.args(["-c", discovery.query()]).current_dir(&remote);
+                let observed = run(&mut query).await;
+                session
+                    .require_native_outputs(
+                        discovery
+                            .resolve(&observed.stdout)
+                            .unwrap()
+                            .expect("Linux debug fixture requires a Linux compiler"),
+                    )
+                    .unwrap();
+            }
             assert!(session.has_native_output_contract());
             assert_eq!(
                 session.recipe.phases.len(),
@@ -4111,6 +12767,17 @@ mod tests {
                 .env_remove("DEPENDENCIES_OUTPUT")
                 .env_remove("SUNPRO_DEPENDENCIES");
             run(&mut compiler).await;
+            if argv.contains(&"empty.c") {
+                // The gcc executable may be Apple Clang, which preserves a
+                // newline where GNU GCC emits zero bytes. Both are valid;
+                // publication below must retain the exact emitted bytes.
+                assert!(
+                    std::fs::read(remote.join("products/empty.i"))
+                        .unwrap()
+                        .iter()
+                        .all(u8::is_ascii_whitespace)
+                );
+            }
             session.completed(0).unwrap();
             let mut session = reload_publication(&session);
             assert_eq!(
@@ -4179,7 +12846,10 @@ mod tests {
                             std::fs::read(remote.join(relative)).unwrap()
                         );
                     }
-                    if argv[0] != "-c" && argv[0] != "-S" {
+                    if !argv
+                        .iter()
+                        .any(|argument| matches!(*argument, "-c" | "-S" | "-E" | "-M" | "-MM"))
+                    {
                         let mut executable = Command::new(local.join(expected.last().unwrap()));
                         assert_eq!(run(&mut executable).await.stdout, b"native-37\n");
                     }
@@ -4232,6 +12902,7 @@ mod tests {
             baseline: BTreeMap::new(),
             published: BTreeMap::new(),
             pending: None,
+            publication_journal: None,
             complete: false,
             missing_result: None,
         });
@@ -4377,6 +13048,7 @@ mod tests {
         session.writer = retained_writer;
         // Reproduce a persisted recipe from before the reserved exclusion.
         session.recipe.phases[0].patterns = vec!["*".into(), "build/**".into()];
+        session.persist().unwrap();
         let stage = session.stage(0);
         std::fs::create_dir_all(&stage).unwrap();
         std::fs::write(
@@ -4420,6 +13092,274 @@ mod tests {
         }
     }
 
+    fn mapped_result_fixture() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        RecoverySession,
+    ) {
+        let (source, stage, mut session) = publication_fixture();
+        let output = tempfile::Builder::new()
+            .prefix("mapped-result-")
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        session.recipe.prepared = true;
+        session.recipe.kind = Some(CompilationKind::Job);
+        let phase = &mut session.recipe.phases[0];
+        phase.name = "result:reports".into();
+        phase.result_dir = Some("reports".into());
+        phase.patterns.clear();
+        let destination = JobResultDestination::resolve(output.path()).unwrap();
+        session.set_result_destination(&destination).unwrap();
+        (source, stage, output, session)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_result_root_requires_existing_owned_directory_and_resolves_root_alias_once() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let root = directory.path().join("outputs");
+        std::fs::create_dir(&root).unwrap();
+        let alias = directory.path().join("outputs-alias");
+        symlink(&root, &alias).unwrap();
+        let selected = JobResultDestination::resolve(&alias).unwrap();
+        assert_eq!(selected.root(), root.canonicalize().unwrap());
+        selected.verify().unwrap();
+        for invalid in [
+            PathBuf::from("relative"),
+            root.join("../outputs"),
+            root.join("missing"),
+        ] {
+            assert!(
+                JobResultDestination::resolve(&invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
+        std::fs::write(root.join("file"), b"not a directory").unwrap();
+        assert!(JobResultDestination::resolve(&root.join("file")).is_err());
+        let mut wrong_owner = selected.clone();
+        wrong_owner.owner = wrong_owner.owner.wrapping_add(1);
+        assert!(wrong_owner.verify().is_err());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(selected.verify().is_err());
+        assert!(JobResultDestination::resolve(&root).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_result_source_closure_protects_workspace_metadata_and_aliases() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let invocation = root.join("projects/app");
+        let workspace = root.join("projects/owner");
+        let metadata = workspace.join(".cargo");
+        let output = root.join("outputs");
+        for path in [&invocation, &workspace, &metadata, &output] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let alias = root.join("workspace-alias");
+        symlink(&workspace, &alias).unwrap();
+        let sources = [invocation.as_path(), workspace.as_path()];
+
+        for path in [&workspace, &metadata, &alias] {
+            let destination = JobResultDestination::resolve(path).unwrap();
+            // All three pass the old cwd-only check, despite sharing source.
+            destination.verify_separate_from(&invocation).unwrap();
+            assert!(
+                destination.verify_source_roots(sources).is_err(),
+                "{} must remain source authority",
+                path.display()
+            );
+        }
+        let ancestor = JobResultDestination::resolve(&root).unwrap();
+        assert!(ancestor.verify_source_roots(sources).is_err());
+
+        let destination = JobResultDestination::resolve(&output).unwrap();
+        destination.verify_source_roots(sources).unwrap();
+        let missing_source = output.join("not-created/source");
+        assert!(
+            destination
+                .verify_source_roots([missing_source.as_path()])
+                .is_err()
+        );
+        let separate_missing_source = root.join("not-created/source");
+        destination
+            .verify_source_roots([separate_missing_source.as_path()])
+            .unwrap();
+        assert!(std::fs::read_dir(&output).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn mapped_results_publish_failed_job_outputs_and_reopen_without_touching_checkout() {
+        let (_source, _stage, output, mut session) = mapped_result_fixture();
+        let checkout = session.recipe.project_root.clone();
+        std::fs::write(checkout.join("source.rs"), b"caller source").unwrap();
+        session.verify_publication_suitability().await.unwrap();
+        session.starting_execution().unwrap();
+        session.completed(7).unwrap();
+        let stage = session.stage(0);
+        std::fs::create_dir_all(stage.join("reports/nested")).unwrap();
+        std::fs::write(
+            stage.join("reports/nested/failure.json"),
+            b"failed workload report",
+        )
+        .unwrap();
+        let original_mapping = session.recipe.result_destination.clone();
+        let mut reopened = reload_publication(&session);
+        assert_eq!(reopened.recipe.result_destination, original_mapping);
+        assert_eq!(reopened.recipe.phases[0].remote, "/unused/remote");
+        assert_eq!(
+            reopened.recipe.phases[0].local,
+            output.path().canonicalize().unwrap()
+        );
+        reopened.publish("result:reports").await.unwrap();
+        reopened.returned(7).unwrap();
+        assert_eq!(
+            std::fs::read(output.path().join("reports/nested/failure.json")).unwrap(),
+            b"failed workload report"
+        );
+        assert!(!checkout.join("reports").exists());
+        assert_eq!(
+            std::fs::read(checkout.join("source.rs")).unwrap(),
+            b"caller source"
+        );
+        assert_eq!(reload_publication(&reopened).recipe.returned, Some(7));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mapped_results_refuse_descendant_symlinks_and_out_of_contract_staging() {
+        for escaped_stage in [false, true] {
+            let (_source, _stage, output, mut session) = mapped_result_fixture();
+            let elsewhere = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let stage = session.stage(0);
+            std::fs::create_dir(stage.join("reports")).unwrap();
+            std::fs::write(stage.join("reports/result.json"), b"report").unwrap();
+            if escaped_stage {
+                std::fs::write(stage.join("not-declared.txt"), b"unowned").unwrap();
+            } else {
+                std::os::unix::fs::symlink(elsewhere.path(), output.path().join("reports"))
+                    .unwrap();
+            }
+            let journal = std::fs::read(&session.writer.path).unwrap();
+            assert!(session.publish("result:reports").await.is_err());
+            assert_eq!(std::fs::read(&session.writer.path).unwrap(), journal);
+            assert!(!elsewhere.path().join("result.json").exists());
+            assert!(!output.path().join("not-declared.txt").exists());
+            assert_eq!(
+                std::fs::read(stage.join("reports/result.json")).unwrap(),
+                b"report"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mapped_result_root_replacement_refuses_execution_and_publication_but_keeps_recovery() {
+        let (_source, _stage, output, mut session) = mapped_result_fixture();
+        let original = output.path().to_owned();
+        let retained = original.with_extension("original");
+        std::fs::rename(&original, &retained).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        let before = std::fs::read(&session.writer.path).unwrap();
+        assert!(session.starting_execution().is_err());
+        assert!(session.verify_publication_suitability().await.is_err());
+        // Loading remains possible so the caller can cancel an unexecuted job.
+        let mut reopened = reload_publication(&session);
+        assert!(reopened.publish("result:reports").await.is_err());
+        assert_eq!(std::fs::read(&session.writer.path).unwrap(), before);
+        assert!(!reopened.recipe.execution_started);
+        assert_eq!(std::fs::read_dir(&original).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mapped_result_pending_rename_cannot_follow_retargeted_root_and_resumes_original() {
+        let (_source, _stage, output, mut session) = mapped_result_fixture();
+        let root = output.path().to_owned();
+        let retained = root.with_extension("retained");
+        let redirected = root.with_extension("redirected");
+        std::fs::create_dir(&redirected).unwrap();
+        let stage = session.stage(0);
+        std::fs::create_dir(stage.join("reports")).unwrap();
+        std::fs::write(stage.join("reports/result.json"), b"exact retained output").unwrap();
+        let (replace_root, retain_root, redirect_root) =
+            (root.clone(), retained.clone(), redirected.clone());
+        let error = session
+            .publish_with_observer("result:reports", move |point, _| {
+                if point == PublicationPoint::PendingDurable {
+                    std::fs::rename(&replace_root, &retain_root)?;
+                    std::os::unix::fs::symlink(&redirect_root, &replace_root)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("mapped result root"),
+            "{error:#}"
+        );
+        assert!(!redirected.join("reports/result.json").exists());
+        assert!(!retained.join("reports/result.json").exists());
+        assert!(session.recipe.phases[0].pending.is_some());
+        std::fs::rename(&root, root.with_extension("rejected-alias")).unwrap();
+        std::fs::rename(&retained, &root).unwrap();
+        let mut reopened = reload_publication(&session);
+        reopened.publish("result:reports").await.unwrap();
+        assert_eq!(
+            std::fs::read(root.join("reports/result.json")).unwrap(),
+            b"exact retained output"
+        );
+        assert!(reopened.recipe.phases[0].pending.is_none());
+        assert!(reopened.recipe.phases[0].complete);
+    }
+
+    #[test]
+    fn mapped_result_contract_refuses_overlapping_dirs_and_rewritten_destination() {
+        let (_source, _stage, output, session) = mapped_result_fixture();
+        let mut recipe = session.recipe.clone();
+        let mut nested = recipe.phases[0].clone();
+        nested.name = "result:reports/nested".into();
+        nested.result_dir = Some("reports/nested".into());
+        recipe.phases.push(nested);
+        assert!(recipe.validate_result_destination_contract().is_err());
+        let mut recipe = session.recipe.clone();
+        recipe.phases[0].local = recipe.project_root.clone();
+        assert!(recipe.validate_result_destination_contract().is_err());
+        let mut recipe = session.recipe.clone();
+        recipe.phases[0].pending = Some(("outside/file".into(), "digest".into()));
+        assert!(recipe.validate_result_destination_contract().is_err());
+        let mapping = session.recipe.result_destination.as_ref().unwrap();
+        assert!(mapping.verify_separate_from(output.path()).is_err());
+        assert!(
+            mapping
+                .verify_separate_from(&output.path().join("nested"))
+                .is_err()
+        );
+        assert!(
+            mapping
+                .verify_separate_from(output.path().parent().unwrap())
+                .is_err()
+        );
+        mapping
+            .verify_separate_from(&session.recipe.project_root)
+            .unwrap();
+    }
+
     fn captured_publication_fixture(
         kind: CompilationKind,
         command: &str,
@@ -4446,6 +13386,1127 @@ mod tests {
         };
         session.persist().unwrap();
         (directory, stage_owner, session)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_cargo_delivery_requires_every_output_before_publication_and_recovery() {
+        let identity = uuid::Uuid::new_v4().simple().to_string();
+        let (directory, writer, worker) = preparation_fixture_with_identity(&identity);
+        let remote = tempfile::tempdir().unwrap();
+        let partial = tempfile::tempdir().unwrap();
+        let local = directory.path().join("target");
+        let outputs = [
+            ("debug/app", &b"worker executable"[..]),
+            ("debug/app.pdb", &b"worker debug symbols"[..]),
+            ("debug/libmodel.rlib", &b"worker library"[..]),
+        ];
+        for (name, bytes) in outputs {
+            let path = remote.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            let old = local.join(name);
+            std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+            std::fs::write(old, b"stale local output").unwrap();
+        }
+        std::fs::create_dir_all(partial.path().join("debug")).unwrap();
+        std::fs::write(partial.path().join("debug/app"), b"worker executable").unwrap();
+        let transfer = TransferConfig::default();
+        assert!(transfer.cargo_retrieval_exclude_dirs.is_empty());
+        let pipeline = TransferPipeline::new(
+            directory.path().to_owned(),
+            "default-cargo".into(),
+            identity.clone(),
+            transfer.clone(),
+        )
+        .with_remote_path_override("/data/projects/source-recovery")
+        .with_remote_cargo_target_dir_override(remote.path().to_str().unwrap());
+        let command = "cargo build --workspace";
+        let mut session = RecoverySession::prepare(
+            &writer,
+            &worker,
+            &pipeline,
+            vec!["/data/projects/source-recovery".into()],
+            None,
+            None,
+            None,
+            transfer,
+            directory.path().to_owned(),
+            Some(&local),
+            Some(CompilationKind::CargoBuild),
+            command,
+            &[],
+            identity,
+        )
+        .unwrap();
+        assert_eq!(session.recipe.phases.len(), 1);
+        assert!(
+            session
+                .cargo_output_capture()
+                .unwrap()
+                .automatic_complete_outputs()
+        );
+        session.starting_execution().unwrap();
+        session.completed(0).unwrap();
+        let mut session = reload_publication(&session);
+        assert!(session.needs_cargo_artifact_evidence());
+        let artifact = |kind: &str, name: &str, paths: &[&str], executable: Option<&str>| {
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"kind": [kind], "name": name},
+                "filenames": paths.iter().map(|path| remote.path().join(path)).collect::<Vec<_>>(),
+                "executable": executable.map(|path| remote.path().join(path)),
+                "fresh": true,
+            })
+        };
+        let stdout = format!(
+            "{}\n{}\n{{\"reason\":\"build-finished\",\"success\":true}}\n",
+            artifact(
+                "bin",
+                "app",
+                &["debug/app", "debug/app.pdb"],
+                Some("debug/app")
+            ),
+            artifact("lib", "model", &["debug/libmodel.rlib"], None),
+        )
+        .into_bytes();
+        session
+            .install_complete_cargo_evidence(&crate::transfer::CargoArtifactEvidence {
+                stdout: stdout.clone(),
+                remote_root: remote.path().to_owned(),
+                remote_project_root: None,
+            })
+            .unwrap();
+        let patterns = session.cargo_artifact_patterns("target").unwrap();
+        assert_eq!(
+            patterns,
+            get_custom_target_artifact_patterns(Some(CompilationKind::CargoBuild), Some(command)),
+            "complete proof must not replace the original output selection"
+        );
+        assert_eq!(
+            session.recipe.phases[0]
+                .cargo_outputs
+                .as_ref()
+                .unwrap()
+                .required_files,
+            outputs
+                .iter()
+                .map(|(name, _)| PathBuf::from(*name))
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        // Current configuration cannot revise the original receipt's selection.
+        session
+            .apply_retrieval_config(&TransferConfig {
+                cargo_retrieval_exclude_dirs: vec!["debug".into()],
+                ..TransferConfig::default()
+            })
+            .unwrap();
+        let mut session = reload_publication(&session);
+        assert!(
+            session
+                .recipe
+                .transfer
+                .cargo_retrieval_exclude_dirs
+                .is_empty()
+        );
+        assert_eq!(
+            session
+                .retained_cargo_artifact_evidence()
+                .unwrap()
+                .unwrap()
+                .stdout,
+            stdout
+        );
+        assert!(!session.needs_cargo_artifact_evidence());
+
+        for complete in [false, true] {
+            let staged = session.staging_pipeline("target", &pipeline).unwrap();
+            let mut retrieve = staged.local_artifact_retrieval_for_test(
+                &worker,
+                if complete {
+                    remote.path()
+                } else {
+                    partial.path()
+                },
+                &patterns,
+            );
+            let output = retrieve.output().await.unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(session.stage(0).join("debug/app").is_file());
+            if !complete {
+                // A successful nonempty transfer and stale destination files
+                // cannot stand in for the missing library and debug sidecar.
+                let before = std::fs::read(&session.writer.path).unwrap();
+                assert!(session.publish("target").await.is_err());
+                assert_eq!(std::fs::read(&session.writer.path).unwrap(), before);
+                assert!(session.recipe.phases[0].published.is_empty());
+                assert!(!session.recipe.phases[0].complete);
+                assert!(session.recipe.returned.is_none());
+                for (name, _) in outputs {
+                    assert_eq!(
+                        std::fs::read(local.join(name)).unwrap(),
+                        b"stale local output"
+                    );
+                }
+                session = reload_publication(&session);
+                assert_eq!(
+                    session
+                        .retained_cargo_artifact_evidence()
+                        .unwrap()
+                        .unwrap()
+                        .stdout,
+                    stdout
+                );
+            } else {
+                session.publish("target").await.unwrap();
+                session.returned(0).unwrap();
+                let recovered = reload_publication(&session);
+                assert!(recovered.recipe.phases[0].complete);
+                assert_eq!(recovered.recipe.returned, Some(0));
+                assert_eq!(recovered.recipe.exit_code, Some(0));
+                assert_eq!(recovered.recipe.phases[0].published.len(), outputs.len());
+                assert_eq!(
+                    recovered
+                        .retained_cargo_artifact_evidence()
+                        .unwrap()
+                        .unwrap()
+                        .stdout,
+                    stdout
+                );
+                for (name, bytes) in outputs {
+                    assert_eq!(std::fs::read(local.join(name)).unwrap(), bytes);
+                }
+                assert!(!recovered.writer.snapshot().terminal_acknowledged);
+                assert!(!recovered.recipe.sources_released);
+            }
+        }
+    }
+
+    #[test]
+    fn default_cargo_no_run_preparation_freezes_build_delivery_and_original_patterns() {
+        for (kind, command) in [
+            (CompilationKind::CargoTest, "cargo test --no-run"),
+            (CompilationKind::CargoBench, "cargo bench --no-run"),
+        ] {
+            let (directory, writer, worker) = preparation_fixture();
+            let pipeline = TransferPipeline::new(
+                directory.path().to_owned(),
+                "default-cargo-no-run".into(),
+                "abc123".into(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override("/data/projects/source-recovery")
+            .with_remote_cargo_target_dir_override("/worker/target");
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                directory.path().to_owned(),
+                Some(&directory.path().join("target")),
+                Some(kind),
+                command,
+                &[],
+                "abc123".into(),
+            )
+            .unwrap();
+            let restored = reload_publication(&session);
+            let expected = get_custom_target_artifact_patterns(Some(kind), Some(command));
+            for recipe in [&session.recipe, &restored.recipe] {
+                assert_eq!(recipe.kind, Some(CompilationKind::CargoBuild), "{command}");
+                assert!(
+                    recipe
+                        .cargo_output_capture
+                        .as_ref()
+                        .unwrap()
+                        .automatic_complete_outputs(),
+                    "{command}"
+                );
+                assert!(recipe.transfer.cargo_retrieval_exclude_dirs.is_empty());
+                let target = recipe
+                    .phases
+                    .iter()
+                    .find(|phase| phase.custom_target)
+                    .unwrap();
+                assert!(target.output_gate);
+                assert_eq!(target.patterns, expected, "{command}");
+                recipe.validate_cargo_retrieval_policy().unwrap();
+            }
+
+            // A no-dependency package can return only its new-layout executable.
+            // The same command's receipt must survive detachment and must never
+            // credit a sibling output from a previous build.
+            let unit = "debug/build/probe/0123456789abcdef/out/probe-0123456789abcdef";
+            let target_kind = if kind == CompilationKind::CargoTest {
+                "test"
+            } else {
+                "bench"
+            };
+            let absolute = format!("/worker/target/{unit}");
+            let record = serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"kind": [target_kind], "name": "probe"},
+                "filenames": [&absolute],
+                "executable": &absolute,
+                "fresh": false,
+            });
+            let receipt = format!("{record}\n{{\"reason\":\"build-finished\",\"success\":true}}\n");
+            session.starting_execution().unwrap();
+            session.completed(0).unwrap();
+            session
+                .install_complete_cargo_evidence(&crate::transfer::CargoArtifactEvidence {
+                    stdout: receipt.into_bytes(),
+                    remote_root: PathBuf::from("/worker/target"),
+                    remote_project_root: None,
+                })
+                .unwrap();
+            let restored = reload_publication(&session);
+            for collector in [&session, &restored] {
+                let contract = collector.cargo_output_contract(true);
+                for (path, empty) in [
+                    (unit, false),
+                    (
+                        "debug/build/probe/0123456789abcdef/out/stale-1111111111111111",
+                        true,
+                    ),
+                    ("CACHEDIR.TAG", true),
+                ] {
+                    assert_eq!(
+                        verified_zero_outputs_after_cargo_receipt(
+                            &[path.to_owned()],
+                            Some(1),
+                            collector.recipe.kind,
+                            true,
+                            None,
+                            contract,
+                        ),
+                        empty,
+                        "{command}: {path}"
+                    );
+                }
+                assert!(collector.cargo_output_contract(false).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn windows_cargo_preparation_preserves_existing_capture_and_refuses_exclusions() {
+        for (kind, command) in [
+            (CompilationKind::CargoBuild, "cargo build"),
+            (CompilationKind::CargoBuild, "cargo build --workspace"),
+            (CompilationKind::CargoTest, "cargo test --no-run"),
+            (CompilationKind::CargoBench, "cargo bench --no-run"),
+            (CompilationKind::CargoBuild, "cargo build --bin app"),
+            (
+                CompilationKind::CargoBuild,
+                "cargo build --bin app --message-format=json",
+            ),
+            (
+                CompilationKind::CargoBuild,
+                "cargo build --message-format=json",
+            ),
+        ] {
+            for with_exclusions in [false, true] {
+                let (directory, writer, mut worker) = admitted_preparation_fixture();
+                worker.tags.push("os:windows".into());
+                assert!(WorkerPlatform::from_worker(&worker).is_windows());
+                let mut transfer = TransferConfig::default();
+                if with_exclusions {
+                    transfer.cargo_retrieval_exclude_dirs = vec!["incremental".into()];
+                }
+                RecoverySession::begin(
+                    &writer,
+                    &worker,
+                    vec!["/data/projects/source-recovery".into()],
+                    None,
+                    None,
+                    None,
+                    transfer.clone(),
+                    directory.path().to_owned(),
+                    "abc123".into(),
+                )
+                .unwrap();
+                let source_intent = writer.snapshot().recovery;
+                let pipeline = TransferPipeline::new(
+                    directory.path().to_owned(),
+                    "windows-cargo-capture".into(),
+                    "abc123".into(),
+                    transfer.clone(),
+                )
+                .with_remote_path_override("/data/projects/source-recovery")
+                .with_remote_cargo_target_dir_override("/worker/target");
+                let result = RecoverySession::prepare(
+                    &writer,
+                    &worker,
+                    &pipeline,
+                    vec!["/data/projects/source-recovery".into()],
+                    None,
+                    None,
+                    None,
+                    transfer,
+                    directory.path().to_owned(),
+                    Some(&directory.path().join("target")),
+                    Some(kind),
+                    command,
+                    &[],
+                    "abc123".into(),
+                );
+                if with_exclusions {
+                    assert!(result.is_err(), "{command}");
+                    assert_eq!(writer.snapshot().recovery, source_intent, "{command}");
+                    continue;
+                }
+                let session = result.unwrap();
+                let restored = reload_publication(&session);
+                let expected_capture = CargoOutputCapture::for_command(Some(kind), command);
+                let expected_patterns =
+                    get_custom_target_artifact_patterns(Some(kind), Some(command));
+                for recipe in [&session.recipe, &restored.recipe] {
+                    assert_eq!(recipe.cargo_output_capture, expected_capture, "{command}");
+                    assert!(
+                        recipe
+                            .cargo_output_capture
+                            .as_ref()
+                            .is_none_or(|capture| !capture.automatic_complete_outputs()),
+                        "{command}"
+                    );
+                    let target = recipe
+                        .phases
+                        .iter()
+                        .find(|phase| phase.custom_target)
+                        .unwrap();
+                    assert_eq!(target.patterns, expected_patterns, "{command}");
+                    recipe.validate_cargo_retrieval_policy().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_cargo_failed_build_preserves_exit_without_claiming_output_delivery() {
+        for exit in [101, 137] {
+            let (directory, writer, worker) = preparation_fixture();
+            let pipeline = TransferPipeline::new(
+                directory.path().to_owned(),
+                "failed-default-cargo".into(),
+                "abc123".into(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override("/data/projects/source-recovery")
+            .with_remote_cargo_target_dir_override("/worker/target");
+            let mut session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                directory.path().to_owned(),
+                Some(&directory.path().join("target")),
+                Some(CompilationKind::CargoBuild),
+                "cargo build --workspace",
+                &[],
+                "abc123".into(),
+            )
+            .unwrap();
+            assert!(
+                session
+                    .cargo_output_capture()
+                    .unwrap()
+                    .automatic_complete_outputs()
+            );
+            session.starting_execution().unwrap();
+            session.completed(exit).unwrap();
+            session.returned(exit).unwrap();
+            let restored = reload_publication(&session);
+            assert_eq!(restored.recipe.exit_code, Some(exit));
+            assert_eq!(restored.recipe.returned, Some(exit));
+            assert!(restored.recipe.cargo_stdout.is_none());
+            assert!(restored.recipe.phases[0].cargo_outputs.is_none());
+            assert!(!restored.recipe.phases[0].complete);
+            assert!(restored.recipe.phases[0].published.is_empty());
+        }
+    }
+
+    #[test]
+    fn default_cargo_recovery_rejects_lost_capture_provenance_or_selection() {
+        let (_directory, _stage_owner, mut session) = captured_publication_fixture(
+            CompilationKind::CargoBuild,
+            "cargo build --bin app",
+            Path::new("/worker/cargo-output"),
+            true,
+        );
+        let command = "cargo build --workspace";
+        let baseline =
+            get_custom_target_artifact_patterns(Some(CompilationKind::CargoBuild), Some(command));
+        session.recipe.cargo_output_capture = CargoOutputCapture::for_retrieval_policy(
+            Some(CompilationKind::CargoBuild),
+            command,
+            &baseline,
+            &[],
+        )
+        .unwrap();
+        session.recipe.phases[0].patterns = baseline;
+        session.persist().unwrap();
+        let original = reload_publication(&session).recipe;
+        original.validate_cargo_retrieval_policy().unwrap();
+        for patch in [
+            serde_json::json!({"automatic_complete_outputs": false}),
+            serde_json::json!({"instrumented": false}),
+            serde_json::json!({"retrieval_baseline": null}),
+            serde_json::json!({"retrieval_baseline": []}),
+        ] {
+            let mut rejected = original.clone();
+            let mut capture = serde_json::to_value(&rejected.cargo_output_capture).unwrap();
+            capture
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            rejected.cargo_output_capture = Some(serde_json::from_value(capture).unwrap());
+            assert!(
+                rejected.validate_cargo_retrieval_policy().is_err(),
+                "{patch}"
+            );
+        }
+        let mut changed_policy = original.clone();
+        changed_policy.transfer.cargo_retrieval_exclude_dirs = vec!["debug".into()];
+        assert!(changed_policy.validate_cargo_retrieval_policy().is_err());
+        let mut changed_phase = original.clone();
+        changed_phase.phases[0].patterns = vec!["debug/app".into()];
+        assert!(changed_phase.validate_cargo_retrieval_policy().is_err());
+
+        // Old exclusion receipts must not acquire automatic authority merely
+        // because their configured exclusions disappeared from a journal.
+        let mut lost_exclusions = original.clone();
+        lost_exclusions.cargo_output_capture = CargoOutputCapture::for_retrieval_policy(
+            Some(CompilationKind::CargoBuild),
+            command,
+            &lost_exclusions.phases[0].patterns,
+            &["debug/.wrapper-shims".into()],
+        )
+        .unwrap();
+        assert!(
+            lost_exclusions
+                .transfer
+                .cargo_retrieval_exclude_dirs
+                .is_empty()
+        );
+        assert!(lost_exclusions.validate_cargo_retrieval_policy().is_err());
+        original.validate_cargo_retrieval_policy().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cargo_retrieval_policy_survives_recovery_and_real_rsync_publication() {
+        let remote = tempfile::tempdir().unwrap();
+        let partial = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            ("debug/app", &b"worker executable"[..]),
+            ("debug/deps/libmodel.rlib", &b"worker library"[..]),
+            (
+                "debug/.wrapper-shims/helper.bin",
+                &b"worker private cache"[..],
+            ),
+            (
+                "debug/.wrapper-shims-other/keep",
+                &b"unexcluded sibling"[..],
+            ),
+        ] {
+            let path = remote.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        std::fs::create_dir_all(partial.path().join("debug")).unwrap();
+        std::fs::write(partial.path().join("debug/app"), b"worker executable").unwrap();
+        let (_directory, _stage_owner, mut session) = captured_publication_fixture(
+            CompilationKind::CargoBuild,
+            "cargo build --bin app",
+            remote.path(),
+            true,
+        );
+        let baseline = get_custom_target_artifact_patterns(
+            Some(CompilationKind::CargoBuild),
+            Some("cargo build"),
+        );
+        session.recipe.transfer.cargo_retrieval_exclude_dirs = vec!["debug/.wrapper-shims".into()];
+        session.recipe.cargo_output_capture = CargoOutputCapture::for_retrieval_policy(
+            Some(CompilationKind::CargoBuild),
+            "cargo build",
+            &baseline,
+            &session.recipe.transfer.cargo_retrieval_exclude_dirs,
+        )
+        .unwrap();
+        session.recipe.phases[0].patterns =
+            cargo_retrieval_patterns(&baseline, &session.recipe.transfer, None).unwrap();
+        session.persist().unwrap();
+        let record = |kind: &str, name: &str, relative: &str, executable: bool| {
+            let output = remote.path().join(relative);
+            serde_json::json!({"reason":"compiler-artifact", "target":{"kind":[kind],"name":name}, "filenames":[output], "executable":executable.then_some(&output), "fresh":true})
+        };
+        let unsafe_stdout = format!(
+            "{}\n{{\"reason\":\"build-finished\",\"success\":true}}\n",
+            record("bin", "helper", "debug/.wrapper-shims/helper.bin", true)
+        );
+        assert!(
+            session
+                .install_cargo_artifact_evidence(unsafe_stdout.as_bytes(), remote.path())
+                .is_err()
+        );
+        assert!(session.recipe.phases[0].cargo_outputs.is_none());
+        assert!(session.recipe.phases[0].published.is_empty());
+        let stdout = format!(
+            "{}\n{}\n{{\"reason\":\"build-finished\",\"success\":true}}\n",
+            record("bin", "app", "debug/app", true),
+            record("lib", "model", "debug/deps/libmodel.rlib", false)
+        );
+        session
+            .install_complete_cargo_evidence(&crate::transfer::CargoArtifactEvidence {
+                stdout: stdout.into_bytes(),
+                remote_root: remote.path().to_owned(),
+                remote_project_root: None,
+            })
+            .unwrap();
+        let patterns = session.cargo_artifact_patterns("target").unwrap();
+        assert_eq!(
+            patterns.len(),
+            baseline.len() + 1,
+            "full builds reuse the existing includes without one rsync rule per output"
+        );
+        session
+            .apply_retrieval_config(&TransferConfig {
+                cargo_retrieval_exclude_dirs: vec!["debug/deps".into()],
+                ..TransferConfig::default()
+            })
+            .unwrap();
+        let mut session = reload_publication(&session);
+        assert_eq!(
+            session.recipe.transfer.cargo_retrieval_exclude_dirs,
+            ["debug/.wrapper-shims"]
+        );
+        assert_eq!(session.cargo_artifact_patterns("target").unwrap(), patterns);
+        let mut corrupt = session.recipe.clone();
+        corrupt.phases[0]
+            .patterns
+            .retain(|pattern| pattern != "- /debug/.wrapper-shims/");
+        assert!(corrupt.validate_cargo_retrieval_policy().is_err());
+        let local = session.recipe.phases[0].local.clone();
+        std::fs::create_dir_all(local.join("debug")).unwrap();
+        std::fs::write(local.join("debug/app"), b"old local executable").unwrap();
+        let pipeline = TransferPipeline::new(
+            local.clone(),
+            "fixture".into(),
+            "abc123".into(),
+            session.recipe.transfer.clone(),
+        );
+        let worker = session.recipe.worker.clone();
+        for complete in [false, true] {
+            let staged = session.staging_pipeline("target", &pipeline).unwrap();
+            let mut preview =
+                staged.local_artifact_retrieval_for_test(&worker, remote.path(), &patterns);
+            let preview = preview.arg("--dry-run").output().await.unwrap();
+            assert!(
+                preview.status.success(),
+                "{}",
+                String::from_utf8_lossy(&preview.stderr)
+            );
+            assert!(
+                !String::from_utf8_lossy(&preview.stdout).contains(".wrapper-shims/helper.bin")
+            );
+            let mut retrieve = staged.local_artifact_retrieval_for_test(
+                &worker,
+                if complete {
+                    remote.path()
+                } else {
+                    partial.path()
+                },
+                &patterns,
+            );
+            let result = retrieve.output().await.unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(
+                !session
+                    .stage(0)
+                    .join("debug/.wrapper-shims/helper.bin")
+                    .exists()
+            );
+            assert!(
+                staged
+                    .validate_staged_artifact_paths(
+                        &["debug/.wrapper-shims/helper.bin".into()],
+                        &patterns
+                    )
+                    .is_err()
+            );
+            if complete {
+                session.publish("target").await.unwrap();
+                assert_eq!(
+                    std::fs::read(local.join("debug/app")).unwrap(),
+                    b"worker executable"
+                );
+                assert_eq!(
+                    std::fs::read(local.join("debug/deps/libmodel.rlib")).unwrap(),
+                    b"worker library"
+                );
+                assert_eq!(
+                    std::fs::read(local.join("debug/.wrapper-shims-other/keep")).unwrap(),
+                    b"unexcluded sibling"
+                );
+                assert!(!local.join("debug/.wrapper-shims/helper.bin").exists());
+                session = reload_publication(&session);
+                assert!(session.recipe.phases[0].complete);
+            } else {
+                assert!(session.publish("target").await.is_err());
+                assert_eq!(
+                    std::fs::read(local.join("debug/app")).unwrap(),
+                    b"old local executable"
+                );
+                assert!(session.recipe.phases[0].published.is_empty());
+                session = reload_publication(&session);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cargo_retrieval_recovery_publishes_complete_outputs_despite_changed_deps_ignore() {
+        let remote_root = Path::new("/worker/cargo-output");
+        let (_directory, _stage_owner, mut session) = captured_publication_fixture(
+            CompilationKind::CargoBuild,
+            "cargo build --bin app",
+            remote_root,
+            true,
+        );
+        let command = "cargo build --workspace";
+        let baseline =
+            get_custom_target_artifact_patterns(Some(CompilationKind::CargoBuild), Some(command));
+        session.recipe.transfer.cargo_retrieval_exclude_dirs = vec!["debug/.wrapper-shims".into()];
+        session.recipe.cargo_output_capture = CargoOutputCapture::for_retrieval_policy(
+            Some(CompilationKind::CargoBuild),
+            command,
+            &baseline,
+            &session.recipe.transfer.cargo_retrieval_exclude_dirs,
+        )
+        .unwrap();
+        session.recipe.phases[0].patterns =
+            cargo_retrieval_patterns(&baseline, &session.recipe.transfer, None).unwrap();
+        session.persist().unwrap();
+        let app = remote_root.join("debug/app");
+        let library = remote_root.join("debug/deps/libsupport-123.rlib");
+        let stdout = format!(
+            "{}\n{}\n{{\"reason\":\"build-finished\",\"success\":true}}\n",
+            serde_json::json!({
+                "reason":"compiler-artifact", "target":{"name":"app","kind":["bin"]},
+                "filenames":[app], "executable":app, "fresh":true,
+            }),
+            serde_json::json!({
+                "reason":"compiler-artifact", "target":{"name":"support","kind":["lib"]},
+                "filenames":[library], "executable":null, "fresh":true,
+            }),
+        )
+        .into_bytes();
+        session
+            .install_complete_cargo_evidence(&crate::transfer::CargoArtifactEvidence {
+                stdout: stdout.clone(),
+                remote_root: remote_root.to_owned(),
+                remote_project_root: None,
+            })
+            .unwrap();
+        assert!(
+            !session.recipe.phases[0]
+                .patterns
+                .iter()
+                .any(|pattern| pattern.starts_with("+ "))
+        );
+        let local = session.recipe.phases[0].local.clone();
+        let stage = session.stage(0);
+        let required = ["debug/app", "debug/deps/libsupport-123.rlib"];
+        for relative in required {
+            std::fs::create_dir_all(local.join(relative).parent().unwrap()).unwrap();
+            std::fs::create_dir_all(stage.join(relative).parent().unwrap()).unwrap();
+            std::fs::write(local.join(relative), b"previous local output").unwrap();
+            std::fs::write(stage.join(relative), relative.as_bytes()).unwrap();
+        }
+        let source = local.join("source-sentinel");
+        std::fs::write(&source, b"original source evidence").unwrap();
+
+        // Both outputs arrived before the disconnect. A later local `deps/`
+        // rule must not turn the complete stage into a partial delivery.
+        // Inherited directory rules never hide a Cargo profile's deps or
+        // examples outputs (the same policy rsync retrieval applies), so
+        // the retained attempt publishes the complete required set.
+        let mut recovered = reload_publication(&session);
+        let ignore = local.join(".rchignore");
+        std::fs::write(&ignore, b"deps/\n").unwrap();
+        recovered.verify_cargo_outputs(0).unwrap();
+        recovered.publish("target").await.unwrap();
+        for relative in required {
+            assert_eq!(
+                std::fs::read(local.join(relative)).unwrap(),
+                relative.as_bytes()
+            );
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), b"original source evidence");
+        assert_eq!(std::fs::read(&ignore).unwrap(), b"deps/\n");
+        recovered.returned(0).unwrap();
+        let recovered = reload_publication(&recovered);
+        assert!(recovered.recipe.phases[0].complete);
+        assert_eq!(
+            recovered.recipe.phases[0]
+                .published
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            required
+                .iter()
+                .map(PathBuf::from)
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        assert_eq!(
+            recovered
+                .retained_cargo_artifact_evidence()
+                .unwrap()
+                .unwrap()
+                .stdout,
+            stdout
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cargo_retrieval_recovery_refuses_filtered_required_bundle_members() {
+        for has_visible_member in [false, true] {
+            let remote_root = Path::new("/worker/cargo-output");
+            let command = "cargo build --bin app";
+            let (_directory, _stage_owner, mut session) = captured_publication_fixture(
+                CompilationKind::CargoBuild,
+                command,
+                remote_root,
+                true,
+            );
+            let baseline = get_custom_target_artifact_patterns(
+                Some(CompilationKind::CargoBuild),
+                Some(command),
+            );
+            session.recipe.transfer.cargo_retrieval_exclude_dirs =
+                vec!["debug/.wrapper-shims".into()];
+            session.recipe.cargo_output_capture = CargoOutputCapture::for_retrieval_policy(
+                Some(CompilationKind::CargoBuild),
+                command,
+                &baseline,
+                &session.recipe.transfer.cargo_retrieval_exclude_dirs,
+            )
+            .unwrap();
+            session.recipe.phases[0].patterns =
+                cargo_retrieval_patterns(&baseline, &session.recipe.transfer, None).unwrap();
+            session.persist().unwrap();
+            let stdout = format!(
+                "{}\n{{\"reason\":\"build-finished\",\"success\":true}}\n",
+                serde_json::json!({
+                    "reason":"compiler-artifact", "target":{"name":"app","kind":["bin"]},
+                    "filenames":[remote_root.join("debug/app"), remote_root.join("debug/app.dSYM")],
+                    "executable":remote_root.join("debug/app"), "fresh":true,
+                }),
+            )
+            .into_bytes();
+            session
+                .install_complete_cargo_evidence(&crate::transfer::CargoArtifactEvidence {
+                    stdout: stdout.clone(),
+                    remote_root: remote_root.to_owned(),
+                    remote_project_root: None,
+                })
+                .unwrap();
+            assert_eq!(
+                session.recipe.phases[0]
+                    .cargo_outputs
+                    .as_ref()
+                    .unwrap()
+                    .required_directories,
+                [PathBuf::from("debug/app.dSYM")].into()
+            );
+            assert!(
+                session.recipe.phases[0]
+                    .patterns
+                    .contains(&"+ debug/app.dSYM/**".into())
+            );
+            let local = session.recipe.phases[0].local.clone();
+            let stage = session.stage(0);
+            std::fs::create_dir_all(local.join("debug")).unwrap();
+            std::fs::create_dir_all(stage.join("debug")).unwrap();
+            std::fs::write(local.join("debug/app"), b"previous executable").unwrap();
+            std::fs::write(stage.join("debug/app"), b"new executable").unwrap();
+            let excluded = Path::new(
+                "debug/app.dSYM/Contents/results.rch-job-results-0123456789abcdef0123456789abcdef/payload",
+            );
+            std::fs::create_dir_all(stage.join(excluded).parent().unwrap()).unwrap();
+            std::fs::write(stage.join(excluded), b"retained internal bytes").unwrap();
+            if has_visible_member {
+                std::fs::write(
+                    stage.join("debug/app.dSYM/Contents/Info.plist"),
+                    b"bundle metadata",
+                )
+                .unwrap();
+            }
+            // Internal transfer data is always excluded, even under a priority
+            // bundle rule. A nonempty bundle cannot prove every member arrived.
+            assert!(crate::transfer::is_internal_transfer_data(excluded));
+            let mut recovered = reload_publication(&session);
+            recovered.verify_cargo_outputs(0).unwrap();
+            let original = serde_json::to_value(&recovered.recipe).unwrap();
+            let journal = std::fs::read(&recovered.writer.path).unwrap();
+            let error = recovered.publish("target").await.unwrap_err();
+            assert!(
+                format!("{error:#}")
+                    .contains("required Cargo output is outside the effective publication policy")
+            );
+            assert!(format!("{error:#}").contains(excluded.to_str().unwrap()));
+            assert_eq!(serde_json::to_value(&recovered.recipe).unwrap(), original);
+            assert_eq!(std::fs::read(&recovered.writer.path).unwrap(), journal);
+            assert_eq!(
+                std::fs::read(local.join("debug/app")).unwrap(),
+                b"previous executable"
+            );
+            assert!(!local.join("debug/app.dSYM").exists());
+            assert_eq!(
+                std::fs::read(stage.join(excluded)).unwrap(),
+                b"retained internal bytes"
+            );
+            assert!(!recovered.recipe.phases[0].complete);
+            assert!(recovered.recipe.phases[0].published.is_empty());
+            assert!(recovered.recipe.phases[0].publication_journal.is_none());
+            assert!(!recovered.recipe.sources_released);
+            assert!(recovered.returned(0).is_err());
+            assert_eq!(
+                recovered
+                    .retained_cargo_artifact_evidence()
+                    .unwrap()
+                    .unwrap()
+                    .stdout,
+                stdout
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cargo_retrieval_bundle_keeps_its_subtree_and_contract_after_recovery() {
+        let remote = tempfile::tempdir().unwrap();
+        for (relative, bytes) in [
+            ("debug/app", b"new executable".as_slice()),
+            (
+                "debug/app.dSYM/Contents/Info.plist",
+                b"bundle metadata".as_slice(),
+            ),
+            (
+                "debug/app.dSYM/Contents/Resources/DWARF/app",
+                b"debug symbols".as_slice(),
+            ),
+            ("debug/.wrapper-shims/helper", b"private cache".as_slice()),
+        ] {
+            let path = remote.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let command = "cargo build --bin app";
+        let (_directory, _stage_owner, mut session) =
+            captured_publication_fixture(CompilationKind::CargoBuild, command, remote.path(), true);
+        let baseline =
+            get_custom_target_artifact_patterns(Some(CompilationKind::CargoBuild), Some(command));
+        session.recipe.transfer.cargo_retrieval_exclude_dirs = vec!["debug/.wrapper-shims".into()];
+        session.recipe.cargo_output_capture = CargoOutputCapture::for_retrieval_policy(
+            Some(CompilationKind::CargoBuild),
+            command,
+            &baseline,
+            &session.recipe.transfer.cargo_retrieval_exclude_dirs,
+        )
+        .unwrap();
+        session.recipe.phases[0].patterns =
+            cargo_retrieval_patterns(&baseline, &session.recipe.transfer, None).unwrap();
+        session.persist().unwrap();
+        let stdout = format!(
+            "{}\n{{\"reason\":\"build-finished\",\"success\":true}}\n",
+            serde_json::json!({"reason":"compiler-artifact", "target":{"kind":["bin"],"name":"app"}, "filenames":[remote.path().join("debug/app"), remote.path().join("debug/app.dSYM")], "executable":remote.path().join("debug/app"), "fresh":true}),
+        );
+        for excluded in ["debug", "debug/app.dSYM", "debug/app.dSYM/Contents"] {
+            let mut rejected = RecoverySession {
+                recipe: session.recipe.clone(),
+                writer: session.writer.clone(),
+            };
+            rejected.recipe.transfer.cargo_retrieval_exclude_dirs = vec![excluded.into()];
+            let before = rejected.writer.snapshot().recovery;
+            let result = cargo_retrieval_patterns(&baseline, &rejected.recipe.transfer, None)
+                .and_then(|patterns| {
+                    rejected.recipe.phases[0].patterns = patterns;
+                    rejected.install_cargo_artifact_evidence(stdout.as_bytes(), remote.path())
+                });
+            assert!(
+                result.is_err(),
+                "an exclusion hid required bundle contents: {excluded}"
+            );
+            assert!(rejected.recipe.phases[0].cargo_outputs.is_none());
+            assert_eq!(rejected.writer.snapshot().recovery, before);
+        }
+        session
+            .install_cargo_artifact_evidence(stdout.as_bytes(), remote.path())
+            .unwrap();
+        let original = session.recipe.phases[0].cargo_outputs.clone().unwrap();
+        assert_eq!(
+            original.required_directories,
+            [PathBuf::from("debug/app.dSYM")].into()
+        );
+        session.recipe.phases[0]
+            .cargo_outputs
+            .as_mut()
+            .unwrap()
+            .required_directories
+            .clear();
+        assert!(
+            session
+                .install_cargo_artifact_evidence(stdout.as_bytes(), remote.path())
+                .is_err()
+        );
+        session.recipe.phases[0].cargo_outputs = Some(original);
+        let mut session = reload_publication(&session);
+        let patterns = session.cargo_artifact_patterns("target").unwrap();
+        assert!(patterns.contains(&"+ debug/app.dSYM".to_string()));
+        assert!(patterns.contains(&"+ debug/app.dSYM/**".to_string()));
+        let mut conflicting = session.recipe.clone();
+        conflicting.transfer.cargo_retrieval_exclude_dirs = vec!["debug/app.dSYM/Contents".into()];
+        assert!(conflicting.validate_cargo_retrieval_policy().is_err());
+
+        let local = session.recipe.phases[0].local.clone();
+        let stage = session.stage(0);
+        for root in [&local, &stage] {
+            std::fs::create_dir_all(root.join("debug")).unwrap();
+        }
+        // A required bundle must survive as a whole even when an ordinary
+        // target-local ignore rule would otherwise hide some descendants.
+        std::fs::write(
+            local.join(".rchignore"),
+            "debug/app.dSYM/Contents/Resources/\n",
+        )
+        .unwrap();
+        std::fs::write(local.join("debug/app"), b"old executable").unwrap();
+        std::fs::write(stage.join("debug/app"), b"new executable").unwrap();
+        let before = std::fs::read(&session.writer.path).unwrap();
+        assert!(session.publish("target").await.is_err());
+        assert_eq!(std::fs::read(&session.writer.path).unwrap(), before);
+        assert_eq!(
+            std::fs::read(local.join("debug/app")).unwrap(),
+            b"old executable"
+        );
+        let pipeline = TransferPipeline::new(
+            local.clone(),
+            "bundle-fixture".into(),
+            "bundle-fixture".into(),
+            session.recipe.transfer.clone(),
+        );
+        let staged = session.staging_pipeline("target", &pipeline).unwrap();
+        let result = staged
+            .local_artifact_retrieval_for_test(&session.recipe.worker, remote.path(), &patterns)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!stage.join("debug/.wrapper-shims/helper").exists());
+        let mut session = reload_publication(&session);
+        session.publish("target").await.unwrap();
+        for relative in [
+            "debug/app",
+            "debug/app.dSYM/Contents/Info.plist",
+            "debug/app.dSYM/Contents/Resources/DWARF/app",
+        ] {
+            assert_eq!(
+                std::fs::read(local.join(relative)).unwrap(),
+                std::fs::read(remote.path().join(relative)).unwrap()
+            );
+        }
+        assert!(session.recipe.phases[0].complete);
+        assert!(!local.join("debug/.wrapper-shims/helper").exists());
+    }
+
+    #[test]
+    fn cargo_retrieval_policy_does_not_narrow_streaming_or_native_commands() {
+        for kind in [
+            CompilationKind::CargoCheck,
+            CompilationKind::CargoTest,
+            CompilationKind::GoBuild,
+            CompilationKind::Make,
+            CompilationKind::Job,
+        ] {
+            let (_directory, _stage_owner, mut session) = publication_fixture();
+            session.recipe.prepared = true;
+            session.recipe.kind = Some(kind);
+            session.recipe.transfer.cargo_retrieval_exclude_dirs =
+                vec!["debug/.wrapper-shims".into()];
+            session.recipe.validate_cargo_retrieval_policy().unwrap();
+        }
+    }
+
+    #[test]
+    fn cargo_retrieval_recovery_rejects_incomplete_saved_capture() {
+        let command = "cargo build --workspace";
+        let (_directory, _stage_owner, mut session) = captured_publication_fixture(
+            CompilationKind::CargoBuild,
+            "cargo build --bin app",
+            Path::new("/worker/cargo-output"),
+            true,
+        );
+        let baseline =
+            get_custom_target_artifact_patterns(Some(CompilationKind::CargoBuild), Some(command));
+        session.recipe.transfer.cargo_retrieval_exclude_dirs = vec!["debug/.wrapper-shims".into()];
+        session.recipe.cargo_output_capture = CargoOutputCapture::for_retrieval_policy(
+            Some(CompilationKind::CargoBuild),
+            command,
+            &baseline,
+            &session.recipe.transfer.cargo_retrieval_exclude_dirs,
+        )
+        .unwrap();
+        session.recipe.phases[0].patterns =
+            cargo_retrieval_patterns(&baseline, &session.recipe.transfer, None).unwrap();
+        session.persist().unwrap();
+        let session = reload_publication(&session);
+        session.recipe.validate_cargo_retrieval_policy().unwrap();
+        let original =
+            serde_json::to_value(session.recipe.cargo_output_capture.as_ref().unwrap()).unwrap();
+        for patch in [
+            serde_json::json!({"instrumented": false}),
+            serde_json::json!({"retrieval_baseline": []}),
+            serde_json::json!({"retrieval_baseline": ["- /debug/.wrapper-shims/"]}),
+        ] {
+            let mut encoded = original.clone();
+            encoded
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let mut rejected = session.recipe.clone();
+            rejected.cargo_output_capture = Some(serde_json::from_value(encoded).unwrap());
+            let error = rejected.validate_cargo_retrieval_policy().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Cargo delivery requires a supported complete Cargo output capture"),
+                "{patch}: {error:#}"
+            );
+        }
+        // Valid retained proof is unchanged by a failed restored-state check.
+        session.recipe.validate_cargo_retrieval_policy().unwrap();
     }
 
     pub(super) async fn assert_cargo_fixture_publication(
@@ -4800,6 +14861,12 @@ mod tests {
             session.recipe.pair_released = true;
             session.recipe.sources_released = true;
             session.recipe.retired = true;
+            if delivered_exit != 0 {
+                // The failed terminal fixture has already settled worker
+                // cancellation. Otherwise generic recovery must discover its
+                // legacy obligation, which is separate from producer custody.
+                session.recipe.source_cancellation_settled = Some(true);
+            }
             match receipt_case {
                 "wrong-present" | "failed-delivery-unbound" => {
                     let path = directory.join("wrong-present-producer");
@@ -4833,6 +14900,26 @@ mod tests {
                 session.writer.acknowledge_terminal().unwrap();
             }
             let journal = std::fs::read(&session.writer.path).unwrap();
+            {
+                let owned = recovery_owner::claim_journal(&session.writer)
+                    .await
+                    .unwrap();
+                let local =
+                    recover_owned_job_locally_with_daemon(&owned, async |_request: &str| {
+                        panic!("local producer check unexpectedly contacted daemon")
+                    })
+                    .await;
+                if matches!(receipt_case, "wrong-present" | "missing") {
+                    let error = local.expect_err("local settlement must verify original producer");
+                    assert!(
+                        format!("{error:#}").contains("retained Cargo stdout"),
+                        "{receipt_case}: {error:#}"
+                    );
+                } else {
+                    assert_eq!(local.unwrap(), delivered_exit);
+                }
+                assert_eq!(std::fs::read(&session.writer.path).unwrap(), journal);
+            }
             let result = recover_job_with_daemon(&session.writer, async |_request: &str| {
                 panic!("terminal producer check unexpectedly contacted daemon")
             })
@@ -4864,6 +14951,817 @@ mod tests {
             }
             assert_eq!(std::fs::read(&original).unwrap(), stdout);
             assert_eq!(std::fs::read(&session.writer.path).unwrap(), journal);
+        }
+    }
+
+    #[cfg(unix)]
+    fn caller_delivery_fixture(
+        retained_source: bool,
+        custom_target: bool,
+    ) -> (PathBuf, RecoverySession) {
+        caller_delivery_fixture_with_bundle(retained_source, custom_target, false)
+    }
+
+    #[cfg(unix)]
+    fn caller_delivery_fixture_with_bundle(
+        retained_source: bool,
+        custom_target: bool,
+        bundle: bool,
+    ) -> (PathBuf, RecoverySession) {
+        let (directory, writer, _worker) = retained_preparation_fixture();
+        caller_delivery_fixture_with_writer(
+            directory,
+            writer,
+            retained_source,
+            custom_target,
+            bundle,
+            true,
+        )
+    }
+
+    #[cfg(unix)]
+    fn caller_delivery_fixture_with_writer(
+        directory: PathBuf,
+        writer: DurableLeaseWriter,
+        retained_source: bool,
+        custom_target: bool,
+        bundle: bool,
+        caller_json: bool,
+    ) -> (PathBuf, RecoverySession) {
+        std::fs::create_dir_all(default_job_lease_directory()).unwrap();
+        let mut session = RecoverySession {
+            recipe: load_recipe(&writer).unwrap(),
+            writer,
+        };
+        let local = directory.join("caller");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::write(local.join("Cargo.toml"), b"[workspace]\n").unwrap();
+        let remote = PathBuf::from(session.recipe.retire_root.as_ref().unwrap());
+        let (output_local, output_remote, output_relative) = if custom_target {
+            session.recipe.phases.push(RecoveryPhase {
+                name: "project".into(),
+                local: local.clone(),
+                remote: remote.to_str().unwrap().into(),
+                patterns: Vec::new(),
+                result_dir: None,
+                custom_target: false,
+                output_gate: false,
+                cargo_outputs: None,
+                native_outputs: None,
+                baseline: BTreeMap::new(),
+                published: BTreeMap::new(),
+                pending: None,
+                publication_journal: None,
+                complete: true,
+                missing_result: None,
+            });
+            (
+                local.join("custom-target"),
+                remote.join("custom-target"),
+                Path::new("lean"),
+            )
+        } else {
+            (local.clone(), remote.clone(), Path::new("target/lean"))
+        };
+        let command = if bundle {
+            "cargo build --bin app --bin helper --example plugin --profile lean --message-format=json"
+        } else {
+            "cargo build --bin app --bin helper --profile lean --message-format=json"
+        };
+        session.recipe.project_root = local;
+        session.recipe.transfer.retrieval_staging_dir = Some(directory.join("retrieval"));
+        session.recipe.kind = Some(CompilationKind::CargoBuild);
+        session.recipe.cargo_output_capture =
+            CargoOutputCapture::for_command(Some(CompilationKind::CargoBuild), command);
+        session.recipe.phases.push(RecoveryPhase {
+            name: if custom_target {
+                "custom-target"
+            } else {
+                "project"
+            }
+            .into(),
+            local: output_local,
+            remote: output_remote.to_str().unwrap().into(),
+            patterns: if custom_target {
+                get_custom_target_artifact_patterns(
+                    Some(CompilationKind::CargoBuild),
+                    Some(command),
+                )
+            } else {
+                get_project_artifact_patterns(
+                    Some(CompilationKind::CargoBuild),
+                    Some(command),
+                    false,
+                )
+            },
+            result_dir: None,
+            custom_target,
+            output_gate: true,
+            cargo_outputs: None,
+            native_outputs: None,
+            baseline: BTreeMap::new(),
+            published: BTreeMap::new(),
+            pending: None,
+            publication_journal: None,
+            complete: false,
+            missing_result: None,
+        });
+        session.recipe.prepared = true;
+        if caller_json {
+            session
+                .request_caller_json(&remote, &session.recipe.project_root.clone())
+                .unwrap();
+        }
+        session.starting_execution().unwrap();
+        session.completed(0).unwrap();
+
+        // Compiler output and source-release acknowledgments are unit inputs.
+        // Publication, retained caller copies and terminal JSON recovery below
+        // use the production paths and real files, without contacting a peer.
+        let mut stdout = Vec::new();
+        for name in ["app", "helper"] {
+            let path = output_remote.join(output_relative).join(name);
+            let mut filenames = vec![path.clone()];
+            if bundle && name == "app" {
+                filenames.push(path.with_extension("dSYM"));
+            }
+            let record = serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": name, "kind": ["bin"]},
+                "profile": {"test": false},
+                "manifest_path": remote.join("Cargo.toml"),
+                "filenames": filenames, "executable": path, "fresh": true
+            });
+            stdout.extend(serde_json::to_vec(&record).unwrap());
+            stdout.push(b'\n');
+        }
+        let library = output_relative.join("examples/libplugin.a");
+        if bundle {
+            let record = serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "plugin", "kind": ["example"], "crate_types": ["staticlib"]},
+                "profile": {"test": false}, "manifest_path": remote.join("Cargo.toml"),
+                "filenames": [output_remote.join(&library)], "executable": null, "fresh": true
+            });
+            stdout.extend(serde_json::to_vec(&record).unwrap());
+            stdout.push(b'\n');
+        }
+        stdout.extend_from_slice(b"{\"reason\":\"build-finished\",\"success\":true}\n");
+        session
+            .install_complete_cargo_evidence(&crate::transfer::CargoArtifactEvidence {
+                stdout,
+                remote_root: output_remote,
+                remote_project_root: Some(remote),
+            })
+            .unwrap();
+        if caller_json {
+            let stderr = b"complete compiler diagnostics\n";
+            let stderr_path =
+                retain_cargo_bytes(&session.recipe.wrapper_id, "cargo-stderr", stderr).unwrap();
+            session.recipe.cargo_stderr = Some(RetainedCargoStderr {
+                path: stderr_path,
+                blake3: blake3::hash(stderr).to_hex().to_string(),
+                bytes: stderr.len() as u64,
+                exit_code: 0,
+            });
+        }
+        if !retained_source {
+            session.recipe.source_roots.clear();
+            session.recipe.pair = None;
+            session.recipe.retire_root = None;
+            session.recipe.retained_root = None;
+        }
+        session.persist().unwrap();
+        session
+            .prepare_staging(session.recipe.phases.len() - 1)
+            .unwrap();
+        let stage = session.stage(session.recipe.phases.len() - 1);
+        std::fs::create_dir_all(stage.join(output_relative)).unwrap();
+        std::fs::write(stage.join("collector-source.c"), b"private collector input").unwrap();
+        for name in ["app", "helper"] {
+            std::fs::write(stage.join(output_relative).join(name), name.as_bytes()).unwrap();
+        }
+        if bundle {
+            std::fs::create_dir_all(stage.join(output_relative).join("examples")).unwrap();
+            std::fs::write(stage.join(library), b"static library bytes").unwrap();
+            let root = stage.join(output_relative).join("app.dSYM");
+            std::fs::create_dir_all(root.join("Contents/Resources/DWARF")).unwrap();
+            std::fs::write(root.join("Contents/Info.plist"), b"bundle metadata").unwrap();
+            std::fs::write(root.join("Contents/Resources/DWARF/app"), b"debug symbols").unwrap();
+        }
+        (directory, session)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fresh_cargo_publication_releases_disposable_evidence_but_keeps_caller_json() {
+        use rch_common::job_identity::journal::JobJournalGate;
+
+        let _guard = test_guard!();
+        for caller_json in [false, true] {
+            let (directory, _fixture_writer, worker) = admitted_preparation_fixture();
+            let directory = directory.keep();
+            let writer = DurableLeaseWriter::create_in(
+                &directory.join("leases"),
+                "cargo build --message-format=json",
+                true,
+                false,
+            )
+            .unwrap();
+            writer.admit(41, &worker.id).unwrap();
+            let identity = "0123456789abcdef0123456789abcdef";
+            let remote = "/data/tmp/rch/source-content-pair-recovery";
+            let retained = format!("{remote}.retained-{identity}");
+            RecoverySession::begin(
+                &writer,
+                &worker,
+                vec![remote.into(), retained.clone()],
+                Some((remote.into(), identity.into())),
+                Some(remote.into()),
+                Some(retained),
+                TransferConfig::default(),
+                directory.clone(),
+                identity.into(),
+            )
+            .unwrap();
+            let (_, mut session) = caller_delivery_fixture_with_writer(
+                directory,
+                writer,
+                true,
+                false,
+                false,
+                caller_json,
+            );
+            assert!(
+                session
+                    .writer
+                    .recovery_ownership
+                    .as_ref()
+                    .unwrap()
+                    .has_fresh_custody(),
+                "the fixture must exercise the original live owner"
+            );
+            let lease_directory = session.writer.path.parent().unwrap().to_owned();
+            let retain_beside_lease = |path: &mut PathBuf| {
+                // Production uses the default lease directory. This live fixture
+                // uses create_in, so copy only its own exact stream bytes beside
+                // that canonical journal before persisting the custom location.
+                let destination = lease_directory.join(path.file_name().unwrap());
+                std::fs::copy(&*path, &destination).unwrap();
+                File::open(&destination).unwrap().sync_all().unwrap();
+                File::open(&lease_directory).unwrap().sync_all().unwrap();
+                *path = destination;
+            };
+            retain_beside_lease(&mut session.recipe.cargo_stdout.as_mut().unwrap().path);
+            assert_eq!(session.recipe.cargo_stderr.is_some(), caller_json);
+            if let Some(stderr) = &mut session.recipe.cargo_stderr {
+                retain_beside_lease(&mut stderr.path);
+            }
+            session.persist().unwrap();
+            let stage = session.stage(0);
+            let marker = stage.parent().unwrap().join(STAGING_OWNERSHIP_MARKER);
+            let marker_bytes = std::fs::read(&marker).unwrap();
+            assert!(stage.join("collector-source.c").is_file());
+
+            // The compiler records and worker release acknowledgments below are
+            // fixture inputs. Publication, Cargo projection, owned-stage cleanup,
+            // final lease publication and exact payload reclamation use real files.
+            session.writer.record_exit(0).unwrap();
+            assert!(session.writer.acknowledge_terminal().is_err());
+            assert!(session.writer.snapshot().custody_release.is_none());
+            session.publish("project").await.unwrap();
+            session.returned(0).unwrap();
+            let caller_stdout = if caller_json {
+                let stdout = session.caller_cargo_json().await.unwrap();
+                assert!(!stdout.is_empty());
+                retain_beside_lease(&mut session.recipe.caller_delivery.as_mut().unwrap().path);
+                session.persist().unwrap();
+                Some(stdout)
+            } else {
+                assert!(session.recipe.caller_json_policy.is_none());
+                assert!(session.recipe.caller_delivery.is_none());
+                None
+            };
+
+            let phase = &session.recipe.phases[0];
+            assert!(phase.complete && phase.pending.is_none());
+            let publication =
+                serde_json::to_value(phase.publication_journal.as_ref().unwrap()).unwrap();
+            assert!(
+                !publication["terminal"].is_null(),
+                "publication must be sealed"
+            );
+            let publication_path = lease_directory.join(publication["name"].as_str().unwrap());
+            let mut evidence_paths = vec![
+                session.recipe.cargo_stdout.as_ref().unwrap().path.clone(),
+                publication_path,
+            ];
+            if let Some(stderr) = &session.recipe.cargo_stderr {
+                evidence_paths.push(stderr.path.clone());
+            }
+            let mut caller_files = Vec::new();
+            for relative in phase.published.keys() {
+                let path = phase.local.join(relative);
+                caller_files.push((path.clone(), std::fs::read(path).unwrap()));
+            }
+            if let Some(delivery) = &session.recipe.caller_delivery {
+                assert_eq!(
+                    std::fs::read(&delivery.path).unwrap(),
+                    caller_stdout.as_ref().unwrap().as_slice()
+                );
+                evidence_paths.push(delivery.path.clone());
+                for relative in delivery.files.keys() {
+                    let path = delivery.output_root.join(relative);
+                    caller_files.push((path.clone(), std::fs::read(path).unwrap()));
+                }
+            }
+            assert_eq!(
+                caller_files.len(),
+                if caller_json { 4 } else { 2 },
+                "both binaries have their required published/caller copies"
+            );
+            assert_eq!(evidence_paths.len(), if caller_json { 4 } else { 2 });
+            let manifest = session.recipe.project_root.join("Cargo.toml");
+            let manifest_bytes = std::fs::read(&manifest).unwrap();
+
+            session.persist_tree_retirement(Some(true)).unwrap();
+            session.pair_released().unwrap();
+            session.sources_released().unwrap();
+            // A crash can leave the durable retired checkpoint before the local
+            // stage is released. Neither acknowledgment nor custody may skip it.
+            let mut retired = session.recipe.clone();
+            retired.retired = true;
+            session.persist_next_recipe(retired).unwrap();
+            assert!(stage.is_dir());
+            assert!(session.writer.acknowledge_terminal().is_err());
+            assert!(session.writer.snapshot().custody_release.is_none());
+            assert!(evidence_paths.iter().all(|path| path.is_file()));
+            session.release_retired_staging().unwrap();
+            assert!(!stage.exists());
+            assert!(session.recipe.staging_released);
+            assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
+
+            session.writer.acknowledge_terminal().unwrap();
+            let completed = session.writer.snapshot();
+            assert_eq!(completed.custody_release.is_some(), !caller_json);
+            if let Some(release) = &completed.custody_release {
+                release.validate_for(&completed).unwrap();
+                assert_eq!(release.payloads.len(), evidence_paths.len());
+                let expected: BTreeSet<_> = evidence_paths
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+                    .collect();
+                assert_eq!(
+                    release
+                        .payloads
+                        .iter()
+                        .map(|payload| payload.name.clone())
+                        .collect::<BTreeSet<_>>(),
+                    expected
+                );
+                for payload in &release.payloads {
+                    let bytes = std::fs::read(lease_directory.join(&payload.name)).unwrap();
+                    assert_eq!(payload.bytes, bytes.len() as u64);
+                    assert_eq!(payload.blake3, blake3::hash(&bytes).to_hex().as_str());
+                }
+            } else {
+                // Terminal acknowledgment precedes caller consumption. The first
+                // JSON reply must remain replayable after a broken stdout pipe.
+                assert_eq!(
+                    session.caller_cargo_json().await.unwrap(),
+                    caller_stdout.unwrap()
+                );
+            }
+            let evidence_bytes: Vec<_> = evidence_paths
+                .iter()
+                .map(|path| std::fs::read(path).unwrap())
+                .collect();
+            let lease_path = session.writer.path.clone();
+            assert_eq!(
+                DurableLeaseWriter::read_journal(&lease_path, &session.writer.wrapper_id())
+                    .unwrap(),
+                completed
+            );
+            drop(session);
+
+            let gate = crate::hook::after_gate_release(|| async {
+                JobJournalGate::try_acquire(&lease_path)?
+                    .ok_or_else(|| crate::hook::JobJournalBusy.into())
+            })
+            .await
+            .unwrap();
+            let (snapshot, bytes) = gate.read_snapshot().unwrap();
+            if caller_json {
+                let error = gate
+                    .remove_released_payloads_if_unchanged(&snapshot, &bytes)
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("no explicit custody release"),
+                    "{error:#}"
+                );
+                assert!(lease_path.is_file());
+                for (path, expected) in evidence_paths.iter().zip(evidence_bytes) {
+                    assert_eq!(std::fs::read(path).unwrap(), expected);
+                }
+            } else {
+                assert!(
+                    gate.remove_released_payloads_if_unchanged(&snapshot, &bytes)
+                        .unwrap()
+                );
+                assert!(
+                    lease_path.is_file(),
+                    "the final recipe remains until payload removal is durable"
+                );
+                assert!(evidence_paths.iter().all(|path| !path.exists()));
+                assert!(gate.remove_journal_if_unchanged(&snapshot, &bytes).unwrap());
+                assert!(!lease_path.exists());
+            }
+            assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
+            assert_eq!(std::fs::read(&manifest).unwrap(), manifest_bytes);
+            for (path, bytes) in caller_files {
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn caller_cargo_json_bundle_recovers_retained_descendant_copies() {
+        let _guard = test_guard!();
+        for custom_target in [false, true] {
+            let (_directory, mut session) =
+                caller_delivery_fixture_with_bundle(true, custom_target, true);
+            let index = session.recipe.phases.len() - 1;
+            let phase = session.recipe.phases[index].clone();
+            let bundle = PathBuf::from(if custom_target {
+                "lean/app.dSYM"
+            } else {
+                "target/lean/app.dSYM"
+            });
+            let contract = phase.cargo_outputs.as_ref().unwrap();
+            assert!(contract.required_directories.contains(&bundle));
+            assert!(!contract.required_files.contains(&bundle));
+            let stage = session.stage(index);
+            session.publish(&phase.name).await.unwrap();
+            assert!(!session.recipe.phases[index].published.contains_key(&bundle));
+            session.returned(0).unwrap();
+            let stdout = session.caller_cargo_json().await.unwrap();
+            let delivery = session.recipe.caller_delivery.clone().unwrap();
+            assert_eq!(delivery.files.len(), 5);
+            let library = bundle.parent().unwrap().join("examples/libplugin.a");
+            assert!(delivery.files.contains_key(&library));
+            assert!(!delivery.files.contains_key(&bundle));
+            for line in std::str::from_utf8(&stdout).unwrap().lines() {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                if record["target"]["name"] == "app" {
+                    let filenames = record["filenames"].as_array().unwrap();
+                    assert!(
+                        filenames.contains(&serde_json::json!(delivery.output_root.join(&bundle)))
+                    );
+                    assert!(delivery.output_root.join(&bundle).is_dir());
+                } else if record["target"]["name"] == "plugin" {
+                    assert!(record["executable"].is_null());
+                    assert_eq!(
+                        record["filenames"],
+                        serde_json::json!([delivery.output_root.join(&library)])
+                    );
+                    assert_eq!(
+                        record["rch"]["file_blake3"][library.to_str().unwrap()],
+                        blake3::hash(b"static library bytes").to_hex().to_string()
+                    );
+                }
+            }
+            session.persist_tree_retirement(Some(true)).unwrap();
+            session.pair_released().unwrap();
+            session.sources_released().unwrap();
+            session.retired().unwrap();
+            session.writer.record_exit(0).unwrap();
+            session.writer.acknowledge_terminal().unwrap();
+            assert!(!stage.exists());
+            for relative in delivery.files.keys() {
+                std::fs::write(phase.local.join(relative), b"a later build's bytes").unwrap();
+            }
+            let recovered = reload_publication(&session);
+            let (exit, recovered_stdout, _) =
+                recover_job_cargo_json(&recovered.writer).await.unwrap();
+            assert_eq!(exit, 0);
+            assert_eq!(recovered_stdout.as_deref(), Some(stdout.as_slice()));
+            assert_eq!(
+                std::fs::read(delivery.output_root.join(&library)).unwrap(),
+                b"static library bytes"
+            );
+            assert_eq!(
+                std::fs::read(
+                    delivery
+                        .output_root
+                        .join(&bundle)
+                        .join("Contents/Info.plist")
+                )
+                .unwrap(),
+                b"bundle metadata"
+            );
+            assert_eq!(
+                std::fs::read(
+                    delivery
+                        .output_root
+                        .join(&bundle)
+                        .join("Contents/Resources/DWARF/app")
+                )
+                .unwrap(),
+                b"debug symbols"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_overlay_subdirectory_caller_json_recovers_ancestor_source_mapping() {
+        let _guard = test_guard!();
+        let (_directory, mut session) = caller_delivery_fixture(false, true);
+        let source_root = session.recipe.project_root.clone();
+        let cwd = source_root.join("nested/src");
+        std::fs::create_dir_all(&cwd).unwrap();
+        session.recipe.project_root = cwd.clone();
+        let remote_source = session.recipe.caller_json_policy.clone().unwrap();
+        let project = session
+            .recipe
+            .phases
+            .iter_mut()
+            .find(|phase| phase.name == "project")
+            .unwrap();
+        project.local = cwd.clone();
+        project.remote = remote_source
+            .join("nested/src")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        session.persist().unwrap();
+        let mut recovered = reload_publication(&session);
+        assert_eq!(recovered.recipe.project_root, cwd);
+        assert_eq!(recovered.recipe.caller_local_source_root(), source_root);
+        let receipt = recovered.recipe.cargo_stdout.clone().unwrap();
+        recovered
+            .install_cargo_artifact_evidence(&receipt.read().unwrap(), &receipt.remote_root)
+            .unwrap();
+        recovered.publish("custom-target").await.unwrap();
+        recovered.returned(0).unwrap();
+        let projected = recovered.caller_cargo_json().await.unwrap();
+        for line in std::str::from_utf8(&projected).unwrap().lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            if record["reason"] == "compiler-artifact" {
+                assert_eq!(
+                    record["manifest_path"],
+                    serde_json::json!(source_root.join("Cargo.toml"))
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_cargo_json_recovery_uses_delivery_outside_original_stage() {
+        let _guard = test_guard!();
+        let (_directory, mut session) = caller_delivery_fixture(true, false);
+        let writer = session.writer.clone();
+        let local = session.recipe.project_root.clone();
+        let stage = session.stage(0);
+        let stdout = session
+            .recipe
+            .cargo_stdout
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap();
+        let stderr = b"complete compiler diagnostics\n";
+        let stderr_path = session.recipe.cargo_stderr.as_ref().unwrap().path.clone();
+        session.publish("project").await.unwrap();
+        session.returned(0).unwrap();
+        let expected_stdout = session.caller_cargo_json().await.unwrap();
+        session.persist_tree_retirement(Some(true)).unwrap();
+        session.pair_released().unwrap();
+        session.sources_released().unwrap();
+        session.retired().unwrap();
+        writer.record_exit(0).unwrap();
+        writer.acknowledge_terminal().unwrap();
+
+        let producer = session.recipe.cargo_stdout.as_ref().unwrap().path.clone();
+        let delivery = session.recipe.caller_delivery.as_ref().unwrap().clone();
+        let original_stage = stage.parent().unwrap().to_owned();
+        for retained in [
+            &producer,
+            &stderr_path,
+            &delivery.path,
+            &delivery.output_root,
+        ] {
+            assert!(!retained.starts_with(&original_stage));
+        }
+        assert_eq!(delivery.files.len(), 2);
+        // A successful retained delivery releases its local stage at
+        // retirement (bd-ra5aw, owner decision 2026-10-30), so recovery below
+        // must work from the copies outside it.
+        assert!(!stage.exists());
+        assert!(original_stage.join(STAGING_OWNERSHIP_MARKER).is_file());
+        for name in ["app", "helper"] {
+            std::fs::write(
+                local.join("target/lean").join(name),
+                b"a later build's shared output",
+            )
+            .unwrap();
+        }
+        let recovered = reload_publication(&session);
+        let journal = std::fs::read(&writer.path).unwrap();
+        let (exit, recovered_stdout, recovered_stderr) =
+            recover_job_cargo_json(&recovered.writer).await.unwrap();
+        assert_eq!(exit, 0);
+        assert_eq!(
+            recovered_stdout.as_deref(),
+            Some(expected_stdout.as_slice())
+        );
+        assert_eq!(recovered_stderr, stderr);
+        assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
+        assert!(!stage.exists());
+        assert!(original_stage.join(STAGING_OWNERSHIP_MARKER).is_file());
+        assert_eq!(std::fs::read(producer).unwrap(), stdout);
+        assert_eq!(std::fs::read(stderr_path).unwrap(), stderr);
+        assert_eq!(std::fs::read(&delivery.path).unwrap(), expected_stdout);
+        for name in ["app", "helper"] {
+            let relative = Path::new("target/lean").join(name);
+            assert_eq!(
+                std::fs::read(delivery.output_root.join(&relative)).unwrap(),
+                name.as_bytes()
+            );
+            assert_eq!(
+                std::fs::read(local.join(relative)).unwrap(),
+                b"a later build's shared output"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn caller_cargo_delivery_uses_original_stage_after_shared_output_replacement() {
+        let _guard = test_guard!();
+        for retained_source in [false, true] {
+            for custom_target in [false, true] {
+                let (_directory, mut session) =
+                    caller_delivery_fixture(retained_source, custom_target);
+                let index = session.recipe.phases.len() - 1;
+                assert_eq!(index, usize::from(custom_target));
+                let stage = session.stage(index);
+                let phase = session.recipe.phases[index].clone();
+                session.publish(&phase.name).await.unwrap();
+                // Ordinary jobs need the stage too: their first caller copy
+                // has not yet crossed its durable delivery boundary.
+                assert!(stage.is_dir());
+                session.returned(0).unwrap();
+                let published = session.recipe.phases[index].published.clone();
+                assert_eq!(published.len(), 2);
+                for relative in published.keys() {
+                    std::fs::write(phase.local.join(relative), b"a later build's shared output")
+                        .unwrap();
+                }
+
+                // Crash after durable returned(0), before the first caller
+                // receipt. Recovery must finish from the same staged bytes.
+                let mut recovered = reload_publication(&session);
+                assert!(recovered.recipe.caller_delivery.is_none());
+                let stdout = recovered.caller_cargo_json().await.unwrap();
+                let delivery = recovered.recipe.caller_delivery.as_ref().unwrap();
+                assert_eq!(delivery.files, published);
+                assert_eq!(recovered.recipe.phases[index].published, published);
+                assert_eq!(recovered.recipe.returned, Some(0));
+                assert!(!recovered.recipe.retired);
+                assert_eq!(
+                    std::fs::read(stage.join("collector-source.c")).unwrap(),
+                    b"private collector input"
+                );
+                for relative in published.keys() {
+                    let expected = relative.file_name().unwrap().to_str().unwrap().as_bytes();
+                    assert_eq!(std::fs::read(stage.join(relative)).unwrap(), expected);
+                    assert_eq!(
+                        std::fs::read(delivery.output_root.join(relative)).unwrap(),
+                        expected
+                    );
+                    assert_eq!(
+                        std::fs::read(phase.local.join(relative)).unwrap(),
+                        b"a later build's shared output"
+                    );
+                }
+                assert_eq!(
+                    reload_publication(&recovered)
+                        .caller_cargo_json()
+                        .await
+                        .unwrap(),
+                    stdout
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn caller_cargo_delivery_rejects_present_invalid_stage_without_shared_fallback() {
+        let _guard = test_guard!();
+        for invalid in [
+            "changed-file",
+            "missing-file",
+            "symlink-file",
+            "symlink-stage",
+            "file-stage",
+            "dangling-parent",
+        ] {
+            let (directory, mut session) = caller_delivery_fixture(true, false);
+            session.publish("project").await.unwrap();
+            session.returned(0).unwrap();
+            let stage = session.stage(0);
+            let source = stage.join("target/lean/app");
+            let preserved = directory.join("preserved-stage-input");
+            match invalid {
+                "changed-file" => std::fs::write(&source, b"changed staged output").unwrap(),
+                "missing-file" | "symlink-file" => {
+                    std::fs::rename(&source, &preserved).unwrap();
+                    if invalid == "symlink-file" {
+                        std::os::unix::fs::symlink(&preserved, &source).unwrap();
+                    }
+                }
+                "symlink-stage" | "file-stage" => {
+                    std::fs::rename(&stage, &preserved).unwrap();
+                    if invalid == "symlink-stage" {
+                        std::os::unix::fs::symlink(&preserved, &stage).unwrap();
+                    } else {
+                        std::fs::write(&stage, b"not a staging directory").unwrap();
+                    }
+                }
+                "dangling-parent" => {
+                    let parent = stage.parent().unwrap();
+                    std::fs::rename(parent, &preserved).unwrap();
+                    std::os::unix::fs::symlink(directory.join("absent-target"), parent).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = std::fs::read(&session.writer.path).unwrap();
+            let mut recovered = reload_publication(&session);
+            let error = recovered.caller_cargo_json().await.unwrap_err();
+            assert!(
+                recovered.recipe.caller_delivery.is_none(),
+                "{invalid}: {error:#}"
+            );
+            assert_eq!(std::fs::read(&session.writer.path).unwrap(), before);
+            // Valid shared bytes cannot hide a corrupt or incomplete stage.
+            for name in ["app", "helper"] {
+                assert_eq!(
+                    std::fs::read(session.recipe.project_root.join("target/lean").join(name))
+                        .unwrap(),
+                    name.as_bytes()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn caller_cargo_delivery_without_legacy_stage_requires_original_shared_bytes() {
+        let _guard = test_guard!();
+        for matching in [true, false] {
+            let (directory, mut session) = caller_delivery_fixture(false, false);
+            session.publish("project").await.unwrap();
+            session.returned(0).unwrap();
+            let stage = session.stage(0);
+            let preserved = directory.join("preserved-legacy-stage");
+            // Model an older ordinary recipe whose completed phase was
+            // removed, while preserving every fixture byte for inspection.
+            std::fs::rename(&stage, &preserved).unwrap();
+            if !matching {
+                std::fs::write(
+                    session.recipe.project_root.join("target/lean/app"),
+                    b"a later build's shared output",
+                )
+                .unwrap();
+            }
+            let before = std::fs::read(&session.writer.path).unwrap();
+            let mut recovered = reload_publication(&session);
+            let result = recovered.caller_cargo_json().await;
+            if matching {
+                result.unwrap();
+                let delivery = recovered.recipe.caller_delivery.as_ref().unwrap();
+                for name in ["app", "helper"] {
+                    assert_eq!(
+                        std::fs::read(delivery.output_root.join("target/lean").join(name)).unwrap(),
+                        name.as_bytes()
+                    );
+                }
+            } else {
+                assert!(result.is_err());
+                assert!(recovered.recipe.caller_delivery.is_none());
+                assert_eq!(std::fs::read(&session.writer.path).unwrap(), before);
+            }
+            assert!(!stage.exists());
+            for name in ["app", "helper"] {
+                assert_eq!(
+                    std::fs::read(preserved.join("target/lean").join(name)).unwrap(),
+                    name.as_bytes()
+                );
+            }
         }
     }
 
@@ -5672,6 +16570,71 @@ mod tests {
     }
 
     #[test]
+    fn clean_overlay_retention_without_cargo_pool_binds_container_and_siblings() {
+        let _guard = test_guard!();
+        for suffix in ["", "/repository/nested"] {
+            let (directory, writer, worker) = admitted_preparation_fixture();
+            let directory = directory.keep();
+            let root = "/data/tmp/rch/unpooled-bun-source";
+            let identity = "0123456789abcdef0123456789abcdef";
+            let retained = format!("{root}.retained-{identity}");
+            let pair =
+                super::super::planned_source_pair(Some(root), false, Some(&retained), identity);
+            let plan = [SyncClosurePlanEntry {
+                local_root: directory.clone(),
+                remote_root: format!("{root}{suffix}"),
+                project_id: "bun-source".into(),
+                root_hash: "bun-source".into(),
+                is_primary: true,
+                mode: SyncClosureMode::Full,
+            }];
+            let roots = super::super::source_namespace::build_source_roots(
+                &plan,
+                pair.as_ref().map(|(root, _)| root.as_str()),
+                Some(&retained),
+                None,
+                None,
+            );
+            let before = std::fs::read(&writer.path).unwrap();
+            assert!(
+                RecoverySession::begin(
+                    &writer,
+                    &worker,
+                    roots.clone(),
+                    None,
+                    Some(root.into()),
+                    Some(retained.clone()),
+                    TransferConfig::default(),
+                    directory.clone(),
+                    identity.into(),
+                )
+                .is_err(),
+                "retention without a real source pair must not journal"
+            );
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+            RecoverySession::begin(
+                &writer,
+                &worker,
+                roots,
+                pair,
+                Some(root.into()),
+                Some(retained.clone()),
+                TransferConfig::default(),
+                directory,
+                identity.into(),
+            )
+            .unwrap();
+            let recipe: RecoveryRecipe =
+                serde_json::from_value(writer.snapshot().recovery.unwrap()).unwrap();
+            assert_eq!(recipe.pair, Some((root.into(), identity.into())));
+            assert_eq!(recipe.retained_root.as_deref(), Some(retained.as_str()));
+            assert!(recipe.source_roots.iter().any(|path| path == root));
+            assert!(recipe.source_roots.contains(&retained));
+            assert!(recipe.source_roots.contains(&format!("{root}{suffix}")));
+        }
+    }
+
+    #[test]
     fn retained_source_intent_binds_siblings_pair_and_authority_before_journaling() {
         let _guard = test_guard!();
         for case in [
@@ -6317,8 +17280,598 @@ mod tests {
         assert!(writer.ensure_released_for_retry().is_err());
     }
 
+    #[cfg(unix)]
+    fn staging_base_session() -> (PathBuf, RecoverySession) {
+        let (directory, writer, _worker) = retained_preparation_fixture();
+        let mut session = RecoverySession {
+            recipe: load_recipe(&writer).unwrap(),
+            writer,
+        };
+        session.recipe.phases.push(RecoveryPhase {
+            name: "project".into(),
+            local: directory.join("caller"),
+            remote: "/data/tmp/rch/staging-base".into(),
+            patterns: Vec::new(),
+            result_dir: None,
+            custom_target: false,
+            output_gate: false,
+            cargo_outputs: None,
+            native_outputs: None,
+            baseline: BTreeMap::new(),
+            published: BTreeMap::new(),
+            pending: None,
+            publication_journal: None,
+            complete: false,
+            missing_result: None,
+        });
+        (directory, session)
+    }
+
+    /// The default base comes from the process environment, which concurrent
+    /// tests also read, so this runs in a child of the test binary.
+    #[cfg(unix)]
+    #[test]
+    fn default_staging_base_loses_group_write_so_a_finished_job_can_stage() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        const CHILD: &str = "RCH_TEST_STAGING_BASE_CHILD";
+        const PATH: &str = concat!(
+            module_path!(),
+            "::default_staging_base_loses_group_write_so_a_finished_job_can_stage"
+        );
+        let _guard = test_guard!();
+        if std::env::var_os(CHILD).is_none() {
+            let state = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", PATH.split_once("::").unwrap().1, "--nocapture"])
+                .env(CHILD, "1")
+                .env("RCH_STATE_HOME", state.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let base = default_job_lease_directory().join("retrieval");
+        assert!(base.starts_with(std::env::var_os("RCH_STATE_HOME").unwrap()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let (_directory, mut session) = staging_base_session();
+        assert!(session.recipe.transfer.retrieval_staging_dir.is_none());
+
+        session.prepare_staging(0).unwrap();
+
+        assert_eq!(std::fs::metadata(&base).unwrap().mode() & 0o7777, 0o755);
+        let evidence = session.recipe.staging_ownership.clone().unwrap();
+        assert_eq!(evidence.base, base);
+        assert!(session.stage(0).is_dir());
+        // Retirement reopens the stage through this exact check.
+        HeldRetrievalStage::open(&session.recipe, &evidence).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_staging_base_is_refused_with_its_mode_and_contents_unchanged() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let _guard = test_guard!();
+        let (directory, mut session) = staging_base_session();
+        let shared = directory.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+        session.recipe.transfer.retrieval_staging_dir = Some(shared.clone());
+
+        let error = session.prepare_staging(0).unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("not writable by group or others"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::metadata(&shared).unwrap().mode() & 0o7777, 0o775);
+        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
+        assert!(session.recipe.staging_ownership.is_none());
+    }
+
+    #[cfg(unix)]
+    async fn retired_staging_crash_fixture() -> (PathBuf, RecoverySession) {
+        use std::os::unix::fs::MetadataExt;
+        let (directory, mut session) = caller_delivery_fixture(true, false);
+        let evidence = session.recipe.staging_ownership.as_ref().unwrap();
+        assert_eq!(std::fs::metadata(&evidence.base).unwrap().mode() & 0o077, 0);
+        session.publish("project").await.unwrap();
+        session.returned(0).unwrap();
+        session.caller_cargo_json().await.unwrap();
+        session.persist_tree_retirement(Some(true)).unwrap();
+        session.pair_released().unwrap();
+        session.sources_released().unwrap();
+        // Publication and caller delivery use real files. Worker retirement
+        // flags are unit inputs; no compiler or source-tree operation ran.
+        // A live, unretired wrapper still owns the full stage at this boundary.
+        assert!(!session.recipe.retired);
+        session.release_retired_staging().unwrap();
+        assert!(session.stage(0).join("collector-source.c").is_file());
+        assert!(
+            recovery_owner::claim_journal(&session.writer)
+                .await
+                .is_err()
+        );
+
+        // Model interruption immediately after retired() durably writes its
+        // checkpoint, before it can remove any local staging bytes.
+        let mut next = session.recipe.clone();
+        next.retired = true;
+        session.persist_next_recipe(next).unwrap();
+        let mut wrapper = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let wrapper_pid = wrapper.id();
+        assert!(wrapper.wait().unwrap().success());
+        {
+            let mut lease = session.writer.lease.lock().unwrap();
+            lease.wrapper_pid = wrapper_pid;
+            lease.process_start_ticks = None;
+            lease.boot_id = None;
+            lease.process_birth = None;
+        }
+        session.writer.persist().unwrap();
+        (directory, session)
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn retained_source_delivery_preserves_original_stages_through_retirement() {
+    async fn retired_staging_cleanup_resumes_before_acknowledgement_and_is_idempotent() {
+        let _guard = test_guard!();
+        for local_only in [false, true] {
+            for acknowledged in [false, true] {
+                let (directory, session) = retired_staging_crash_fixture().await;
+                let writer = session.writer.clone();
+                let stage = session.stage(0);
+                let stages = stage.parent().unwrap();
+                assert!(load_recipe(&writer).unwrap().retired);
+                assert_eq!(
+                    std::fs::read(stage.join("target/lean/app")).unwrap(),
+                    b"app"
+                );
+                let neighbor = directory.join("retrieval/another-live-job/0");
+                std::fs::create_dir_all(&neighbor).unwrap();
+                std::fs::write(neighbor.join("output"), b"another job's pending bytes").unwrap();
+                let delivery = session.recipe.caller_delivery.as_ref().unwrap().clone();
+                let producer = session.recipe.cargo_stdout.as_ref().unwrap();
+                let expected_stdout = delivery.read(producer).unwrap();
+                let expected_producer = producer.read().unwrap();
+                let expected_stderr = session
+                    .recipe
+                    .cargo_stderr
+                    .as_ref()
+                    .unwrap()
+                    .read()
+                    .unwrap();
+                if acknowledged {
+                    // Explicit recovery of an older terminal journal follows
+                    // the same local cleanup rule without reopening accounting.
+                    // Model a persisted acknowledgment from before the local
+                    // cleanup gate existed; current writers must refuse it.
+                    writer.record_exit(0).unwrap();
+                    assert!(writer.acknowledge_terminal().is_err());
+                    writer
+                        .lease
+                        .lock()
+                        .unwrap()
+                        .acknowledge_terminal(now_unix_ms());
+                    writer.persist().unwrap();
+                }
+                let mut requests = 0;
+                let mut daemon = async |request: &str| {
+                    assert!(request.starts_with("GET /builds/41?"));
+                    assert!(
+                        !stage.exists(),
+                        "cleanup must precede terminal acknowledgement"
+                    );
+                    requests += 1;
+                    let response = serde_json::json!({
+                        "status": "completed", "local_wrapper_id": writer.wrapper_id(),
+                        "record": {"id": 41, "worker_id": "source-recovery", "exit_code": 0}
+                    });
+                    Ok(format!("HTTP/1.1 200 OK\r\n\r\n{response}"))
+                };
+                let exit = if local_only {
+                    let owned = recovery_owner::claim_journal(&writer).await.unwrap();
+                    recover_owned_job_locally_with_daemon(&owned, &mut daemon)
+                        .await
+                        .unwrap()
+                } else {
+                    Box::pin(recover_job_with_daemon(&writer, &mut daemon))
+                        .await
+                        .unwrap()
+                };
+                assert_eq!(exit, 0);
+                assert_eq!(requests, usize::from(!acknowledged));
+                assert!(writer.snapshot().terminal_acknowledged);
+                assert!(!stage.exists());
+                assert!(stages.join(STAGING_OWNERSHIP_MARKER).is_file());
+                assert!(load_recipe(&writer).unwrap().staging_released);
+                assert_eq!(
+                    std::fs::read(neighbor.join("output")).unwrap(),
+                    b"another job's pending bytes"
+                );
+                assert_eq!(
+                    std::fs::read(session.recipe.project_root.join("Cargo.toml")).unwrap(),
+                    b"[workspace]\n"
+                );
+                assert_eq!(producer.read().unwrap(), expected_producer);
+                assert_eq!(delivery.read(producer).unwrap(), expected_stdout);
+                assert_eq!(
+                    session
+                        .recipe
+                        .cargo_stderr
+                        .as_ref()
+                        .unwrap()
+                        .read()
+                        .unwrap(),
+                    expected_stderr
+                );
+                for name in ["app", "helper"] {
+                    assert_eq!(
+                        std::fs::read(session.recipe.project_root.join("target/lean").join(name))
+                            .unwrap(),
+                        name.as_bytes()
+                    );
+                }
+                // Released authority is final: a later writer can place new
+                // bytes here without an acknowledged recovery deleting them.
+                let late = stages.join("late-unrelated-bytes");
+                std::fs::write(&late, b"created after successful release").unwrap();
+                let journal = std::fs::read(&writer.path).unwrap();
+                assert_eq!(
+                    crate::hook::after_gate_release(|| Box::pin(recover_job_with_daemon(
+                        &writer,
+                        async |_: &str| { panic!("already acknowledged cleanup contacted a peer") }
+                    )))
+                    .await
+                    .unwrap(),
+                    0
+                );
+                assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
+                assert!(!stage.exists());
+                assert!(stages.join(STAGING_OWNERSHIP_MARKER).is_file());
+                assert_eq!(
+                    std::fs::read(late).unwrap(),
+                    b"created after successful release"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_staging_cleanup_refuses_changed_path_and_retries_without_acknowledgement() {
+        let _guard = test_guard!();
+        let (directory, session) = retired_staging_crash_fixture().await;
+        let writer = session.writer.clone();
+        let stage = session.stage(0);
+        let stages = stage.parent().unwrap();
+        let preserved = directory.join("original-staging-evidence");
+        std::fs::rename(stages, &preserved).unwrap();
+        std::os::unix::fs::symlink(&session.recipe.project_root, stages).unwrap();
+        let error = Box::pin(recover_job_with_daemon(&writer, async |_: &str| {
+            panic!("unverified staging cleanup must not acknowledge the job")
+        }))
+        .await
+        .unwrap_err();
+        assert!(error.is::<LocalRetirementPending>());
+        assert!(
+            format!("{error:#}").contains("retired retrieval stage is not its original directory")
+        );
+        assert!(!writer.snapshot().terminal_acknowledged);
+        assert!(load_recipe(&writer).unwrap().retired);
+        assert_eq!(
+            std::fs::read(preserved.join("0/collector-source.c")).unwrap(),
+            b"private collector input"
+        );
+        assert_eq!(
+            std::fs::read(session.recipe.project_root.join("target/lean/app")).unwrap(),
+            b"app"
+        );
+        // Retain the substituted link as evidence, then restore the exact
+        // original stage; the retry removes only its already-delivered copies.
+        std::fs::rename(stages, directory.join("substituted-stage-link")).unwrap();
+        std::fs::rename(&preserved, stages).unwrap();
+        let exit = crate::hook::after_gate_release(|| {
+            Box::pin(recover_job_with_daemon(&writer, async |_: &str| {
+                assert!(!stage.exists());
+                let response = serde_json::json!({
+                    "status": "completed", "local_wrapper_id": writer.wrapper_id(),
+                    "record": {"id": 41, "worker_id": "source-recovery", "exit_code": 0}
+                });
+                Ok(format!("HTTP/1.1 200 OK\r\n\r\n{response}"))
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(exit, 0);
+        assert!(writer.snapshot().terminal_acknowledged);
+        assert!(!stage.exists());
+        assert!(stages.join(STAGING_OWNERSHIP_MARKER).is_file());
+        assert!(directory.join("substituted-stage-link").is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_staging_cleanup_preserves_an_ordinary_replacement_and_legacy_stage() {
+        let _guard = test_guard!();
+        for legacy in [false, true] {
+            let (directory, mut session) = retired_staging_crash_fixture().await;
+            let stage = session.stage(0);
+            let stages = stage.parent().unwrap();
+            if legacy {
+                let mut next = session.recipe.clone();
+                next.staging_ownership = None;
+                session.persist_next_recipe(next).unwrap();
+                session.release_retired_staging().unwrap();
+                assert!(stage.join("collector-source.c").is_file());
+            } else {
+                let preserved = directory.join("original-stage");
+                std::fs::rename(stages, &preserved).unwrap();
+                std::fs::create_dir(stages).unwrap();
+                std::fs::write(stages.join("unrelated"), b"ordinary replacement directory")
+                    .unwrap();
+                assert!(session.release_retired_staging().is_err());
+                assert_eq!(
+                    std::fs::read(stages.join("unrelated")).unwrap(),
+                    b"ordinary replacement directory"
+                );
+                assert_eq!(
+                    std::fs::read(preserved.join("0/collector-source.c")).unwrap(),
+                    b"private collector input"
+                );
+            }
+            assert!(!load_recipe(&session.writer).unwrap().staging_released);
+            assert!(!session.writer.snapshot().terminal_acknowledged);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_staging_cleanup_refuses_base_swap_before_and_during_descriptor_walk() {
+        let _guard = test_guard!();
+        for during in [false, true] {
+            let (directory, mut session) = retired_staging_crash_fixture().await;
+            let evidence = session.recipe.staging_ownership.as_ref().unwrap().clone();
+            let identity = session.recipe.identity.clone();
+            let preserved = directory.join("original-staging-base");
+            let mut injected = false;
+            let mut replace_base = || -> anyhow::Result<()> {
+                std::fs::rename(&evidence.base, &preserved)?;
+                let replacement = evidence.base.join(&identity).join("0");
+                std::fs::create_dir_all(&replacement)?;
+                std::fs::write(replacement.join("unrelated"), b"new base's unrelated bytes")?;
+                injected = true;
+                Ok(())
+            };
+            let result = if during {
+                session.release_retired_staging_with(&mut |relative| {
+                    if relative == Path::new("0") {
+                        replace_base()?;
+                    }
+                    Ok(())
+                })
+            } else {
+                replace_base().unwrap();
+                session.release_retired_staging()
+            };
+            assert!(injected);
+            assert!(result.is_err());
+            assert_eq!(
+                std::fs::read(evidence.base.join(&identity).join("0/unrelated")).unwrap(),
+                b"new base's unrelated bytes"
+            );
+            assert_eq!(
+                std::fs::read(preserved.join(&identity).join("0/collector-source.c")).unwrap(),
+                b"private collector input"
+            );
+            assert!(!load_recipe(&session.writer).unwrap().staging_released);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_staging_cleanup_requires_the_original_private_marker() {
+        let _guard = test_guard!();
+        let (directory, mut session) = retired_staging_crash_fixture().await;
+        let stage = session.stage(0);
+        let marker = stage.parent().unwrap().join(STAGING_OWNERSHIP_MARKER);
+        let original = directory.join("retained-original-marker");
+        std::fs::rename(&marker, &original).unwrap();
+        let mut changed = std::fs::read(&original).unwrap();
+        changed[0] ^= 1;
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&marker)
+            .unwrap()
+            .write_all(&changed)
+            .unwrap();
+        assert!(session.release_retired_staging().is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), changed);
+        assert_eq!(
+            std::fs::read(stage.join("collector-source.c")).unwrap(),
+            b"private collector input"
+        );
+        assert!(!load_recipe(&session.writer).unwrap().staging_released);
+        assert!(!session.writer.snapshot().terminal_acknowledged);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_staging_cleanup_retries_after_payload_sync_before_tombstone() {
+        let _guard = test_guard!();
+        let (_directory, mut session) = retired_staging_crash_fixture().await;
+        let stage = session.stage(0);
+        let stages = stage.parent().unwrap();
+        let result = session.release_retired_staging_with(&mut |relative| {
+            anyhow::ensure!(
+                !relative.as_os_str().is_empty(),
+                "interrupt before cleanup tombstone"
+            );
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!stage.exists());
+        assert!(stages.join(STAGING_OWNERSHIP_MARKER).is_file());
+        assert!(!load_recipe(&session.writer).unwrap().staging_released);
+        assert!(!session.writer.snapshot().terminal_acknowledged);
+        let writer = session.writer.clone();
+        let exit = Box::pin(recover_job_with_daemon(&writer, async |_: &str| {
+            assert!(load_recipe(&writer).unwrap().staging_released);
+            let response = serde_json::json!({
+                "status": "completed", "local_wrapper_id": writer.wrapper_id(),
+                "record": {"id": 41, "worker_id": "source-recovery", "exit_code": 0}
+            });
+            Ok(format!("HTTP/1.1 200 OK\r\n\r\n{response}"))
+        }))
+        .await
+        .unwrap();
+        assert_eq!(exit, 0);
+        assert!(writer.snapshot().terminal_acknowledged);
+        assert!(!stage.exists());
+        assert!(stages.join(STAGING_OWNERSHIP_MARKER).is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_staging_retirement_failure_blocks_live_replay_until_original_recovery() {
+        let _guard = test_guard!();
+        let (directory, mut session) = retired_staging_crash_fixture().await;
+        let writer = session.writer.clone();
+        let stage = session.stage(0);
+        let marker = stage.parent().unwrap().join(STAGING_OWNERSHIP_MARKER);
+        let original_marker = directory.join("retained-ownership-marker");
+        std::fs::rename(&marker, &original_marker).unwrap();
+
+        // This is the live pipeline's retirement entry point, after actual
+        // local publication and durable source-retirement fixture receipts.
+        // A missing local marker cannot turn the completed command into a
+        // retryable worker failure or erase its original recovery identity.
+        let error = session
+            .retire_returned()
+            .await
+            .unwrap_err()
+            .context("live pipeline retirement failed");
+        assert!(error.is::<LocalRetirementPending>());
+        let before = writer.snapshot();
+        let journal = std::fs::read(&writer.path).unwrap();
+        assert!(cancel_preparation(&writer).await.unwrap());
+        assert_eq!(writer.snapshot(), before);
+        assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
+        let recipe = load_recipe(&writer).unwrap();
+        assert!(recipe.retired && !recipe.staging_released);
+        assert_eq!(recipe.exit_code, Some(0));
+        assert_eq!(recipe.returned, Some(0));
+
+        // Both run_exec and the hook use these same release and replay
+        // decisions. Local custody must not enter ProcessObservation bypass.
+        assert!(crate::hook::requires_recovery_before_release(&error));
+        assert_eq!(
+            crate::hook::classify_remote_pipeline_failure(&error),
+            crate::hook::RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+        );
+        assert!(!crate::hook::is_remote_execution_unconfirmed(&error));
+        assert!(!crate::hook::is_remote_process_observation_failure(&error));
+        let summary = crate::hook::remote_pipeline_failure_summary(&recipe.worker.id, &error);
+        assert!(summary.contains("local staging retirement remains pending"));
+        assert!(summary.contains(&writer.wrapper_id()));
+        assert!(!summary.contains("completion unconfirmed"));
+        assert!(!summary.contains("SSH command timed out"));
+
+        // Exercise every raw writer transition that could otherwise hide or
+        // replace the still-needed cleanup receipt, including heartbeat ack.
+        for (gate, result) in [
+            ("retry permission", writer.ensure_released_for_retry()),
+            (
+                "retry selection",
+                writer.begin_retry_selection(true).map(|_| ()),
+            ),
+            (
+                "admission",
+                writer.admit(42, &WorkerId::new("other-worker")),
+            ),
+            ("terminal acknowledgement", writer.acknowledge_terminal()),
+            (
+                "observed completion",
+                writer.acknowledge_observed_completion(&before, 0),
+            ),
+        ] {
+            assert!(result.unwrap_err().is::<LocalRetirementPending>(), "{gate}");
+        }
+        let completion = recovery_completion::finish(&writer, async |_: &str| {
+            panic!("pending local cleanup must not contact or release the daemon")
+        })
+        .await
+        .unwrap_err();
+        assert!(completion.is::<LocalRetirementPending>());
+        assert_eq!(writer.snapshot(), before);
+        assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
+        assert_eq!(
+            std::fs::read(stage.join("collector-source.c")).unwrap(),
+            b"private collector input"
+        );
+        assert_eq!(
+            std::fs::read(recipe.project_root.join("target/lean/app")).unwrap(),
+            b"app"
+        );
+
+        // Restore the original ownership proof and run real local recovery.
+        // Only after cleanup may its identity-bound daemon release report the
+        // original successful result. No command/worker transport is invoked.
+        std::fs::rename(&original_marker, &marker).unwrap();
+        let owned = recovery_owner::claim_journal(&writer).await.unwrap();
+        let mut requests = 0;
+        let exit = recover_owned_job_locally_with_daemon(&owned, async |request: &str| {
+            assert!(!stage.exists());
+            assert!(load_recipe(&writer).unwrap().staging_released);
+            requests += 1;
+            let response = match requests {
+                1 => {
+                    assert!(request.starts_with("GET /builds/41?"));
+                    serde_json::json!({"status": "active", "active": {
+                        "id": 41, "worker_id": "source-recovery", "slots": 1,
+                        "local_wrapper_id": writer.wrapper_id()
+                    }})
+                }
+                2 => {
+                    assert!(request.starts_with("POST /release-worker?"));
+                    assert!(request.contains("&exit_code=0"));
+                    serde_json::json!({"status": "ok"})
+                }
+                3 => {
+                    assert!(request.starts_with("GET /builds/41?"));
+                    serde_json::json!({
+                        "status": "completed", "local_wrapper_id": writer.wrapper_id(),
+                        "record": {"id": 41, "worker_id": "source-recovery", "exit_code": 0}
+                    })
+                }
+                _ => panic!("unexpected recovery request: {request}"),
+            };
+            Ok(format!("HTTP/1.1 200 OK\r\n\r\n{response}"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(requests, 3);
+        assert_eq!(exit, 0);
+        assert_eq!(writer.snapshot().exit_code, Some(0));
+        assert!(writer.snapshot().terminal_acknowledged);
+        let recipe = load_recipe(&writer).unwrap();
+        assert_eq!(recipe.returned, Some(0));
+        assert_eq!(recipe.exit_code, Some(0));
+        assert!(recipe.staging_released);
+        ensure_local_retirement_complete(&writer.snapshot(), writer.recovery_ownership.as_deref())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_source_retirement_releases_a_successful_stage_and_keeps_a_failed_one() {
         let _guard = test_guard!();
         for command_exit in [0, 7] {
             let (directory, writer, worker) = admitted_preparation_fixture();
@@ -6358,13 +17911,12 @@ mod tests {
                 baseline: BTreeMap::new(),
                 published: BTreeMap::new(),
                 pending: None,
+                publication_journal: None,
                 complete: false,
                 missing_result: None,
             });
             let stage = session.stage(0);
-            std::fs::create_dir_all(stage.parent().unwrap().parent().unwrap()).unwrap();
-            std::fs::create_dir(stage.parent().unwrap()).unwrap();
-            std::fs::create_dir(&stage).unwrap();
+            session.prepare_staging(0).unwrap();
             std::fs::create_dir(stage.join("build")).unwrap();
             for (path, bytes) in [
                 (local.join("source.c"), b"original caller source".as_slice()),
@@ -6405,22 +17957,29 @@ mod tests {
             session.pair_released().unwrap();
             assert!(session.retired().is_err());
             session.sources_released().unwrap();
+            // Planted negative: every release flag is set, but the job has not
+            // retired, so its stage is still whole.
+            assert_eq!(
+                std::fs::read(stage.join("build/app")).unwrap(),
+                b"retained delivery bytes"
+            );
             session.retired().unwrap();
+            session.retire_returned().await.unwrap();
             let recovered = reload_publication(&session);
             assert!(recovered.recipe.retired);
             assert!(recovered.recipe.phases[0].complete);
             assert_eq!(recovered.recipe.returned, Some(command_exit));
             assert!(recovered.retain_source_lifecycle_evidence());
+            // Intentionally retained failed-delivery evidence is settled too;
+            // it must not block the same terminal or readmission gates.
+            ensure_local_retirement_complete(
+                &writer.snapshot(),
+                writer.recovery_ownership.as_deref(),
+            )
+            .unwrap();
+            // The caller's source and its published output are never touched.
             for (path, bytes) in [
                 (local.join("source.c"), b"original caller source".as_slice()),
-                (
-                    stage.join("source.c"),
-                    b"private collector input".as_slice(),
-                ),
-                (
-                    stage.join("build/app"),
-                    b"retained delivery bytes".as_slice(),
-                ),
                 (
                     local.join("build/app"),
                     b"retained delivery bytes".as_slice(),
@@ -6428,7 +17987,172 @@ mod tests {
             ] {
                 assert_eq!(std::fs::read(path).unwrap(), bytes);
             }
+            // bd-ra5aw (owner decision 2026-10-30): a successful delivery
+            // releases the local stage; a failed command keeps all of it,
+            // unpublished collector input included.
+            if command_exit == 0 {
+                assert!(!stage.exists());
+                #[cfg(unix)]
+                assert!(
+                    stage
+                        .parent()
+                        .unwrap()
+                        .join(STAGING_OWNERSHIP_MARKER)
+                        .is_file()
+                );
+            } else {
+                for (path, bytes) in [
+                    (
+                        stage.join("source.c"),
+                        b"private collector input".as_slice(),
+                    ),
+                    (
+                        stage.join("build/app"),
+                        b"retained delivery bytes".as_slice(),
+                    ),
+                ] {
+                    assert_eq!(std::fs::read(path).unwrap(), bytes);
+                }
+            }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_retained_delivery_keeps_incomplete_and_pending_phase_evidence() {
+        let _guard = test_guard!();
+        let (directory, writer, _worker) = retained_preparation_fixture();
+        let mut session = RecoverySession {
+            recipe: load_recipe(&writer).unwrap(),
+            writer: writer.clone(),
+        };
+        session.recipe.project_root = directory.join("caller");
+        session.recipe.transfer.retrieval_staging_dir = Some(directory.join("retrieval"));
+        std::fs::create_dir_all(session.recipe.project_root.join("reports")).unwrap();
+        for (name, result_dir) in [
+            ("project", None),
+            ("result:reports", Some(PathBuf::from("reports"))),
+        ] {
+            session.recipe.phases.push(RecoveryPhase {
+                name: name.into(),
+                local: session.recipe.project_root.clone(),
+                remote: session.recipe.retire_root.as_ref().unwrap().clone(),
+                patterns: if result_dir.is_some() {
+                    Vec::new()
+                } else {
+                    default_c_cpp_artifact_patterns()
+                },
+                result_dir,
+                custom_target: false,
+                output_gate: false,
+                cargo_outputs: None,
+                native_outputs: None,
+                baseline: BTreeMap::new(),
+                published: BTreeMap::new(),
+                pending: None,
+                publication_journal: None,
+                complete: false,
+                missing_result: None,
+            });
+        }
+        session.prepare_staging(0).unwrap();
+        session.prepare_staging(1).unwrap();
+        let artifact_stage = session.stage(0);
+        let result_stage = session.stage(1);
+        std::fs::create_dir_all(artifact_stage.join("build")).unwrap();
+        std::fs::create_dir_all(result_stage.join("reports")).unwrap();
+        std::fs::write(artifact_stage.join("source.c"), b"private collector input").unwrap();
+        std::fs::write(artifact_stage.join("build/app"), b"unpublished artifact").unwrap();
+        std::fs::write(result_stage.join("reports/result"), b"collected report").unwrap();
+        let destination = session.recipe.project_root.join("reports/result");
+        std::fs::write(&destination, b"original caller report").unwrap();
+        let predecessor = fingerprint(&destination).unwrap().unwrap();
+        let temporary = destination
+            .parent()
+            .unwrap()
+            .join(format!(".rch-return-{}", session.recipe.identity));
+        let temporary_alias = directory.join("preserved-publication-copy");
+        let observed_temporary = temporary.clone();
+        let observed_alias = temporary_alias.clone();
+        session.recipe.prepared = true;
+        session.starting_execution().unwrap();
+        session.completed(7).unwrap();
+        // Failed commands skip ordinary artifacts but still collect explicit
+        // result directories. Change the real prepared copy at PendingDurable
+        // so the production publisher refuses it before replacing the caller's
+        // predecessor. A second link preserves both names and all their bytes.
+        let error = session
+            .publish_with_observer("result:reports", move |point, _| {
+                if point == PublicationPoint::PendingDurable {
+                    std::fs::hard_link(&observed_temporary, &observed_alias)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("prepared output identity, permissions or links changed")
+        );
+        assert!(publication_failure_is_terminal_in_recovery(&error));
+        let pending = (
+            PathBuf::from("reports/result"),
+            fingerprint(&result_stage.join("reports/result"))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(session.recipe.phases[1].pending, Some(pending.clone()));
+        assert_eq!(
+            session.recipe.phases[1]
+                .baseline
+                .get(Path::new("reports/result")),
+            Some(&predecessor)
+        );
+        session.returned(EXIT_ARTIFACT_TRANSFER_FAILED).unwrap();
+        // A failed command need not have one of the narrower required-output
+        // failure classifications. Its pending and private bytes still belong
+        // to retained-source custody after all release flags are acknowledged.
+        assert!(!session.retain_failed_delivery_evidence());
+        session.persist_tree_retirement(Some(true)).unwrap();
+        session.pair_released().unwrap();
+        session.sources_released().unwrap();
+        session.retired().unwrap();
+        session.retire_returned().await.unwrap();
+        let recovered = reload_publication(&session);
+        assert!(recovered.recipe.retired);
+        assert_eq!(recovered.recipe.exit_code, Some(7));
+        assert_eq!(
+            recovered.recipe.returned,
+            Some(EXIT_ARTIFACT_TRANSFER_FAILED)
+        );
+        assert!(!recovered.retain_failed_delivery_evidence());
+        assert_eq!(recovered.recipe.phases[1].pending, Some(pending));
+        assert_eq!(
+            recovered.recipe.phases[1]
+                .baseline
+                .get(Path::new("reports/result")),
+            Some(&predecessor)
+        );
+        assert!(recovered.recipe.phases.iter().all(|phase| !phase.complete));
+        assert_eq!(
+            std::fs::read(recovered.stage(0).join("source.c")).unwrap(),
+            b"private collector input"
+        );
+        assert_eq!(
+            std::fs::read(recovered.stage(0).join("build/app")).unwrap(),
+            b"unpublished artifact"
+        );
+        assert_eq!(
+            std::fs::read(recovered.stage(1).join("reports/result")).unwrap(),
+            b"collected report"
+        );
+        for path in [temporary, temporary_alias] {
+            assert_eq!(std::fs::read(path).unwrap(), b"collected report");
+        }
+        assert_eq!(
+            std::fs::read(destination).unwrap(),
+            b"original caller report"
+        );
+        assert!(!session.recipe.project_root.join("build/app").exists());
     }
 
     #[test]
@@ -6594,6 +18318,398 @@ mod tests {
         assert!(writer.acknowledge_terminal().is_err());
     }
 
+    fn source_sync_fixture() -> (tempfile::TempDir, RecoverySession, SourceSyncReport) {
+        let (directory, writer, _worker) = preparation_fixture();
+        let report = SourceSyncReport {
+            roots: vec![SourceSyncRoot {
+                local_root: directory.path().to_owned(),
+                remote_root: "/data/projects/source-recovery".into(),
+                mode: "full".into(),
+            }],
+        };
+        let session = RecoverySession::require_source_sync(&writer, report.clone()).unwrap();
+        (directory, session, report)
+    }
+
+    #[test]
+    fn source_sync_requires_exact_admitted_closure_before_success() {
+        let (_directory, mut session, report) = source_sync_fixture();
+        let writer = session.writer.clone();
+        let before = writer.snapshot();
+        let pending = load_recipe(&writer).unwrap();
+        assert_eq!(pending.version, 3);
+        assert!(!pending.source_sync_complete());
+        assert!(!pending.prepared);
+        assert!(!pending.execution_started);
+        assert!(session.starting_execution().is_err());
+        assert!(session.returned(0).is_err());
+        let mut wrong_remote = report.clone();
+        wrong_remote.roots[0].remote_root = "/data/projects/unadmitted".into();
+        assert!(session.source_sync_uploaded(&wrong_remote).is_err());
+        assert!(
+            session
+                .source_sync_uploaded(&SourceSyncReport { roots: Vec::new() })
+                .is_err()
+        );
+        let mut wrong_mode = report.clone();
+        wrong_mode.roots[0].mode = "workspace_metadata".into();
+        assert!(session.source_sync_uploaded(&wrong_mode).is_err());
+        let mut wrong_local = report.clone();
+        wrong_local.roots[0].local_root = PathBuf::from("/different/local/source");
+        assert!(session.source_sync_uploaded(&wrong_local).is_err());
+        assert_eq!(writer.snapshot(), before);
+
+        session.source_sync_uploaded(&report).unwrap();
+        assert!(load_recipe(&writer).unwrap().source_sync_complete());
+        assert!(
+            session.returned(0).is_err(),
+            "upload success is not release acknowledgment"
+        );
+        assert!(session.source_sync_uploaded(&report).is_err());
+        session.sources_released().unwrap();
+        session.returned(0).unwrap();
+        session.retired().unwrap();
+        let finished = load_recipe(&writer).unwrap();
+        assert_eq!(finished.returned, Some(0));
+        assert_eq!(finished.exit_code, None);
+        assert!(
+            !finished.prepared && !finished.execution_started && !finished.preparation_cancelled
+        );
+        assert!(!finished.tree_retired && !finished.pair_released);
+        assert!(finished.retired && finished.sources_released);
+        assert!(finished.phases.is_empty());
+        writer.record_exit(0).unwrap();
+        writer.acknowledge_terminal().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fresh_success_releases_custody_but_archived_or_recovered_jobs_keep_it() {
+        // Source-only success exercises the real live writer, final transition
+        // and retained snapshot gate without pretending a worker executed.
+        for custody in ["fresh", "archived", "recovered", "unknown-recipe-field"] {
+            let (directory, _fixture_writer, worker) = admitted_preparation_fixture();
+            let mut writer =
+                DurableLeaseWriter::create_in(directory.path(), "source sync", true, false)
+                    .unwrap();
+            writer.admit(41, &worker.id).unwrap();
+            RecoverySession::begin(
+                &writer,
+                &worker,
+                vec!["/data/projects/source-recovery".into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                directory.path().to_owned(),
+                "abc123".into(),
+            )
+            .unwrap();
+            let report = SourceSyncReport {
+                roots: vec![SourceSyncRoot {
+                    local_root: directory.path().to_owned(),
+                    remote_root: "/data/projects/source-recovery".into(),
+                    mode: "full".into(),
+                }],
+            };
+            let mut session =
+                RecoverySession::require_source_sync(&writer, report.clone()).unwrap();
+            session.source_sync_uploaded(&report).unwrap();
+            session.sources_released().unwrap();
+            session.returned(0).unwrap();
+            session.retired().unwrap();
+            drop(session);
+            let retained = if custody == "archived" {
+                Some(
+                    writer
+                        .recovery_ownership
+                        .as_ref()
+                        .unwrap()
+                        .retain_snapshot(&writer.snapshot())
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            if custody == "recovered" {
+                let path = writer.path.clone();
+                writer.recovery_ownership = None;
+                writer.recovery_ownership = Some(Arc::new(
+                    crate::hook::after_gate_release(|| async {
+                        recovery_owner::acquire_gate(&path)
+                    })
+                    .await
+                    .unwrap(),
+                ));
+            }
+            if custody == "unknown-recipe-field" {
+                let mut recipe = writer.snapshot().recovery.unwrap();
+                recipe["future_retained_evidence"] = serde_json::json!("must remain indexed");
+                writer.set_recovery(recipe).unwrap();
+            }
+            writer.record_exit(0).unwrap();
+            writer.acknowledge_terminal().unwrap();
+            let completed = writer.snapshot();
+            assert_eq!(
+                completed.custody_release.is_some(),
+                custody == "fresh",
+                "{custody}"
+            );
+            if let Some(release) = &completed.custody_release {
+                release.validate_for(&completed).unwrap();
+                assert!(release.payloads.is_empty());
+                assert!(
+                    writer
+                        .recovery_ownership
+                        .as_ref()
+                        .unwrap()
+                        .retain_snapshot(&completed)
+                        .is_err()
+                );
+                assert!(
+                    writer.admit(42, &worker.id).is_err(),
+                    "final release cannot be readmitted"
+                );
+                writer.acknowledge_terminal().unwrap();
+            }
+            if let Some(retained) = retained {
+                assert!(retained.is_file());
+            }
+            let persisted =
+                DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id()).unwrap();
+            assert_eq!(persisted, writer.snapshot());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fresh_artifact_free_job_releases_custody_and_its_history_is_reclaimed() {
+        // `rch exec --job` syncs no artifacts back: its recipe has no retrieval
+        // phase, so it never creates or adopts a staging tree. A successful run
+        // must still hand off its spent recipe, or the daemon keeps the journal
+        // forever (bd-q4403).
+        use rch_common::job_identity::journal::{lease_reap_candidate, prune_job_leases};
+
+        let _guard = test_guard!();
+        let (directory, _fixture_writer, worker) = admitted_preparation_fixture();
+        let lease_directory = directory.path().join("leases");
+        let writer =
+            DurableLeaseWriter::create_in(&lease_directory, "./run-gate", true, false).unwrap();
+        writer.admit(41, &worker.id).unwrap();
+        let remote = "/data/projects/source-recovery";
+        RecoverySession::begin(
+            &writer,
+            &worker,
+            vec![remote.into()],
+            None,
+            None,
+            None,
+            TransferConfig::default(),
+            directory.path().to_owned(),
+            "abc123".into(),
+        )
+        .unwrap();
+        let pipeline = TransferPipeline::new(
+            directory.path().to_owned(),
+            "job-recovery".into(),
+            "job-recovery".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(remote);
+        let mut session = RecoverySession::prepare(
+            &writer,
+            &worker,
+            &pipeline,
+            vec![remote.into()],
+            None,
+            None,
+            None,
+            TransferConfig::default(),
+            directory.path().to_owned(),
+            None,
+            Some(CompilationKind::Job),
+            "./run-gate",
+            &[],
+            "abc123".into(),
+        )
+        .unwrap();
+        assert!(session.recipe.phases.is_empty());
+        // The terminal checkpoints the live orchestration persists for a job.
+        session.starting_execution().unwrap();
+        session.completed(0).unwrap();
+        session.returned(0).unwrap();
+        session.tree_retired().unwrap();
+        session.pair_released().unwrap();
+        session.sources_released().unwrap();
+        session.retired().unwrap();
+        drop(session);
+        let finished = load_recipe(&writer).unwrap();
+        assert!(finished.retired && finished.staging_ownership.is_none());
+
+        writer.record_exit(0).unwrap();
+        writer.acknowledge_terminal().unwrap();
+        let completed = writer.snapshot();
+        let release = completed
+            .custody_release
+            .as_ref()
+            .expect("a fresh successful job without retrieval phases releases its spent recipe");
+        release.validate_for(&completed).unwrap();
+        assert!(release.payloads.is_empty());
+        let hour_ms = 60 * 60 * 1000;
+        assert!(lease_reap_candidate(
+            &writer.path,
+            &completed,
+            completed.heartbeat_unix_ms + hour_ms,
+            hour_ms
+        ));
+
+        // Once the live owner is gone, the supported reclaimer removes it.
+        let lease_path = writer.path.clone();
+        let wrapper = writer.wrapper_id();
+        drop(writer);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let report = crate::hook::after_gate_release(|| async {
+            let report = prune_job_leases(&lease_directory, Duration::from_millis(1), true)?;
+            if report.busy > 0 {
+                return Err(crate::hook::JobJournalBusy.into());
+            }
+            Ok(report)
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.reclaimed, vec![wrapper]);
+        assert!(!lease_path.exists());
+    }
+
+    #[test]
+    fn source_sync_recovery_rejects_conflicting_operation_and_grant_evidence() {
+        let (_directory, mut session, report) = source_sync_fixture();
+        session.source_sync_uploaded(&report).unwrap();
+        let original = session.writer.snapshot().recovery.unwrap();
+        for (field, value) in [
+            ("version", serde_json::json!(2)),
+            ("source_sync", serde_json::Value::Null),
+            ("prepared", serde_json::json!(true)),
+            ("execution_started", serde_json::json!(true)),
+            ("exit_code", serde_json::json!(0)),
+            ("preparation_cancelled", serde_json::json!(true)),
+            ("source_cancellation_settled", serde_json::json!(false)),
+            ("tree_retired", serde_json::json!(true)),
+            ("pair_released", serde_json::json!(true)),
+            ("retired", serde_json::json!(true)),
+            ("source_roots", serde_json::json!(["/data/projects/other"])),
+            ("source_authority_namespace", serde_json::Value::Null),
+        ] {
+            let mut changed = original.clone();
+            changed[field] = value;
+            let mut lease = session.writer.snapshot();
+            lease.recovery = Some(changed);
+            let forged = DurableLeaseWriter {
+                path: session.writer.path.clone(),
+                recovery_ownership: None,
+                lease: Arc::new(Mutex::new(lease)),
+            };
+            assert!(
+                load_recipe(&forged).is_err(),
+                "accepted contradictory {field}"
+            );
+        }
+        let mut changed = original;
+        changed["source_sync"]["report"]["roots"][0]["mode"] = serde_json::json!("unknown");
+        assert!(
+            serde_json::from_value::<RecoveryRecipe>(changed)
+                .unwrap()
+                .validate_operation()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_source_sync_recovers_release_without_execution_or_cancellation() {
+        let (_directory, mut session, report) = source_sync_fixture();
+        session.source_sync_uploaded(&report).unwrap();
+        let writer = session.writer.clone();
+        assert!(!cancel_preparation(&writer).await.unwrap());
+        let pending = writer.snapshot();
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            session
+                .finish_source_sync_with(async |_, _, _, _| {
+                    calls.set(calls.get() + 1);
+                    anyhow::bail!("release confirmation lost")
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(writer.snapshot(), pending);
+        assert!(!writer.snapshot().terminal_acknowledged);
+        let mut resumed = RecoverySession {
+            recipe: load_recipe(&writer).unwrap(),
+            writer: writer.clone(),
+        };
+        resumed
+            .finish_source_sync_with(async |worker, roots, identity, namespace| {
+                calls.set(calls.get() + 1);
+                assert_eq!(worker.id.as_str(), "source-recovery");
+                assert_eq!(roots, ["/data/projects/source-recovery"]);
+                assert_eq!(identity, "abc123");
+                assert_eq!(namespace, SourceAuthorityNamespace::Current);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert!(!cancel_preparation(&writer).await.unwrap());
+        let mut settled = RecoverySession {
+            recipe: load_recipe(&writer).unwrap(),
+            writer: writer.clone(),
+        };
+        settled
+            .finish_source_sync_with(async |_, _, _, _| {
+                panic!("acknowledged source release must not reopen the worker")
+            })
+            .await
+            .unwrap();
+        let finished = load_recipe(&writer).unwrap();
+        assert_eq!(finished.returned, Some(0));
+        assert!(finished.retired && finished.sources_released);
+        assert!(
+            !finished.execution_started && !finished.prepared && !finished.preparation_cancelled
+        );
+        assert!(finished.exit_code.is_none());
+    }
+
+    #[tokio::test]
+    async fn interrupted_source_sync_before_upload_checkpoint_stays_failed_preparation() {
+        let (_directory, mut session, _report) = source_sync_fixture();
+        assert!(
+            session
+                .finish_source_sync_with(async |_, _, _, _| {
+                    panic!("partial uploads cannot use successful release")
+                })
+                .await
+                .is_err()
+        );
+        let mut cancelled = session.recipe.clone();
+        cancelled.preparation_cancelled = true;
+        session.persist_next_recipe(cancelled).unwrap();
+        session.tree_retired().unwrap();
+        session.pair_released().unwrap();
+        session.sources_released().unwrap();
+        session.returned(EXIT_BUILD_ERROR).unwrap();
+        session
+            .reconcile_source_cancellation_with(async |_, _, _| Ok(()))
+            .await
+            .unwrap();
+        session.retired().unwrap();
+        let finished = load_recipe(&session.writer).unwrap();
+        assert!(!finished.source_sync_complete());
+        assert_eq!(finished.returned, Some(EXIT_BUILD_ERROR));
+        assert!(finished.preparation_cancelled && finished.retired);
+        assert_eq!(finished.source_cancellation_settled, Some(true));
+        assert!(!finished.execution_started);
+    }
+
     #[test]
     fn source_execution_requires_preparation_and_persists_before_launch() {
         let (_directory, writer, _worker) = preparation_fixture();
@@ -6615,6 +18731,96 @@ mod tests {
     }
 
     #[test]
+    fn prepared_dependencies_must_be_accepted_and_durable_before_execution() {
+        use rch_common::prepared_dependencies::{
+            PREPARED_DEPENDENCY_VERSION, PreparedDependencyAttestation,
+            PreparedDependencyDisposition, PreparedDependencyFile, PreparedDependencyFileKind,
+            PreparedDependencyInventory, PreparedDependencyRequest, PreparedDependencyState,
+        };
+        let (_directory, writer, _worker) = preparation_fixture();
+        let mut session = RecoverySession {
+            recipe: load_recipe(&writer).unwrap(),
+            writer: writer.clone(),
+        };
+        session.recipe.prepared = true;
+        let request = PreparedDependencyRequest {
+            schema_version: PREPARED_DEPENDENCY_VERSION,
+            attempt_id: session.recipe.identity.clone(),
+            source_owner: session.recipe.identity.clone(),
+            build_id: session.recipe.build_id.to_string(),
+            command_sha256: "a".repeat(64),
+            source_content_root: "b".repeat(64),
+            source_root: session.recipe.source_roots[0].clone(),
+            project_relative: String::new(),
+            preparation_relative: None,
+            files: vec![PreparedDependencyFile {
+                path: "package.json".into(),
+                kind: PreparedDependencyFileKind::Regular,
+                sha256: "c".repeat(64),
+                byte_count: 2,
+                executable: false,
+                symlink_target: None,
+            }],
+            directories: Vec::new(),
+        };
+        session.require_prepared_dependencies(&request).unwrap();
+        let pending = load_recipe(&writer).unwrap();
+        assert!(pending.prepared_dependencies.is_some());
+        assert!(
+            pending
+                .prepared_dependencies
+                .unwrap()
+                .attestation_digest
+                .is_none()
+        );
+        assert!(session.starting_execution().is_err());
+
+        let inventory = PreparedDependencyInventory::default();
+        let state = PreparedDependencyState {
+            version: PREPARED_DEPENDENCY_VERSION,
+            project: request.source_root.clone(),
+            root_device: 1,
+            root_inode: 2,
+            input_fingerprint: "d".repeat(64),
+            package_manager: "bun".into(),
+            frozen: true,
+            inventory_digest: inventory.digest().unwrap(),
+            inventory,
+        };
+        let attestation = PreparedDependencyAttestation {
+            version: PREPARED_DEPENDENCY_VERSION,
+            request_digest: request.digest().unwrap(),
+            state_digest: state.digest().unwrap(),
+            state,
+            disposition: PreparedDependencyDisposition::Fresh,
+        };
+        let mut other_attempt = request.clone();
+        other_attempt.attempt_id.push_str("-other");
+        assert!(
+            session
+                .accept_prepared_dependencies(&other_attempt, &attestation)
+                .is_err()
+        );
+        assert!(session.starting_execution().is_err());
+        session
+            .accept_prepared_dependencies(&request, &attestation)
+            .unwrap();
+        let accepted = load_recipe(&writer).unwrap();
+        assert_eq!(
+            accepted.prepared_dependencies.unwrap().attestation_digest,
+            Some(attestation.digest().unwrap())
+        );
+        assert!(!accepted.execution_started);
+        session.starting_execution().unwrap();
+        assert!(load_recipe(&writer).unwrap().execution_started);
+        assert!(
+            session
+                .accept_prepared_dependencies(&request, &attestation)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn delayed_heartbeat_publication_cannot_roll_back_execution_admission() {
         let (_directory, writer, _worker) = preparation_fixture();
         let mut recipe = load_recipe(&writer).unwrap();
@@ -6630,7 +18836,7 @@ mod tests {
             heartbeat_writer.persist_snapshot(|path, bytes| {
                 captured_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
-                atomic_write(path, bytes)
+                atomic_write_private(path, bytes)
             })
         });
         captured_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -6726,6 +18932,152 @@ mod tests {
         assert_eq!(status.code(), Some(255));
     }
 
+    /// A real local wrapper dies; the isolated SSH-process fixture supplies
+    /// worker observations. This exercises detached recovery's production
+    /// entry point, not a live SSH worker or a compiler execution.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn dead_execute_wrapper_waits_for_worker_settlement_without_retirement() {
+        use rch_common::job_recovery::WorkerSettlementPending;
+        use rch_common::process_identity::{
+            OwnerPresence, ProcessObservation, observe_process, owner_presence,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        const CHILD: &str = "RCH_TEST_PENDING_RECOVERY_ROOT";
+        const TEST: &str = concat!(
+            module_path!(),
+            "::dead_execute_wrapper_waits_for_worker_settlement_without_retirement"
+        );
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap().keep();
+            let ssh = root.join("ssh");
+            std::fs::write(
+                &ssh,
+                r#"#!/bin/sh
+set -eu
+root=$RCH_TEST_PENDING_RECOVERY_ROOT
+mode=$(cat "$root/mode")
+case "$*" in
+  *'if [ -f '*)
+    printf 'completion\n' >> "$root/calls"
+    case "$mode" in
+      receipt-failed) exit 7 ;;
+      foreign-receipt) printf 'another-execution 0\n' ;;
+    esac
+    ;;
+  *'sh -s'*)
+    payload=$(cat)
+    case "$payload" in
+      *'rch-exec-probe'*) ;;
+      *) printf 'unexpected\n' >> "$root/calls"; exit 8 ;;
+    esac
+    printf 'probe\n' >> "$root/calls"
+    case "$mode" in
+      active) printf 'RCH_EXEC_ACTIVE\n' ;;
+      completion-race) printf 'RCH_EXEC_COMPLETED\n' ;;
+      malformed) printf 'RCH_EXEC_ACTIVE\nRCH_EXEC_LOST\n' ;;
+      failed) printf 'RCH_EXEC_ACTIVE\n'; exit 9 ;;
+      *) exit 10 ;;
+    esac
+    ;;
+  *) printf 'unexpected\n' >> "$root/calls"; exit 11 ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = std::env::join_paths(std::iter::once(root.clone()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ))
+            .unwrap();
+            let output = tokio::time::timeout(
+                Duration::from_secs(30),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST.split_once("::").unwrap().1, "--nocapture"])
+                    .env(CHILD, &root)
+                    .env("PATH", path)
+                    .env_remove("RCH_MOCK_SSH")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("bounded pending-worker recovery fixture")
+            .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let (_directory, writer, _worker) = preparation_fixture();
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.prepared = true;
+        recipe.execution_started = true;
+        writer
+            .set_recovery(serde_json::to_value(&recipe).unwrap())
+            .unwrap();
+        let mut wrapper = std::process::Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = wrapper.id();
+        let observation = observe_process(pid);
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        let ProcessObservation::Present(birth) = observation else {
+            panic!("fixture wrapper has no precise process identity: {observation:?}");
+        };
+        {
+            let mut lease = writer.lease.lock().unwrap();
+            lease.wrapper_pid = pid;
+            lease.process_birth = Some(birth.clone());
+            lease.phase = "execute".into();
+        }
+        writer.persist().unwrap();
+        assert_eq!(owner_presence(pid, Some(&birth)), OwnerPresence::Absent);
+        let before = writer.snapshot();
+        let journal = std::fs::read(&writer.path).unwrap();
+        for (mode, pending, calls) in [
+            ("active", true, "completion\nprobe\n"),
+            ("completion-race", true, "completion\nprobe\n"),
+            ("malformed", false, "completion\nprobe\n"),
+            ("failed", false, "completion\nprobe\n"),
+            ("receipt-failed", false, "completion\n"),
+            ("foreign-receipt", false, "completion\n"),
+        ] {
+            std::fs::write(root.join("mode"), mode).unwrap();
+            std::fs::write(root.join("calls"), b"").unwrap();
+            let error = Box::pin(recover_job_with_daemon(&writer, async |_: &str| {
+                panic!("unsettled worker must not release daemon ownership")
+            }))
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.is::<WorkerSettlementPending>(),
+                pending,
+                "{mode}: {error:#}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("calls")).unwrap(),
+                calls,
+                "{mode}"
+            );
+            assert_eq!(writer.snapshot(), before, "{mode}");
+            assert_eq!(std::fs::read(&writer.path).unwrap(), journal, "{mode}");
+            assert!(!load_recipe(&writer).unwrap().retired);
+            assert!(!writer.snapshot().terminal_acknowledged);
+            assert!(!cancel_preparation(&writer).await.unwrap());
+            assert!(writer.ensure_released_for_retry().is_err());
+            // A pending observation must release the local recovery gate so
+            // another bounded attempt can inspect later worker settlement.
+            drop(recovery_owner::claim_journal(&writer).await.unwrap());
+        }
+    }
+
     #[test]
     fn returned_outputs_do_not_authorize_terminal_ack_until_sources_release() {
         let (_directory, writer, worker) = preparation_fixture();
@@ -6776,6 +19128,236 @@ mod tests {
                 .set_recovery(serde_json::to_value(changed).unwrap())
                 .unwrap();
             assert!(load_recipe(&writer).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn already_released_source_grant_settles_without_reopening_worker_paths() {
+        let _guard = test_guard!();
+        for (observed_exit, expected_exit, pending_cancellation) in [
+            (None, EXIT_BUILD_ERROR, false),
+            (Some(0), EXIT_ARTIFACT_TRANSFER_FAILED, false),
+            (Some(101), 101, false),
+            (None, EXIT_BUILD_ERROR, true),
+        ] {
+            let mut wrapper = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+            let wrapper_pid = wrapper.id();
+            assert!(wrapper.wait().unwrap().success());
+
+            let (_directory, writer, worker) = preparation_fixture();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&writer).unwrap(),
+                writer: writer.clone(),
+            };
+            session.recipe.prepared = true;
+            session.starting_execution().unwrap();
+            if pending_cancellation {
+                session.recipe.sources_released = true;
+                session.recipe.tree_retired = true;
+                session.recipe.pair_released = true;
+            }
+            session.recipe.source_cancellation_settled = pending_cancellation.then_some(false);
+            {
+                let mut lease = session.writer.lease.lock().unwrap();
+                lease.wrapper_pid = wrapper_pid;
+                lease.process_start_ticks = None;
+                lease.boot_id = None;
+                lease.process_birth = None;
+            }
+            session.persist().unwrap();
+            let wrapper_id = session.writer.snapshot().identity.local_wrapper_id;
+            let worker_id = worker.id.as_str().to_owned();
+            let owned = recovery_owner::claim(&session.writer).await.unwrap();
+            let mut claimed_session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            let mut daemon = async |_request: &str| {
+                Ok(format!(
+                    "HTTP/1.1 200 OK\r\n\r\n{}",
+                    serde_json::json!({
+                        "status": "completed",
+                        "local_wrapper_id": wrapper_id,
+                        "record": {
+                            "id": 41,
+                            "worker_id": worker_id,
+                            "exit_code": expected_exit
+                        }
+                    })
+                ))
+            };
+            let worker_calls = std::cell::Cell::new(0);
+            let result = retire_already_released_source_grant_with(
+                &mut claimed_session,
+                &owned,
+                observed_exit,
+                async |session| {
+                    // The worker boundary is a unit input here. Native worker
+                    // qualifications exercise the actual registry coordinator.
+                    assert_eq!(session.recipe.returned, Some(expected_exit));
+                    session
+                        .reconcile_source_cancellation_with(async |_, _, _| {
+                            worker_calls.set(worker_calls.get() + 1);
+                            anyhow::bail!("interrupted worker settlement reply")
+                        })
+                        .await
+                },
+            )
+            .await;
+            let retired = if pending_cancellation {
+                assert!(result.is_err());
+                let checkpoint = load_recipe(&owned).unwrap();
+                assert_eq!(checkpoint.returned, Some(expected_exit));
+                assert_eq!(checkpoint.source_cancellation_settled, Some(false));
+                assert!(!checkpoint.retired);
+                assert!(!owned.snapshot().terminal_acknowledged);
+                claimed_session.recipe = checkpoint;
+                retire_already_released_source_grant_with(
+                    &mut claimed_session,
+                    &owned,
+                    None,
+                    async |session| {
+                        session
+                            .reconcile_source_cancellation_with(async |_, _, _| {
+                                worker_calls.set(worker_calls.get() + 1);
+                                Ok(())
+                            })
+                            .await
+                    },
+                )
+                .await
+                .unwrap()
+            } else {
+                result.unwrap()
+            };
+            assert_eq!(worker_calls.get(), if pending_cancellation { 2 } else { 0 });
+            assert_eq!(retired, expected_exit);
+            assert!(!owned.snapshot().terminal_acknowledged);
+            finish_recovered_delivery_with(&owned, retired, &mut daemon, async |session| {
+                // An exact released grant has no cancellation intent.
+                // Known cancellation was settled above. The common
+                // completion boundary still checks before daemon ACK.
+                session
+                    .discover_terminal_source_cancellation_with(async |_, _, _, _| Ok(None))
+                    .await?;
+                session
+                    .reconcile_source_cancellation_with(async |_, _, _| {
+                        panic!("retired release must not acquire a new cleanup obligation")
+                    })
+                    .await
+            })
+            .await
+            .unwrap();
+            let settled_lease = owned.snapshot();
+            assert!(settled_lease.terminal_acknowledged);
+            assert_eq!(settled_lease.exit_code, Some(expected_exit));
+            let settled_recipe = load_recipe(&owned).unwrap();
+            assert!(settled_recipe.tree_retired);
+            assert!(settled_recipe.pair_released);
+            assert!(settled_recipe.sources_released);
+            assert!(settled_recipe.retired);
+            assert_eq!(settled_recipe.returned, Some(expected_exit));
+            assert_eq!(
+                settled_recipe.source_cancellation_settled,
+                pending_cancellation.then_some(true)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permanent_local_publication_refusals_are_classified_terminal_in_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = test_guard!();
+
+        // 1. Dangling symlink in output root path (Class 2: e.g. /data -> absent)
+        {
+            let (directory, _stage_owner, mut session) = publication_fixture();
+            let dangling = directory.path().join("dangling-data");
+            std::os::unix::fs::symlink(directory.path().join("missing-mount"), &dangling).unwrap();
+            session.recipe.phases[0].local = dangling.join("projects/frankenterm/target");
+            let stage = session.stage(0);
+            std::fs::create_dir_all(stage.join("build")).unwrap();
+            std::fs::write(stage.join("build/app"), b"compiled artifact").unwrap();
+            session.persist().unwrap();
+
+            let err = session.publish("project").await.unwrap_err();
+            assert!(
+                publication_failure_is_terminal_in_recovery(&err),
+                "dangling output root symlink must be terminal in recovery: {err:#}"
+            );
+        }
+
+        // 2. Pre-96ca9bf3 0644 .rch-return-<id> partial temporary (Class 3)
+        {
+            let (_directory, _stage_owner, mut session) = publication_fixture();
+            let local = session.recipe.project_root.clone();
+            let stage = session.stage(0);
+            std::fs::create_dir_all(local.join("build")).unwrap();
+            std::fs::create_dir_all(stage.join("build")).unwrap();
+            std::fs::write(stage.join("build/app"), b"complete staged binary payload").unwrap();
+            let legacy_temp = local
+                .join("build")
+                .join(format!(".rch-return-{}", session.recipe.identity));
+            std::fs::write(&legacy_temp, b"complete").unwrap();
+            std::fs::set_permissions(&legacy_temp, std::fs::Permissions::from_mode(0o644)).unwrap();
+            session.persist().unwrap();
+
+            let err = session.publish("project").await.unwrap_err();
+            assert!(
+                publication_failure_is_terminal_in_recovery(&err),
+                "0644 partial .rch-return temporary must be terminal in recovery: {err:#}"
+            );
+            assert!(
+                session
+                    .returned(EXIT_ARTIFACT_TRANSFER_FAILED)
+                    .map(|()| {
+                        session.recipe.exit_code = Some(0);
+                        session.retain_failed_delivery_evidence()
+                    })
+                    .unwrap(),
+                "terminal failed delivery in recovery must retain staged outputs"
+            );
+        }
+
+        // 3. Symlinked output ancestor inside output root
+        {
+            let (directory, _stage_owner, mut session) = publication_fixture();
+            let local = session.recipe.project_root.clone();
+            let elsewhere = directory.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, local.join("build")).unwrap();
+            let stage = session.stage(0);
+            std::fs::create_dir_all(stage.join("build")).unwrap();
+            std::fs::write(stage.join("build/app"), b"output").unwrap();
+            session.persist().unwrap();
+
+            let err = session.publish("project").await.unwrap_err();
+            assert!(
+                publication_failure_is_terminal_in_recovery(&err),
+                "symlinked output ancestor must be terminal in recovery: {err:#}"
+            );
+        }
+
+        // 4. Retryable errors (cancellation, lock contention, storage full) must NOT be terminal
+        for retryable in [
+            anyhow::Error::new(publication_runtime::PublicationCancelled),
+            anyhow::anyhow!(
+                "output publication into /tmp/target is held by another wrapper: Resource temporarily unavailable"
+            ),
+            anyhow::anyhow!(
+                "output root changed while waiting for publication ownership: /tmp/target; journal retained"
+            ),
+            anyhow::anyhow!(
+                "insufficient controller publication storage: need 4096 additional bytes, available 0; staged output and retained copy remain retryable"
+            ),
+        ] {
+            assert!(
+                !publication_failure_is_terminal_in_recovery(&retryable),
+                "retryable error was misclassified as terminal: {retryable:#}"
+            );
         }
     }
 }

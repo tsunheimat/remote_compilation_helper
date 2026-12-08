@@ -419,6 +419,78 @@ fn actual_daemon_wait_replays_complete_binary_streams_and_original_exit_without_
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn actual_job_status_does_not_require_its_unused_stderr_to_be_writable() {
+    let mut fixture = Fixture::new(Some(0), false);
+    let mut daemon = fixture.daemon();
+    let stdout = fixture.root.join("status.stdout");
+    let stderr = fixture.root.join("status.stderr");
+    fs::write(&stderr, b"").unwrap();
+    let child = fixture
+        .command()
+        .args(["--job-status", ID])
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout).unwrap())
+        .stderr(File::open(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let mut client = Process {
+        child,
+        stdout,
+        stderr,
+    };
+    assert!(client.wait().success());
+    let reply: Value = serde_json::from_slice(&read_log(&client.stdout)).unwrap();
+    assert_eq!(reply["kind"], "prepared-operation");
+    assert_eq!(reply["operation"]["id"], ID);
+    assert_eq!(reply["operation"]["state"], "completed");
+    assert!(read_log(&client.stderr).is_empty());
+    fixture.assert_unchanged();
+    daemon.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn actual_job_follow_does_not_require_its_unused_stderr_to_be_writable() {
+    let mut fixture = Fixture::new(Some(0), false);
+    let mut daemon = fixture.daemon();
+    let stdout = fixture.root.join("follow.stdout");
+    let stderr = fixture.root.join("follow.stderr");
+    fs::write(&stderr, b"").unwrap();
+    let child = fixture
+        .command()
+        .args(["--job-follow", ID, "10"])
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout).unwrap())
+        .stderr(File::open(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let mut client = Process {
+        child,
+        stdout,
+        stderr,
+    };
+    assert!(client.wait().success());
+    let output = read_log(&client.stdout);
+    let events: Vec<Value> = output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let completion = events.last().expect("missing verified completion event");
+    assert_eq!(completion["kind"], "prepared-follow-completion");
+    assert_eq!(completion["operation_id"], ID);
+    assert_eq!(completion["state"], "completed");
+    assert_eq!(completion["exit_code"], 0);
+    assert_eq!(completion["completion_verified"], true);
+    assert_eq!(completion["publication_authorized"], false);
+    assert_eq!(completion["reexecute"], false);
+    assert!(read_log(&client.stderr).is_empty());
+    fixture.assert_unchanged();
+    daemon.shutdown();
+}
+
 #[test]
 fn actual_daemon_wait_refuses_damaged_results_without_printing_even_the_valid_first_stream() {
     for corrupt in ["artifacts/app", "diagnostics/stderr"] {
@@ -435,6 +507,32 @@ fn actual_daemon_wait_refuses_damaged_results_without_printing_even_the_valid_fi
         fixture.assert_unchanged();
         daemon.shutdown();
     }
+}
+
+#[test]
+fn actual_daemon_live_stderr_refuses_rustc_jobs_without_exposing_or_reexecuting_their_result() {
+    let mut fixture = Fixture::new(Some(0), false);
+    let mut daemon = fixture.daemon();
+    let mut command = fixture.command();
+    command.args(["--job-wait", "--live-stderr", ID, "10"]);
+    let mut client = Process::start(&fixture.root, "live-refused", &mut command);
+    assert_eq!(client.wait().code(), Some(1));
+    assert!(read_log(&client.stdout).is_empty());
+    let failure: Value = serde_json::from_slice(&read_log(&client.stderr)).unwrap();
+    assert_eq!(failure["kind"], "prepared-client-error");
+    assert!(failure["detail"].as_str().unwrap().contains("whole-Cargo"));
+    assert_eq!(failure["diagnostics_may_have_been_exposed"], false);
+    assert_eq!(failure["reexecute"], false);
+    fixture.assert_unchanged();
+    assert!(!String::from_utf8_lossy(&read_log(&daemon.stderr)).contains("worker-exec-listening"));
+    // The new explicit presentation option does not change ordinary verified
+    // wait: that distinct mode still returns both exact streams for this job.
+    let mut ordinary = fixture.wait();
+    assert_eq!(ordinary.wait().code(), Some(0));
+    assert_eq!(read_log(&ordinary.stdout), fixture.stdout);
+    assert_eq!(read_log(&ordinary.stderr), fixture.stderr);
+    fixture.assert_unchanged();
+    daemon.shutdown();
 }
 
 #[test]

@@ -38,6 +38,7 @@
 //! into `hook::tests`. `CARGO_TARGET_CACHE_EXCLUDES` is used only within this
 //! module and stays private.
 
+pub(super) mod build_system;
 pub(super) mod cargo_bins;
 pub(super) mod clean_overlay;
 pub(super) mod direct_compiler;
@@ -55,6 +56,16 @@ pub(super) fn artifact_delivery_kind(
 ) -> Option<CompilationKind> {
     if command.is_some_and(|command| cargo_build_only_test(kind, command)) {
         Some(CompilationKind::CargoBuild)
+    } else if kind == Some(CompilationKind::GoTest)
+        && command.is_some_and(|command| {
+            rch_common::patterns::go_test_invocation(command).is_some()
+                || rch_common::patterns::go_coverage_invocation(command).is_some()
+        })
+    {
+        // Compile-only tests and coverage runs promise one caller-owned file.
+        // Persist the same required-file policy as other direct Go builds;
+        // the execution kind still controls admission and test time budgets.
+        Some(CompilationKind::GoBuild)
     } else {
         kind
     }
@@ -62,10 +73,11 @@ pub(super) fn artifact_delivery_kind(
 
 /// Get artifact patterns based on compilation kind.
 ///
-/// Test and diagnostic commands use minimal patterns since their output is
-/// streamed and the full target/ directory is not needed. This significantly
-/// reduces artifact transfer time for commands that do not produce runnable
-/// build artifacts.
+/// Tests use a report allowlist; check/clippy only stream diagnostics and have
+/// no automatic artifact retrieval. Returning test reports after a diagnostic
+/// command both pays unnecessary remote round trips and can publish stale
+/// reports from a previous test run. Explicit result directories are a separate
+/// output contract and remain retrievable for every command kind.
 ///
 /// `command` (the exact command string being offloaded) selects cargo
 /// profile-aware output globs: a custom `--profile <name>` writes to
@@ -108,15 +120,27 @@ pub(super) fn get_artifact_patterns(
         Some(CompilationKind::BunTest) | Some(CompilationKind::BunTypecheck) => {
             default_bun_artifact_patterns()
         }
-        // Test, bench, and diagnostic commands do not need full target/.
+        // Test and benchmark commands may produce reports, but not full target/.
         Some(CompilationKind::CargoTest)
         | Some(CompilationKind::CargoNextest)
-        | Some(CompilationKind::CargoBench)
-        | Some(CompilationKind::CargoCheck)
-        | Some(CompilationKind::CargoClippy) => default_rust_test_artifact_patterns(),
-        Some(CompilationKind::Rustc)
-        | Some(CompilationKind::CargoBuild)
-        | Some(CompilationKind::CargoDoc) => default_rust_artifact_patterns(),
+        | Some(CompilationKind::CargoBench) => default_rust_test_artifact_patterns(),
+        // Neither command executes tests. Diagnostics already travel on the
+        // build channel, so even an empty report scan is unnecessary (#132).
+        Some(CompilationKind::CargoCheck) | Some(CompilationKind::CargoClippy) => Vec::new(),
+        Some(CompilationKind::Rustc) | Some(CompilationKind::CargoBuild) => {
+            default_rust_artifact_patterns()
+        }
+        // Rustdoc writes to doc/, independently of the compilation profile.
+        // An explicit or configured target adds one target-name component.
+        // Compiled dependencies are not the result of a documentation command.
+        Some(CompilationKind::CargoDoc) => vec![
+            "target/doc/**".to_owned(),
+            "target/*/doc/**".to_owned(),
+            // Preserve the existing metadata-only completeness check. Dropping
+            // these would turn a proven missing-doc match into no evidence.
+            "target/.rustc_info.json".to_owned(),
+            "target/CACHEDIR.TAG".to_owned(),
+        ],
         // Zig cross-builds write to target/<triple>/<profile>/, so they need the
         // triple-aware globs — the plain rust patterns would miss the binary.
         Some(CompilationKind::CargoZigbuild) => default_zigbuild_artifact_patterns(),
@@ -139,9 +163,10 @@ pub(super) fn get_artifact_patterns(
         // Node tests return stdout/stderr and exit status only. The classifier
         // rejects file reporters, profiles, snapshots and other emitting flags.
         Some(CompilationKind::NodeTest) => Vec::new(),
-        // Explicit Go builds were selected by direct_compiler above. Other Go
-        // and TS commands stream their results; unsupported emitting forms
-        // are declined by their classifiers. Falling through to the
+        // Explicit Go outputs were selected by direct_compiler above. An
+        // implicit executable is resolved by Go preflight and bound to the
+        // recovery recipe before execution; no guessed glob may replace it.
+        // Other Go and TS commands stream their results. Falling through to the
         // `_ => default_rust_artifact_patterns()` catch-all would sync back
         // `target/**` — the wrong tree entirely.
         Some(CompilationKind::GoBuild)
@@ -172,21 +197,15 @@ pub(super) fn get_artifact_patterns(
     patterns
 }
 
-/// Whether this kind's artifact patterns are the cargo `target/`-rooted rust
-/// output globs — i.e. the kinds for which a custom `--profile` changes the
-/// output directory. This covers the explicit build/doc/rustc/zigbuild arms
-/// AND the unclassified (`None`) rust catch-all; test/diagnostic kinds use the
-/// narrow streaming allowlist (no full target/ sync, so no profile globs), and
-/// non-rust kinds never write into a cargo target dir.
+/// Whether a custom Cargo profile changes the selected output directory.
+/// Documentation stays under doc/ for every profile. Build/rustc/zigbuild
+/// and the unclassified Rust catch-all retain profile-specific build outputs;
+/// streaming test/diagnostic and non-Rust kinds do not add profile globs.
 fn rust_kind_targets_cargo_output_tree(kind: Option<CompilationKind>) -> bool {
     matches!(
         kind,
-        Some(
-            CompilationKind::CargoBuild
-                | CompilationKind::CargoDoc
-                | CompilationKind::CargoZigbuild
-                | CompilationKind::Rustc
-        ) | None
+        Some(CompilationKind::CargoBuild | CompilationKind::CargoZigbuild | CompilationKind::Rustc)
+            | None
     )
 }
 /// the forwarded `CARGO_TARGET_DIR` (via [`get_custom_target_artifact_patterns`]).
@@ -290,6 +309,273 @@ fn custom_profile_cache_excludes(profile_dir: &str) -> Vec<String> {
     .to_vec()
 }
 
+/// Streaming test/check/report paths and non-Cargo commands have no Cargo
+/// build-output contract to narrow. Build-only test/bench kinds are already
+/// mapped to CargoBuild by artifact_delivery_kind.
+pub(super) fn cargo_retrieval_exclusions_apply(kind: Option<CompilationKind>) -> bool {
+    matches!(
+        kind,
+        Some(
+            CompilationKind::CargoBuild
+                | CompilationKind::CargoDoc
+                | CompilationKind::CargoZigbuild
+        )
+    )
+}
+
+/// Add only literal, target-root-anchored directory exclusions. Required files
+/// come from the completed Cargo receipt evaluated under the ORIGINAL policy;
+/// testing a nonempty filtered transfer would not prove completeness.
+pub(super) fn cargo_retrieval_patterns(
+    baseline: &[String],
+    transfer: &TransferConfig,
+    required_files: Option<&std::collections::BTreeSet<PathBuf>>,
+) -> anyhow::Result<Vec<String>> {
+    transfer
+        .validate_cargo_retrieval_exclude_dirs()
+        .map_err(anyhow::Error::msg)?;
+    let mut patterns = baseline.to_vec();
+    for directory in &transfer.cargo_retrieval_exclude_dirs {
+        for pattern in baseline.iter().filter(|pattern| !pattern.starts_with("- ")) {
+            let priority = pattern.strip_prefix("+ ");
+            let output = priority.unwrap_or(pattern);
+            // Whole-profile globs also match private caches. Their required
+            // outputs are established by the complete Cargo receipt. Narrow
+            // outputs and every priority rule already promise deliverables.
+            if priority.is_none() && cargo_profile_tree_pattern(output) {
+                continue;
+            }
+            anyhow::ensure!(
+                !priority_may_overlap_directory(output, directory)?,
+                "Cargo retrieval exclusion {directory:?} overlaps required or priority output {pattern:?}"
+            );
+        }
+        if let Some(required) = required_files {
+            let excluded = Path::new(directory);
+            for output in required {
+                anyhow::ensure!(
+                    !output.starts_with(excluded) && !excluded.starts_with(output),
+                    "Cargo retrieval exclusion {directory:?} overlaps required output {}",
+                    output.display()
+                );
+            }
+        }
+        let pattern = format!("- /{directory}/");
+        if !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+    }
+    Ok(patterns)
+}
+
+fn cargo_profile_tree_pattern(pattern: &str) -> bool {
+    let components: Vec<_> = pattern.split('/').collect();
+    matches!(components.as_slice(), [profile, "**"] if *profile != "doc")
+        || matches!(components.as_slice(), ["*", profile, "**"] if *profile != "doc")
+}
+
+/// Decide disjointness component by component. An exhausted prefix or `**`
+/// can overlap the directory's descendants, so uncertainty refuses the rule.
+/// Convert rsync's literal escapes before using the glob component matcher.
+fn priority_may_overlap_directory(priority: &str, directory: &str) -> anyhow::Result<bool> {
+    let mut expected = priority.trim_start_matches('/').split('/');
+    let mut actual = directory.split('/');
+    loop {
+        match (expected.next(), actual.next()) {
+            (Some(pattern), Some(component)) => {
+                if pattern == "**" {
+                    return Ok(true);
+                }
+                let mut converted = String::new();
+                let mut characters = pattern.chars();
+                while let Some(character) = characters.next() {
+                    if character == '\\' {
+                        let escaped = characters
+                            .next()
+                            .context("incomplete protected artifact pattern escape")?;
+                        converted.push_str(&glob::Pattern::escape(&escaped.to_string()));
+                    } else {
+                        converted.push(character);
+                    }
+                }
+                let pattern = glob::Pattern::new(&converted)
+                    .context("invalid protected artifact output pattern")?;
+                if !pattern.matches_with(
+                    component,
+                    glob::MatchOptions {
+                        case_sensitive: true,
+                        require_literal_separator: true,
+                        require_literal_leading_dot: false,
+                    },
+                ) {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(true),
+        }
+    }
+}
+
+#[cfg(test)]
+mod cargo_retrieval_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn cargo_retrieval_exclusions_preserve_defaults_and_anchor_cross_profile_roots() {
+        for (command, prefix) in [
+            ("cargo build", "debug"),
+            (
+                "cargo build --release --target aarch64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu/release",
+            ),
+            ("cargo build --profile ci-fast", "ci-fast"),
+            (
+                "cargo build --profile ci-fast --target aarch64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu/ci-fast",
+            ),
+        ] {
+            let baseline = get_custom_target_artifact_patterns(
+                Some(CompilationKind::CargoBuild),
+                Some(command),
+            );
+            let transfer = TransferConfig {
+                cargo_retrieval_exclude_dirs: vec![format!("{prefix}/.wrapper-shims")],
+                ..TransferConfig::default()
+            };
+            let required = BTreeSet::from([PathBuf::from(format!("{prefix}/app"))]);
+            let patterns = cargo_retrieval_patterns(&baseline, &transfer, Some(&required)).unwrap();
+            assert!(patterns.starts_with(&baseline));
+            assert!(patterns.contains(&"- debug/incremental/".to_owned()));
+            let selected = crate::transfer::ArtifactFilters::from_patterns(&patterns).unwrap();
+            assert!(selected.selects(&format!("{prefix}/app")));
+            assert!(selected.selects(&format!("{prefix}/deps/libapp.rlib")));
+            assert!(!selected.selects(&format!("{prefix}/.wrapper-shims/helper.bin")));
+            assert!(!selected.selects(&format!("{prefix}/incremental/private.bin")));
+            assert!(selected.selects(&format!("{prefix}/.wrapper-shims-other/helper.bin")));
+        }
+    }
+
+    #[test]
+    fn cargo_retrieval_exclusions_refuse_required_and_priority_output_overlap() {
+        let baseline = get_custom_target_artifact_patterns(
+            Some(CompilationKind::CargoBuild),
+            Some("cargo build"),
+        );
+        let required = BTreeSet::from([
+            PathBuf::from("debug/app"),
+            PathBuf::from("debug/deps/libapp.rlib"),
+        ]);
+        for directory in ["debug", "debug/app", "debug/app/nested", "debug/deps"] {
+            let transfer = TransferConfig {
+                cargo_retrieval_exclude_dirs: vec![directory.into()],
+                ..TransferConfig::default()
+            };
+            assert!(
+                cargo_retrieval_patterns(&baseline, &transfer, Some(&required)).is_err(),
+                "{directory}"
+            );
+        }
+        let baseline = get_custom_target_artifact_patterns(
+            Some(CompilationKind::CargoTest),
+            Some("cargo test --no-run"),
+        );
+        for directory in [
+            "debug/build",
+            "debug/build/pkg/hash/out",
+            "aarch64-unknown-linux-gnu/debug/build/pkg",
+        ] {
+            let transfer = TransferConfig {
+                cargo_retrieval_exclude_dirs: vec![directory.into()],
+                ..TransferConfig::default()
+            };
+            assert!(
+                cargo_retrieval_patterns(&baseline, &transfer, None).is_err(),
+                "{directory}"
+            );
+        }
+        let transfer = TransferConfig {
+            cargo_retrieval_exclude_dirs: vec!["debug/.wrapper-shims".into()],
+            ..TransferConfig::default()
+        };
+        assert!(cargo_retrieval_patterns(&baseline, &transfer, None).is_ok());
+    }
+
+    #[test]
+    fn cargo_retrieval_exclusions_reject_ambiguous_literal_directories() {
+        for directory in [
+            "",
+            ".",
+            "..",
+            "/debug/private",
+            "debug/private/",
+            "debug//private",
+            "debug/../private",
+            "debug/./private",
+            "debug/*",
+            "debug/a?",
+            "debug/[ab]",
+            "debug\\private",
+            "C:/private",
+            " debug/private",
+            "debug/private\n",
+        ] {
+            let transfer = TransferConfig {
+                cargo_retrieval_exclude_dirs: vec![directory.into()],
+                ..TransferConfig::default()
+            };
+            assert!(
+                transfer.validate_cargo_retrieval_exclude_dirs().is_err(),
+                "{directory:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_retrieval_exclusions_protect_narrow_outputs_and_literal_priorities() {
+        let baseline = vec![
+            "debug/**".into(),
+            "debug/app.pdb".into(),
+            "debug/app.dSYM/**".into(),
+            "+ debug/app\\[one\\]".into(),
+        ];
+        for directory in ["debug/app.pdb", "debug/app.dSYM", "debug/app.dSYM/Contents"] {
+            let transfer = TransferConfig {
+                cargo_retrieval_exclude_dirs: vec![directory.into()],
+                ..TransferConfig::default()
+            };
+            assert!(cargo_retrieval_patterns(&baseline, &transfer, None).is_err());
+        }
+        let transfer = TransferConfig {
+            cargo_retrieval_exclude_dirs: vec!["debug/.wrapper-shims".into()],
+            ..TransferConfig::default()
+        };
+        let patterns = cargo_retrieval_patterns(&baseline, &transfer, None).unwrap();
+        assert!(patterns.starts_with(&baseline));
+        assert_eq!(patterns.len(), baseline.len() + 1);
+        assert!(
+            !priority_may_overlap_directory("debug/app\\[one\\]", "debug/.wrapper-shims").unwrap()
+        );
+        assert!(priority_may_overlap_directory("debug/app\\[one\\]", "debug").unwrap());
+        assert!(!priority_may_overlap_directory("debug/app", "debug/app-extra").unwrap());
+    }
+
+    #[test]
+    fn cargo_retrieval_exclusions_validate_the_whole_policy_without_mutating_baseline() {
+        let baseline = vec!["debug/**".into(), "- debug/incremental/".into()];
+        let before = baseline.clone();
+        let transfer = TransferConfig {
+            cargo_retrieval_exclude_dirs: vec![
+                "debug/.wrapper-shims".into(),
+                "debug/../app".into(),
+            ],
+            ..TransferConfig::default()
+        };
+        assert!(cargo_retrieval_patterns(&baseline, &transfer, None).is_err());
+        assert_eq!(baseline, before);
+    }
+}
+
 pub(super) fn get_custom_target_artifact_patterns(
     kind: Option<CompilationKind>,
     command: Option<&str>,
@@ -300,24 +586,24 @@ pub(super) fn get_custom_target_artifact_patterns(
         return Vec::new();
     }
     match kind {
-        Some(CompilationKind::CargoTest)
-        | Some(CompilationKind::CargoCheck)
+        Some(CompilationKind::CargoCheck)
         | Some(CompilationKind::CargoClippy)
         // Nix builds and jobs never write into a cargo target dir and return
         // no artifacts.
         | Some(CompilationKind::NixBuild)
         | Some(CompilationKind::Job) => Vec::new(),
-        Some(CompilationKind::CargoNextest) | Some(CompilationKind::CargoBench) => {
-            // Test/bench artifacts are already a narrow allowlist; just rebase them
-            // onto the target-dir root (the sync root IS the remote target dir).
+        Some(CompilationKind::CargoDoc)
+        | Some(CompilationKind::CargoTest)
+        | Some(CompilationKind::CargoNextest)
+        | Some(CompilationKind::CargoBench) => {
+            // Rebase documentation and reports onto the actual target root.
+            // Documentation must not inherit compilation-cache exclusions:
+            // a crate or module named build or incremental is a valid doc path.
+            // Project-root junit/tarpaulin/cobertura files still belong only
+            // to the project phase, not this target-directory phase.
             get_artifact_patterns(kind, command)
                 .into_iter()
-                .map(|pattern| {
-                    pattern
-                        .strip_prefix("target/")
-                        .unwrap_or(pattern.as_str())
-                        .to_string()
-                })
+                .filter_map(|pattern| pattern.strip_prefix("target/").map(str::to_owned))
                 .collect()
         }
         // Zig cross-build in a custom CARGO_TARGET_DIR: outputs live at
@@ -356,7 +642,7 @@ pub(super) fn get_custom_target_artifact_patterns(
             }));
             patterns
         }
-        // CargoBuild / CargoDoc / Rustc (the `_` arm) previously synced the WHOLE
+        // CargoBuild / Rustc (the `_` arm) previously synced the WHOLE
         // per-job remote target dir via `**`, dragging deps/, incremental/,
         // .fingerprint/, and build/ back on every build. Capture only the build
         // OUTPUTS — final binaries/libs under `<profile>/` and the crate's own
@@ -526,6 +812,33 @@ fn retrieved_path_is_build_output(path: &str, custom_target_sync: bool) -> bool 
     !rel.ends_with(".d")
 }
 
+/// Documentation has its own output namespace. Dependency binaries cannot
+/// establish that docs were returned, and crate/module names such as build
+/// and incremental are valid here even though they name caches in a profile.
+/// Rustdoc's root lock file alone is not a documentation result.
+fn retrieved_path_is_documentation(path: &str, custom_target_sync: bool) -> bool {
+    let relative = if custom_target_sync {
+        path
+    } else {
+        let Some(relative) = path.strip_prefix("target/") else {
+            return false;
+        };
+        relative
+    };
+    let ordinary_component = |part: &str| !matches!(part, "" | "." | "..");
+    let Some(document) = relative.strip_prefix("doc/").or_else(|| {
+        let (target, rest) = relative.split_once('/')?;
+        if ordinary_component(target) {
+            rest.strip_prefix("doc/")
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+    document != ".lock" && document.split('/').all(ordinary_component)
+}
+
 /// Whether a kind has an ENUMERABLE build-output contract: a successful
 /// remote build of this kind provably materializes files at known locations
 /// under the cargo target tree, so a sync-back that matched zero outputs is
@@ -594,8 +907,8 @@ pub(super) fn sync_back_verified_zero_package_archives(
 ///   files than rsync matched (e.g. a worker rsync that does not itemize
 ///   up-to-date files), outputs may exist unlisted and the gate must not
 ///   fire;
-/// - and no manifest path may classify as a build output (see
-///   [`retrieved_path_is_build_output`]).
+/// - and no manifest path may classify as the requested kind's output (see
+///   [`retrieved_path_is_build_output`] and [`retrieved_path_is_documentation`]).
 pub(super) fn sync_back_verified_zero_build_outputs(
     manifest: &[String],
     matched_regular_files: Option<u32>,
@@ -615,9 +928,198 @@ pub(super) fn sync_back_verified_zero_build_outputs(
     if manifest.len() < matched as usize {
         return false;
     }
-    !manifest
-        .iter()
-        .any(|path| retrieved_path_is_build_output(path, custom_target_sync))
+    !manifest.iter().any(|path| {
+        if kind == Some(CompilationKind::CargoDoc) {
+            retrieved_path_is_documentation(path, custom_target_sync)
+        } else {
+            retrieved_path_is_build_output(path, custom_target_sync)
+        }
+    })
+}
+
+#[cfg(test)]
+mod cargo_doc_tests {
+    use super::*;
+
+    #[test]
+    fn cargo_documentation_selects_host_and_target_docs_without_build_products() {
+        let kind = Some(CompilationKind::CargoDoc);
+        for command in [
+            "cargo doc",
+            "cargo doc --no-deps --target aarch64-unknown-linux-gnu",
+            "env -- cargo doc --release",
+            "cargo doc --profile doc-artifacts --target x86_64-unknown-linux-gnu",
+        ] {
+            assert!(
+                get_project_artifact_patterns(kind, Some(command), true).is_empty(),
+                "forwarded docs belong only to the target-directory phase"
+            );
+            for custom in [false, true] {
+                let patterns = if custom {
+                    get_custom_target_artifact_patterns(kind, Some(command))
+                } else {
+                    get_project_artifact_patterns(kind, Some(command), false)
+                };
+                let filters = crate::transfer::ArtifactFilters::from_patterns(&patterns).unwrap();
+                let prefix = if custom { "" } else { "target/" };
+                for output in [
+                    "doc/fixture/index.html",
+                    "doc/static.files/style.css",
+                    "doc/src/fixture/lib.rs.html",
+                    "doc/build/index.html",
+                    "doc/incremental/index.html",
+                    "aarch64-unknown-linux-gnu/doc/fixture/index.html",
+                    "aarch64-unknown-linux-gnu/doc/build/index.html",
+                    "x86_64-unknown-linux-gnu/doc/incremental/index.html",
+                ] {
+                    assert!(
+                        filters.selects(&format!("{prefix}{output}")),
+                        "{command}: documentation output {output} missing from {patterns:?}"
+                    );
+                }
+                for unrelated in [
+                    "debug/app",
+                    "release/deps/libfixture.rlib",
+                    "doc-artifacts/deps/libfixture.rmeta",
+                    "aarch64-unknown-linux-gnu/debug/app",
+                    "aarch64-unknown-linux-gnu/doc-artifacts/build/cache",
+                    "docs/fixture/index.html",
+                ] {
+                    assert!(
+                        !filters.selects(&format!("{prefix}{unrelated}")),
+                        "{command}: unrelated build output {unrelated} selected by {patterns:?}"
+                    );
+                }
+                for metadata in [".rustc_info.json", "CACHEDIR.TAG"] {
+                    assert!(
+                        filters.selects(&format!("{prefix}{metadata}")),
+                        "retain metadata evidence for the existing zero-documentation guard"
+                    );
+                }
+                assert!(!filters.selects("src/lib.rs"));
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_documentation_exclusions_protect_host_and_target_doc_roots() {
+        let baseline = get_custom_target_artifact_patterns(
+            Some(CompilationKind::CargoDoc),
+            Some("cargo doc --target aarch64-unknown-linux-gnu"),
+        );
+        for directory in [
+            "doc",
+            "doc/fixture",
+            "doc/build",
+            "aarch64-unknown-linux-gnu/doc",
+            "aarch64-unknown-linux-gnu/doc/fixture",
+            "x86_64-unknown-linux-gnu/doc/incremental",
+        ] {
+            let transfer = TransferConfig {
+                cargo_retrieval_exclude_dirs: vec![directory.into()],
+                ..TransferConfig::default()
+            };
+            assert!(
+                cargo_retrieval_patterns(&baseline, &transfer, None).is_err(),
+                "{directory}: documentation cannot be suppressed as a profile cache"
+            );
+        }
+        let transfer = TransferConfig {
+            cargo_retrieval_exclude_dirs: vec!["aarch64-unknown-linux-gnu/debug/private".into()],
+            ..TransferConfig::default()
+        };
+        assert!(cargo_retrieval_patterns(&baseline, &transfer, None).is_ok());
+    }
+
+    #[test]
+    fn cargo_documentation_completion_requires_doc_paths_in_a_complete_manifest() {
+        let kind = Some(CompilationKind::CargoDoc);
+        for custom in [false, true] {
+            let prefix = if custom { "" } else { "target/" };
+            let stale_build_outputs: Vec<_> = [
+                ".rustc_info.json",
+                "CACHEDIR.TAG",
+                "debug/stale-app",
+                "aarch64-unknown-linux-gnu/release/deps/libfixture.rlib",
+                "doc/.lock",
+                "aarch64-unknown-linux-gnu/doc/.lock",
+                "debug/build/doc/index.html",
+            ]
+            .into_iter()
+            .map(|path| format!("{prefix}{path}"))
+            .collect();
+            let matched = u32::try_from(stale_build_outputs.len()).unwrap();
+            assert!(sync_back_verified_zero_build_outputs(
+                &stale_build_outputs,
+                Some(matched),
+                kind,
+                custom,
+            ));
+            for document in [
+                "doc/fixture/index.html",
+                "doc/build/index.html",
+                "doc/incremental/index.html",
+                "aarch64-unknown-linux-gnu/doc/fixture/index.html",
+                "aarch64-unknown-linux-gnu/doc/build/index.html",
+                "aarch64-unknown-linux-gnu/doc/incremental/index.html",
+            ] {
+                assert!(!sync_back_verified_zero_build_outputs(
+                    &[format!("{prefix}{document}")],
+                    Some(1),
+                    kind,
+                    custom,
+                ));
+            }
+            // This guard still makes no claim from an incomplete itemization
+            // or a legitimate no-output invocation.
+            assert!(!sync_back_verified_zero_build_outputs(
+                &stale_build_outputs,
+                None,
+                kind,
+                custom,
+            ));
+            assert!(!sync_back_verified_zero_build_outputs(
+                &stale_build_outputs,
+                Some(matched + 1),
+                kind,
+                custom,
+            ));
+            assert!(!sync_back_verified_zero_build_outputs(
+                &[],
+                Some(0),
+                kind,
+                custom,
+            ));
+        }
+    }
+
+    #[test]
+    fn cargo_documentation_manifest_rejects_non_target_and_ambiguous_paths() {
+        for path in [
+            "doc/index.html",
+            "other/doc/index.html",
+            "target/doc",
+            "target/doc/",
+            "target/doc//index.html",
+            "target/doc/../index.html",
+            "target/../doc/index.html",
+            "target/aarch64/doc/./index.html",
+        ] {
+            assert!(!retrieved_path_is_documentation(path, false), "{path}");
+        }
+        for path in [
+            "",
+            "doc",
+            "doc/",
+            "doc//index.html",
+            "doc/../index.html",
+            "../doc/index.html",
+            "aarch64/doc/./index.html",
+            "debug/build/doc/index.html",
+        ] {
+            assert!(!retrieved_path_is_documentation(path, true), "{path}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -718,11 +1220,7 @@ mod profile_artifact_tests {
 
     #[test]
     fn cargo_profile_artifacts_use_wrapped_profile_for_includes_and_cache_excludes() {
-        for kind in [
-            CompilationKind::CargoBuild,
-            CompilationKind::CargoDoc,
-            CompilationKind::CargoZigbuild,
-        ] {
+        for kind in [CompilationKind::CargoBuild, CompilationKind::CargoZigbuild] {
             for command in [
                 "env -- cargo build --profile release-perf",
                 "/usr/bin/time -f cargo -- cargo build --profile release-perf",

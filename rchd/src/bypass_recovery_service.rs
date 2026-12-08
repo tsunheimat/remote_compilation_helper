@@ -31,34 +31,36 @@
 //! persisted records on daemon startup so a restart can never silently un-bypass
 //! a worker.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::interval;
+use tokio::time::{Instant, interval};
 use tracing::{debug, info, warn};
 
 use rch_common::bypass_record::{
-    BypassBackoff, BypassRecord, BypassRecordStore, BypassState, classify_disable_reason,
+    BypassBackoff, BypassRecord, BypassRecordStore, BypassRetirementOutcome, BypassState,
+    classify_disable_reason,
 };
 use rch_common::bypass_recovery::{
     CanaryDecision, CanaryOutcome, ProbeDecision, RecoveryProbe, decide_canary, decide_probe,
 };
 use rch_common::capability_probe::{
     FACT_PREFIX, NamedToolProbe, ProbeSpec, build_capability_probe_script, parse_capability_probe,
-    remote_worker_binary_path,
 };
 use rch_common::ssh::{SshClient, SshOptions};
+use rch_common::timing::{MAX_CONTROL_TIMEOUT, scale_duration, shell_prefix};
 use rch_common::{BypassFailureClass, WorkerConfig, WorkerId};
 use rch_telemetry::remediation::{self, BypassTransition, SelfHealingAction, SelfHealingOutcome};
 
 use crate::history::{BuildHistory, PendingDiskFault};
 use crate::telemetry::TelemetryStore;
 use crate::workers::{
-    AdminIntent, EligibilityState, WorkerEndpointIdentity, WorkerEndpointSnapshot, WorkerPool,
-    WorkerState,
+    AdminIntent, BackgroundProbe, EligibilityState, WorkerEndpointIdentity, WorkerEndpointSnapshot,
+    WorkerPool, WorkerState,
 };
 
 /// Current epoch milliseconds (the clock the decision core reasons in).
@@ -70,6 +72,248 @@ fn now_unix_ms() -> u64 {
 }
 
 const RECOVERY_ENDPOINT: &str = "recovery_endpoint_v1";
+const PROCESS_OBSERVATION_REQUIRED: &str = "process_observation_required";
+const RUNTIME_EXECUTION_REQUIRED: &str = "runtime_execution_required";
+
+// The scoped control path has bounded admission and process-census retries.
+// A 10s capability/SSH probe cannot enclose that lifecycle on a loaded host.
+// This separate allowance is used only for recovery of an observation failure;
+// ordinary reachability checks keep their existing short budgets.
+// 60s launcher admission + bounded cancellation/census + the 5s no-op payload
+// cap, with room for SSH and control-output draining. No sub-budget restarts
+// this total wall clock.
+const PROCESS_OBSERVATION_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+// Match ordinary background capability probes: rustc/rustup/df and SSH setup
+// were measured at 6--16s on busy workers. The old recovery default of 10s is
+// inappropriate when recovering precisely this host-pressure failure.
+const BUSY_WORKER_CONTROL_TIMEOUT: Duration = Duration::from_secs(25);
+// The native worker owns a 10s compile/run deadline. Enclose SSH setup and its
+// bounded output drain without restarting the complete recovery trial clock.
+const RUNTIME_EXECUTION_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+
+fn process_observation_required(record: &BypassRecord) -> bool {
+    record.failure_class == BypassFailureClass::ProcessObservation
+        || record.details.contains_key(PROCESS_OBSERVATION_REQUIRED)
+}
+
+fn runtime_execution_required(record: &BypassRecord) -> bool {
+    record.failure_class == BypassFailureClass::RuntimeExecution
+        || record.details.contains_key(RUNTIME_EXECUTION_REQUIRED)
+}
+
+fn recovery_capability_timeout(config: &BypassRecoveryConfig, record: &BypassRecord) -> Duration {
+    let budget = if process_observation_required(record) || runtime_execution_required(record) {
+        config.probe_timeout.max(BUSY_WORKER_CONTROL_TIMEOUT)
+    } else {
+        config.probe_timeout
+    };
+    scale_duration(budget)
+}
+
+fn recovery_canary_timeout(config: &BypassRecoveryConfig) -> Duration {
+    scale_duration(config.probe_timeout.max(BUSY_WORKER_CONTROL_TIMEOUT))
+}
+
+fn recovery_probe_budget(config: &BypassRecoveryConfig, record: &BypassRecord) -> Duration {
+    let capability = recovery_capability_timeout(config, record).saturating_mul(2);
+    let mut budget = if process_observation_required(record) {
+        capability.saturating_add(scale_duration(PROCESS_OBSERVATION_PROBE_TIMEOUT))
+    } else {
+        capability
+    };
+    if runtime_execution_required(record) {
+        budget = budget.saturating_add(scale_duration(RUNTIME_EXECUTION_PROBE_TIMEOUT));
+    }
+    budget.min(MAX_CONTROL_TIMEOUT)
+}
+
+fn recovery_canary_budget(config: &BypassRecoveryConfig) -> Duration {
+    recovery_canary_timeout(config)
+        .saturating_mul(2)
+        .min(MAX_CONTROL_TIMEOUT)
+}
+
+/// Failure bookkeeping may follow an exhausted remote phase. This fixed local
+/// allowance never starts SSH or extends the lifetime of successful evidence.
+const RECOVERY_FAILURE_PUBLICATION_ALLOWANCE: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+struct RecoveryDeadlines {
+    probe: Instant,
+    trial: Instant,
+    finish: Instant,
+}
+
+impl RecoveryDeadlines {
+    fn new(config: &BypassRecoveryConfig, record: &BypassRecord) -> Option<Self> {
+        let started = Instant::now();
+        let probe_budget = recovery_probe_budget(config, record);
+        let trial_budget = if record.auto_rejoin.canary_required {
+            probe_budget.saturating_add(recovery_canary_budget(config))
+        } else {
+            probe_budget
+        }
+        .min(MAX_CONTROL_TIMEOUT);
+        let probe = started.checked_add(probe_budget)?;
+        let trial = started.checked_add(trial_budget)?;
+        let finish = trial.checked_add(RECOVERY_FAILURE_PUBLICATION_ALLOWANCE)?;
+        Some(Self {
+            probe,
+            trial,
+            finish,
+        })
+    }
+
+    fn failure_publication(self, phase: Instant) -> Instant {
+        phase
+            .checked_add(RECOVERY_FAILURE_PUBLICATION_ALLOWANCE)
+            .unwrap_or(self.finish)
+            .min(self.finish)
+    }
+}
+
+/// Expiry wins over a ready continuation; postchecks also reject synchronous
+/// work that crosses the deadline before an observation can be accepted.
+async fn before_recovery_deadline<F: std::future::Future>(
+    deadline: Instant,
+    operation: F,
+) -> Option<F::Output> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => None,
+        result = operation => (Instant::now() < deadline).then_some(result),
+    }
+}
+
+/// Publication owns its commit point. A synchronous durable transaction that
+/// already renamed its staged record cannot be reclassified as unchanged by a
+/// post-result timeout. All callbacks check time/authority immediately before
+/// mutation; a queued continuation is still refused at exact expiry.
+async fn before_recovery_commit<F: std::future::Future>(
+    deadline: Instant,
+    operation: F,
+) -> Option<F::Output> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => None,
+        result = operation => Some(result),
+    }
+}
+
+fn unreachable_recovery_probe() -> RecoveryProbe {
+    RecoveryProbe {
+        ssh_ok: false,
+        worker_binary_ok: false,
+        protocol_ok: false,
+        toolchain_ok: false,
+        disk_ok: false,
+        load_ok: false,
+        telemetry_ok: false,
+        process_observation_ok: false,
+        runtime_execution_ok: false,
+    }
+}
+
+/// Recovery facts carry the original telemetry lifetime across publication and
+/// canary waits. An operation timeout never renews that freshness allowance.
+#[derive(Debug, Clone, Copy)]
+pub struct RecoveryObservation {
+    /// Affirmative dimensions observed by this probe.
+    pub probe: RecoveryProbe,
+    /// Original telemetry expiry; absent only when that evidence is not used.
+    pub telemetry_valid_until: Option<Instant>,
+}
+
+impl RecoveryObservation {
+    fn current(&self) -> bool {
+        self.telemetry_valid_until
+            .is_none_or(|deadline| Instant::now() < deadline)
+    }
+
+    fn unreachable() -> Self {
+        Self {
+            probe: unreachable_recovery_probe(),
+            telemetry_valid_until: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn fixture(probe: RecoveryProbe) -> Self {
+        Self {
+            probe,
+            telemetry_valid_until: None,
+        }
+    }
+}
+
+struct RecoveryPublication<'a> {
+    worker: &'a WorkerState,
+    record: &'a BypassRecord,
+    endpoint: &'a WorkerEndpointSnapshot,
+    admission: &'a BackgroundProbe,
+    deadline: Instant,
+    telemetry_valid_until: Option<Instant>,
+}
+
+impl RecoveryPublication<'_> {
+    fn current(&self) -> bool {
+        Instant::now() < self.deadline
+            && self
+                .telemetry_valid_until
+                .is_none_or(|expiry| Instant::now() < expiry)
+    }
+}
+
+fn process_observation_probe_command() -> String {
+    format!(
+        "{}{}\nrch_process_health_probe",
+        shell_prefix(),
+        rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT,
+    )
+}
+
+fn process_observation_probe_passed(result: &rch_common::CommandResult) -> bool {
+    result.success() && result.stdout.trim() == "RCH_PROCESS_HEALTH_V1"
+}
+
+fn runtime_execution_probe_command() -> String {
+    format!(
+        "{}{}\nrch_wkr_locate || exit 127\nexec \"$RCH_WKR\" runtime-probe --json",
+        shell_prefix(),
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+    )
+}
+
+/// This attests only a fresh baseline compile/run, not the failed workload's
+/// instruction requirements or a diagnosis of the SIGILL's cause.
+fn runtime_execution_probe_passed(result: &rch_common::CommandResult) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        schema_version: u32,
+        probe: String,
+        compiled: bool,
+        executed: bool,
+        output_verified: bool,
+    }
+
+    if !result.success() || result.stdout.len() > 4096 {
+        return false;
+    }
+    serde_json::from_str::<Receipt>(&result.stdout).is_ok_and(|receipt| {
+        receipt.schema_version == 1
+            && receipt.probe == "rust_compile_run"
+            && receipt.compiled
+            && receipt.executed
+            && receipt.output_verified
+    })
+}
 
 fn recovery_endpoint(config: &WorkerConfig) -> String {
     serde_json::json!([
@@ -96,7 +340,7 @@ fn rebind_recovery(record: &mut BypassRecord, config: &WorkerConfig, now_ms: u64
     true
 }
 
-fn reset_recovery(record: &mut BypassRecord, config: &WorkerConfig, now_ms: u64) {
+pub(crate) fn reset_recovery(record: &mut BypassRecord, config: &WorkerConfig, now_ms: u64) {
     record.host.clone_from(&config.host);
     record.user.clone_from(&config.user);
     record
@@ -109,20 +353,126 @@ fn reset_recovery(record: &mut BypassRecord, config: &WorkerConfig, now_ms: u64)
     record.next_probe_unix_ms = now_ms;
 }
 
+/// Expiry authorizes fresh recovery, not the retirement of existing faults.
+/// Retain incident/disk obligations and require a new full probe streak and
+/// canary even if a pre-maintenance record had already reached its trial.
+pub(crate) fn recovery_after_timed_disable(
+    existing: Option<&BypassRecord>,
+    config: &WorkerConfig,
+    now_ms: u64,
+) -> BypassRecord {
+    let mut record = existing.cloned().unwrap_or_else(|| {
+        BypassRecord::new(
+            config.id.to_string(),
+            config.host.clone(),
+            config.user.clone(),
+            BypassFailureClass::StaleTelemetry,
+            now_ms,
+        )
+        .with_diagnostic("timed administrative disable requires fresh recovery before rejoin")
+    });
+    record.host.clone_from(&config.host);
+    record.user.clone_from(&config.user);
+    record
+        .details
+        .insert(RECOVERY_ENDPOINT.into(), recovery_endpoint(config));
+    record.state = BypassState::TemporaryBypass;
+    record.consecutive_passes = 0;
+    record.next_probe_unix_ms =
+        existing.map_or(now_ms, |prior| prior.next_probe_unix_ms.max(now_ms));
+    record.auto_rejoin.required_consecutive_passes = record
+        .auto_rejoin
+        .required_consecutive_passes
+        .max(rch_common::bypass_record::AutoRejoinCriteria::default().required_consecutive_passes);
+    record.auto_rejoin.canary_required = true;
+    record
+}
+
 /// Bytes per gigabyte, for the disk-free-GB → bytes threshold.
 const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// Bound recovery work independently of the number of durable records. Health
+/// probes use their own budget, so a stalled recovery cannot starve liveness.
+const MAX_CONCURRENT_RECOVERY_PROBES: usize = 16;
+
+/// Bound queued local waits for an advisory hint after job completion. Native
+/// durable publication finishes synchronously once started. This allowance
+/// authorizes no remote work; probes retain their existing bounded trials.
+const SETTLEMENT_REPROBE_BUDGET: Duration = Duration::from_secs(1);
+
+/// Request fresh evidence after a newly durable, owner-validated completion.
+/// Duplicate terminal receipts must return before calling this function, so
+/// retrying an acknowledgment cannot defeat failed-probe backoff.
+pub(crate) async fn request_recovery_after_settlement(
+    pool: &WorkerPool,
+    store: Option<&Mutex<BypassRecordStore>>,
+    endpoint: &WorkerEndpointSnapshot,
+) {
+    let deadline = Instant::now() + SETTLEMENT_REPROBE_BUDGET;
+    let _ = before_recovery_commit(deadline, async {
+        let Some(worker) = pool.get(&endpoint.config.id).await else {
+            return;
+        };
+        let mut store = match store {
+            Some(store) => Some(store.lock().await),
+            None => None,
+        };
+        let requested = worker
+            .request_probe_after_settlement(endpoint, deadline, || {
+                let Some(store) = store.as_mut() else {
+                    return false;
+                };
+                let Some(mut record) = store.get(endpoint.config.id.as_str()).cloned() else {
+                    return false;
+                };
+                // A scheduled probe may have become due while this hint
+                // queued. Sample only here so that active trial's unchanged
+                // record is not mistaken for a future retry and replaced.
+                let now_ms = now_unix_ms();
+                if record.host != endpoint.config.host
+                    || record.user != endpoint.config.user
+                    || record.details.get(RECOVERY_ENDPOINT)
+                        != Some(&recovery_endpoint(&endpoint.config))
+                    || record.state != BypassState::TemporaryBypass
+                    || record.consecutive_passes != 0
+                    || record.probe_due(now_ms)
+                {
+                    // Do not disturb an in-progress trial/canary or shorten
+                    // the normal interval between successful recovery probes.
+                    return false;
+                }
+                record.next_probe_unix_ms = now_ms;
+                if let Err(error) = store.upsert(record) {
+                    // Upsert retains the changed live record on error. The
+                    // hint may be lost on restart, but no quarantine or
+                    // ownership evidence is removed from either document.
+                    warn!(worker = %endpoint.config.id, %error, "recovery probe schedule after settlement is not durable; retaining live quarantine");
+                }
+                true
+            })
+            .await;
+        if requested {
+            // Both health and bypass recovery listen to this scheduler watch.
+            // A wake changes no endpoint/network epoch and cancels no trial.
+            pool.notify_endpoint_change();
+        }
+    })
+    .await;
+}
 
 /// Tunable knobs for the recovery loop and the real SSH prober.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BypassRecoveryConfig {
-    /// How often the service scans for due recovery probes.
+    /// Recovery scan interval and gap between successful confirmation probes.
+    /// Failed probes use the record's exponential backoff instead.
     pub check_interval: Duration,
     /// SSH/probe timeout for a single capability probe or canary command.
     pub probe_timeout: Duration,
     /// Minimum free disk (GB) a worker must report on every probed root to pass
     /// the disk dimension.
     pub min_disk_free_gb: f64,
-    /// Minimum free inodes a worker must report on every probed root.
+    /// Minimum free inodes a worker must report on every probed root that has
+    /// a fixed inode pool. Filesystems without one (btrfs) are not checked.
     pub min_disk_inodes: u64,
     /// Disk roots whose capacity/inodes the probe reports (the roots real builds
     /// use). 11.1's mount-aware policy can supply precise roots; the default
@@ -209,14 +559,35 @@ pub trait RecoveryProber: Send + Sync {
         &self,
         worker: Arc<WorkerState>,
         record: BypassRecord,
-    ) -> impl std::future::Future<Output = RecoveryProbe> + Send;
+        deadline: Instant,
+    ) -> impl std::future::Future<Output = RecoveryObservation> + Send;
 
-    /// Run the canary build for a worker that passed its recovery probes.
+    /// Run the canary build within the trial's remaining bounded allowance.
     fn canary(
         &self,
         worker: Arc<WorkerState>,
+        deadline: Instant,
     ) -> impl std::future::Future<Output = CanaryOutcome> + Send;
 }
+
+/// Fresh load facts appended to the capability probe script (`loadavg1`,
+/// `nproc`), read by [`SshRecoveryProber::parse_load_per_core`].
+///
+/// Fail-soft like the rest of the probe: each fact is omitted when it cannot be
+/// measured. Linux `/proc/loadavg` and `nproc` come first, then the BSD/macOS
+/// `sysctl` equivalents (`vm.loadavg` prints `{ 1.20 1.10 1.00 }`, so the
+/// 1-minute figure is the field after the brace). The trailing `:` makes the
+/// script exit 0 whatever was missing. That is load-bearing: the script's exit
+/// status is its last command's, and openssh reports a remote exit status of
+/// 127 as a "remote command not found" error and drops the stdout. macOS has no
+/// `nproc`, so every recovery probe of a macOS worker read as an SSH failure and
+/// the worker was never readmitted (#116).
+const LOAD_PROBE_SCRIPT: &str = " la=$(awk 'NR==1{print $1}' /proc/loadavg 2>/dev/null); \
+     [ -n \"$la\" ] || la=$(sysctl -n vm.loadavg 2>/dev/null | awk '{ if ($1 == \"{\") print $2; else print $1 }'); \
+     [ -n \"$la\" ] && printf '%sloadavg1=%s\\n' \"$P\" \"$la\"; \
+     nc=$(nproc 2>/dev/null); \
+     [ -n \"$nc\" ] || nc=$(sysctl -n hw.ncpu 2>/dev/null); \
+     [ -n \"$nc\" ] && printf '%snproc=%s\\n' \"$P\" \"$nc\"; :";
 
 /// The real prober: a capability probe over SSH plus disk/load/telemetry checks
 /// and an SSH canary command.
@@ -232,19 +603,20 @@ impl SshRecoveryProber {
         Self { telemetry, config }
     }
 
-    /// Build the exact-path capability [`ProbeSpec`] for a worker. The absolute
-    /// `rch-wkr` path comes from the shared [`remote_worker_binary_path`] (the
-    /// probe script shell-quotes it, so a literal `~` would never expand — the
-    /// single source of truth shared with `rch self-test --smoke`). A wrong path
-    /// simply omits the worker-binary fact, keeping the worker bypassed (the safe
-    /// failure mode — never a false rejoin).
+    /// Build the exact-path capability [`ProbeSpec`] for a worker. The `rch-wkr`
+    /// locations come from [`ProbeSpec::for_worker`], the single source of truth
+    /// shared with `rch self-test --smoke`; the home-relative one expands on the
+    /// worker. A binary at none of them simply omits the worker-binary fact,
+    /// keeping the worker bypassed (the safe failure mode — never a false rejoin).
     fn probe_spec(&self, config: &WorkerConfig) -> ProbeSpec {
         let declared_os = rch_common::declared_os(&config.tags);
-        let mut spec = ProbeSpec::new(
-            config.user.clone(),
-            remote_worker_binary_path(&config.user, declared_os.as_deref()),
-        );
+        let mut spec = ProbeSpec::for_worker(&config.user, declared_os.as_deref());
         spec.disk_roots.clone_from(&self.config.disk_roots);
+        // Recovery assesses toolchains and targets, not installed components.
+        // Enumerating every toolchain's components can exhaust its capability
+        // budget before the required disk/load facts or lifecycle probe run.
+        // Ordinary component-aware admission keeps the full default inventory.
+        spec.rust_components = false;
         // Operator-declared tool probes are part of the worker's capability
         // facts, so a rejoining worker is measured on the same evidence
         // selection uses. Invalid entries were refused at config load.
@@ -257,34 +629,157 @@ impl SshRecoveryProber {
     }
 
     fn ssh_options(&self) -> SshOptions {
+        let budget = recovery_canary_timeout(&self.config);
         SshOptions {
-            command_timeout: self.config.probe_timeout,
-            connect_timeout: self.config.probe_timeout,
+            command_timeout: budget,
+            connect_timeout: budget,
             ..Default::default()
         }
     }
 
-    /// Run a command on the worker over SSH, returning its stdout, or `None` if
-    /// the worker is unreachable (connect/exec failed).
-    async fn ssh_run(&self, config: &WorkerConfig, command: &str) -> Option<String> {
-        let mut client = SshClient::new(config.clone(), self.ssh_options());
-        if client.connect().await.is_err() {
-            return None;
-        }
-        client.execute(command).await.ok().map(|r| r.stdout)
+    /// Connection inspection, execution and result acceptance share the
+    /// inherited deadline. A dropped client retains SSH process ownership.
+    async fn ssh_run(
+        config: &WorkerConfig,
+        command: &str,
+        options: SshOptions,
+        deadline: Instant,
+    ) -> Option<rch_common::CommandResult> {
+        before_recovery_deadline(deadline, async {
+            let command_timeout = options.command_timeout;
+            let mut client = SshClient::new(config.clone(), options);
+            client.connect_until(deadline).await.ok()?;
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let result = client
+                .execute_with_timeout_until(command, command_timeout, deadline)
+                .await
+                .ok()?;
+            // The owned SSH supervisor requests termination and retains reap
+            // responsibility when the client drops, including on timeout.
+            // No second cleanup wait can extend this observation deadline.
+            (Instant::now() < deadline).then_some(result)
+        })
+        .await
+        .flatten()
     }
 
-    /// Whether the worker's most recent telemetry sample is within tolerance.
-    /// No sample at all is treated as stale — a worker with no fresh telemetry
-    /// must not rejoin (the bead's "stale telemetry must not rejoin" property).
-    fn telemetry_fresh(&self, endpoint: &WorkerEndpointSnapshot) -> bool {
-        match self.telemetry.latest_for_endpoint(endpoint) {
-            Some(sample) => Utc::now()
-                .signed_duration_since(sample.received_at)
-                .to_std()
-                .is_ok_and(|age| age <= self.config.telemetry_max_age),
-            None => false,
+    async fn process_observation_probe(
+        &self,
+        config: &WorkerConfig,
+        caller_deadline: Instant,
+    ) -> bool {
+        let budget = scale_duration(PROCESS_OBSERVATION_PROBE_TIMEOUT);
+        let Some(deadline) = Instant::now().checked_add(budget) else {
+            return false;
+        };
+        let deadline = deadline.min(caller_deadline);
+        let options = SshOptions {
+            connect_timeout: recovery_canary_timeout(&self.config),
+            command_timeout: budget,
+            ..Default::default()
+        };
+        Self::ssh_run(
+            config,
+            &process_observation_probe_command(),
+            options,
+            deadline,
+        )
+        .await
+        .is_some_and(|result| {
+            Instant::now() < deadline && process_observation_probe_passed(&result)
+        })
+    }
+
+    async fn runtime_execution_probe(
+        &self,
+        config: &WorkerConfig,
+        caller_deadline: Instant,
+    ) -> bool {
+        // Git Bash is not native descendant ownership. Retain the obligation
+        // until the worker probe supports a Windows Job Object; do not spawn
+        // a compiler through a POSIX wrapper and treat direct-child exit as
+        // proof that the trial settled. The worker also refuses non-Unix hosts.
+        if rch_common::declared_os(&config.tags)
+            .is_some_and(|os| os.eq_ignore_ascii_case("windows"))
+        {
+            return false;
         }
+        let budget = scale_duration(RUNTIME_EXECUTION_PROBE_TIMEOUT);
+        let Some(deadline) = Instant::now().checked_add(budget) else {
+            return false;
+        };
+        let deadline = deadline.min(caller_deadline);
+        let options = SshOptions {
+            connect_timeout: recovery_canary_timeout(&self.config),
+            command_timeout: budget,
+            ..Default::default()
+        };
+        Self::ssh_run(
+            config,
+            &runtime_execution_probe_command(),
+            options,
+            deadline,
+        )
+        .await
+        .is_some_and(|result| Instant::now() < deadline && runtime_execution_probe_passed(&result))
+    }
+
+    /// Preserve both UTC validation and the stored monotonic observation age.
+    /// Queued readers cannot stamp old telemetry fresh at publication.
+    fn telemetry_valid_until(
+        &self,
+        sample: &rch_telemetry::protocol::ReceivedTelemetry,
+        observed_at: Instant,
+    ) -> Option<Instant> {
+        let now = Instant::now();
+        let wall_age = Utc::now()
+            .signed_duration_since(sample.received_at)
+            .to_std()
+            .ok()?;
+        let monotonic_age = now.checked_duration_since(observed_at)?;
+        let remaining = self
+            .config
+            .telemetry_max_age
+            .checked_sub(wall_age.max(monotonic_age))?;
+        now.checked_add(remaining)
+    }
+
+    async fn telemetry_evidence_until(
+        &self,
+        endpoint: &WorkerEndpointSnapshot,
+        deadline: Instant,
+    ) -> Option<Instant> {
+        before_recovery_deadline(deadline, async {
+            loop {
+                match self.telemetry.try_latest_for_endpoint(endpoint) {
+                    Ok(Some((sample, observed_at))) => {
+                        return self.telemetry_valid_until(&sample, observed_at);
+                    }
+                    Ok(None) => return None,
+                    Err(_) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+                        if Instant::now() >= deadline {
+                            return None;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .flatten()
+    }
+
+    #[cfg(test)]
+    fn telemetry_fresh(&self, endpoint: &WorkerEndpointSnapshot) -> bool {
+        self.telemetry
+            .try_latest_for_endpoint(endpoint)
+            .ok()
+            .flatten()
+            .and_then(|(sample, observed_at)| self.telemetry_valid_until(&sample, observed_at))
+            .is_some_and(|deadline| Instant::now() < deadline)
     }
 
     /// Derive load-per-core from the appended `loadavg1`/`nproc` probe facts.
@@ -307,13 +802,14 @@ impl SshRecoveryProber {
     }
 }
 
-/// Map exact-path capability [`ProbedFacts`](rch_common::capability_probe::ProbedFacts)
-/// (+ fresh load + telemetry verdict) onto the 7-dimension [`RecoveryProbe`]. Pure,
-/// so the dimension fidelity is unit-tested without real SSH.
+/// Map exact-path capability [`ProbedFacts`] (+ fresh load + telemetry verdict)
+/// onto the capability dimensions of [`RecoveryProbe`]. Pure, so the fidelity is
+/// unit-tested without real SSH.
 ///
 /// `worker_binary_ok` requires the exact-path `rch-wkr` to have reported a
 /// version; `toolchain_ok` requires cargo plus every configured target/toolchain;
-/// `disk_ok` requires every probed root to clear both the byte and inode floor.
+/// `disk_ok` requires every probed root to clear the byte floor, and the inode
+/// floor when the root has a fixed inode pool.
 /// A reachable worker with a dimension we could not measure (no probed disk
 /// roots, no load fact) is not trapped on that dimension. A fully empty parse is
 /// unreachable — every dimension fails.
@@ -335,6 +831,8 @@ fn assess_probe_facts(
             disk_ok: false,
             load_ok: false,
             telemetry_ok: false,
+            process_observation_ok: false,
+            runtime_execution_ok: false,
         };
     }
 
@@ -356,16 +854,18 @@ fn assess_probe_facts(
                 .any(|have| have.starts_with(t.as_str()))
         });
     let min_bytes = (config.min_disk_free_gb * BYTES_PER_GB) as u64;
-    // Git Bash reports `-` for NTFS inode availability; the capability parser
-    // represents that unavailable count as zero. Windows has no fixed Unix
-    // inode pool, so require free bytes there and retain both floors elsewhere.
+    // A filesystem without a fixed inode pool reports zero free inodes without
+    // being exhausted: btrfs reports 0 for every inode count, and Git Bash
+    // reports `-` on NTFS. Such a root only needs free bytes
+    // (`meets_inode_floor`); a fixed pool must also clear the inode floor.
+    // Windows keeps its OS-level exemption from the Unix inode floor.
     let requires_inodes = facts.os.as_deref() != Some("windows");
     let disk_ok = if facts.disk_roots.is_empty() {
         true
     } else {
         facts.disk_roots.iter().all(|r| {
             r.available_bytes >= min_bytes
-                && (!requires_inodes || r.available_inodes >= config.min_disk_inodes)
+                && (!requires_inodes || r.meets_inode_floor(config.min_disk_inodes))
         })
     };
     let load_ok = load_per_core.is_none_or(|lpc| lpc <= config.max_load_per_core);
@@ -378,6 +878,10 @@ fn assess_probe_facts(
         disk_ok,
         load_ok,
         telemetry_ok,
+        // Ordinary capability recovery has no process-failure obligation.
+        // assess_recovery_probe_facts fails this dimension closed when it does.
+        process_observation_ok: true,
+        runtime_execution_ok: true,
     }
 }
 
@@ -426,6 +930,8 @@ fn assess_recovery_probe_facts(
     if record.failure_class == BypassFailureClass::DiskInodePressure {
         probe.disk_ok &= has_complete_disk_evidence(facts, &config);
     }
+    probe.process_observation_ok = !process_observation_required(record);
+    probe.runtime_execution_ok = !runtime_execution_required(record);
     probe
 }
 
@@ -444,49 +950,89 @@ fn recovery_telemetry_ok(config: &WorkerConfig, observed_fresh: bool) -> bool {
 }
 
 impl RecoveryProber for SshRecoveryProber {
-    async fn probe(&self, worker: Arc<WorkerState>, record: BypassRecord) -> RecoveryProbe {
-        let endpoint = worker.endpoint_snapshot().await;
-        let config = &endpoint.config;
-        let mut spec = self.probe_spec(config);
-        spec.disk_roots = recovery_disk_config(&self.config, &record).disk_roots;
-        // The 12.2 exact-path capability script (rch-wkr --version at the exact
-        // path, rustup toolchains/targets, df -Pk/-Pi disk+inode roots), plus a
-        // fresh load probe the capability script doesn't cover.
-        let mut script = build_capability_probe_script(&spec);
-        script.push_str(
-            " la=$(awk 'NR==1{print $1}' /proc/loadavg 2>/dev/null) && printf '%sloadavg1=%s\\n' \"$P\" \"$la\"; \
-             nc=$(nproc 2>/dev/null) && printf '%snproc=%s\\n' \"$P\" \"$nc\"; ",
-        );
+    async fn probe(
+        &self,
+        worker: Arc<WorkerState>,
+        record: BypassRecord,
+        deadline: Instant,
+    ) -> RecoveryObservation {
+        before_recovery_deadline(deadline, async {
+            let endpoint = worker.endpoint_snapshot().await;
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let config = &endpoint.config;
+            let mut spec = self.probe_spec(config);
+            spec.disk_roots = recovery_disk_config(&self.config, &record).disk_roots;
+            let mut script = build_capability_probe_script(&spec);
+            script.push_str(LOAD_PROBE_SCRIPT);
 
-        let Some(stdout) = self.ssh_run(config, &script).await else {
-            // SSH/shell never ran -> unreachable; every dimension fails.
-            return RecoveryProbe {
-                ssh_ok: false,
-                worker_binary_ok: false,
-                protocol_ok: false,
-                toolchain_ok: false,
-                disk_ok: false,
-                load_ok: false,
-                telemetry_ok: false,
+            let capability_budget = recovery_capability_timeout(&self.config, &record);
+            let options = SshOptions {
+                connect_timeout: capability_budget,
+                command_timeout: capability_budget,
+                ..Default::default()
             };
-        };
-
-        let facts = parse_capability_probe(&stdout);
-        let load_per_core = Self::parse_load_per_core(&stdout);
-        let telemetry_ok = recovery_telemetry_ok(config, self.telemetry_fresh(&endpoint));
-        assess_recovery_probe_facts(&facts, load_per_core, telemetry_ok, &self.config, &record)
+            let result = Self::ssh_run(config, &script, options, deadline).await?;
+            let facts = parse_capability_probe(&result.stdout);
+            let load_per_core = Self::parse_load_per_core(&result.stdout);
+            let mut probe =
+                assess_recovery_probe_facts(&facts, load_per_core, false, &self.config, &record);
+            if process_observation_required(&record) {
+                // This scoped no-op proves only the new control lifecycle;
+                // ownership of every old job remains retained.
+                probe.process_observation_ok =
+                    self.process_observation_probe(config, deadline).await;
+            }
+            if runtime_execution_required(&record) {
+                // Capability/version facts alone never satisfy a SIGILL
+                // quarantine. Every counted pass needs a new compile/run.
+                probe.runtime_execution_ok = self.runtime_execution_probe(config, deadline).await;
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let telemetry_valid_until = if recovery_telemetry_ok(config, false) {
+                // The declared Windows policy requires no Linux telemetry.
+                probe.telemetry_ok = true;
+                None
+            } else {
+                let expiry = self.telemetry_evidence_until(&endpoint, deadline).await;
+                probe.telemetry_ok = expiry.is_some_and(|expiry| Instant::now() < expiry);
+                expiry
+            };
+            Some(RecoveryObservation {
+                probe,
+                telemetry_valid_until,
+            })
+        })
+        .await
+        .flatten()
+        .unwrap_or_else(RecoveryObservation::unreachable)
     }
 
-    async fn canary(&self, worker: Arc<WorkerState>) -> CanaryOutcome {
-        let config = worker.config.read().await.clone();
-        let mut client = SshClient::new(config, self.ssh_options());
-        if client.connect().await.is_err() {
-            return CanaryOutcome::Failed;
-        }
-        match client.execute(&self.config.canary_command).await {
-            Ok(result) if result.exit_code == 0 => CanaryOutcome::Passed,
-            _ => CanaryOutcome::Failed,
-        }
+    async fn canary(&self, worker: Arc<WorkerState>, deadline: Instant) -> CanaryOutcome {
+        before_recovery_deadline(deadline, async {
+            let config = worker.config.read().await.clone();
+            if Instant::now() >= deadline {
+                return CanaryOutcome::Failed;
+            }
+            match Self::ssh_run(
+                &config,
+                &self.config.canary_command,
+                self.ssh_options(),
+                deadline,
+            )
+            .await
+            {
+                Some(result) if result.exit_code == 0 && Instant::now() < deadline => {
+                    CanaryOutcome::Passed
+                }
+                _ => CanaryOutcome::Failed,
+            }
+        })
+        .await
+        .unwrap_or(CanaryOutcome::Failed)
     }
 }
 
@@ -504,22 +1050,33 @@ async fn record_worker_bypass(
     // Store -> endpoint -> lifecycle is also the recovery publication order.
     let mut store = store.lock().await;
     let config = worker.config.read().await;
-    record_worker_bypass_locked(
-        &mut store,
-        worker,
-        &config,
-        class,
-        diagnostic.into(),
-        now_ms,
-    )
-    .await;
+    let provenance = worker.network_revision_guard();
+    let _publication = worker.lock_network_publication(&provenance).await.unwrap();
+    worker
+        .with_recovery_state_before(
+            Instant::now() + Duration::from_secs(30),
+            &provenance,
+            |lifecycle, _, _| {
+                record_worker_bypass_locked(
+                    &mut store,
+                    lifecycle,
+                    &config,
+                    class,
+                    diagnostic.into(),
+                    now_ms,
+                );
+            },
+        )
+        .await
+        .expect("test bypass publication must acquire its live destinations");
 }
 
 /// Caller retains the bypass store and current endpoint guards throughout the
-/// eligibility transition and its durable publication.
-async fn record_worker_bypass_locked(
+/// eligibility transition and its durable publication, with the lifecycle
+/// destination already locked so the commit cannot suspend partway through.
+fn record_worker_bypass_locked(
     store: &mut BypassRecordStore,
-    worker: &WorkerState,
+    lifecycle: &mut crate::workers::WorkerLifecycle,
     config: &WorkerConfig,
     class: BypassFailureClass,
     diagnostic: String,
@@ -533,7 +1090,7 @@ async fn record_worker_bypass_locked(
     // Serialize the live transition and its record with recovery's final
     // comparison. A failure arriving while an SSH probe/canary is in flight
     // must invalidate that old recovery result before it can reopen admission.
-    if worker.lifecycle().await.admin == AdminIntent::Disabled {
+    if lifecycle.admin == AdminIntent::Disabled {
         return;
     }
     let class = if store
@@ -544,7 +1101,7 @@ async fn record_worker_bypass_locked(
     } else {
         class
     };
-    worker.enter_bypass(class).await;
+    lifecycle.enter_bypass(class);
     // Remediation observability (bead 14.5): a worker just entered temporary
     // bypass — record the lifecycle transition and the ineligibility reason.
     remediation::record_bypass_transition(BypassTransition::Bypassed);
@@ -571,6 +1128,176 @@ async fn record_worker_bypass_locked(
     if let Err(e) = store.upsert(record) {
         warn!(error = %e, "failed to persist bypass record");
     }
+}
+
+/// Quarantine an observation failure independently of build completion. The
+/// caller has checked the exact active owner and holds history's release lock;
+/// this endpoint fence also rejects a late report after retargeting (even ABA).
+/// No slots, ownership, command exit status or administrator intent are changed.
+pub(crate) async fn record_process_observation_failure(
+    store: &Arc<Mutex<BypassRecordStore>>,
+    worker: &Arc<WorkerState>,
+    endpoint: &WorkerEndpointSnapshot,
+    incident: &str,
+    now_ms: u64,
+) -> anyhow::Result<()> {
+    record_owned_execution_failure(
+        &mut *store.lock().await,
+        worker,
+        endpoint,
+        incident,
+        now_ms,
+        OwnedExecutionFailure::ProcessObservation,
+    )
+    .await
+}
+
+/// Record an owner-authenticated SIGILL without asserting a CPU diagnosis or
+/// changing deliberate administrative intent. The baseline runtime obligation
+/// survives later failures and must be freshly measured before a guarded retry.
+pub(crate) async fn record_runtime_execution_failure(
+    store: &Arc<Mutex<BypassRecordStore>>,
+    worker: &Arc<WorkerState>,
+    endpoint: &WorkerEndpointSnapshot,
+    incident: &str,
+    now_ms: u64,
+) -> anyhow::Result<()> {
+    record_owned_execution_failure(
+        &mut *store.lock().await,
+        worker,
+        endpoint,
+        incident,
+        now_ms,
+        OwnedExecutionFailure::RuntimeExecution,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum OwnedExecutionFailure {
+    ProcessObservation,
+    RuntimeExecution,
+}
+
+async fn record_owned_execution_failure(
+    store: &mut BypassRecordStore,
+    worker: &Arc<WorkerState>,
+    endpoint: &WorkerEndpointSnapshot,
+    incident: &str,
+    now_ms: u64,
+    failure: OwnedExecutionFailure,
+) -> anyhow::Result<()> {
+    let (requested_class, required_key, required_probe, incident_key, diagnostic) = match failure {
+        OwnedExecutionFailure::ProcessObservation => (
+            BypassFailureClass::ProcessObservation,
+            PROCESS_OBSERVATION_REQUIRED,
+            "scoped_lifecycle_v1",
+            "process_observation_incidents",
+            "remote process completion unconfirmed",
+        ),
+        OwnedExecutionFailure::RuntimeExecution => (
+            BypassFailureClass::RuntimeExecution,
+            RUNTIME_EXECUTION_REQUIRED,
+            "rust_compile_run_v1",
+            "runtime_execution_incidents",
+            "SIGILL observed; runtime cause unverified",
+        ),
+    };
+    let Some(config) = worker.lock_current_endpoint(endpoint).await else {
+        anyhow::bail!("execution failure belongs to a replaced worker endpoint");
+    };
+    let id = config.id.as_str();
+    let previous = store.get(id);
+    let mut incidents: Vec<String> = previous
+        .and_then(|record| record.details.get(incident_key))
+        .map(|json| serde_json::from_str(json))
+        .transpose()?
+        .unwrap_or_default();
+    let already_recorded = incidents.iter().any(|existing| existing == incident);
+    if already_recorded {
+        // Retry a failed persistence operation without changing a canary's
+        // evidence, even if a later SSH/disk incident changed its headline.
+        let existing = previous.expect("record owns incident history").clone();
+        store.upsert(existing)?;
+        return Ok(());
+    }
+    let class = if previous
+        .is_some_and(|record| record.failure_class == BypassFailureClass::DiskInodePressure)
+    {
+        BypassFailureClass::DiskInodePressure
+    } else {
+        requested_class
+    };
+    let mut record = if let Some(previous) = previous {
+        let mut record = previous.clone();
+        let retargeted = rebind_recovery(&mut record, &config, now_ms);
+        if retargeted {
+            record.last_failure_unix_ms = now_ms;
+            record.consecutive_failures = 1;
+            record = record.with_diagnostic(diagnostic);
+        } else {
+            record.record_failure(now_ms, diagnostic);
+        }
+        record.failure_class = class;
+        record.reason_code = class.incident_reason_code();
+        record
+    } else {
+        BypassRecord::new(id, &config.host, &config.user, class, now_ms).with_diagnostic(diagnostic)
+    };
+    record.local_fallback_allowed = false;
+    record
+        .details
+        .insert(required_key.into(), required_probe.into());
+    record
+        .details
+        .insert(RECOVERY_ENDPOINT.into(), recovery_endpoint(&config));
+    // Keep bounded retry deduplication without refusing fresh failures.
+    // Each retained build contributes one incident of each type, regardless
+    // of how often reporting retries. An ancient duplicate may conservatively
+    // count again once evicted; a new failure must always interrupt a canary.
+    if incidents.len() >= 4096 {
+        drop(incidents.drain(..incidents.len() - 4095));
+    }
+    incidents.push(incident.into());
+    record
+        .details
+        .insert(incident_key.into(), serde_json::to_string(&incidents)?);
+    // Even persistence failure must stop new admissions in this daemon. The
+    // caller receives an error and can retry; no successful ack is fabricated.
+    worker.enter_bypass(class).await;
+    store.upsert(record)?;
+    remediation::record_bypass_transition(BypassTransition::Bypassed);
+    remediation::record_worker_ineligible(requested_class);
+    Ok(())
+}
+
+/// Check the live owner *under the same store lock* used to retire its
+/// previous bypass. A retry queued behind a canary or manual enable must
+/// observe that retirement even if cancellation began before it.
+pub(crate) async fn record_cancellation_observation_failure(
+    store: &Arc<Mutex<BypassRecordStore>>,
+    worker: &Arc<WorkerState>,
+    endpoint: &WorkerEndpointSnapshot,
+    history: &BuildHistory,
+    build_id: u64,
+    now_ms: u64,
+) -> anyhow::Result<()> {
+    let mut store = store.lock().await;
+    let Some(owner) = history.active_build(build_id) else {
+        return Ok(());
+    };
+    if owner.cancel_incident_retired {
+        return Ok(());
+    }
+    record_owned_execution_failure(
+        &mut store,
+        worker,
+        endpoint,
+        &format!("cancel:{}:{}", owner.id, owner.started_at),
+        now_ms,
+        OwnedExecutionFailure::ProcessObservation,
+    )
+    .await
 }
 
 /// Validate remote paths without interpreting them on the dispatcher's
@@ -810,6 +1537,55 @@ async fn record_worker_disk_bypass_locked(
     Ok(())
 }
 
+/// One recovery trial per worker, shared by the periodic task and manual scans.
+/// External demand skipped during a trial requests one catch-up scan on release.
+/// Catch-up scans cannot rearm each other or spin on future-due records.
+#[derive(Default)]
+struct RecoveryFlights {
+    active: StdMutex<HashMap<String, bool>>,
+    ready: Notify,
+}
+
+impl RecoveryFlights {
+    fn claim(self: &Arc<Self>, worker_id: &str, request_recheck: bool) -> Option<RecoveryFlight> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pending) = active.get_mut(worker_id) {
+            if request_recheck {
+                *pending = true;
+            }
+            return None;
+        }
+        active.insert(worker_id.to_owned(), false);
+        Some(RecoveryFlight {
+            flights: Arc::clone(self),
+            worker_id: worker_id.to_owned(),
+        })
+    }
+}
+
+struct RecoveryFlight {
+    flights: Arc<RecoveryFlights>,
+    worker_id: String,
+}
+
+impl Drop for RecoveryFlight {
+    fn drop(&mut self) {
+        let pending = self
+            .flights
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.worker_id)
+            .unwrap_or(false);
+        if pending {
+            self.flights.ready.notify_one();
+        }
+    }
+}
+
 /// Background service that probes bypassed workers and rejoins the ones that
 /// recover, keeping the durable record and live lifecycle in lockstep.
 pub struct BypassRecoveryService<P: RecoveryProber> {
@@ -818,6 +1594,9 @@ pub struct BypassRecoveryService<P: RecoveryProber> {
     prober: Arc<P>,
     config: BypassRecoveryConfig,
     history: Option<Arc<BuildHistory>>,
+    evaluation: Arc<Mutex<()>>,
+    flights: Arc<RecoveryFlights>,
+    probe_limit: Arc<Semaphore>,
 }
 
 impl<P: RecoveryProber> Clone for BypassRecoveryService<P> {
@@ -828,6 +1607,9 @@ impl<P: RecoveryProber> Clone for BypassRecoveryService<P> {
             prober: Arc::clone(&self.prober),
             config: self.config.clone(),
             history: self.history.clone(),
+            evaluation: self.evaluation.clone(),
+            flights: self.flights.clone(),
+            probe_limit: self.probe_limit.clone(),
         }
     }
 }
@@ -841,12 +1623,16 @@ impl<P: RecoveryProber + 'static> BypassRecoveryService<P> {
         prober: P,
         config: BypassRecoveryConfig,
     ) -> Self {
+        pool.attach_bypass_store(Arc::clone(&store));
         Self {
             pool,
             store,
             prober: Arc::new(prober),
             config,
             history: None,
+            evaluation: Arc::new(Mutex::new(())),
+            flights: Arc::new(RecoveryFlights::default()),
+            probe_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_RECOVERY_PROBES)),
         }
     }
 
@@ -867,19 +1653,30 @@ impl<P: RecoveryProber + 'static> BypassRecoveryService<P> {
             self.replay_pending_disk_faults().await;
             self.reconcile_on_start().await;
             let mut ticker = interval(self.config.check_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut evaluations = JoinSet::new();
             loop {
-                tokio::select! {
-                    _ = ticker.tick() => {}
+                let request_recheck = tokio::select! {
+                    _ = ticker.tick() => true,
+                    _ = self.flights.ready.notified() => false,
                     changed = endpoint_changes.changed() => {
                         if changed.is_err() {
                             return;
                         }
+                        true
                     }
-                }
+                    completed = evaluations.join_next(), if !evaluations.is_empty() => {
+                        if let Some(Err(error)) = completed {
+                            warn!(%error, "worker recovery task failed");
+                        }
+                        continue;
+                    }
+                };
                 let now = now_unix_ms();
                 self.replay_pending_disk_faults().await;
                 self.detect_new_bypasses(now).await;
-                self.evaluate_once(now).await;
+                self.schedule_evaluations(now, &mut evaluations, request_recheck)
+                    .await;
             }
         })
     }
@@ -966,49 +1763,43 @@ impl<P: RecoveryProber + 'static> BypassRecoveryService<P> {
         }
     }
 
-    /// Producer pass: quarantine workers the health monitor has marked plainly
-    /// `Unreachable` (a sustained failure — the health circuit opened) that the
-    /// operator still wants in service and that are not already recorded. This
-    /// is what turns a transient failure into a [`BypassRecord`] so the consumer
-    /// pass can probe it back to health. The failure class is inferred from the
-    /// worker's last error via [`classify_disable_reason`], defaulting to SSH.
+    /// Producer pass: quarantine command/storage failures on workers whose
+    /// transport is still available and whose eligibility is `Unreachable`.
+    /// Connection failures remain owned by the health monitor's recovery clock;
+    /// they must not acquire another independent reconnect loop here. The
+    /// failure class is inferred from the worker's last error via
+    /// [`classify_disable_reason`], defaulting to SSH for legacy evidence.
     ///
     /// Workers already in `TemporaryBypass` / `RecoveredPendingCanary` read as
     /// `Unreachable` at the legacy-status boundary but have a *quarantine*
     /// eligibility (not plain `Unreachable`), so they are not re-detected here.
     pub async fn detect_new_bypasses(&self, now_ms: u64) {
         for worker in self.pool.all_workers().await {
-            // The detection and publication must inspect the same endpoint.
-            // In particular, a reload resets its circuit and marks it awaiting
-            // a first health probe; that is not evidence of a new incident.
+            // A transport outage has one cheap, bounded recovery owner in the
+            // health monitor. Turning it into a second persisted recovery
+            // workflow would restart SSH independently of that owner's clock.
+            // Busy local publications must not hold this shared store while
+            // waiting for a single worker. Retry detection on the next scan.
             let mut store = self.store.lock().await;
-            let config = worker.config.read().await;
-            let lifecycle = worker.lifecycle().await;
-            if lifecycle.admin != AdminIntent::Active
-                || lifecycle.eligibility != EligibilityState::Unreachable
-            {
-                continue;
-            }
-            let id = config.id.to_string();
-            if store.contains(&id) {
-                continue;
-            }
-            let circuit = worker.circuit_stats().await;
-            if circuit.state() == rch_common::CircuitState::Closed
-                && circuit.consecutive_failures() == 0
-                && circuit.consecutive_command_failures() == 0
-            {
-                continue;
-            }
-            let last_error = worker.last_error().await;
-            let class = last_error
-                .as_deref()
-                .and_then(classify_disable_reason)
-                .unwrap_or(BypassFailureClass::Ssh);
-            let diagnostic = last_error.unwrap_or_else(|| "worker unreachable".to_string());
-            info!(worker = %id, ?class, "quarantining unreachable worker into temporary bypass");
-            record_worker_bypass_locked(&mut store, &worker, &config, class, diagnostic, now_ms)
-                .await;
+            let _ = worker.try_with_unreachable_bypass(|config, lifecycle, last_error| {
+                let id = config.id.as_str();
+                if store.contains(id) {
+                    return;
+                }
+                let class = last_error
+                    .and_then(classify_disable_reason)
+                    .unwrap_or(BypassFailureClass::Ssh);
+                let diagnostic = last_error.unwrap_or("worker unreachable").to_owned();
+                info!(worker = %id, ?class, "quarantining unreachable worker into temporary bypass");
+                record_worker_bypass_locked(
+                    &mut store,
+                    lifecycle,
+                    config,
+                    class,
+                    diagnostic,
+                    now_ms,
+                );
+            });
         }
     }
 
@@ -1055,18 +1846,11 @@ impl<P: RecoveryProber + 'static> BypassRecoveryService<P> {
     }
 
     /// Run one scan: probe every bypassed worker whose backoff window elapsed.
+    #[cfg(test)]
     pub async fn evaluate_once(&self, now_ms: u64) {
-        let records: Vec<BypassRecord> = {
-            let store = self.store.lock().await;
-            store.all().into_iter().cloned().collect()
-        };
         let mut evaluations = JoinSet::new();
-        for record in records {
-            let service = self.clone();
-            evaluations.spawn(async move {
-                service.evaluate_record(record, now_ms).await;
-            });
-        }
+        self.schedule_evaluations(now_ms, &mut evaluations, true)
+            .await;
         while let Some(result) = evaluations.join_next().await {
             if let Err(error) = result {
                 warn!(%error, "worker recovery task failed");
@@ -1074,25 +1858,94 @@ impl<P: RecoveryProber + 'static> BypassRecoveryService<P> {
         }
     }
 
+    async fn schedule_evaluations(
+        &self,
+        now_ms: u64,
+        evaluations: &mut JoinSet<()>,
+        request_recheck: bool,
+    ) {
+        // Serialize only local admission. A slow peer must not hold this lease
+        // through network work and delay another worker's next confirmation.
+        let _evaluation = self.evaluation.lock().await;
+        self.pool.expire_admin_disables(&self.store, now_ms).await;
+        let records: Vec<BypassRecord> = {
+            let store = self.store.lock().await;
+            store.all().into_iter().cloned().collect()
+        };
+        for record in records {
+            let Some(flight) = self.flights.claim(&record.worker_id, request_recheck) else {
+                continue;
+            };
+            let service = self.clone();
+            evaluations.spawn(async move {
+                let _flight = flight;
+                service.evaluate_record(record, now_ms).await;
+            });
+        }
+    }
+
     async fn evaluate_record(&self, record: BypassRecord, now_ms: u64) {
-        let mut endpoint_changes = self.pool.subscribe_endpoint_changes();
+        // Capture the complete trial before worker admission or local lock
+        // waits. Neither a slow connection nor a canary restarts this clock.
+        let Some(deadlines) = RecoveryDeadlines::new(&self.config, &record) else {
+            return;
+        };
+        let Some(Ok(_permit)) =
+            before_recovery_deadline(deadlines.probe, self.probe_limit.clone().acquire_owned())
+                .await
+        else {
+            return;
+        };
+        let _ = before_recovery_commit(
+            deadlines.finish,
+            self.evaluate_record_until(record, now_ms, deadlines),
+        )
+        .await;
+    }
+
+    async fn evaluate_record_until(
+        &self,
+        record: BypassRecord,
+        now_ms: u64,
+        deadlines: RecoveryDeadlines,
+    ) {
+        let initial_probe_budget = recovery_probe_budget(&self.config, &record);
         let worker_id = record.worker_id.clone();
-        let Some(worker) = self.pool.get(&WorkerId::new(&worker_id)).await else {
-            // A fresh or partial daemon pool cannot prove that an absent worker
-            // recovered. Retain its durable quarantine for a later reconciliation
-            // instead of silently clearing backoff and canary requirements.
-            warn!(
-                worker = %worker_id,
-                event = "reduced_capacity",
-                reason = "quarantine_record_missing_live_worker",
-                "retaining durable bypass record until its worker is observable"
-            );
-            remediation::record_bypass_transition(BypassTransition::StayBypassed);
+        let worker = match before_recovery_deadline(
+            deadlines.probe,
+            self.pool.get(&WorkerId::new(&worker_id)),
+        )
+        .await
+        {
+            Some(Some(worker)) => worker,
+            Some(None) => {
+                warn!(
+                    worker = %worker_id,
+                    event = "reduced_capacity",
+                    reason = "quarantine_record_missing_live_worker",
+                    "retaining durable bypass record until its worker is observable"
+                );
+                remediation::record_bypass_transition(BypassTransition::StayBypassed);
+                return;
+            }
+            None => {
+                debug!(worker = %worker_id, "retaining bypass record: local recovery admission expired");
+                return;
+            }
+        };
+        let Some((snapshot, record)) =
+            before_recovery_deadline(deadlines.probe, self.current_record(&worker, now_ms, None))
+                .await
+                .flatten()
+        else {
             return;
         };
-        let Some((snapshot, record)) = self.current_record(&worker, now_ms, None).await else {
+        if recovery_probe_budget(&self.config, &record) > initial_probe_budget {
+            // A new incident acquired a longer process-observation obligation
+            // while this trial waited. Defer it to a fresh trial instead of
+            // charging it a shorter inherited budget or restarting this clock.
             return;
-        };
+        }
         if !record.probe_due(now_ms)
             || self.history.as_ref().is_some_and(|history| {
                 history.has_pending_disk_fault_for_endpoint(&WorkerEndpointIdentity::from_config(
@@ -1102,168 +1955,359 @@ impl<P: RecoveryProber + 'static> BypassRecoveryService<P> {
         {
             return;
         }
-        // An operator-disabled worker is NEVER probed for auto-rejoin: that is an
-        // admin-axis decision and the recovery loop must not override it.
-        if worker.lifecycle().await.admin == AdminIntent::Disabled {
+        // Operator intent remains authoritative. A queued admission consumes
+        // the same allowance as connection and command work.
+        let Some(lifecycle) = before_recovery_deadline(deadlines.probe, worker.lifecycle()).await
+        else {
+            return;
+        };
+        if lifecycle.admin == AdminIntent::Disabled {
             debug!(worker = %worker_id, "skipping recovery probe: admin-disabled");
             return;
         }
+        let Some(mut admission) =
+            before_recovery_deadline(deadlines.probe, worker.background_probe())
+                .await
+                .flatten()
+        else {
+            return;
+        };
+        if Instant::now() >= deadlines.probe {
+            return;
+        }
 
-        let probe = tokio::select! {
-            probe = self.prober.probe(worker.clone(), record.clone()) => probe,
-            _ = endpoint_changes.changed() => {
-                self.interrupted_trial(&worker, &snapshot, &record, now_ms).await;
+        // This current-endpoint lease remains revocable throughout both
+        // phases. The timer wins over a ready continuation at exact expiry.
+        let observation = match before_recovery_deadline(
+            deadlines.probe,
+            admission.run(
+                self.prober
+                    .probe(worker.clone(), record.clone(), deadlines.probe),
+            ),
+        )
+        .await
+        {
+            Some(Some(observation)) => observation,
+            Some(None) => {
+                self.interrupted_trial(&worker, &snapshot, &record, now_ms)
+                    .await;
                 return;
             }
+            None => RecoveryObservation::unreachable(),
         };
-        let mut store = self.store.lock().await;
-        let Some(endpoint) = worker.lock_current_endpoint(&snapshot).await else {
-            drop(store);
-            let _ = self.current_record(&worker, now_ms, Some(&record)).await;
-            debug!(worker = %worker_id, "discarding recovery probe from a replaced endpoint");
-            return;
+        let publication_deadline = if observation.probe.fully_healthy() {
+            deadlines.probe
+        } else {
+            deadlines.failure_publication(deadlines.probe)
         };
-        if store.get(&worker_id) != Some(&record)
-            || worker.lifecycle().await.admin == AdminIntent::Disabled
-        {
-            debug!(worker = %worker_id, "discarding recovery probe superseded by a new failure or operator action");
-            return;
-        }
-        match decide_probe(record, &probe, now_ms) {
-            ProbeDecision::StayBypassed {
-                failed_dimension,
-                record,
-            } => {
-                debug!(worker = %worker_id, dimension = %failed_dimension, "recovery probe failed; staying bypassed");
-                remediation::record_bypass_transition(BypassTransition::StayBypassed);
-                worker.enter_bypass(record.failure_class).await;
-                if let Err(error) = store.upsert(*record) {
-                    warn!(%error, "failed to persist bypass record");
-                }
-            }
-            ProbeDecision::KeepProbing {
-                consecutive_passes,
-                required,
-                record,
-            } => {
-                debug!(worker = %worker_id, consecutive_passes, required, "recovery probe passed; keep probing");
-                remediation::record_bypass_transition(BypassTransition::KeepProbing);
-                if let Err(error) = store.upsert(*record) {
-                    warn!(%error, "failed to persist bypass record");
-                }
-            }
-            ProbeDecision::ReadyForCanary { record } => {
-                info!(worker = %worker_id, "recovery probes passed; running canary");
-                remediation::record_bypass_transition(BypassTransition::ReadyForCanary);
-                if worker.recover_to_canary().await.is_err() {
-                    // Lifecycle wasn't TemporaryBypass (e.g. it was reconciled or
-                    // raced); re-quarantine then advance so record and lifecycle
-                    // stay in lockstep.
-                    worker.enter_bypass(record.failure_class).await;
-                    let _ = worker.recover_to_canary().await;
-                }
-                if let Err(error) = store.upsert((*record).clone()) {
-                    warn!(%error, "failed to persist canary-pending bypass record");
-                    worker.enter_bypass(record.failure_class).await;
-                    return;
-                }
-                drop(endpoint);
+        let decision = decide_probe(
+            record.clone(),
+            &observation.probe,
+            now_ms,
+            u64::try_from(self.config.check_interval.as_millis()).unwrap_or(u64::MAX),
+        );
+        let canary_record = before_recovery_commit(publication_deadline, async {
+            let mut store = self.store.lock().await;
+            let Some(endpoint) = worker.lock_current_endpoint(&snapshot).await else {
                 drop(store);
-                let outcome = tokio::select! {
-                    outcome = self.prober.canary(worker.clone()) => outcome,
-                    _ = endpoint_changes.changed() => {
-                        self.interrupted_trial(&worker, &snapshot, record.as_ref(), now_ms).await;
-                        return;
-                    }
-                };
-                let mut store = self.store.lock().await;
-                let Some(_endpoint) = worker.lock_current_endpoint(&snapshot).await else {
-                    drop(store);
-                    let _ = self
-                        .current_record(&worker, now_ms, Some(record.as_ref()))
-                        .await;
-                    debug!(worker = %worker_id, "discarding canary from a replaced endpoint");
-                    return;
-                };
-                if store.get(&worker_id) != Some(record.as_ref())
-                    || worker.lifecycle().await.admin == AdminIntent::Disabled
-                {
-                    debug!(worker = %worker_id, "discarding canary superseded by a new failure or operator action");
-                    return;
-                }
-                // Remediation observability (bead 14.5): record the canary result.
-                remediation::record_canary(outcome);
-                let expected = (*record).clone();
-                match decide_canary(*record, outcome, now_ms) {
-                    CanaryDecision::Rejoin => {
-                        if self.rejoin(&worker, &mut store, &expected, &snapshot).await {
-                            info!(worker = %worker_id, "canary passed; rejoined worker");
-                        }
-                    }
-                    CanaryDecision::Relapse { record } => {
-                        warn!(worker = %worker_id, "canary failed; relapsing into bypass");
-                        remediation::record_bypass_transition(BypassTransition::Relapse);
-                        worker.enter_bypass(record.failure_class).await;
-                        if let Err(error) = store.upsert(*record) {
-                            warn!(%error, "failed to persist bypass record");
-                        }
-                    }
-                }
+                let _ = self.current_record(&worker, now_ms, Some(&record)).await;
+                debug!(worker = %worker_id, "discarding recovery probe from a replaced endpoint");
+                return None;
+            };
+            if store.get(&worker_id) != Some(&record) {
+                return None;
             }
-            ProbeDecision::Rejoin => {
-                let expected = store
-                    .get(&worker_id)
-                    .cloned()
-                    .expect("record compared above");
-                if self.rejoin(&worker, &mut store, &expected, &snapshot).await {
+            if matches!(decision, ProbeDecision::Rejoin) {
+                drop(endpoint);
+                if self
+                    .rejoin(
+                        &mut store,
+                        RecoveryPublication {
+                            worker: &worker,
+                            record: &record,
+                            endpoint: &snapshot,
+                            admission: &admission,
+                            deadline: publication_deadline,
+                            telemetry_valid_until: observation.telemetry_valid_until,
+                        },
+                    )
+                    .await
+                {
                     info!(worker = %worker_id, "recovery criteria met (no canary required); rejoined worker");
                 }
+                return None;
             }
-        }
+            let _publication = worker.lock_network_publication(&admission).await?;
+            worker
+                .with_recovery_state_before(publication_deadline, &admission, |lifecycle, _, _| {
+                    if store.get(&worker_id) != Some(&record)
+                        || lifecycle.admin == AdminIntent::Disabled
+                        || Instant::now() >= publication_deadline
+                        || (observation.probe.fully_healthy() && !observation.current())
+                    {
+                        debug!(worker = %worker_id, "discarding expired or superseded recovery evidence");
+                        return None;
+                    }
+                    match decision {
+                        ProbeDecision::StayBypassed {
+                            failed_dimension,
+                            record,
+                        } => {
+                            debug!(worker = %worker_id, dimension = %failed_dimension, "recovery probe failed; staying bypassed");
+                            remediation::record_bypass_transition(BypassTransition::StayBypassed);
+                            lifecycle.enter_bypass(record.failure_class);
+                            if let Err(error) = store.upsert(*record) {
+                                warn!(%error, "failed to persist bypass record");
+                            }
+                            None
+                        }
+                        ProbeDecision::KeepProbing {
+                            consecutive_passes,
+                            required,
+                            record,
+                        } => {
+                            info!(worker = %worker_id, consecutive_passes, required,
+                                next_probe_unix_ms = record.next_probe_unix_ms,
+                                "recovery probe passed; confirmation scheduled");
+                            remediation::record_bypass_transition(BypassTransition::KeepProbing);
+                            if let Err(error) = store.upsert(*record) {
+                                warn!(%error, "failed to persist bypass record");
+                            }
+                            None
+                        }
+                        ProbeDecision::ReadyForCanary { record } => {
+                            info!(worker = %worker_id, "recovery probes passed; running canary");
+                            remediation::record_bypass_transition(BypassTransition::ReadyForCanary);
+                            if lifecycle.recover_to_canary().is_err() {
+                                lifecycle.enter_bypass(record.failure_class);
+                                let _ = lifecycle.recover_to_canary();
+                            }
+                            if let Err(error) = store.upsert((*record).clone()) {
+                                warn!(%error, "failed to persist canary-pending bypass record");
+                                lifecycle.enter_bypass(record.failure_class);
+                                return None;
+                            }
+                            Some(*record)
+                        }
+                        ProbeDecision::Rejoin => unreachable!("retirement was staged above"),
+                    }
+                })
+                .await
+                .flatten()
+        })
+        .await
+        .flatten();
+        let Some(record) = canary_record else {
+            return;
+        };
+
+        // The phase retains its existing busy-worker allowance, but all of it
+        // must fit inside the trial captured before the first local wait.
+        let Some(canary_deadline) =
+            Instant::now().checked_add(recovery_canary_budget(&self.config))
+        else {
+            return;
+        };
+        let canary_deadline = canary_deadline.min(deadlines.trial);
+        let outcome = if observation.current() && Instant::now() < canary_deadline {
+            match before_recovery_deadline(
+                canary_deadline,
+                admission.run(self.prober.canary(worker.clone(), canary_deadline)),
+            )
+            .await
+            {
+                Some(Some(outcome)) => outcome,
+                Some(None) => {
+                    self.interrupted_trial(&worker, &snapshot, &record, now_ms)
+                        .await;
+                    return;
+                }
+                None => CanaryOutcome::Failed,
+            }
+        } else {
+            CanaryOutcome::Failed
+        };
+        // A timely canary cannot renew telemetry observed by the capability
+        // probe. A later trial must collect fresh evidence before readmission.
+        let outcome = if observation.current() {
+            outcome
+        } else {
+            CanaryOutcome::Failed
+        };
+        let publication_deadline = if outcome == CanaryOutcome::Passed {
+            canary_deadline
+        } else {
+            deadlines.failure_publication(canary_deadline)
+        };
+        let _ = before_recovery_commit(publication_deadline, async {
+            let mut store = self.store.lock().await;
+            let Some(endpoint) = worker.lock_current_endpoint(&snapshot).await else {
+                drop(store);
+                let _ = self.current_record(&worker, now_ms, Some(&record)).await;
+                debug!(worker = %worker_id, "discarding canary from a replaced endpoint");
+                return;
+            };
+            if store.get(&worker_id) != Some(&record) {
+                return;
+            }
+            if outcome == CanaryOutcome::Passed {
+                drop(endpoint);
+                if self
+                    .rejoin(
+                        &mut store,
+                        RecoveryPublication {
+                            worker: &worker,
+                            record: &record,
+                            endpoint: &snapshot,
+                            admission: &admission,
+                            deadline: publication_deadline,
+                            telemetry_valid_until: observation.telemetry_valid_until,
+                        },
+                    )
+                    .await
+                {
+                    remediation::record_canary(outcome);
+                    info!(worker = %worker_id, "canary passed; rejoined worker");
+                }
+                return;
+            }
+            let Some(_publication) = worker.lock_network_publication(&admission).await else {
+                return;
+            };
+            let _ = worker
+                .with_recovery_state_before(publication_deadline, &admission, |lifecycle, _, _| {
+                    if store.get(&worker_id) != Some(&record)
+                        || lifecycle.admin == AdminIntent::Disabled
+                        || Instant::now() >= publication_deadline
+                        || (outcome == CanaryOutcome::Passed && !observation.current())
+                    {
+                        debug!(worker = %worker_id, "discarding expired or superseded canary evidence");
+                        return;
+                    }
+                    remediation::record_canary(outcome);
+                    match decide_canary(record.clone(), outcome, now_ms) {
+                        CanaryDecision::Rejoin => unreachable!("retirement was staged above"),
+                        CanaryDecision::Relapse { record } => {
+                            warn!(worker = %worker_id, "canary failed; relapsing into bypass");
+                            remediation::record_bypass_transition(BypassTransition::Relapse);
+                            lifecycle.enter_bypass(record.failure_class);
+                            if let Err(error) = store.upsert(*record) {
+                                warn!(%error, "failed to persist bypass record");
+                            }
+                        }
+                    }
+                })
+                .await;
+        })
+        .await;
     }
 
-    /// Drive the worker back to fully healthy, reconcile the selection-side
-    /// circuit breaker, and drop the record. For the no-canary path the worker
-    /// is still `TemporaryBypass`, so step it through the legal transitions; for
-    /// the canary path it is already `RecoveredPendingCanary`.
-    /// Callers hold both the store lock and the matching endpoint read guard
-    /// through retirement and the live transition.
+    /// Stage durable retirement before taking any live destination. The
+    /// original deadline, telemetry age and authority are revalidated after
+    /// staging and all queued locks, immediately before the atomic rename.
+    /// Once renamed, directory sync settles that transaction synchronously;
+    /// it never authorizes another command or renews its evidence.
     async fn rejoin(
         &self,
-        worker: &Arc<WorkerState>,
         store: &mut BypassRecordStore,
-        expected: &BypassRecord,
-        endpoint: &WorkerEndpointSnapshot,
+        publication: RecoveryPublication<'_>,
     ) -> bool {
-        if self.history.as_ref().is_some_and(|history| {
-            history.has_pending_disk_fault_for_endpoint(&WorkerEndpointIdentity::from_config(
-                &endpoint.config,
-            ))
-        }) {
+        if !publication.current()
+            || store.get(&publication.record.worker_id) != Some(publication.record)
+        {
             return false;
         }
-        // Keep admission closed if durable retirement fails. `remove` updates
-        // the in-memory map before writing, so restore that map on an error.
-        if let Err(error) = store.remove(&expected.worker_id) {
-            let _ = store.upsert(expected.clone());
-            warn!(%error, "failed to retire bypass record; worker remains quarantined");
+        if let Some(history) = &self.history
+            && let Err(error) = history.retain_cancel_incidents(publication.record)
+        {
+            warn!(%error, "cannot preserve cancellation incidents; retaining worker bypass");
             return false;
         }
-        if worker.is_canary_pending().await {
-            let _ = worker.promote_from_canary().await;
-        } else {
-            let _ = worker.recover_to_canary().await;
-            let _ = worker.promote_from_canary().await;
+        let prepared = match store.prepare_remove(&publication.record.worker_id) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return false,
+            Err(error) => {
+                warn!(%error, "failed to stage bypass retirement; worker remains quarantined");
+                return false;
+            }
+        };
+        if !publication.current() {
+            return false;
         }
-        // The bypass opened the selection-side circuit (WorkerState.circuit) for
-        // this worker; close it so the rejoined worker is actually schedulable.
-        worker.close_circuit().await;
-        remediation::record_bypass_transition(BypassTransition::Rejoin);
-        remediation::record_self_healing(
-            SelfHealingAction::WorkerRejoin,
-            SelfHealingOutcome::Success,
-        );
-        true
+        let Some(_endpoint) = publication
+            .worker
+            .lock_current_endpoint(publication.endpoint)
+            .await
+        else {
+            return false;
+        };
+        let Some(_network) = publication
+            .worker
+            .lock_network_publication(publication.admission)
+            .await
+        else {
+            return false;
+        };
+        publication
+            .worker
+            .with_recovery_state_before(
+                publication.deadline,
+                publication.admission,
+                |lifecycle, circuit, last_error| {
+                    if lifecycle.admin == AdminIntent::Disabled || !publication.current() {
+                        return false;
+                    }
+                    let mut recovered = *lifecycle;
+                    if recovered.eligibility != EligibilityState::RecoveredPendingCanary
+                        && recovered.recover_to_canary().is_err()
+                    {
+                        return false;
+                    }
+                    if recovered.promote_from_canary().is_err() {
+                        return false;
+                    }
+                    let result = prepared.commit(|| {
+                        !self.history.as_ref().is_some_and(|history| {
+                            history.has_pending_disk_fault_for_endpoint(
+                                &WorkerEndpointIdentity::from_config(
+                                    &publication.endpoint.config,
+                                ),
+                            )
+                        }) && publication.current()
+                    });
+                    match result {
+                        Ok(BypassRetirementOutcome::Published {
+                            directory_sync_error: None,
+                        }) => {
+                            // Rename was the authorized commit point. Do not
+                            // reinterpret an already-published transaction as
+                            // unchanged if its directory sync consumed time.
+                            *lifecycle = recovered;
+                            circuit.close();
+                            *last_error = None;
+                            remediation::record_bypass_transition(BypassTransition::Rejoin);
+                            remediation::record_self_healing(
+                                SelfHealingAction::WorkerRejoin,
+                                SelfHealingOutcome::Success,
+                            );
+                            true
+                        }
+                        Ok(BypassRetirementOutcome::Published {
+                            directory_sync_error: Some(error),
+                        }) => {
+                            warn!(%error, "bypass retirement renamed but durability is unconfirmed; retaining live quarantine");
+                            false
+                        }
+                        Ok(BypassRetirementOutcome::NotPublished) => false,
+                        Err(error) => {
+                            warn!(%error, "failed to retire bypass record; worker remains quarantined");
+                            false
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -1334,17 +2378,93 @@ mod tests {
     }
 
     impl RecoveryProber for FakeProber {
-        async fn probe(&self, _worker: Arc<WorkerState>, _record: BypassRecord) -> RecoveryProbe {
-            self.probes
-                .lock()
-                .await
-                .pop_front()
-                .unwrap_or(self.default_probe)
+        async fn probe(
+            &self,
+            _worker: Arc<WorkerState>,
+            _record: BypassRecord,
+            _deadline: Instant,
+        ) -> RecoveryObservation {
+            RecoveryObservation::fixture(
+                self.probes
+                    .lock()
+                    .await
+                    .pop_front()
+                    .unwrap_or(self.default_probe),
+            )
         }
 
-        async fn canary(&self, _worker: Arc<WorkerState>) -> CanaryOutcome {
+        async fn canary(&self, _worker: Arc<WorkerState>, _deadline: Instant) -> CanaryOutcome {
             self.canary
         }
+    }
+
+    struct GatedRecoveryProber {
+        observation: RecoveryObservation,
+        probe_gate: Option<Arc<tokio::sync::Notify>>,
+        canary_gate: Option<Arc<tokio::sync::Notify>>,
+        probe_calls: std::sync::atomic::AtomicUsize,
+        canary_calls: std::sync::atomic::AtomicUsize,
+        probe_started: tokio::sync::Notify,
+    }
+
+    impl GatedRecoveryProber {
+        fn new(
+            observation: RecoveryObservation,
+            probe_gate: Option<Arc<tokio::sync::Notify>>,
+            canary_gate: Option<Arc<tokio::sync::Notify>>,
+        ) -> Self {
+            Self {
+                observation,
+                probe_gate,
+                canary_gate,
+                probe_calls: std::sync::atomic::AtomicUsize::new(0),
+                canary_calls: std::sync::atomic::AtomicUsize::new(0),
+                probe_started: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    impl RecoveryProber for GatedRecoveryProber {
+        async fn probe(
+            &self,
+            _worker: Arc<WorkerState>,
+            _record: BypassRecord,
+            deadline: Instant,
+        ) -> RecoveryObservation {
+            assert!(
+                Instant::now() < deadline,
+                "an expired trial cannot start a probe"
+            );
+            self.probe_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.probe_started.notify_one();
+            if let Some(gate) = &self.probe_gate {
+                gate.notified().await;
+            }
+            self.observation
+        }
+
+        async fn canary(&self, _worker: Arc<WorkerState>, deadline: Instant) -> CanaryOutcome {
+            assert!(
+                Instant::now() < deadline,
+                "an expired trial cannot start a canary"
+            );
+            self.canary_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(gate) = &self.canary_gate {
+                gate.notified().await;
+            }
+            CanaryOutcome::Passed
+        }
+    }
+
+    async fn pending_recovery<F: std::future::Future>(future: std::pin::Pin<&mut F>) {
+        let mut future = future;
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(future.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
     }
 
     fn worker_config(id: &str) -> WorkerConfig {
@@ -1357,6 +2477,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         }
     }
 
@@ -1382,6 +2503,8 @@ mod tests {
             "disk" => p.disk_ok = false,
             "load" => p.load_ok = false,
             "telemetry" => p.telemetry_ok = false,
+            "process_observation" => p.process_observation_ok = false,
+            "runtime_execution" => p.runtime_execution_ok = false,
             _ => unreachable!(),
         }
         p
@@ -1395,7 +2518,1400 @@ mod tests {
         pool
     }
 
+    async fn confirm_connection(worker: &WorkerState) {
+        worker
+            .record_transport_result(
+                true,
+                Duration::from_secs(30),
+                &rch_common::CircuitBreakerConfig::default(),
+            )
+            .await;
+    }
+
     const T0: u64 = 1_700_000_000_000;
+
+    fn settled_release_request(
+        build: &crate::history::ActiveBuildState,
+    ) -> rch_common::ReleaseRequest {
+        serde_json::from_value(serde_json::json!({
+            "worker_id": build.worker_id,
+            "slots": build.slots,
+            "build_id": build.id,
+            "local_wrapper_id": build.local_wrapper_id,
+            "exit_code": 137,
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settled_fleet_reprobes_without_releasing_an_active_peer_across_restart() {
+        use std::sync::atomic::Ordering;
+
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.jsonl");
+        let bypass_path = directory.path().join("bypasses.json");
+        let ids = ["fleet-1", "fleet-2", "fleet-3", "fleet-4"];
+        let pool = pool_with(&ids).await;
+        let history = Arc::new(BuildHistory::new(100).with_persistence(history_path.clone()));
+        let store = Arc::new(Mutex::new(BypassRecordStore::with_path(&bypass_path)));
+        let mut abandoned = Vec::new();
+        for (index, (id, slots)) in [
+            ("fleet-1", 2),
+            ("fleet-1", 1),
+            ("fleet-1", 1),
+            ("fleet-2", 2),
+            ("fleet-2", 2),
+            ("fleet-3", 2),
+            ("fleet-3", 2),
+            ("fleet-4", 1),
+            ("fleet-4", 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+            assert!(worker.reserve_slots(slots).await);
+            let build = history
+                .try_start_active_build_with_waiter(
+                    format!("abandoned-{index}"),
+                    id.into(),
+                    "cargo build".into(),
+                    0,
+                    Some(format!("rchw-abandoned-{index}")),
+                    slots,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    crate::disk_pressure::DiskHeadroomAdmission::default(),
+                    Some(worker.endpoint_snapshot().await),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(!build.remote_command_started());
+            abandoned.push(build);
+        }
+        let peer_worker = pool.get(&WorkerId::new("fleet-4")).await.unwrap();
+        assert!(peer_worker.reserve_slots(2).await);
+        let peer = history
+            .try_start_active_build_with_waiter(
+                "live-peer".into(),
+                "fleet-4".into(),
+                "cargo test".into(),
+                std::process::id(),
+                Some("rchw-live-peer".into()),
+                2,
+                rch_common::BuildLocation::Remote,
+                None,
+                crate::disk_pressure::DiskHeadroomAdmission::default(),
+                Some(peer_worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        history
+            .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                build_id: peer.id,
+                worker_id: WorkerId::new("fleet-4"),
+                hook_pid: None,
+                local_wrapper_id: peer.local_wrapper_id.clone(),
+                remote_pgid_file: Some("/owned/live-peer.pgid".into()),
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .unwrap();
+        for id in ids {
+            let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+            assert_eq!(worker.used_slots(), 4);
+            record_worker_bypass(
+                &store,
+                &worker,
+                BypassFailureClass::ProcessObservation,
+                "unconfirmed cancellation",
+                T0,
+            )
+            .await;
+            let mut record = store.lock().await.get(id).cloned().unwrap();
+            for _ in 0..3 {
+                record.record_failure(T0 + 1, "automatic recovery still unconfirmed");
+            }
+            record.next_probe_unix_ms = u64::MAX;
+            store.lock().await.upsert(record).unwrap();
+        }
+
+        // Restart from real durable history and bypass records. No process-local
+        // endpoint incarnation survives, but every owned slot must survive.
+        let pool = pool_with(&ids).await;
+        let history = Arc::new(BuildHistory::load_from_file(&history_path, 100).unwrap());
+        for active in history.active_builds() {
+            pool.restore_recovered_slots(&WorkerId::new(&active.worker_id), active.slots)
+                .await
+                .unwrap();
+        }
+        let store = Arc::new(Mutex::new(BypassRecordStore::load(&bypass_path)));
+        let mut context = crate::test_daemon_context(pool.clone());
+        Arc::make_mut(&mut context.worker_selector).set_build_history(history.clone());
+        context.history = history.clone();
+        context.bypass_store = Some(store.clone());
+        let failing = BypassRecoveryService::new(
+            pool.clone(),
+            store.clone(),
+            FakeProber::new(
+                Vec::new(),
+                probe_failing("process_observation"),
+                CanaryOutcome::Passed,
+            ),
+            BypassRecoveryConfig::default(),
+        )
+        .with_history(history.clone());
+        failing.reconcile_on_start().await;
+        let mut wake = pool.subscribe_endpoint_changes();
+        let unchanged = store.lock().await.get("fleet-1").cloned().unwrap();
+        let mut wrong_owner = settled_release_request(&abandoned[0]);
+        wrong_owner.local_wrapper_id = Some("rchw-other-build".into());
+        assert!(
+            crate::api::handle_release_worker(&context, wrong_owner)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.lock().await.get("fleet-1"), Some(&unchanged));
+        assert!(!wake.has_changed().unwrap());
+
+        // The production terminal boundary consumes exact, confirmed releases.
+        // Concurrent retries share that boundary and can release each owner once.
+        for build in &abandoned {
+            let request = settled_release_request(build);
+            let (first, retry) = tokio::join!(
+                crate::api::handle_release_worker(&context, request.clone()),
+                crate::api::handle_release_worker(&context, request),
+            );
+            first.unwrap();
+            retry.unwrap();
+        }
+        assert!(wake.has_changed().unwrap());
+        wake.borrow_and_update();
+        assert_eq!(history.active_builds().len(), 1);
+        assert!(
+            history
+                .active_build(peer.id)
+                .unwrap()
+                .remote_command_started()
+        );
+        for id in ids {
+            let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+            assert_eq!(worker.used_slots(), if id == "fleet-4" { 2 } else { 0 });
+            assert_eq!(
+                worker.eligibility().await,
+                EligibilityState::TemporaryBypass
+            );
+            assert!(
+                !worker.reserve_slots(1).await,
+                "free slots are not recovery evidence"
+            );
+            let current = store.lock().await.get(id).cloned().unwrap();
+            assert!(current.probe_due(now_unix_ms()));
+            assert_eq!(current.consecutive_failures, unchanged.consecutive_failures);
+            assert_eq!(current.backoff, unchanged.backoff);
+            assert_eq!(current.auto_rejoin, unchanged.auto_rejoin);
+        }
+
+        // A failed new probe reinstates normal backoff. Replaying all nine
+        // acknowledgments cannot renew the settlement hint or reset failure age.
+        let settled_at = store
+            .lock()
+            .await
+            .all()
+            .iter()
+            .map(|record| record.next_probe_unix_ms)
+            .max()
+            .unwrap();
+        failing.evaluate_once(settled_at).await;
+        let failed: Vec<_> = store.lock().await.all().into_iter().cloned().collect();
+        for build in &abandoned {
+            crate::api::handle_release_worker(&context, settled_release_request(build))
+                .await
+                .unwrap();
+        }
+        assert!(!wake.has_changed().unwrap());
+        assert_eq!(
+            store
+                .lock()
+                .await
+                .all()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            failed
+        );
+
+        // A second restart retains the failed-probe schedule and only the live
+        // peer's slots. Recovery still needs both complete probes and a canary.
+        let pool = pool_with(&ids).await;
+        let restored = Arc::new(BuildHistory::load_from_file(&history_path, 100).unwrap());
+        for active in restored.active_builds() {
+            pool.restore_recovered_slots(&WorkerId::new(&active.worker_id), active.slots)
+                .await
+                .unwrap();
+        }
+        let store = Arc::new(Mutex::new(BypassRecordStore::load(&bypass_path)));
+        let healthy = BypassRecoveryService::new(
+            pool.clone(),
+            store.clone(),
+            GatedRecoveryProber::new(
+                RecoveryObservation::fixture(RecoveryProbe::all_ok()),
+                None,
+                None,
+            ),
+            BypassRecoveryConfig::default(),
+        )
+        .with_history(restored.clone());
+        healthy.reconcile_on_start().await;
+        assert_eq!(
+            store
+                .lock()
+                .await
+                .all()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            failed
+        );
+        healthy.evaluate_once(settled_at).await;
+        assert_eq!(healthy.prober.probe_calls.load(Ordering::SeqCst), 0);
+        let due = failed
+            .iter()
+            .map(|record| record.next_probe_unix_ms)
+            .max()
+            .unwrap();
+        healthy.evaluate_once(due).await;
+        assert_eq!(healthy.prober.probe_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(healthy.prober.canary_calls.load(Ordering::SeqCst), 0);
+        let next = store
+            .lock()
+            .await
+            .all()
+            .iter()
+            .map(|record| record.next_probe_unix_ms)
+            .max()
+            .unwrap();
+        healthy.evaluate_once(due).await;
+        assert_eq!(healthy.prober.probe_calls.load(Ordering::SeqCst), 4);
+        healthy.evaluate_once(next).await;
+        assert_eq!(healthy.prober.probe_calls.load(Ordering::SeqCst), 8);
+        assert_eq!(healthy.prober.canary_calls.load(Ordering::SeqCst), 4);
+        assert!(store.lock().await.all().is_empty());
+        assert!(BypassRecordStore::load(&bypass_path).all().is_empty());
+        assert!(restored.active_build(peer.id).is_some());
+        for id in ids {
+            let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+            let remaining = if id == "fleet-4" { 2 } else { 4 };
+            assert!(worker.lifecycle().await.is_schedulable());
+            assert_eq!(worker.available_slots().await, remaining);
+            assert!(worker.reserve_slots(remaining).await);
+            assert!(!worker.reserve_slots(1).await);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_wake_preserves_an_inflight_probe_and_success_spacing() {
+        use std::sync::atomic::Ordering;
+
+        let pool = pool_with(&["settled-pending"]).await;
+        let worker = pool.get(&WorkerId::new("settled-pending")).await.unwrap();
+        let endpoint = worker.endpoint_snapshot().await;
+        let store = store();
+        record_worker_bypass(&store, &worker, BypassFailureClass::Ssh, "down", T0).await;
+        let original = store.lock().await.get("settled-pending").cloned().unwrap();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let service = BypassRecoveryService::new(
+            pool.clone(),
+            store.clone(),
+            GatedRecoveryProber::new(
+                RecoveryObservation::fixture(RecoveryProbe::all_ok()),
+                Some(gate.clone()),
+                None,
+            ),
+            BypassRecoveryConfig::default(),
+        );
+        let scan = tokio::spawn({
+            let service = service.clone();
+            async move { service.evaluate_once(now_unix_ms()).await }
+        });
+        service.prober.probe_started.notified().await;
+        request_recovery_after_settlement(&pool, Some(store.as_ref()), &endpoint).await;
+        service.evaluate_once(now_unix_ms()).await;
+        assert_eq!(service.prober.probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.lock().await.get("settled-pending"), Some(&original));
+        gate.notify_one();
+        scan.await.unwrap();
+        let passed = store.lock().await.get("settled-pending").cloned().unwrap();
+        assert_eq!(passed.consecutive_passes, 1);
+        request_recovery_after_settlement(&pool, Some(store.as_ref()), &endpoint).await;
+        assert_eq!(store.lock().await.get("settled-pending"), Some(&passed));
+        gate.notify_one();
+        service.evaluate_once(passed.next_probe_unix_ms).await;
+        assert_eq!(service.prober.probe_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(service.prober.canary_calls.load(Ordering::SeqCst), 1);
+        assert!(worker.lifecycle().await.is_schedulable());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_hint_queued_on_store_expires_without_changing_schedules() {
+        let pool = pool_with(&["settled-blocked"]).await;
+        let worker = pool.get(&WorkerId::new("settled-blocked")).await.unwrap();
+        let endpoint = worker.endpoint_snapshot().await;
+        let store = store();
+        record_worker_bypass(&store, &worker, BypassFailureClass::Ssh, "down", T0).await;
+        let original = store.lock().await.get("settled-blocked").cloned().unwrap();
+        let held = store.lock().await;
+        let old_due = worker.next_health_probe_in().await;
+        let mut request = Box::pin(request_recovery_after_settlement(
+            &pool,
+            Some(store.as_ref()),
+            &endpoint,
+        ));
+        pending_recovery(request.as_mut()).await;
+        tokio::time::advance(SETTLEMENT_REPROBE_BUDGET).await;
+        request.await;
+        assert_eq!(held.get("settled-blocked"), Some(&original));
+        assert_eq!(worker.next_health_probe_in().await, old_due);
+    }
+
+    #[tokio::test]
+    async fn settlement_hint_persistence_failure_keeps_quarantine_and_durable_accounting() {
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.jsonl");
+        let bypass_path = directory.path().join("bypasses.json");
+        let saved_path = directory.path().join("saved-bypasses.json");
+        let pool = pool_with(&["settled-write-failure"]).await;
+        let worker = pool
+            .get(&WorkerId::new("settled-write-failure"))
+            .await
+            .unwrap();
+        let history = Arc::new(BuildHistory::new(10).with_persistence(history_path.clone()));
+        let mut builds = Vec::new();
+        for (project, slots) in [("settled", 2), ("active-peer", 1)] {
+            assert!(worker.reserve_slots(slots).await);
+            builds.push(
+                history
+                    .try_start_active_build_with_waiter(
+                        project.into(),
+                        "settled-write-failure".into(),
+                        "cargo build".into(),
+                        0,
+                        Some(format!("rchw-{project}")),
+                        slots,
+                        rch_common::BuildLocation::Remote,
+                        None,
+                        crate::disk_pressure::DiskHeadroomAdmission::default(),
+                        Some(worker.endpoint_snapshot().await),
+                    )
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let store = Arc::new(Mutex::new(BypassRecordStore::with_path(&bypass_path)));
+        record_worker_bypass(
+            &store,
+            &worker,
+            BypassFailureClass::ProcessObservation,
+            "retained failure",
+            T0,
+        )
+        .await;
+        let mut original = store
+            .lock()
+            .await
+            .get("settled-write-failure")
+            .cloned()
+            .unwrap();
+        original.next_probe_unix_ms = u64::MAX;
+        store.lock().await.upsert(original.clone()).unwrap();
+        std::fs::rename(&bypass_path, &saved_path).unwrap();
+        std::fs::create_dir(&bypass_path).unwrap();
+        let mut context = crate::test_daemon_context(pool);
+        Arc::make_mut(&mut context.worker_selector).set_build_history(history.clone());
+        context.history = history;
+        context.bypass_store = Some(store.clone());
+        crate::api::handle_release_worker(&context, settled_release_request(&builds[0]))
+            .await
+            .unwrap();
+        let current = store
+            .lock()
+            .await
+            .get("settled-write-failure")
+            .cloned()
+            .unwrap();
+        assert!(current.next_probe_unix_ms < original.next_probe_unix_ms);
+        assert_eq!(current.consecutive_failures, original.consecutive_failures);
+        assert_eq!(current.auto_rejoin, original.auto_rejoin);
+        assert_eq!(
+            worker.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+        assert_eq!(worker.used_slots(), 1);
+        assert!(!worker.reserve_slots(1).await);
+        let history = BuildHistory::load_from_file(&history_path, 10).unwrap();
+        assert!(history.has_terminal_build(builds[0].id));
+        assert!(history.active_build(builds[1].id).is_some());
+        assert_eq!(
+            BypassRecordStore::load(&saved_path).get("settled-write-failure"),
+            Some(&original)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_deadlines_preserve_defaults_and_cap_complete_trials() {
+        let config = BypassRecoveryConfig::default();
+        let ordinary = BypassRecord::new("css", "h", "u", BypassFailureClass::Ssh, T0);
+        let observation =
+            BypassRecord::new("css", "h", "u", BypassFailureClass::ProcessObservation, T0);
+        assert_eq!(
+            recovery_probe_budget(&config, &ordinary),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            recovery_probe_budget(&config, &observation),
+            Duration::from_secs(170)
+        );
+        assert_eq!(recovery_canary_budget(&config), Duration::from_secs(50));
+        for record in [ordinary, observation] {
+            let config = BypassRecoveryConfig {
+                probe_timeout: Duration::MAX,
+                ..Default::default()
+            };
+            let started = Instant::now();
+            let deadlines = RecoveryDeadlines::new(&config, &record).unwrap();
+            assert_eq!(deadlines.probe - started, MAX_CONTROL_TIMEOUT);
+            assert_eq!(deadlines.trial - started, MAX_CONTROL_TIMEOUT);
+            assert_eq!(
+                deadlines.finish - deadlines.trial,
+                RECOVERY_FAILURE_PUBLICATION_ALLOWANCE
+            );
+            assert_eq!(
+                deadlines.failure_publication(deadlines.trial),
+                deadlines.finish
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_expiry_wins_before_polling_a_ready_remote_continuation() {
+        for elapsed in [
+            Duration::from_millis(19),
+            Duration::from_millis(20),
+            Duration::from_millis(21),
+        ] {
+            let release = tokio::sync::Notify::new();
+            let continued = std::cell::Cell::new(false);
+            let mut operation = Box::pin(before_recovery_deadline(
+                Instant::now() + Duration::from_millis(20),
+                async {
+                    release.notified().await;
+                    continued.set(true);
+                },
+            ));
+            pending_recovery(operation.as_mut()).await;
+            tokio::time::advance(elapsed).await;
+            release.notify_one();
+            assert_eq!(
+                operation.await.is_some(),
+                elapsed < Duration::from_millis(20)
+            );
+            assert_eq!(continued.get(), elapsed < Duration::from_millis(20));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_recovery_setup_expires_without_starting_or_charging_a_probe() {
+        for lateness in [Duration::ZERO, Duration::from_millis(1)] {
+            let pool = pool_with(&["queued-recovery"]).await;
+            let worker = pool.get(&WorkerId::new("queued-recovery")).await.unwrap();
+            let store = store();
+            record_worker_bypass(&store, &worker, BypassFailureClass::Ssh, "original", T0).await;
+            let original = store.lock().await.get("queued-recovery").cloned().unwrap();
+            let service = BypassRecoveryService::new(
+                pool,
+                store.clone(),
+                GatedRecoveryProber::new(
+                    RecoveryObservation::fixture(RecoveryProbe::all_ok()),
+                    None,
+                    None,
+                ),
+                BypassRecoveryConfig {
+                    probe_timeout: Duration::from_millis(10),
+                    ..Default::default()
+                },
+            );
+            let config = worker.config.write().await;
+            let mut evaluation = Box::pin(service.evaluate_record(original.clone(), T0 + 60_000));
+            pending_recovery(evaluation.as_mut()).await;
+            tokio::time::advance(Duration::from_millis(20) + lateness).await;
+            drop(config);
+            evaluation.await;
+            assert_eq!(
+                service
+                    .prober
+                    .probe_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            assert_eq!(
+                service
+                    .prober
+                    .canary_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            assert_eq!(store.lock().await.get("queued-recovery"), Some(&original));
+            assert_eq!(
+                worker.eligibility().await,
+                EligibilityState::TemporaryBypass
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_fleet_recovery_uses_the_same_initial_deadline() {
+        let pool = pool_with(&["fleet-queued"]).await;
+        let worker = pool.get(&WorkerId::new("fleet-queued")).await.unwrap();
+        let store = store();
+        record_worker_bypass(&store, &worker, BypassFailureClass::Ssh, "retained", T0).await;
+        let original = store.lock().await.get("fleet-queued").cloned().unwrap();
+        let service = BypassRecoveryService::new(
+            pool,
+            store.clone(),
+            GatedRecoveryProber::new(
+                RecoveryObservation::fixture(RecoveryProbe::all_ok()),
+                None,
+                None,
+            ),
+            BypassRecoveryConfig {
+                probe_timeout: Duration::from_millis(10),
+                ..Default::default()
+            },
+        );
+        let permits = service
+            .probe_limit
+            .clone()
+            .acquire_many_owned(u32::try_from(MAX_CONCURRENT_RECOVERY_PROBES).unwrap())
+            .await
+            .unwrap();
+        let mut evaluation = Box::pin(service.evaluate_record(original.clone(), T0 + 60_000));
+        pending_recovery(evaluation.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(20)).await;
+        drop(permits);
+        evaluation.await;
+        assert_eq!(
+            service
+                .prober
+                .probe_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(store.lock().await.get("fleet-queued"), Some(&original));
+        assert_eq!(
+            service.probe_limit.available_permits(),
+            MAX_CONCURRENT_RECOVERY_PROBES
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_recovery_publication_cannot_rejoin_at_or_after_its_original_deadline() {
+        for during_canary in [false, true] {
+            let allowance = if during_canary {
+                Duration::from_secs(50)
+            } else {
+                Duration::from_millis(20)
+            };
+            for elapsed in [
+                allowance - Duration::from_millis(1),
+                allowance,
+                allowance + Duration::from_millis(1),
+            ] {
+                let pool = pool_with(&["publication-recovery"]).await;
+                let worker = pool
+                    .get(&WorkerId::new("publication-recovery"))
+                    .await
+                    .unwrap();
+                assert!(worker.reserve_slots(1).await);
+                let store = store();
+                record_worker_bypass(
+                    &store,
+                    &worker,
+                    BypassFailureClass::Ssh,
+                    "retained incident",
+                    T0,
+                )
+                .await;
+                worker.open_circuit().await;
+                worker.set_error("retained command failure".into()).await;
+                let mut original = store
+                    .lock()
+                    .await
+                    .get("publication-recovery")
+                    .cloned()
+                    .unwrap();
+                original.auto_rejoin.required_consecutive_passes = 1;
+                original.auto_rejoin.canary_required = during_canary;
+                store.lock().await.upsert(original.clone()).unwrap();
+                let release = Arc::new(tokio::sync::Notify::new());
+                let service = BypassRecoveryService::new(
+                    pool.clone(),
+                    store.clone(),
+                    GatedRecoveryProber::new(
+                        RecoveryObservation::fixture(RecoveryProbe::all_ok()),
+                        (!during_canary).then(|| release.clone()),
+                        during_canary.then(|| release.clone()),
+                    ),
+                    BypassRecoveryConfig {
+                        probe_timeout: Duration::from_millis(10),
+                        ..Default::default()
+                    },
+                );
+                let mut evaluation = Box::pin(service.evaluate_record(original, T0 + 60_000));
+                pending_recovery(evaluation.as_mut()).await;
+                assert_eq!(
+                    service
+                        .prober
+                        .probe_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    1
+                );
+                assert_eq!(
+                    service
+                        .prober
+                        .canary_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    usize::from(during_canary)
+                );
+                // The transport has returned complete healthy evidence. Queue
+                // only local publication; expiry must not retire quarantine.
+                let records = store.lock().await;
+                let retained = records.get("publication-recovery").cloned().unwrap();
+                let path = records.path().to_path_buf();
+                release.notify_one();
+                pending_recovery(evaluation.as_mut()).await;
+                tokio::time::advance(elapsed).await;
+                drop(records);
+                evaluation.await;
+                let timely = elapsed < allowance;
+                assert_eq!(worker.lifecycle().await.is_schedulable(), timely);
+                assert_eq!(
+                    worker.used_slots(),
+                    1,
+                    "old build ownership must survive recovery"
+                );
+                assert_eq!(store.lock().await.contains("publication-recovery"), !timely);
+                if !timely {
+                    assert_eq!(
+                        store.lock().await.get("publication-recovery"),
+                        Some(&retained)
+                    );
+                    assert_eq!(
+                        BypassRecordStore::load(&path).get("publication-recovery"),
+                        Some(&retained)
+                    );
+                    assert_eq!(
+                        worker.circuit_stats().await.state(),
+                        rch_common::CircuitState::Open
+                    );
+                    assert_eq!(
+                        worker.last_error().await.as_deref(),
+                        Some("retained command failure")
+                    );
+                    let fresh = BypassRecoveryService::new(
+                        pool,
+                        store.clone(),
+                        FakeProber::new(vec![], RecoveryProbe::all_ok(), CanaryOutcome::Passed),
+                        BypassRecoveryConfig::default(),
+                    );
+                    fresh.evaluate_once(T0 + 120_000).await;
+                    assert!(!store.lock().await.contains("publication-recovery"));
+                    assert!(worker.lifecycle().await.is_schedulable());
+                    assert_eq!(worker.used_slots(), 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canary_wait_never_renews_the_original_telemetry_lifetime() {
+        for elapsed in [
+            Duration::from_millis(49),
+            Duration::from_millis(50),
+            Duration::from_millis(51),
+        ] {
+            let pool = pool_with(&["telemetry-recovery"]).await;
+            let worker = pool
+                .get(&WorkerId::new("telemetry-recovery"))
+                .await
+                .unwrap();
+            let store = store();
+            record_worker_bypass(&store, &worker, BypassFailureClass::Ssh, "old", T0).await;
+            let mut record = store
+                .lock()
+                .await
+                .get("telemetry-recovery")
+                .cloned()
+                .unwrap();
+            record.auto_rejoin.required_consecutive_passes = 1;
+            record.auto_rejoin.canary_required = true;
+            store.lock().await.upsert(record.clone()).unwrap();
+            let release = Arc::new(tokio::sync::Notify::new());
+            let service = BypassRecoveryService::new(
+                pool,
+                store.clone(),
+                GatedRecoveryProber::new(
+                    RecoveryObservation {
+                        probe: RecoveryProbe::all_ok(),
+                        telemetry_valid_until: Some(Instant::now() + Duration::from_millis(50)),
+                    },
+                    None,
+                    Some(release.clone()),
+                ),
+                BypassRecoveryConfig::default(),
+            );
+            let mut evaluation = Box::pin(service.evaluate_record(record, T0 + 60_000));
+            pending_recovery(evaluation.as_mut()).await;
+            assert_eq!(
+                service
+                    .prober
+                    .canary_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            tokio::time::advance(elapsed).await;
+            release.notify_one();
+            evaluation.await;
+            let timely = elapsed < Duration::from_millis(50);
+            assert_eq!(worker.lifecycle().await.is_schedulable(), timely);
+            assert_eq!(store.lock().await.contains("telemetry-recovery"), !timely);
+            if !timely {
+                let records = store.lock().await;
+                let record = records.get("telemetry-recovery").unwrap();
+                assert_eq!(record.state, BypassState::TemporaryBypass);
+                assert_eq!(record.consecutive_passes, 0);
+                assert_eq!(
+                    worker.eligibility().await,
+                    EligibilityState::TemporaryBypass
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn expired_recovery_continuation_cannot_start_a_native_control_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("control-started");
+        let release = tokio::sync::Notify::new();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let start = || async {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg("printf started > \"$1\"")
+                .arg("rch-recovery-test")
+                .arg(&marker);
+            let mut child = rch_common::ssh::OwnedProcessGroup::spawn(&mut command).unwrap();
+            child.wait().await.unwrap()
+        };
+        let mut operation = Box::pin(before_recovery_deadline(deadline, async {
+            release.notified().await;
+            start().await
+        }));
+        pending_recovery(operation.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(20)).await;
+        release.notify_one();
+        assert!(operation.await.is_none());
+        assert!(
+            !marker.exists(),
+            "a late ready continuation may not spawn the control"
+        );
+        tokio::time::resume();
+        let status = before_recovery_deadline(Instant::now() + Duration::from_secs(5), start())
+            .await
+            .expect("a fresh bounded native attempt should finish");
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "started");
+    }
+
+    #[test]
+    fn process_observation_probe_requires_a_complete_successful_receipt() {
+        for (exit_code, stdout, expected) in [
+            (0, "RCH_PROCESS_HEALTH_V1\n", true),
+            (255, "RCH_PROCESS_HEALTH_V1\n", false),
+            (0, "health_check\n", false),
+            (0, "RCH_PROCESS_HEALTH_V1\nRCH_PROCESS_HEALTH_V1\n", false),
+            (0, "", false),
+        ] {
+            assert_eq!(
+                process_observation_probe_passed(&rch_common::CommandResult {
+                    exit_code,
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                }),
+                expected,
+                "exit={exit_code}, stdout={stdout:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_execution_probe_requires_fresh_compile_run_receipt() {
+        let valid = serde_json::json!({
+            "schema_version": 1,
+            "probe": "rust_compile_run",
+            "compiled": true,
+            "executed": true,
+            "output_verified": true,
+        });
+        let mut cases = vec![
+            (0, valid.to_string(), true),
+            (132, valid.to_string(), false),
+        ];
+        for field in ["compiled", "executed", "output_verified"] {
+            let mut failed = valid.clone();
+            failed[field] = serde_json::json!(false);
+            cases.push((0, failed.to_string(), false));
+            failed.as_object_mut().unwrap().remove(field);
+            cases.push((0, failed.to_string(), false));
+        }
+        let mut wrong_version = valid.clone();
+        wrong_version["schema_version"] = serde_json::json!(2);
+        cases.push((0, wrong_version.to_string(), false));
+        let mut wrong_probe = valid.clone();
+        wrong_probe["probe"] = serde_json::json!("rustc_version");
+        cases.push((0, wrong_probe.to_string(), false));
+        let mut extra = valid.clone();
+        extra["cached"] = serde_json::json!(true);
+        cases.push((0, extra.to_string(), false));
+        cases.extend([
+            (0, "rustc 1.100.0\n".into(), false),
+            (0, String::new(), false),
+            (0, format!("{valid}\n{valid}"), false),
+            (0, format!("{}{valid}", " ".repeat(4096)), false),
+            (0, r#"{"schema_version":1,"probe":"rust_compile_run","compiled":false,"compiled":true,"executed":true,"output_verified":true}"#.into(), false),
+        ]);
+        for (exit_code, stdout, expected) in cases {
+            assert_eq!(
+                runtime_execution_probe_passed(&rch_common::CommandResult {
+                    exit_code,
+                    stdout: stdout.clone(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                }),
+                expected,
+                "exit={exit_code}, stdout={stdout:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn capability_success_never_satisfies_runtime_execution_recovery() {
+        let config = BypassRecoveryConfig::default();
+        for class in [
+            BypassFailureClass::RuntimeExecution,
+            BypassFailureClass::Ssh,
+        ] {
+            let record = BypassRecord::new("css", "h", "u", class, T0)
+                .with_detail(RUNTIME_EXECUTION_REQUIRED, "rust_compile_run_v1");
+            let probe =
+                assess_recovery_probe_facts(&facts_all_good(), Some(1.0), true, &config, &record);
+            assert!(probe.ssh_ok && probe.toolchain_ok && probe.telemetry_ok);
+            assert!(!probe.fully_healthy());
+            assert_eq!(probe.first_failure(), Some("runtime_execution"));
+            assert_eq!(
+                recovery_probe_budget(&config, &record),
+                BUSY_WORKER_CONTROL_TIMEOUT.saturating_mul(2) + RUNTIME_EXECUTION_PROBE_TIMEOUT,
+            );
+            let combined = record.with_detail(PROCESS_OBSERVATION_REQUIRED, "scoped_lifecycle_v1");
+            assert_eq!(
+                recovery_probe_budget(&config, &combined),
+                (BUSY_WORKER_CONTROL_TIMEOUT.saturating_mul(2)
+                    + RUNTIME_EXECUTION_PROBE_TIMEOUT
+                    + PROCESS_OBSERVATION_PROBE_TIMEOUT)
+                    .min(MAX_CONTROL_TIMEOUT),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_execution_obligation_survives_restart_until_two_fresh_passes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bypass.json");
+        let pool = pool_with(&["css"]).await;
+        let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+        let store = Arc::new(Mutex::new(BypassRecordStore::with_path(&path)));
+        let endpoint = worker.endpoint_snapshot().await;
+        for (incident, now) in [("job-1", T0), ("job-1", T0 + 1), ("job-2", T0 + 2)] {
+            record_runtime_execution_failure(&store, &worker, &endpoint, incident, now)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.lock().await.get("css").unwrap().consecutive_failures,
+            2
+        );
+        let restarted_pool = pool_with(&["css"]).await;
+        let restarted = restarted_pool.get(&WorkerId::new("css")).await.unwrap();
+        assert!(restarted.reserve_slots(1).await);
+        let restored = Arc::new(Mutex::new(BypassRecordStore::load(&path)));
+        let service = BypassRecoveryService::new(
+            restarted_pool,
+            restored.clone(),
+            FakeProber::new(
+                vec![
+                    RecoveryProbe::all_ok(),
+                    probe_failing("runtime_execution"),
+                    RecoveryProbe::all_ok(),
+                    RecoveryProbe::all_ok(),
+                ],
+                probe_failing("runtime_execution"),
+                CanaryOutcome::Passed,
+            ),
+            BypassRecoveryConfig::default(),
+        );
+        service.reconcile_on_start().await;
+        assert!(!restarted.lifecycle().await.is_schedulable());
+        for round in 0..4 {
+            let due = restored.lock().await.get("css").unwrap().next_probe_unix_ms;
+            service.evaluate_once(due).await;
+            assert_eq!(restarted.lifecycle().await.is_schedulable(), round == 3);
+            assert_eq!(
+                restarted.used_slots(),
+                1,
+                "health recovery cannot retire an owner"
+            );
+        }
+        assert!(!restored.lock().await.contains("css"));
+        assert!(!BypassRecordStore::load(path).contains("css"));
+    }
+
+    #[tokio::test]
+    async fn later_incidents_preserve_independent_runtime_and_process_obligations() {
+        let pool = pool_with(&["css"]).await;
+        let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+        let endpoint = worker.endpoint_snapshot().await;
+        let store = store();
+        record_runtime_execution_failure(&store, &worker, &endpoint, "job-1", T0)
+            .await
+            .unwrap();
+        record_process_observation_failure(&store, &worker, &endpoint, "job-1", T0 + 1)
+            .await
+            .unwrap();
+        for class in [
+            BypassFailureClass::Ssh,
+            BypassFailureClass::DiskInodePressure,
+        ] {
+            record_worker_bypass(&store, &worker, class, "another failure", T0 + 2).await;
+            let record = store.lock().await.get("css").cloned().unwrap();
+            assert!(runtime_execution_required(&record));
+            assert!(process_observation_required(&record));
+            let probe = assess_recovery_probe_facts(
+                &facts_all_good(),
+                Some(1.0),
+                true,
+                &BypassRecoveryConfig::default(),
+                &record,
+            );
+            assert!(!probe.runtime_execution_ok);
+            assert!(!probe.process_observation_ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_execution_recovery_never_probes_an_administrative_disable() {
+        let pool = pool_with(&["css"]).await;
+        let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+        let store = store();
+        record_runtime_execution_failure(
+            &store,
+            &worker,
+            &worker.endpoint_snapshot().await,
+            "job-1",
+            T0,
+        )
+        .await
+        .unwrap();
+        let before = store.lock().await.get("css").cloned().unwrap();
+        worker.disable(Some("operator maintenance".into())).await;
+        let service = BypassRecoveryService::new(
+            pool,
+            store.clone(),
+            GatedRecoveryProber::new(
+                RecoveryObservation::fixture(RecoveryProbe::all_ok()),
+                None,
+                None,
+            ),
+            BypassRecoveryConfig::default(),
+        );
+        service.evaluate_once(T0 + 60_000).await;
+        service.evaluate_once(T0 + 5_000_000).await;
+        assert_eq!(
+            service
+                .prober
+                .probe_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            service
+                .prober
+                .canary_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(store.lock().await.get("css"), Some(&before));
+        assert_eq!(worker.lifecycle().await.admin, AdminIntent::Disabled);
+    }
+
+    #[tokio::test]
+    async fn unsupported_or_expired_runtime_trial_never_returns_recovery_evidence() {
+        let prober = SshRecoveryProber::new(
+            Arc::new(TelemetryStore::new(Duration::from_secs(300), None)),
+            BypassRecoveryConfig::default(),
+        );
+        let mut config = worker_config("runtime");
+        config.tags = vec!["os:windows".into()];
+        assert!(
+            !prober
+                .runtime_execution_probe(&config, Instant::now() + Duration::from_secs(5))
+                .await
+        );
+        config.tags.clear();
+        assert!(
+            !prober
+                .runtime_execution_probe(&config, Instant::now())
+                .await
+        );
+    }
+
+    #[test]
+    fn capability_success_never_satisfies_process_observation_recovery() {
+        let config = BypassRecoveryConfig::default();
+        let facts = facts_all_good();
+        for class in [
+            BypassFailureClass::ProcessObservation,
+            BypassFailureClass::Ssh,
+        ] {
+            let record = BypassRecord::new("css", "h", "u", class, T0)
+                .with_detail(PROCESS_OBSERVATION_REQUIRED, "scoped_lifecycle_v1");
+            let probe = assess_recovery_probe_facts(&facts, Some(1.0), true, &config, &record);
+            assert!(probe.ssh_ok && probe.worker_binary_ok && probe.telemetry_ok);
+            assert!(!probe.fully_healthy());
+            assert_eq!(probe.first_failure(), Some("process_observation"));
+            assert_eq!(
+                recovery_probe_budget(&config, &record),
+                BUSY_WORKER_CONTROL_TIMEOUT.saturating_mul(2) + PROCESS_OBSERVATION_PROBE_TIMEOUT,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn census_quarantine_survives_restart_and_heartbeat_until_lifecycle_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bypass.json");
+        let pool = pool_with(&["css"]).await;
+        let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+        assert!(worker.reserve_slots(1).await);
+        let store = Arc::new(Mutex::new(BypassRecordStore::with_path(&path)));
+        let endpoint = worker.endpoint_snapshot().await;
+        for (incident, now) in [("job-1", T0), ("job-1", T0 + 1), ("job-2", T0 + 2)] {
+            record_process_observation_failure(&store, &worker, &endpoint, incident, now)
+                .await
+                .unwrap();
+        }
+        let record = store.lock().await.get("css").cloned().unwrap();
+        assert_eq!(
+            record.consecutive_failures, 2,
+            "report retries are idempotent"
+        );
+        assert!(!record.local_fallback_allowed);
+        assert!(process_observation_required(&record));
+        let circuit = rch_common::CircuitBreakerConfig::default();
+        for _ in 0..3 {
+            worker.record_command_outcome(true, &circuit).await;
+            worker
+                .apply_health_status(rch_common::WorkerStatus::Healthy)
+                .await;
+        }
+        assert!(!worker.lifecycle().await.is_schedulable());
+        assert!(!worker.reserve_slots(1).await);
+        assert_eq!(worker.used_slots(), 1, "uncertain owner keeps its slot");
+
+        let restarted_pool = pool_with(&["css"]).await;
+        let restarted = restarted_pool.get(&WorkerId::new("css")).await.unwrap();
+        assert!(restarted.reserve_slots(1).await);
+        let restored = Arc::new(Mutex::new(BypassRecordStore::load(&path)));
+        let svc = BypassRecoveryService::new(
+            restarted_pool,
+            restored.clone(),
+            FakeProber::new(
+                vec![
+                    probe_failing("process_observation"),
+                    RecoveryProbe::all_ok(),
+                    probe_failing("process_observation"),
+                    RecoveryProbe::all_ok(),
+                    RecoveryProbe::all_ok(),
+                ],
+                probe_failing("process_observation"),
+                CanaryOutcome::Passed,
+            ),
+            BypassRecoveryConfig::default(),
+        );
+        svc.reconcile_on_start().await;
+        assert!(!restarted.lifecycle().await.is_schedulable());
+        for round in 0..5 {
+            let due = restored.lock().await.get("css").unwrap().next_probe_unix_ms;
+            svc.evaluate_once(due).await;
+            assert_eq!(restarted.lifecycle().await.is_schedulable(), round == 4);
+            assert_eq!(
+                restarted.used_slots(),
+                1,
+                "recovery never retires an old owner"
+            );
+        }
+        assert!(!restored.lock().await.contains("css"));
+        assert!(restarted.reserve_slots(1).await);
+    }
+
+    #[tokio::test]
+    async fn later_disk_and_ssh_faults_preserve_process_observation_requirement() {
+        let pool = pool_with(&["css"]).await;
+        let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+        let store = store();
+        record_process_observation_failure(
+            &store,
+            &worker,
+            &worker.endpoint_snapshot().await,
+            "job-1",
+            T0,
+        )
+        .await
+        .unwrap();
+        for class in [
+            BypassFailureClass::Ssh,
+            BypassFailureClass::DiskInodePressure,
+        ] {
+            record_worker_bypass(&store, &worker, class, "another failure", T0 + 1).await;
+            let record = store.lock().await.get("css").cloned().unwrap();
+            assert!(process_observation_required(&record));
+            assert!(!record.local_fallback_allowed);
+            assert!(
+                !assess_recovery_probe_facts(
+                    &facts_all_good(),
+                    Some(1.0),
+                    true,
+                    &BypassRecoveryConfig::default(),
+                    &record,
+                )
+                .process_observation_ok
+            );
+        }
+    }
+
+    struct ObservationDuringCanary {
+        store: Arc<Mutex<BypassRecordStore>>,
+        new_incident: bool,
+        failure: OwnedExecutionFailure,
+    }
+
+    impl RecoveryProber for ObservationDuringCanary {
+        async fn probe(
+            &self,
+            _worker: Arc<WorkerState>,
+            _record: BypassRecord,
+            _deadline: Instant,
+        ) -> RecoveryObservation {
+            RecoveryObservation::fixture(RecoveryProbe::all_ok())
+        }
+
+        async fn canary(&self, worker: Arc<WorkerState>, _deadline: Instant) -> CanaryOutcome {
+            record_owned_execution_failure(
+                &mut *self.store.lock().await,
+                &worker,
+                &worker.endpoint_snapshot().await,
+                if self.new_incident { "job-2" } else { "job-1" },
+                T0 + 10_000_000,
+                self.failure,
+            )
+            .await
+            .unwrap();
+            CanaryOutcome::Passed
+        }
+    }
+
+    #[tokio::test]
+    async fn full_observation_incident_cache_never_ignores_a_fresh_failure() {
+        let pool = pool_with(&["css"]).await;
+        let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+        let endpoint = worker.endpoint_snapshot().await;
+        let store = store();
+        record_process_observation_failure(&store, &worker, &endpoint, "initial", T0)
+            .await
+            .unwrap();
+        let mut record = store.lock().await.get("css").cloned().unwrap();
+        let incidents: Vec<_> = (0..4096).map(|id| format!("old:{id}")).collect();
+        record.details.insert(
+            "process_observation_incidents".into(),
+            serde_json::to_string(&incidents).unwrap(),
+        );
+        record.state = BypassState::RecoveredPendingCanary;
+        store.lock().await.upsert(record).unwrap();
+        worker.recover_to_canary().await.unwrap();
+        record_process_observation_failure(&store, &worker, &endpoint, "fresh", T0 + 1)
+            .await
+            .unwrap();
+        let record = store.lock().await.get("css").cloned().unwrap();
+        let incidents: Vec<String> =
+            serde_json::from_str(&record.details["process_observation_incidents"]).unwrap();
+        assert_eq!(incidents.len(), 4096);
+        assert_eq!(incidents.first().map(String::as_str), Some("old:1"));
+        assert_eq!(incidents.last().map(String::as_str), Some("fresh"));
+        assert_eq!(record.state, BypassState::TemporaryBypass);
+        assert_eq!(
+            worker.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+        assert_eq!(record.consecutive_failures, 2);
+    }
+
+    #[tokio::test]
+    async fn only_a_new_owned_execution_failure_invalidates_an_inflight_canary() {
+        for failure in [
+            OwnedExecutionFailure::ProcessObservation,
+            OwnedExecutionFailure::RuntimeExecution,
+        ] {
+            for new_incident in [false, true] {
+                let pool = pool_with(&["css"]).await;
+                let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+                assert!(worker.reserve_slots(1).await);
+                let store = store();
+                record_owned_execution_failure(
+                    &mut *store.lock().await,
+                    &worker,
+                    &worker.endpoint_snapshot().await,
+                    "job-1",
+                    T0,
+                    failure,
+                )
+                .await
+                .unwrap();
+                record_worker_bypass(
+                    &store,
+                    &worker,
+                    BypassFailureClass::Ssh,
+                    "later SSH fault",
+                    T0 + 1,
+                )
+                .await;
+                let service = BypassRecoveryService::new(
+                    pool,
+                    store.clone(),
+                    ObservationDuringCanary {
+                        store: store.clone(),
+                        new_incident,
+                        failure,
+                    },
+                    BypassRecoveryConfig::default(),
+                );
+                for _ in 0..2 {
+                    let due = store.lock().await.get("css").unwrap().next_probe_unix_ms;
+                    service.evaluate_once(due).await;
+                }
+                assert_eq!(store.lock().await.contains("css"), new_incident);
+                assert_eq!(worker.lifecycle().await.is_schedulable(), !new_incident);
+                assert_eq!(worker.used_slots(), 1);
+                if new_incident {
+                    let current = store.lock().await.get("css").cloned().unwrap();
+                    assert_eq!(current.consecutive_failures, 1);
+                    assert_eq!(current.consecutive_passes, 0);
+                    assert_eq!(current.state, BypassState::TemporaryBypass);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recovered_worker_rejects_duplicate_cancel_incident_but_records_a_new_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_path = dir.path().join("history.jsonl");
+        let history = Arc::new(BuildHistory::new(10).with_persistence(history_path.clone()));
+        let pool = pool_with(&["css"]).await;
+        let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+        let endpoint = worker.endpoint_snapshot().await;
+        let store = Arc::new(Mutex::new(BypassRecordStore::with_path(
+            dir.path().join("bypass.json"),
+        )));
+        let start = |project: &str| {
+            history
+                .try_start_active_build_with_waiter(
+                    project.into(),
+                    "css".into(),
+                    "cargo test".into(),
+                    0,
+                    None,
+                    1,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    crate::disk_pressure::DiskHeadroomAdmission::default(),
+                    Some(endpoint.clone()),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let old = start("first");
+        let fresh = start("second");
+        assert!(worker.reserve_slots(2).await);
+        record_cancellation_observation_failure(&store, &worker, &endpoint, &history, old.id, T0)
+            .await
+            .unwrap();
+        let service = BypassRecoveryService::new(
+            pool,
+            store.clone(),
+            FakeProber::new(vec![], RecoveryProbe::all_ok(), CanaryOutcome::Passed),
+            BypassRecoveryConfig::default(),
+        )
+        .with_history(history.clone());
+        for _ in 0..2 {
+            let due = store.lock().await.get("css").unwrap().next_probe_unix_ms;
+            service.evaluate_once(due).await;
+        }
+        assert!(worker.lifecycle().await.is_schedulable());
+        assert!(!store.lock().await.contains("css"));
+        let restored = BuildHistory::load_from_file(&history_path, 10).unwrap();
+        record_cancellation_observation_failure(
+            &store,
+            &worker,
+            &endpoint,
+            &restored,
+            old.id,
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+        assert!(worker.lifecycle().await.is_schedulable());
+        assert!(!store.lock().await.contains("css"));
+        record_cancellation_observation_failure(
+            &store,
+            &worker,
+            &endpoint,
+            &restored,
+            fresh.id,
+            T0 + 2,
+        )
+        .await
+        .unwrap();
+        assert!(!worker.lifecycle().await.is_schedulable());
+        assert_eq!(
+            store.lock().await.get("css").unwrap().consecutive_failures,
+            1
+        );
+        assert_eq!(restored.active_builds().len(), 2);
+        assert_eq!(worker.used_slots(), 2);
+    }
 
     #[tokio::test]
     async fn two_healthy_probes_then_passing_canary_rejoins() {
@@ -1444,6 +3960,412 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_manual_enable_retains_recovery_and_active_reservations() {
+        for recovery in ["automatic", "manual", "restart"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("bypass.json");
+            let saved = directory.path().join("saved-bypass.json");
+            let history_path = directory.path().join("history.jsonl");
+            let pool = pool_with(&["css"]).await;
+            let mut worker = pool.get(&WorkerId::new("css")).await.unwrap();
+            assert!(worker.reserve_slots(3).await);
+            let mut store = Arc::new(Mutex::new(BypassRecordStore::with_path(&path)));
+            let mut context = crate::test_daemon_context(pool.clone());
+            context.history =
+                Arc::new(BuildHistory::new(10).with_persistence(history_path.clone()));
+            context.bypass_store = Some(store.clone());
+            let active = context.history.start_active_build(
+                "owned-project".into(),
+                "css".into(),
+                "cargo test".into(),
+                0,
+                3,
+                rch_common::BuildLocation::Remote,
+            );
+            record_worker_bypass(
+                &store,
+                &worker,
+                BypassFailureClass::DiskInodePressure,
+                "worker filesystem full",
+                T0,
+            )
+            .await;
+            let expected = store.lock().await.get("css").cloned().unwrap();
+            std::fs::rename(&path, &saved).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            for _ in 0..2 {
+                let response =
+                    crate::workers::handle_worker_enable(&context, &WorkerId::new("css")).await;
+                assert_eq!(
+                    response.status, "error",
+                    "{recovery}: failed clear must not be acknowledged"
+                );
+                assert_eq!(store.lock().await.get("css"), Some(&expected));
+                assert_eq!(
+                    worker.eligibility().await,
+                    EligibilityState::TemporaryBypass
+                );
+                assert_eq!(worker.used_slots(), 3);
+                assert!(context.history.active_build(active.id).is_some());
+            }
+            std::fs::rename(&path, directory.path().join("obstruction")).unwrap();
+            std::fs::rename(&saved, &path).unwrap();
+
+            if recovery == "restart" {
+                store = Arc::new(Mutex::new(BypassRecordStore::load(&path)));
+                let pool = pool_with(&["css"]).await;
+                context = crate::test_daemon_context(pool);
+                context.bypass_store = Some(store.clone());
+                context.history =
+                    Arc::new(BuildHistory::load_from_file(&history_path, 10).unwrap());
+                for owned in context.history.active_builds() {
+                    context
+                        .pool
+                        .restore_recovered_slots(&WorkerId::new(&owned.worker_id), owned.slots)
+                        .await
+                        .unwrap();
+                }
+                worker = context.pool.get(&WorkerId::new("css")).await.unwrap();
+            }
+            let service = BypassRecoveryService::new(
+                context.pool.clone(),
+                store.clone(),
+                FakeProber::new(
+                    vec![RecoveryProbe::all_ok(), RecoveryProbe::all_ok()],
+                    RecoveryProbe::all_ok(),
+                    CanaryOutcome::Passed,
+                ),
+                BypassRecoveryConfig::default(),
+            )
+            .with_history(context.history.clone());
+            if recovery == "restart" {
+                service.reconcile_on_start().await;
+                assert_eq!(
+                    worker.eligibility().await,
+                    EligibilityState::TemporaryBypass
+                );
+            }
+            if recovery == "manual" {
+                let response =
+                    crate::workers::handle_worker_enable(&context, &WorkerId::new("css")).await;
+                assert_eq!(response.status, "ok");
+            } else {
+                // The actual recovery scanner must retain a row to discover.
+                // A deleted live record strands TemporaryBypass indefinitely:
+                // detect_new_bypasses intentionally ignores existing quarantine.
+                service.detect_new_bypasses(T0 + 60_000).await;
+                service.evaluate_once(T0 + 60_000).await;
+                assert!(store.lock().await.contains("css"));
+                service.evaluate_once(T0 + 1_000_000).await;
+                assert!(service.prober.probes.lock().await.is_empty());
+            }
+            assert!(worker.lifecycle().await.is_schedulable(), "{recovery}");
+            assert_eq!(
+                worker.used_slots(),
+                3,
+                "{recovery}: enable/rejoin cannot release owned builds"
+            );
+            assert!(context.history.active_build(active.id).is_some());
+            assert!(store.lock().await.get("css").is_none());
+            assert!(
+                BypassRecordStore::load(&path).get("css").is_none(),
+                "{recovery}: restart must not restore a retired quarantine"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_disable_expiry_preserves_runtime_execution_obligation() {
+        let directory = tempfile::tempdir().unwrap();
+        let administrative = Arc::new(Mutex::new(
+            rch_common::bypass_record::AdminDisableStore::try_load(
+                directory.path().join("admin.json"),
+            )
+            .unwrap(),
+        ));
+        let records = Arc::new(Mutex::new(BypassRecordStore::with_path(
+            directory.path().join("bypass.json"),
+        )));
+        let pool = WorkerPool::new().with_admin_disable_store(administrative.clone());
+        pool.add_worker(worker_config("timed-runtime")).await;
+        let id = WorkerId::new("timed-runtime");
+        let worker = pool.get(&id).await.unwrap();
+        assert!(worker.reserve_slots(2).await);
+        record_runtime_execution_failure(
+            &records,
+            &worker,
+            &worker.endpoint_snapshot().await,
+            "job-1",
+            T0,
+        )
+        .await
+        .unwrap();
+        let mut context = crate::test_daemon_context(pool.clone());
+        context.admin_disable_store = Some(administrative.clone());
+        context.bypass_store = Some(records.clone());
+        let disabled = crate::workers::handle_worker_disable(
+            &context,
+            &id,
+            Some("maintenance after SIGILL".into()),
+            false,
+            Some(1),
+        )
+        .await;
+        let deadline = disabled.expires_unix_ms.unwrap();
+        let service = BypassRecoveryService::new(
+            pool,
+            records.clone(),
+            FakeProber::new(
+                vec![
+                    probe_failing("runtime_execution"),
+                    RecoveryProbe::all_ok(),
+                    RecoveryProbe::all_ok(),
+                ],
+                probe_failing("runtime_execution"),
+                CanaryOutcome::Passed,
+            ),
+            BypassRecoveryConfig::default(),
+        );
+        service.evaluate_once(deadline).await;
+        assert!(administrative.lock().await.get(id.as_str()).is_none());
+        assert_eq!(worker.lifecycle().await.admin, AdminIntent::Active);
+        assert!(!worker.lifecycle().await.is_schedulable());
+        let after_expiry = records.lock().await.get(id.as_str()).cloned().unwrap();
+        assert!(runtime_execution_required(&after_expiry));
+        assert_eq!(after_expiry.consecutive_passes, 0);
+        assert_eq!(service.prober.probes.lock().await.len(), 3);
+        worker
+            .record_transport_result(
+                true,
+                Duration::from_secs(30),
+                &rch_common::CircuitBreakerConfig::default(),
+            )
+            .await;
+        for round in 0..3 {
+            let due = records
+                .lock()
+                .await
+                .get(id.as_str())
+                .unwrap()
+                .next_probe_unix_ms;
+            service.evaluate_once(due).await;
+            assert_eq!(worker.lifecycle().await.is_schedulable(), round == 2);
+            assert_eq!(worker.used_slots(), 2);
+            if round < 2 {
+                assert!(runtime_execution_required(
+                    records.lock().await.get(id.as_str()).unwrap()
+                ));
+            }
+        }
+        assert!(!records.lock().await.contains(id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn timed_disable_rejoins_only_after_fresh_connection_probes_and_successful_canary() {
+        for canary in [CanaryOutcome::Passed, CanaryOutcome::Failed] {
+            let directory = tempfile::tempdir().unwrap();
+            let administrative = Arc::new(Mutex::new(
+                rch_common::bypass_record::AdminDisableStore::try_load(
+                    directory.path().join("admin.json"),
+                )
+                .unwrap(),
+            ));
+            let records = Arc::new(Mutex::new(BypassRecordStore::with_path(
+                directory.path().join("bypass.json"),
+            )));
+            let pool = WorkerPool::new().with_admin_disable_store(administrative.clone());
+            pool.add_worker(worker_config("timed")).await;
+            let worker = pool.get(&WorkerId::new("timed")).await.unwrap();
+            assert!(worker.reserve_slots(2).await);
+            let mut context = crate::test_daemon_context(pool.clone());
+            context.admin_disable_store = Some(administrative.clone());
+            context.bypass_store = Some(records.clone());
+            let disabled = crate::workers::handle_worker_disable(
+                &context,
+                &WorkerId::new("timed"),
+                None,
+                false,
+                Some(1),
+            )
+            .await;
+            let deadline = disabled.expires_unix_ms.unwrap();
+            let service = BypassRecoveryService::new(
+                pool,
+                records.clone(),
+                FakeProber::new(
+                    vec![RecoveryProbe::all_ok(), RecoveryProbe::all_ok()],
+                    RecoveryProbe::all_ok(),
+                    canary,
+                ),
+                BypassRecoveryConfig::default(),
+            );
+            service.evaluate_once(deadline - 1).await;
+            assert!(worker.is_disabled().await);
+            service.evaluate_once(deadline).await;
+            assert_eq!(
+                service.prober.probes.lock().await.len(),
+                2,
+                "expiry cannot reuse old transport evidence"
+            );
+            assert_eq!(
+                worker.eligibility().await,
+                EligibilityState::TemporaryBypass
+            );
+            assert!(administrative.lock().await.get("timed").is_none());
+            worker
+                .record_transport_result(
+                    true,
+                    Duration::from_secs(30),
+                    &rch_common::CircuitBreakerConfig::default(),
+                )
+                .await;
+            service.evaluate_once(deadline + 1).await;
+            assert_eq!(
+                records
+                    .lock()
+                    .await
+                    .get("timed")
+                    .unwrap()
+                    .consecutive_passes,
+                1
+            );
+            assert!(
+                !worker.reserve_slots(1).await,
+                "one passing probe cannot rejoin"
+            );
+            service.evaluate_once(deadline + 1_000_000).await;
+            assert!(service.prober.probes.lock().await.is_empty());
+            assert_eq!(
+                worker.used_slots(),
+                2,
+                "recovery must not release owned builds"
+            );
+            if canary == CanaryOutcome::Passed {
+                assert!(worker.lifecycle().await.is_schedulable());
+                assert!(!records.lock().await.contains("timed"));
+                assert!(
+                    !BypassRecordStore::load(directory.path().join("bypass.json"))
+                        .contains("timed")
+                );
+            } else {
+                assert_eq!(
+                    worker.eligibility().await,
+                    EligibilityState::TemporaryBypass
+                );
+                assert!(records.lock().await.contains("timed"));
+                assert!(!worker.reserve_slots(1).await);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_disable_recovery_cannot_publish_after_new_disable_or_retarget() {
+        for change in ["disable", "retarget"] {
+            let directory = tempfile::tempdir().unwrap();
+            let administrative = Arc::new(Mutex::new(
+                rch_common::bypass_record::AdminDisableStore::try_load(
+                    directory.path().join("admin.json"),
+                )
+                .unwrap(),
+            ));
+            let records = Arc::new(Mutex::new(BypassRecordStore::with_path(
+                directory.path().join("bypass.json"),
+            )));
+            let pool = WorkerPool::new().with_admin_disable_store(administrative.clone());
+            pool.add_worker(worker_config("timed")).await;
+            let worker = pool.get(&WorkerId::new("timed")).await.unwrap();
+            let mut context = crate::test_daemon_context(pool.clone());
+            context.admin_disable_store = Some(administrative);
+            context.bypass_store = Some(records.clone());
+            let disabled = crate::workers::handle_worker_disable(
+                &context,
+                &WorkerId::new("timed"),
+                None,
+                false,
+                Some(1),
+            )
+            .await;
+            let deadline = disabled.expires_unix_ms.unwrap();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let service = BypassRecoveryService::new(
+                pool.clone(),
+                records.clone(),
+                GatedRecoveryProber::new(
+                    RecoveryObservation::fixture(RecoveryProbe::all_ok()),
+                    Some(gate.clone()),
+                    None,
+                ),
+                BypassRecoveryConfig::default(),
+            );
+            service.evaluate_once(deadline).await;
+            worker
+                .record_transport_result(
+                    true,
+                    Duration::from_secs(30),
+                    &rch_common::CircuitBreakerConfig::default(),
+                )
+                .await;
+            let run = service.clone();
+            let evaluation = tokio::spawn(async move { run.evaluate_once(deadline + 1).await });
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                service.prober.probe_started.notified(),
+            )
+            .await
+            .unwrap();
+            if change == "disable" {
+                assert_eq!(
+                    crate::workers::handle_worker_disable(
+                        &context,
+                        &WorkerId::new("timed"),
+                        Some("new permanent intent".into()),
+                        false,
+                        None
+                    )
+                    .await
+                    .status,
+                    "ok"
+                );
+            } else {
+                let mut replacement = worker_config("timed");
+                replacement.host = "new-endpoint".into();
+                pool.add_worker(replacement).await;
+            }
+            gate.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), evaluation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!worker.lifecycle().await.is_schedulable(), "{change}");
+            assert_eq!(
+                records
+                    .lock()
+                    .await
+                    .get("timed")
+                    .unwrap()
+                    .consecutive_passes,
+                0,
+                "{change}"
+            );
+            assert_eq!(
+                service
+                    .prober
+                    .canary_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            if change == "disable" {
+                assert!(worker.is_disabled().await);
+            } else {
+                assert_eq!(
+                    records.lock().await.get("timed").unwrap().host,
+                    "new-endpoint"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn one_lucky_ssh_never_rejoins() {
         // The classic scenario: SSH answers but every other dimension fails.
         // The worker must stay bypassed forever, no matter how many probes.
@@ -1472,6 +4394,193 @@ mod tests {
             "lucky SSH must never rejoin"
         );
         assert_eq!(worker.status().await, rch_common::WorkerStatus::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn recovery_confirmation_rejoins_at_configured_interval_after_maximum_backoff() {
+        // Issue #152: cancellation quarantine can read DOWN with no failed
+        // health checks. Script full recovery observations here; the real
+        // service still owns scheduling, durable state, and slot admission.
+        let pool = pool_with(&["css"]).await;
+        let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+        assert!(worker.reserve_slots(2).await);
+        let store = store();
+        let path = store.lock().await.path().to_path_buf();
+        record_process_observation_failure(
+            &store,
+            &worker,
+            &worker.endpoint_snapshot().await,
+            "cancel:retained-build",
+            T0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(worker.circuit_stats().await.consecutive_failures(), 0);
+
+        let mut probes = vec![probe_failing("process_observation"); 5];
+        probes.extend([RecoveryProbe::all_ok(); 2]);
+        let service = BypassRecoveryService::new(
+            pool,
+            store.clone(),
+            FakeProber::new(
+                probes,
+                probe_failing("process_observation"),
+                CanaryOutcome::Passed,
+            ),
+            BypassRecoveryConfig {
+                check_interval: Duration::from_secs(17),
+                ..Default::default()
+            },
+        );
+        for _ in 0..5 {
+            let due = store.lock().await.get("css").unwrap().next_probe_unix_ms;
+            service.evaluate_once(due).await;
+        }
+        let failed = store.lock().await.get("css").cloned().unwrap();
+        assert_eq!(failed.backoff.current_ms, BypassBackoff::DEFAULT_MAX_MS);
+        assert_eq!(failed.consecutive_passes, 0);
+        assert!(failed.auto_rejoin.canary_required);
+
+        let first_pass_at = failed.next_probe_unix_ms;
+        service.evaluate_once(first_pass_at).await;
+        let passed = store.lock().await.get("css").cloned().unwrap();
+        let confirmation_at = first_pass_at + 17_000;
+        assert_eq!(
+            passed.next_probe_unix_ms, confirmation_at,
+            "a fully recovered worker must not wait another fifteen minutes for confirmation"
+        );
+        assert_eq!(
+            passed.backoff, failed.backoff,
+            "relapse retains its backoff"
+        );
+        assert_eq!(passed.consecutive_passes, 1);
+        assert_eq!(passed.consecutive_failures, 0);
+        assert_eq!(passed.state, BypassState::TemporaryBypass);
+        assert_eq!(BypassRecordStore::load(&path).get("css"), Some(&passed));
+        assert_eq!(worker.used_slots(), 2);
+        assert!(!worker.reserve_slots(1).await);
+
+        service.evaluate_once(confirmation_at - 1).await;
+        assert_eq!(store.lock().await.get("css"), Some(&passed));
+        assert_eq!(service.prober.probes.lock().await.len(), 1);
+
+        service.evaluate_once(confirmation_at).await;
+        assert!(!store.lock().await.contains("css"));
+        assert!(!BypassRecordStore::load(&path).contains("css"));
+        assert_eq!(service.prober.probes.lock().await.len(), 0);
+        assert!(worker.lifecycle().await.is_schedulable());
+        assert_eq!(worker.status().await, rch_common::WorkerStatus::Healthy);
+        assert_eq!(worker.used_slots(), 2, "recovery cannot settle old builds");
+        assert_eq!(worker.available_slots().await, 2);
+        assert!(
+            worker.reserve_slots(1).await,
+            "new work resumes without enable"
+        );
+        assert_eq!(worker.used_slots(), 3);
+    }
+
+    #[tokio::test]
+    async fn recovery_confirmation_failure_preserves_accumulated_backoff() {
+        for canary_fails in [false, true] {
+            let pool = pool_with(&["css"]).await;
+            let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+            assert!(worker.reserve_slots(2).await);
+            let store = store();
+            let path = store.lock().await.path().to_path_buf();
+            record_worker_bypass(
+                &store,
+                &worker,
+                BypassFailureClass::ProcessObservation,
+                "remote completion unconfirmed",
+                T0,
+            )
+            .await;
+            let mut probes = vec![probe_failing("process_observation"); 2];
+            probes.push(RecoveryProbe::all_ok());
+            probes.push(if canary_fails {
+                RecoveryProbe::all_ok()
+            } else {
+                probe_failing("process_observation")
+            });
+            let service = BypassRecoveryService::new(
+                pool,
+                store.clone(),
+                FakeProber::new(
+                    probes,
+                    RecoveryProbe::all_ok(),
+                    if canary_fails {
+                        CanaryOutcome::Failed
+                    } else {
+                        CanaryOutcome::Passed
+                    },
+                ),
+                BypassRecoveryConfig {
+                    check_interval: Duration::from_secs(7),
+                    ..Default::default()
+                },
+            );
+            for _ in 0..2 {
+                let due = store.lock().await.get("css").unwrap().next_probe_unix_ms;
+                service.evaluate_once(due).await;
+            }
+            let failed = store.lock().await.get("css").cloned().unwrap();
+            assert_eq!(failed.backoff.current_ms, 120_000);
+            let first_pass_at = failed.next_probe_unix_ms;
+            service.evaluate_once(first_pass_at).await;
+            let passed = store.lock().await.get("css").cloned().unwrap();
+            let confirmation_at = first_pass_at + 7_000;
+            assert_eq!(passed.next_probe_unix_ms, confirmation_at);
+            assert_eq!(passed.backoff, failed.backoff);
+
+            service.evaluate_once(confirmation_at).await;
+            let relapsed = store.lock().await.get("css").cloned().unwrap();
+            assert_eq!(relapsed.consecutive_passes, 0);
+            assert_eq!(relapsed.consecutive_failures, 1);
+            assert_eq!(relapsed.state, BypassState::TemporaryBypass);
+            assert_eq!(relapsed.backoff.current_ms, 240_000);
+            assert_eq!(relapsed.next_probe_unix_ms, confirmation_at + 240_000);
+            assert_eq!(BypassRecordStore::load(&path).get("css"), Some(&relapsed));
+            assert!(!worker.lifecycle().await.is_schedulable());
+            assert!(!worker.reserve_slots(1).await);
+            assert_eq!(worker.used_slots(), 2);
+
+            service.evaluate_once(relapsed.next_probe_unix_ms - 1).await;
+            assert_eq!(store.lock().await.get("css"), Some(&relapsed));
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_confirmation_respects_disable_after_first_pass() {
+        let pool = pool_with(&["css"]).await;
+        let worker = pool.get(&WorkerId::new("css")).await.unwrap();
+        assert!(worker.reserve_slots(1).await);
+        let store = store();
+        record_worker_bypass(&store, &worker, BypassFailureClass::Ssh, "down", T0).await;
+        let service = BypassRecoveryService::new(
+            pool,
+            store.clone(),
+            FakeProber::new(
+                vec![RecoveryProbe::all_ok(); 2],
+                RecoveryProbe::all_ok(),
+                CanaryOutcome::Passed,
+            ),
+            BypassRecoveryConfig {
+                check_interval: Duration::from_secs(7),
+                ..Default::default()
+            },
+        );
+        let first_pass_at = store.lock().await.get("css").unwrap().next_probe_unix_ms;
+        service.evaluate_once(first_pass_at).await;
+        let passed = store.lock().await.get("css").cloned().unwrap();
+        assert_eq!(passed.next_probe_unix_ms, first_pass_at + 7_000);
+        worker.disable(Some("maintenance".to_string())).await;
+
+        service.evaluate_once(passed.next_probe_unix_ms).await;
+        assert_eq!(store.lock().await.get("css"), Some(&passed));
+        assert_eq!(service.prober.probes.lock().await.len(), 1);
+        assert_eq!(worker.status().await, rch_common::WorkerStatus::Disabled);
+        assert_eq!(worker.used_slots(), 1);
+        assert!(!worker.reserve_slots(1).await);
     }
 
     #[tokio::test]
@@ -1731,6 +4840,10 @@ mod tests {
                     _ => unreachable!(),
                 }
                 pool.add_worker(replacement.clone()).await;
+                assert!(!worker.background_network_allowed().await);
+                if !disabled {
+                    confirm_connection(&worker).await;
+                }
                 let service = BypassRecoveryService::new(
                     pool,
                     store.clone(),
@@ -1878,15 +4991,26 @@ mod tests {
     }
 
     impl RecoveryProber for DiskFactsProber {
-        async fn probe(&self, worker: Arc<WorkerState>, record: BypassRecord) -> RecoveryProbe {
+        async fn probe(
+            &self,
+            worker: Arc<WorkerState>,
+            record: BypassRecord,
+            _deadline: Instant,
+        ) -> RecoveryObservation {
             assert!(worker.is_canary_pending().await);
             assert_eq!(worker.lifecycle().await.bypass_cause, None);
             assert_eq!(record.failure_class, BypassFailureClass::DiskInodePressure);
             assert_eq!(record.disk_roots, ["/separate-build-volume/rch"]);
-            assess_recovery_probe_facts(&self.facts, Some(0.1), true, &self.config, &record)
+            RecoveryObservation::fixture(assess_recovery_probe_facts(
+                &self.facts,
+                Some(0.1),
+                true,
+                &self.config,
+                &record,
+            ))
         }
 
-        async fn canary(&self, _worker: Arc<WorkerState>) -> CanaryOutcome {
+        async fn canary(&self, _worker: Arc<WorkerState>, _deadline: Instant) -> CanaryOutcome {
             assert!(
                 self.expect_canary,
                 "partial disk evidence must not reach a canary"
@@ -2141,6 +5265,9 @@ mod tests {
                     exit_code: 101,
                     duration_ms: Some(10),
                     bytes_transferred: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                     timing: None,
                     cancellation: None,
                 },
@@ -2228,6 +5355,9 @@ mod tests {
                     exit_code: 101,
                     duration_ms: Some(10),
                     bytes_transferred: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                     timing: None,
                     cancellation: None,
                 },
@@ -2411,14 +5541,19 @@ mod tests {
     }
 
     impl RecoveryProber for RetargetingProber {
-        async fn probe(&self, worker: Arc<WorkerState>, _record: BypassRecord) -> RecoveryProbe {
+        async fn probe(
+            &self,
+            worker: Arc<WorkerState>,
+            _record: BypassRecord,
+            _deadline: Instant,
+        ) -> RecoveryObservation {
             if !self.during_canary {
                 self.retarget(&worker).await;
             }
-            RecoveryProbe::all_ok()
+            RecoveryObservation::fixture(RecoveryProbe::all_ok())
         }
 
-        async fn canary(&self, worker: Arc<WorkerState>) -> CanaryOutcome {
+        async fn canary(&self, worker: Arc<WorkerState>, _deadline: Instant) -> CanaryOutcome {
             assert!(self.during_canary);
             self.retarget(&worker).await;
             CanaryOutcome::Passed
@@ -2469,6 +5604,8 @@ mod tests {
                 let persisted = BypassRecordStore::load(store.lock().await.path());
                 assert_eq!(persisted.get("stale"), Some(&current));
 
+                assert!(!worker.background_network_allowed().await);
+                confirm_connection(&worker).await;
                 let fresh = BypassRecoveryService::new(
                     pool,
                     store.clone(),
@@ -2497,7 +5634,12 @@ mod tests {
     }
 
     impl RecoveryProber for BlockingEndpointProber {
-        async fn probe(&self, worker: Arc<WorkerState>, record: BypassRecord) -> RecoveryProbe {
+        async fn probe(
+            &self,
+            worker: Arc<WorkerState>,
+            record: BypassRecord,
+            _deadline: Instant,
+        ) -> RecoveryObservation {
             let config = worker.config.read().await.clone();
             if config.id.as_str() == "blocked" && config.host == "h" && !self.during_canary {
                 let _trial = CanceledTrial(Arc::clone(&self.canceled));
@@ -2509,10 +5651,10 @@ mod tests {
                 assert_eq!(record.state, BypassState::TemporaryBypass);
                 assert_eq!(record.backoff, BypassBackoff::initial());
             }
-            RecoveryProbe::all_ok()
+            RecoveryObservation::fixture(RecoveryProbe::all_ok())
         }
 
-        async fn canary(&self, worker: Arc<WorkerState>) -> CanaryOutcome {
+        async fn canary(&self, worker: Arc<WorkerState>, _deadline: Instant) -> CanaryOutcome {
             let config = worker.config.read().await.clone();
             if config.id.as_str() == "blocked" && config.host == "h" && self.during_canary {
                 let _trial = CanceledTrial(Arc::clone(&self.canceled));
@@ -2521,6 +5663,491 @@ mod tests {
             }
             CanaryOutcome::Passed
         }
+    }
+
+    struct ConfirmationWhileBlockedProber {
+        started: Notify,
+        canceled: Arc<std::sync::atomic::AtomicBool>,
+        blocked_probes: std::sync::atomic::AtomicUsize,
+        healthy_probes: std::sync::atomic::AtomicUsize,
+        healthy_canaries: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RecoveryProber for ConfirmationWhileBlockedProber {
+        async fn probe(
+            &self,
+            worker: Arc<WorkerState>,
+            _record: BypassRecord,
+            _deadline: Instant,
+        ) -> RecoveryObservation {
+            use std::sync::atomic::Ordering;
+
+            if worker.config.read().await.id.as_str() == "blocked" {
+                self.blocked_probes.fetch_add(1, Ordering::SeqCst);
+                let _trial = CanceledTrial(Arc::clone(&self.canceled));
+                self.started.notify_one();
+                return std::future::pending().await;
+            }
+            self.healthy_probes.fetch_add(1, Ordering::SeqCst);
+            RecoveryObservation::fixture(RecoveryProbe::all_ok())
+        }
+
+        async fn canary(&self, worker: Arc<WorkerState>, _deadline: Instant) -> CanaryOutcome {
+            assert_eq!(worker.config.read().await.id.as_str(), "healthy");
+            self.healthy_canaries
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            CanaryOutcome::Passed
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_confirmation_skips_busy_detection_and_retries_its_current_evidence() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let bound = Duration::from_secs(5);
+        let pool = pool_with(&["blocked", "healthy"]).await;
+        let store = store();
+        let blocked = pool.get(&WorkerId::new("blocked")).await.unwrap();
+        blocked
+            .set_status(rch_common::WorkerStatus::Unreachable)
+            .await;
+        blocked.open_circuit().await;
+        let healthy = pool.get(&WorkerId::new("healthy")).await.unwrap();
+        assert!(healthy.reserve_slots(1).await);
+        record_worker_bypass(&store, &healthy, BypassFailureClass::Ssh, "down", T0).await;
+        {
+            let records = store.lock().await;
+            let record = records.get("healthy").unwrap();
+            assert_eq!(record.auto_rejoin.required_consecutive_passes, 2);
+            assert!(record.auto_rejoin.canary_required);
+            assert!(!records.contains("blocked"));
+        }
+        let service = BypassRecoveryService::new(
+            pool,
+            store.clone(),
+            ConfirmationWhileBlockedProber {
+                started: Notify::new(),
+                canceled: Arc::new(AtomicBool::new(false)),
+                blocked_probes: AtomicUsize::new(0),
+                healthy_probes: AtomicUsize::new(0),
+                healthy_canaries: AtomicUsize::new(0),
+            },
+            BypassRecoveryConfig {
+                check_interval: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        // Reload owns this same write lock while updating pooled connections
+        // and the worker's other state. This worker has no persisted bypass,
+        // so startup restoration completes before periodic detection sees it.
+        let held_config = blocked.config.write().await;
+        let task = service.clone().start();
+        tokio::time::timeout(bound, async {
+            while !healthy.lifecycle().await.is_schedulable() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("an unrelated reload must not block both healthy confirmations and the canary");
+        assert_eq!(service.prober.healthy_probes.load(Ordering::SeqCst), 2);
+        assert_eq!(service.prober.healthy_canaries.load(Ordering::SeqCst), 1);
+        assert_eq!(service.prober.blocked_probes.load(Ordering::SeqCst), 0);
+        assert_eq!(healthy.used_slots(), 1);
+        assert!(!store.lock().await.contains("healthy"));
+        assert!(!store.lock().await.contains("blocked"));
+        assert_eq!(blocked.eligibility().await, EligibilityState::Unreachable);
+
+        drop(held_config);
+        tokio::time::timeout(bound, async {
+            while !store.lock().await.contains("blocked") {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the next periodic scan must quarantine the previously busy worker");
+        let record = store.lock().await.get("blocked").cloned().unwrap();
+        assert_eq!(record.failure_class, BypassFailureClass::Ssh);
+        assert_eq!(record.consecutive_failures, 1);
+        assert_eq!(record.consecutive_passes, 0);
+        assert_eq!(
+            blocked.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn recovery_confirmation_progresses_independently_of_stalled_peer() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let bound = Duration::from_secs(5);
+        for periodic in [true, false] {
+            let pool = pool_with(&["blocked", "healthy"]).await;
+            let store = store();
+            let healthy = pool.get(&WorkerId::new("healthy")).await.unwrap();
+            assert!(healthy.reserve_slots(1).await);
+            for (id, failure) in [
+                ("blocked", BypassFailureClass::ProcessObservation),
+                ("healthy", BypassFailureClass::Ssh),
+            ] {
+                let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+                record_worker_bypass(&store, &worker, failure, "down", T0).await;
+                let records = store.lock().await;
+                let record = records.get(id).unwrap();
+                assert_eq!(record.auto_rejoin.required_consecutive_passes, 2);
+                assert!(record.auto_rejoin.canary_required);
+            }
+            let canceled = Arc::new(AtomicBool::new(false));
+            let service = BypassRecoveryService::new(
+                pool,
+                store.clone(),
+                ConfirmationWhileBlockedProber {
+                    started: Notify::new(),
+                    canceled: canceled.clone(),
+                    blocked_probes: AtomicUsize::new(0),
+                    healthy_probes: AtomicUsize::new(0),
+                    healthy_canaries: AtomicUsize::new(0),
+                },
+                BypassRecoveryConfig {
+                    check_interval: if periodic {
+                        Duration::from_millis(20)
+                    } else {
+                        Duration::from_secs(30)
+                    },
+                    ..Default::default()
+                },
+            );
+            let task = if periodic {
+                service.clone().start()
+            } else {
+                let service = service.clone();
+                tokio::spawn(async move { service.evaluate_once(T0 + 60_000).await })
+            };
+            tokio::time::timeout(bound, service.prober.started.notified())
+                .await
+                .expect("the blocked worker must enter its original recovery trial");
+
+            if !periodic {
+                tokio::time::timeout(bound, async {
+                    while store
+                        .lock()
+                        .await
+                        .get("healthy")
+                        .unwrap()
+                        .consecutive_passes
+                        != 1
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    service.evaluate_once(T0 + 90_000).await;
+                })
+                .await
+                .expect(
+                    "a second scan must confirm the healthy peer without joining the blocked trial",
+                );
+            }
+            let recovered = tokio::time::timeout(bound, async {
+                while !healthy.lifecycle().await.is_schedulable() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            assert!(
+                recovered.is_ok(),
+                "the healthy peer's second confirmation was blocked (periodic={periodic})"
+            );
+            assert!(!store.lock().await.contains("healthy"));
+            assert!(store.lock().await.contains("blocked"));
+            assert_eq!(service.prober.healthy_probes.load(Ordering::SeqCst), 2);
+            assert_eq!(service.prober.healthy_canaries.load(Ordering::SeqCst), 1);
+            assert_eq!(service.prober.blocked_probes.load(Ordering::SeqCst), 1);
+            assert!(!canceled.load(Ordering::SeqCst));
+            assert_eq!(
+                healthy.used_slots(),
+                1,
+                "recovery preserves existing owners"
+            );
+            assert!(healthy.reserve_slots(1).await);
+
+            task.abort();
+            let _ = task.await;
+            tokio::time::timeout(bound, async {
+                loop {
+                    let idle = service.flights.active.lock().unwrap().is_empty();
+                    if idle && canceled.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("aborting the scan must drop its trials and per-worker leases");
+            assert_eq!(
+                service.probe_limit.available_permits(),
+                MAX_CONCURRENT_RECOVERY_PROBES
+            );
+
+            // An aborted scan must not leave this worker permanently busy.
+            canceled.store(false, Ordering::SeqCst);
+            let retry_at = store
+                .lock()
+                .await
+                .get("blocked")
+                .unwrap()
+                .next_probe_unix_ms;
+            let retry = {
+                let service = service.clone();
+                tokio::spawn(async move { service.evaluate_once(retry_at).await })
+            };
+            tokio::time::timeout(bound, service.prober.started.notified())
+                .await
+                .expect("the canceled worker must admit a fresh trial");
+            assert_eq!(service.prober.blocked_probes.load(Ordering::SeqCst), 2);
+            retry.abort();
+            let _ = retry.await;
+            tokio::time::timeout(bound, async {
+                while !canceled.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the retried probe must remain owned by its scan");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_confirmation_catch_up_scans_cannot_rearm_each_other() {
+        let flights = Arc::new(RecoveryFlights::default());
+        let old_a = flights.claim("a", true).unwrap();
+        let old_b = flights.claim("b", true).unwrap();
+        assert!(flights.claim("a", true).is_none());
+        assert!(flights.claim("b", true).is_none());
+
+        drop(old_a);
+        tokio::time::timeout(Duration::from_secs(1), flights.ready.notified())
+            .await
+            .expect("external demand must wake after the first worker releases");
+        let new_a = flights.claim("a", false).unwrap();
+        assert!(flights.claim("b", false).is_none());
+
+        drop(old_b);
+        tokio::time::timeout(Duration::from_secs(1), flights.ready.notified())
+            .await
+            .expect("a catch-up must preserve the second worker's pending external demand");
+        assert!(flights.claim("a", false).is_none());
+        let new_b = flights.claim("b", false).unwrap();
+
+        drop(new_a);
+        drop(new_b);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), flights.ready.notified())
+                .await
+                .is_err(),
+            "catch-up scans must not create another generation of demand"
+        );
+        assert!(flights.active.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_recovery_scans_share_one_trial_and_disable_cancels_it() {
+        for during_canary in [false, true] {
+            let pool = pool_with(&["blocked"]).await;
+            let store = store();
+            let worker = pool.get(&WorkerId::new("blocked")).await.unwrap();
+            record_worker_bypass(&store, &worker, BypassFailureClass::Ssh, "down", T0).await;
+            let mut record = store.lock().await.get("blocked").cloned().unwrap();
+            record.auto_rejoin.required_consecutive_passes = 1;
+            record.auto_rejoin.canary_required = during_canary;
+            store.lock().await.upsert(record).unwrap();
+            let started = Arc::new(tokio::sync::Notify::new());
+            let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let service = BypassRecoveryService::new(
+                pool,
+                store.clone(),
+                BlockingEndpointProber {
+                    started: started.clone(),
+                    canceled: canceled.clone(),
+                    during_canary,
+                },
+                BypassRecoveryConfig::default(),
+            );
+            let task = {
+                let service = service.clone();
+                tokio::spawn(async move { service.evaluate_once(T0 + 60_000).await })
+            };
+            tokio::time::timeout(Duration::from_secs(1), started.notified())
+                .await
+                .expect("recovery must enter the blocked transport");
+            tokio::time::timeout(Duration::from_secs(1), service.evaluate_once(T0 + 60_000))
+                .await
+                .expect("overlapping scan must not start a duplicate probe or canary");
+            worker.disable(Some("operator maintenance".into())).await;
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("disable must cancel stalled recovery")
+                .unwrap();
+            assert!(canceled.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(store.lock().await.contains("blocked"));
+            assert_eq!(worker.lifecycle().await.admin, AdminIntent::Disabled);
+            assert!(!worker.lifecycle().await.is_schedulable());
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_endpoint_reload_cannot_interrupt_a_canary_but_its_own_retarget_does() {
+        let pool = pool_with(&["blocked", "unrelated"]).await;
+        let store = store();
+        let worker = pool.get(&WorkerId::new("blocked")).await.unwrap();
+        record_worker_bypass(&store, &worker, BypassFailureClass::Ssh, "down", T0).await;
+        let mut record = store.lock().await.get("blocked").cloned().unwrap();
+        record.auto_rejoin.required_consecutive_passes = 1;
+        record.auto_rejoin.canary_required = true;
+        store.lock().await.upsert(record).unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let service = BypassRecoveryService::new(
+            pool.clone(),
+            store.clone(),
+            BlockingEndpointProber {
+                started: started.clone(),
+                canceled: canceled.clone(),
+                during_canary: true,
+            },
+            BypassRecoveryConfig::default(),
+        );
+        let mut task = {
+            let service = service.clone();
+            tokio::spawn(async move { service.evaluate_once(T0 + 60_000).await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .expect("canary must enter the blocked transport");
+
+        let mut unrelated = worker_config("unrelated");
+        unrelated.host = "unrelated-new-host".into();
+        pool.add_worker(unrelated).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut task)
+                .await
+                .is_err(),
+            "a global inventory wake must not cancel another worker's canary"
+        );
+        assert!(!canceled.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(worker.is_canary_pending().await);
+
+        let mut replacement = worker_config("blocked");
+        replacement.host = "replacement".into();
+        pool.add_worker(replacement).await;
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the canary's own endpoint change must cancel immediately")
+            .unwrap();
+        assert!(canceled.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            worker.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+
+        confirm_connection(&worker).await;
+        service.evaluate_once(T0 + 60_001).await;
+        assert!(!store.lock().await.contains("blocked"));
+        assert!(worker.lifecycle().await.is_schedulable());
+    }
+
+    #[tokio::test]
+    async fn stalled_recovery_releases_its_permit_within_the_total_probe_budget() {
+        let pool = pool_with(&["blocked", "healthy"]).await;
+        let store = store();
+        for id in ["blocked", "healthy"] {
+            let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+            record_worker_bypass(&store, &worker, BypassFailureClass::Ssh, "down", T0).await;
+            let mut record = store.lock().await.get(id).cloned().unwrap();
+            record.auto_rejoin.required_consecutive_passes = 1;
+            record.auto_rejoin.canary_required = false;
+            store.lock().await.upsert(record).unwrap();
+        }
+        let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let service = BypassRecoveryService::new(
+            pool,
+            store.clone(),
+            BlockingEndpointProber {
+                started: Arc::new(tokio::sync::Notify::new()),
+                canceled: canceled.clone(),
+                during_canary: false,
+            },
+            BypassRecoveryConfig {
+                probe_timeout: Duration::from_millis(10),
+                ..Default::default()
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(1), service.evaluate_once(T0 + 60_000))
+            .await
+            .expect("blackholed recovery may not hang the scan");
+        assert!(canceled.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            service.probe_limit.available_permits(),
+            MAX_CONCURRENT_RECOVERY_PROBES
+        );
+        let records = store.lock().await;
+        assert!(!records.contains("healthy"));
+        let blocked = records.get("blocked").unwrap();
+        assert!(blocked.next_probe_unix_ms > T0 + 60_000);
+        assert_eq!(blocked.consecutive_passes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn process_observation_canary_has_its_own_bounded_busy_worker_budget() {
+        let pool = pool_with(&["blocked"]).await;
+        let worker = pool.get(&WorkerId::new("blocked")).await.unwrap();
+        assert!(worker.reserve_slots(1).await);
+        let store = store();
+        let endpoint = worker.endpoint_snapshot().await;
+        record_process_observation_failure(&store, &worker, &endpoint, "job:1", T0)
+            .await
+            .unwrap();
+        let mut record = store.lock().await.get("blocked").cloned().unwrap();
+        record.auto_rejoin.required_consecutive_passes = 1;
+        record.auto_rejoin.canary_required = true;
+        store.lock().await.upsert(record).unwrap();
+        let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let config = BypassRecoveryConfig::default();
+        let prober = SshRecoveryProber::new(
+            Arc::new(TelemetryStore::new(Duration::from_secs(300), None)),
+            config.clone(),
+        );
+        let options = prober.ssh_options();
+        assert_eq!(options.connect_timeout, BUSY_WORKER_CONTROL_TIMEOUT);
+        assert_eq!(options.command_timeout, BUSY_WORKER_CONTROL_TIMEOUT);
+        let service = BypassRecoveryService::new(
+            pool,
+            Arc::clone(&store),
+            BlockingEndpointProber {
+                started: Arc::new(tokio::sync::Notify::new()),
+                canceled: Arc::clone(&canceled),
+                during_canary: true,
+            },
+            config,
+        );
+        let started = tokio::time::Instant::now();
+        service.evaluate_once(T0 + 60_000).await;
+        let budget = BUSY_WORKER_CONTROL_TIMEOUT.saturating_mul(2);
+        assert!((budget..=budget + Duration::from_secs(1)).contains(&started.elapsed()));
+        assert!(canceled.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            worker.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+        assert_eq!(
+            worker.used_slots(),
+            1,
+            "health work cannot retire the old owner"
+        );
+        assert!(!worker.reserve_slots(1).await);
+        assert_eq!(
+            service.probe_limit.available_permits(),
+            MAX_CONCURRENT_RECOVERY_PROBES
+        );
     }
 
     #[tokio::test]
@@ -2564,6 +6191,9 @@ mod tests {
                 // The check interval is an hour; only the watch can cancel the
                 // old network future and start recovery of the replacement now.
                 let worker = pool.get(&WorkerId::new("blocked")).await.unwrap();
+                assert!(!worker.background_network_allowed().await);
+                confirm_connection(&worker).await;
+                pool.notify_endpoint_change();
                 while store.lock().await.contains("blocked")
                     || !worker.lifecycle().await.is_schedulable()
                 {
@@ -2590,7 +6220,12 @@ mod tests {
     }
 
     impl RecoveryProber for FailingDuringRecovery {
-        async fn probe(&self, worker: Arc<WorkerState>, _record: BypassRecord) -> RecoveryProbe {
+        async fn probe(
+            &self,
+            worker: Arc<WorkerState>,
+            _record: BypassRecord,
+            _deadline: Instant,
+        ) -> RecoveryObservation {
             if !self.during_canary {
                 record_worker_bypass(
                     &self.store,
@@ -2601,10 +6236,10 @@ mod tests {
                 )
                 .await;
             }
-            RecoveryProbe::all_ok()
+            RecoveryObservation::fixture(RecoveryProbe::all_ok())
         }
 
-        async fn canary(&self, worker: Arc<WorkerState>) -> CanaryOutcome {
+        async fn canary(&self, worker: Arc<WorkerState>, _deadline: Instant) -> CanaryOutcome {
             assert!(self.during_canary);
             record_worker_bypass(
                 &self.store,
@@ -2815,12 +6450,29 @@ mod tests {
             assert!(store.lock().await.get("retarget-pending-health").is_none());
             assert_eq!(worker.eligibility().await, EligibilityState::Unreachable);
 
-            // A real failure of this replacement still creates a bound record.
+            // A failed connection stays under the health monitor's sole
+            // recovery clock even when the command circuit has opened.
+            worker
+                .record_transport_result(
+                    false,
+                    Duration::from_secs(30),
+                    &rch_common::CircuitBreakerConfig::default(),
+                )
+                .await;
             worker
                 .record_failure(Some("replacement authentication failed".to_string()))
                 .await;
             worker.open_circuit().await;
             svc.detect_new_bypasses(T0 + 1).await;
+            assert!(store.lock().await.get("retarget-pending-health").is_none());
+
+            // Once transport is established, independent command/storage
+            // incidents still enter their ordinary durable recovery workflow.
+            confirm_connection(&worker).await;
+            worker
+                .record_failure(Some("No space left on device".to_string()))
+                .await;
+            svc.detect_new_bypasses(T0 + 2).await;
             let record = store
                 .lock()
                 .await
@@ -2957,6 +6609,74 @@ mod tests {
     }
 
     #[test]
+    fn assess_disk_without_an_inode_pool_recovers_on_free_bytes() {
+        // btrfs reports 0 for every `df -Pi` column (#126). Free bytes decide
+        // its recovery, while a fixed pool with the same zero free inodes,
+        // or with too few, still refuses it.
+        let config = BypassRecoveryConfig::default();
+        for os in ["linux", "darwin", "unknown"] {
+            for (available_kb, inodes, expected) in [
+                ("1616000000", "0;0", true),
+                ("1048576", "0;0", false),
+                ("1616000000", "-;-", true),
+                ("1616000000", "0;6553600", false),
+                ("1616000000", "9999;6553600", false),
+                ("1616000000", "10000;6553600", true),
+                // `df -Pi` failed: an unmeasured zero is not evidence of a
+                // dynamic pool.
+                ("1616000000", ";", false),
+            ] {
+                let facts = parse_capability_probe(&format!(
+                    "RCH_FACT os={os}\n\
+                     RCH_FACT disk=/data/tmp;1953125000;{available_kb};{inodes}\n"
+                ));
+                assert_eq!(facts.disk_roots.len(), 1);
+                assert_eq!(
+                    assess_probe_facts(&facts, None, true, &config).disk_ok,
+                    expected,
+                    "os={os}, available_kb={available_kb}, inodes={inodes}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disk_quarantine_without_an_inode_pool_recovers_once_bytes_are_free() {
+        let config = BypassRecoveryConfig::default();
+        let mut record = BypassRecord::new(
+            "btrfs-worker",
+            "h",
+            "u",
+            BypassFailureClass::DiskInodePressure,
+            T0,
+        );
+        record.disk_roots = vec!["/data/projects".to_string()];
+        let mut facts = facts_all_good();
+        facts.disk_roots = recovery_disk_config(&config, &record)
+            .disk_roots
+            .into_iter()
+            .map(|path| rch_common::DiskRootFacts {
+                path,
+                total_bytes: 1862 * GB,
+                available_bytes: 1541 * GB,
+                available_inodes: 0,
+                total_inodes: Some(0),
+            })
+            .collect();
+        assert!(
+            assess_recovery_probe_facts(&facts, Some(0.1), true, &config, &record).fully_healthy()
+        );
+
+        // The same zero free inodes in a fixed pool keep the quarantine.
+        for root in &mut facts.disk_roots {
+            root.total_inodes = Some(6_553_600);
+        }
+        let probe = assess_recovery_probe_facts(&facts, Some(0.1), true, &config, &record);
+        assert!(!probe.disk_ok);
+        assert!(!probe.fully_healthy());
+    }
+
+    #[test]
     fn assess_facts_high_load_fails_but_unknown_load_is_lenient() {
         assert!(
             !assess_probe_facts(
@@ -2991,6 +6711,46 @@ mod tests {
     }
 
     #[test]
+    fn recovery_component_inventory_preserves_every_required_verdict() {
+        let config = BypassRecoveryConfig {
+            min_protocol: 1,
+            required_targets: vec!["wasm32-unknown-unknown".into()],
+            required_toolchains: vec!["nightly-2026-05-22".into()],
+            disk_roots: vec!["/tmp".into()],
+            ..BypassRecoveryConfig::default()
+        };
+        for violation in 0..=10 {
+            let mut facts = facts_all_good();
+            facts.rust.components = vec!["nightly-2026-05-22:clippy".into()];
+            let mut record = BypassRecord::new("worker", "h", "u", BypassFailureClass::Ssh, T0);
+            let mut load = Some(0.1);
+            let mut telemetry = true;
+            match violation {
+                0 => {}
+                1 => facts.worker = None,
+                2 => facts.worker.as_mut().unwrap().protocol_version = 0,
+                3 => facts.rust.rustc_version = None,
+                4 => facts.rust.targets.clear(),
+                5 => facts.rust.toolchains.clear(),
+                6 => facts.disk_roots[0].available_bytes = 0,
+                7 => load = Some(config.max_load_per_core + 1.0),
+                8 => telemetry = false,
+                9 => record.failure_class = BypassFailureClass::ProcessObservation,
+                _ => {
+                    facts.os = None;
+                    facts.arch = None;
+                    facts.probed_user = None;
+                }
+            }
+            let full = assess_recovery_probe_facts(&facts, load, telemetry, &config, &record);
+            facts.rust.components.clear();
+            let recovery = assess_recovery_probe_facts(&facts, load, telemetry, &config, &record);
+            assert_eq!(recovery, full, "required verdict changed: {violation}");
+            assert_eq!(recovery.fully_healthy(), violation == 0, "{violation}");
+        }
+    }
+
+    #[test]
     fn parse_load_per_core_divides_loadavg_by_cores() {
         let out = "incidental noise\nRCH_FACT loadavg1=2.0\nRCH_FACT nproc=4\nRCH_FACT os=linux\n";
         assert_eq!(SshRecoveryProber::parse_load_per_core(out), Some(0.5));
@@ -3002,19 +6762,113 @@ mod tests {
         assert_eq!(SshRecoveryProber::parse_load_per_core(""), None);
     }
 
+    /// #116: the recovery probe resolves `rch-wkr` through the worker's own
+    /// `$HOME`, never a guessed `/home/<user>`, for every Unix user and OS
+    /// (macOS homes are `/Users/<user>`, root's is `/var/root`).
     #[test]
-    fn rch_wkr_path_is_absolute_per_user() {
-        assert_eq!(
-            remote_worker_binary_path("ubuntu", None),
-            "/home/ubuntu/.local/bin/rch-wkr"
+    fn recovery_probe_resolves_worker_binary_under_the_real_home() {
+        let prober = SshRecoveryProber::new(
+            Arc::new(TelemetryStore::new(Duration::from_secs(300), None)),
+            BypassRecoveryConfig::default(),
         );
-        assert_eq!(
-            remote_worker_binary_path("root", None),
-            "/root/.local/bin/rch-wkr"
+        for (user, os) in [("ubuntu", None), ("root", None), ("alice", Some("darwin"))] {
+            let mut worker = worker_config("unix");
+            worker.user = user.to_string();
+            worker.tags = os.map(rch_common::os_tag).into_iter().collect();
+            let spec = prober.probe_spec(&worker);
+            assert_eq!(
+                spec.rch_wkr_paths,
+                ["/usr/local/bin/rch-wkr", "~/.local/bin/rch-wkr"],
+                "{user} {os:?}"
+            );
+            let script = build_capability_probe_script(&spec);
+            assert!(!script.contains("/home/"), "{user}: {script}");
+            assert!(!script.contains("/root/"), "{user}: {script}");
+            assert!(!spec.rust_components);
+            assert!(!script.contains("component list --installed --toolchain"));
+            assert!(script.contains("toolchain list"));
+            assert!(script.contains("target list --installed"));
+        }
+    }
+
+    /// #116: the appended load probe must end on a zero status even where
+    /// `nproc` (macOS) or every tool is missing. openssh turns a remote exit
+    /// status of 127 into an error and drops the stdout, which made every
+    /// recovery probe of a macOS worker read as an SSH failure.
+    #[cfg(unix)]
+    #[test]
+    fn load_probe_exits_zero_without_nproc_or_any_tool() {
+        let empty = tempfile::tempdir().unwrap();
+        let only_awk = tempfile::tempdir().unwrap();
+        let awk = ["/usr/bin/awk", "/bin/awk"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .expect("awk on the test host");
+        std::os::unix::fs::symlink(awk, only_awk.path().join("awk")).unwrap();
+        for path in [empty.path(), only_awk.path()] {
+            let script = format!("set -u; P='{FACT_PREFIX}';{LOAD_PROBE_SCRIPT}");
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&script)
+                .env_clear()
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "PATH={}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(!stdout.contains("nproc="), "{stdout}");
+            if cfg!(target_os = "linux") && path == only_awk.path() {
+                assert!(stdout.contains("loadavg1="), "{stdout}");
+            }
+        }
+    }
+
+    /// #116: on macOS/BSD the load facts come from `sysctl`, whose
+    /// `vm.loadavg` output is `{ 1m 5m 15m }`. The procfs source is pointed at
+    /// a missing file so the fallback is exercised on any test host, and a
+    /// shell function stands in for `sysctl` with real macOS output (a function,
+    /// not a freshly written executable, so no exec can race the write).
+    #[cfg(unix)]
+    #[test]
+    fn load_probe_reads_darwin_sysctl_when_procfs_and_nproc_are_absent() {
+        let bin = tempfile::tempdir().unwrap();
+        let awk = ["/usr/bin/awk", "/bin/awk"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .expect("awk on the test host");
+        std::os::unix::fs::symlink(awk, bin.path().join("awk")).unwrap();
+        let sysctl = "sysctl() { case \"$2\" in vm.loadavg) echo '{ 4.18 4.02 3.91 }' ;; \
+                      hw.ncpu) echo 8 ;; *) return 1 ;; esac; };";
+        let probe = LOAD_PROBE_SCRIPT.replace("/proc/loadavg", "/nonexistent/rch-loadavg");
+        assert_ne!(
+            probe, LOAD_PROBE_SCRIPT,
+            "the procfs source must be redirected"
         );
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("set -u; P='{FACT_PREFIX}'; {sysctl}{probe}"))
+            .env_clear()
+            .env("PATH", bin.path())
+            .output()
+            .unwrap();
         assert_eq!(
-            remote_worker_binary_path("jeffr", Some("windows")),
-            "/c/Users/jeffr/.local/bin/rch-wkr.exe"
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("RCH_FACT loadavg1=4.18\n"), "{stdout}");
+        assert!(stdout.contains("RCH_FACT nproc=8\n"), "{stdout}");
+        assert_eq!(
+            SshRecoveryProber::parse_load_per_core(&stdout),
+            Some(4.18 / 8.0)
         );
     }
 
@@ -3030,7 +6884,59 @@ mod tests {
 
         let spec = prober.probe_spec(&worker);
 
-        assert_eq!(spec.rch_wkr_path, "/c/Users/jeffr/.local/bin/rch-wkr.exe");
+        assert_eq!(
+            spec.rch_wkr_paths,
+            ["/c/Users/jeffr/.local/bin/rch-wkr.exe"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_telemetry_preserves_the_original_monotonic_age() {
+        use rch_telemetry::protocol::{TelemetrySource, WorkerTelemetry};
+
+        let worker = WorkerState::new(worker_config("original-telemetry-age"));
+        let endpoint = worker.endpoint_snapshot().await;
+        let telemetry = Arc::new(TelemetryStore::new(Duration::from_secs(300), None));
+        let prober = SshRecoveryProber::new(telemetry.clone(), BypassRecoveryConfig::default());
+        let sample: WorkerTelemetry = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "worker_id": "original-telemetry-age",
+            "timestamp": Utc::now(),
+            "collection_duration_ms": 1,
+            "cpu": {
+                "timestamp": Utc::now(), "overall_percent": 10.0,
+                "per_core_percent": [10.0], "num_cores": 1,
+                "load_average": { "one_min": 0.1, "five_min": 0.1,
+                    "fifteen_min": 0.1, "running_processes": 1, "total_processes": 10 }
+            },
+            "memory": {
+                "timestamp": Utc::now(), "total_gb": 32.0, "available_gb": 24.0,
+                "used_percent": 25.0, "pressure_score": 25.0,
+                "swap_used_gb": 0.0, "dirty_mb": 0.0
+            }
+        }))
+        .unwrap();
+        telemetry.ingest_for_endpoint(sample.clone(), TelemetrySource::SshPoll, &endpoint);
+        let expiry = prober
+            .telemetry_evidence_until(&endpoint, Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+        let observation = RecoveryObservation {
+            probe: RecoveryProbe::all_ok(),
+            telemetry_valid_until: Some(expiry),
+        };
+        tokio::time::advance(Duration::from_secs(119)).await;
+        assert!(prober.telemetry_fresh(&endpoint));
+        assert!(observation.current());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!prober.telemetry_fresh(&endpoint));
+        assert!(!observation.current());
+        telemetry.ingest_for_endpoint(sample, TelemetrySource::SshPoll, &endpoint);
+        assert!(prober.telemetry_fresh(&endpoint));
+        assert!(
+            !observation.current(),
+            "a later telemetry sample cannot silently renew an in-flight trial's proof"
+        );
     }
 
     #[tokio::test]

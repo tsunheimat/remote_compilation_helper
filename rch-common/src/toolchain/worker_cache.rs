@@ -1,21 +1,20 @@
 //! Opt-in RCH-dispatched Cargo with worker-local RABS (plan §3.7).
 //!
 //! This extends the existing remote-command builder, not the scheduler or
-//! artifact transport. The worker's installed cargo-rabs owns daemon startup
+//! artifact transport. The deployed native worker owns bounded daemon startup
 //! and environment preparation; rabs-wrap/rabsd retain all cache authority.
 
 use std::borrow::Cow;
 
-const WORKER_PREPARE: &str = include_str!("worker_cache.py");
-
-// RCH's Windows worker also runs Git's sh. Refuse the Linux-only accelerator
-// before importing Python or the launcher on other platforms. Missing Python
-// likewise preserves the original executable and argv. No eval or retry.
-const PLATFORM_RUNNER: &str = r#"program=$1; shift
-if [ "$(uname -s 2>/dev/null)" = Linux ] && command -v python3 >/dev/null 2>&1; then
-    exec python3 -c "$program" "$@"
+// The accelerator is Linux-only; other worker platforms preserve stock Cargo.
+const PLATFORM_RUNNER: &str = r#"if [ "$(uname -s 2>/dev/null)" != Linux ]; then
+    exec "$@"
 fi
-exec "$@""#;
+if ! rch_wkr_locate; then
+    printf '%s\n' 'RCH_RABS_WORKER_UNAVAILABLE: install the matching native rch-wkr' >&2
+    exit 73
+fi
+exec "$RCH_WKR" worker-cache --protocol v1 -- "$@""#;
 
 pub(super) fn enabled() -> bool {
     std::env::var_os("RCH_RABS_WORKER_CACHE").as_deref() == Some(std::ffi::OsStr::new("1"))
@@ -30,10 +29,10 @@ pub(super) fn runner_for(command: &str) -> Option<String> {
     if command.get(start..end)? != "cargo" {
         return None;
     }
+    let program = format!("{}\n{PLATFORM_RUNNER}", crate::wkr_locate::WKR_LOCATE_SHELL);
     Some(format!(
-        "sh -c {} rch-rabs-worker {}",
-        shell_escape::escape(Cow::Borrowed(PLATFORM_RUNNER)),
-        shell_escape::escape(Cow::Borrowed(WORKER_PREPARE)),
+        "sh -c {} rch-rabs-worker",
+        shell_escape::escape(Cow::Borrowed(&program)),
     ))
 }
 
@@ -43,7 +42,7 @@ mod tests {
     use crate::toolchain::{ToolchainInfo, wrap_command_with_toolchain_policy};
 
     #[test]
-    fn activation_preserves_rustup_cargo_selection_after_environment_controls() {
+    fn activation_consumes_the_cargo_selector_before_direct_rustup_handoff() {
         let tc = ToolchainInfo::new("nightly", Some("2026-08-31".into()), "");
         let suffix = "cargo +nightly build --manifest-path 'a b/Cargo.toml'";
         let prefix = "env -u RUSTC_WRAPPER RUSTFLAGS='-C debuginfo=0' ";
@@ -52,7 +51,7 @@ mod tests {
         assert_eq!(
             result,
             format!(
-                "{prefix}{} rustup run nightly-2026-08-31 {suffix}",
+                "{prefix}{} rustup run nightly cargo build --manifest-path 'a b/Cargo.toml'",
                 runner_for(&command).unwrap()
             )
         );
@@ -110,11 +109,20 @@ mod tests {
 
     #[test]
     fn opaque_arguments_and_toolchain_names_remain_shell_quoted() {
-        let tc = ToolchainInfo::new("nightly; echo injected", None, "");
+        let tc = ToolchainInfo::new("nightly;echo_injected", None, "");
         let command = "cargo build --features 'x y' > 'output file'";
         let wrapped = wrap_command_with_toolchain_policy(command, Some(&tc), true);
         assert!(wrapped.starts_with("sh -c "));
-        assert!(wrapped.ends_with(&format!("rustup run 'nightly; echo injected' {command}")));
+        assert!(wrapped.ends_with(&format!("rustup run 'nightly;echo_injected' {command}")));
         assert_eq!(wrapped.matches("rch-rabs-worker").count(), 1);
+    }
+
+    #[test]
+    fn worker_bootstrap_uses_the_deployed_native_protocol() {
+        assert!(PLATFORM_RUNNER.contains("worker-cache --protocol v1 -- \"$@\""));
+        assert!(PLATFORM_RUNNER.contains("RCH_RABS_WORKER_UNAVAILABLE"));
+        let runner = runner_for("cargo check").unwrap();
+        assert!(runner.contains("rch_wkr_locate"));
+        assert!(runner.ends_with("rch-rabs-worker"));
     }
 }

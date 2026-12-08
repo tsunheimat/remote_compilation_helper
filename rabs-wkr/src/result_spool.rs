@@ -6,7 +6,7 @@
 //! range handlers deliver the original result without launching an executor.
 //! These files are transport retention, never CAS publication or cache authority.
 
-use crate::artifacts::{ArtifactPlan, PreparedArtifacts};
+use crate::artifacts::{ArtifactPlan, CapturedArtifacts};
 use crate::execution::{ExecutionCompletion, StopReason};
 use crate::output::{CapturedOutputs, CapturedStream, MAX_OUTPUT_CHUNK_BYTES};
 use crate::session::{ExecResult, sha256_hex};
@@ -24,6 +24,7 @@ pub const MAX_RESULT_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const DIRECTORY: &str = "retained-result";
 const MANIFEST: &str = "manifest.json";
+const PAYLOAD: &str = "payload";
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -128,8 +129,35 @@ fn create_file(path: &Path) -> io::Result<File> {
     }
     options.open(path)
 }
-fn data_path(root: &Path, index: usize) -> PathBuf {
-    root.join(format!("file-{index:03}"))
+/// Version one sealed one numbered file per item. Both versions use the
+/// result's canonical order: stdout, stderr, then the sorted artifact names.
+fn payload_names(manifest: &Value, count: usize) -> BTreeSet<String> {
+    if manifest["version"] == 1 {
+        (0..count).map(|index| format!("file-{index:03}")).collect()
+    } else {
+        BTreeSet::from([PAYLOAD.to_owned()])
+    }
+}
+
+fn open_payload(path: &Path, len: u64) -> io::Result<File> {
+    private_path(path, false)?;
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    require(
+        metadata.is_file() && metadata.len() == len,
+        "retained file type/size mismatch",
+    )?;
+    Ok(file)
+}
+
+// The per-item readers are length-limited, so their EOF checks cannot see a
+// suffix appended after the packed file's initial metadata check.
+fn verify_packed_eof(mut file: &File) -> io::Result<()> {
+    match file.read_exact(&mut [0; 1]) {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(error) => Err(error),
+        Ok(()) => Err(invalid("trailing retained payload bytes")),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -314,8 +342,8 @@ impl RetentionTarget {
             builder.mode(0o700);
         }
         builder.create(&self.root)?;
+        let mut payload = io::BufWriter::new(create_file(&self.root.join(PAYLOAD))?);
         for (index, item) in items.iter().enumerate() {
-            let mut file = create_file(&data_path(&self.root, index))?;
             let mut hasher = Sha256::new();
             let mut offset = 0_u64;
             while offset < item.len {
@@ -332,7 +360,7 @@ impl RetentionTarget {
                     !bytes.is_empty() && bytes.len() as u64 <= item.len - offset,
                     "capture range length changed",
                 )?;
-                file.write_all(&bytes)?;
+                payload.write_all(&bytes)?;
                 hasher.update(&bytes);
                 offset += bytes.len() as u64;
             }
@@ -345,9 +373,10 @@ impl RetentionTarget {
                 actual == item.digest,
                 "retained bytes differ from capture digest",
             )?;
-            file.sync_all()?;
         }
-        let manifest = json!({"version":1,"request_id":self.request_id,
+        payload.flush()?;
+        payload.get_ref().sync_all()?;
+        let manifest = json!({"version":2,"request_id":self.request_id,
             "request_fingerprint":self.fingerprint,"recipient":self.recipient.encode(),"result":record});
         let bytes = serde_json::to_vec(&manifest)?;
         require(
@@ -380,7 +409,8 @@ fn read_manifest(root: &Path, expected_digest: &str) -> io::Result<Value> {
     )?;
     let manifest: Value = serde_json::from_slice(&bytes)?;
     require(
-        manifest["version"] == 1 && manifest.as_object().is_some_and(|map| map.len() == 5),
+        matches!(manifest["version"].as_u64(), Some(1 | 2))
+            && manifest.as_object().is_some_and(|map| map.len() == 5),
         "retained manifest schema",
     )?;
     Ok(manifest)
@@ -436,7 +466,8 @@ pub fn validate_receipt(
 }
 
 /// Rehydrate off the reactor, while the exclusive worker journal lock is held.
-/// Private snapshots are recreated, so later reads do not reopen mutable names.
+/// Private snapshots are recreated on the journal's storage, so later reads do
+/// not reopen mutable names or depend on available space in ambient TMPDIR.
 pub fn load(
     journal_root: &Path,
     request_id: u64,
@@ -457,62 +488,54 @@ pub fn load(
         "retained result request mismatch",
     )?;
     let (items, plan, stop_reason) = describe(result)?;
-    let expected: BTreeSet<_> = std::iter::once(MANIFEST.to_owned())
-        .chain((0..items.len()).map(|index| format!("file-{index:03}")))
-        .collect();
+    let expected = payload_names(&manifest, items.len());
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
         require(
             entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| expected.contains(name)),
+                .is_some_and(|name| name == MANIFEST || expected.contains(name)),
             "unknown spool entry",
         )?;
     }
-    let mut captured = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let path = data_path(&root, index);
-        private_path(&path, false)?;
-        let file = File::open(&path)?;
-        require(
-            file.metadata()?.is_file() && file.metadata()?.len() == item.len,
-            "retained file type/size mismatch",
-        )?;
-        let snapshot = CapturedStream::from_reader(file, item.len)?;
+    // describe() already bounds the sum. The shared descriptor advances in
+    // manifest order; take() prevents one item from consuming the next.
+    let packed = if manifest["version"] == 2 {
+        let len = items.iter().map(|item| item.len).sum();
+        Some(open_payload(&root.join(PAYLOAD), len)?)
+    } else {
+        None
+    };
+    let open_item = |index: usize, item: &Item| -> io::Result<Box<dyn Read + '_>> {
+        if let Some(file) = &packed {
+            Ok(Box::new(file.take(item.len)))
+        } else {
+            let path = root.join(format!("file-{index:03}"));
+            Ok(Box::new(open_payload(&path, item.len)?))
+        }
+    };
+    let diagnostic = |index: usize| -> io::Result<CapturedStream> {
+        let item = &items[index];
+        let snapshot =
+            CapturedStream::from_reader_in(open_item(index, item)?, item.len, journal_root)?;
         require(
             snapshot.sha256() == item.digest,
             "retained file content mismatch",
         )?;
-        captured.push(snapshot);
-    }
-    let mut streams = captured.into_iter();
-    let stdout = streams.next().ok_or_else(|| invalid("missing stdout"))?;
-    let stderr = streams.next().ok_or_else(|| invalid("missing stderr"))?;
+        Ok(snapshot)
+    };
+    let stdout = diagnostic(0)?;
+    let stderr = diagnostic(1)?;
     let artifacts = match plan {
         None => None,
         Some(plan) => {
-            let prepared = PreparedArtifacts::new(plan)?;
-            for (item, mut snapshot) in items.iter().skip(2).zip(streams) {
-                let mut file = create_file(&prepared.backing().join(&item.name))?;
-                let mut offset = 0;
-                while offset < item.len {
-                    let bytes = snapshot.read_chunk(offset, MAX_OUTPUT_CHUNK_BYTES)?;
-                    require(!bytes.is_empty(), "empty artifact restore range")?;
-                    file.write_all(&bytes)?;
-                    offset += bytes.len() as u64;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(fs::Permissions::from_mode(if item.executable {
-                        0o700
-                    } else {
-                        0o600
-                    }))?;
-                }
-            }
-            let bundle = prepared.capture(|| false)?;
+            let bundle = CapturedArtifacts::restore(plan, journal_root, |index, name| {
+                let index = index + 2; // stdout and stderr occupy the first two entries.
+                let item = &items[index];
+                require(item.name == name, "retained artifact name mismatch")?;
+                Ok((open_item(index, item)?, item.len, item.executable))
+            })?;
             require(
                 bundle.manifest() == result["artifact_manifest"],
                 "retained artifact manifest disagreement",
@@ -520,6 +543,9 @@ pub fn load(
             Some(bundle)
         }
     };
+    if let Some(file) = &packed {
+        verify_packed_eof(file)?;
+    }
     Ok(RecoveredResult {
         recipient,
         completion: ExecutionCompletion {
@@ -561,22 +587,20 @@ pub fn purge_accepted(journal_root: &Path, digest: &str) -> io::Result<()> {
     }
     let manifest = read_manifest(&root, digest)?;
     let (items, _, _) = describe(&manifest["result"])?;
-    let expected: BTreeSet<_> = std::iter::once(MANIFEST.to_owned())
-        .chain((0..items.len()).map(|index| format!("file-{index:03}")))
-        .collect();
+    let expected = payload_names(&manifest, items.len());
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
         require(
             entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| expected.contains(name)),
+                .is_some_and(|name| name == MANIFEST || expected.contains(name)),
             "unknown spool entry prevents cleanup",
         )?;
         private_path(&entry.path(), false)?;
     }
-    for index in 0..items.len() {
-        match fs::remove_file(data_path(&root, index)) {
+    for name in expected {
+        match fs::remove_file(root.join(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -593,6 +617,7 @@ pub fn purge_accepted(journal_root: &Path, digest: &str) -> io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::artifacts::PreparedArtifacts;
     use crate::execution::ExecutionTask;
     use crate::request_journal::{WorkerJournal, request_fingerprint};
     use std::future::Future;
@@ -706,6 +731,197 @@ mod tests {
     }
 
     #[test]
+    fn packed_payload_growth_during_bounded_reads_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(PAYLOAD);
+        let mut writer = create_file(&path).unwrap();
+        writer.write_all(b"ab").unwrap();
+        let reader = open_payload(&path, 2).unwrap();
+        let mut item = [0; 1];
+        (&reader).take(1).read_exact(&mut item).unwrap();
+        assert_eq!(item, *b"a");
+        writer.write_all(b"unexpected suffix").unwrap();
+        (&reader).take(1).read_exact(&mut item).unwrap();
+        assert_eq!(item, *b"b");
+        assert_eq!(
+            verify_packed_eof(&reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn numbered_version_one_seal_reopens_and_reclaims_after_partial_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let (_journal, target, fingerprint) = target(root.path(), 1);
+        let mut original = completion(1, true);
+        let digest = target.seal(&mut original).unwrap();
+        let spool = root.path().join(DIRECTORY);
+        let mut manifest = read_manifest(&spool, &digest).unwrap();
+        assert_eq!(manifest["version"], 2);
+        assert_eq!(
+            fs::read(spool.join(PAYLOAD)).unwrap(),
+            b"A\0\xffBcompiled\0\xff"
+        );
+        fs::remove_file(spool.join(PAYLOAD)).unwrap();
+
+        // Reproduce the previous writer's three independent private files.
+        let files = [b"A\0\xffB".as_slice(), b"", b"compiled\0\xff"];
+        for (index, bytes) in files.into_iter().enumerate() {
+            create_file(&spool.join(format!("file-{index:03}")))
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        }
+        manifest["version"] = json!(1);
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        fs::write(spool.join(MANIFEST), &bytes).unwrap();
+        let digest = sha256_hex(&bytes);
+        let recovered = load(root.path(), 1, &fingerprint, &digest).unwrap();
+        assert_eq!(
+            recovered.completion.artifacts.unwrap().manifest(),
+            original.artifacts.unwrap().manifest()
+        );
+        fs::remove_file(spool.join("file-001")).unwrap();
+        assert!(load(root.path(), 1, &fingerprint, &digest).is_err());
+        purge_accepted(root.path(), &digest).unwrap();
+        assert!(!exists(root.path()).unwrap());
+    }
+
+    #[test]
+    fn retained_result_recovers_without_ambient_temp_storage() {
+        const CHILD_ROOT: &str = "RABS_RESULT_STORAGE_TEST_ROOT";
+        const CHILD_DONE: &str = "rabs-result-storage-recovered";
+        const ID: u64 = 41;
+        let timeout = Duration::from_secs(5);
+        let request = json!({"kind":"canonical-exec","request_id":ID,"program":"rustc","args":[]});
+        let bytes: Vec<u8> = (0..MAX_OUTPUT_CHUNK_BYTES + 19)
+            .map(|index| (index % 256) as u8)
+            .collect();
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            // The parent changes only this child's environment. No unsafe
+            // process-global environment mutation can race parallel unit tests.
+            let root = PathBuf::from(root);
+            assert!(tempfile::tempfile().is_err());
+            let mut journal = WorkerJournal::open(&root, "worker", "coord").unwrap();
+            journal.authorize_result_recipient(ResultRecipient::TlsSpki([8; 32]));
+            assert!(journal.resume_result(&request, timeout, true).is_err());
+            journal.authorize_result_recipient(ResultRecipient::TlsSpki([7; 32]));
+            let mut changed = request.clone();
+            changed["args"] = json!(["--changed"]);
+            assert!(journal.resume_result(&changed, timeout, true).is_err());
+            assert!(journal.resume_result(&request, timeout, false).is_err());
+            let mut recovered = journal.resume_result(&request, timeout, true).unwrap();
+            assert_eq!(recovered.result.request_id, ID);
+            assert_eq!(recovered.result.exit_code, 0);
+            assert!(recovered.result.executed);
+            assert_eq!(recovered.result.residual_group_members, 0);
+            assert_eq!(recovered.stop_reason, None);
+            // Recovery still owns independent immutable copies, including the
+            // artifact reconstructed after its sealed bytes were verified.
+            let spool = root.join(DIRECTORY);
+            fs::write(spool.join(PAYLOAD), vec![0; bytes.len()]).unwrap();
+            let outputs = recovered.outputs.as_mut().unwrap();
+            let expected_digest = sha256_hex(&bytes);
+            assert_eq!(outputs.stdout.sha256(), expected_digest);
+            assert!(outputs.stderr.is_empty());
+            let mut stdout = outputs
+                .stdout
+                .read_chunk(0, MAX_OUTPUT_CHUNK_BYTES)
+                .unwrap();
+            stdout.extend(
+                outputs
+                    .stdout
+                    .read_chunk(stdout.len() as u64, MAX_OUTPUT_CHUNK_BYTES)
+                    .unwrap(),
+            );
+            assert_eq!(stdout, bytes);
+            assert!(
+                outputs
+                    .stdout
+                    .read_chunk(bytes.len() as u64, 1)
+                    .unwrap()
+                    .is_empty()
+            );
+            let artifacts = recovered.artifacts.as_mut().unwrap();
+            assert_eq!(
+                artifacts.file_identity("nested/a").unwrap(),
+                (bytes.len() as u64, expected_digest.as_str(), true)
+            );
+            let mut artifact = artifacts
+                .read_chunk("nested/a", 0, MAX_OUTPUT_CHUNK_BYTES)
+                .unwrap();
+            artifact.extend(
+                artifacts
+                    .read_chunk("nested/a", artifact.len() as u64, MAX_OUTPUT_CHUNK_BYTES)
+                    .unwrap(),
+            );
+            assert_eq!(artifact, bytes);
+            println!("{CHILD_DONE}");
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let (mut journal, target, _) = target(root.path(), ID);
+        let mut original = completion(ID, false);
+        original.outputs.as_mut().unwrap().stdout =
+            CapturedStream::from_reader(bytes.as_slice(), bytes.len() as u64).unwrap();
+        original.result.stdout_sha256 = sha256_hex(&bytes);
+        let prepared = PreparedArtifacts::new(
+            ArtifactPlan::new("dep".into(), vec!["nested/a".into()]).unwrap(),
+        )
+        .unwrap();
+        fs::write(prepared.backing().join("nested/a"), &bytes).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                prepared.backing().join("nested/a"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        original.artifacts = Some(prepared.capture(|| false).unwrap());
+        let digest = target.seal(&mut original).unwrap();
+        journal
+            .finish(
+                ID,
+                &json!({"kind":"exec-result","request_id":ID,"exit_code":0,"executed":true,
+                    "residual_group_members":0,"stop_reason":null,
+                    "stdout_sha256":original.result.stdout_sha256,
+                    "stderr_sha256":original.result.stderr_sha256,
+                    "retained_result_sha256":digest}),
+                true,
+            )
+            .unwrap();
+        drop(original);
+        drop(journal);
+        let unavailable = root.path().join("ambient-tmp-is-a-file");
+        fs::write(&unavailable, b"not a temporary directory").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "result_spool::tests::retained_result_recovers_without_ambient_temp_storage",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, root.path())
+            .env("TMPDIR", &unavailable)
+            .env("TMP", &unavailable)
+            .env("TEMP", &unavailable)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "recovery with unavailable ambient storage failed: {}\nstdout: {}\nstderr: {}",
+            child.status,
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&child.stdout).contains(CHILD_DONE),
+            "the recovery child did not execute its assertions"
+        );
+    }
+
+    #[test]
     fn failed_and_cancelled_results_recover_diagnostics_without_fake_artifacts() {
         for stop in [
             None,
@@ -749,21 +965,28 @@ mod tests {
 
     #[test]
     fn corruption_and_foreign_entries_never_become_recovered_results() {
-        for case in 0..5 {
+        for case in 0..7 {
             let root = crate::private_test_directory();
             let (_journal, target, fingerprint) = target(root.path(), 1);
             let digest = target.seal(&mut completion(1, true)).unwrap();
             let spool = root.path().join(DIRECTORY);
             match case {
-                0 => fs::write(data_path(&spool, 0), b"bad!").unwrap(),
+                0 => fs::write(spool.join(PAYLOAD), b"bad!").unwrap(),
                 1 => fs::write(spool.join(MANIFEST), b"{}").unwrap(),
                 2 => {
                     let _ = create_file(&spool.join("unexpected")).unwrap();
                 }
-                3 => fs::rename(data_path(&spool, 0), spool.join("missing")).unwrap(),
+                3 => fs::rename(spool.join(PAYLOAD), spool.join("missing")).unwrap(),
+                4 => fs::remove_file(spool.join(PAYLOAD)).unwrap(),
+                5 => OpenOptions::new()
+                    .append(true)
+                    .open(spool.join(PAYLOAD))
+                    .unwrap()
+                    .write_all(b"trailing")
+                    .unwrap(),
                 _ => {
-                    fs::rename(data_path(&spool, 0), root.path().join("outside")).unwrap();
-                    std::os::unix::fs::symlink(root.path().join("outside"), data_path(&spool, 0))
+                    fs::rename(spool.join(PAYLOAD), root.path().join("outside")).unwrap();
+                    std::os::unix::fs::symlink(root.path().join("outside"), spool.join(PAYLOAD))
                         .unwrap();
                 }
             }
@@ -817,7 +1040,7 @@ mod tests {
         assert!(root.path().join(DIRECTORY).join(MANIFEST).exists());
         fs::rename(&unknown, root.path().join("saved-foreign")).unwrap();
         // A previous cleanup may have removed some data files before crashing.
-        fs::remove_file(data_path(&root.path().join(DIRECTORY), 0)).unwrap();
+        fs::remove_file(root.path().join(DIRECTORY).join(PAYLOAD)).unwrap();
         purge_accepted(root.path(), &digest).unwrap();
         purge_accepted(root.path(), &digest).unwrap();
         assert!(!root.path().join(DIRECTORY).exists());
@@ -863,6 +1086,26 @@ mod tests {
     fn tree_results_rehydrate_every_file_beyond_the_exact_declaration_limit() {
         use rabs_sandbox::artifact_tree::TREE_FILES_VERSION;
         use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "RABS_TEST_TREE_RECOVERY_WITH_FD_LIMIT";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "result_spool::tests::tree_results_rehydrate_every_file_beyond_the_exact_declaration_limit", "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout)
+                        .contains("recovered 131 files under the descriptor limit"),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        let resource = rustix::process::Resource::Nofile;
+        let mut limit = rustix::process::getrlimit(resource);
+        limit.current = Some(limit.current.unwrap_or(64).min(64));
+        rustix::process::setrlimit(resource, limit).unwrap();
         let root = tempfile::tempdir().unwrap();
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let mut journal = WorkerJournal::open(root.path(), "worker", "coord").unwrap();
@@ -914,6 +1157,20 @@ mod tests {
             b"payload-129"
         );
         assert!(artifacts.file_identity("debug/app").unwrap().2);
+        // Same-length corruption of a later file must invalidate the complete
+        // restore, even though earlier private extents already verified.
+        use std::io::{Seek, SeekFrom};
+        let spool = root.path().join(DIRECTORY);
+        assert_eq!(fs::read_dir(&spool).unwrap().count(), 2);
+        let mut payload = OpenOptions::new()
+            .write(true)
+            .open(spool.join(PAYLOAD))
+            .unwrap();
+        payload.seek(SeekFrom::End(-11)).unwrap();
+        payload.write_all(b"payload-BAD").unwrap();
+        assert!(load(root.path(), 23, &fingerprint, &digest).is_err());
+        payload.seek(SeekFrom::End(-11)).unwrap();
+        payload.write_all(b"payload-129").unwrap();
         let mut changed = request;
         changed["artifacts"].as_object_mut().unwrap().remove("tree");
         assert!(
@@ -925,6 +1182,7 @@ mod tests {
             )
             .is_err()
         );
+        println!("recovered 131 files under the descriptor limit");
     }
 
     #[test]

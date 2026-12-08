@@ -41,16 +41,17 @@ use std::path::{Path, PathBuf};
 
 /// Measured isolation capabilities of the current host.
 ///
-/// Probing runs cheap read-only checks plus one `bwrap --unshare-user`
-/// smoke execution; the result is evidence, so callers persist it next to
-/// whatever the namespace produced.
+/// Probing runs cheap read-only checks plus the production canonical base
+/// namespace with a no-op command. The result is evidence, so callers persist
+/// it next to whatever the namespace produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostIsolationSupport {
     /// `bwrap` exists on PATH and `--version` succeeds.
     pub bubblewrap: Option<String>,
-    /// A no-op command inside `bwrap --unshare-user --unshare-pid` works —
-    /// the load-bearing check: unprivileged user namespaces usable end to
-    /// end, not merely advertised by a sysctl.
+    /// A no-op command succeeds inside the full canonical base namespace:
+    /// user/pid/ipc/uts/net isolation, private proc/dev/tmp, the recorded host
+    /// `/usr` view and a cleared environment. Basic userns creation alone does
+    /// not prove these mounts are permitted by the enclosing host/container.
     pub unprivileged_userns: bool,
     /// `overlay` appears in `/proc/filesystems` (future D004/D005 lowers).
     pub overlayfs: bool,
@@ -64,6 +65,12 @@ impl HostIsolationSupport {
     /// Probe the current host. On non-Linux everything is absent.
     #[must_use]
     pub fn probe() -> Self {
+        Self::probe_with_bubblewrap(Path::new("bwrap"))
+    }
+
+    // An explicit executable keeps fixture subprocesses independent of global
+    // PATH mutations. Production always selects the same bwrap as command_for.
+    pub(crate) fn probe_with_bubblewrap(executable: &Path) -> Self {
         if !cfg!(target_os = "linux") {
             return Self {
                 bubblewrap: None,
@@ -74,28 +81,41 @@ impl HostIsolationSupport {
             };
         }
 
-        let bubblewrap = std::process::Command::new("bwrap")
+        let bubblewrap = std::process::Command::new(executable)
             .arg("--version")
             .output()
             .ok()
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
 
-        let unprivileged_userns = bubblewrap.is_some()
-            && std::process::Command::new("bwrap")
-                .args([
-                    "--unshare-user",
-                    "--unshare-pid",
-                    "--ro-bind",
-                    "/",
-                    "/",
-                    "true",
-                ])
+        let unprivileged_userns = bubblewrap.as_ref().is_some_and(|version| {
+            // This provisional value ONLY permits pure argv construction. It
+            // never escapes as measured support: the subprocess below must
+            // establish every production base namespace and mount itself.
+            let provisional = Self {
+                bubblewrap: Some(version.clone()),
+                unprivileged_userns: true,
+                overlayfs: false,
+                cgroup_v2: false,
+                landlock: false,
+            };
+            let spec = CanonicalNamespaceSpec {
+                cwd: PathBuf::from(layout::TMP),
+                ..CanonicalNamespaceSpec::new()
+            };
+            let Ok(mut launch) = build_canonical_argv(&spec, &provisional, "/usr/bin/true", &[])
+            else {
+                return false;
+            };
+            launch.argv[0] = executable.as_os_str().to_owned();
+            command_for(&launch)
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
                 .map(|status| status.success())
-                .unwrap_or(false);
+                .unwrap_or(false)
+        });
 
         let overlayfs = std::fs::read_to_string("/proc/filesystems")
             .map(|s| s.lines().any(|l| l.trim_end().ends_with("overlay")))
@@ -169,11 +189,18 @@ pub struct CanonicalNamespaceSpec {
     allow_network: bool,
     /// Working directory inside the namespace.
     pub cwd: PathBuf,
+    /// Pinned SHA-256 hex digest (64 lowercase hex chars) of the observed host
+    /// `/usr` runtime epoch when `host_usr_ro` is mounted. Required for
+    /// [`NamespaceBoundary::satisfies_strict_hermetic_linux`] while host `/usr`
+    /// remains mounted read-only; leaving it `None` truthfully downgrades the
+    /// boundary to non-strict (`host-sandbox-audit`).
+    pub host_runtime_epoch_digest: Option<String>,
 }
 
 impl CanonicalNamespaceSpec {
     /// A spec with the canonical defaults: deterministic hostname, closed
-    /// network, cwd at the fixed workspace root.
+    /// network, cwd at the fixed workspace root, and no pinned host runtime
+    /// epoch until explicitly observed/bound.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -183,7 +210,16 @@ impl CanonicalNamespaceSpec {
             hostname: "rabs".to_string(),
             allow_network: false,
             cwd: PathBuf::from(layout::WORKSPACE),
+            host_runtime_epoch_digest: None,
         }
+    }
+
+    /// Bind an observed host `/usr` runtime epoch digest (64 lowercase hex
+    /// chars, e.g. from [`observe_host_usr_epoch`]) into this namespace spec.
+    #[must_use]
+    pub fn with_host_runtime_epoch(mut self, digest: impl Into<String>) -> Self {
+        self.host_runtime_epoch_digest = Some(digest.into());
+        self
     }
 
     /// Whether this spec would share the host network. Public callers may
@@ -217,6 +253,9 @@ pub struct ActionViewSpec {
     pub env: Vec<(String, String)>,
     /// Working directory inside the view.
     pub cwd: PathBuf,
+    /// Optional pinned SHA-256 hex digest of the observed host `/usr` runtime
+    /// epoch (64 lowercase hex chars).
+    pub host_runtime_epoch_digest: Option<String>,
 }
 
 /// Typed refusals from the builder.
@@ -268,8 +307,13 @@ pub struct NamespaceBoundary {
     /// Environment fully cleared then explicitly set (I21).
     pub clearenv: bool,
     /// DOCUMENTED SOFTNESS: host `/usr` visible read-only (dynamic linker,
-    /// `/bin/sh`) until D005 pins toolchain/sysroot mounts.
+    /// `/bin/sh`) for canonical Cargo launches that have not yet moved onto a
+    /// sparse retained runtime. When `true`, `satisfies_strict_hermetic_linux`
+    /// requires `host_runtime_epoch_digest` to be explicitly pinned.
     pub host_usr_ro: bool,
+    /// Pinned SHA-256 hex digest of the host `/usr` runtime cohort when
+    /// `host_usr_ro` is `true`, or `None` when unpinned / not mounted.
+    pub host_runtime_epoch_digest: Option<String>,
     /// `/__rabs/tmp` is a private tmpfs.
     pub tmpfs_tmp: bool,
     /// Private procfs mounted at `/proc`.
@@ -279,11 +323,11 @@ pub struct NamespaceBoundary {
 }
 
 impl NamespaceBoundary {
-    /// Whether this boundary satisfies the documented
-    /// `IsolationProfile::StrictHermeticLinux` contract of this increment:
-    /// every namespace axis fresh, network closed, env explicit, closed
-    /// mount view — with `host_usr_ro` as the one named, recorded
-    /// exception.
+    /// Whether this boundary satisfies `IsolationProfile::StrictHermeticLinux`:
+    /// every namespace axis fresh, network closed, env explicit, closed mount
+    /// view, AND either no host `/usr` mount (`!host_usr_ro`) or an explicitly
+    /// pinned `host_runtime_epoch_digest`. An unpinned `host_usr_ro` mount
+    /// truthfully returns `false`.
     #[must_use]
     pub fn satisfies_strict_hermetic_linux(&self) -> bool {
         self.user_ns
@@ -293,10 +337,117 @@ impl NamespaceBoundary {
             && self.net_isolated
             && self.mounts_closed_view
             && self.clearenv
+            && (!self.host_usr_ro || self.host_runtime_epoch_digest.is_some())
             && self.tmpfs_tmp
             && self.proc_private
             && self.die_with_parent
     }
+
+    /// Whether this boundary satisfies pure hermetic Linux isolation with ZERO
+    /// host `/usr` mount (`!host_usr_ro`), such as sparse retained-runtime
+    /// launches.
+    #[must_use]
+    pub fn satisfies_pure_hermetic_linux(&self) -> bool {
+        !self.host_usr_ro && self.satisfies_strict_hermetic_linux()
+    }
+}
+
+/// Observe a deterministic SHA-256 runtime-epoch digest covering the host `/usr`
+/// and `/etc` runtime surfaces that [`push_host_usr`] exposes read-only inside
+/// a canonical namespace.
+///
+/// Returns `Some(64_lowercase_hex)` on Linux when `/usr` is present, and `None`
+/// on non-Linux hosts.
+#[must_use]
+pub fn observe_host_usr_epoch() -> Option<String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::MetadataExt;
+
+        const MAX_HASHED_FILE_BYTES: u64 = 4 * 1024 * 1024;
+        if !Path::new("/usr").is_dir() {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"rabs.host-usr-epoch.v1\0");
+
+        // Small text/cache descriptors: hash exact bytes when bounded.
+        for file in ["/etc/os-release", "/etc/ld.so.cache"] {
+            hasher.update(b"file\0");
+            hasher.update(file.as_bytes());
+            hasher.update(b"\0");
+            match std::fs::metadata(file) {
+                Ok(meta) if meta.is_file() && meta.len() <= MAX_HASHED_FILE_BYTES => {
+                    if let Ok(bytes) = std::fs::read(file) {
+                        hasher.update(b"bytes\0");
+                        hasher.update((bytes.len() as u64).to_le_bytes());
+                        hasher.update(&bytes);
+                    } else {
+                        hasher.update(b"unreadable\0");
+                    }
+                }
+                Ok(meta) => {
+                    hasher.update(b"meta\0");
+                    hasher.update(meta.len().to_le_bytes());
+                    hasher.update(meta.mtime().to_le_bytes());
+                    hasher.update(meta.mtime_nsec().to_le_bytes());
+                    hasher.update(meta.dev().to_le_bytes());
+                    hasher.update(meta.ino().to_le_bytes());
+                }
+                Err(_) => {
+                    hasher.update(b"absent\0");
+                }
+            }
+        }
+
+        // Core runtime executables and dynamic loader / libc entries.
+        for probe in [
+            "/usr/bin/sh",
+            "/usr/bin/cc",
+            "/usr/bin/ld",
+            "/lib64/ld-linux-x86-64.so.2",
+            "/lib/ld-linux-aarch64.so.1",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "/usr/lib/aarch64-linux-gnu/libc.so.6",
+            "/usr/lib64/libc.so.6",
+        ] {
+            hasher.update(b"probe\0");
+            hasher.update(probe.as_bytes());
+            hasher.update(b"\0");
+            match std::fs::canonicalize(probe) {
+                Ok(resolved) => {
+                    hasher.update(b"resolved\0");
+                    hasher.update(resolved.to_string_lossy().as_bytes());
+                    hasher.update(b"\0");
+                    if let Ok(meta) = std::fs::metadata(&resolved) {
+                        hasher.update(meta.len().to_le_bytes());
+                        hasher.update(meta.mtime().to_le_bytes());
+                        hasher.update(meta.mtime_nsec().to_le_bytes());
+                        hasher.update(meta.dev().to_le_bytes());
+                        hasher.update(meta.ino().to_le_bytes());
+                    }
+                }
+                Err(_) => {
+                    hasher.update(b"absent\0");
+                }
+            }
+        }
+
+        let digest = hasher.finalize();
+        Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+}
+
+fn is_valid_epoch_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// A constructed namespace launch: the argv to execute and the boundary it
@@ -352,7 +503,7 @@ fn sorted_binds(binds: &[Bind]) -> Result<Vec<Bind>, IsolationError> {
     Ok(out)
 }
 
-fn push_common_prelude(argv: &mut Vec<OsString>) {
+pub(crate) fn push_common_prelude(argv: &mut Vec<OsString>) {
     argv.push("--die-with-parent".into());
     argv.push("--unshare-user".into());
     argv.push("--unshare-pid".into());
@@ -360,7 +511,7 @@ fn push_common_prelude(argv: &mut Vec<OsString>) {
     argv.push("--unshare-uts".into());
 }
 
-fn push_host_usr(argv: &mut Vec<OsString>) {
+pub(crate) fn push_host_usr(argv: &mut Vec<OsString>) {
     // Merged-usr host base, read-only: the dynamic linker, libc, and
     // /bin/sh for build scripts. Recorded as `host_usr_ro` in the boundary.
     argv.push("--ro-bind".into());
@@ -384,7 +535,7 @@ fn push_host_usr(argv: &mut Vec<OsString>) {
     argv.push("/etc/alternatives".into());
 }
 
-fn push_env(argv: &mut Vec<OsString>, env: &[(String, String)]) {
+pub(crate) fn push_env(argv: &mut Vec<OsString>, env: &[(String, String)]) {
     argv.push("--clearenv".into());
     let mut pairs = env.to_vec();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -395,7 +546,7 @@ fn push_env(argv: &mut Vec<OsString>, env: &[(String, String)]) {
     }
 }
 
-fn push_binds(argv: &mut Vec<OsString>, ro: &[Bind], rw: &[Bind]) {
+pub(crate) fn push_binds(argv: &mut Vec<OsString>, ro: &[Bind], rw: &[Bind]) {
     for bind in ro {
         argv.push("--ro-bind".into());
         argv.push(bind.backing.clone().into_os_string());
@@ -408,7 +559,7 @@ fn push_binds(argv: &mut Vec<OsString>, ro: &[Bind], rw: &[Bind]) {
     }
 }
 
-fn require_support(support: &HostIsolationSupport) -> Result<(), IsolationError> {
+pub(crate) fn require_support(support: &HostIsolationSupport) -> Result<(), IsolationError> {
     let missing = support.missing_for_canonical();
     if missing.is_empty() {
         Ok(())
@@ -429,6 +580,13 @@ fn build_canonical_os_argv(
     if spec.hostname.is_empty() || !spec.hostname.is_ascii() {
         return Err(IsolationError::InvalidSpec {
             reason: "hostname must be non-empty ASCII".to_string(),
+        });
+    }
+    if let Some(digest) = &spec.host_runtime_epoch_digest
+        && !is_valid_epoch_digest(digest)
+    {
+        return Err(IsolationError::InvalidSpec {
+            reason: "host_runtime_epoch_digest must be 64 lowercase hex characters".to_string(),
         });
     }
     let ro = sorted_binds(&spec.ro_binds)?;
@@ -467,6 +625,7 @@ fn build_canonical_os_argv(
         mounts_closed_view: true,
         clearenv: true,
         host_usr_ro: true,
+        host_runtime_epoch_digest: spec.host_runtime_epoch_digest.clone(),
         tmpfs_tmp: true,
         proc_private: true,
         die_with_parent: true,
@@ -538,6 +697,7 @@ pub fn build_action_view_argv(
         hostname: "rabs".to_string(),
         allow_network: false,
         cwd: spec.cwd.clone(),
+        host_runtime_epoch_digest: spec.host_runtime_epoch_digest.clone(),
     };
     build_canonical_argv(&canonical, support, program, args)
 }
@@ -576,9 +736,162 @@ mod tests {
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
+    fn probe_fixture(body: &str) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let owner = tempfile::tempdir().unwrap();
+        let executable = owner.path().join("bwrap");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$#\" -eq 1 ] && [ \"$1\" = --version ]; then\n\
+                 printf 'bubblewrap fixture\\n'; exit 0\n\
+                 fi\n\
+                 printf '%s\\000' \"$@\" > \"$0.argv\"\n\
+                 {body}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Wait out any transient Linux ETXTBSY caused by concurrent test
+        // threads mid-fork inheriting the write FD before execve closes it.
+        for _ in 0..50 {
+            match std::process::Command::new(&executable)
+                .arg("--version")
+                .output()
+            {
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        (owner, executable)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn support_probe_executes_the_production_canonical_base() {
+        // This subprocess records invocation and status handling only; it is
+        // not evidence that the kernel enforces a namespace.
+        let (owner, executable) = probe_fixture("exit 0");
+        let support = HostIsolationSupport::probe_with_bubblewrap(&executable);
+        assert!(support.unprivileged_userns);
+        let recorded = std::fs::read_to_string(owner.path().join("bwrap.argv")).unwrap();
+        let argv = recorded.split_terminator('\0').collect::<Vec<_>>();
+        let spec = CanonicalNamespaceSpec {
+            cwd: PathBuf::from(layout::TMP),
+            ..CanonicalNamespaceSpec::new()
+        };
+        let production =
+            build_canonical_argv(&spec, &full_support(), "/usr/bin/true", &[]).unwrap();
+        let expected = strs(&production.argv[1..]);
+        assert_eq!(
+            argv,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        for flag in [
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-net",
+            "--clearenv",
+            "--die-with-parent",
+        ] {
+            assert!(argv.contains(&flag), "missing production axis {flag}");
+        }
+        for pair in [
+            ["--proc", "/proc"],
+            ["--dev", "/dev"],
+            ["--tmpfs", layout::TMP],
+            ["--chdir", layout::TMP],
+            ["--", "/usr/bin/true"],
+        ] {
+            assert!(argv.windows(2).any(|window| window == pair), "{pair:?}");
+        }
+        assert!(
+            argv.windows(3)
+                .any(|window| window == ["--ro-bind", "/usr", "/usr"])
+        );
+        assert!(
+            !argv
+                .windows(3)
+                .any(|window| window == ["--ro-bind", "/", "/"])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn successful_userns_smoke_cannot_admit_a_failed_private_proc_mount() {
+        let (_owner, executable) = probe_fixture(
+            "for arg do\n\
+             if [ \"$arg\" = --proc ]; then\n\
+             printf \"Can't mount proc on /newroot/proc: Operation not permitted\\n\" >&2\n\
+             exit 1\n\
+             fi\n\
+             done\n\
+             exit 0",
+        );
+        let smoke = std::process::Command::new(&executable)
+            .args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--ro-bind",
+                "/",
+                "/",
+                "true",
+            ])
+            .status()
+            .unwrap();
+        assert!(
+            smoke.success(),
+            "fixture must reproduce the old false positive"
+        );
+        let support = HostIsolationSupport::probe_with_bubblewrap(&executable);
+        assert!(support.bubblewrap.is_some());
+        assert!(!support.unprivileged_userns);
+        assert_eq!(
+            support.missing_for_canonical(),
+            ["unprivileged-user-namespaces"]
+        );
+        assert!(matches!(
+            build_canonical_argv(&CanonicalNamespaceSpec::new(), &support, "cargo", &[]),
+            Err(IsolationError::UnsupportedHost { .. })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn measured_support_agrees_with_actual_canonical_base_execution() {
+        let support = HostIsolationSupport::probe();
+        let spec = CanonicalNamespaceSpec {
+            cwd: PathBuf::from(layout::TMP),
+            ..CanonicalNamespaceSpec::new()
+        };
+        let launch = build_canonical_argv(&spec, &full_support(), "/usr/bin/true", &[]).unwrap();
+        let output = command_for(&launch).output();
+        let success = output.as_ref().is_ok_and(|output| output.status.success());
+        eprintln!(
+            "actual canonical base: success={success}; advertised={}; detail={}",
+            support.unprivileged_userns,
+            match &output {
+                Ok(output) => String::from_utf8_lossy(&output.stderr).into_owned(),
+                Err(error) => error.to_string(),
+            }
+        );
+        assert_eq!(
+            support.unprivileged_userns,
+            support.bubblewrap.is_some() && success
+        );
+    }
+
     #[test]
     fn canonical_argv_is_deterministic_and_network_closed() {
-        let mut spec = CanonicalNamespaceSpec::new();
+        let mut spec = CanonicalNamespaceSpec::new().with_host_runtime_epoch("a".repeat(64));
         spec.rw_binds.push(Bind::new(
             "/data/rabs/backing/attempt-42/ws",
             layout::WORKSPACE,
@@ -598,6 +911,48 @@ mod tests {
         assert!(s.contains(&"--die-with-parent".to_string()));
         assert_eq!(s[0], "bwrap");
         assert!(a.boundary.satisfies_strict_hermetic_linux());
+        assert!(!a.boundary.satisfies_pure_hermetic_linux());
+    }
+
+    #[test]
+    fn unpinned_host_usr_ro_fails_strict_hermetic_and_rejects_malformed_epoch() {
+        let unpinned = CanonicalNamespaceSpec::new();
+        let launch =
+            build_canonical_argv(&unpinned, &full_support(), "cargo", &["build".into()]).unwrap();
+        assert!(launch.boundary.host_usr_ro);
+        assert!(launch.boundary.host_runtime_epoch_digest.is_none());
+        assert!(
+            !launch.boundary.satisfies_strict_hermetic_linux(),
+            "unpinned host /usr mount must not claim strict-hermetic-linux"
+        );
+        assert!(!launch.boundary.satisfies_pure_hermetic_linux());
+
+        // A boundary without host /usr satisfies BOTH strict and pure hermetic Linux.
+        let mut pure = launch.boundary.clone();
+        pure.host_usr_ro = false;
+        assert!(pure.satisfies_strict_hermetic_linux());
+        assert!(pure.satisfies_pure_hermetic_linux());
+
+        // Malformed epoch digests must be refused before launching.
+        for bad in ["short", &"A".repeat(64), &"g".repeat(64)] {
+            let spec = CanonicalNamespaceSpec::new().with_host_runtime_epoch(bad);
+            assert!(
+                matches!(
+                    build_canonical_argv(&spec, &full_support(), "cargo", &[]),
+                    Err(IsolationError::InvalidSpec { .. })
+                ),
+                "malformed epoch {bad:?} must refuse"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observe_host_usr_epoch_is_stable_64_lowercase_hex() {
+        let first = observe_host_usr_epoch().expect("linux host with /usr has an epoch digest");
+        let second = observe_host_usr_epoch().expect("second observation succeeds");
+        assert_eq!(first, second);
+        assert!(is_valid_epoch_digest(&first), "invalid digest: {first}");
     }
 
     #[cfg(unix)]
@@ -712,6 +1067,7 @@ mod tests {
             output_binds: vec![Bind::new("/b/out", format!("{}/unit1", layout::OUT))],
             env: vec![("PATH".into(), "/usr/bin".into())],
             cwd: PathBuf::from(layout::WORKSPACE),
+            host_runtime_epoch_digest: Some("b".repeat(64)),
         };
         let launch = build_action_view_argv(&view, &full_support(), "rustc", &[]).unwrap();
         let s = strs(&launch.argv);

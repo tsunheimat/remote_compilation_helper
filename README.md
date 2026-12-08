@@ -47,9 +47,10 @@ RCH has two routing paths. The native compiler classifier uses typed mirror/arti
 | Ecosystem | Intercepted Commands |
 |---|---|
 | Rust | `cargo build`, `cargo check`, `cargo clippy`, `cargo doc`, `cargo test`, `cargo nextest run`, `cargo bench`, `rustc` |
-| Bun/TypeScript | `bun test`, `bun typecheck`, `tsc --noEmit`, `npx tsc --noEmit` |
+| Bun/TypeScript | `bun test`, `bun typecheck` |
+| TypeScript | `tsc --noEmit`, `npx tsc --noEmit` |
 | Node | `node --test` (bounded literal options; streamed results only) |
-| Go | `go build -o <file>`, ordinary `go test`, `go vet` |
+| Go | `go build`, `go build -o <file>`, ordinary `go test`, `go test -c`, `go test -c -o <file>`, `go test -coverprofile <file>`, `go vet` |
 | C/C++ | `gcc`, `g++`, `clang`, `clang++` |
 | Build Systems | `make`, `cmake --build`, `ninja`, `meson compile` |
 | Nix | `nix build`, `nix-build`, `nix flake check`, `nix develop -c <cmd>`, `nix shell -c <cmd>` |
@@ -88,8 +89,8 @@ The output is returned to that exact path, including when `CARGO_TARGET_DIR` is
 set. Common build flags such as `-p`, `-tags`, `-trimpath`, and `-race` are
 supported, as are linker stripping flags (`-ldflags '-s -w'`) and `-X` variable
 definitions. Builds require the durable Unix execution path and a local Go
-installation. Both endpoints must report empty effective `GOFLAGS` and the
-dispatcher's native `GOOS`/`GOARCH`. The caller's selected Go version, CGO
+installation. Both endpoints must report empty effective `GOFLAGS`. Executable
+outputs require the dispatcher's native `GOOS`/`GOARCH`. The caller's selected Go version, CGO
 configuration, experiments, and architecture tuning settings are captured
 before upload and must match the worker exactly before compilation starts.
 Ordinary builds with CGO enabled remain supported when those settings match.
@@ -103,14 +104,75 @@ local binary, and durable recovery resumes collection without rerunning Go.
 Directory outputs, symlinks or symlinked output parents, cross compilation,
 native-library modes such as `c-shared`/`c-archive`, and low-level flags that can
 create extra files are outside this output contract. Implicit forms such as
-`go build`, `go build .`, and `go build ./...` are outside the native mirror
-contract because their output names depend on which packages they select.
-Go test options that write binaries,
-profiles, or fuzz corpora (`-c`, `-o`, `-coverprofile`, `-cpuprofile`, `-trace`,
-`-fuzz`, and related flags, including `-test.*` forms after `-args`) are also
-outside the native mirror contract. Those forms can instead route through the
-semantic shared-workspace path. Without an applicable shared path, local policy
-or strict-remote refusal applies.
+`go build`, `go build .`, and `go build ./...` use Go's own package query to
+select their output behavior before execution. One main package binds its
+exact executable name and uses the file delivery path above.
+
+Library builds and builds selecting multiple packages also run remotely within
+an admitted module or workspace, including ordinary `go build ./...` gates.
+They preserve Go's original arguments and produce no project output file. Both
+endpoints must observe the same package names and import paths before the build
+starts; a worker selecting a different package or an unexpected executable is
+refused. Compilation uses the worker's managed caches, and the original exit
+status and diagnostics are returned. The durable job records the explicit
+no-file result contract, so interrupted recovery can complete without inventing
+an executable or rerunning compilation. A pattern matching no packages follows
+Go's own warning and exit behavior.
+
+Compile-only tests also return an exact binary: for example, `go test -c ./package`
+or `go test -c -o bin/package.test ./package`. Without `-o`, both endpoints bind
+Go's default test-binary name to the selected package and effective module mode,
+including versioned module paths and named `.go` inputs. Both endpoints verify
+that the same single package has test sources; packages without tests and
+selections spanning multiple packages stay local. Compilation never runs the
+test binary. The binary uses the same fresh-file publication and collection-only
+recovery as `go build`, and its caches and temporary files stay outside the
+selected source tree.
+
+Coverage tests also run remotely: for example,
+`go test -coverprofile=reports/coverage.out -race ./...`. The report must be a
+project-relative file with an existing parent directory on the caller.
+Both separated and equals flag spellings are supported, including common test
+controls and multiple packages. RCH returns only the fresh report from that
+invocation, including when tests fail, while preserving Go's exit status and
+diagnostics. If Go exits before producing a report, the caller's previous file
+remains unchanged. Interrupted delivery can resume through the existing job
+recovery command without rerunning the tests.
+
+Package discovery for implicit builds and compile-only tests requires Go 1.18
+or newer. Go modules and workspaces preserve the invocation directory while
+uploading the complete admitted source root. RCH asks the caller's Go executable
+for the selected `GOMOD` and `GOWORK`, then reads Go's parsed `use` and `replace`
+declarations. Workspace members and effective relative local replacements may
+be siblings of the selected workfile directory inside its owning Git repository.
+For example, `ci/check.work` can select `../app` and `../library`. RCH expands
+the transfer root to that repository and checks membership before reading sibling
+module manifests. A standalone module can use the same layout for replacements.
+Nested package
+invocations, including `go build`, `go test -c`, ordinary `go test`, and `go vet`,
+retain their original command and output paths.
+
+Go's selected control files must be included by the actual source transfer;
+`.rchignore` cannot leave a stale worker manifest in place. Before execution the
+native worker verifies their exact bytes, absent sum files, and selected module.
+The selected module or workfile also determines the vendor directory. RCH checks
+its presence and the contents or absence of its `modules.txt` on the worker.
+Both package discovery and workspace execution use a private workspace copy
+outside the sources, with member paths relocated by Go itself. This preserves
+explicit `GOWORK` selection and keeps generated workspace sums and runtime
+caches out of the source tree. Ordinary tests support common controls such as
+`-run`, `-count`, `-timeout`, `-race`, and `-vet`; source closure requires empty
+`GOFLAGS` and the durable Unix worker path.
+
+Absolute local declarations, symlinked or escaping source paths, alternate
+module/overlay files, and unbounded command forms remain unsupported. Workspace
+vendoring is supported when it does not combine with local replacements:
+Go records those replacement spellings in `vendor/modules.txt`, so that
+combination is refused rather than changing its resolution. Test profiling, fuzz corpora, and
+output-producing test execution (`-cpuprofile`, `-trace`, `-fuzz`,
+`-o` without `-c`, and related `-test.*` forms)
+stay local. Strict remote mode refuses unsupported forms instead of executing
+them locally.
 
 Automatic routing is not an arbitrary shell runner. Examples left unchanged by
 the semantic planner include package management (`cargo install`, `cargo clean`,
@@ -122,6 +184,46 @@ compiler routing. Shell pipelines and redirects are not blanket exclusions
 either: supported components are rewritten while the invoking shell retains
 its operators and redirects. This is command routing, not a permission or
 security boundary.
+
+### Yarn Berry / Plug'n'Play preparation
+
+Linux workers can prepare Yarn Berry projects using the standard project-local
+PnP layout. Set `enableGlobalCache: false` in `.yarnrc.yml`, keep the default
+cache, unplugged, virtual and install-state paths, and declare TypeScript as a
+dependency of the workspace that runs the check. The worker's Yarn version
+must match an authored `packageManager: "yarn@VERSION"` declaration.
+Berry configuration probes require Linux descendant supervision, including
+when Berry uses the `node-modules` linker; Yarn Classic keeps its existing
+preparation path.
+
+```bash
+rch exec -- tsc --noEmit --incremental false --composite false
+```
+
+This PnP launch accepts literal bare `tsc` arguments with explicit non-emitting,
+non-incremental, non-composite settings. Disabling both incremental and
+composite output prevents inherited `tsconfig.json` settings from writing
+build-info files, including when the compiler exits with an error. It uses
+Yarn's dependency binary resolver, so a
+package script or global `tsc` cannot replace the prepared compiler. Shell
+wrappers, `npx`, Bun, watch/build modes, and emitting overrides are outside this
+PnP launch contract.
+
+Qualified workspace checks run from the workspace root or a selected member's
+package directory. Member-local Yarn configuration and environment-file
+overrides that would change resolution from the prepared root are refused.
+Live `portal:` / `link:` dependencies and `pnpIgnorePatterns` are also outside
+this initial contract: dependency resolution must stay within the prepared
+package graph.
+
+Preparation runs an immutable install. Source-qualified clean-overlay runs
+bind workspace preparation to the selected workspace root, record exact
+generated loaders, local cache/unplugged files and installation state, and
+rehash them before skipping a later install. Ordinary preparation reruns
+Yarn's cached immutable install. Committed zero-install loaders and cache files
+remain source; `.yarn/releases`, plugins and patches are never admitted as
+generated dependency outputs. Global or custom PnP output paths require a
+separate ownership contract and are refused.
 
 ---
 
@@ -190,6 +292,12 @@ RCH now includes a deterministic reliability stack for multi-repo and multi-work
 ```bash
 curl -fsSL -A 'remote_compilation_helper-installer' "https://raw.githubusercontent.com/tsunheimat/remote_compilation_helper/main/install.sh" | bash -s -- --easy-mode
 ```
+
+The installer also refreshes the `rch` agent skill in `~/.claude/skills/rch`
+and `~/.codex/skills/rch`. It leaves both directories untouched when `jsm`
+reports that it manages an installed `rch` skill, or when you pass
+`--skip-skill` (or set `RCH_SKIP_SKILL=1`, which suits unattended updaters).
+Skipping the skill never affects the binaries, the hook or the daemon.
 
 ### From Source
 
@@ -307,6 +415,7 @@ rch status [--workers] [--jobs]
 rch check
 rch queue [--watch|--follow]
 rch cancel <id> | --all
+rch footprints show|forget <PROJECT> [--command COMMAND]
 rch gc [--root DIR]... [--workers <id>...]      # PREVIEW stale rch runtime dirs
 rch gc --apply [--root DIR]...                  # ...and actually collect them
 rch cache warm|clean|status [--workers <id>...] # remote source/target caches
@@ -332,6 +441,18 @@ seconds to reap it; cleanup failures are reported. This does not confirm whether
 a remote collection batch finished: an interrupted `--apply` batch is reported
 as having an unknown outcome, alongside confirmed earlier batches. The default
 invocation remains a preview.
+
+`rch cache status` also scans workers concurrently, with one 15-minute deadline
+and a 10 MiB output budget per worker across all roots. Set
+`rch cache status --worker-timeout=120` to shorten the deadline. Completed
+workers and roots remain in the report if another scan fails; a timeout exits
+nonzero, with one final JSON/TOON error response retaining those results.
+
+Windows cache status and GC inspect the same `C:/rch` base as the tar transport,
+plus the worker's resolved Cargo cache root. Every Windows directory remains
+kept until native process/handle ownership checks are available; `--apply`
+reports an explicit refusal. See [Windows cache inventory](docs/runbooks/worker-recovery.md#inspecting-windows-build-and-cargo-caches)
+for additional roots and incomplete-scan behavior.
 
 Capability refreshes skip duplicate requests for a worker while its probe is
 running. Workers reuse verified Rustup inventory across requests and invalidate
@@ -361,10 +482,47 @@ rch capabilities --json
 rch robot-docs guide
 ```
 
+RABS offers an experimental, opt-in worker-local dependency cache through
+`cargo rabs --rabs-remote check`. See the [setup and measured validation
+boundaries](docs/rabs-rch-worker-cache.md) before enabling it. Correct cache
+serving has passed real Cargo/SSH tests. Four native Linux scenarios also passed
+real compiler execution, replay, delivered binaries, and persistent worker/SDK
+reuse over authenticated loopback TLS. Practical acceleration remains under
+qualification; the measured whole-project warm run was slower than ordinary RCH.
+
+A configured shared canonical coordinator is also available through
+`cargo rabs --rabs-canonical-remote PROFILE.json -- build --workspace`.
+This explicit route uploads captured inputs over pinned mutual TLS, runs Cargo
+at the coordinator, shares eligible dependency compilations across clients and
+returns verified build artifacts to a fresh private destination. Reusable
+profiles support Rustup toolchain selection and a separate output root. See
+[remote Cargo profiles and command support](docs/rabs-canonical-cargo.md#submit-through-cargo-with-a-reusable-remote-profile)
+for setup, supported commands and the current qualification limits.
+
+The `rabs-cli` crate provides a native Rust `cargo-rabs` executable for Cargo's
+standard `cargo rabs` subcommand. It supports local cache preparation, strict
+or attach-only daemon setup, RCH dispatch, canonical profiles and retained-result
+recovery through the existing native owners. See the [native Cargo subcommand
+installation and usage](docs/rabs-canonical-cargo.md#native-cargo-subcommand);
+the legacy bundle installer still selects the script launcher.
+
+The native Rust `rabs-cargo` entry point accepts local and shared-coordinator
+profiles, including `run` and executing `bench` with closed or captured file
+input. For example:
+
+```bash
+rabs-cargo --remote PROFILE.json --rabsd /absolute/path/to/rabsd \
+  --stdin-file fixtures/request.json -- run --bin application -- --mode batch
+```
+
+It uses an explicit captured toolchain, retains one private operation profile,
+and hands off once to the native driver. See the [native command's build and
+usage instructions](docs/rabs-canonical-cargo.md#native-canonical-cargo-entry-point).
+
 ### Named Cargo JSON for installer consumers
 
-An installer selecting explicit binary targets can request caller-visible
-Cargo JSON through the canonical Cargo shim:
+An installer can request caller-visible Cargo JSON when building named binaries
+and examples through the canonical Cargo shim.
 
 ```bash
 RCH_CARGO_JSON_STDOUT=1 RCH_REQUIRE_REMOTE=1 cargo build --locked --release \
@@ -373,14 +531,18 @@ RCH_CARGO_JSON_STDOUT=1 RCH_REQUIRE_REMOTE=1 cargo build --locked --release \
 
 This opt-in requires the durable POSIX worker route and refuses local fallback,
 arbitrary jobs, machine envelopes, and unsupported target selections. Selected
-binary records reach stdout after artifact publication and acknowledged worker
+artifact records reach stdout after artifact publication and acknowledged worker
 release. Their executable, filenames, manifest, and source paths refer to the
 caller tree. Selected output files are copied into an invocation-private retained
 directory beneath the caller's actual target root and checked against the exact
 publication fingerprints. A later build cannot replace these copies by publishing
 into the shared target paths. Each record carries an `rch` extension retaining the original worker
-record, exact retained stdout receipt, wrapper/build identity, and executable
-BLAKE3 publication fingerprint. Unselected dependency records keep their worker
+record, exact retained stdout receipt, and wrapper/build identity. Executables carry
+an `executable_blake3` fingerprint. Use `--example NAME` for an executable or
+library example, including alongside `--bin NAME`. A library example retains
+Cargo's `null` executable. Its `filenames` refer to the delivered files, and
+`rch.file_blake3` maps their output-relative paths to verified fingerprints.
+Unselected dependency records keep their worker
 metadata and do not assert local delivery of intermediates. Diagnostics stay on
 stderr. Compiler failure stdout comes from the same invocation's immutable
 nonzero completion receipt; a successful compile with failed artifact delivery
@@ -441,8 +603,8 @@ compiler transport.
 Configure `[jobs] shared_workspaces`, `local_guard_root`, and, for recognized RTK
 wrappers, `rtk_tee_root` as described in the
 [migration guide](docs/guides/migration.md#replacing-remote-test-on-linux).
-Python 3 is required by the embedded semantic planner; shell execution requires
-Bash. Shared mappings authorize specific workers and require live backing-tree
+The semantic planner and Linux local PTY broker run inside `rch`. Shell
+execution requires Bash. Shared mappings authorize specific workers and require live backing-tree
 verification. Remote RTK tee bytes are retrieved into an owned controller
 directory; no shared output mount is assumed. Authorized guarded-local RTK
 fallback retains a private `rtk-tee` directory in its local lease and reports
@@ -463,21 +625,76 @@ checks pass; these interfaces do not establish release readiness.
 
 `rch exec --job` admits an arbitrary NON-compilation workload (sharded tests,
 fuzzing, benchmarks, mutation testing) onto the same remote rails. It bypasses
-ONLY the compilation classifier. The PreToolUse hook does not set `--job`;
-recognized general verification instead uses the distinct shared-workspace
-`--verification` path described above.
+ONLY the compilation classifier. An operator can enable matching job
+interception rules as described below. The semantic hook routes recognized
+general verification through the shared-workspace `--verification` path
+described above.
 
 ```bash
 rch exec --job -- ./run_shards.sh
 # Declared result directories sync back on ANY exit code (including failures):
 rch exec --job --result-dir fuzz/corpus --result-dir crashes -- ./fuzz_target.sh
+# Keep job reports outside a shared or read-only checkout:
+mkdir -m 700 /var/tmp/verification-output
+rch exec --job --result-dir reports --result-dest /var/tmp/verification-output -- ./verify.sh
 ```
 
-Semantics: the remote exit status surfaces verbatim; no toolchain/worker-env
-rerun heuristics apply. A declared `--result-dir` that is missing or only
+Semantics: the remote exit status surfaces verbatim; no compiler-failure or
+signal-based rerun heuristics apply. A declared `--result-dir` that is missing or only
 partially transferable fails loudly (`RCH-E309`, exit 102) regardless of the
 job's own exit status. Paths must be repository-relative; conflicts with
 `--clean-overlay` / `--source-content-receipt` are refused.
+
+`--result-dest ROOT` publishes each declared directory beneath an existing,
+absolute, caller-owned output root: `--result-dir reports` becomes
+`ROOT/reports`. Declared directories must not overlap each other. The root
+must not be writable by other users, overlap source or
+RCH state directories, or change identity while the job runs or is recovered.
+Traversal and symlink escapes below the root are refused. Delivery still runs
+after a nonzero job exit, and the JSON receipt records `remote_source` and
+`local_destination` for every collected directory. This option requires remote
+execution and guarded publication; it never falls back to a local job. An
+interrupted collection uses the same persisted destination with
+`rch jobs recover`.
+
+#### Starting a job with fresh result directories
+
+Add `--fresh-result-dirs` when each run must start with empty reports or
+mutation outputs on the worker. This is off by default; leave it off for
+incremental outputs such as a shared fuzzing corpus.
+
+```bash
+# Choose a new destination for each run to keep local results separate too:
+mkdir -m 700 /var/tmp/verification-run-001
+rch exec --job --fresh-result-dirs --result-dir reports \
+  --result-dest /var/tmp/verification-run-001 -- ./verify.sh
+```
+
+Before launching the payload, an updated Linux worker moves each existing
+declared directory beneath
+`SOURCE_ROOT.rch-job-results-PLAN_ID/old/<source-relative-result-path>` and
+creates fresh empty directories. The retained sibling records the exact
+request and completion receipt; previous output bytes are preserved, not
+deleted. All result paths are checked before preparation starts. A Git working
+tree is required, and paths containing tracked source, submodules, repository
+metadata, symlink ancestors, or overlapping result directories are refused.
+
+The directories already exist, empty, when the command starts. An empty result
+is valid: the job's exit status determines whether its work succeeded, and RCH
+does not infer that a required report was produced. Have the job check its own
+expected outputs before returning success when that matters.
+
+This mode requires remote execution and the native preparation helper.
+Commands that explicitly require Darwin or Windows are refused before reserving
+a worker; configured-rule admission and diagnostic previews apply the same check.
+Unsupported or older workers, incomplete preparation, or an unconfirmed
+receipt stop the invocation before the payload runs; there is no local
+fallback or automatic second preparation of the same plan. Existing retained
+directories are never overwritten. This prepares the worker's directories;
+local result publication still merges into its destination, so use a unique
+`--result-dest` root when the caller also needs a clean result tree.
+
+#### Native Apple jobs
 
 Native Apple commands can use job mode too: direct `xcodebuild` and `xcrun`
 invocations require a worker declaring `os = "darwin"`. This preserves the OS
@@ -526,14 +743,44 @@ an older daemon refuses the request instead of silently ignoring requirements.
 A successful named probe establishes cached tool presence. It does not bind the
 executable bytes, compiler version or SDK inventory used by a particular build.
 
+**Exact Node and Bun versions.** `--require-tool` (alias `--require-toolchain`)
+also accepts `node@VERSION` and `bun@VERSION`, matched against the version each
+worker reports in its capabilities (`rch workers capabilities --refresh`):
+
+```bash
+rch exec --require-toolchain bun@1.3.2 -- bun test
+rch exec --job --require-toolchain node@22.11.0 -- npm test
+```
+
+```toml
+[jobs]
+required_tools = ["node@22.11.0"]   # job mode only, like named tools
+```
+
+The version must be a complete `MAJOR.MINOR.PATCH`; an optional prerelease or
+build suffix must match exactly, and the `v` that `node --version` prints is
+ignored. Ranges, partial versions (`22`, `22.11`) and aliases (`lts`) are
+refused, and a worker that reports no version, or another one, is not
+admitted. Like named tools, the check happens before reservation, makes the
+run strict remote, and only filters: it never reorders workers. It compares
+the version the worker's capability probe found. It does not install runtimes,
+and it does not override a version manager (nvm, fnm, a login profile) that
+picks a different binary when the job runs.
+
+There is no `rust@VERSION`: a worker's default `rustc` says nothing about the
+compiler a job selects. Pin Rust exactly with the toolchain instead, for
+example `channel = "1.90.0"` in `rust-toolchain.toml` (or `RUSTUP_TOOLCHAIN`,
+or `cargo +1.90.0`). RCH sends that toolchain to the worker, only selects a
+worker on which `rustup run <toolchain> rustc --version` and
+`cargo --version` succeed, and runs the build under that toolchain.
+
 `rch admit [--job] [--require-tool NAME]... -- <command>` preflights the same
 decision read-only — it syncs nothing and reserves nothing. Without `--job` the
-preflight consults the compilation classifier, so a fuzz script answers
-`local`; with it the classifier is bypassed exactly as `exec --job` does, and
-the answer is `offload`. The classification facts are still reported, so a
-compilation accidentally passed to `--job` still shows its family.
-This static preflight reports requirements and classification; it does not
-verify current worker readiness or establish native release qualification.
+preflight consults the compilation classifier and enabled job rules; an unmatched
+fuzz script answers `local`. Explicit `--job` bypasses the classifier exactly as
+`exec --job` does. The original classification facts remain visible. Admission
+reports the daemon's current preview when available; an unavailable observation
+stays unknown. A preview does not guarantee a later reservation.
 
 A required name that no worker has verified admits **no worker at all**,
 including when the name is a typo. That is deliberate: silently dropping the
@@ -543,6 +790,77 @@ indistinguishable from the job's own. Selection reports
 `capability_missing:tool:<name>:probe_failed` when a worker declared the tool
 but its probe failed, and `...:not_declared` when nothing declared it.
 
+### Opt-in job interception
+
+The Bash PreToolUse hook can delegate explicitly selected mutation runners and
+quality gates through the same `rch exec --job` path. Add rules to
+`~/.config/rch/config.toml` or a repository's `.rch/config.toml`:
+
+```toml
+[jobs]
+intercept_enabled = true
+
+[[jobs.rules]]
+name = "cargo-mutants"
+argv_prefix = ["cargo", "mutants"]
+result_dirs = ["mutants.out"]
+fresh_result_dirs = true
+require_tools = ["cargo-mutants"]
+output_flag = "--output"
+
+[[jobs.rules]]
+name = "mutation-gate"
+argv_prefix = ["my-gate-cli", "gate"]
+required_flags = ["--mutation"]
+result_dirs = [".gate-reports"]
+require_tools = ["my-gate-cli"]
+```
+
+Interception is off by default. The first matching rule wins; the normal
+compilation classifier has precedence. Prefixes match exact executable and
+argument tokens, so a toolchain-qualified invocation such as
+`cargo +nightly mutants` needs its own matching prefix. Rules do not
+unwrap shell, `env`, or other launcher commands. Pipelines, redirections,
+compound commands, and active shell expansions stay local. Quoted literal
+arguments retain their values, and the rewrite preserves tool timeouts,
+background settings, and normal permission checks.
+
+`required_flags` are literal argv tokens before `--`. An optional
+`output_flag` maps one caller-supplied output path onto the rule's single
+default result directory: `--output 'reports/this run'` makes that directory
+the declared result. Long flags accept separate or equals values; short flags
+also accept an attached value (`-oreports`), while ambiguous `-o=reports` is
+declined. Missing or repeated output options, absolute paths, `..`, and invalid
+result roots decline interception before any worker
+reservation. Options after `--` are payload arguments and do not affect the
+rule. Configure the actual output option used by the tool; RCH does not infer
+arbitrary tools' output conventions.
+
+An intercepted rule with `fresh_result_dirs = true` adds
+`--fresh-result-dirs` to the job invocation, including when `output_flag`
+selects a different directory. It uses the same Linux preparation and retained
+output safeguards described above, and requires remote execution. Omit the
+field, or set it to `false`, to preserve the existing output behavior.
+
+Rule `require_tools` and project `jobs.required_tools` combine and use the
+existing verified worker probes. Declared results are collected on completed
+nonzero exits, and a completed job is not replayed by compiler-failure or signal
+retry heuristics. `general.enabled = false` and `general.force_local = true`
+keep automatic rules local. In its `[jobs]` section, a project can disable
+inherited interception with `intercept_enabled = false` or replace inherited
+rules with `rules = []`.
+
+Inspect a rule's name, resolved result paths, and effective tool requirements
+without reserving or running a job:
+
+```bash
+rch admit -- cargo mutants --output reports/current
+rch diagnose "cargo mutants --output reports/current" --dry-run
+```
+
+Explicit `rch exec --job` and `rch admit --job` keep their explicit
+contracts; they do not inherit a rule's result directories.
+
 ### Same-identity job recovery
 
 ```bash
@@ -551,6 +869,57 @@ rch jobs attach <wrapper-id> --timeout-secs 300 # observe the original job
 rch jobs cancel <wrapper-id>                   # cancel the identity-matched job
 rch jobs recover <wrapper-id> --timeout-secs 300
 ```
+
+To inspect and reclaim old terminal history locally, including while the daemon
+is stopped:
+
+```bash
+rch jobs prune                                # preview history older than 24h
+rch jobs prune --older-than 7d                 # preview a longer retention period
+rch jobs prune --older-than 7d --apply         # reclaim the eligible history
+```
+
+`--older-than` accepts a positive integer followed by `s`, `m`, `h` or `d` and
+measures age from the journal's last heartbeat. Preview is the default and does
+not create locks or change files. `--apply` rechecks each journal under its
+exclusive ownership lock. Only acknowledged terminal journals with no recovery
+recipe, or with a valid explicit release of their exact evidence, are eligible.
+A dead wrapper alone does not authorize deletion: unfinished, unacknowledged,
+legacy, unknown and recoverable evidence remains. Persistent recovery-lock
+inodes also remain because replacing them could split journal ownership.
+Unreleased predecessor snapshots, source trees, staging and caller outputs are
+not pruned.
+
+The daemon also reclaims eligible history older than one hour every minute.
+Each pass attempts at most 64 jobs, with separate 64 MiB allowances for journal
+documents and released payloads. It resumes after the previous pass's last
+attempt, so busy locks or damaged evidence cannot indefinitely prevent cleanup
+of other jobs. Maintenance retains unreadable entries and continues checking
+their neighbors. Restart readiness uses an independent, read-only scan and
+still refuses to confirm quiescence if any journal cannot be inspected.
+Journal reads are capped at 64 MiB, including files that grow during a read;
+oversized evidence is preserved and reported as unreadable.
+
+Automatic recovery also settles abandoned pre-admission journals once their
+heartbeat is at least 24 hours old and their recorded wrapper is provably absent.
+An eligible journal must still be queued with no build ID, worker, exit code,
+recovery recipe or custody receipt. The recovery client claims and reloads the
+exact journal before recording `failed_before_admission`, with no execution
+result. This operation is entirely local and shares the daemon's four-client
+recovery budget. The queue alternates between admitted jobs and pre-admission
+journals so old local history cannot consume every recovery start. Live or
+unverified owners, unknown evidence and journals that
+change during recovery remain protected. Settlement starts a new retention
+period; the normal history maintenance pass can reclaim the journal afterward.
+
+The JSON report includes `apply`, `older_than_secs`, `complete`, and a `report`
+with entry/lease counts, candidate and reclaimed wrapper IDs, retained/busy/changed
+counts, and per-entry errors. Preview candidates remain subject to apply-time
+ownership and exact payload validation. Busy or changed journals are deferred. An unreadable
+or malformed entry is retained and makes `complete` false; the command exits 1
+after emitting the report, while still reporting any eligible history reclaimed
+elsewhere in the directory. Neither preview nor apply requires daemon admission
+or replays a job.
 
 For an unfinished detached retrieval, the current `[transfer]` configuration
 can extend the original recipe's `max_transfer_time_ms`. Recovery persists a
@@ -641,11 +1010,38 @@ ends that preparation; its token is drained and cancelled before a new attempt,
 so an older upload cannot arrive after verification and change compiler inputs.
 Recovery of an interrupted preparation drains surviving transfers and cancels
 that token, so a delayed upload cannot mutate a tree after ownership is released.
-Once execution may have started, recovery requires its exact completion record.
+Once execution may have started, recovery requires its exact completion record
+or worker activity evidence that the original execution is gone; a missing
+receipt alone does not prove completion.
 If a worker loses its ownership registry or the local recovery recipe predates
 this protocol, recovery refuses to infer ownership from the current source bytes.
 Worker cache cleanup also respects retained source grants, including jobs whose
 outputs are quiet but still await recovery.
+
+`rch jobs recover` also reconciles an acknowledged terminal cancellation when
+its retained recipe still owes worker settlement. A local `state=finished` and
+`terminal_acknowledged=true` are insufficient by themselves: recovery verifies
+the exact journal, failed result, resource retirement, worker records and drained
+activity before recording `source_cancellation_settled=true`. This operation
+does not reopen source trees or rerun the command. A retained `.cancelling`
+marker may remain after success to fence delayed requests for the old token;
+its presence alone does not block a new token. Missing or conflicting evidence
+remains an error rather than permission to remove records.
+
+Recovery records the source registry namespace as part of its durable recipe.
+For older journals it first verifies exact worker evidence and checkpoints the
+current or legacy binding before cancellation or cleanup. This keeps recovery
+on the original registry and lock hierarchy instead of creating a contradictory
+receipt in a newer namespace. Ambiguous or incomplete evidence remains refused;
+cleanup also checks for competing lexical and physical owners.
+
+New POSIX source-lock sessions send heartbeats every 10 seconds and expire after
+90 seconds without a complete heartbeat, subject to worker process scheduling
+and termination. Expiry retains durable ownership and leaves separately running
+compiler/rsync activity to the normal recovery protocol. See the
+[source namespace and terminal cancellation runbook](docs/runbooks/reliability-operations.md#source-namespace-and-terminal-cancellation-recovery-111)
+for diagnostics, legacy registry handling, and the native-worker acceptance
+still required for [#111](https://github.com/Dicklesworthstone/remote_compilation_helper/issues/111).
 
 ### Config + Diagnostics
 
@@ -700,7 +1096,9 @@ Primary files:
 - User config: `~/.config/rch/config.toml`
 - Worker list: `~/.config/rch/workers.toml`
 - Project override: `.rch/config.toml`
-- Optional project excludes: `.rchignore`
+- Optional source-upload excludes: project-root `.rchignore`
+- Additional Cargo artifact exclusions: `[transfer] cargo_retrieval_exclude_dirs`
+  in `.rch/config.toml` (see below)
 
 Precedence (highest first):
 
@@ -736,6 +1134,32 @@ export RCH_ALIAS_PROJECT_ROOT=/home/me/code
 
 Empty strings are treated as unset (defaults apply). See
 `docs/guides/configuration.md` (`[path_topology]`) for details.
+
+### Loaded or High-Latency Workers
+
+Increase bounded control-operation deadlines together when healthy workers need
+more time for SSH setup, filesystem scans or lock acquisition:
+
+```toml
+[timeouts]
+scale = 2.5                  # default 1.0; finite values from 1.0 through 10.0
+```
+
+`RCH_TIMING_SCALE=2.5 rch exec -- cargo check` overrides the client policy for
+one invocation. The daemon reads its own user configuration and environment at
+startup; restart `rchd` after changing its policy. A project override or an
+environment variable on `rch exec` does not reconfigure an already running
+daemon. Inspect the effective client value with
+`rch config get timeouts.scale` or `rch config show --sources`.
+
+The scale extends slow-path control deadlines and bounded retry windows. The
+shared timing policy caps each scaled control budget at one hour, including at
+scale 1.0. Build and test execution time limits, signal-escalation grace,
+polling cadence, disk thresholds, ownership checks and the proof required to
+release a worker remain separate. Invalid, non-finite or out-of-range values
+are configuration errors. See the
+[configuration guide](docs/guides/configuration.md#timeouts) for scope and
+precedence.
 
 ### Minimal Example
 
@@ -784,9 +1208,19 @@ remote_base = "/data/tmp/rch"
 # Explicit rsync binary. Unset lets RCH prefer a modern (3.x) rsync over the
 # stock macOS openrsync automatically; RCH_RSYNC_BIN overrides this.
 # rsync_bin = "/opt/homebrew/bin/rsync"
+# Opt in to one supervised SSH connection throughout a Unix dispatch, shared
+# by preflight, source locks, rsync, verification, execution, and retrieval.
+# The foreground master is reaped when the dispatch and its cleanup finish;
+# it does not leave a background ControlPersist process between invocations.
+# Unset or zero keeps the existing one-shot exec paths. Windows workers and
+# automatic recovery do not use this dispatch connection. Enable it for
+# high-latency workers: without it every SSH step pays a fresh handshake.
+# ssh_control_persist_secs = 60
 adaptive_compression = true
 verify_artifacts = false
 max_transfer_mb = 2048
+# Optional worker-private directories, relative to the Cargo target root.
+# cargo_retrieval_exclude_dirs = ["debug/.wrapper-shims", "debug/.kache-build-script-shims"]
 
 [remediation.pooled_target]
 # Where pooled Cargo target stores are PLACED on the worker. Unset (the
@@ -822,9 +1256,9 @@ strategy = "balanced"
 # Reserve this much free disk, then budget space for each concurrent slot (GiB).
 min_free_gb = 10.0
 disk_gb_per_slot = 10.0
-# A worker at or below this free-disk ratio gets no slots (rchd reads it at start).
+# Critical when both this ratio and the absolute cap below are reached.
 # disk_critical_free_ratio = 0.05
-# Judge large disks by absolute headroom: the ratio rule applies only at or below this many GB.
+# Default cap in GiB; use "uncapped" for an unconditional critical ratio.
 # disk_critical_ratio_cap_gb = 25.0
 
 [self_healing]
@@ -862,19 +1296,48 @@ accounting. The full budget stays reserved even after a disk sample reflects
 some of the build's output, so admission deliberately errs toward leaving extra
 space. The default is `0`, retaining ordinary disk-pressure admission.
 
-Without a declaration, the daemon still learns each project's footprint. For
-every remote build that had a worker to itself (no other build from this
-daemon overlapped there), it records how far the worker's free build-disk
-space fell between the admission probe and the lowest probe seen while the
-build ran. Footprints are kept per project and command class (`cargo test` is
-learned separately from `cargo check`), for 30 days, in
-`history.footprints.json` beside the build history. When some candidate
-worker has room for the largest recent footprint plus 10% (at least 5 GiB),
-after declared budgets and the remaining growth of builds already running
-there, selection only considers those workers. If none has room, selection is
-unchanged. Learned footprints are evidence, not a budget, so they never refuse
-a build. Other dispatchers' builds can inflate a measurement and cache cleanup
-can shrink one; declare `disk_headroom_gib` when you need a hard requirement.
+The daemon also learns disk allocation for each project and exact command,
+with separate compilation families and narrow/workspace scopes. Valid worker
+observations attribute newly allocated bytes to a build; existing output in a
+shared target directory is not charged again as that build's entire footprint.
+Only a successful measurement from an empty output baseline can establish a
+smaller cold estimate. Incomplete measurements and unshared filesystem deltas
+can raise the conservative default. A warm allowance additionally requires
+qualified evidence for the exact command, endpoint, and retained output pool.
+The resulting growth allowance includes at least 2 GiB or 25% above the estimate;
+worker reserve floors and active reservations are accounted for separately.
+Recent high-water measurements are retained for 30 days in
+`history.footprints.json` beside the build history.
+
+Use the exact project ID from `rch queue --json` to inspect the retained
+evidence and the cold admission budget for a command:
+
+```bash
+rch footprints show franken_engine-5d919732
+rch --json footprints show franken_engine-5d919732 --command 'cargo test -p engine'
+```
+
+The output distinguishes exact measurements, shared family evidence, older
+filesystem observations, and conditional warm pools. Retired schemas remain
+visible with an explicit label. Historical family rows from older scope rules
+are considered only for wide commands. A displayed warm measurement alone does not
+authorize a smaller allocation on another worker or a changed pool.
+
+If retained evidence is no longer representative, clear a deliberate selection
+without restarting the daemon:
+
+```bash
+rch footprints forget franken_engine-5d919732 --command 'cargo test -p engine'
+rch footprints forget franken_engine-5d919732
+```
+
+With `--command`, the reset removes that exact command's measurements and warm
+pool evidence, retaining shared family and legacy observations. Without it,
+the reset removes recognized evidence for that project. Project IDs are literal,
+not patterns; unknown future schemas are preserved. The daemon persists a reset
+before publishing it in memory. Active reservations and queued requests are
+preserved, and future admissions use remaining evidence and conservative
+defaults. Worker growth enforcement and reserve floors remain in force.
 
 Unix artifact downloads estimate the files matched by the retrieval filters
 before transferring them. Their default total retry budget grows with that size
@@ -887,6 +1350,63 @@ the named payloads, not the pooled target's other cached outputs. Anything the
 narrowing cannot parse exactly (unknown flags, shell expansion, other target
 kinds, response files, custom target specs) keeps the broad per-profile filters,
 which can include other cached build outputs in the same profile.
+
+To keep worker-private Cargo caches out of artifact downloads, commit this
+policy in the project's `.rch/config.toml`:
+
+```toml
+[transfer]
+cargo_retrieval_exclude_dirs = [
+    "debug/.wrapper-shims",
+    "debug/.kache-build-script-shims",
+]
+```
+
+Entries are literal directories relative to the **Cargo target root**, including
+custom target directories. Include the actual profile and cross-target prefix,
+such as `aarch64-unknown-linux-gnu/release/.wrapper-shims`. Globs, absolute paths
+and traversal are rejected. The default is `[]`; the list adds to the built-in
+cache exclusions. A project list replaces the user list, and an explicit `[]`
+clears it. Inspect the effective policy with
+`rch config get transfer.cargo_retrieval_exclude_dirs --sources`.
+
+Artifact-returning commands using this policy require durable POSIX execution
+and complete Cargo output evidence. RCH refuses exclusions that could hide
+required executables, libraries, sidecars or priority outputs. The same recorded
+selection governs sizing, download, staged validation and recovery. Full builds
+use normal human output; explicit Cargo JSON remains supported only by the
+existing named-executable contract for ordinary Cargo commands when its evidence
+permits. Unsupported command and output forms refuse before remote execution.
+Check, clippy, running tests, native outputs and explicit result directories
+retain their existing policies.
+
+With nonempty exclusions, ordinary `cargo zigbuild` and supported literal
+standalone `cargo-zigbuild` build forms also use complete output capture.
+Zigbuild requires the default message format. An explicit
+`--target universal2-apple-darwin` is refused because that plugin mode does not
+forward complete Cargo JSON evidence. An empty exclusion list leaves existing
+Zigbuild behavior unchanged.
+See [Cargo target exclusions](docs/recovery-artifact-selection.md#cargo-target-exclusions)
+for the supported grammar and output-evidence limits.
+
+`transfer.exclude_patterns` controls source upload. The project-root `.rchignore`
+also supplies guarded project-root retrieval directory rules, but the separate
+Cargo target pull reads `<local Cargo target dir>/.rchignore` instead. That
+target-local file accepts guarded directory rules such as `.wrapper-shims/`,
+and is removed by `cargo clean`. The committed project configuration above
+survives target cleanup and applies across target roots.
+
+For `cmake --build DIR`, Unix Makefiles builds also return the exact executable,
+static-library and unversioned shared-library files declared by CMake's generated
+link rules, including custom build directories and outputs elsewhere inside the
+project. Discovery reads the existing generated files; it does not reconfigure
+the project or require a CMake File API query. Generated Makefiles, caches and
+the `CMakeFiles` metadata tree are excluded from artifact retrieval. This requires
+a worker with `rch-wkr cmake-outputs` support; an older worker reports a retrieval
+failure instead of silently omitting these outputs. Ninja and Ninja Multi-Config
+continue to use their own graphs. Other generators and custom-command outputs
+retain the existing artifact policy, and versioned library symlink aliases are
+not added to the regular-file publication contract.
 
 Windows workers return artifacts through tar in both quiet and interactive
 execution. The transfer honors the requested output patterns and cache exclusions,
@@ -915,13 +1435,48 @@ builds retain their reservations when capacity drops; new work waits for space.
 Change the budget with `rch config set selection.disk_gb_per_slot 10` and restart
 the daemon to apply it.
 
-Separately, rchd marks a worker Critical, with no slots at all, when its free
-space falls to `selection.disk_critical_free_ratio` (default `0.05`) or to 10 GB.
-On a 900 GB worker the ratio line is 45 GB. Set `selection.disk_critical_ratio_cap_gb`
-(for example `25.0`) so the ratio rule applies only at or below that many free GB and
-large disks are judged by absolute headroom. Both keys go in the daemon's
-`config.toml` and take effect when rchd restarts; the defaults keep the ratio rule
-unconditional.
+Disk-supervised Unix execution also checks the exact granted CPU slots on the
+worker before starting the command. Independent dispatchers using the same SSH
+user share one locked process ledger across all staging and output filesystems.
+Admission uses the worker's available parallelism and the smallest capacity
+recorded by its active reservations. A live legacy reservation without slot
+metadata consumes the whole capacity for this check. Dead reservations become
+reusable only after a complete process census; live descendants keep their
+slots even after their original leader exits.
+
+A full worker returns an attempt-specific prelaunch CPU refusal. `rch exec`
+tries another eligible worker within its existing retry limit only after exact
+completion, source ownership retirement, and acknowledged daemon release. This
+normal contention does not mark the worker unhealthy or report disk pressure.
+Deploy `rch-wkr` with `disk-supervise probe-cpu` support before using this path;
+an older binary refuses before execution. Automatic Cargo parallelism is capped
+at the admitted slots, including when worker memory/CPU probes are unavailable.
+This checks declared reservations, not kernel CPU quotas: explicit compiler
+parallelism settings still apply.
+Disk-only transfers, unannotated legacy invocations, jobs without a disk guard,
+and different SSH users do not share this CPU admission contract.
+
+Separately, on build filesystems of at least 50 GiB, rchd marks a worker Critical
+when free space falls to 10 GiB, or when **both** the free ratio is at or below
+`selection.disk_critical_free_ratio` (default `0.05`) and free space is at or below
+`selection.disk_critical_ratio_cap_gb` (default `25.0` GiB). These defaults also
+apply when the dispatcher has no `config.toml`. A 900 GiB disk with 30 GiB free
+retains disk-budgeted capacity despite its low free percentage; the same disk
+with 8 GiB free stays Critical. Existing small-filesystem and `/tmp` rules still
+apply. A noncritical classification alone does not admit a
+build: fresh storage evidence, active reservations, the authorized build budget
+and safety buffers must still fit.
+
+Explicit caps such as `15.0` or `30.0` and custom critical ratios remain honored.
+Set `disk_critical_ratio_cap_gb = "uncapped"` to enforce the ratio independently
+of absolute free space. A finite cap must be at least 10 GiB; invalid numeric
+caps fall back to the stricter uncapped rule with a daemon warning. Inspect or
+change the settings with `rch config get selection.disk_critical_ratio_cap_gb --sources`
+and `rch config set selection.disk_critical_ratio_cap_gb 25`. The `get` and `set`
+commands also accept `selection.disk_critical_free_ratio`.
+Both keys take effect when rchd restarts, and its startup log reports the
+effective disk policy. The cap does not change per-slot allowances, protected
+free-space floors, or authorized build-storage budgets.
 
 Balanced selection also favors free disk before a worker reaches the admission
 floor. `selection.weights.disk` (default `0.2`, range `0` to `1`) adds disk
@@ -950,6 +1505,11 @@ total_slots = 32
 priority = 100
 tags = ["fast", "ssd"]
 
+# Optional literal absolute POSIX staging base for this worker. Isolated
+# `--clean-overlay`, source-receipt and off-root jobs use this instead of
+# [transfer].remote_base. Shared canonical mirrors keep [path_topology].
+# remote_base = "/mnt/build-storage/rch"
+
 # Verified named tools. Each entry is a FIXED argv the worker runs as the
 # configured user; a zero exit marks the tool present, anything else marks it
 # absent. Unlike `tags`, which are an unverified naming convention, these are
@@ -959,6 +1519,26 @@ tools = [
   { name = "ld.lld", command = ["/usr/bin/ld.lld", "--version"] },
 ]
 ```
+
+For a macOS worker, `remote_base = "/Users/builder/rch-staging"` lets isolated
+jobs use writable host storage without requiring the dispatcher's Linux paths.
+The path must be literal and absolute with at least two components; `~`, relative
+paths, traversal, and Windows-worker overrides are rejected. Spaces are allowed,
+and the dispatcher's environment is never used to expand the value. Omit it to
+retain the global staging base. An explicit pooled Cargo `store_base` still
+takes precedence for target storage.
+
+Selection, source preflight, and durable admission use the same resolved root.
+A live reload affects new admissions; a running or recoverable job keeps its
+original worker endpoint, source namespace, target paths, and output locations.
+Changing this setting does not relocate existing namespaces or clear topology
+failures recorded for an old root. `rch admit` previews the same placement rule.
+This setting applies to isolated/off-root execution, not canonical shared
+mirrors, Windows staging, or the separate cache-warm and cleanup configurations.
+Worker capacity telemetry still uses the configured capability roots. Existing
+global disk-pressure and unknown-capacity refusals remain in force, even if a
+different staging volume has space. The native job supervisor checks the actual
+selected source and output filesystems before launching the workload.
 
 Names must be ASCII letters, digits, `-`, `_`, `.` or `+`: a name carrying a
 space or `=` could not survive the probe's fact format and would be read back
@@ -972,6 +1552,45 @@ There is deliberately no general remote-shell probe API. A caller that could
 ask a worker to run an arbitrary command "to check for a tool" would be a
 remote execution primitive wearing a capability-probe hat; declaring the argv
 in operator config keeps the set of probe commands finite and reviewable.
+
+### Worker Execution Policy (Linux workers)
+
+A worker can lower the priority of the builds RCH runs on it, or confine them
+to a systemd slice, independently of `rchd`'s own service settings. The policy
+is set on the worker, in exactly one of these files:
+
+- `/etc/rch/worker-execution.conf`, owned by root, or
+- `~/.config/rch/worker-execution.conf` of the SSH user, owned by that user or
+  by root.
+
+```ini
+version=1
+nice=10
+systemd_slice=jobs.slice
+systemd_manager=user
+```
+
+`version=1` is required, plus at least one of `nice` (-20 to 19) and
+`systemd_slice` (an existing, active `*.slice` unit). `systemd_manager` (`user`,
+the default, or `system`) names the manager that owns the slice and is only
+valid together with `systemd_slice`. Every setting in the file is enforced
+before the build starts. The launch is refused, never run unconfined, when the
+file is unsafe (not a regular single-link ASCII file of at most 8 KiB, writable
+by group or others, wrongly owned), has unknown or duplicate keys, or exists in
+both places, and when enforcement fails (no `busctl`, `systemctl` or `timeout`,
+an inactive slice, a failed priority change, a cgroup placement it cannot
+confirm, or a non-Linux worker). The launcher writes the cause to its stderr as
+`RCH_WORKER_POLICY_REFUSED:<reason>`, and what it applied as
+`RCH_WORKER_EXECUTION_POLICY:nice=…,slice=…,manager=…,scope=…`.
+
+With a slice, RCH attaches the build's existing process-group leader to a
+transient scope in that slice, so the watchdog, cancellation and recovery keep
+working, and cleanup covers the whole cgroup. Without a policy file, builds run
+as before.
+
+The policy covers the tracked build payload only. Source sync, pre-launch
+package bootstrap and untracked execution are not confined, so it does not on
+its own make a shared developer machine safe to admit as a worker (#104).
 
 ---
 
@@ -1007,13 +1626,21 @@ plan for any command is shown by `rch diagnose <command> --json` under
 |---|---|---|
 | Requested worker | `RCH_WORKER` (`RCH_WORKERS`) | Request specific worker(s) by id. Still passes capability/admission checks; an inadmissible requested worker is **refused** with a stable `RCH-Innn` reason code and a next action — never silently swapped. |
 | Requested profile | `RCH_PRESET` | Named execution profile (recorded as `requested_profile`). |
-| Strict remote (fail-closed) | `RCH_REQUIRE_REMOTE` | Refuse local fallback (proof mode). Takes precedence over `RCH_FORCE_REMOTE`. |
+| Strict remote (fail-closed) | `RCH_REQUIRE_REMOTE`; per call `rch exec --require-remote` | Refuse local fallback (proof mode). Takes precedence over `RCH_FORCE_REMOTE`. |
 | Force remote (fail-open) | `RCH_FORCE_REMOTE` | Always attempt offload (bypass local-time/speedup gating) but still fail open to local. Distinct from `RCH_REQUIRE_REMOTE`. |
 | Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. |
-| Wait timeout | `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS` (`RCH_DAEMON_RESPONSE_TIMEOUT_SECS`) | Max seconds to wait for a queued worker: default 330, or 6 h for `rch exec --job`. The daemon caps a compilation's wait at `[queue] timeout_secs` (300) and a job's at 24 h. |
+| Wait timeout | `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS` | The client waits 330 s by default for a queued compilation, or 6 h for `rch exec --job`. The daemon caps ordinary compilations at `[queue] timeout_secs` (default 300 s). Set the wait-specific variable to give a batch compilation a longer queue wait, up to 24 h. |
 | Visibility | `RCH_VISIBILITY=none\|summary\|verbose` (`RCH_QUIET`, `RCH_VERBOSE`) | Hook output verbosity. |
 | Target dir | `RCH_DISABLE_TARGET_REUSE` | Legacy unique-per-job remote target dir instead of the pooled, reuse-friendly dir. |
 | Source-sync timeout | `RCH_SYNC_TIMEOUT_MS` | Per-attempt source-upload timeout in milliseconds (1000..=3600000). Unset uses the payload-aware default. This does not change remote Cargo or artifact-return timeouts. |
+
+For example, `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=1500 rch exec -- cargo test`
+gives the client 1,500 seconds to receive a selection response. With queueing
+enabled, it asks the daemon to keep the same queue entry for up to 1,499
+seconds. This wait ends at admission. Source sync and compilation follow.
+A valid `RCH_DAEMON_RESPONSE_TIMEOUT_SECS` overrides the wait-specific
+setting, including for queued requests, and does not opt a compilation into
+the extended wait. Both the client and daemon must support batch queue waits.
 
 The resolved plan reports `requested_worker`, `requested_profile`,
 `effective_worker`, `strict_remote_policy`, `queue_policy`, `visibility_mode`,
@@ -1021,6 +1648,16 @@ The resolved plan reports `requested_worker`, `requested_profile`,
 outcome, and a `diagnostics` list. Any control value that cannot be applied as
 written (an unrecognized value or a superseded alias) surfaces a diagnostic
 rather than being silently ignored.
+
+The simulated selection also lists every worker the daemon considered, under
+`data.worker_selection.inventory` (human output: `Inventory:` under `Worker
+Selection (simulated)`). Each entry is `selected`, `eligible` (passed every
+gate, ranked lower), `fallback_candidate` or `excluded`, with the selector's
+reason and reason codes, for example `available slots 2 < 4`
+(`slots.insufficient`), `not in the requested worker set`
+(`selection.not_requested`), or a project exclusion such as
+`project.live_checkout_fenced`. A daemon older than the client reports no
+inventory after a successful selection.
 
 ---
 
@@ -1084,7 +1721,7 @@ On Linux boxes configured with `[general] role = "dispatcher"`, status and docto
 also report unmanaged local Cargo/rustc processes. The warning remains visible
 while those processes run, including when the daemon is unavailable. Check
 `rch shim status`, PATH order, and absolute-path toolchain Cargo invocations.
-Processes carrying `RCH_CARGO_WRAPPER_BYPASS=1` or descended from `rch` are excluded.
+Processes descended from `rch` or carrying `rch`'s internal local-fallback marker (`RCH_CARGO_WRAPPER_BYPASS=1` with `RCH_CARGO_WRAPPER_ORIGIN=rch`) are excluded; a bare caller-set `RCH_CARGO_WRAPPER_BYPASS=1` is not excluded.
 
 An alarm event is logged once per observed episode and clears after a successful
 scan finds no unmanaged compiler processes. Status and doctor share a locked
@@ -1128,6 +1765,30 @@ RCH_REQUIRE_REMOTE=1 rch exec -- cargo test --workspace
 RCH_REQUIRE_REMOTE=1 rch exec -- cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+`rch exec --require-remote -- <cmd>` asks the same for one call without
+touching the environment. Because it is always the caller's own request (the
+cargo shim exports `RCH_REQUIRE_REMOTE=1` into every agent), it also outranks
+config that would run the command locally (`force_local`, `enabled = false`,
+the execution allowlist), as `--worker` does. A non-compilation command is
+refused with `RCH-E301` instead of running locally; to run one on a worker, use
+`rch exec --job -- <cmd>`.
+
+### Parallel dependency uploads
+
+Ordinary Cargo builds on Unix workers can upload up to eight independent
+dependency roots concurrently while holding their durable source grant. Every
+upload keeps checksum comparison and its existing transfer timeout, progress
+reporting, and receiver safety checks. Source verification, compilation, and
+retirement wait for all admitted uploads to finish. A failed upload stops new
+admission, drains every upload already admitted, and enters the existing durable
+preparation-cancellation protocol before another build can reuse those sources.
+
+Overlapping source roots keep their original order. A worker destination with a
+symlinked ancestor or an ambiguous physical directory identity uses the
+exclusive upload path. Clean-overlay archive materialization and Windows
+transfers keep their existing ordering. A positive `bwlimit_kbps` also keeps
+uploads sequential so concurrency cannot multiply the configured bandwidth cap.
+
 ### Exact source-content receipts
 
 Proof-oriented callers can require a single-worker, fail-closed source transfer
@@ -1148,8 +1809,38 @@ command digest and exit code, transfer filter policy, per-root file paths,
 lengths, executable bits, SHA-256 digests, and content roots. Any unproved
 dependency closure, transfer delta, worker verification error, local lasting
 change, retry, or local fallback refuses the invocation instead of emitting a
-receipt. Receipt mode currently requires the Unix rsync transport and cannot be
-combined with clean-overlay mode.
+receipt. Receipt mode requires the Unix rsync transport.
+
+While holding the source grant, receipt verification uses rsync to check the
+selected namespace and metadata, then independently verifies every worker file
+against the captured SHA-256 manifest and recaptures the local inputs. This
+avoids a duplicate full-file rsync checksum pass during verification. Uploads
+still use checksum comparison, and verification without a source grant retains
+the checksum barrier. Equal size and timestamps never establish byte identity.
+
+Clean-overlay builds can request the same byte-level proof:
+
+```bash
+rch exec --base HEAD --clean-overlay --overlay-path src/lib.rs \
+  --source-content-receipt -- cargo test --locked
+```
+
+The manifest covers the complete selected Git archive plus the exact files
+transferred by the explicit overlay filters. Unselected working-tree edits
+never become receipt inputs. `--no-overlay` proves the committed tree and its
+pinned submodules; each `--dependency-base PATH=REV` adds its own selected root.
+The filter policy records the commit, tree, invocation directory, pinned
+submodules, overlay paths, and fingerprint separately from the rsync rules,
+because those rules select only the live overlay. Every selected
+file is checked on the worker before and after execution, including committed
+files that are absent or dirty in the local checkout. Receipt mode preserves
+the clean-overlay source/target pair's stable paths and warm compiler cache.
+An additional read-only namespace check rejects extra worker files, symlinks,
+or directories, including in base-only runs. Only RCH-owned runtime paths and
+the exact root archive transport file are exempt; selected source inputs that
+overlap those exclusions refuse before upload. Missing selected paths also
+refuse. Commands that leave source changes or outputs outside the owned runtime
+paths therefore cannot produce a successful source-content receipt.
 
 On Linux with target reuse enabled, supported Cargo commands use an owned
 source/target pair. The source layout preserves sibling dependencies, selected
@@ -1166,12 +1857,17 @@ or unverified attempt forces fresh timestamps beyond the pool's artifacts on
 the next invocation. After artifact delivery, the source container moves to
 its recorded `.retained-<attempt>` sibling using Linux no-replace rename. The
 job journal retains both paths before acquisition, so recovery can reconcile
-an interrupted move without replacing an existing retained tree. Python 3 and
-the Linux rename capability are checked before source ownership is acquired.
+an interrupted move without replacing an existing retained tree. The matching
+native worker helper and Linux rename capability are checked before source
+ownership is acquired.
 
 This owned route validates Cargo manifests and configuration against the
-captured transfer inventory. Relative and absolute `--manifest-path` selectors
-map into that inventory. File-based `--config`, custom target-specification
+captured transfer inventory. Relative and absolute `--manifest-path` and `-m`
+selectors map into that inventory, including attached (`-mcrates/app/Cargo.toml`),
+equals (`-m=crates/app/Cargo.toml`), and grouped (`-qm crates/app/Cargo.toml`)
+forms. Planning, source relocation, artifact selection, and worker scheduling
+use the same manifest operand; duplicate or incomplete selectors refuse.
+File-based `--config`, custom target-specification
 files, directory-changing wrappers, and caller overrides of managed output
 paths or Cargo home currently refuse before execution. Other Unix platforms,
 invocations with `RCH_DISABLE_TARGET_REUSE=1`, and external Cargo drivers such
@@ -1210,10 +1906,29 @@ RCH_REQUIRE_REMOTE=1 rch exec \
 The client resolves `--base` to a commit object, streams that Git archive into
 a fresh isolated worker path, and then uploads only the literal repository-
 relative `--overlay-path` selections. Modified and untracked files are
-supported; selected deletions, absolute/traversing paths, Git metadata,
-non-ASCII/backslash/control-character paths, case-only or otherwise ambiguous
-filesystem spellings, overlay symlinks, empty overlay directories, submodules,
-and Git archive `export-ignore`/`export-subst` attributes fail closed. Exactly
+supported, together with selected deletions of tracked regular files and
+directories containing only regular files. A directory selection also includes
+tracked files and subdirectories removed within that directory. Deleted entries
+are omitted from the composed archive and source receipt; no deleting rsync is
+used, and cached source bases remain intact. Their absence is rechecked before
+execution, so a deleted input that reappears invalidates the admitted selection.
+
+For a rename, select both the old and new paths, or select their containing
+directory. Selecting only the destination keeps the unselected original from
+the base. For example, after renaming `src/old.rs` to `src/new.rs`:
+
+```bash
+rch exec --base HEAD --clean-overlay \
+  --overlay-path src/old.rs --overlay-path src/new.rs \
+  -- cargo check
+```
+
+Missing paths that were not present in the base, absolute/traversing paths,
+Git metadata, non-ASCII/backslash/control-character paths, case-only or otherwise
+ambiguous filesystem spellings, overlay symlinks, and Git archive
+`export-ignore`/`export-subst` attributes fail closed. A selected directory may
+become empty through admitted deletions; newly selected empty directories remain
+unsupported. Exactly
 one of one-or-more `--overlay-path` options or `--no-overlay` is required.
 Clean-overlay mode also implies remote-only execution even when
 `RCH_REQUIRE_REMOTE` was omitted, so a worker or transfer failure never falls
@@ -1222,12 +1937,74 @@ Explicit clean-overlay execution also admits the read-only `cargo fmt --check`
 diagnostic, which the ordinary interception classifier intentionally leaves
 local.
 
+On Unix workers, clean-overlay commands can start below the Git root. RCH
+materializes the entire selected repository and executes from the corresponding
+selected subdirectory. Cargo discovers the nearest selected ancestor manifest
+and toolchain; dirty or untracked nearer files do not change that choice.
+Relative command arguments, `--manifest-path`, `--dependency-base`, target
+destinations, and job result directories retain their caller-directory basis.
+`--overlay-path` always remains relative to the Git root:
+
+```bash
+cd crates/app/src
+rch exec --base HEAD --clean-overlay --overlay-path crates/app/src/lib.rs \
+  -- cargo test --manifest-path ../Cargo.toml
+```
+
+The invocation directory must exist in the selected base or overlays, with an
+unambiguous spelling and no selected file or symlink ancestor. Trailing-space
+directory names are refused. The receipt names the invocation directory, and
+recovery keeps command/output locations separate from the full source roots.
+Named Cargo JSON outputs use the full selected source root to map ancestor
+manifests back to the caller, including after detached recovery. Source leases
+and retirement retain the complete selected roots. Disk-growth accounting
+still covers the full primary source root.
+
+Initialized Git submodules are materialized recursively at the exact gitlink
+commits in the selected base. Their dirty working files and current checkout
+revisions do not affect the selected bytes. Each submodule must have the pinned
+commit locally; RCH never fetches or updates a checkout during admission. Missing
+pins, uninitialized or symlinked submodule roots, archive-transform attributes
+or NUL-containing attribute files in any selected repository, and overlays
+inside or containing a submodule fail closed. All clean-overlay compilers,
+including direct `rustc`, validate selected symlinks before upload: targets must
+exist inside the selected source inventory without escapes or cycles. The source
+fingerprint and execution receipt bind every submodule path,
+commit, and Git tree. Admission allows at most 1,024 submodules and 32 nesting
+levels, including queued descendants. Composed archives preserve executable
+permissions and symlinks and refuse case-aliased destination paths.
+
+Admission reads pinned symlink targets, Cargo metadata, and archive attributes
+in Git object batches per selected repository. Symlink resolution still uses
+the complete selected inventory, so a linked Cargo configuration is read from
+its pinned target even when that target has a different filename. Every batch
+response must match the requested object ID, blob type, and exact byte framing;
+missing objects, malformed responses, and bounded-resource failures refuse
+admission. This reduces Git process startup work without consulting dirty
+checkout contents or introducing a timestamp-based source cache.
+
 On Unix workers, pooled Cargo builds use a stable source path paired with a
 versioned target cache. Jobs sharing that pair wait until the preceding job
 has finished execution, artifact retrieval, and source retirement. Different
 pairs remain independent. Source timestamps are refreshed beyond cached
 artifacts so changed archive or overlay contents cannot appear older than a
 previous build; registry and Git dependency caches remain reusable.
+These paired builds also retain immutable Git archives in a private directory
+inside the owned target pool. Each selected repository has a separate slot, so
+primary and sibling dependency archives can stay warm together. Before reuse,
+the worker checks the bounded cache header against the caller's requested
+archive. A different identity is a miss without reading the old payload. A
+matching archive is copied into the fresh source tree while its length and
+SHA-256 are verified in one pass against the archive constructed by the caller;
+only a verified private copy can proceed to extraction. A verified hit skips
+the base archive upload; local archive creation
+and source-content verification still run. The cache admits at most 64 slots
+and 1 GiB including pending publications, and preserves the configured worker
+free-space reserve. Capacity limits or unavailable worker/layout support use
+the ordinary upload path. Partial or corrupt cache files never count as hits.
+Cache files are excluded from artifact retrieval, including priority includes
+and recovery. Workers without durable paired source/target ownership continue
+to use ordinary archive uploads.
 Clean-overlay execution also pins Cargo's `build.build-dir` to its assigned
 target directory, overriding ambient and command-line Cargo configuration.
 Explicit `--build-dir` options are refused. This placement applies to isolated
@@ -1265,11 +2042,24 @@ Git tree hash, and remote path. All roots share the same execution lease and
 are retired together. Cross-repository symlinks and non-sibling layouts are
 currently refused.
 
-This check conservatively covers all selected manifests, including inactive
-fixtures. File-based `--config`, configuration includes, and changes to Cargo's
-working directory are refused. On the worker, any Cargo-home or ancestor
-configuration is refused before Cargo starts, even if that configuration would
-be harmless. Cargo clean-overlay jobs currently require a Unix worker for this
+Manifest semantics follow the selected entrypoint's workspace members and local
+dependency closure, including dev, build, target-specific, optional, inherited,
+patched and replaced path dependencies. Unreferenced Cargo manifests remain
+transferred fixture bytes; naming the same fixture as a member, dependency or
+entrypoint activates the same containment and source checks. Workspace excludes
+are literal directory prefixes; explicit members override them, while excluded
+default members stay excluded. Exclusions never hide actual path dependencies.
+Legacy Cargo dependency-table and package-table aliases retain these checks.
+Workspace pointers in selected ancestor packages activate their captured root
+too; absolute, absent, aliased or non-workspace targets refuse before Cargo.
+Selected manifest-file symlinks are refused because resolving their bytes must
+not change Cargo's relative source base; unreferenced aliases remain data.
+All inventory paths/symlinks and selected Cargo configuration retain their
+containment checks. File-based `--config`, configuration includes, and changes to Cargo's
+working directory through `-C` or wrapper `--chdir` are refused. On the worker,
+selected ancestor configuration within the primary Git root is allowed;
+Cargo-home configuration and configuration above that root are refused before
+Cargo starts, even if harmless. Cargo clean-overlay jobs require a Unix worker for this
 check. These checks do not sandbox arbitrary file reads by build scripts.
 The client re-fingerprints overlays after upload and refuses execution if their
 contents changed during admission or transfer.

@@ -2,12 +2,14 @@
 //!
 //! Runs on the worker before the actual build/test command. For Bun/Node
 //! projects, this caches `node_modules` keyed by a fingerprint of the
-//! manifest + lockfiles, so a `bun test` against an unchanged project
-//! doesn't pay the install cost twice.
+//! manifests, lockfiles and project package-manager configuration, so a
+//! `bun test` against unchanged installation inputs avoids another install.
+//! Source-qualified preparation additionally binds all selected lifecycle
+//! inputs before it permits retained-output reuse.
 //!
 //! For non-Node runtimes (Rust, C/C++, plain shell) `prepare()` is a no-op.
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use blake3::Hasher;
 use chrono::{DateTime, Utc};
 use rch_common::types::RequiredRuntime;
@@ -16,17 +18,169 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 use tracing::{info, warn};
 
 /// Default timeout for an install subprocess (npm/bun/yarn/pnpm). A wedged
 /// install (network hang, registry stall) MUST NOT block the worker
 /// indefinitely. Override via `RCH_PREPARE_INSTALL_TIMEOUT_SECS`.
 const DEFAULT_INSTALL_TIMEOUT_SECS: u64 = 300; // 5 minutes
+const INSTALLER_REAP_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(target_os = "linux")]
+pub(super) const INSTALLER_RECEIPT_LIMIT: u64 = 256;
+
+/// Only the dedicated supervisor writes this frame, after reaping the complete
+/// installer tree. Installer output goes to a separate log descriptor.
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallerCompletion {
+    version: u8,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+}
+
+#[cfg(target_os = "linux")]
+impl InstallerCompletion {
+    fn succeeded(&self) -> Result<bool> {
+        ensure!(
+            self.version == 1,
+            "unsupported installer completion version"
+        );
+        match (self.exit_code, self.signal) {
+            (Some(code @ 0..=255), None) => Ok(code == 0),
+            (None, Some(1..=127)) => Ok(false),
+            _ => anyhow::bail!("invalid installer completion status"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn completed_installer_succeeded(receipt: &[u8]) -> Result<bool> {
+    ensure!(
+        receipt.len() as u64 <= INSTALLER_RECEIPT_LIMIT,
+        "oversized installer completion receipt"
+    );
+    let completion: InstallerCompletion =
+        serde_json::from_slice(receipt).context("invalid installer completion receipt")?;
+    completion.succeeded()
+}
+
+/// Run only through the hidden worker command before a Tokio runtime exists.
+/// Keep the inherited process group so outer job cancellation still contains
+/// the installer, including preparation under the disk supervisor.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_installer_supervisor(command: &[std::ffi::OsString]) -> Result<()> {
+    use std::os::fd::AsFd;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+
+    ensure!(!command.is_empty(), "missing installer command");
+    // This helper runs before Tokio. Clear inherited SIG_IGN/SA_NOCLDWAIT
+    // before creating any child so only the subreaper's explicit waits can
+    // retire the installer and its adopted lifecycle descendants.
+    let _child_notification = signal_hook::flag::register(
+        signal_hook::consts::SIGCHLD,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .context("retain dependency installer child exit status")?;
+    let installer_output = std::io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .context("duplicate installer log descriptor")?;
+    // A tiny pre-runtime exec child arms its own parent-death signal. Killing
+    // this supervisor at the deadline therefore still stops the foreground
+    // manager, without moving either process outside the outer job group.
+    let mut installer = std::process::Command::new(std::env::current_exe()?);
+    installer
+        .args(["prepare-installer", "--supervisor-pid"])
+        .arg(std::process::id().to_string())
+        .arg("--")
+        .args(command)
+        .envs(rch_common::MANAGED_CARGO_ENV)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::from(installer_output))
+        .stderr(Stdio::inherit());
+    let status = rch_common::ssh::run_subreaped_command(&mut installer)
+        .context("run and settle dependency installer")?;
+    let completion = InstallerCompletion {
+        version: 1,
+        exit_code: status.code(),
+        signal: status.signal(),
+    };
+    completion.succeeded()?;
+    serde_json::to_writer(std::io::stdout().lock(), &completion)
+        .context("write installer completion receipt")?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn exec_installer(command: &[std::ffi::OsString], supervisor_pid: u32) -> Result<()> {
+    let (program, args) = command.split_first().context("missing installer command")?;
+    let mut installer = std::process::Command::new(program);
+    installer.args(args).envs(rch_common::MANAGED_CARGO_ENV);
+    rch_common::ssh::exec_parent_bound_command(&mut installer, supervisor_pid)
+        .context("exec dependency installer under its supervisor")
+}
+
+async fn wait_for_installer(child: &mut tokio::process::Child) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::io::AsyncReadExt;
+
+        let output = child
+            .stdout
+            .take()
+            .context("missing installer receipt pipe")?;
+        let read_receipt = async {
+            let mut receipt = Vec::new();
+            output
+                .take(INSTALLER_RECEIPT_LIMIT + 1)
+                .read_to_end(&mut receipt)
+                .await
+                .context("read installer completion receipt")?;
+            ensure!(
+                receipt.len() as u64 <= INSTALLER_RECEIPT_LIMIT,
+                "oversized installer completion receipt"
+            );
+            Ok::<_, anyhow::Error>(receipt)
+        };
+        let (status, receipt) = tokio::try_join!(
+            async { child.wait().await.context("wait for installer supervisor") },
+            read_receipt,
+        )?;
+        ensure!(status.success(), "installer supervisor exited {status}");
+        completed_installer_succeeded(&receipt)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Linux's subreaper proof is not available on these platforms. Keep
+        // their existing foreground wait rather than disable working installs.
+        Ok(child.wait().await?.success())
+    }
+}
+
+async fn stop_installer(child: &mut tokio::process::Child) {
+    if child.id().is_some() {
+        let _ = child.start_kill();
+    }
+    if !matches!(
+        tokio::time::timeout(INSTALLER_REAP_TIMEOUT, child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        warn!(
+            target: "rch::wkr::prepare",
+            "installer supervisor reap remains unconfirmed"
+        );
+    }
+}
 
 // One vocabulary for installation, cache identity and the outer transaction's
 // stable-input checks. In particular, npm-shrinkwrap.json takes precedence over
 // package-lock.json in npm, and .npmrc can change the installed dependency tree.
+// Yarn configuration and pnpm hooks likewise affect resolution and lifecycle
+// behavior without changing package.json or a lockfile. Observe their absence
+// as well as their contents so installation cannot introduce them unnoticed.
 pub(super) const INPUT_NAMES: &[&str] = &[
     "package.json",
     "bun.lock",
@@ -37,13 +191,23 @@ pub(super) const INPUT_NAMES: &[&str] = &[
     "bunfig.toml",
     "npm-shrinkwrap.json",
     ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pnpmfile.cjs",
+    ".pnpmfile.mjs",
 ];
 
 pub(super) fn fingerprint_hasher() -> Hasher {
     let mut hasher = Hasher::new();
-    // Root-only stamps cannot prove the workspace manifests were unchanged.
-    // Retain locked-manager selection and invalidate pre-workspace stamps.
-    hasher.update(b"rch-dependency-install-v3\0");
+    // Prior stamps can describe outputs retained across changed selected
+    // lifecycle inputs, a skipped pnpm lifecycle, or changed install settings
+    // such as NODE_ENV and npm_config_omit that were absent from their keys.
+    // Invalidate their reuse authority while preserving the completed output
+    // inventory as ownership evidence for one new frozen installation.
+    // v7 also invalidates a member stamp from npm's implicit ancestor-root
+    // installation: an explicit --prefix now binds all npm writes to the
+    // transaction's selected project, including independent nested locks.
+    hasher.update(b"rch-dependency-install-v7\0");
     hasher
 }
 
@@ -67,10 +231,30 @@ pub enum PrepareAction {
     /// Install command was attempted but exited non-zero. See
     /// `install_log_path` for the captured stdout/stderr.
     Failed,
-    /// Install command exceeded the timeout
-    /// (`RCH_PREPARE_INSTALL_TIMEOUT_SECS`, default 300s) and was killed.
+    /// Preparation exceeded the timeout
+    /// (`RCH_PREPARE_INSTALL_TIMEOUT_SECS`, default 300s). Descendant
+    /// completion remains unconfirmed, so the transaction stays fenced.
     /// `install_log_path` may contain partial output.
     Timeout,
+}
+
+/// Runtime environment required by a completed dependency installation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyLayout {
+    #[default]
+    NodeModules,
+    YarnPnp,
+}
+
+impl DependencyLayout {
+    pub(super) fn verify_runtime(self, runtime: RequiredRuntime) -> Result<()> {
+        ensure!(
+            self != Self::YarnPnp || runtime == RequiredRuntime::Node,
+            "Yarn PnP preparation requires the Node runtime"
+        );
+        Ok(())
+    }
 }
 
 /// Identifying fingerprint for a Node-flavored project's dependency manifest.
@@ -87,6 +271,7 @@ pub struct DependencyFingerprint {
 pub struct PrepareReport {
     pub runtime: RequiredRuntime,
     pub action: PrepareAction,
+    pub dependency_layout: DependencyLayout,
     /// Fingerprint after this run (None if runtime doesn't use fingerprints).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<DependencyFingerprint>,
@@ -137,6 +322,42 @@ pub(super) struct InstallPlan {
 }
 
 impl InstallPlan {
+    pub(super) fn verify_root(
+        self,
+        project: &Path,
+        inputs: &super::DependencyInputs,
+    ) -> Result<()> {
+        use rch_common::node_workspace_fs::{AncestorWorkspaceManager, verify_install_root};
+        let manager = match self.manager {
+            PackageManager::Bun => Some(AncestorWorkspaceManager::Bun),
+            PackageManager::Yarn if inputs.yarn.is_none() => {
+                Some(AncestorWorkspaceManager::YarnClassic)
+            }
+            // npm has an explicit --prefix; independent pnpm has
+            // --ignore-workspace; Berry stops at the selected yarn.lock.
+            _ => None,
+        };
+        if let Some(manager) = manager {
+            verify_install_root(project, manager)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_frozen(self) -> bool {
+        self.locked
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn manager_name(self) -> &'static str {
+        match self.manager {
+            PackageManager::Bun => "bun",
+            PackageManager::Pnpm => "pnpm",
+            PackageManager::Yarn => "yarn",
+            PackageManager::Npm => "npm",
+        }
+    }
+
     pub(super) fn for_sources(sources: &[String], runtime: RequiredRuntime) -> Result<Self> {
         let families: &[(PackageManager, &[&str])] = &[
             (PackageManager::Bun, &["bun.lock", "bun.lockb"]),
@@ -214,12 +435,9 @@ fn detect_package_manager(project_root: &Path) -> PackageManager {
 /// preparation transaction. Cache decisions and publication must not hash a
 /// different input set. The encoding length-prefixes file names and contents.
 pub async fn compute_fingerprint(project_root: &Path) -> Result<DependencyFingerprint> {
-    let project = project_root.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        super::DependencyInputs::capture(&project).map(|inputs| inputs.fingerprint)
-    })
-    .await
-    .context("dependency input discovery task failed")?
+    super::DependencyInputs::capture_for_install(project_root)
+        .await
+        .map(|inputs| inputs.fingerprint)
 }
 
 const FINGERPRINT_FILE: &str = ".rch_dep_fingerprint.json";
@@ -417,7 +635,7 @@ pub async fn prepare(
     let started = Instant::now();
     match runtime {
         RequiredRuntime::Bun | RequiredRuntime::Node => {
-            prepare_node_like(project_root, runtime, log_dir, started).await
+            prepare_node_like(project_root, runtime, log_dir, started, true, None).await
         }
         // Nix fetches its own inputs into /nix/store at build time and needs no
         // node_modules-style prepare step, so it is skipped like Rust/None.
@@ -432,6 +650,7 @@ pub async fn prepare(
         | RequiredRuntime::Zig => Ok(PrepareReport {
             runtime,
             action: PrepareAction::Skipped,
+            dependency_layout: DependencyLayout::NodeModules,
             fingerprint: None,
             fingerprint_changed_from: None,
             install_log_path: None,
@@ -442,11 +661,45 @@ pub async fn prepare(
     }
 }
 
+/// Proof-aware callers must disable the fingerprint-only cache path until a
+/// prior completed exact output inventory has been independently revalidated.
+pub(super) async fn prepare_observed_node(
+    transaction: &mut super::PrepareTransaction,
+    runtime: RequiredRuntime,
+    log_dir: &Path,
+    inputs: &super::DependencyInputs,
+    allow_cache_hit: bool,
+    proven_outputs: bool,
+) -> Result<PrepareReport> {
+    let project_root = transaction.project.clone();
+    prepare_node_like(
+        &project_root,
+        runtime,
+        log_dir,
+        Instant::now(),
+        allow_cache_hit,
+        Some(ObservedNode {
+            inputs,
+            transaction,
+            proven_outputs,
+        }),
+    )
+    .await
+}
+
+struct ObservedNode<'a> {
+    inputs: &'a super::DependencyInputs,
+    transaction: &'a mut super::PrepareTransaction,
+    proven_outputs: bool,
+}
+
 async fn prepare_node_like(
     project_root: &Path,
     runtime: RequiredRuntime,
     log_dir: &Path,
     started: Instant,
+    allow_cache_hit: bool,
+    mut observed: Option<ObservedNode<'_>>,
 ) -> Result<PrepareReport> {
     // Serialize concurrent prepare() calls for the same project. Without
     // this, two callers race on the fingerprint write + invoke `bun install`
@@ -456,26 +709,46 @@ async fn prepare_node_like(
     let lock = project_lock(project_root);
     let _guard = lock.lock().await;
 
-    let fingerprint = compute_fingerprint(project_root).await?;
+    let captured;
+    let inputs = if let Some(observed) = &observed {
+        observed.inputs
+    } else {
+        captured = super::DependencyInputs::capture_for_install(project_root).await?;
+        &captured
+    };
+    let proven_outputs = observed
+        .as_ref()
+        .is_some_and(|observed| observed.proven_outputs);
+    let dependency_layout = inputs.dependency_layout;
+    dependency_layout.verify_runtime(runtime)?;
+    let fingerprint = inputs.fingerprint.clone();
     let plan = InstallPlan::for_sources(&fingerprint.sources, runtime)?;
+    plan.verify_root(project_root, inputs)?;
     let cached = read_cached_fingerprint(project_root).await;
 
     // Cache hit: skip install
-    if let Some(prev) = &cached
+    if allow_cache_hit
+        // A PnP loader's existence does not prove its ZIP dependencies or
+        // automatically enabled ESM loader remain intact. Only the qualified
+        // path's exact rehashed inventory may skip installation. Ordinary
+        // preparation still benefits from Yarn's immutable cached install.
+        && (dependency_layout != DependencyLayout::YarnPnp || proven_outputs)
+        && let Some(prev) = &cached
         && plan.locked
         && prev.hash == fingerprint.hash
-        && project_root.join("node_modules").exists()
+        && inputs.outputs_ready(project_root)
     {
         info!(
             target: "rch::wkr::prepare",
             action = "cache_hit",
             hash = %fingerprint.hash,
             runtime = ?runtime,
-            "node_modules cached, skipping install"
+            "prepared dependencies cached, skipping install"
         );
         return Ok(PrepareReport {
             runtime,
             action: PrepareAction::Skipped,
+            dependency_layout,
             fingerprint: Some(fingerprint),
             fingerprint_changed_from: None,
             install_log_path: None,
@@ -488,7 +761,36 @@ async fn prepare_node_like(
     // Lockfile-free installs cannot reuse a stamp: neither the dependency
     // resolution nor the runtime-selected manager is pinned in that case.
     let pm = plan.manager;
-    let cmd = plan.command();
+    let mut cmd = if inputs.yarn.is_some() {
+        vec![
+            "yarn".to_owned(),
+            "install".to_owned(),
+            "--immutable".to_owned(),
+        ]
+    } else {
+        plan.command()
+    };
+    if pm == PackageManager::Npm {
+        // npm otherwise promotes a declared member to its ancestor workspace
+        // even when this selected project has its own package-lock.json.
+        // Pin the actual install root; cwd alone does not bind npm's writes.
+        let root = project_root
+            .to_str()
+            .context("npm preparation root is not UTF-8")?;
+        cmd.splice(1..1, ["--prefix".to_owned(), root.to_owned()]);
+    }
+    if pm == PackageManager::Pnpm
+        && !inputs
+            .fingerprint
+            .sources
+            .iter()
+            .any(|name| name == "pnpm-workspace.yaml")
+    {
+        // A selected independent lock is not permission to install an ambient
+        // parent YAML workspace. --dir only changes cwd and does not prevent
+        // that ascent. Real workspace roots retain their normal workspace plan.
+        cmd.push("--ignore-workspace".to_owned());
+    }
     tokio::fs::create_dir_all(log_dir).await.ok();
     let log_path = log_dir.join(format!(
         "prepare_{}.log",
@@ -509,33 +811,67 @@ async fn prepare_node_like(
 
     let pre_size = dir_size(&project_root.join("node_modules")).await;
 
-    let log_clone = log_file.try_clone().context("clone install log handle")?;
     let timeout = install_timeout();
-    let mut child = Command::new(&cmd[0])
+    // Dependency lifecycle scripts can invoke Cargo before the managed job
+    // shell exists, including when `rch-wkr prepare` is called directly.
+    #[cfg(target_os = "linux")]
+    let mut installer = crate::executor::managed_command(
+        std::env::current_exe().context("resolve worker installer supervisor")?,
+    );
+    #[cfg(target_os = "linux")]
+    installer
+        .arg("prepare-installer")
+        .arg("--")
+        .args(&cmd)
+        .stdout(std::process::Stdio::piped());
+    #[cfg(not(target_os = "linux"))]
+    let mut installer = crate::executor::managed_command(&cmd[0]);
+    #[cfg(not(target_os = "linux"))]
+    installer
         .args(&cmd[1..])
+        .stdout(log_file.try_clone().context("clone install log handle")?);
+    if pm == PackageManager::Pnpm {
+        // RCH has already decided an install is required. pnpm's separate
+        // manifest-only repeat shortcut can otherwise skip root/workspace
+        // lifecycle scripts after their selected source inputs changed.
+        // Keep the frozen lockfile and script-trust policy intact. Remove the other
+        // accepted spelling so an inherited value cannot override this one.
+        installer
+            .env_remove("pnpm_config_optimistic_repeat_install")
+            .env("PNPM_CONFIG_OPTIMISTIC_REPEAT_INSTALL", "false");
+    }
+    // A direct `prepare` call can inherit auto-reaping independently of its
+    // supervisor. Retain its status before spawn; the supervisor's own handler
+    // cannot repair its parent's disposition after exec.
+    #[cfg(unix)]
+    let _child_exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+        .context("retain dependency installer supervisor exit status")?;
+    let mut child = installer
         .current_dir(project_root)
-        .stdout(log_clone)
+        // Preparation is non-interactive. Its manager and lifecycle children
+        // must not consume the stdin reserved for the eventual workload, or
+        // wait for that workload's caller to close an otherwise idle pipe.
+        .stdin(std::process::Stdio::null())
         .stderr(log_file)
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("spawn {:?}", cmd))?;
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        .with_context(|| format!("spawn installer supervisor for {cmd:?}"))?;
+    let succeeded = match tokio::time::timeout(timeout, wait_for_installer(&mut child)).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
-            return Err(anyhow!("install command wait failed: {e}"));
+            stop_installer(&mut child).await;
+            return Err(e).context("dependency installer completion is unconfirmed");
         }
         Err(_elapsed) => {
-            // Timeout: kill the child and report PrepareAction::Timeout
-            // so agents can distinguish a wedged install (network /
-            // registry stall) from a genuine install error.
-            // kill_on_drop ensures the process is reaped even if
-            // kill().await races.
-            let _ = child.kill().await;
+            // The supervisor's death cannot attest descendant completion.
+            // Stop/reap it under a bounded grace and retain the outer RUNNING
+            // fence; timeout never authorizes another install in this tree.
+            stop_installer(&mut child).await;
             warn!(
                 target: "rch::wkr::prepare",
                 timeout_secs = timeout.as_secs(),
                 log_path = %log_path.display(),
-                "install command timed out; killed"
+                "install command timed out; descendant completion is unconfirmed"
             );
             // Invalidate stale fingerprint since node_modules is in an
             // indeterminate state.
@@ -543,6 +879,7 @@ async fn prepare_node_like(
             return Ok(PrepareReport {
                 runtime,
                 action: PrepareAction::Timeout,
+                dependency_layout,
                 fingerprint: Some(fingerprint),
                 fingerprint_changed_from: cached.map(|c| c.hash),
                 install_log_path: Some(log_path),
@@ -553,7 +890,7 @@ async fn prepare_node_like(
         }
     };
 
-    if !status.success() {
+    if !succeeded {
         warn!(
             target: "rch::wkr::prepare",
             log_path = %log_path.display(),
@@ -565,6 +902,7 @@ async fn prepare_node_like(
         return Ok(PrepareReport {
             runtime,
             action: PrepareAction::Failed,
+            dependency_layout,
             fingerprint: Some(fingerprint),
             fingerprint_changed_from: cached.map(|c| c.hash),
             install_log_path: Some(log_path),
@@ -575,6 +913,10 @@ async fn prepare_node_like(
     }
 
     let post_size = dir_size(&project_root.join("node_modules")).await;
+    ensure!(
+        dependency_layout != DependencyLayout::YarnPnp || inputs.outputs_ready(project_root),
+        "Yarn completed without the required PnP loader and installation state"
+    );
     // Recompute the fingerprint AFTER install so newly-created lockfiles
     // (e.g. `bun.lock` written by `bun install`, `package-lock.json`
     // written by `npm install`) are included in the cached state.
@@ -591,16 +933,20 @@ async fn prepare_node_like(
     //     the original silent-fallback bug — it permanently loses the
     //     newly-created lockfile from the cached state and forces
     //     re-install every call).
-    let post_install_fingerprint = persist_post_install_fingerprint(
-        project_root,
-        &fingerprint,
-        compute_fingerprint(project_root).await,
-    )
-    .await;
+    let recomputed = if let Some(observed) = &mut observed {
+        super::DependencyInputs::capture_in_transaction(observed.transaction)
+            .await
+            .map(|inputs| inputs.fingerprint)
+    } else {
+        compute_fingerprint(project_root).await
+    };
+    let post_install_fingerprint =
+        persist_post_install_fingerprint(project_root, &fingerprint, recomputed).await;
 
     Ok(PrepareReport {
         runtime,
         action: PrepareAction::Installed,
+        dependency_layout,
         fingerprint: Some(post_install_fingerprint),
         fingerprint_changed_from: cached.map(|c| c.hash),
         install_log_path: Some(log_path),
@@ -613,7 +959,32 @@ async fn prepare_node_like(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::anyhow;
     use tempfile::TempDir;
+
+    #[test]
+    fn yarn_pnp_layout_requires_node_before_installation() {
+        for runtime in [
+            RequiredRuntime::Node,
+            RequiredRuntime::Bun,
+            RequiredRuntime::Rust,
+            RequiredRuntime::None,
+            RequiredRuntime::Nix,
+            RequiredRuntime::Go,
+            RequiredRuntime::Zig,
+        ] {
+            assert!(
+                DependencyLayout::NodeModules
+                    .verify_runtime(runtime)
+                    .is_ok()
+            );
+            assert_eq!(
+                DependencyLayout::YarnPnp.verify_runtime(runtime).is_ok(),
+                runtime == RequiredRuntime::Node,
+                "{runtime:?}"
+            );
+        }
+    }
 
     fn plan(sources: &[&str], runtime: RequiredRuntime) -> InstallPlan {
         InstallPlan::for_sources(
@@ -974,75 +1345,44 @@ mod tests {
         // TEST PASS
     }
 
-    #[tokio::test]
-    async fn test_prepare_cache_miss_attempts_install() {
-        // TEST START: cache miss fires install — verify by structural
-        // assertions that hold whether bun is present or not.
-        let tmp = TempDir::new().unwrap();
-        make_node_project(
-            tmp.path(),
-            r#"{"name":"x"}"#,
-            Some(("bun.lockb", "fake-lockfile-bytes-for-test")),
-        );
-        let log_dir = tmp.path().join("logs");
-        // Sanity: precondition has no fingerprint cached.
-        assert!(read_cached_fingerprint(tmp.path()).await.is_none());
+    // Installer execution, including Bun cache-miss report/cache/log behavior,
+    // lives in prepare_transactions.py against the actual worker executable.
+    // A libtest binary's autogenerated main cannot dispatch the hidden helper.
 
-        let report = prepare(tmp.path(), RequiredRuntime::Bun, &log_dir).await;
-        match report {
-            Ok(r) => {
-                // Property A: cache-miss must yield Installed/Failed/Timeout,
-                // never Skipped (no fingerprint was cached).
-                assert!(
-                    matches!(
-                        r.action,
-                        PrepareAction::Installed | PrepareAction::Failed | PrepareAction::Timeout
-                    ),
-                    "cache miss must yield Installed/Failed/Timeout, not {:?}",
-                    r.action
-                );
-                // Property B: fingerprint always populated for Bun/Node.
-                assert!(r.fingerprint.is_some(), "fingerprint must be set");
-                // Property C: log_dir created on the cache-miss path.
-                assert!(
-                    log_dir.exists(),
-                    "log_dir must be created on cache-miss path"
-                );
-                if r.action == PrepareAction::Installed {
-                    // Property D: success persists fingerprint + node_modules survives.
-                    let cached = read_cached_fingerprint(tmp.path()).await;
-                    assert!(cached.is_some(), "Installed must persist fingerprint");
-                    assert_eq!(cached.unwrap().hash, r.fingerprint.unwrap().hash);
-                    assert!(tmp.path().join("node_modules").exists());
-                }
-                if matches!(r.action, PrepareAction::Failed | PrepareAction::Timeout) {
-                    // Property E: failure / timeout invalidates fingerprint
-                    // cache and records install_log_path for diagnostics.
-                    assert!(
-                        r.install_log_path.is_some(),
-                        "{:?} must include install_log_path",
-                        r.action
-                    );
-                    assert!(
-                        read_cached_fingerprint(tmp.path()).await.is_none(),
-                        "{:?} must invalidate cached fingerprint",
-                        r.action
-                    );
-                }
-            }
-            Err(e) => {
-                // Spawn-not-found is acceptable when bun isn't in PATH.
-                let msg = e.to_string();
-                assert!(
-                    msg.contains("spawn")
-                        || msg.contains("No such file")
-                        || msg.contains("not found"),
-                    "unexpected error: {}",
-                    msg
-                );
-            }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installer_completion_requires_complete_valid_status() {
+        for invalid in [
+            "{}",
+            r#"{"version":1}"#,
+            r#"{"version":2,"exit_code":0}"#,
+            r#"{"version":1,"exit_code":0,"signal":9}"#,
+            r#"{"version":1,"exit_code":-1}"#,
+            r#"{"version":1,"exit_code":256}"#,
+            r#"{"version":1,"signal":0}"#,
+            r#"{"version":1,"exit_code":0,"extra":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<InstallerCompletion>(invalid)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|completion| completion.succeeded())
+                    .is_err(),
+                "invalid completion was accepted: {invalid}"
+            );
         }
-        // TEST PASS
+        for (receipt, expected) in [
+            (r#"{"version":1,"exit_code":0,"signal":null}"#, true),
+            (r#"{"version":1,"exit_code":19,"signal":null}"#, false),
+            (r#"{"version":1,"exit_code":null,"signal":9}"#, false),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<InstallerCompletion>(receipt)
+                    .unwrap()
+                    .succeeded()
+                    .unwrap(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
@@ -1323,6 +1663,7 @@ mod tests {
         let report = PrepareReport {
             runtime: RequiredRuntime::Bun,
             action: PrepareAction::Skipped,
+            dependency_layout: DependencyLayout::NodeModules,
             fingerprint: Some(DependencyFingerprint {
                 hash: "abc".into(),
                 sources: vec!["package.json".into()],

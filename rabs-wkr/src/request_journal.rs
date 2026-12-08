@@ -40,6 +40,14 @@ pub struct WorkerJournal {
     fail_after_rename: bool,
 }
 
+impl Drop for WorkerJournal {
+    fn drop(&mut self) {
+        // An unrelated fork can briefly inherit this file description. Journal
+        // ownership ends with this owner, independently of that child's exec.
+        let _ = self._lock.unlock();
+    }
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
@@ -647,10 +655,12 @@ mod tests {
         assert!(WorkerJournal::open(root.path(), "worker", "coord:7000").is_err());
         let incarnation = first.incarnation();
         assert_eq!(first.boot_generation().0, 1);
+        let inherited = first._lock.try_clone().unwrap();
         drop(first);
         let second = open(root.path());
         assert_eq!(second.boot_generation().0, 2);
         assert_ne!(second.incarnation(), incarnation);
+        drop(inherited);
     }
 
     #[test]
@@ -1017,7 +1027,7 @@ mod tests {
         let receipt = seal(&mut journal, 1);
         journal.finish(1, &receipt, true).unwrap();
         drop(journal);
-        std::fs::write(root.path().join("retained-result/file-000"), b"corrupted").unwrap();
+        std::fs::write(root.path().join("retained-result/payload"), b"corrupted").unwrap();
         assert!(WorkerJournal::open(root.path(), "worker", "coord:7000").is_err());
         let state: Value =
             serde_json::from_slice(&std::fs::read(root.path().join(STATE_FILE)).unwrap()).unwrap();
@@ -1125,7 +1135,7 @@ mod tests {
         let receipt = seal(&mut journal, 1);
         journal.finish(1, &receipt, true).unwrap();
         let before = std::fs::read(root.path().join(STATE_FILE)).unwrap();
-        std::fs::write(root.path().join("retained-result/file-000"), b"corrupt").unwrap();
+        std::fs::write(root.path().join("retained-result/payload"), b"corrupt").unwrap();
         assert!(journal.prepare_reconnect().is_err());
         assert_eq!(journal.high_water(), Some(1));
         assert_eq!(std::fs::read(root.path().join(STATE_FILE)).unwrap(), before);

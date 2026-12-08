@@ -268,7 +268,7 @@ Loader-consumed (`rch config export` emits these names):
 | `RCH_ENABLED` | `general.enabled` | `0/false/no/off` disables. Must be in the **process env** of the hook/`rch exec`; an inline prefix inside an agent's Bash command does not bypass the hook |
 | `RCH_LOG_LEVEL` | `general.log_level` | `trace..off`; `RUST_LOG` (if set) overrides the whole filter |
 | `RCH_FORCE_REMOTE` / `RCH_REQUIRE_REMOTE` | `general.force_remote` | REQUIRE also fails closed; wins over FORCE |
-| `RCH_SOCKET_PATH` | `general.socket_path` | (`RCH_DAEMON_SOCKET` is **not** read by any code) |
+| `RCH_SOCKET_PATH` | `general.socket_path` | (`RCH_DAEMON_SOCKET` is **not** read on 1.0.58; on 2.0.0 it is an alias, and `RCH_SOCKET_PATH` wins) |
 | `RCH_CONFIDENCE_THRESHOLD`, `RCH_MIN_LOCAL_TIME_MS`, `RCH_REMOTE_SPEEDUP_THRESHOLD`, `RCH_BUILD_SLOTS`, `RCH_TEST_SLOTS`, `RCH_CHECK_SLOTS`, `RCH_BUILD_TIMEOUT_SEC`, `RCH_TEST_TIMEOUT_SEC`, `RCH_BUN_TIMEOUT_SEC`, `RCH_EXTERNAL_TIMEOUT_ENABLED` | `[compilation]` | |
 | `RCH_COMPRESSION_LEVEL` (legacy alias `RCH_COMPRESSION`) | `transfer.compression_level` | `RCH_TRANSFER_ZSTD_LEVEL` only triggers a validator warning — it does nothing |
 | `RCH_SYNC_TIMEOUT_MS` | `transfer.sync_timeout_ms` | per-attempt; 1000..=3600000 |
@@ -303,17 +303,29 @@ Other runtime: `RCH_CONFIG_DIR`, `RCH_STATE_HOME` (default `$XDG_STATE_HOME/rch`
 (`pretty|json|compact`), `RCH_LOG_FILE`, `RCH_LOG_TARGETS`, `RCH_LOG_MAX_FILES` (7),
 `RCH_JSON`, `RCH_HOOK_MODE`, `RCH_OUTPUT_FORMAT`, `TOON_DEFAULT_FORMAT`,
 `NO_COLOR`/`FORCE_COLOR`/`CLICOLOR_FORCE`, `RCH_NO_UPDATE_CHECK`,
-`RCH_CARGO_WRAPPER_BYPASS` (shim loop-break / bypass), `RCH_OTEL_*`,
+`RCH_CARGO_WRAPPER_BYPASS` (rch's internal shim loop-break, paired with
+`RCH_CARGO_WRAPPER_ORIGIN=rch`; the shim refuses a caller-set value while
+`RCH_REQUIRE_REMOTE` is on), `RCH_OTEL_*`,
 `RCH_DISABLE_CONFIG_CACHE`, `RCH_MOCK_SSH` (tests).
 
 Worker-side: `RCH_WORKER_ID` (falls back to `HOSTNAME`), `RCH_WKR_CANONICAL_ROOT`,
 `RCH_WKR_ALIAS_ROOT`, `RCH_PREPARE_INSTALL_TIMEOUT_SECS`.
 
-Validation-only names (appear in `rch --help`/validators but are **not read as
-overrides**): `RCH_DAEMON_TIMEOUT_MS`, `RCH_SSH_KEY`, `RCH_TRANSFER_ZSTD_LEVEL`.
-Non-existent: `RCH_DISABLED`, `RCH_BYPASS`, `RCH_FORCE_LOCAL`, `RCH_DAEMON_SOCKET`,
-`RCH_LOG`, `RCH_NO_COLOR`. For a preview without execution, use
-`rch diagnose --dry-run "<cmd>"`.
+Current builds read `RCH_DAEMON_TIMEOUT_MS` as the hook's daemon-socket
+connect/read timeout (100..=600000 ms, default 5000). They also accept
+`RCH_DAEMON_SOCKET` as an alias of `RCH_SOCKET_PATH`; the canonical name takes
+precedence when both are set. Version 1.0.58 only validated the timeout name and
+did not read the socket alias.
+
+Validation-only names (appear in validators but are **not read as overrides**):
+`RCH_SSH_KEY`, `RCH_TRANSFER_ZSTD_LEVEL`.
+
+### Things That Do NOT Exist
+
+These env vars are not read (never set them expecting an effect): `RCH_DISABLED`, `RCH_BYPASS`,
+`RCH_FORCE_LOCAL`, `RCH_LOG`, `RCH_DRY_RUN`, `RCH_NO_COLOR`.
+
+Preview classification with `rch diagnose --dry-run "<cmd>"`.
 
 Boolean parsing: loader accepts `1|true|yes|on` / `0|false|no|off|""`; the
 placement resolver additionally accepts `enabled|disabled`.

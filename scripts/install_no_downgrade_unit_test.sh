@@ -269,6 +269,7 @@ tar() {
     printf 'extract\n' >> "$CASE_DIR/events"
     local dest="${@: -1}"
     printf 'fixture worker\n' > "$dest/rch-wkr"
+    chmod 755 "$dest/rch-wkr"
 }
 unzip() { printf 'unexpected unzip\n' >> "$CASE_DIR/events"; return 99; }
 install_binary_file() { printf 'install\n' >> "$CASE_DIR/events"; }

@@ -5,12 +5,14 @@
 //! tree, its checksum files, the selected workspace lock, and the resolved paths.
 //! The source-replacement configuration is preserved, never generated or rewritten.
 
-use super::{MAX_PACKAGES, OUTPUT_LIMIT, contained_relative, invalid, is_cargo_config, require};
+use super::{
+    MAX_PACKAGES, OUTPUT_LIMIT, PreparationControl, active_cargo_configs, contained_relative,
+    invalid, require,
+};
 use rabs_sandbox::snapshot_capture::{MemberKind, SealedSourceSnapshot};
 use rabs_sandbox::source_transfer::MAX_SOURCE_FILES;
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -53,7 +55,7 @@ fn git_revision(value: &str) -> bool {
 /// Preserve Cargo's registry source identity exactly, including the sparse
 /// protocol prefix. Accept only unambiguous, credential-free HTTP(S) indexes;
 /// this declaration selects already-captured bytes and never grants a fetch.
-fn registry_source(index: &str) -> io::Result<String> {
+pub(super) fn registry_source(index: &str) -> io::Result<String> {
     let (sparse, url) = match index.strip_prefix("sparse+") {
         Some(url) => (true, url),
         None => (false, index),
@@ -99,11 +101,12 @@ fn validate_registry_source(source: &str) -> io::Result<()> {
     )
 }
 
-fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
+fn hash(bytes: &[u8], control: &PreparationControl<'_>) -> io::Result<String> {
+    Ok(control
+        .sha256(bytes)?
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .collect())
 }
 
 fn toml_input(image: &SealedSourceSnapshot, path: &str) -> io::Result<toml::Value> {
@@ -166,7 +169,7 @@ struct Package {
 /// the full revision in Cargo.lock. Neither package names nor directory names
 /// are a substitute for that source identity.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct GitSource {
+pub(super) struct GitSource {
     url: String,
     reference: Option<(String, String)>,
 }
@@ -184,7 +187,17 @@ fn git_url(url: &str) -> io::Result<()> {
 }
 
 impl GitSource {
-    fn parse(source: &str) -> io::Result<Self> {
+    pub(super) fn parse(source: &str) -> io::Result<Self> {
+        Self::parse_with_encoding(source, false)
+    }
+
+    /// Cargo.lock v4 encodes query values, whereas Cargo metadata serializes
+    /// literal references. Decode once, only at that explicit lock boundary.
+    pub(super) fn parse_encoded(source: &str) -> io::Result<Self> {
+        Self::parse_with_encoding(source, true)
+    }
+
+    fn parse_with_encoding(source: &str, encoded: bool) -> io::Result<Self> {
         require(
             source.len() <= 4096,
             "Git source identity exceeds its bound",
@@ -207,8 +220,14 @@ impl GitSource {
                 matches!(kind, "rev" | "branch" | "tag"),
                 "unsupported Git source selector",
             )?;
-            // Cargo source IDs display references literally, not as URL-form
-            // queries. Decoding '+' or '%xx' would conflate different refs.
+            // Metadata and older lock formats retain literal selectors. In
+            // particular, '+' and '%xx' there must never be decoded a second
+            // time after a v4 lock has already supplied its semantic identity.
+            let value = if encoded {
+                decode_git_reference(value)?
+            } else {
+                value.to_owned()
+            };
             require(
                 !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control),
                 "invalid Git reference",
@@ -220,7 +239,7 @@ impl GitSource {
                     || value.eq_ignore_ascii_case(revision),
                 "full Git revision selector disagrees with the locked commit",
             )?;
-            (url, Some((kind.to_owned(), value.to_owned())))
+            (url, Some((kind.to_owned(), value)))
         } else {
             (source, None)
         };
@@ -231,7 +250,7 @@ impl GitSource {
         })
     }
 
-    fn from_fields(fields: &toml::map::Map<String, toml::Value>) -> io::Result<Self> {
+    pub(super) fn from_fields(fields: &toml::map::Map<String, toml::Value>) -> io::Result<Self> {
         let url = fields
             .get("git")
             .and_then(toml::Value::as_str)
@@ -257,6 +276,37 @@ impl GitSource {
             reference,
         })
     }
+}
+
+fn decode_git_reference(value: &str) -> io::Result<String> {
+    let mut decoded = Vec::with_capacity(value.len());
+    let mut bytes = value.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'%' => {
+                let mut digit = || {
+                    bytes
+                        .next()
+                        .and_then(|byte| match byte {
+                            b'0'..=b'9' => Some(byte - b'0'),
+                            b'a'..=b'f' => Some(byte - b'a' + 10),
+                            b'A'..=b'F' => Some(byte - b'A' + 10),
+                            _ => None,
+                        })
+                        .ok_or_else(|| invalid("invalid encoded Git reference"))
+                };
+                decoded.push(digit()? * 16 + digit()?);
+            }
+            b'+' => decoded.push(b' '),
+            b'&' | b'#' => {
+                return Err(invalid(
+                    "encoded Git source requires one unambiguous selector",
+                ));
+            }
+            _ => decoded.push(byte),
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| invalid("encoded Git reference must be UTF-8"))
 }
 
 #[derive(Debug)]
@@ -372,7 +422,9 @@ impl VendoredSources {
         image: &SealedSourceSnapshot,
         manifest: &str,
         directory: &str,
+        control: &PreparationControl<'_>,
     ) -> io::Result<Self> {
+        control.checkpoint()?;
         validate_directory(directory)?;
         require(
             !Path::new(manifest).starts_with(directory),
@@ -381,11 +433,12 @@ impl VendoredSources {
         let captured = image
             .manifest("workspace")
             .ok_or_else(|| invalid("missing captured Cargo anchor"))?;
-        let mut configs = Vec::new();
+        let mut configs: Vec<_> = active_cargo_configs(image, manifest)?.into_iter().collect();
         let mut file_count = 0_usize;
         let mut members: BTreeMap<String, BTreeMap<String, &str>> = BTreeMap::new();
         let prefix = format!("{directory}/");
         for (path, kind) in &captured.members {
+            control.checkpoint()?;
             require(
                 !matches!(kind, MemberKind::Symlink { .. }),
                 "vendored source capture contains a symlink",
@@ -415,8 +468,6 @@ impl VendoredSources {
                     members.len() <= MAX_PACKAGES,
                     "vendor package count exceeds its bound",
                 )?;
-            } else if is_cargo_config(Path::new(path)) {
-                configs.push(path.clone());
             }
         }
         require(
@@ -425,7 +476,7 @@ impl VendoredSources {
         )?;
         require(
             configs.len() == 1,
-            "vendor preparation requires one captured source-replacement config and no other Cargo config layers",
+            "vendor preparation requires one active source-replacement config and no other active Cargo config layers",
         )?;
         let config = configs
             .pop()
@@ -446,6 +497,7 @@ impl VendoredSources {
         let mut identities = BTreeSet::new();
         let mut count = 0_usize;
         for (root, files) in members {
+            control.checkpoint()?;
             count = count
                 .checked_add(files.len())
                 .filter(|count| *count <= MAX_SOURCE_FILES)
@@ -496,7 +548,7 @@ impl VendoredSources {
                     .file_bytes("workspace", captured_path)
                     .ok_or_else(|| invalid("checksummed vendor bytes unavailable"))?;
                 require(
-                    hash(bytes) == *expected,
+                    hash(bytes, control)? == *expected,
                     "vendored file checksum differs from captured bytes",
                 )?;
             }
@@ -626,6 +678,125 @@ impl VendoredSources {
         Ok(seen)
     }
 
+    /// Normalize local Cargo's directory-source paths against verified inputs.
+    pub(super) fn normalize_cargo_unit_sources(
+        &self,
+        image: &SealedSourceSnapshot,
+        root: &Path,
+        graph: &mut Value,
+        control: &PreparationControl<'_>,
+    ) -> io::Result<()> {
+        let units = graph["units"]
+            .as_array_mut()
+            .ok_or_else(|| invalid("selected Cargo unit graph missing"))?;
+        for unit in units {
+            control.checkpoint()?;
+            let source = unit["target"]["src_path"]
+                .as_str()
+                .ok_or_else(|| invalid("selected Cargo unit lacks a source path"))?;
+            let relative = Path::new(source)
+                .strip_prefix(root)
+                .map_err(|_| invalid("selected Cargo source escapes the captured anchor"))?;
+            let normalized = contained_relative(
+                Path::new(""),
+                relative
+                    .to_str()
+                    .ok_or_else(|| invalid("selected Cargo source is not UTF-8"))?,
+            )?;
+            // Cargo retains a directory-source config's relative spelling in
+            // target paths. Resolve it only inside the already verified vendor
+            // tree. Local paths retain their existing canonical-path checks.
+            let source = if normalized.starts_with(&self.directory) {
+                root.join(normalized)
+            } else {
+                PathBuf::from(source)
+            };
+            let source = Value::String(
+                source
+                    .to_str()
+                    .ok_or_else(|| invalid("selected Cargo source is not UTF-8"))?
+                    .to_owned(),
+            );
+            super::captured_metadata_path(image, root, &source)?;
+            unit["target"]["src_path"] = source;
+        }
+        Ok(())
+    }
+
+    /// Bind a selected host or target unit to its checksum-verified vendor
+    /// directory and the selected workspace's exact lock. Cargo unit IDs omit
+    /// Git commit hashes; only the already-bound lock supplies that revision.
+    /// Neither a package name nor a source path alone can select an owner.
+    pub(super) fn check_selected_package(
+        &self,
+        image: &SealedSourceSnapshot,
+        root: &Path,
+        id: &str,
+        sources: &[&str],
+        locked: &LockedPackages,
+        control: &PreparationControl<'_>,
+    ) -> io::Result<()> {
+        control.checkpoint()?;
+        let first = sources
+            .first()
+            .ok_or_else(|| invalid("selected vendor package has no sources"))?;
+        let source_path = Value::String((*first).into());
+        let first = super::captured_metadata_path(image, root, &source_path)?;
+        let relative = first
+            .strip_prefix(root)
+            .map_err(|_| invalid("selected vendor source escapes the captured anchor"))?;
+        let (directory, expected) = self
+            .packages
+            .iter()
+            .find(|(directory, _)| relative.starts_with(directory))
+            .ok_or_else(|| invalid("selected unit is outside the verified vendor packages"))?;
+        let mut owner = None;
+        for (name, version, source) in locked {
+            control.checkpoint()?;
+            if name != &expected.name || version != &expected.version {
+                continue;
+            }
+            let selector = if source.starts_with("git+") {
+                let (selector, _) = source.rsplit_once('#').ok_or_else(|| {
+                    invalid("selected vendor Git source lacks its locked revision")
+                })?;
+                require(
+                    GitSource::parse(source)? == GitSource::parse_encoded(source)?,
+                    "selected vendor Git source uses an ambiguous encoded selector",
+                )?;
+                selector
+            } else {
+                source.as_str()
+            };
+            if super::selection::package_id_matches(id, selector, name, version) {
+                require(
+                    owner.is_none(),
+                    "selected vendor unit has ambiguous locked owners",
+                )?;
+                owner = Some(source);
+            }
+        }
+        let source = owner.ok_or_else(|| {
+            invalid("selected vendor unit differs from its locked package source")
+        })?;
+        // Every target entrypoint must be an actual retained ordinary file,
+        // including host build scripts and proc macros. check_package below
+        // additionally binds all of them to this same verified package root.
+        for source in sources {
+            control.checkpoint()?;
+            super::captured_metadata_path(image, root, &Value::String((*source).into()))?;
+        }
+        self.check_package(
+            root,
+            &serde_json::json!({
+                "id":id, "source":source, "name":expected.name, "version":expected.version,
+                "manifest_path":root.join(directory).join("Cargo.toml"),
+                "targets":sources.iter().map(|path| serde_json::json!({"src_path":path})).collect::<Vec<_>>(),
+            }),
+            locked,
+        )
+    }
+
     pub(super) fn check_package(
         &self,
         root: &Path,
@@ -695,15 +866,10 @@ fn validate_config(
     base: &Path,
     directory: &str,
 ) -> io::Result<SourceReplacements> {
+    super::validate_cargo_config(value, base, true)?;
     let top = value
         .as_table()
-        .filter(|top| {
-            top.keys()
-                .all(|key| matches!(key.as_str(), "source" | "registries"))
-        })
-        .ok_or_else(|| {
-            invalid("vendor config may contain only source replacement and registry indexes")
-        })?;
+        .ok_or_else(|| invalid("vendor config must be a table"))?;
     let sources = top
         .get("source")
         .and_then(toml::Value::as_table)

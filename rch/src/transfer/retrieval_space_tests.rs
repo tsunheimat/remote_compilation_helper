@@ -52,6 +52,7 @@ async fn platform_probe_reads_only_headers_of_a_large_suite_without_materializin
         let output = std::process::Command::new("sh")
             .arg("-c")
             .arg(script)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -84,6 +85,7 @@ async fn platform_probe_reads_only_headers_of_a_large_suite_without_materializin
     let output = std::process::Command::new("sh")
         .arg("-c")
         .arg(script)
+        .env("RCH_WKR_BIN", native_control_worker_for_test())
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -100,6 +102,7 @@ async fn platform_probe_reads_only_headers_of_a_large_suite_without_materializin
     let output = std::process::Command::new("sh")
         .arg("-c")
         .arg(script)
+        .env("RCH_WKR_BIN", native_control_worker_for_test())
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -117,6 +120,7 @@ async fn platform_probe_reads_only_headers_of_a_large_suite_without_materializin
     let output = std::process::Command::new("sh")
         .arg("-c")
         .arg(script)
+        .env("RCH_WKR_BIN", native_control_worker_for_test())
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -135,6 +139,7 @@ async fn platform_probe_reads_only_headers_of_a_large_suite_without_materializin
     let output = std::process::Command::new("sh")
         .arg("-c")
         .arg(script)
+        .env("RCH_WKR_BIN", native_control_worker_for_test())
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -161,6 +166,7 @@ fn fixture() -> (PathBuf, TransferPipeline, WorkerConfig) {
         priority: 100,
         tags: Vec::new(),
         tools: Vec::new(),
+        remote_base: None,
     };
     let config = TransferConfig {
         max_transfer_time_ms: Some(900_000),
@@ -458,11 +464,11 @@ async fn integrity_plan_repairs_equal_metadata_and_credits_only_verified_staged_
 
     // Exercise the actual planning method, not just a duplicate stats parser.
     let budget = pipeline
-        .retrieval_retry_config_inner(|| command(&pipeline, &worker, &root), checksummed)
+        .retrieval_plan(|| command(&pipeline, &worker, &root), checksummed)
         .await
         .unwrap();
     assert_eq!(
-        budget.total_timeout_ms, 900_000,
+        budget.retry_config.total_timeout_ms, 900_000,
         "allocation credit must not shorten the transfer deadline"
     );
     run(&mut command(&pipeline, &worker, &root)).await;
@@ -510,7 +516,7 @@ async fn insufficient_reserve_refuses_before_collection_without_mutating_staging
     let checksummed =
         TransferPipeline::artifact_integrity_arg(pipeline.resolved_rsync().flavor) == "--checksum";
     let result = pipeline
-        .retrieval_retry_config_inner(|| command(&pipeline, &worker, &root), checksummed)
+        .retrieval_plan(|| command(&pipeline, &worker, &root), checksummed)
         .await;
     assert!(result.is_err());
     assert!(!root.join("stage/build/new.o").exists());

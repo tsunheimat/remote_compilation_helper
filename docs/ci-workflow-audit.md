@@ -15,8 +15,10 @@ Workflow files: **20 → 12**. Eight workflow files and the validator that exist
 only to inspect the deleted Dependabot automerge workflow are removed. No product
 Rust/Python/shell tests or application code are deleted or weakened.
 
-- Main CI performs formatting and compiler-backed Clippy together, on the full
-  workspace/all-target/all-feature graph, with `--locked` and `-D warnings`.
+- Main CI performs formatting and compiler-backed Clippy together on the full
+  workspace/all-target graph, with both default and all-feature selections,
+  `--locked`, `--keep-going` and `-D warnings`. These two compiler checks cover
+  the distinct conditional branches and own their equivalent type checks.
 - The four native test rows are unchanged: Linux x64/ARM64 and macOS Intel/ARM64.
   Existing macOS daemon exclusions are not expanded. Workspace tests still
   include fallback, rsync, source selection, installer and live-protocol tests.
@@ -29,8 +31,11 @@ Rust/Python/shell tests or application code are deleted or weakened.
   Intel/ARM64 and Windows retain real shipping profiles, version smoke tests,
   archive creation and aggregate checksum/package verification.
 - RABS keeps native installer tests and its distinct release-only size, overhead,
-  handoff and live-Cargo gates. Only its duplicate debug wrapper job is removed.
+  handoff and live-Cargo gates. Wrapper debug tests and workspace compiler checks
+  use the main CI owners.
   Relevant source, manifests, lockfile and toolchain changes trigger this lane.
+  Native `rabs-cli` installer/operator tests run with the `installer` feature on
+  Linux x64 and ARM64. Workspace formatting and Clippy run through main CI.
 - The `ci-success` aggregate includes bundle/workflow integrity and rejects any
   failure, cancellation, skipped required job or missing required result.
 

@@ -30,15 +30,12 @@ pub struct DaemonConfig {
 
     /// Health check interval in seconds.
     ///
-    /// Not read: health probing runs on `HealthConfig`'s own schedule, so
-    /// setting this in daemon.toml changes nothing.
+    /// Normal cadence. Offline workers use `[circuit].recovery_probe_interval_secs`.
     #[serde(default = "default_health_interval")]
     pub health_check_interval_secs: u64,
 
-    /// Worker timeout before marking as unreachable.
-    ///
-    /// Not read: reachability comes from the circuit breaker and SSH
-    /// timeouts in config.toml, so setting this changes nothing.
+    /// Total wall-clock budget for one worker health/recovery probe, including
+    /// SSH setup and its command. Consecutive failures govern down-marking.
     #[serde(default = "default_worker_timeout")]
     pub worker_timeout_secs: u64,
 
@@ -71,14 +68,21 @@ pub struct DaemonConfig {
     /// Build queue settings.
     #[serde(default)]
     pub queue: QueueConfig,
+
+    /// Builds of one project a worker may run at once, each in its own mirror
+    /// (`<root>.rch-lane-<k>`), keyed by worker id (bd-sgvod). Unlisted
+    /// workers keep one lane. Each lane costs a full extra mirror on disk.
+    #[serde(default)]
+    pub project_lanes: std::collections::HashMap<String, u32>,
 }
 
 /// Configuration for build queueing when all workers are busy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
-    /// Queue builds when all workers are busy instead of failing open to local.
-    /// When false (default), builds fall back to local execution immediately.
-    /// When true, builds wait in queue for an available worker.
+    /// Parsed for compatibility but not read: rchd always queues a build when
+    /// every worker is busy, up to `max_depth` builds for `timeout_secs` each,
+    /// and only then falls back to local (or refuses where remote is required).
+    /// Setting it to false does not turn queueing off.
     #[serde(default)]
     pub enabled: bool,
 
@@ -125,6 +129,7 @@ impl Default for DaemonConfig {
             cache_cleanup: CacheCleanupConfig::default(),
             stale_target_reap: StaleTargetReapConfig::default(),
             queue: QueueConfig::default(),
+            project_lanes: std::collections::HashMap::new(),
         }
     }
 }
@@ -189,9 +194,14 @@ pub struct StaleTargetReapConfig {
     /// Where pooled target stores are PLACED on the worker (issue #64). When
     /// set, the sweep walks this root in addition to [`Self::remote_base`],
     /// since warm pools then live off the repo mirror tree. Unset keeps
-    /// today's single-root sweep.
+    /// the mirror root as the only configured root unless extra roots are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_base: Option<String>,
+
+    /// Additional operator-configured roots to scan for the same stale target
+    /// classes. Shared with `rch gc`; no extra roots are added by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gc_extra_roots: Vec<String>,
 }
 
 fn default_worker_reap_pooled_idle_hours() -> u32 {
@@ -239,6 +249,7 @@ impl Default for StaleTargetReapConfig {
             pooled_idle_hours: default_worker_reap_pooled_idle_hours(),
             max_cache_gb: default_worker_reap_max_cache_gb(),
             store_base: None,
+            gc_extra_roots: Vec::new(),
         }
     }
 }
@@ -294,6 +305,7 @@ impl StaleTargetReapConfig {
             pooled_idle_hours: rem.pooled_target.reaper_pooled_idle_hours,
             max_cache_gb: rem.pooled_target.reaper_max_cache_gb,
             store_base: rem.pooled_target.store_base.clone(),
+            gc_extra_roots: rem.pooled_target.gc_extra_roots.clone(),
         }
     }
 }
@@ -305,7 +317,9 @@ pub struct CacheCleanupConfig {
     #[serde(default = "default_cleanup_enabled")]
     pub enabled: bool,
 
-    /// Cleanup check interval in seconds.
+    /// Scheduled cleanup interval in seconds. Earlier age-only sweeps check
+    /// fresh build-disk pressure at most once per minute, with a five-minute
+    /// per-worker retry delay, while retaining the normal idle requirement.
     #[serde(default = "default_cleanup_interval")]
     pub interval_secs: u64,
 
@@ -314,7 +328,9 @@ pub struct CacheCleanupConfig {
     pub max_cache_age_hours: u64,
 
     /// Minimum free disk space in GB to maintain.
-    /// Cleanup is triggered more aggressively when below this threshold.
+    /// Scheduled cleanup is more aggressive below this threshold. Early
+    /// age-only cleanup starts at the larger of this value and the live
+    /// scheduler warning floor; it never widens young-cache eviction.
     #[serde(default = "default_min_free_gb")]
     pub min_free_gb: u64,
 
@@ -323,7 +339,8 @@ pub struct CacheCleanupConfig {
     #[serde(default = "default_idle_threshold")]
     pub idle_threshold_secs: u64,
 
-    /// Remote base directory for cache (must match transfer.remote_base).
+    /// Fallback staging root (must match transfer.remote_base).
+    /// A worker's remote_base override takes precedence for that worker.
     #[serde(default = "default_remote_base")]
     pub remote_base: String,
 }
@@ -423,6 +440,14 @@ pub struct WorkerEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
 
+    /// Worker-local staging base for isolated/off-root source namespaces.
+    #[serde(
+        default,
+        deserialize_with = "rch_common::types::deserialize_worker_remote_base",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remote_base: Option<String>,
+
     /// Whether this worker is enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -454,6 +479,7 @@ impl From<WorkerEntry> for WorkerConfig {
             priority: entry.priority,
             tags,
             tools: entry.tools,
+            remote_base: entry.remote_base,
         }
     }
 }
@@ -615,6 +641,18 @@ pub fn load_workers_config(path: Option<&Path>) -> Result<WorkersConfig> {
     let config: WorkersConfig = toml::from_str(&contents)
         .with_context(|| format!("Failed to parse workers config from {:?}", config_path))?;
 
+    validate_worker_tool_probes(&config, &config_path)?;
+    validate_worker_remote_bases(&config, &config_path)?;
+
+    info!("Loaded {} worker definitions", config.workers.len());
+    Ok(config)
+}
+
+/// Startup and hot reload must accept the same named-tool declarations.
+pub(crate) fn validate_worker_tool_probes(
+    config: &WorkersConfig,
+    config_path: &Path,
+) -> Result<()> {
     // Tool probe declarations are validated HERE, at load, not at probe time: a
     // name that cannot survive the `RCH_FACT tool=<name>` wire format would come
     // back parsed as a different name, so the worker would advertise a
@@ -631,8 +669,34 @@ pub fn load_workers_config(path: Option<&Path>) -> Result<WorkersConfig> {
         }
     }
 
-    info!("Loaded {} worker definitions", config.workers.len());
-    Ok(config)
+    Ok(())
+}
+
+/// Startup and hot reload must validate the same worker storage contract.
+pub(crate) fn validate_worker_remote_bases(config: &WorkersConfig, path: &Path) -> Result<()> {
+    for worker in &config.workers {
+        if let Some(base) = &worker.remote_base {
+            let tagged_os = rch_common::declared_os(&worker.tags);
+            rch_common::types::validate_worker_remote_base(
+                base,
+                tagged_os.as_deref().or_else(|| {
+                    worker
+                        .os
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|os| !os.is_empty())
+                }),
+            )
+            .map_err(anyhow::Error::msg)
+            .with_context(|| {
+                format!(
+                    "worker {:?} in {path:?} declares an unusable remote_base",
+                    worker.id
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Load enabled workers as WorkerConfig instances.
@@ -656,20 +720,52 @@ pub fn load_self_test_config() -> Result<SelfTestConfig> {
     Ok(config.self_test)
 }
 
-/// Load full RCH configuration from config.toml.
+/// Load full RCH configuration and install its validated control timing policy.
 pub fn load_rch_config() -> Result<RchConfig> {
-    let Some(dir) = config_dir() else {
-        return Ok(RchConfig::default());
-    };
-    let path = dir.join("config.toml");
-    if !path.exists() {
-        return Ok(RchConfig::default());
-    }
+    load_rch_config_with_source().map(|(config, _)| config)
+}
 
-    let contents = std::fs::read_to_string(&path)
-        .with_context(|| format!("Failed to read config {:?}", path))?;
-    let config: RchConfig =
-        toml::from_str(&contents).with_context(|| format!("Failed to parse {:?}", path))?;
+/// Return the exact launch-time path with the config so later reloads cannot
+/// switch to another platform config directory or resolve a relative path anew.
+pub fn load_rch_config_with_source() -> Result<(RchConfig, Option<PathBuf>)> {
+    let path = config_dir()
+        .map(|dir| {
+            let path = dir.join("config.toml");
+            if path.is_absolute() {
+                Ok(path)
+            } else {
+                std::env::current_dir().map(|cwd| cwd.join(path))
+            }
+        })
+        .transpose()
+        .context("Could not resolve RCH configuration path")?;
+    let timing_override = match std::env::var(rch_common::timing::TIMING_SCALE_ENV) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(rch_common::timing::TimingScaleError.into());
+        }
+    };
+    let config = load_rch_config_from_path(path.as_deref(), timing_override.as_deref())?;
+    rch_common::timing::install(config.timeouts.scale);
+    Ok((config, path))
+}
+
+fn load_rch_config_from_path(
+    path: Option<&Path>,
+    timing_override: Option<&str>,
+) -> Result<RchConfig> {
+    let mut config = if let Some(path) = path.filter(|path| path.exists()) {
+        let contents = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config {:?}", path))?;
+        toml::from_str::<RchConfig>(&contents)
+            .with_context(|| format!("Failed to parse {:?}", path))?
+    } else {
+        RchConfig::default()
+    };
+    // Environment-only daemon starts must honor the policy too. Apply it even
+    // when config.toml or the platform's config directory does not exist.
+    config.timeouts = config.timeouts.with_override(timing_override)?;
     Ok(config)
 }
 
@@ -747,6 +843,56 @@ mod tests {
     use rch_common::test_guard;
     use tempfile::TempDir;
 
+    #[test]
+    fn daemon_timing_policy_resolves_file_and_environment_without_installing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let defaults = load_rch_config_from_path(None, None).unwrap();
+        assert_eq!(defaults.timeouts.scale.env_value(), "1");
+        let env_only = load_rch_config_from_path(None, Some("2.5")).unwrap();
+        assert_eq!(env_only.timeouts.scale.env_value(), "2.5");
+        let missing_file = load_rch_config_from_path(Some(&path), Some("3")).unwrap();
+        assert_eq!(missing_file.timeouts.scale.env_value(), "3");
+
+        std::fs::write(&path, "[timeouts]\nscale = 4\n").unwrap();
+        let file = load_rch_config_from_path(Some(&path), None).unwrap();
+        assert_eq!(file.timeouts.scale.env_value(), "4");
+        let reset = load_rch_config_from_path(Some(&path), Some("1")).unwrap();
+        assert_eq!(reset.timeouts.scale.env_value(), "1");
+        assert_eq!(
+            reset.compilation.build_timeout_sec,
+            file.compilation.build_timeout_sec
+        );
+    }
+
+    #[test]
+    fn daemon_timing_policy_rejects_invalid_values_before_startup() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        for value in ["nan", "inf", "-inf", "0", "-1", "0.5", "11"] {
+            assert!(
+                load_rch_config_from_path(None, Some(value)).is_err(),
+                "accepted environment scale {value}"
+            );
+            std::fs::write(&path, format!("[timeouts]\nscale = {value}\n")).unwrap();
+            assert!(
+                load_rch_config_from_path(Some(&path), None).is_err(),
+                "accepted file scale {value}"
+            );
+        }
+        assert!(load_rch_config_from_path(None, Some("")).is_err());
+    }
+
+    #[test]
+    fn daemon_config_reads_per_worker_project_lanes() {
+        // bd-sgvod
+        let config: DaemonConfig = toml::from_str("[project_lanes]\nhz3 = 3\nhz4 = 2\n").unwrap();
+        assert_eq!(config.project_lanes.get("hz3"), Some(&3));
+        assert_eq!(config.project_lanes.get("hz4"), Some(&2));
+        let defaults: DaemonConfig = toml::from_str("").unwrap();
+        assert!(defaults.project_lanes.is_empty());
+    }
+
     fn init_test_logging() {
         let _ = tracing_subscriber::fmt()
             .with_test_writer()
@@ -780,6 +926,7 @@ mod tests {
         assert_eq!(from_cfg.idle_hours, runtime.idle_hours);
         assert_eq!(from_cfg.remote_base, runtime.remote_base);
         assert_eq!(from_cfg.store_base, runtime.store_base);
+        assert_eq!(from_cfg.gc_extra_roots, runtime.gc_extra_roots);
     }
 
     #[test]
@@ -831,6 +978,7 @@ enabled = true
             tags: vec!["rust".to_string()],
             tools: Vec::new(),
             os: None,
+            remote_base: None,
             enabled: true,
         };
 
@@ -838,6 +986,74 @@ enabled = true
         assert_eq!(config.id.as_str(), "worker1");
         assert_eq!(config.host, "192.168.1.100");
         assert_eq!(config.total_slots, 8);
+    }
+
+    #[test]
+    fn worker_remote_base_loads_as_a_literal_host_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workers.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[workers]]
+id = "mac-builder"
+host = "mac.example"
+os = "darwin"
+remote_base = "/Volumes/Build Disk/rch///"
+[[workers]]
+id = "ordinary"
+host = "linux.example"
+"#,
+        )
+        .unwrap();
+        let loaded = load_workers(Some(&path)).unwrap();
+        assert_eq!(
+            loaded[0].remote_base.as_deref(),
+            Some("/Volumes/Build Disk/rch")
+        );
+        assert_eq!(
+            rch_common::declared_os(&loaded[0].tags).as_deref(),
+            Some("darwin")
+        );
+        assert!(loaded[1].remote_base.is_none());
+        let config = load_workers_config(Some(&path)).unwrap();
+        // Hot reload consumes the same validation on its immutable snapshot.
+        validate_worker_remote_bases(&config, &path).unwrap();
+        let rewritten = toml::to_string_pretty(&config).unwrap();
+        let restored: WorkersConfig = toml::from_str(&rewritten).unwrap();
+        assert_eq!(restored.workers[0].remote_base, loaded[0].remote_base);
+    }
+
+    #[test]
+    fn worker_remote_base_invalid_paths_and_windows_never_enter_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workers.toml");
+        for declaration in [
+            "remote_base = '~/rch'",
+            "remote_base = '/tmp'",
+            "remote_base = '/data/../rch'",
+            "remote_base = '/data//rch'",
+            "remote_base = 9",
+            "os = 'windows'\nremote_base = '/data/rch'",
+            "tags = ['os:windows']\nremote_base = '/data/rch'",
+            "os = ''\ntags = ['os:', 'os:WINDOWS']\nremote_base = '/data/rch'",
+            "os = 'darwin'\ntags = ['os:windows']\nremote_base = '/data/rch'",
+        ] {
+            std::fs::write(
+                &path,
+                format!("[[workers]]\nid='worker'\nhost='worker.example'\n{declaration}\n"),
+            )
+            .unwrap();
+            assert!(load_workers(Some(&path)).is_err(), "{declaration}");
+            if let Ok(config) =
+                toml::from_str::<WorkersConfig>(&std::fs::read_to_string(&path).unwrap())
+            {
+                assert!(
+                    validate_worker_remote_bases(&config, &path).is_err(),
+                    "{declaration}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1310,6 +1526,7 @@ tags = ["rust"]
             tags: vec!["tag1".to_string(), "tag2".to_string()],
             tools: Vec::new(),
             os: None,
+            remote_base: Some("/srv/worker-staging".into()),
             enabled: true,
         };
 
@@ -1324,6 +1541,7 @@ tags = ["rust"]
         assert_eq!(config.tags.len(), 2);
         assert_eq!(config.tags[0], "tag1");
         assert_eq!(config.tags[1], "tag2");
+        assert_eq!(config.remote_base.as_deref(), Some("/srv/worker-staging"));
     }
 
     #[test]

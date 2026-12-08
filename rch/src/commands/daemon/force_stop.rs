@@ -1,179 +1,215 @@
-//! Native Rust Linux force-stop protocol.
+//! Linux force-stop binds the configured peer to a stable kernel PID handle.
 //!
-//! Binds a kernel `pidfd` BEFORE re-consulting the configured Unix domain socket,
-//! validates `SO_PEERCRED` + socket `(dev, ino, uid)` + duplicate-free `/status`
-//! JSON, sends `SIGTERM` exclusively through `pidfd_send_signal` (so PID reuse can
-//! never redirect the signal), and confirms both process exit and socket unlink.
-//! Never removes sockets, signals raw numeric PIDs, or escalates to `SIGKILL`.
+//! A successful return requires the bound process to exit and its original
+//! socket name to disappear. No numeric PID signal, KILL escalation or socket
+//! removal is permitted, including after a deadline or task cancellation.
 
-use anyhow::{Context, Result, bail, ensure};
-use rch_common::process_identity::{ProcessObservation, observe_process};
-use rustix::process::{Pid, PidfdFlags, Signal, geteuid, getppid, pidfd_open, pidfd_send_signal};
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
-use std::collections::BTreeMap;
-use std::fmt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use anyhow::{Context, Result, ensure};
+use rch_common::process_identity::{OwnerPresence, ProcessIdentity, ProcessStart, owner_presence};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fd::OwnedFd;
+use rustix::process::{Pid, PidfdFlags, Signal};
+use serde::Deserialize;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::Path;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, unix::AsyncFd};
-use tokio::net::UnixStream;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::time::Instant;
 
 const MAX_REPLY: usize = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-type EndpointIdentity = (u64, u64, u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Endpoint {
+    device: u64,
+    inode: u64,
+    uid: u32,
+}
 
-fn endpoint(path: &Path) -> Result<Option<EndpointIdentity>> {
-    let info = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).context("inspect daemon socket metadata"),
+async fn endpoint(path: &Path) -> Result<Option<Endpoint>> {
+    let metadata = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("cannot observe daemon endpoint"),
     };
-    let euid = geteuid().as_raw();
     ensure!(
-        info.file_type().is_socket() && info.uid() == euid,
+        metadata.file_type().is_socket() && metadata.uid() == rustix::process::geteuid().as_raw(),
         "endpoint is not a socket owned by this user"
     );
-    Ok(Some((info.dev(), info.ino(), info.uid())))
+    Ok(Some(Endpoint {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        uid: metadata.uid(),
+    }))
 }
 
-/// Strict JSON value parser that rejects duplicate object keys at any nesting depth.
-#[derive(Debug)]
-enum StrictJson {
-    Null,
-    Bool,
-    UInt(u64),
-    Int,
-    Float,
-    Str(String),
-    Array,
-    Object(BTreeMap<String, StrictJson>),
-}
-
-impl<'de> Deserialize<'de> for StrictJson {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct StrictVisitor;
-
-        impl<'de> Visitor<'de> for StrictVisitor {
-            type Value = StrictJson;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("valid JSON without duplicate object keys")
-            }
-
-            fn visit_bool<E: de::Error>(self, _v: bool) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJson::Bool)
-            }
-
-            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                if let Ok(u) = u64::try_from(v) {
-                    Ok(StrictJson::UInt(u))
-                } else {
-                    Ok(StrictJson::Int)
-                }
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJson::UInt(v))
-            }
-
-            fn visit_f64<E: de::Error>(self, _v: f64) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJson::Float)
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJson::Str(v.to_owned()))
-            }
-
-            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJson::Str(v))
-            }
-
-            fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJson::Null)
-            }
-
-            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJson::Null)
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                while seq.next_element::<StrictJson>()?.is_some() {}
-                Ok(StrictJson::Array)
-            }
-
-            fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut entries = BTreeMap::new();
-                while let Some((key, value)) = map.next_entry::<String, StrictJson>()? {
-                    if entries.insert(key, value).is_some() {
-                        return Err(de::Error::custom("duplicate daemon response field"));
-                    }
-                }
-                Ok(StrictJson::Object(entries))
+fn exited(handle: &OwnedFd, deadline: Instant) -> Result<bool> {
+    let mut descriptors = [PollFd::new(handle, PollFlags::IN)];
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "bound daemon observation deadline expired"
+        );
+        match poll(&mut descriptors, Some(&Timespec::default())) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error).context("cannot observe bound daemon process"),
+            Ok(0) => return Ok(false),
+            Ok(_) => {
+                let flags = descriptors[0].revents();
+                ensure!(
+                    !flags.intersects(PollFlags::ERR | PollFlags::NVAL)
+                        && flags.intersects(PollFlags::IN | PollFlags::HUP),
+                    "invalid bound daemon process readiness"
+                );
+                return Ok(true);
             }
         }
-
-        deserializer.deserialize_any(StrictVisitor)
     }
 }
 
-fn decode_status(payload: &[u8], expected_path: &str, expected_pid: u32) -> Result<()> {
-    let text = std::str::from_utf8(payload).context("daemon status response is not UTF-8")?;
-    let (header, body) = if let Some(parts) = text.split_once("\r\n\r\n") {
-        parts
-    } else if let Some(parts) = text.split_once("\n\n") {
-        parts
-    } else {
-        bail!("daemon status response missing header separator");
-    };
-    let first_line = header.lines().next().unwrap_or_default();
-    let mut status_tokens = first_line.split_whitespace();
+/// Reject duplicate fields even in status sections we do not use for signal
+/// authority. Serde's typed structures already reject duplicated known fields;
+/// this bounded recursive walk also covers ignored nested objects.
+struct UniqueJson;
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = UniqueJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("JSON without duplicate object fields")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                while sequence.next_element::<UniqueJson>()?.is_some() {}
+                Ok(UniqueJson)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut object: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error as _;
+                let mut fields = std::collections::HashSet::new();
+                while let Some(field) = object.next_key::<String>()? {
+                    if !fields.insert(field) {
+                        return Err(A::Error::custom("duplicate daemon response field"));
+                    }
+                    object.next_value::<UniqueJson>()?;
+                }
+                Ok(UniqueJson)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct Status {
+    daemon: DaemonStatus,
+    admission: AdmissionStatus,
+}
+
+#[derive(Deserialize)]
+struct DaemonStatus {
+    pid: u32,
+    socket_path: String,
+}
+
+#[derive(Deserialize)]
+struct AdmissionStatus {
+    daemon_incarnation: String,
+    success: bool,
+    admission_closed: bool,
+    shutdown_committed: bool,
+}
+
+fn verify_status(payload: &[u8], path: &str, pid: u32, incarnation: &str) -> Result<()> {
+    let text = std::str::from_utf8(payload).context("daemon status is not UTF-8")?;
+    let (header, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .context("daemon status is incomplete")?;
+    let mut status_line = header.lines().next().unwrap_or_default().split_whitespace();
     ensure!(
-        matches!(status_tokens.next(), Some("HTTP/1.1" | "HTTP/1.0"))
-            && status_tokens.next() == Some("200"),
+        matches!(status_line.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+            && status_line.next() == Some("200"),
         "daemon status was not acknowledged"
     );
-    let root: StrictJson =
-        serde_json::from_str(body).context("invalid daemon status JSON payload")?;
-    let StrictJson::Object(top) = root else {
-        bail!("daemon status payload is not a JSON object");
-    };
-    let Some(StrictJson::Object(daemon)) = top.get("daemon") else {
-        bail!("daemon status missing daemon object");
-    };
-    let expected = u64::from(expected_pid);
-    let pid_matches = match daemon.get("pid") {
-        Some(StrictJson::UInt(p)) => *p == expected,
-        _ => false,
-    };
-    let path_matches = match daemon.get("socket_path") {
-        Some(StrictJson::Str(s)) => s == expected_path,
-        _ => false,
-    };
+    // Deserializer errors can contain an entire wrong-typed status string.
+    // Status bytes are untrusted; never attach them to CLI/log diagnostics.
+    serde_json::from_str::<UniqueJson>(body)
+        .map_err(|_| anyhow::anyhow!("daemon status is malformed or ambiguous"))?;
+    let status: Status =
+        serde_json::from_str(body).map_err(|_| anyhow::anyhow!("daemon status is malformed"))?;
     ensure!(
-        pid_matches && path_matches,
+        status.daemon.pid == pid && status.daemon.socket_path == path,
         "daemon status does not match the bound peer and socket"
+    );
+    ensure!(
+        status.admission.daemon_incarnation == incarnation
+            && status.admission.success
+            && status.admission.admission_closed
+            && status.admission.shutdown_committed,
+        "original daemon's terminal shutdown fence is unconfirmed"
     );
     Ok(())
 }
 
-pub(super) async fn stop(socket_path: &Path, pid: u32) -> Result<()> {
-    stop_with_timeouts(socket_path, pid, REQUEST_TIMEOUT, EXIT_TIMEOUT).await
-}
-
-async fn stop_with_timeouts(
+pub(super) async fn stop(
     socket_path: &Path,
     pid: u32,
+    identity: &ProcessIdentity,
+    incarnation: &str,
+) -> Result<()> {
+    stop_with_timing(
+        socket_path,
+        pid,
+        identity,
+        incarnation,
+        REQUEST_TIMEOUT,
+        EXIT_TIMEOUT,
+    )
+    .await
+}
+
+pub(super) async fn stop_with_timing(
+    socket_path: &Path,
+    pid: u32,
+    identity: &ProcessIdentity,
+    incarnation: &str,
     request_timeout: Duration,
     exit_timeout: Duration,
 ) -> Result<()> {
@@ -181,193 +217,240 @@ async fn stop_with_timeouts(
         pid > 1 && pid != std::process::id(),
         "refusing an unsafe daemon PID"
     );
-    let raw_pid = i32::try_from(pid).context("refusing an unsafe daemon PID")?;
-    if let Some(ppid) = getppid() {
-        ensure!(
-            ppid.as_raw_nonzero().get() != raw_pid,
-            "refusing an unsafe daemon PID"
-        );
-    }
-    let path_str = socket_path
+    let kernel_pid = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .context("invalid daemon PID")?;
+    ensure!(
+        rustix::process::getppid() != Some(kernel_pid),
+        "refusing an unsafe daemon PID"
+    );
+    let path = socket_path
         .to_str()
-        .context("invalid force-stop socket path encoding")?;
-    let has_ctrl = path_str.bytes().any(|b| b < 32 || b == 127);
+        .context("daemon socket path is not UTF-8")?;
     ensure!(
-        socket_path.is_absolute() && !has_ctrl,
-        "invalid force-stop path with control characters or relative form"
+        socket_path.is_absolute()
+            && !path.bytes().any(|byte| byte < 32 || byte == 127)
+            && !request_timeout.is_zero()
+            && request_timeout <= REQUEST_TIMEOUT
+            && !exit_timeout.is_zero()
+            && exit_timeout <= EXIT_TIMEOUT,
+        "invalid force-stop path or time budget"
     );
     ensure!(
-        !request_timeout.is_zero() && !exit_timeout.is_zero(),
-        "invalid force-stop request or process retirement timeout"
+        identity.is_valid()
+            && matches!(identity.start, ProcessStart::Linux { .. })
+            && uuid::Uuid::parse_str(incarnation).is_ok_and(|uuid| uuid.to_string() == incarnation),
+        "invalid original daemon identity or incarnation"
     );
-
-    let identity =
-        endpoint(socket_path)?.context("daemon endpoint disappeared before force-stop binding")?;
-    let target_pid = Pid::from_raw(raw_pid).context("refusing an unsafe daemon PID")?;
-
-    // Bind the kernel pidfd BEFORE opening a new status exchange. Any subsequent
-    // exit or PID reuse cannot redirect pidfd_send_signal to another process.
-    let handle = pidfd_open(target_pid, PidfdFlags::empty())
-        .context("cannot open Linux pidfd for daemon force-stop; use --drain")?;
-    let initial_proc = observe_process(pid);
-    ensure!(
-        matches!(initial_proc, ProcessObservation::Present(_)),
-        "bound daemon already exited; no signal sent"
-    );
-    #[allow(deprecated)]
-    let async_fd = AsyncFd::with_interest(handle, Interest::READABLE)
-        .context("register daemon pidfd readiness monitor")?;
-    if tokio::time::timeout(Duration::from_millis(1), async_fd.readable())
-        .await
-        .is_ok()
-    {
-        bail!("bound daemon already exited; no signal sent");
-    }
-
-    let request_deadline = tokio::time::Instant::now() + request_timeout;
-    {
-        let connect_fut = UnixStream::connect(socket_path);
-        let mut peer = tokio::time::timeout_at(request_deadline, connect_fut)
-            .await
-            .context("daemon status connect deadline expired; no signal sent")?
-            .context("connect daemon socket for force-stop verification")?;
-
-        let cred = peer
-            .peer_cred()
-            .context("inspect daemon socket peer credentials")?;
-        let euid = geteuid().as_raw();
+    let require_live = || {
         ensure!(
-            cred.pid() == Some(raw_pid) && cred.uid() == euid,
+            owner_presence(pid, Some(identity)) == OwnerPresence::Live,
+            "daemon birth identity changed or could not be confirmed; no signal sent"
+        );
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let request_deadline = Instant::now() + request_timeout;
+    let (handle, original_endpoint) = tokio::time::timeout_at(request_deadline, async {
+        let original_endpoint = endpoint(socket_path)
+            .await?
+            .context("daemon endpoint disappeared before force-stop binding")?;
+        // Bind before reconnecting. Recycled numeric PIDs cannot redirect TERM.
+        let handle = rustix::process::pidfd_open(kernel_pid, PidfdFlags::empty())
+            .context("Linux pidfd support is required for force-stop; use --drain")?;
+        ensure!(
+            !exited(&handle, request_deadline)?,
+            "bound daemon already exited; no signal sent"
+        );
+        require_live()?;
+        let mut peer = tokio::net::UnixStream::connect(socket_path)
+            .await
+            .context("cannot reconnect to configured daemon endpoint")?;
+        let credentials = peer
+            .peer_cred()
+            .context("cannot inspect daemon socket peer")?;
+        ensure!(
+            credentials.pid() == Some(kernel_pid.as_raw_nonzero().get())
+                && credentials.uid() == rustix::process::geteuid().as_raw(),
             "configured endpoint belongs to another process or user"
         );
         ensure!(
-            endpoint(socket_path)? == Some(identity),
-            "endpoint changed during force-stop verification binding"
+            endpoint(socket_path).await? == Some(original_endpoint),
+            "endpoint changed during force-stop binding"
         );
-
-        tokio::time::timeout_at(request_deadline, async {
-            peer.write_all(b"GET /status\n").await?;
-            peer.shutdown().await?;
-            Ok::<_, std::io::Error>(())
-        })
-        .await
-        .context("daemon status write deadline expired; no signal sent")?
-        .context("send daemon status request")?;
-
+        peer.write_all(b"GET /status\n").await?;
+        peer.shutdown().await?;
         let mut payload = Vec::new();
-        tokio::time::timeout_at(request_deadline, async {
-            (&mut peer)
-                .take((MAX_REPLY + 1) as u64)
-                .read_to_end(&mut payload)
-                .await
-        })
-        .await
-        .context("daemon status deadline expired; no signal sent")?
-        .context("read daemon status response")?;
+        (&mut peer)
+            .take(MAX_REPLY as u64 + 1)
+            .read_to_end(&mut payload)
+            .await?;
         ensure!(
             payload.len() <= MAX_REPLY,
-            "oversized daemon status response; no signal sent"
+            "oversized daemon status; no signal sent"
         );
-
-        decode_status(&payload, path_str, pid)?;
-
-        let already_exited = observe_process(pid) != initial_proc
-            || tokio::time::timeout(Duration::from_millis(1), async_fd.readable())
-                .await
-                .is_ok();
+        verify_status(&payload, path, pid, incarnation)?;
         ensure!(
-            endpoint(socket_path)? == Some(identity) && !already_exited,
+            endpoint(socket_path).await? == Some(original_endpoint)
+                && !exited(&handle, request_deadline)?,
             "daemon identity changed before TERM; no signal sent"
         );
-
-        pidfd_send_signal(async_fd.get_ref(), Signal::TERM)
-            .context("send SIGTERM to bound daemon pidfd")?;
-    }
+        require_live()?;
+        ensure!(
+            Instant::now() < request_deadline,
+            "daemon status deadline expired; no signal sent"
+        );
+        rustix::process::pidfd_send_signal(&handle, Signal::TERM)
+            .context("cannot signal the bound daemon process")?;
+        Ok::<_, anyhow::Error>((handle, original_endpoint))
+    })
+    .await
+    .context("daemon status deadline expired; no signal sent")??;
 
     let exit_deadline = Instant::now() + exit_timeout;
-    loop {
-        let current = endpoint(socket_path)?;
-        if current.is_some() && current != Some(identity) {
-            bail!("replacement endpoint appeared; retained without modification");
+    tokio::time::timeout_at(exit_deadline, async {
+        loop {
+            let current = endpoint(socket_path).await?;
+            ensure!(
+                current.is_none() || current == Some(original_endpoint),
+                "replacement endpoint appeared; retained without modification"
+            );
+            if exited(&handle, exit_deadline)? && current.is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep_until(
+                (Instant::now() + Duration::from_millis(50)).min(exit_deadline),
+            )
+            .await;
         }
-        let exited = observe_process(pid) != initial_proc
-            || tokio::time::timeout(Duration::from_millis(25), async_fd.readable())
-                .await
-                .is_ok();
-        let current = endpoint(socket_path)?;
-        if current.is_some() && current != Some(identity) {
-            bail!("replacement endpoint appeared; retained without modification");
-        }
-        if exited && current.is_none() {
-            return Ok(());
-        }
-        if Instant::now() >= exit_deadline {
-            bail!("TERM sent but process exit and socket retirement unconfirmed; retained");
-        }
-        let remaining = exit_deadline.saturating_duration_since(Instant::now());
-        let pause = remaining.min(Duration::from_millis(25));
-        tokio::time::sleep(pause).await;
-    }
+    })
+    .await
+    .context("TERM sent but process exit and socket retirement unconfirmed; retained")?
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MAX_REPLY, verify_status};
+    use serde_json::{Value, json};
 
-    const TEST_SOCK: &str = "/tmp/rch.sock";
+    const PID: u32 = 42;
+    const PATH: &str = "/tmp/rch-force-stop.sock";
+    const INCARNATION: &str = "eac96767-51d6-41ee-9647-7d576d4d18de";
 
-    fn status_reply(code: &str, body: &str) -> Vec<u8> {
-        let text = format!("HTTP/1.1 {code}\r\n\r\n{body}");
-        text.into_bytes()
+    fn committed_status() -> Value {
+        json!({
+            "daemon": {"pid": PID, "socket_path": PATH},
+            "admission": {
+                "daemon_incarnation": INCARNATION,
+                "success": true,
+                "admission_closed": true,
+                "shutdown_committed": true
+            }
+        })
+    }
+
+    fn response(body: &str) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\n\r\n{body}").into_bytes()
     }
 
     #[test]
-    fn decode_status_validates_http_duplicates_and_identity() {
-        let ok = status_reply(
-            "200 OK",
-            r#"{"daemon":{"pid":4242,"socket_path":"/tmp/rch.sock"}}"#,
-        );
-        assert!(decode_status(&ok, TEST_SOCK, 4242).is_ok());
+    fn status_decoder_requires_exact_committed_authority_and_unique_fields() {
+        let status = committed_status();
+        verify_status(&response(&status.to_string()), PATH, PID, INCARNATION).unwrap();
 
-        let dup = status_reply(
-            "200 OK",
-            r#"{"daemon":{"pid":4242,"pid":4242,"socket_path":"/tmp/rch.sock"}}"#,
-        );
-        assert!(decode_status(&dup, TEST_SOCK, 4242).is_err());
+        for (pointer, replacement, expected) in [
+            (
+                "/daemon/pid",
+                json!(PID + 1),
+                "daemon status does not match the bound peer and socket",
+            ),
+            (
+                "/daemon/socket_path",
+                json!("/tmp/another-daemon.sock"),
+                "daemon status does not match the bound peer and socket",
+            ),
+            (
+                "/admission/daemon_incarnation",
+                json!("a1970ed9-c44b-41d6-a8ae-8ed327c22812"),
+                "original daemon's terminal shutdown fence is unconfirmed",
+            ),
+        ] {
+            let mut invalid = status.clone();
+            *invalid.pointer_mut(pointer).unwrap() = replacement;
+            let error = verify_status(&response(&invalid.to_string()), PATH, PID, INCARNATION)
+                .expect_err(pointer);
+            assert_eq!(error.to_string(), expected, "{pointer}");
+        }
 
-        let bool_pid = status_reply(
-            "200 OK",
-            r#"{"daemon":{"pid":true,"socket_path":"/tmp/rch.sock"}}"#,
-        );
-        assert!(decode_status(&bool_pid, TEST_SOCK, 1).is_err());
+        for field in ["success", "admission_closed", "shutdown_committed"] {
+            for replacement in [json!(false), json!(1), json!("true"), Value::Null] {
+                let expected = if replacement == json!(false) {
+                    "original daemon's terminal shutdown fence is unconfirmed"
+                } else {
+                    "daemon status is malformed"
+                };
+                let mut invalid = status.clone();
+                invalid["admission"][field] = replacement;
+                let error = verify_status(&response(&invalid.to_string()), PATH, PID, INCARNATION)
+                    .expect_err(field);
+                assert_eq!(error.to_string(), expected, "{field}");
+            }
+            let mut missing = status.clone();
+            missing["admission"].as_object_mut().unwrap().remove(field);
+            let error = verify_status(&response(&missing.to_string()), PATH, PID, INCARNATION)
+                .expect_err(field);
+            assert_eq!(error.to_string(), "daemon status is malformed", "{field}");
+        }
 
-        let wrong_sock = status_reply(
-            "200 OK",
-            r#"{"daemon":{"pid":4242,"socket_path":"/tmp/other.sock"}}"#,
-        );
-        assert!(decode_status(&wrong_sock, TEST_SOCK, 4242).is_err());
+        let daemon = &status["daemon"];
+        let admission = &status["admission"];
+        for body in [
+            format!(r#"{{"daemon":{daemon},"daemon":{daemon},"admission":{admission}}}"#),
+            format!(
+                r#"{{"daemon":{{"pid":{PID},"pid":{PID},"socket_path":"{PATH}"}},"admission":{admission}}}"#
+            ),
+            format!(
+                r#"{{"daemon":{daemon},"admission":{admission},"ignored":{{"nested":[{{"x":1,"x":2}}]}}}}"#
+            ),
+        ] {
+            assert!(serde_json::from_str::<Value>(&body).is_ok());
+            let error = verify_status(&response(&body), PATH, PID, INCARNATION).unwrap_err();
+            assert_eq!(error.to_string(), "daemon status is malformed or ambiguous");
+        }
 
-        let bad_http = status_reply(
-            "503 Busy",
-            r#"{"daemon":{"pid":4242,"socket_path":"/tmp/rch.sock"}}"#,
+        let refused = format!("HTTP/1.1 503 Unavailable\r\n\r\n{status}");
+        assert_eq!(
+            verify_status(refused.as_bytes(), PATH, PID, INCARNATION)
+                .unwrap_err()
+                .to_string(),
+            "daemon status was not acknowledged"
         );
-        assert!(decode_status(&bad_http, TEST_SOCK, 4242).is_err());
     }
 
-    #[tokio::test]
-    async fn unsafe_pids_and_invalid_paths_fail_before_socket_contact() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("daemon.sock");
-        let fast = Duration::from_millis(100);
-        for bad_pid in [0, 1, std::process::id()] {
-            let res = stop_with_timeouts(&sock, bad_pid, fast, fast).await;
-            assert!(res.is_err());
+    #[test]
+    fn status_decoder_redacts_large_wrong_type_values() {
+        const SENTINEL: &str = "private-status-sentinel-";
+        let private_value = SENTINEL.repeat(32 * 1024);
+        for pointer in [
+            "/daemon/pid",
+            "/admission/success",
+            "/admission/admission_closed",
+            "/admission/shutdown_committed",
+        ] {
+            let mut status = committed_status();
+            *status.pointer_mut(pointer).unwrap() = json!(private_value);
+            let payload = response(&status.to_string());
+            assert!(payload.len() < MAX_REPLY);
+            let error = verify_status(&payload, PATH, PID, INCARNATION).expect_err(pointer);
+            let diagnostic = format!("{error:#}");
+            assert_eq!(error.to_string(), "daemon status is malformed");
+            assert!(
+                diagnostic.len() <= 1024,
+                "unbounded diagnostic for {pointer}"
+            );
+            assert!(!diagnostic.contains(SENTINEL));
+            assert_eq!(error.chain().count(), 1, "untrusted error source retained");
         }
-        let rel = Path::new("relative.sock");
-        let res = stop_with_timeouts(rel, 999_999, fast, fast).await;
-        assert!(res.is_err());
-        let newline = dir.path().join("bad\nsock");
-        let res = stop_with_timeouts(&newline, 999_999, fast, fast).await;
-        assert!(res.is_err());
     }
 }

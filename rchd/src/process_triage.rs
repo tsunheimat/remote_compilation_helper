@@ -834,7 +834,7 @@ fn is_process_alive(pid: u32) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        return std::path::Path::new(&format!("/proc/{pid}")).exists();
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
@@ -847,10 +847,10 @@ fn is_process_alive(pid: u32) -> bool {
         if raw_pid <= 0 {
             return false;
         }
-        return match kill(Pid::from_raw(raw_pid), None) {
+        match kill(Pid::from_raw(raw_pid), None) {
             Ok(()) | Err(Errno::EPERM) => true,
             Err(_) => false,
-        };
+        }
     }
     #[cfg(not(unix))]
     {

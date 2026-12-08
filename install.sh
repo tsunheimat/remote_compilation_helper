@@ -13,6 +13,7 @@
 #   bash install.sh --local              # Same as above (default mode)
 #   bash install.sh --worker             # Worker-only install (no daemon)
 #   bash install.sh --from-source        # Build from source
+#   bash install.sh --with-rabs          # Also install the complete opt-in RABS toolset (Linux GNU)
 #   bash install.sh --easy-mode          # Configure PATH + detect agents + run doctor
 #   bash install.sh --no-service         # Install without system service
 #   bash install.sh --offline <tarball>  # Install from local tarball
@@ -20,12 +21,14 @@
 #
 # Environment:
 #   RCH_INSTALL_DIR     Where to install binaries (default: ~/.local/bin)
+#   RCH_RABS_INSTALL_DIR Optional separate RABS bin directory (default: RCH_INSTALL_DIR)
 #   RCH_CONFIG_DIR      Where to store config (default: ~/.config/rch)
 #   RCH_NO_HOOK         Skip Claude Code hook setup if set
 #   RCH_SKIP_FLEET_SYNC Skip worker deploy/health checks after install
 #   RCH_SKIP_DAEMON_RESTART Skip rchd restart after install
 #   RCH_NO_COLOR        Disable colored output
 #   RCH_SKIP_DOCTOR     Skip post-install doctor check
+#   RCH_SKIP_SKILL      Set to 1 to leave the Claude/Codex rch skill untouched
 #   HTTP_PROXY          HTTP proxy URL
 #   HTTPS_PROXY         HTTPS proxy URL
 #   NO_PROXY            Comma-separated list of hosts to bypass proxy
@@ -39,7 +42,7 @@ set -euo pipefail
 # Last-resort floor used only when every release-discovery path fails. Keep it in
 # step with the newest published release; enforce_no_downgrade() stops a stale
 # value here from clobbering a newer install.
-INSTALLER_VERSION="2.1.17"
+INSTALLER_VERSION="2.1.36"
 VERSION="${VERSION:-}"  # Set dynamically based on install mode
 # Records whether the caller pinned a version (VERSION=... or --version), which
 # suppresses the no-downgrade guard so deliberate rollbacks still work.
@@ -80,6 +83,14 @@ WORKER_BIN="rch-wkr"
 USE_COLOR=true
 USE_GUM=false
 TEMP_DIR=""
+# An upgrading client must not restart its daemon until the new sibling daemon
+# has been installed. The old client remains in place until that drain succeeds.
+DAEMON_BINARY_INSTALLED=false
+# A source installation keeps its freshly built native installer through the
+# final launch checks. Release archives still select their bundled installer.
+RABS_NATIVE_INSTALLER=""
+# Expand arrays that may be empty as ${a[@]+"${a[@]}"}: under `set -u`, macOS's
+# /bin/bash 3.2 treats an empty "${a[@]}" as an unbound variable and exits.
 PROXY_ARGS=()
 
 # Default color values (set properly by setup_ui)
@@ -461,6 +472,19 @@ detect_platform() {
         RELEASE_TARGETS=("$TARGET")
     fi
 
+    if [[ "${WITH_RABS:-false}" == "true" ]]; then
+        # RABS is published only in the Linux GNU archives. Selecting the
+        # preferred core-only musl archive would otherwise silently omit it.
+        case "$TARGET" in
+            linux-x86_64) RELEASE_TARGETS=("x86_64-unknown-linux-gnu") ;;
+            linux-aarch64) RELEASE_TARGETS=("aarch64-unknown-linux-gnu") ;;
+            *) die "--with-rabs supports Linux GNU x86_64 and aarch64 only ($TARGET is unsupported)" ;;
+        esac
+        if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+            die "--with-rabs requires a GNU libc host; musl RABS releases are not available"
+        fi
+    fi
+
     success "Platform: $TARGET"
 }
 
@@ -488,13 +512,19 @@ check_prerequisites() {
 
     local errors=0
 
+    if [[ "${WITH_RABS:-false}" == "true" ]]; then
+        if [[ "${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}" != /* ]]; then
+            die "The RABS installation directory must be absolute (RCH_RABS_INSTALL_DIR or RCH_INSTALL_DIR)"
+        fi
+    fi
+
     # Required for building from source
     if [[ "${FROM_SOURCE:-false}" == "true" ]]; then
         if command_exists cargo; then
             success "cargo: $(cargo --version)"
         else
             error "cargo not found (required for source build)"
-            ((errors++))
+            errors=$((errors + 1))
         fi
 
         if command_exists rustc; then
@@ -507,7 +537,7 @@ check_prerequisites() {
             fi
         else
             error "rustc not found (required for source build)"
-            ((errors++))
+            errors=$((errors + 1))
         fi
     fi
 
@@ -517,14 +547,14 @@ check_prerequisites() {
     else
         error "rsync not found"
         echo "  Install with: apt install rsync / brew install rsync"
-        ((errors++))
+        errors=$((errors + 1))
     fi
 
     if command_exists ssh; then
         success "ssh: available"
     else
         error "ssh not found"
-        ((errors++))
+        errors=$((errors + 1))
     fi
 
     # Optional but recommended
@@ -558,7 +588,7 @@ verify_worker_toolchain() {
     else
         error "rustup: not found"
         echo "  Install with: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
-        ((errors++))
+        errors=$((errors + 1))
     fi
 
     # Check for Rust nightly
@@ -578,7 +608,7 @@ verify_worker_toolchain() {
         success "clang: $(clang --version | head -1)"
     else
         error "No C compiler found (gcc or clang required)"
-        ((errors++))
+        errors=$((errors + 1))
     fi
 
     # Check rsync
@@ -587,7 +617,7 @@ verify_worker_toolchain() {
     else
         error "rsync: not found"
         echo "  Install with: apt install rsync / brew install rsync"
-        ((errors++))
+        errors=$((errors + 1))
     fi
 
     # Check zstd
@@ -596,7 +626,7 @@ verify_worker_toolchain() {
     else
         error "zstd: not found"
         echo "  Install with: apt install zstd / brew install zstd"
-        ((errors++))
+        errors=$((errors + 1))
     fi
 
     # Check SSH server (for incoming connections)
@@ -621,7 +651,10 @@ verify_worker_toolchain() {
 create_directories() {
     info "Creating directories..."
 
-    mkdir -p "$INSTALL_DIR"
+    mkdir -p -- "$(dirname -- "$INSTALL_DIR")"
+    if [[ ! -d "$INSTALL_DIR" ]]; then
+        mkdir -m 0755 -- "$INSTALL_DIR" || [[ -d "$INSTALL_DIR" ]] || return 1
+    fi
     mkdir -p "$CONFIG_DIR"
 
     local runtime_dir="${RUNTIME_DIR:-${RCH_RUNTIME_DIR:-${TMPDIR:-/tmp}/rch}}"
@@ -639,36 +672,111 @@ create_directories() {
     success "Directories created"
 }
 
+validate_binary_source() {
+    local source_path="$1"
+    if [[ ! -f "$source_path" || -L "$source_path" || ! -s "$source_path" ||
+          ! -r "$source_path" || ! -x "$source_path" ]]; then
+        error "Unusable binary $source_path: expected a nonempty, readable executable regular file, not a symlink"
+        return 1
+    fi
+}
+
+# Validate the entire selected toolset before replacing the daemon, worker or
+# client, or activating an optional RABS generation. A malformed release must
+# not leave a newer daemon beside the old client that still needs to drain it.
+validate_archive_binaries() {
+    local archive_dir="$1"
+    local binary source_path
+    local binaries=("$WORKER_BIN")
+    if [[ "$MODE" != "worker" ]]; then
+        binaries=("$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN")
+    fi
+    for binary in "${binaries[@]}"; do
+        source_path="$archive_dir/$binary"
+        if [[ "$MODE" != "worker" && "$binary" == "$WORKER_BIN" &&
+              "${RCH_SKIP_FLEET_SYNC:-}" == "1" &&
+              ! -e "$source_path" && ! -L "$source_path" ]]; then
+            continue
+        fi
+        if ! validate_binary_source "$source_path"; then
+            error "RCH archive validation failed for $binary; installation refused before replacing binaries"
+            return 1
+        fi
+    done
+}
+
 install_binary_file() {
     local source_path="$1"
     local dest_path="$2"
     local temp_path="${dest_path}.tmp.$$"
 
-    install -m 755 "$source_path" "$temp_path"
-    mv -f "$temp_path" "$dest_path"
+    validate_binary_source "$source_path" || return 1
+    install -m 755 "$source_path" "$temp_path" || return 1
+
+    if [[ "$dest_path" == "$INSTALL_DIR/$HOOK_BIN" &&
+          "${MODE:-local}" == "local" && "${EASY_MODE:-false}" == "true" &&
+          "${RCH_SKIP_DAEMON_RESTART:-}" != "1" && -x "$dest_path" ]] &&
+       ! system_rchd_service_active; then
+        if [[ "$DAEMON_BINARY_INSTALLED" != "true" ]]; then
+            warn "Cannot upgrade the client before installing its sibling daemon; existing client retained at $dest_path"
+            warn "Incoming client is staged at $temp_path"
+            return 1
+        fi
+        # The running daemon can speak an older admission protocol than the
+        # incoming client (notably 2.1.34 -> 2.1.35). Let its existing client
+        # drain it and launch the new sibling rchd before replacing that client.
+        # A stop before binary installation would race supervisor respawning.
+        # Keep the final new-client restart below: the legacy client's success
+        # is not proof of readiness under the new maintenance protocol.
+        info "Using the existing client to drain rchd before replacing it..."
+        if ! restart_daemon_if_needed; then
+            warn "Existing client retained at $dest_path; incoming client staged at $temp_path"
+            return 1
+        fi
+    fi
+
+    mv -f "$temp_path" "$dest_path" || return 1
+    if [[ "$dest_path" == "$INSTALL_DIR/$DAEMON_BIN" ]]; then
+        DAEMON_BINARY_INSTALLED=true
+    fi
 }
 
-# A021 split-profile installer: resolve NAME built under PROFILE, falling back
-# to the legacy single-profile target/release layout. Required binaries abort
-# the install when missing; optional ones (the RABS spine) are skipped with a
-# note so a transient spine breakage can never block the core fleet install.
-install_split_binary() {
-    local name="$1" profile="$2" required="$3"
-    local candidate src=""
-    for candidate in "$TARGET_DIR/$profile/$name" "$TARGET_DIR/release/$name"; do
-        if [[ -f "$candidate" ]]; then
-            src="$candidate"
-            break
+# Validate the complete source-built selection before activating RABS or
+# replacing any core binary. These paths must match the profiles we just built:
+# a retained target/release binary is not an output of either Cargo invocation.
+validate_split_binaries() {
+    local binary profile source_path
+    local binaries=("$WORKER_BIN")
+    if [[ "$MODE" != "worker" ]]; then
+        binaries=("$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN")
+    fi
+    for binary in "${binaries[@]}"; do
+        profile=daemon-release
+        if [[ "$binary" == "$HOOK_BIN" ]]; then
+            profile=wrapper-release
+        fi
+        source_path="$TARGET_DIR/$profile/$binary"
+        if ! validate_binary_source "$source_path"; then
+            error "Source build validation failed for $binary; installation refused before replacing binaries"
+            return 1
         fi
     done
-    if [[ -z "$src" ]]; then
+}
+
+# A021 split-profile installer: resolve NAME only from the requested PROFILE.
+# RABS uses install_rabs_toolset so its launcher and binaries cannot be mixed.
+install_split_binary() {
+    local name="$1" profile="$2" required="$3"
+    local src="$TARGET_DIR/$profile/$name"
+    if [[ ! -e "$src" && ! -L "$src" ]]; then
         if [[ "$required" == "required" ]]; then
-            die "Binary not found: $name (looked in $TARGET_DIR/$profile/ and $TARGET_DIR/release/)"
+            error "Binary not found: $name (expected $TARGET_DIR/$profile/$name)"
+            return 1
         fi
         info "Optional binary $name not present; skipping"
         return 0
     fi
-    install_binary_file "$src" "$INSTALL_DIR/$name"
+    install_binary_file "$src" "$INSTALL_DIR/$name" || return 1
     success "Installed $name ($profile)"
 }
 
@@ -685,6 +793,88 @@ source_toolchain_channel() {
     printf '%s\n' "$channel"
 }
 
+check_rabs_launchers() {
+    # Install/probe validates the captured generation before activation. Final
+    # checks use either that same native helper or the installed native tool.
+    [[ "${2:-}" == "--installed" ]] || return 1
+    local installer="${RABS_NATIVE_INSTALLER:-$3/rabs-install}"
+    if [[ ! -f "$installer" || ! -x "$installer" ]]; then
+        error "Native RABS installer is unavailable for launch checks: $installer"
+        return 1
+    fi
+    "$installer" --probe-installed --bin-dir "$3"
+}
+
+install_rabs_toolset() {
+    [[ "${WITH_RABS:-false}" == "true" ]] || return 0
+    local installer="$1" source_option="$2" source_path="$3"
+    local bin_dir="${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}"
+    if [[ ! -f "$installer" || -L "$installer" || ! -x "$installer" ]]; then
+        die "Requested native RABS installer is missing or not an ordinary executable: $installer; use a Linux GNU release containing rabs-install"
+    fi
+    info "Installing the complete native RABS toolset into $bin_dir..."
+    # The native owner captures and verifies archive/build bytes, probes the
+    # staged executables, then activates the complete generation atomically.
+    if ! "$installer" "$source_option" "$source_path" --bin-dir "$bin_dir" --probe; then
+        die "Native RABS installation failed; inspect the reported activation state before retrying. For an unmanaged installation, choose a separate RCH_RABS_INSTALL_DIR."
+    fi
+    RABS_NATIVE_INSTALLER="$installer"
+    success "Installed cargo-rabs, rabs-cargo, rabs-wrap, rabsd, rabs-wkr, rabs-cargo-root, rabs-recover, rabs-delivery-cas and rabs-install"
+}
+
+# Bind native source builds and installation to the same output layout. Cargo
+# can otherwise honor build.target-dir/build.target from environment or config
+# while an older executable remains at the installer's guessed profile path.
+configure_source_build_layout() {
+    local project_dir="$1" compiler_version line host_fields=0
+    local source_toolchain
+    source_toolchain=$(cd "$project_dir" && source_toolchain_channel) || return 1
+    SOURCE_BUILD_HOST=""
+    if ! compiler_version=$(rustc "+$source_toolchain" -vV); then
+        error "Cannot determine native Rust host; source build refused before replacing binaries"
+        return 1
+    fi
+    while IFS= read -r line; do
+        if [[ "$line" == host:* ]]; then
+            host_fields=$((host_fields + 1))
+            SOURCE_BUILD_HOST="${line#host: }"
+        fi
+    done <<< "$compiler_version"
+    if [[ "$host_fields" != 1 ||
+          ! "$SOURCE_BUILD_HOST" =~ ^[A-Za-z0-9_]+(-[A-Za-z0-9_]+){2,}$ ]]; then
+        error "Invalid native Rust host reported by rustc -vV; source build refused before replacing binaries"
+        return 1
+    fi
+
+    SOURCE_BUILD_TARGET_DIR="${CARGO_TARGET_DIR:-$project_dir/target}"
+    if [[ "$SOURCE_BUILD_TARGET_DIR" != /* ]]; then
+        SOURCE_BUILD_TARGET_DIR="$project_dir/$SOURCE_BUILD_TARGET_DIR"
+    fi
+    # --target places final artifacts beneath the triple, even for the host.
+    # Keep the base separate so repeated source setup never nests the triple.
+    TARGET_DIR="${SOURCE_BUILD_TARGET_DIR%/}/$SOURCE_BUILD_HOST"
+}
+
+build_rabs_toolset() {
+    [[ "${WITH_RABS:-false}" == "true" ]] || return 0
+    local project_dir="$1"
+    local source_toolchain
+    source_toolchain=$(cd "$project_dir" && source_toolchain_channel) || return 1
+    info "Building the requested RABS toolset..."
+    if ! cargo "+$source_toolchain" build --locked --profile wrapper-release -p rabs-wrap -p rabs-cli \
+        --bin rabs-wrap --bin cargo-rabs --bin rabs-cargo --bin rabs-recover --bin rabs-install \
+        --features rabs-cli/installer \
+        --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
+        die "Requested RABS wrapper/operator build failed; installation stopped"
+    fi
+    if ! cargo "+$source_toolchain" build --locked --profile daemon-release -p rabsd -p rabs-wkr \
+        --bin rabsd --bin rabs-wkr --bin rabs-cargo-root --bin rabs-delivery-cas \
+        --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
+        die "Requested RABS daemon/worker build failed; installation stopped"
+    fi
+    install_rabs_toolset "$TARGET_DIR/wrapper-release/rabs-install" --from-build "$TARGET_DIR"
+}
+
 build_from_source() {
     info "Building from source..."
 
@@ -699,7 +889,7 @@ build_from_source() {
     fi
 
     project_dir=$(cd "$project_dir" && pwd) || return 1
-    cd "$project_dir"
+    cd "$project_dir" || return 1
     if [[ "${VERSION_EXPLICIT:-false}" == "true" ]]; then
         local requested_tag
         requested_tag=$(installer_release_tag "$VERSION") || return 1
@@ -707,49 +897,52 @@ build_from_source() {
     fi
     [[ -f rust-toolchain.toml ]] || die "Source build requires rust-toolchain.toml"
     local source_toolchain
-    source_toolchain=$(source_toolchain_channel)
+    source_toolchain=$(source_toolchain_channel) || return 1
 
     # A021 split profiles: hook CLI under wrapper-release (startup +
     # footprint first), daemon/worker under daemon-release (throughput,
-    # symbols retained for crashpacks). The RABS spine builds best-effort.
-    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-        TARGET_DIR="${CARGO_TARGET_DIR%/}"
-    else
-        TARGET_DIR="$project_dir/target"
-    fi
+    # symbols retained for crashpacks). RABS is built only when requested and
+    # its complete generation must install successfully before reporting success.
+    configure_source_build_layout "$project_dir" || return 1
 
     if $USE_GUM; then
-        spin "Building rch (wrapper-release profile)..." cargo "+$source_toolchain" build --locked --profile wrapper-release -p rch
-        spin "Building rchd + rch-wkr (daemon-release profile)..." cargo "+$source_toolchain" build --locked --profile daemon-release -p rchd -p rch-wkr
-        info "Building RABS spine binaries (best-effort)..."
-        if ! { cargo "+$source_toolchain" build --locked --profile wrapper-release -p rabs-wrap \
-            && cargo "+$source_toolchain" build --locked --profile daemon-release -p rabsd -p rabs-wkr; }; then
-            info "RABS spine build unavailable; installing core binaries only"
+        if ! spin "Building rch (wrapper-release profile)..." cargo "+$source_toolchain" build --locked --profile wrapper-release -p rch --bin rch \
+            --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
+            error "RCH wrapper build failed; existing binaries were not replaced"
+            return 1
+        fi
+        if ! spin "Building rchd + rch-wkr (daemon-release profile)..." cargo "+$source_toolchain" build --locked --profile daemon-release -p rchd -p rch-wkr \
+            --bin rchd --bin rch-wkr --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
+            error "RCH daemon/worker build failed; existing binaries were not replaced"
+            return 1
         fi
     else
         info "Building rch (wrapper-release profile; this may take a while)..."
-        cargo "+$source_toolchain" build --locked --profile wrapper-release -p rch
+        if ! cargo "+$source_toolchain" build --locked --profile wrapper-release -p rch --bin rch \
+            --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
+            error "RCH wrapper build failed; existing binaries were not replaced"
+            return 1
+        fi
         info "Building rchd + rch-wkr (daemon-release profile)..."
-        cargo "+$source_toolchain" build --locked --profile daemon-release -p rchd -p rch-wkr
-        info "Building RABS spine binaries (best-effort)..."
-        if ! { cargo "+$source_toolchain" build --locked --profile wrapper-release -p rabs-wrap \
-            && cargo "+$source_toolchain" build --locked --profile daemon-release -p rabsd -p rabs-wkr; }; then
-            info "RABS spine build unavailable; installing core binaries only"
+        if ! cargo "+$source_toolchain" build --locked --profile daemon-release -p rchd -p rch-wkr \
+            --bin rchd --bin rch-wkr --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
+            error "RCH daemon/worker build failed; existing binaries were not replaced"
+            return 1
         fi
     fi
 
+    validate_split_binaries || return 1
+    build_rabs_toolset "$project_dir" || return 1
+
     if [[ "$MODE" == "worker" ]]; then
-        install_split_binary "$WORKER_BIN" "daemon-release" required
-        install_split_binary "rabs-wkr" "daemon-release" optional
+        install_split_binary "$WORKER_BIN" "daemon-release" required || return 1
     else
         # Local mode: hook CLI from wrapper-release; daemon and worker from
-        # daemon-release (worker binary needed for fleet deploy).
-        install_split_binary "$HOOK_BIN" "wrapper-release" required
-        install_split_binary "$DAEMON_BIN" "daemon-release" required
-        install_split_binary "$WORKER_BIN" "daemon-release" required
-        install_split_binary "rabs-wrap" "wrapper-release" optional
-        install_split_binary "rabsd" "daemon-release" optional
-        install_split_binary "rabs-wkr" "daemon-release" optional
+        # daemon-release (worker binary needed for fleet deploy). Install the
+        # client last so the existing client can drain the running daemon.
+        install_split_binary "$DAEMON_BIN" "daemon-release" required || return 1
+        install_split_binary "$WORKER_BIN" "daemon-release" required || return 1
+        install_split_binary "$HOOK_BIN" "wrapper-release" required || return 1
     fi
 
     success "Build complete"
@@ -801,10 +994,10 @@ download_binaries() {
     local asset_ext="${RELEASE_ARCHIVE_EXT}" asset_name="" candidate
     local downloaded=false
     local candidates=()
-    for candidate in "${RELEASE_TARGETS[@]}"; do
+    for candidate in ${RELEASE_TARGETS[@]+"${RELEASE_TARGETS[@]}"}; do
         candidates+=("rch-${tag_name}-${candidate}.${asset_ext}")
     done
-    for candidate in "${RELEASE_TARGETS[@]}" "$TARGET"; do
+    for candidate in ${RELEASE_TARGETS[@]+"${RELEASE_TARGETS[@]}"} "$TARGET"; do
         candidates+=("rch-${candidate}.${asset_ext}")
     done
 
@@ -813,9 +1006,9 @@ download_binaries() {
     local download_dir="$TEMP_DIR/download" extract_dir="$TEMP_DIR/extracted"
     mkdir "$download_dir" "$extract_dir"
     # All candidates, including legacy names, belong to the SAME release.
-    for candidate in "${candidates[@]}"; do
+    for candidate in ${candidates[@]+"${candidates[@]}"}; do
         info "Downloading $candidate from $tag_name..."
-        if curl -fsSL -A "$DOWNLOAD_USER_AGENT" "${PROXY_ARGS[@]}" \
+        if curl -fsSL -A "$DOWNLOAD_USER_AGENT" ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} \
             "$release_url/$candidate" -o "$download_dir/$candidate"; then
             asset_name="$candidate"
             downloaded=true
@@ -831,12 +1024,12 @@ download_binaries() {
     # Missing sidecar may use the same release's manifest. A present but invalid
     # sidecar is an integrity error, never a reason to try another trust path.
     local checksum_content expected
-    if checksum_content=$(curl -fsSL -A "$DOWNLOAD_USER_AGENT" "${PROXY_ARGS[@]}" \
+    if checksum_content=$(curl -fsSL -A "$DOWNLOAD_USER_AGENT" ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} \
         "$release_url/$asset_name.sha256"); then
         expected=$(extract_checksum_from_manifest "$checksum_content" "$asset_name" true) ||
             die "Malformed checksum for $asset_name"
     else
-        checksum_content=$(curl -fsSL -A "$DOWNLOAD_USER_AGENT" "${PROXY_ARGS[@]}" \
+        checksum_content=$(curl -fsSL -A "$DOWNLOAD_USER_AGENT" ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} \
             "$release_url/SHA256SUMS") || die "Missing checksum for $asset_name"
         expected=$(extract_checksum_from_manifest "$checksum_content" "$asset_name") ||
             die "Missing or malformed checksum for $asset_name"
@@ -854,15 +1047,17 @@ download_binaries() {
     fi
     local binaries=("$WORKER_BIN") binary
     if [[ "$MODE" != "worker" ]]; then
-        binaries=("$HOOK_BIN" "$DAEMON_BIN" "$WORKER_BIN")
+        binaries=("$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN")
     fi
     # Preflight every required binary before replacing any installed binary.
+    validate_archive_binaries "$extract_dir" || return 1
+    install_rabs_toolset "$extract_dir/rabs-install" --from-archive "$download_dir/$asset_name" || return 1
     for binary in "${binaries[@]}"; do
-        [[ -f "$extract_dir/$binary" && ! -L "$extract_dir/$binary" ]] ||
-            die "$binary missing or not a regular release binary"
-    done
-    for binary in "${binaries[@]}"; do
-        install_binary_file "$extract_dir/$binary" "$INSTALL_DIR/$binary"
+        if [[ "$MODE" != "worker" && "$binary" == "$WORKER_BIN" &&
+              "${RCH_SKIP_FLEET_SYNC:-}" == "1" && ! -e "$extract_dir/$binary" ]]; then
+            continue
+        fi
+        install_binary_file "$extract_dir/$binary" "$INSTALL_DIR/$binary" || return 1
         success "Installed $binary"
     done
     success "Binary installation complete"
@@ -910,53 +1105,42 @@ clone_and_build_from_source() {
     verify_source_release "$TEMP_DIR/rch" "$source_tag" || return 1
     [[ -f rust-toolchain.toml ]] || die "Source build requires rust-toolchain.toml"
     local source_toolchain
-    source_toolchain=$(source_toolchain_channel)
+    source_toolchain=$(source_toolchain_channel) || return 1
 
     # A021 split profiles (see build_from_source for rationale).
-    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-        TARGET_DIR="${CARGO_TARGET_DIR%/}"
-    else
-        TARGET_DIR="$TEMP_DIR/rch/target"
-    fi
+    configure_source_build_layout "$TEMP_DIR/rch" || return 1
 
     if $USE_GUM; then
-        if ! spin "Building rch (wrapper-release profile; this may take a few minutes)..." cargo "+$source_toolchain" build --locked --profile wrapper-release -p rch; then
+        if ! spin "Building rch (wrapper-release profile; this may take a few minutes)..." cargo "+$source_toolchain" build --locked --profile wrapper-release -p rch --bin rch \
+            --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
             die "Build failed. Install the pinned toolchain from rust-toolchain.toml (rustup show)."
         fi
-        if ! spin "Building rchd + rch-wkr (daemon-release profile)..." cargo "+$source_toolchain" build --locked --profile daemon-release -p rchd -p rch-wkr; then
+        if ! spin "Building rchd + rch-wkr (daemon-release profile)..." cargo "+$source_toolchain" build --locked --profile daemon-release -p rchd -p rch-wkr \
+            --bin rchd --bin rch-wkr --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
             die "Build failed. Install the pinned toolchain from rust-toolchain.toml (rustup show)."
-        fi
-        info "Building RABS spine binaries (best-effort)..."
-        if ! { cargo "+$source_toolchain" build --locked --profile wrapper-release -p rabs-wrap \
-            && cargo "+$source_toolchain" build --locked --profile daemon-release -p rabsd -p rabs-wkr; }; then
-            info "RABS spine build unavailable; installing core binaries only"
         fi
     else
         info "Building rch (wrapper-release profile; this may take a few minutes)..."
-        if ! cargo "+$source_toolchain" build --locked --profile wrapper-release -p rch; then
+        if ! cargo "+$source_toolchain" build --locked --profile wrapper-release -p rch --bin rch \
+            --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
             die "Build failed. Install the pinned toolchain from rust-toolchain.toml (rustup show)."
         fi
         info "Building rchd + rch-wkr (daemon-release profile)..."
-        if ! cargo "+$source_toolchain" build --locked --profile daemon-release -p rchd -p rch-wkr; then
+        if ! cargo "+$source_toolchain" build --locked --profile daemon-release -p rchd -p rch-wkr \
+            --bin rchd --bin rch-wkr --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
             die "Build failed. Install the pinned toolchain from rust-toolchain.toml (rustup show)."
-        fi
-        info "Building RABS spine binaries (best-effort)..."
-        if ! { cargo "+$source_toolchain" build --locked --profile wrapper-release -p rabs-wrap \
-            && cargo "+$source_toolchain" build --locked --profile daemon-release -p rabsd -p rabs-wkr; }; then
-            info "RABS spine build unavailable; installing core binaries only"
         fi
     fi
 
+    validate_split_binaries || return 1
+    build_rabs_toolset "$TEMP_DIR/rch" || return 1
+
     if [[ "$MODE" == "worker" ]]; then
-        install_split_binary "$WORKER_BIN" "daemon-release" required
-        install_split_binary "rabs-wkr" "daemon-release" optional
+        install_split_binary "$WORKER_BIN" "daemon-release" required || return 1
     else
-        install_split_binary "$HOOK_BIN" "wrapper-release" required
-        install_split_binary "$DAEMON_BIN" "daemon-release" required
-        install_split_binary "$WORKER_BIN" "daemon-release" required
-        install_split_binary "rabs-wrap" "wrapper-release" optional
-        install_split_binary "rabsd" "daemon-release" optional
-        install_split_binary "rabs-wkr" "daemon-release" optional
+        install_split_binary "$DAEMON_BIN" "daemon-release" required || return 1
+        install_split_binary "$WORKER_BIN" "daemon-release" required || return 1
+        install_split_binary "$HOOK_BIN" "wrapper-release" required || return 1
     fi
 
     success "Build from source complete"
@@ -972,7 +1156,7 @@ install_rust_toolchain() {
 
     info "Installing Rust via rustup..."
     # Note: rustup respects HTTPS_PROXY/HTTP_PROXY environment variables automatically
-    if curl --proto '=https' --tlsv1.2 -sSf "${PROXY_ARGS[@]}" https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly; then
+    if curl --proto '=https' --tlsv1.2 -sSf ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly; then
         # Source cargo env for current session
         if [[ -f "$HOME/.cargo/env" ]]; then
             # shellcheck source=/dev/null
@@ -1245,7 +1429,7 @@ verify_sigstore_bundle() {
     local bundle_file="${file}.sigstore.json"
     # An empty URL is the offline path: use the adjacent, supplied bundle only.
     if [[ -n "$artifact_url" ]]; then
-        if ! curl -fsSL -A "$DOWNLOAD_USER_AGENT" "${PROXY_ARGS[@]}" \
+        if ! curl -fsSL -A "$DOWNLOAD_USER_AGENT" ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} \
             "${artifact_url}.sigstore.json" -o "$bundle_file"; then
             [[ "$SIGNATURE_POLICY" != "required" ]] || {
                 error "Required Sigstore bundle unavailable"; return 1;
@@ -1291,6 +1475,37 @@ _rch_skill_is_full() {
     return 1
 }
 
+# An `rch` skill package installed by jsm (jeffreys-skills.md) belongs to jsm,
+# and copying RCH's tree over it would leave a hybrid of the two distributions
+# (GH#93). Without jsm on PATH this is never true, so behaviour is unchanged.
+# If jsm is present but cannot list its packages, nothing is known about
+# ownership: warn and keep today's behaviour (install), and point at the
+# explicit opt-out, which never depends on this detection.
+_rch_skill_managed_by_jsm() {
+    command_exists jsm || return 1
+    local listing=""
+    local -a runner=()
+    if command_exists timeout; then
+        runner=(timeout 20)
+    elif command_exists gtimeout; then
+        runner=(gtimeout 20)
+    fi
+    # `jsm list --json` reads local installed state. JSM_OFFLINE=true keeps it
+    # off the network; unlike the --offline flag, a jsm release that predates
+    # offline mode ignores the variable instead of rejecting the command.
+    # Its output is {"skills": [{"name": "...", ...}], ...}.
+    # The `+` form keeps an empty runner safe under `set -u` on bash < 4.4.
+    if ! listing=$(JSM_OFFLINE=true ${runner[@]+"${runner[@]}"} jsm list --json 2>/dev/null); then
+        warn "jsm is installed but 'jsm list --json' failed; cannot tell whether jsm manages the rch skill. Set RCH_SKIP_SKILL=1 (or pass --skip-skill) to leave it untouched."
+        return 1
+    fi
+    # Match in-process, not with `printf | grep -q`: grep -q exits at the first
+    # match, and under pipefail the writer's SIGPIPE on a listing larger than a
+    # pipe buffer would turn that match into a miss.
+    local rch_entry='"name"[[:space:]]*:[[:space:]]*"rch"'
+    [[ "$listing" =~ $rch_entry ]]
+}
+
 install_skill() {
     local claude_dest="$HOME/.claude/skills/rch"
     local codex_dest="$HOME/.codex/skills/rch"
@@ -1313,12 +1528,43 @@ install_skill() {
         "assets/workers-template.toml"
         "references/COMMANDS.md"
         "references/CONFIGURATION.md"
+        "references/DISK_AND_PRESSURE.md"
+        "references/ERROR_CODES.md"
+        "references/EXEC_MODES.md"
+        "references/FAIL_OPEN.md"
         "references/HOOKS.md"
+        "references/MACHINE_INTROSPECTION.md"
+        "references/MULTI_AGENT_CONTENTION.md"
         "references/OPERATIONS.md"
+        "references/PATH_DEPENDENCIES.md"
+        "references/RECOVERY_PLAYBOOKS.md"
+        "references/SELF_HEALING.md"
+        "references/SHIM.md"
+        "references/SSH_KEY_RECOVERY.md"
+        "references/SSH_TUNING.md"
+        "references/TELEMETRY_RECOVERY.md"
         "references/TROUBLESHOOTING.md"
         "references/WORKERS.md"
+        "scripts/auto_recover.sh"
+        "scripts/diagnose-rch.sh"
+        "scripts/mine_rch_history.sh"
+        "scripts/multi_agent_safety.sh"
+        "scripts/protocol_test.sh"
         "scripts/validate-setup.sh"
+        "scripts/worker_disk_triage.sh"
     )
+
+    # GH#93: decide before creating, downloading or copying anything, so a skip
+    # leaves both skill trees exactly as they were. Only the companion skill is
+    # skipped; binaries, hook and daemon setup are unaffected.
+    if [[ "${SKIP_SKILL:-false}" == "true" || "${RCH_SKIP_SKILL:-}" == "1" ]]; then
+        info "Skipping the RCH companion skill (RCH_SKIP_SKILL=1 / --skip-skill)"
+        return 0
+    fi
+    if _rch_skill_managed_by_jsm; then
+        info "Skipping the RCH companion skill: jsm manages the installed rch skill (update it with jsm)"
+        return 0
+    fi
 
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -1340,7 +1586,7 @@ install_skill() {
 
     mkdir -p "$skill_stage/assets" "$skill_stage/references" "$skill_stage/scripts"
     # SKILL.md is mandatory; without it the raw tree cannot yield a usable skill.
-    if ! curl -fsSL "${PROXY_ARGS[@]}" "${skill_raw_base}/SKILL.md" -o "${skill_stage}/SKILL.md" 2>/dev/null; then
+    if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "${skill_raw_base}/SKILL.md" -o "${skill_stage}/SKILL.md" 2>/dev/null; then
         raw_skill_ok=false
     fi
     # Companion files are best-effort: a single missing/renamed file must not
@@ -1349,7 +1595,7 @@ install_skill() {
     if $raw_skill_ok; then
         for rel_path in "${skill_files[@]}"; do
             mkdir -p "${skill_stage}/$(dirname "$rel_path")"
-            if ! curl -fsSL "${PROXY_ARGS[@]}" "${skill_raw_base}/${rel_path}" -o "${skill_stage}/${rel_path}" 2>/dev/null; then
+            if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "${skill_raw_base}/${rel_path}" -o "${skill_stage}/${rel_path}" 2>/dev/null; then
                 warn "Skill companion file not found (skipping): ${rel_path}"
                 rm -f "${skill_stage}/${rel_path}" 2>/dev/null || true
             fi
@@ -1363,7 +1609,7 @@ install_skill() {
     fi
 
     # Try release-packaged skill only after repo-local and raw repo sources.
-    if curl -fsSL "${PROXY_ARGS[@]}" "$skill_url" -o "$skill_temp" 2>/dev/null; then
+    if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$skill_url" -o "$skill_temp" 2>/dev/null; then
         if tar -xzf "$skill_temp" -C "$HOME/.claude/skills" 2>/dev/null; then
             installed_claude=true
         fi
@@ -1539,7 +1785,7 @@ show_skill_info() {
             "It provides setup guidance, troubleshooting, and quick fixes." \
             "" \
             "Installed to:" \
-            "${loc_lines[@]}" \
+            ${loc_lines[@]+"${loc_lines[@]}"} \
             "" \
             "How Skills Work:" \
             "  When you describe an RCH problem to your AI agent," \
@@ -1570,7 +1816,7 @@ show_skill_info() {
         echo "  It provides setup guidance, troubleshooting, and quick fixes."
         echo ""
         echo "  Installed to:"
-        for line in "${loc_lines[@]}"; do
+        for line in ${loc_lines[@]+"${loc_lines[@]}"}; do
             echo "$line"
         done
         echo ""
@@ -1632,40 +1878,45 @@ install_from_tarball() {
 
     # Extract tarball
     if $USE_GUM; then
-        spin "Extracting tarball..." tar -xzf "$tarball" -C "$TEMP_DIR"
+        if ! spin "Extracting tarball..." tar -xzf "$tarball" -C "$TEMP_DIR"; then
+            error "Offline tarball extraction failed; existing binaries were not replaced"
+            return 1
+        fi
     else
         info "Extracting tarball..."
-        tar -xzf "$tarball" -C "$TEMP_DIR"
+        if ! tar -xzf "$tarball" -C "$TEMP_DIR"; then
+            error "Offline tarball extraction failed; existing binaries were not replaced"
+            return 1
+        fi
     fi
+
+    validate_archive_binaries "$TEMP_DIR" || return 1
+    install_rabs_toolset "$TEMP_DIR/rabs-install" --from-archive "$tarball" || return 1
 
     # Install binaries from tarball
     if [[ "$MODE" == "worker" ]]; then
         if [[ -f "$TEMP_DIR/$WORKER_BIN" ]]; then
-            install_binary_file "$TEMP_DIR/$WORKER_BIN" "$INSTALL_DIR/$WORKER_BIN"
+            install_binary_file "$TEMP_DIR/$WORKER_BIN" "$INSTALL_DIR/$WORKER_BIN" || return 1
             success "Installed $WORKER_BIN"
         else
             die "Worker binary not found in tarball"
         fi
     else
-        for binary in "$HOOK_BIN" "$DAEMON_BIN"; do
+        for binary in "$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN"; do
             if [[ -f "$TEMP_DIR/$binary" ]]; then
-                install_binary_file "$TEMP_DIR/$binary" "$INSTALL_DIR/$binary"
+                install_binary_file "$TEMP_DIR/$binary" "$INSTALL_DIR/$binary" || return 1
                 success "Installed $binary"
+            elif [[ "$binary" == "$WORKER_BIN" ]]; then
+                if [[ "${RCH_SKIP_FLEET_SYNC:-}" == "1" ]]; then
+                    warn "Worker binary not found in tarball (fleet sync disabled)"
+                else
+                    die "Worker binary not found in tarball (required for fleet deploy)"
+                fi
             else
-                warn "$binary not found in tarball"
+                error "Validated binary disappeared from tarball: $binary; installation stopped"
+                return 1
             fi
         done
-
-        if [[ -f "$TEMP_DIR/$WORKER_BIN" ]]; then
-            install_binary_file "$TEMP_DIR/$WORKER_BIN" "$INSTALL_DIR/$WORKER_BIN"
-            success "Installed $WORKER_BIN"
-        else
-            if [[ "${RCH_SKIP_FLEET_SYNC:-}" == "1" ]]; then
-                warn "Worker binary not found in tarball (fleet sync disabled)"
-            else
-                die "Worker binary not found in tarball (required for fleet deploy)"
-            fi
-        fi
     fi
 
     success "Offline installation complete"
@@ -1979,15 +2230,31 @@ setup_launchd_service() {
 
     info "Setting up launchd service..."
 
+    # An already loaded job owns a running (or restarting) daemon. Unloading
+    # it here bypasses the client's admission barrier, including on installs
+    # that never reach the easy-mode restart below. Leave that job and its
+    # definition alone; only the peer-verified CLI maintenance path may stop it.
+    local jobs
+    if ! jobs="$(launchctl list 2>&1)"; then
+        warn "Cannot inspect launchd jobs; daemon service setup is unconfirmed: $jobs"
+        return 1
+    fi
+    if ! printf '%s\n' "$jobs" | awk '
+        NR == 1 { if ($1 != "PID" || $2 != "Status" || $3 != "Label" || NF != 3) exit 1; next }
+        NF != 3 || ($1 != "-" && $1 !~ /^[0-9]+$/) || $2 !~ /^-?[0-9]+$/ { exit 1 }
+        END { if (NR == 0) exit 1 }
+    '; then
+        warn "Cannot interpret launchd job ownership; leaving the daemon unchanged"
+        return 1
+    fi
+    if printf '%s\n' "$jobs" | awk '$3 == "com.rch.daemon" { found = 1 } END { exit !found }'; then
+        info "Existing launchd daemon retained; apply updates with 'rch daemon restart --drain'"
+        return 0
+    fi
+
     local plist_file="$HOME/Library/LaunchAgents/com.rch.daemon.plist"
     mkdir -p "$(dirname "$plist_file")"
     mkdir -p "$CONFIG_DIR/logs"
-
-    # Unload existing service if present
-    if launchctl list 2>/dev/null | grep -q "com.rch.daemon"; then
-        info "Unloading existing service..."
-        launchctl unload "$plist_file" 2>/dev/null || true
-    fi
 
     cat > "$plist_file" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -2117,7 +2384,7 @@ configure_dispatcher_shim() {
     fi
     # Reassert at the end: an updater may have appended its own PATH prepend
     # after an older RCH line. Consecutive installs remain idempotent.
-    for shell_rc in "${shell_files[@]}"; do
+    for shell_rc in ${shell_files[@]+"${shell_files[@]}"}; do
         mkdir -p "$(dirname "$shell_rc")"
         if [[ ! -f "$shell_rc" ]] || [[ "$(tail -n 1 "$shell_rc")" != "$path_line" ]]; then
             printf '\n# RCH dispatcher: keep Cargo offload ahead of toolchain binaries\n%s\n' "$path_line" >> "$shell_rc"
@@ -2336,34 +2603,22 @@ restart_daemon_if_needed() {
 
     local rch_bin="$INSTALL_DIR/$HOOK_BIN"
     if [[ ! -x "$rch_bin" ]]; then
-        warn "Cannot restart daemon: rch binary not found"
-        return 0
+        warn "Cannot confirm daemon upgrade: rch binary not found at $rch_bin"
+        return 1
     fi
 
-    info "Restarting rchd to apply updates..."
-    if "$rch_bin" daemon restart 2>&1; then
+    info "Draining rchd before applying updates (up to 300 seconds)..."
+    if "$rch_bin" daemon restart --drain --drain-timeout 300 2>&1; then
         success "rchd restarted"
         return 0
     fi
 
-    warn "rch daemon restart failed; trying service manager fallback"
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user restart rchd.service 2>/dev/null && {
-            success "rchd restarted via systemd"
-            return 0
-        }
-    fi
-    if command -v launchctl >/dev/null 2>&1; then
-        local plist="$HOME/Library/LaunchAgents/com.rch.daemon.plist"
-        if [[ -f "$plist" ]]; then
-            launchctl unload "$plist" 2>/dev/null || true
-            if launchctl load "$plist" 2>/dev/null; then
-                success "rchd restarted via launchctl"
-                return 0
-            fi
-        fi
-    fi
-    warn "Could not restart rchd automatically"
+    # A timeout, old protocol, lost connection or ownership refusal is not
+    # evidence of an idle daemon. In particular, do not replace this failure
+    # with systemctl restart or launchctl unload/load: both can kill builds.
+    warn "Daemon upgrade is unconfirmed; no service-manager restart was attempted"
+    warn "Binaries may already be installed. Resolve the client diagnostic, then retry: $rch_bin daemon restart --drain --drain-timeout 300"
+    return 1
 }
 
 harmonize_workers() {
@@ -2524,6 +2779,13 @@ verify_installation() {
 
     local failed=0
 
+    if [[ "${WITH_RABS:-false}" == "true" ]]; then
+        if ! check_rabs_launchers "" --installed "${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}"; then
+            die "Installed RABS toolset failed launch checks"
+        fi
+        success "RABS toolset launch checks passed"
+    fi
+
     if [[ "$MODE" == "worker" ]]; then
         if [[ -x "$INSTALL_DIR/$WORKER_BIN" ]]; then
             local version
@@ -2531,7 +2793,7 @@ verify_installation() {
             success "$WORKER_BIN: $version"
         else
             error "Worker binary not found or not executable"
-            ((failed++))
+            failed=$((failed + 1))
         fi
     else
         for binary in "$HOOK_BIN" "$DAEMON_BIN"; do
@@ -2542,7 +2804,7 @@ verify_installation() {
                 success "$binary: $version"
             else
                 error "$binary: not found or not executable"
-                ((failed++))
+                failed=$((failed + 1))
             fi
         done
 
@@ -2555,13 +2817,13 @@ verify_installation() {
                 warn "$WORKER_BIN: not installed (fleet sync disabled)"
             else
                 error "$WORKER_BIN: not found or not executable"
-                ((failed++))
+                failed=$((failed + 1))
             fi
         fi
 
         if [[ ! -f "$CONFIG_DIR/daemon.toml" ]]; then
             error "Daemon config not found"
-            ((failed++))
+            failed=$((failed + 1))
         fi
     fi
 
@@ -2603,6 +2865,16 @@ print_summary() {
     echo "  📁 Binaries:    $INSTALL_DIR"
     echo "  ⚙️  Config:      $CONFIG_DIR"
     echo ""
+
+    if [[ "${WITH_RABS:-false}" == "true" ]]; then
+        echo "  RABS tools: ${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}"
+        echo "  Opt in to a build with 'cargo rabs build'; see 'cargo rabs --help'."
+        echo "  RABS services and Cargo configuration were not changed."
+        if [[ "${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}" != "$INSTALL_DIR" ]]; then
+            printf "  Add the RABS tools to PATH: export PATH=%q:\$PATH\n" "$RCH_RABS_INSTALL_DIR"
+        fi
+        echo ""
+    fi
 
     if [[ "$MODE" == "worker" ]]; then
         echo "  🔧 Worker binary: $INSTALL_DIR/$WORKER_BIN"
@@ -2809,12 +3081,14 @@ Options:
   --worker             Install worker agent only
   --from-source        Build from source (requires Rust)
   --version <version>  Pin release; source fallback uses only its tag
+  --with-rabs          Also install complete opt-in RABS tools (Linux GNU only)
   --offline <tarball>  Install local tarball with adjacent .sha256 (airgap mode)
   --activate           Opt in to hooks and dispatcher PATH/shims (no legacy migration)
   --easy-mode          Activate + detect agents + run doctor
   --verify-only        Verify existing installation
   --install-service    Enable background service without prompting
   --no-service         Skip systemd/launchd service setup
+  --skip-skill         Leave the Claude/Codex rch skill untouched (same as RCH_SKIP_SKILL=1)
   --uninstall          Remove RCH installation
   --no-gum             Disable Gum UI (use ANSI fallback)
   --yes                Skip confirmation prompts
@@ -2824,15 +3098,23 @@ Environment:
   RCH_REPOSITORY       GitHub owner/repo (default: tsunheimat/remote_compilation_helper)
   RCH_SIGNATURE_POLICY optional (default) or required; invalid signatures always fail
   RCH_INSTALL_DIR      Installation directory (default: ~/.local/bin)
+  RCH_RABS_INSTALL_DIR Separate RABS bin directory (default: RCH_INSTALL_DIR)
   RCH_CONFIG_DIR       Config directory (default: ~/.config/rch)
   RCH_NO_HOOK          Skip Claude Code hook setup if set
   RCH_NO_COLOR         Disable colored output
   RCH_SKIP_DOCTOR      Skip post-install doctor check
   RCH_SKIP_DAEMON_RESTART  Skip rchd restart after install
   RCH_SKIP_FLEET_SYNC  Skip worker deploy/health checks after install
+  RCH_SKIP_SKILL       Set to 1 to leave the Claude/Codex rch skill untouched
   HTTP_PROXY           HTTP proxy URL
   HTTPS_PROXY          HTTPS proxy URL
   NO_PROXY             Hosts to bypass proxy
+
+Companion skill:
+  The installer refreshes ~/.claude/skills/rch and ~/.codex/skills/rch. It skips
+  both when jsm reports that it manages an installed rch skill, or when
+  --skip-skill / RCH_SKIP_SKILL=1 is given. Skipping never affects binaries,
+  the hook or the daemon.
 
 Service Setup:
   On Linux:  systemd user service is offered during install (auto-accept in --easy-mode/--yes).
@@ -2846,6 +3128,7 @@ Service Setup:
 Examples:
   ./install.sh                         # Install locally (auto-detects source)
   ./install.sh --from-source           # Force build from source
+  ./install.sh --with-rabs             # Install RCH and the complete RABS toolset
   ./install.sh --worker                # Install on a worker machine
   ./install.sh --easy-mode             # Full setup with PATH and detection
   ./install.sh --offline rch.tar.gz    # Install from local tarball
@@ -2864,6 +3147,7 @@ main() {
     # Parse arguments
     MODE="local"
     FROM_SOURCE="false"
+    WITH_RABS="false"
     UNINSTALL="false"
     VERIFY_ONLY="false"
     EASY_MODE="false"
@@ -2872,6 +3156,7 @@ main() {
     INSTALL_SERVICE="false"
     ENABLE_SERVICE="true"
     YES="false"
+    SKIP_SKILL="false"
     OFFLINE_TARBALL=""
 
     while [[ $# -gt 0 ]]; do
@@ -2892,6 +3177,10 @@ main() {
                 ;;
             --from-source)
                 FROM_SOURCE="true"
+                shift
+                ;;
+            --with-rabs)
+                WITH_RABS="true"
                 shift
                 ;;
             --offline)
@@ -2923,6 +3212,10 @@ main() {
                 NO_SERVICE="true"
                 shift
                 ;;
+            --skip-skill)
+                SKIP_SKILL="true"
+                shift
+                ;;
             --uninstall)
                 UNINSTALL="true"
                 shift
@@ -2952,6 +3245,10 @@ main() {
 
     # Reject malformed publisher/version/policy before any network or installation.
     validate_release_configuration
+    if [[ "$WITH_RABS" == "true" && "$UNINSTALL" == "true" ]]; then
+        die "--with-rabs is an installation option; it cannot be combined with --uninstall. RABS generations are retained."
+    fi
+
     # Detect target version (needed for header and upgrade banner)
     detect_target_version
     validate_release_configuration
@@ -2975,6 +3272,9 @@ main() {
     # Never let a failed release lookup downgrade a working install
     enforce_no_downgrade
     if [[ "$SKIP_INSTALL_NO_DOWNGRADE" == "true" ]]; then
+        if [[ "$WITH_RABS" == "true" ]]; then
+            die "RABS was requested but version discovery would downgrade RCH. Retry with VERSION=$VERSION to install matching RABS tools."
+        fi
         success "rch v${VERSION} is already installed and newer than the resolved target; nothing to do."
         exit 0
     fi
@@ -3007,7 +3307,7 @@ main() {
         install_skill
         maybe_prompt_service
         setup_systemd_service
-        setup_launchd_service
+        setup_launchd_service || die "Daemon service setup is unconfirmed; installation stopped before daemon restart or worker sync"
     fi
 
     if [[ "$ACTIVATE" == "true" ]]; then
@@ -3023,7 +3323,7 @@ main() {
     # Easy mode extras
     if [[ "$EASY_MODE" == "true" ]]; then
         detect_agents
-        restart_daemon_if_needed
+        restart_daemon_if_needed || die "Daemon upgrade is unconfirmed; installation stopped before worker sync"
         harmonize_workers
         run_doctor
     fi

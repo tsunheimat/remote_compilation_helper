@@ -6,14 +6,27 @@
 #![allow(dead_code)] // Scaffold code - will be wired into main.rs
 
 use crate::config::CacheCleanupConfig;
-use crate::workers::{WorkerPool, WorkerState};
-use rch_common::{SshClient, SshOptions, WorkerId, WorkerStatus};
+use crate::workers::{WorkerPool, WorkerState, staging_gc_base};
+use rch_common::timing::scale_duration;
+use rch_common::{SshClient, SshOptions, WorkerId};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio::time::interval;
 use tracing::{debug, info, warn};
+
+/// Observe pressure promptly without opening a new SSH connection on every
+/// capability poll. Unproductive or failed sweeps wait at least five minutes
+/// before another early attempt; the configured scheduled sweep is independent.
+const PRESSURE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const PRESSURE_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupPass {
+    Scheduled,
+    Pressure,
+}
 
 /// Result of a cleanup operation on a single worker.
 #[derive(Debug, Clone)]
@@ -104,6 +117,31 @@ rch_cleanup_bound_process_cwd() {
     if [ "$rch_process_opened" -eq 1 ]; then return "$rch_process_status"; fi
     return 2
 }
+# A non-root ssh user cannot read the CWD of another user's process, and on a
+# shared worker nearly every process is one. Rescan every process as root: 0 only
+# for a completed scan, 3 for an observed CWD. Anything else, including sudo
+# refusing or being absent, proves nothing. One find, because this runs per
+# candidate against a 300 s command budget: a readlink per process cost 3 s on a
+# worker with 900 processes. An unreadable CWD prints an empty link.
+rch_cleanup_cwds_as_root() {
+    sudo -n sh -c '
+        find /proc/[0-9]*/cwd -maxdepth 0 -printf "%h %l\n" 2>/dev/null | {
+            rch_seen_process=0
+            while read -r rch_proc_dir rch_process_cwd; do
+                rch_seen_process=1
+                if [ -n "$rch_process_cwd" ]; then
+                    case "$rch_process_cwd" in "$1"|"$1"/*) exit 3;; esac
+                    continue
+                fi
+                rch_process_state=$(awk "/^State:/ { print \$2; exit }" "$rch_proc_dir/status" 2>/dev/null)
+                case "$rch_process_state" in Z|X) continue;; esac
+                [ -d "$rch_proc_dir" ] || continue
+                exit 4
+            done
+            [ "$rch_seen_process" -eq 1 ] || exit 4
+        }
+    ' rch-cleanup-cwds "$1" 2>/dev/null
+}
 rch_cleanup_source_activity() {
     if rch_recent_active=$(find "$1" -type f -mmin -"$2" -print -quit); then
         if [ -n "$rch_recent_active" ]; then
@@ -131,6 +169,11 @@ rch_cleanup_source_activity() {
                 return 1
             fi
             [ -d "$rch_proc_dir" ] || continue
+            if rch_cleanup_cwds_as_root "$1"; then return 0; else rch_process_status=$?; fi
+            if [ "$rch_process_status" -eq 3 ]; then
+                printf 'RCH_CLEANUP_ACTIVITY_HOLD dir=%s reason=cwd\n' "$1" >&2
+                return 1
+            fi
             printf 'RCH_CLEANUP_ACTIVITY_UNKNOWN dir=%s reason=cwds\n' "$1" >&2
             return 2
         fi
@@ -206,6 +249,7 @@ fn build_cleanup_command(
         min_free_gb,
         placement_low_disk_permille(),
         &rch_common::stale_target_reap::source_claim_gc_guard_fragment(),
+        None,
     )
 }
 
@@ -231,6 +275,23 @@ fn disk_starved(pressure: &crate::disk_pressure::PressureAssessment) -> bool {
         )
 }
 
+// Check df's own status before parsing it. An empty or partial result must
+// never put a young cache in the pressure-eviction candidate set.
+const CLEANUP_DISK_MEASUREMENT: &str = r#"
+rch_cleanup_measure_disk() {
+    rch_cleanup_df=$(LC_ALL=C df -Pk "$base") || return 1
+    rch_cleanup_space=$(printf '%s\n' "$rch_cleanup_df" | LC_ALL=C awk '
+        NR == 2 && NF >= 6 && $2 ~ /^[0-9]+$/ && $4 ~ /^-?[0-9]+$/ && $5 ~ /^[0-9]+%$/ {
+            pair = $2 ":" ($4 < 0 ? "0" : $4)
+        }
+        END { if (NR != 2 || pair == "") exit 1; print pair }
+    ') || return 1
+    total_kb=${rch_cleanup_space%:*}
+    available_kb=${rch_cleanup_space#*:}
+    [ "$total_kb" -gt 0 ] && [ "$available_kb" -le "$total_kb" ]
+}
+"#;
+
 fn build_cleanup_command_with_source_guard(
     escaped_base: &str,
     escaped_run_root: &str,
@@ -238,9 +299,19 @@ fn build_cleanup_command_with_source_guard(
     min_free_gb: u64,
     low_disk_permille: u64,
     source_guard: &str,
+    pressure_trigger_gib: Option<u64>,
 ) -> String {
     let max_age_minutes = max_cache_age_hours.saturating_mul(60);
+    // The early trigger changes when we inspect old caches, never which
+    // caches may be removed. Keep that distinction at command construction
+    // so no caller can accidentally enable emergency eviction on this path.
+    let (min_free_gb, low_disk_permille) = if pressure_trigger_gib.is_some() {
+        (0, 0)
+    } else {
+        (min_free_gb, low_disk_permille)
+    };
     let threshold_kb = cleanup_threshold_kb(min_free_gb);
+    let pressure_trigger_kb = cleanup_threshold_kb(pressure_trigger_gib.unwrap_or(0));
     let active_grace_minutes = 5_u64;
     // Worker-side orphan watchdog: a job whose process record is older than
     // this and whose recorded leader is still alive escaped the in-session
@@ -255,26 +326,29 @@ fn build_cleanup_command_with_source_guard(
     // garbage. A launch racing its removal fails typed setup and fails over.
     let empty_run_dir_minutes = 1440_u64;
     format!(
-        "set -u; \
+        "{timing}{scratch}\nset -u; \
          base={base}; \
          max_age_minutes={max_age_minutes}; \
          threshold_kb={threshold_kb}; \
+         pressure_trigger_kb={pressure_trigger_kb}; \
          low_disk_permille={low_disk_permille}; \
          active_grace_minutes={active_grace_minutes}; \
          orphan_after_minutes={orphan_after_minutes}; \
          if [ ! -d \"$base\" ]; then mkdir -p \"$base\"; fi; \
          if physical=$(cd \"$base\" 2>/dev/null && pwd -P); then base=$physical; fi; \
-         total_kb=$(df -Pk \"$base\" 2>/dev/null | awk 'NR==2 {{print $2}}'); \
-         case \"$total_kb\" in ''|*[!0-9]*) total_kb=0 ;; esac; \
+         {disk_measurement}\n\
+         rch_cleanup_measure_disk || {{ printf 'RCH_CLEANUP_DISK_UNKNOWN initial\\n' >&2; exit 1; }}; \
+         before_kb=$available_kb; \
+         if [ \"$pressure_trigger_kb\" -gt 0 ] && [ \"$before_kb\" -gt \"$pressure_trigger_kb\" ]; then \
+           printf 'RCH_CLEANUP_METRICS removed=0 freed_kb=0 before_kb=%s after_kb=%s low_disk=0 remove_errors=0 orphans_killed=0\\n' \"$before_kb\" \"$before_kb\"; exit 0; \
+         fi; \
          ratio_kb=$((total_kb / 1000 * low_disk_permille)); \
          if [ \"$ratio_kb\" -gt \"$threshold_kb\" ]; then threshold_kb=$ratio_kb; fi; \
-         before_kb=$(df -Pk \"$base\" 2>/dev/null | awk 'NR==2 {{print $4}}'); \
-         if [ -z \"$before_kb\" ]; then before_kb=0; fi; \
          removed=0; freed_kb=0; low_disk=0; remove_errors=0; orphans_killed=0; \
          if [ \"$before_kb\" -lt \"$threshold_kb\" ]; then low_disk=1; fi; \
          run_root={run_root}; \
          if [ -d \"$run_root\" ]; then \
-           tally=$(mktemp /tmp/rch-cleanup.XXXXXX); \
+           tally=$(rch_gc_mktemp) || {{ printf 'RCH_CLEANUP_SCRATCH_FAILED tally\\n' >&2; exit 1; }}; \
            if (set -- \"$run_root\"/*/*.pgid\n{identity}\n killed=0; \
              for pgf in \"$@\"; do \
                [ -f \"$pgf\" ] && [ ! -L \"$pgf\" ] || continue; \
@@ -304,17 +378,32 @@ fn build_cleanup_command_with_source_guard(
          {source_guard}\n\
          {activity_guard}\n\
          {source_transaction}\n\
-         candidates=$(mktemp /tmp/rch-cleanup.XXXXXX); \
+         candidates=$(rch_gc_mktemp) || {{ printf 'RCH_CLEANUP_SCRATCH_FAILED candidates\\n' >&2; exit 1; }}; \
          if [ \"$low_disk\" -eq 1 ]; then \
-           find \"$base\" -mindepth 2 -maxdepth 2 -type d -printf '%T@ %p\\n' 2>/dev/null \
-             | sort -n | sed 's/^[^ ]* //' > \"$candidates\"; \
+           {{ \
+             if find \"$base\" -maxdepth 0 -printf '' >/dev/null 2>&1; then \
+               find \"$base\" -mindepth 2 -maxdepth 2 -type d ! -path \"$base/offroot/*\" -printf '%T@ %p\\n' 2>/dev/null; \
+               if [ -d \"$base/offroot\" ]; then \
+                 find \"$base/offroot\" -mindepth 2 -maxdepth 2 -type d -printf '%T@ %p\\n' 2>/dev/null; \
+               fi; \
+             else \
+               find \"$base\" -mindepth 2 -maxdepth 2 -type d ! -path \"$base/offroot/*\" -exec stat -f '%m %N' {{}} + 2>/dev/null; \
+               if [ -d \"$base/offroot\" ]; then \
+                 find \"$base/offroot\" -mindepth 2 -maxdepth 2 -type d -exec stat -f '%m %N' {{}} + 2>/dev/null; \
+               fi; \
+             fi; \
+           }} | TMPDIR=\"${{RCH_GC_SCRATCH:-${{TMPDIR:-/tmp}}}}\" sort -n | sed 's/^[^ ]* //' > \"$candidates\"; \
          else \
-           find \"$base\" -mindepth 2 -maxdepth 2 -type d -mmin +\"$max_age_minutes\" -print 2>/dev/null > \"$candidates\"; \
+           find \"$base\" -mindepth 2 -maxdepth 2 -type d ! -path \"$base/offroot/*\" -mmin +\"$max_age_minutes\" -print 2>/dev/null > \"$candidates\"; \
+           if [ -d \"$base/offroot\" ]; then \
+             find \"$base/offroot\" -mindepth 2 -maxdepth 2 -type d -mmin +\"$max_age_minutes\" -print 2>/dev/null >> \"$candidates\"; \
+           fi; \
          fi; \
          while IFS= read -r dir; do \
            [ -z \"$dir\" ] && continue; \
            [ ! -d \"$dir\" ] && continue; \
            case \"$dir\" in \"$base\"/*) ;; *) continue ;; esac; \
+           case \"$dir\" in \"$base\"/{cargo_cache_prefix}*/*) continue ;; esac; \
            if rch_retained_source_gc_hold \"$dir\"; then \
              printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s\\n' \"$dir\" >&2; continue; \
            else \
@@ -330,6 +419,12 @@ fn build_cleanup_command_with_source_guard(
              printf 'RCH_CLEANUP_ACTIVITY_UNKNOWN dir=%s reason=recent\\n' \"$dir\" >&2; continue; \
            fi; \
            if [ -n \"$recent_active\" ]; then continue; fi; \
+           if [ \"$low_disk\" -eq 1 ]; then \
+             if ! rch_cleanup_measure_disk; then \
+               rm -f \"$candidates\"; printf 'RCH_CLEANUP_DISK_UNKNOWN eviction\\n' >&2; exit 1; \
+             fi; \
+             if [ \"$available_kb\" -ge \"$threshold_kb\" ]; then break; fi; \
+           fi; \
            if rch_cleanup_source_candidate_begin \"$dir\" \"$active_grace_minutes\"; then \
              :; \
            else \
@@ -364,28 +459,32 @@ fn build_cleanup_command_with_source_guard(
            if ! rch_cleanup_source_candidate_end \"$dir\"; then \
              remove_errors=$((remove_errors + 1)); break; \
            fi; \
-           if [ \"$low_disk\" -eq 1 ]; then \
-             current_kb=$(df -Pk \"$base\" 2>/dev/null | awk 'NR==2 {{print $4}}'); \
-             if [ -n \"$current_kb\" ] && [ \"$current_kb\" -ge \"$threshold_kb\" ]; then break; fi; \
-           fi; \
          done < \"$candidates\"; \
          rm -f \"$candidates\"; \
-         after_kb=$(df -Pk \"$base\" 2>/dev/null | awk 'NR==2 {{print $4}}'); \
-         if [ -z \"$after_kb\" ]; then after_kb=0; fi; \
+         if [ -d \"$base/offroot\" ]; then \
+           find \"$base/offroot\" -mindepth 1 -maxdepth 1 -type d -empty -exec rmdir -- {{}} + 2>/dev/null || :; \
+         fi; \
+         rch_cleanup_measure_disk || {{ printf 'RCH_CLEANUP_DISK_UNKNOWN final\\n' >&2; exit 1; }}; \
+         after_kb=$available_kb; \
          printf 'RCH_CLEANUP_METRICS removed=%s freed_kb=%s before_kb=%s after_kb=%s low_disk=%s remove_errors=%s orphans_killed=%s\\n' \"$removed\" \"$freed_kb\" \"$before_kb\" \"$after_kb\" \"$low_disk\" \"$remove_errors\" \"$orphans_killed\"; \
          if [ \"$remove_errors\" -gt 0 ]; then exit 1; fi",
+        timing = rch_common::timing::shell_prefix(),
+        scratch = rch_common::recovery_reserve::GC_SHELL_HELPERS,
         base = escaped_base,
         run_root = escaped_run_root,
         max_age_minutes = max_age_minutes,
         threshold_kb = threshold_kb,
+        pressure_trigger_kb = pressure_trigger_kb,
         low_disk_permille = low_disk_permille,
         active_grace_minutes = active_grace_minutes,
         orphan_after_minutes = orphan_after_minutes,
         empty_run_dir_minutes = empty_run_dir_minutes,
         identity = rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT,
+        disk_measurement = CLEANUP_DISK_MEASUREMENT,
         activity_guard = CLEANUP_SOURCE_ACTIVITY_GUARD,
         source_guard = source_guard,
         source_transaction = CLEANUP_SOURCE_TRANSACTION,
+        cargo_cache_prefix = rch_common::RCH_CARGO_CACHE_PREFIX,
     )
 }
 
@@ -434,6 +533,9 @@ pub struct CacheCleanupScheduler {
     config: CacheCleanupConfig,
     /// Last cleanup time per worker.
     last_cleanup: Arc<RwLock<HashMap<WorkerId, Instant>>>,
+    /// Includes failed early attempts, so an unavailable worker or empty
+    /// candidate set cannot turn pressure polling into an SSH storm.
+    last_attempt: Arc<RwLock<HashMap<WorkerId, Instant>>>,
     /// First observed idle instant per worker (used for idle-threshold gating).
     idle_since: Arc<RwLock<HashMap<WorkerId, Instant>>>,
     /// SSH options for cleanup commands (throwaway fallback path).
@@ -446,12 +548,19 @@ pub struct CacheCleanupScheduler {
 impl CacheCleanupScheduler {
     /// Create a new cache cleanup scheduler.
     pub fn new(pool: WorkerPool, config: CacheCleanupConfig) -> Self {
+        let defaults = SshOptions::default();
+        let ssh_options = SshOptions {
+            connect_timeout: scale_duration(defaults.connect_timeout),
+            command_timeout: scale_duration(defaults.command_timeout),
+            ..defaults
+        };
         Self {
             pool,
             config,
             last_cleanup: Arc::new(RwLock::new(HashMap::new())),
+            last_attempt: Arc::new(RwLock::new(HashMap::new())),
             idle_since: Arc::new(RwLock::new(HashMap::new())),
-            ssh_options: SshOptions::default(),
+            ssh_options,
             ssh_pool: None,
         }
     }
@@ -500,13 +609,25 @@ impl CacheCleanupScheduler {
                 scheduler.config.min_free_gb
             );
 
-            let mut ticker = interval(Duration::from_secs(scheduler.config.interval_secs));
+            let scheduled_interval = Duration::from_secs(scheduler.config.interval_secs.max(1));
+            let mut ticker = interval(scheduled_interval.min(PRESSURE_POLL_INTERVAL));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_scheduled = None;
             loop {
                 ticker.tick().await;
-                let stats = scheduler.run_cleanup_cycle().await;
+                let now = Instant::now();
+                let pass = if last_scheduled
+                    .is_none_or(|last| now.saturating_duration_since(last) >= scheduled_interval)
+                {
+                    last_scheduled = Some(now);
+                    CleanupPass::Scheduled
+                } else {
+                    CleanupPass::Pressure
+                };
+                let stats = scheduler.run_cleanup_cycle(pass).await;
                 if stats.workers_cleaned > 0 || stats.errors > 0 {
                     info!(
-                        "Cache cleanup cycle: checked={}, cleaned={}, skipped={}, errors={}, freed={}MB",
+                        "Cache cleanup cycle ({pass:?}): checked={}, cleaned={}, skipped={}, errors={}, freed={}MB",
                         stats.workers_checked,
                         stats.workers_cleaned,
                         stats.workers_skipped,
@@ -521,7 +642,7 @@ impl CacheCleanupScheduler {
     }
 
     /// Run a single cleanup cycle across all workers.
-    async fn run_cleanup_cycle(&self) -> CleanupStats {
+    async fn run_cleanup_cycle(&self, pass: CleanupPass) -> CleanupStats {
         let mut stats = CleanupStats::default();
         let workers = self.pool.all_workers().await;
 
@@ -536,8 +657,18 @@ impl CacheCleanupScheduler {
                 continue;
             }
 
+            let pressure_trigger = if pass == CleanupPass::Pressure {
+                let Some(trigger) = self.pressure_cleanup_trigger(&worker_state).await else {
+                    stats.workers_skipped += 1;
+                    continue;
+                };
+                Some(trigger)
+            } else {
+                None
+            };
+
             // Perform cleanup
-            match self.cleanup_worker(&worker_state).await {
+            match self.cleanup_worker(&worker_state, pressure_trigger).await {
                 Ok(result) => {
                     if result.success {
                         stats.workers_cleaned += 1;
@@ -561,16 +692,39 @@ impl CacheCleanupScheduler {
         stats
     }
 
+    /// Early cleanup follows the scheduler's live warning floor, but grants
+    /// only the existing age-based prune. It never raises the emergency floor
+    /// that permits younger idle caches to be evicted by a scheduled sweep.
+    async fn pressure_cleanup_trigger(&self, worker_state: &WorkerState) -> Option<u64> {
+        let worker_id = worker_state.config.read().await.id.clone();
+        if self
+            .last_attempt
+            .read()
+            .await
+            .get(&worker_id)
+            .is_some_and(|last| last.elapsed() < PRESSURE_RETRY_INTERVAL)
+        {
+            return None;
+        }
+        // Use the same expiring, endpoint-bound observation as disk admission.
+        // CPU telemetry or pressure reevaluation cannot refresh this evidence.
+        let capacity = worker_state.disk_capacity_observation().await?;
+        let free_gib = capacity.current_free_gib(worker_id.as_str())?;
+        let policy = crate::disk_pressure::DiskPressurePolicyConfig::configured();
+        let trigger = self
+            .config
+            .min_free_gb
+            .max(policy.warning_free_gb.ceil() as u64);
+        (free_gib <= trigger).then_some(trigger)
+    }
+
     /// Check if a worker is eligible for cleanup.
     async fn is_worker_eligible(&self, worker_state: &WorkerState) -> bool {
         let worker_id = worker_state.config.read().await.id.clone();
-
-        // Check worker status
-        let status = worker_state.status().await;
-        if status != WorkerStatus::Healthy {
+        if !worker_state.background_disk_recovery_allowed().await {
             debug!(
-                "Worker {:?} not healthy (status={:?}), skipping cleanup",
-                worker_id, status
+                "Worker {} is unavailable for background disk recovery, skipping cleanup",
+                worker_id
             );
             self.idle_since.write().await.remove(&worker_id);
             return false;
@@ -584,7 +738,13 @@ impl CacheCleanupScheduler {
         // every starved one). The script protects live trees itself (recent
         // activity, retention holds, the source registry), so a starved
         // worker is swept while it drains.
-        let disk_starved = disk_starved(&worker_state.pressure_assessment().await);
+        // Registry pressure can precede a disk telemetry update, and a spent
+        // reserve can await checked claim retirement after bytes were freed.
+        // Both require recovery without waiting for idle slots. The worker
+        // predicate above still enforces current endpoint, admin and circuit
+        // evidence; neither condition authorizes deleting an active tree.
+        let disk_starved = disk_starved(&worker_state.pressure_assessment().await)
+            || worker_state.registry_storage_pressure().await.is_some();
 
         // Check if worker is busy (has active slots)
         let used_slots = worker_state.used_slots();
@@ -615,47 +775,76 @@ impl CacheCleanupScheduler {
             }
         }
 
-        // Check circuit breaker state
-        let circuit_state = worker_state.circuit_state().await;
-        if circuit_state != Some(rch_common::CircuitState::Closed) {
-            debug!(
-                "Worker {} circuit not closed ({:?}), skipping cleanup",
-                worker_id, circuit_state
-            );
-            return false;
-        }
-
-        true
+        // Recheck after the asynchronous telemetry/idle observations. The
+        // actual SSH call also retains its revocable background permit.
+        worker_state.background_disk_recovery_allowed().await
     }
 
     /// Perform cleanup on a single worker.
-    async fn cleanup_worker(&self, worker_state: &WorkerState) -> anyhow::Result<CleanupResult> {
+    async fn cleanup_worker(
+        &self,
+        worker_state: &WorkerState,
+        pressure_trigger_gib: Option<u64>,
+    ) -> anyhow::Result<CleanupResult> {
+        let mut admission = worker_state
+            .background_probe()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("worker background connections are suspended"))?;
         let start = Instant::now();
         let config = worker_state.config.read().await.clone();
+        let remote_base = staging_gc_base(&config, &self.config.remote_base)?;
 
         info!(
-            "Starting cache cleanup on worker {} (max_age={}h, min_free={}GB)",
-            config.id, self.config.max_cache_age_hours, self.config.min_free_gb
+            "Starting cache cleanup on worker {} (max_age={}h, min_free={}GB, early_pressure_trigger={:?})",
+            config.id,
+            self.config.max_cache_age_hours,
+            self.config.min_free_gb,
+            pressure_trigger_gib
         );
 
         // Build cleanup command:
         // - baseline prune by age
         // - when below disk threshold, escalate and prune oldest caches until threshold is met
-        let remote_base = &self.config.remote_base;
-        let escaped_base = rch_common::ssh_utils::shell_escape_path_with_home(remote_base)
+        let escaped_base = rch_common::ssh_utils::shell_escape_path_with_home(&remote_base)
             .ok_or_else(|| anyhow::anyhow!("Invalid remote_base: contains control characters"))?;
-        let cleanup_script = build_cleanup_command(
-            escaped_base.as_ref(),
-            REMOTE_RUN_ROOT,
-            self.config.max_cache_age_hours,
-            self.config.min_free_gb,
+        let cleanup_script = if let Some(trigger) = pressure_trigger_gib {
+            // An early warning can reclaim old caches, never enlarge the set
+            // of young caches authorized by the existing emergency policy.
+            build_cleanup_command_with_source_guard(
+                escaped_base.as_ref(),
+                REMOTE_RUN_ROOT,
+                self.config.max_cache_age_hours,
+                self.config.min_free_gb,
+                placement_low_disk_permille(),
+                &rch_common::stale_target_reap::source_claim_gc_guard_fragment(),
+                Some(trigger),
+            )
+        } else {
+            build_cleanup_command(
+                escaped_base.as_ref(),
+                REMOTE_RUN_ROOT,
+                self.config.max_cache_age_hours,
+                self.config.min_free_gb,
+            )
+        };
+        let cleanup_script = rch_common::stale_target_reap::with_gc_recovery_reserve(
+            rch_common::stale_target_reap::SOURCE_CLAIM_REGISTRY,
+            &cleanup_script,
         );
         // The worker's login shell may be zsh, which neither word-splits nor
         // tolerates unmatched globs the way the POSIX script expects.
         let cleanup_cmd = format!("sh -c {}", shell_escape::escape(cleanup_script.into()));
 
+        self.last_attempt
+            .write()
+            .await
+            .insert(config.id.clone(), Instant::now());
+
         // Execute cleanup via SSH (pooled warm master when available).
-        let result = self.run_remote(&config, &cleanup_cmd).await?;
+        let result = admission
+            .run(self.run_remote(&config, &cleanup_cmd))
+            .await
+            .ok_or_else(|| anyhow::anyhow!("cleanup cancelled by worker state change"))??;
 
         // Update last cleanup time
         {
@@ -731,7 +920,7 @@ impl CacheCleanupScheduler {
             .await
             .ok_or_else(|| anyhow::anyhow!("Worker {} not found", worker_id))?;
 
-        self.cleanup_worker(&worker_state).await
+        self.cleanup_worker(&worker_state, None).await
     }
 
     /// Get cleanup status for all workers.
@@ -753,7 +942,7 @@ impl CacheCleanupScheduler {
 mod tests {
     use super::*;
     use rch_common::test_guard;
-    use rch_common::{CircuitState, WorkerConfig};
+    use rch_common::{CircuitState, WorkerConfig, WorkerStatus};
 
     #[test]
     fn test_cleanup_config_defaults() {
@@ -931,6 +1120,7 @@ mod tests {
             priority: 50,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         }
     }
 
@@ -1102,6 +1292,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn windows_cleanup_is_skipped_and_manual_cleanup_cannot_bypass_platform_guard() {
+        let pool = WorkerPool::new();
+        let mut config = create_test_worker_config("windows-cleanup");
+        config.tags = vec!["os:WiNdOwS".into()];
+        let worker_id = config.id.clone();
+        pool.add_worker(config).await;
+        let worker = pool.get(&worker_id).await.unwrap();
+        let scheduler = CacheCleanupScheduler::new(
+            pool,
+            CacheCleanupConfig {
+                idle_threshold_secs: 0,
+                // Keep this regression local if the guard is removed:
+                // command construction must fail before any SSH starts.
+                remote_base: "/invalid\nroot".into(),
+                ..Default::default()
+            },
+        );
+        assert!(!scheduler.is_worker_eligible(&worker).await);
+        let stats = scheduler.run_cleanup_cycle(CleanupPass::Scheduled).await;
+        assert_eq!(stats.workers_checked, 1);
+        assert_eq!(stats.workers_skipped, 1);
+        assert_eq!(stats.workers_cleaned, 0);
+        assert_eq!(stats.errors, 0);
+        let error = scheduler.cleanup_worker_now(&worker_id).await.unwrap_err();
+        assert!(error.to_string().contains("Windows collection"), "{error}");
+        assert!(scheduler.last_cleanup.read().await.is_empty());
+        assert!(scheduler.idle_since.read().await.is_empty());
+        assert!(worker.background_probe().await.is_some());
+        assert_eq!(worker.status().await, WorkerStatus::Healthy);
+    }
+
+    #[tokio::test]
+    async fn manual_cleanup_rejects_unsafe_worker_root_before_ssh() {
+        let pool = WorkerPool::new();
+        let mut config = create_test_worker_config("unsafe-cleanup-root");
+        config.remote_base = Some("/".into());
+        let worker_id = config.id.clone();
+        pool.add_worker(config).await;
+        let worker = pool.get(&worker_id).await.unwrap();
+        let scheduler = CacheCleanupScheduler::new(
+            pool,
+            CacheCleanupConfig {
+                // A regression must fail locally rather than open SSH.
+                remote_base: "/invalid\nroot".into(),
+                ..Default::default()
+            },
+        );
+
+        let error = scheduler.cleanup_worker_now(&worker_id).await.unwrap_err();
+        assert!(
+            error.to_string().contains("invalid staging cleanup root"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(worker_id.as_str()), "{error}");
+        assert!(scheduler.last_cleanup.read().await.is_empty());
+        assert!(worker.background_probe().await.is_some());
+        assert_eq!(worker.status().await, WorkerStatus::Healthy);
+    }
+
+    #[tokio::test]
     async fn test_is_worker_eligible_respects_idle_threshold() {
         let pool = WorkerPool::new();
         let config = create_test_worker_config("idle-threshold-worker");
@@ -1130,6 +1380,127 @@ mod tests {
 
         let eligible_after_threshold = scheduler.is_worker_eligible(&worker_state).await;
         assert!(eligible_after_threshold);
+    }
+
+    #[tokio::test]
+    async fn pressure_cleanup_follows_the_warning_floor_on_the_build_disk() {
+        use rch_common::WorkerCapabilities;
+
+        let pool = WorkerPool::new();
+        let scheduler = CacheCleanupScheduler::new(pool, CacheCleanupConfig::default());
+        let worker = WorkerState::new(create_test_worker_config("pressure-floor"));
+        for (free, expected) in [(20.0, Some(25)), (25.0, Some(25)), (26.0, None)] {
+            worker
+                .set_capabilities(WorkerCapabilities {
+                    // An unrelated full /tmp must not select a healthy build disk.
+                    disk_free_gb: Some(1.0),
+                    disk_total_gb: Some(2.0),
+                    build_disk_free_gb: Some(free),
+                    build_disk_total_gb: Some(200.0),
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, expected);
+        }
+
+        let scheduler = CacheCleanupScheduler::new(
+            WorkerPool::new(),
+            CacheCleanupConfig {
+                min_free_gb: 40,
+                ..Default::default()
+            },
+        );
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(40));
+    }
+
+    #[tokio::test]
+    async fn pressure_cleanup_needs_current_capacity_and_does_not_trust_cpu_refresh() {
+        use rch_common::WorkerCapabilities;
+
+        let worker = WorkerState::new(create_test_worker_config("pressure-evidence"));
+        let scheduler =
+            CacheCleanupScheduler::new(WorkerPool::new(), CacheCleanupConfig::default());
+        for free in [None, Some(f64::NAN), Some(-1.0), Some(f64::INFINITY)] {
+            worker
+                .set_capabilities(WorkerCapabilities {
+                    build_disk_free_gb: free,
+                    build_disk_total_gb: Some(200.0),
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, None);
+        }
+
+        worker
+            .set_capabilities(WorkerCapabilities {
+                build_disk_free_gb: Some(20.0),
+                build_disk_total_gb: Some(200.0),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(25));
+        let mut config = create_test_worker_config("pressure-evidence");
+        config.host = "replacement.example.com".into();
+        worker.update_config(config).await;
+        worker
+            .set_pressure_assessment(crate::disk_pressure::PressureAssessment {
+                build_disk_free_gb: Some(20.0),
+                telemetry_fresh: true,
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, None);
+    }
+
+    #[tokio::test]
+    async fn pressure_cleanup_preserves_idle_gates_and_backs_off_after_any_attempt() {
+        use rch_common::WorkerCapabilities;
+
+        let pool = WorkerPool::new();
+        let worker_id = WorkerId::new("pressure-retry");
+        pool.add_worker(create_test_worker_config(worker_id.as_str()))
+            .await;
+        let worker = pool.get(&worker_id).await.unwrap();
+        assert!(worker.reserve_slots(1).await);
+        worker
+            .set_capabilities(WorkerCapabilities {
+                build_disk_free_gb: Some(20.0),
+                build_disk_total_gb: Some(200.0),
+                ..Default::default()
+            })
+            .await;
+        let scheduler = CacheCleanupScheduler::new(pool, CacheCleanupConfig::default());
+        let busy = scheduler.run_cleanup_cycle(CleanupPass::Pressure).await;
+        assert_eq!(busy.workers_skipped, 1);
+        assert_eq!(busy.errors, 0);
+        assert!(scheduler.last_attempt.read().await.is_empty());
+
+        worker.release_slots(1).await;
+        let newly_idle = scheduler.run_cleanup_cycle(CleanupPass::Pressure).await;
+        assert_eq!(newly_idle.workers_skipped, 1);
+        assert_eq!(newly_idle.errors, 0);
+        scheduler
+            .idle_since
+            .write()
+            .await
+            .insert(worker_id.clone(), Instant::now() - Duration::from_secs(120));
+        assert!(scheduler.is_worker_eligible(&worker).await);
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(25));
+
+        scheduler
+            .last_attempt
+            .write()
+            .await
+            .insert(worker_id.clone(), Instant::now());
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, None);
+        let deferred = scheduler.run_cleanup_cycle(CleanupPass::Pressure).await;
+        assert_eq!(deferred.workers_skipped, 1);
+        assert_eq!(deferred.errors, 0);
+        scheduler.last_attempt.write().await.insert(
+            worker_id,
+            Instant::now() - PRESSURE_RETRY_INTERVAL - Duration::from_secs(1),
+        );
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(25));
     }
 
     #[tokio::test]
@@ -1201,6 +1572,47 @@ mod tests {
             worker.set_pressure_assessment(other).await;
             assert!(!scheduler.is_worker_eligible(&worker).await, "{reason}");
         }
+    }
+
+    #[tokio::test]
+    async fn confirmed_registry_pressure_bypasses_busy_and_idle_delays_only_for_recovery() {
+        use crate::workers::RegistryStoragePressure;
+
+        let pool = WorkerPool::new();
+        pool.add_worker(create_test_worker_config("registry-recovery"))
+            .await;
+        let worker = pool.get(&WorkerId::new("registry-recovery")).await.unwrap();
+        let scheduler = CacheCleanupScheduler::new(pool, CacheCleanupConfig::default());
+        assert!(worker.reserve_slots(1).await);
+        let endpoint = worker.endpoint_snapshot().await;
+        let network = worker.background_probe().await.unwrap();
+        worker.apply_health_status(WorkerStatus::Unreachable).await;
+        assert!(!scheduler.is_worker_eligible(&worker).await);
+
+        for reason in [
+            RegistryStoragePressure::NoSpace,
+            RegistryStoragePressure::RecoveryPending,
+        ] {
+            assert!(
+                worker
+                    .record_registry_storage_pressure(&endpoint, &network, Some(reason))
+                    .await
+            );
+            assert!(scheduler.is_worker_eligible(&worker).await);
+            assert_eq!(worker.used_slots(), 1, "existing ownership is retained");
+            assert_eq!(worker.status().await, WorkerStatus::Unreachable);
+            assert!(
+                !worker.reserve_slots(1).await,
+                "recovery cannot admit builds"
+            );
+        }
+
+        assert!(
+            worker
+                .record_registry_storage_pressure(&endpoint, &network, None)
+                .await
+        );
+        assert!(!scheduler.is_worker_eligible(&worker).await);
     }
 
     #[tokio::test]
@@ -1302,7 +1714,7 @@ mod tests {
         let config = CacheCleanupConfig::default();
         let scheduler = CacheCleanupScheduler::new(pool, config);
 
-        let stats = scheduler.run_cleanup_cycle().await;
+        let stats = scheduler.run_cleanup_cycle(CleanupPass::Scheduled).await;
 
         assert_eq!(stats.workers_checked, 0);
         assert_eq!(stats.workers_cleaned, 0);
@@ -1328,7 +1740,7 @@ mod tests {
         let cleanup_config = CacheCleanupConfig::default();
         let scheduler = CacheCleanupScheduler::new(pool, cleanup_config);
 
-        let stats = scheduler.run_cleanup_cycle().await;
+        let stats = scheduler.run_cleanup_cycle(CleanupPass::Scheduled).await;
 
         assert_eq!(stats.workers_checked, 2);
         assert_eq!(stats.workers_cleaned, 0);
@@ -1721,14 +2133,42 @@ exec 9>"$__gc_source_registry/metadata.lock"; flock -x 9;
     [ -z "$__gc_reservation" ];
 ) &
 child=$!;
+rch_test_process_identity() {
+    if IFS= read -r rch_test_stat < "/proc/$1/stat"; then :; else return 1; fi;
+    rch_test_fields=${rch_test_stat##*) };
+    set -- $rch_test_fields;
+    [ "$#" -ge 20 ] || return 1;
+    rch_test_parent=$2;
+    shift 19;
+    printf '%s:%s\n' "$rch_test_parent" "$1";
+};
+child_identity=$(rch_test_process_identity "$child");
 attempt=0;
 waiter_seen=0;
 while [ "$waiter_seen" -eq 0 ]; do
-    children=$(cat "/proc/$child/task/$child/children");
+    [ "$(rch_test_process_identity "$child")" = "$child_identity" ] || exit 12;
+    if [ -r "/proc/$child/task/$child/children" ]; then
+        children=$(cat "/proc/$child/task/$child/children");
+    else
+        # Some Linux /proc mounts omit the optional task/children interface.
+        # Enumerate only this still-owned parent's direct children instead.
+        children="";
+        for process_dir in /proc/[0-9]*; do
+            process_id=${process_dir##*/};
+            if process_identity=$(rch_test_process_identity "$process_id" 2>/dev/null) &&
+               [ "${process_identity%%:*}" = "$child" ]; then
+                children="$children $process_id";
+            fi;
+        done;
+    fi;
+    [ "$(rch_test_process_identity "$child")" = "$child_identity" ] || exit 12;
     for waiter in $children; do
-        if name=$(cat "/proc/$waiter/comm") && [ "$name" = flock ] &&
+        if waiter_identity=$(rch_test_process_identity "$waiter" 2>/dev/null) &&
+           [ "${waiter_identity%%:*}" = "$child" ] &&
+           name=$(cat "/proc/$waiter/comm") && [ "$name" = flock ] &&
            descriptor=$(readlink "/proc/$waiter/fd/8") &&
-           [ "$descriptor" = "$__gc_source_registry/metadata.lock" ]; then
+           [ "$descriptor" = "$__gc_source_registry/metadata.lock" ] &&
+           [ "$(rch_test_process_identity "$waiter")" = "$waiter_identity" ]; then
             waiter_seen=1; break;
         fi;
     done;
@@ -1892,6 +2332,178 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         assert_eq!(std::fs::read(&original).unwrap(), b"original process input");
     }
 
+    /// Put stub executables first on PATH, so the guard meets the sudo (and
+    /// readlink) of a worker where the ssh user is not root, on any test host.
+    #[cfg(target_os = "linux")]
+    fn activity_guard_stubs(stubs: &[(&str, &str)]) -> (std::path::PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = tempfile::Builder::new()
+            .prefix("cleanup-stub-bin-")
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap()
+            .keep();
+        for (name, body) in stubs {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        (bin, path)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_activity_rests_an_unreadable_cwd_on_the_root_scan_verdict() {
+        let candidate = tempfile::Builder::new()
+            .prefix("cleanup-unreadable-cwd-")
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap()
+            .keep()
+            .canonicalize()
+            .unwrap();
+        // Every process reads as another user's, whatever user runs this test.
+        let script = format!(
+            "{CLEANUP_SOURCE_ACTIVITY_GUARD}\n\
+             rch_cleanup_bound_process_cwd() {{ return 2; }}\n\
+             rch_cleanup_source_activity \"$1\" 5"
+        );
+        for (sudo_status, expected, diagnostic) in [
+            (0, 0, None),
+            (3, 1, Some("RCH_CLEANUP_ACTIVITY_HOLD")),
+            // sudo refused, absent, or a scan that could not finish.
+            (1, 2, Some("RCH_CLEANUP_ACTIVITY_UNKNOWN")),
+            (127, 2, Some("RCH_CLEANUP_ACTIVITY_UNKNOWN")),
+            (4, 2, Some("RCH_CLEANUP_ACTIVITY_UNKNOWN")),
+        ] {
+            let (bin, path) = activity_guard_stubs(&[(
+                "sudo",
+                &format!(
+                    "printf '%s\\n' \"$1\" \"$#\" \"${{6}}\" >> \"$(dirname \"$0\")/calls\"\nexit {sudo_status}"
+                ),
+            )]);
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script, "activity-guard"])
+                .arg(&candidate)
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            match diagnostic {
+                Some(line) => assert!(stderr.contains(line), "{output:?}"),
+                None => assert!(!stderr.contains("RCH_CLEANUP_ACTIVITY"), "{output:?}"),
+            }
+            // One non-interactive scan per candidate, handed the path as data.
+            assert_eq!(
+                std::fs::read_to_string(bin.join("calls")).unwrap(),
+                format!("-n\n6\n{}\n", candidate.display())
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_root_scan_finds_a_live_cwd_and_never_calls_an_unreadable_process_idle() {
+        use std::process::{Command, Stdio};
+
+        const SUDO: &str = "[ \"$1\" = -n ] || exit 64\nshift\nexec \"$@\"";
+        let parent = tempfile::Builder::new()
+            .prefix("cleanup-root-scan-")
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap()
+            .keep()
+            .canonicalize()
+            .unwrap();
+        // Quoting matters: this path must match only as a literal.
+        let candidate = parent.join("mirror [a] *");
+        let nested = candidate.join("src");
+        let neighbour = parent.join("mirror [a] *-next");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&neighbour).unwrap();
+        let script = format!("{CLEANUP_SOURCE_ACTIVITY_GUARD}\nrch_cleanup_cwds_as_root \"$1\"");
+        let scan = |path: &str| {
+            Command::new("sh")
+                .args(["-c", &script, "root-scan"])
+                .arg(&candidate)
+                .env("PATH", path)
+                .output()
+                .unwrap()
+                .status
+                .code()
+        };
+        let sleeper = |cwd: &std::path::Path| {
+            Command::new("sleep")
+                .arg("120")
+                .current_dir(cwd)
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        // As root, a readable CWD is real and every other process reads clean.
+        let (_, as_root) = activity_guard_stubs(&[
+            ("sudo", SUDO),
+            (
+                "find",
+                "/usr/bin/find \"$@\" 2>/dev/null | while read -r p c; do\n\
+                 printf '%s %s\\n' \"$p\" \"${c:-/}\"\n\
+                 done",
+            ),
+        ]);
+        assert_eq!(scan(as_root.as_str()), Some(0));
+        for (cwd, expected) in [(&candidate, 3), (&nested, 3), (&neighbour, 0)] {
+            let mut planted = sleeper(cwd);
+            let verdict = scan(as_root.as_str());
+            planted.kill().unwrap();
+            planted.wait().unwrap();
+            assert_eq!(verdict, Some(expected), "{cwd:?}");
+        }
+
+        // A live process root still cannot read is not idle; once it is a
+        // kernel zombie the same failed read is no evidence of activity.
+        let mut unreadable = sleeper(&parent);
+        let (_, fails_for_one) = activity_guard_stubs(&[
+            ("sudo", SUDO),
+            (
+                "find",
+                &format!(
+                    "/usr/bin/find \"$@\" 2>/dev/null | while read -r p c; do\n\
+                     case \"$p\" in /proc/{}) c=;; *) c=${{c:-/}};; esac\n\
+                     printf '%s %s\\n' \"$p\" \"$c\"\n\
+                     done",
+                    unreadable.id()
+                ),
+            ),
+        ]);
+        let live_verdict = scan(fails_for_one.as_str());
+        unreadable.kill().unwrap();
+        let status = format!("/proc/{}/status", unreadable.id());
+        for _ in 0..200 {
+            let state = std::fs::read_to_string(&status).unwrap();
+            if state.lines().any(|line| {
+                line.starts_with("State:") && line.split_whitespace().nth(1) == Some("Z")
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let zombie_verdict = scan(fails_for_one.as_str());
+        unreadable.wait().unwrap();
+        assert_eq!(live_verdict, Some(4));
+        assert_eq!(zombie_verdict, Some(0));
+
+        // A find that lists nothing did not scan anything.
+        let (_, no_listing) = activity_guard_stubs(&[("sudo", SUDO), ("find", "exit 1")]);
+        assert_eq!(scan(no_listing.as_str()), Some(4));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn cleanup_source_transaction_failed_retirement_keeps_durable_claim() {
@@ -1942,6 +2554,125 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         assert!(command.contains("remove_errors"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_propagates_policy_to_embedded_observers_over_worker_environment() {
+        let _guard = test_guard!();
+        let base = tempfile::tempdir().expect("private empty cache");
+        let runs = tempfile::tempdir().expect("private empty process records");
+        let scale = rch_common::timing::configured().env_value();
+        // Empty owned trees require no source transaction and never touch
+        // the host's registry or process records.
+        let cleanup = build_cleanup_command_with_source_guard(
+            &shell_escape::escape(base.path().to_string_lossy()),
+            &shell_escape::escape(runs.path().to_string_lossy()),
+            72,
+            0,
+            0,
+            "",
+            None,
+        );
+        let command = format!(
+            "{cleanup}\n{}\nrch_timing_budget 300\n\
+             [ \"$rch_timing_scaled\" -ge 300 ] && \
+             [ \"$rch_timing_scaled\" -le 3000 ] || exit 1\n\
+             printf 'RCH_CLEANUP_EFFECTIVE_SCALE=%s\\n' \"$RCH_TIMING_SCALE\"\n",
+            rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT,
+        );
+        let output = run_cleanup_script(&command, |shell| {
+            shell.env("RCH_TIMING_SCALE", "invalid-worker-environment");
+        });
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("RCH_CLEANUP_METRICS removed=0"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("RCH_CLEANUP_EFFECTIVE_SCALE={scale}\n")),
+            "{stdout}"
+        );
+        assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(runs.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_allocates_every_snapshot_on_the_recovery_filesystem() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().join("cache");
+        let runs = fixture.path().join("runs");
+        let scratch = fixture.path().join("recovery-scratch");
+        for path in [&base, &runs, &scratch] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let unavailable = fixture.path().join("not-a-temporary-directory");
+        std::fs::write(&unavailable, b"temporary storage is unavailable").unwrap();
+        let log = fixture.path().join("scratch-allocations");
+        let cleanup = build_cleanup_command_with_source_guard(
+            &shell_escape::escape(base.to_string_lossy()),
+            &shell_escape::escape(runs.to_string_lossy()),
+            72,
+            0,
+            2000,
+            "",
+            None,
+        );
+        let command = format!(
+            r#"mktemp() {{
+                case "$1" in "$RCH_GC_SCRATCH"/rch-gc.*) ;;
+                    *) printf 'scratch escaped recovery filesystem\n' >&2; return 98;; esac
+                printf '%s\n' "$1" >> "$RCH_TEST_SCRATCH_LOG"
+                command mktemp "$@"
+            }}
+            sort() {{
+                [ "$TMPDIR" = "$RCH_GC_SCRATCH" ] || return 97
+                printf 'sort\n' >> "$RCH_TEST_SCRATCH_LOG"
+                command sort "$@"
+            }}
+            {cleanup}"#
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .env("TMPDIR", &unavailable)
+            .env("RCH_GC_SCRATCH", &scratch)
+            .env("RCH_TEST_SCRATCH_LOG", &log)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("RCH_CLEANUP_METRICS removed=0"));
+        let allocations = std::fs::read_to_string(log).unwrap();
+        assert_eq!(allocations.lines().count(), 3);
+        assert!(allocations.lines().any(|line| line == "sort"));
+        assert_eq!(std::fs::read_dir(scratch).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_snapshot_allocation_failure_before_reporting_success() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cleanup = build_cleanup_command_with_source_guard(
+            &shell_escape::escape(fixture.path().to_string_lossy()),
+            &shell_escape::escape(fixture.path().to_string_lossy()),
+            72,
+            0,
+            0,
+            "",
+            None,
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("mktemp() {{ return 28; }}\n{cleanup}")])
+            .env("RCH_GC_SCRATCH", fixture.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("RCH_CLEANUP_SCRATCH_FAILED tally")
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("RCH_CLEANUP_METRICS"));
+    }
+
     /// Backdate a file far past the 240-minute orphan threshold.
     fn age_record(path: &std::path::Path) {
         let backdated = std::time::SystemTime::now() - std::time::Duration::from_secs(5 * 3600);
@@ -1976,17 +2707,22 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         let record = project.join("41.pgid");
         std::fs::write(&record, b"garbage\n").unwrap();
         age_record(&record);
-        let tools = tempfile::tempdir().unwrap();
-        // The compiled protocol is loaded from a no-argument heredoc read.
-        // Fail only that read; ordinary record/tally readers still use cat.
-        write_shim(
-            tools.path(),
-            "cat",
-            "#!/bin/sh\n[ \"$#\" -gt 0 ] || exit 73\nexec /bin/cat \"$@\"\n",
+        let cleanup = build_cleanup_command_with_source_guard(
+            &shell_escape::escape(base.path().to_string_lossy()),
+            &shell_escape::escape(runs.path().to_string_lossy()),
+            0,
+            0,
+            0,
+            "",
+            None,
         );
-        let (stdout, stderr, code) =
-            run_sweep_with_runs(base.path(), runs.path(), &[tools.path().to_path_buf()]);
-        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        // The diskless bootstrap assigns the literal protocol before loading
+        // it. An inherited read-only binding makes that real shell operation
+        // fail without interfering with record/tally readers later on.
+        let output = run_cleanup_script(&format!("readonly rch_launch_source\n{cleanup}"), |_| {});
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
         assert!(stdout.contains("orphans_killed=0"), "{stdout}");
         assert!(stdout.contains("remove_errors=1"), "{stdout}");
         assert!(
@@ -2075,17 +2811,25 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         // assuming every host observation succeeds. Live-group/cwd cases below
         // still use native ps; these ps replies are explicit protocol fixtures.
         let shim_dir = tempfile::tempdir().expect("process observation shim");
-        // Match the actual platform census. Linux's five columns describe
-        // individual threads; a process-only row cannot prove group absence.
+        // Match the actual platform census. Linux first lists leaders, then
+        // requests individual threads only for a multithreaded target group.
+        // Both replies retain the five-column identity/accounting contract.
         let (arguments, ps_body) = if cfg!(target_os = "macos") {
             ("-axo pid=,pgid=,stat=", darwin)
         } else {
-            ("-e -L -o pid= -o lwp= -o pgid= -o stat= -o nlwp=", linux)
+            ("-e -o pid= -o lwp= -o pgid= -o s= -o nlwp=", linux)
         };
         write_shim(
             shim_dir.path(),
             "ps",
-            &format!("#!/bin/sh\n[ \"$*\" = '{arguments}' ] || exit 97\n{ps_body}\n"),
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                 '{arguments}'|\"-L -q $RCH_CLEANUP_TEST_OBSERVER,2147483000 -o pid= -o lwp= -o pgid= -o stat= -o nlwp=\") ;;\n\
+                 *) exit 97;;\n\
+                 esac\n\
+                 {ps_body}\n"
+            ),
         );
         let (stdout, stderr, code) =
             run_sweep_with_runs(base.path(), runs.path(), &[shim_dir.path().to_path_buf()]);
@@ -2216,6 +2960,21 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             .expect("chmod shim");
     }
 
+    // Full observer and ownership scripts can exceed the kernel's limit for
+    // a single argv string. Keep fixture stdin free, as on the worker.
+    fn run_cleanup_script(
+        script: &str,
+        configure: impl FnOnce(&mut std::process::Command),
+    ) -> std::process::Output {
+        let scripts = tempfile::tempdir().unwrap();
+        let path = scripts.path().join("sweep.sh");
+        std::fs::write(&path, script).unwrap();
+        let mut shell = std::process::Command::new("sh");
+        shell.arg(path);
+        configure(&mut shell);
+        shell.output().expect("run generated cleanup script")
+    }
+
     /// Runs the generated sweep against a scratch tree, optionally with
     /// directories prepended to PATH (for command shims), capturing
     /// stdout, stderr, and exit status.
@@ -2234,7 +2993,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         prepend_path: &[std::path::PathBuf],
     ) -> (String, String, Option<i32>) {
         // A zero ratio keeps low-disk mode independent of the test host's disk.
-        run_sweep_with(base, runs, prepend_path, 0, 0)
+        run_sweep_with(base, runs, prepend_path, 0, 0, 0, None)
     }
 
     fn run_sweep_with(
@@ -2242,7 +3001,9 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         runs: &std::path::Path,
         prepend_path: &[std::path::PathBuf],
         max_cache_age_hours: u64,
+        min_free_gb: u64,
         low_disk_permille: u64,
+        pressure_trigger_gib: Option<u64>,
     ) -> (String, String, Option<i32>) {
         use std::env::{join_paths, split_paths};
         let escaped = format!("'{}'", base.display());
@@ -2263,26 +3024,158 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             &escaped,
             &format!("'{}'", runs.display()),
             max_cache_age_hours,
-            0,
+            min_free_gb,
             low_disk_permille,
             &source_guard,
+            pressure_trigger_gib,
         );
         // Observation fixtures need the identity of the actual cleanup shell.
         let command =
             format!("RCH_CLEANUP_TEST_OBSERVER=$$; export RCH_CLEANUP_TEST_OBSERVER; {command}");
         let mut full_path: Vec<std::path::PathBuf> = prepend_path.to_vec();
         full_path.extend(split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&command)
-            .env("PATH", join_paths(full_path.iter()).expect("join PATH"))
-            .output()
-            .expect("run sweep");
+        let output = run_cleanup_script(&command, |shell| {
+            shell.env("PATH", join_paths(full_path.iter()).expect("join PATH"));
+        });
         (
             String::from_utf8_lossy(&output.stdout).into_owned(),
             String::from_utf8_lossy(&output.stderr).into_owned(),
             output.status.code(),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn early_pressure_cleanup_reclaims_only_old_idle_caches_and_rechecks_disk() {
+        let _guard = test_guard!();
+        for free_gib in [26_u64, 25, 20, 5] {
+            let base = tempfile::tempdir().unwrap();
+            let runs = tempfile::tempdir().unwrap();
+            let bin = tempfile::tempdir().unwrap();
+            let old = base.path().join("repo/.rch-target-pool-old");
+            let young = base.path().join("repo/.rch-target-pool-young");
+            let live = base.path().join("repo/.rch-target-pool-live");
+            let recent = base.path().join("repo/.rch-target-pool-recent");
+            let old_time = std::time::SystemTime::now() - Duration::from_secs(73 * 60 * 60);
+            for cache in [&old, &young, &live, &recent] {
+                std::fs::create_dir_all(cache).unwrap();
+                let artifact = cache.join("artifact");
+                std::fs::write(&artifact, b"cached artifact").unwrap();
+                if cache == &young {
+                    // Inactive longer than the grace period, but younger than
+                    // max_cache_age: early pressure may not authorize it.
+                    age_dir(&artifact);
+                    age_dir(cache);
+                } else {
+                    if cache != &recent {
+                        std::fs::File::open(&artifact)
+                            .unwrap()
+                            .set_modified(old_time)
+                            .unwrap();
+                    }
+                    std::fs::File::open(cache)
+                        .unwrap()
+                        .set_modified(old_time)
+                        .unwrap();
+                }
+            }
+            let mut holder = std::process::Command::new("sleep")
+                .arg("600")
+                .current_dir(&live)
+                .spawn()
+                .unwrap();
+            write_shim(
+                bin.path(),
+                "df",
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'fs {} 1 {} 1% /'\n",
+                    200 * 1024 * 1024,
+                    free_gib * 1024 * 1024,
+                ),
+            );
+            let (stdout, stderr, code) = run_sweep_with(
+                base.path(),
+                runs.path(),
+                &[bin.path().to_owned()],
+                72,
+                10,
+                70,
+                Some(25),
+            );
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+            assert_eq!(code, Some(0), "free={free_gib}: {stdout}{stderr}");
+            assert_eq!(old.exists(), free_gib > 25, "{stdout}{stderr}");
+            let metrics = parse_cleanup_metrics(&stdout).unwrap();
+            assert_eq!(metrics.removed_dirs, u64::from(free_gib <= 25));
+            assert!(!metrics.low_disk_mode, "early cleanup must remain age-only");
+            for preserved in [&young, &live, &recent] {
+                assert_eq!(
+                    std::fs::read(preserved.join("artifact")).unwrap(),
+                    b"cached artifact",
+                    "free={free_gib}, {preserved:?}: {stdout}{stderr}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn incomplete_disk_evidence_cannot_evict_young_caches_or_report_success() {
+        let _guard = test_guard!();
+        for (case, phase) in [
+            ("empty", "initial"),
+            ("malformed", "initial"),
+            ("failed-with-output", "initial"),
+            ("lost-under-pressure", "eviction"),
+            ("lost-at-end", "final"),
+        ] {
+            let base = tempfile::tempdir().unwrap();
+            let runs = tempfile::tempdir().unwrap();
+            let bin = tempfile::tempdir().unwrap();
+            let pool = base.path().join("repo/.rch-target-pool-young");
+            std::fs::create_dir_all(&pool).unwrap();
+            let artifact = pool.join("cached-output");
+            std::fs::write(&artifact, b"keep this output").unwrap();
+            age_dir(&artifact);
+            age_dir(&pool);
+            write_shim(
+                bin.path(),
+                "df",
+                &format!(
+                    r#"#!/bin/sh
+set -eu
+marker="${{0%/*}}/sampled"
+case {case} in
+    empty) exit 0 ;;
+    malformed) printf '%s\n' 'header' 'fs 2000000 100 nope 1% /'; exit 0 ;;
+    failed-with-output) free=5 ;;
+    lost-under-pressure) [ ! -e "$marker" ] || exit 1; free=5 ;;
+    lost-at-end) [ ! -e "$marker" ] || exit 1; free=1900000 ;;
+esac
+: > "$marker"
+printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 2000000 100 $free 1% /"
+[ {case} != failed-with-output ]
+"#
+                ),
+            );
+            let (stdout, stderr, code) = run_sweep_with(
+                base.path(),
+                runs.path(),
+                &[bin.path().to_owned()],
+                72,
+                1,
+                70,
+                None,
+            );
+            assert_eq!(code, Some(1), "{case}: {stdout}{stderr}");
+            assert!(
+                stderr.contains(&format!("RCH_CLEANUP_DISK_UNKNOWN {phase}")),
+                "{case}: {stderr}"
+            );
+            assert!(!stdout.contains("RCH_CLEANUP_METRICS"), "{case}: {stdout}");
+            assert_eq!(std::fs::read(&artifact).unwrap(), b"keep this output");
+        }
     }
 
     /// A worker at or below the placement policy's critical free ratio gets no
@@ -2305,7 +3198,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         std::fs::create_dir_all(pool.join("deps")).expect("pool tree");
         // Past the 5-minute activity grace, far younger than 72 h.
         age_dir(&pool);
-        let (stdout, stderr, code) = run_sweep_with(base.path(), runs.path(), &[], 72, 0);
+        let (stdout, stderr, code) = run_sweep_with(base.path(), runs.path(), &[], 72, 0, 0, None);
         assert_eq!(code, Some(0), "{stdout}{stderr}");
         assert!(
             stdout.contains("removed=0") && stdout.contains("low_disk=0"),
@@ -2313,13 +3206,56 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         );
         assert!(pool.exists());
         // No filesystem has 100% free, so this ratio always demands eviction.
-        let (stdout, stderr, code) = run_sweep_with(base.path(), runs.path(), &[], 72, 1000);
+        let (stdout, stderr, code) =
+            run_sweep_with(base.path(), runs.path(), &[], 72, 0, 1000, None);
         assert_eq!(code, Some(0), "{stdout}{stderr}");
         assert!(
             stdout.contains("removed=1") && stdout.contains("low_disk=1"),
             "{stdout}"
         );
         assert!(!pool.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_preserves_managed_cargo_caches_during_age_and_pressure_sweeps() {
+        let _guard = test_guard!();
+        for low_disk_permille in [0, 1000] {
+            let base = tempfile::tempdir().expect("private staging base");
+            let runs = tempfile::tempdir().expect("private process records");
+            let cache = base.path().join(format!(
+                "{}staging_worker",
+                rch_common::RCH_CARGO_CACHE_PREFIX
+            ));
+            let registry = cache.join("registry");
+            let git = cache.join("git");
+            // A similarly named ordinary project child still belongs to this
+            // collector; only the reserved top-level Cargo cache is excluded.
+            let ordinary = base.path().join("project/rch-cargo-cache-old-generation");
+            for root in [&registry, &git, &ordinary] {
+                std::fs::create_dir_all(root).expect("fixture tree");
+                let state = root.join("cached-state");
+                std::fs::write(&state, b"retained cargo state").expect("fixture bytes");
+                age_dir(&state);
+                age_dir(root);
+            }
+            age_dir(&cache);
+
+            let (stdout, stderr, code) =
+                run_sweep_with(base.path(), runs.path(), &[], 0, 0, low_disk_permille, None);
+            assert_eq!(code, Some(0), "{stdout}{stderr}");
+            assert!(stdout.contains("removed=1"), "{stdout}{stderr}");
+            assert!(
+                !ordinary.exists(),
+                "ordinary staging generations are still reclaimed"
+            );
+            for root in [&registry, &git] {
+                assert_eq!(
+                    std::fs::read(root.join("cached-state")).expect("managed cache retained"),
+                    b"retained cargo state"
+                );
+            }
+        }
     }
 
     /// Without procfs the sweep cannot prove a pool idle, so it keeps it and
@@ -2439,5 +3375,51 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         );
         assert!(stderr.contains(".rch-target-pool-survivor"), "{stderr}");
         assert!(stderr.contains(".rch-target-pool-husk"), "{stderr}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_command_reaps_idle_offroot_mirror_and_keeps_active_or_protected_offroot_mirror() {
+        let _guard = test_guard!();
+        let base = tempfile::tempdir().expect("base");
+        let idle_parent = base.path().join("offroot").join("0123456789abcdef");
+        let idle_mirror = idle_parent.join("idle-clone");
+        std::fs::create_dir_all(idle_mirror.join("src")).expect("idle mirror");
+        let old_file = idle_mirror.join("src/lib.rs");
+        std::fs::write(&old_file, "pub fn old() {}\n").expect("write old file");
+        age_record(&old_file);
+        age_dir(&idle_mirror);
+
+        let kept_parent = base.path().join("offroot").join("fedcba9876543210");
+        let active_mirror = kept_parent.join("active-clone");
+        std::fs::create_dir_all(active_mirror.join("src")).expect("active mirror");
+        std::fs::write(active_mirror.join("src/lib.rs"), "pub fn active() {}\n")
+            .expect("write recent file");
+        age_dir(&active_mirror);
+
+        let protected_mirror = kept_parent.join("protected-clone");
+        std::fs::create_dir_all(protected_mirror.join("src")).expect("protected mirror");
+        let protected_file = protected_mirror.join("src/lib.rs");
+        std::fs::write(&protected_file, "pub fn protected() {}\n").expect("write protected file");
+        age_record(&protected_file);
+        std::fs::write(protected_mirror.join(".sbh-protect"), "hold\n").expect("write sbh protect");
+        age_dir(&protected_mirror);
+
+        let (stdout, stderr, code) = run_sweep(base.path(), &[]);
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        assert!(stdout.contains("removed=1"), "{stdout}{stderr}");
+        assert!(!idle_mirror.exists(), "idle offroot mirror must be reaped");
+        assert!(
+            !idle_parent.exists(),
+            "empty offroot hash parent must be pruned"
+        );
+        assert!(
+            active_mirror.exists(),
+            "offroot mirror with recent activity must be kept"
+        );
+        assert!(
+            protected_mirror.exists(),
+            "offroot mirror with .sbh-protect must be kept"
+        );
     }
 }

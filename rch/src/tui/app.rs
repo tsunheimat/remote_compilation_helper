@@ -852,6 +852,7 @@ mod tests {
         recent_builds: Vec<BuildRecordFromApi>,
     ) -> DaemonFullStatusResponse {
         DaemonFullStatusResponse {
+            admission: None,
             daemon: DaemonInfoFromApi {
                 pid: 1234,
                 uptime_secs: 3600,
@@ -871,6 +872,7 @@ mod tests {
                 severity: "info".to_string(),
                 summary: "all good".to_string(),
                 remediation: None,
+                worker_id: None,
             }],
             alerts: vec![],
             stats: BuildStatsFromApi {
@@ -889,6 +891,7 @@ mod tests {
 
     fn worker_status(id: &str, status: &str, circuit: &str) -> WorkerStatusFromApi {
         WorkerStatusFromApi {
+            source_topology_mismatches: Vec::new(),
             id: id.to_string(),
             host: "worker.local".to_string(),
             user: "builder".to_string(),
@@ -915,6 +918,7 @@ mod tests {
             pressure_telemetry_age_secs: None,
             pressure_telemetry_fresh: None,
             bypass: None,
+            admin_disable: None,
         }
     }
 

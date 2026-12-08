@@ -45,8 +45,13 @@ impl FixtureCommand for Command {
 
 fn write_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
     let _preparation = support::process_setup_guard();
+    use std::io::Write;
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(format!("#!/bin/sh\n{body}").as_bytes())
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
@@ -91,6 +96,61 @@ fn daemon_preparation_scope_requires_current_workspace_and_daemon() {
     ] {
         assert!(support::workspace_args(scope).is_err(), "{scope}");
     }
+}
+
+#[test]
+fn build_info_is_compiled_identity_without_compiler_or_state_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(wrap())
+        .arg("--rabs-build-info")
+        .envs(wrap_env(dir.path()))
+        .env("PATH", dir.path())
+        .env("RCH_BUILD_SOURCE", "runtime-value-must-not-win")
+        .env("RABS_BUILD_IDENTITY", "runtime-value-must-not-win")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema"], 1);
+    assert_eq!(report["kind"], "rabs-build-info");
+    assert_eq!(report["tool"], "rabs-wrap");
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        report["build_identity"],
+        rabs_protocol::release_authorization::default_build_identity()
+    );
+    let expected_source = option_env!("RCH_BUILD_SOURCE").filter(|source| {
+        source.len() == 40
+            && source
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    assert_eq!(
+        report.get("compiled_source"),
+        Some(&serde_json::json!(expected_source))
+    );
+    assert_eq!(report.as_object().unwrap().len(), 6);
+    assert!(
+        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "the identity query must not create breaker or other state"
+    );
+}
+
+#[test]
+fn build_info_as_a_compiler_argument_keeps_exec_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = write_script(dir.path(), "compiler", "printf '%s\\n' \"$1\"\nexit 27\n");
+    let output = Command::new(wrap())
+        .arg(compiler)
+        .arg("--rabs-build-info")
+        .envs(wrap_env(dir.path()))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(27));
+    assert_eq!(output.stdout, b"--rabs-build-info\n");
+    assert!(output.stderr.is_empty());
 }
 
 #[test]
@@ -180,6 +240,144 @@ fn exec_preserves_non_utf8_argv_and_compiler_path() {
             "unrepresentable argv must bypass observation, not alter breaker state"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_archive_fail_open_preserves_real_archives_and_indexing() {
+    // Exercise both installed entry points with the actual archiver. A dead
+    // sidecar must preserve split flags, ordered members and the later index
+    // operation used by cc-rs, even when that operation is not cacheable.
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("rabs-ar");
+    std::os::unix::fs::symlink(wrap(), &alias).unwrap();
+    let mut objects = Vec::new();
+    for (symbol, value) in [("first", 17), ("second", 25)] {
+        let source = dir.path().join(format!("{symbol}.c"));
+        let object = dir.path().join(format!("{symbol}.o"));
+        std::fs::write(
+            &source,
+            format!("int {symbol}(void) {{ return {value}; }}\n"),
+        )
+        .unwrap();
+        let compiled = Command::new("cc")
+            .args(["-c", "-fno-lto"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .output()
+            .expect("native archive regression requires a C compiler");
+        assert!(compiled.status.success(), "{compiled:?}");
+        objects.push(object);
+    }
+    let consumer = dir.path().join("consumer.c");
+    std::fs::write(
+        &consumer,
+        b"int first(void); int second(void); int main(void) { return first()+second()==42 ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    for (number, options) in [
+        vec!["crsD"],
+        vec!["-D", "-cqD"],
+        vec!["cqD", "-D"],
+        vec!["-c", "-q", "-D"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stock = dir.path().join(format!("stock-{number}.a"));
+        let wrapped = dir.path().join(format!("wrapped-{number}.a"));
+        let direct = Command::new("ar")
+            .args(&options)
+            .arg(&stock)
+            .args(&objects)
+            .output()
+            .expect("native archive regression requires ar");
+        assert!(direct.status.success(), "{options:?}: {direct:?}");
+
+        let mut command = if number % 2 == 0 {
+            let mut command = Command::new(wrap());
+            command.args(["--native-ar", "ar"]);
+            command
+        } else {
+            let mut command = Command::new(&alias);
+            command.env("RABS_REAL_AR", "ar");
+            command
+        };
+        let output = command
+            .args(&options)
+            .arg(&wrapped)
+            .args(&objects)
+            .envs(wrap_env(dir.path()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status, direct.status, "{options:?}");
+        assert_eq!(output.stdout, direct.stdout, "{options:?}");
+        assert_eq!(output.stderr, direct.stderr, "{options:?}");
+        assert_eq!(
+            std::fs::read(&wrapped).unwrap(),
+            std::fs::read(&stock).unwrap(),
+            "native argv or archive member order changed: {options:?}",
+        );
+
+        let indexed = Command::new("ar").arg("sD").arg(&stock).output().unwrap();
+        assert!(indexed.status.success(), "{indexed:?}");
+        let indexed_wrapped = Command::new(&alias)
+            .arg("sD")
+            .arg(&wrapped)
+            .env("RABS_REAL_AR", "ar")
+            .envs(wrap_env(dir.path()))
+            .output()
+            .unwrap();
+        assert_eq!(indexed_wrapped.status, indexed.status);
+        assert_eq!(indexed_wrapped.stdout, indexed.stdout);
+        assert_eq!(indexed_wrapped.stderr, indexed.stderr);
+        assert_eq!(
+            std::fs::read(&wrapped).unwrap(),
+            std::fs::read(&stock).unwrap(),
+        );
+        let executable = dir.path().join(format!("consumer-{number}"));
+        let linked = Command::new("cc")
+            .arg(&consumer)
+            .arg(&wrapped)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(linked.status.success(), "{linked:?}");
+        assert!(Command::new(executable).status().unwrap().success());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_archive_failure_preserves_real_tool_status_and_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("missing-input.a");
+    let absent = dir.path().join("missing.o");
+    let direct = Command::new("ar")
+        .arg("crsD")
+        .arg(&archive)
+        .arg(&absent)
+        .output()
+        .expect("native archive regression requires ar");
+    assert!(!direct.status.success());
+    // GNU ar can leave a partial empty archive on failure. Use the SAME state
+    // for both invocations, retaining any original instead of deleting it.
+    if archive.exists() {
+        std::fs::rename(&archive, dir.path().join("failed-stock.a")).unwrap();
+    }
+    let wrapped = Command::new(wrap())
+        .args(["--native-ar", "ar", "crsD"])
+        .arg(&archive)
+        .arg(&absent)
+        .envs(wrap_env(dir.path()))
+        .output()
+        .unwrap();
+    assert_eq!(wrapped.status, direct.status);
+    assert_eq!(wrapped.stdout, direct.stdout);
+    assert_eq!(wrapped.stderr, direct.stderr);
 }
 
 #[test]
@@ -308,6 +506,7 @@ fn busy_breaker_in_another_process_does_not_block_compiler_exec() {
         .args(["--crate-name", "fx"])
         .envs(wrap_env(dir.path()))
         .env("RABS_TEST_COMPILER_MARKER", &marker)
+        .stdin(Stdio::null())
         .fixture_status()
         .unwrap();
     assert_eq!(status.code(), Some(42));
@@ -333,7 +532,10 @@ fn daemon_dead_fails_open_fast_and_breaker_opens_per_model() {
     // test owns the breaker-model semantics.)
     for _ in 0..3 {
         let mut command = Command::new(wrap());
-        command.arg(&fake).args(["--crate-name", "fx"]);
+        command
+            .arg(&fake)
+            .args(["--crate-name", "fx"])
+            .stdin(Stdio::null());
         for (key, value) in &envs {
             command.env(key, value);
         }
@@ -353,7 +555,10 @@ fn daemon_dead_fails_open_fast_and_breaker_opens_per_model() {
     );
     // Open breaker: still fail-open, still success, state stays open.
     let mut command = Command::new(wrap());
-    command.arg(&fake).args(["--crate-name", "fx"]);
+    command
+        .arg(&fake)
+        .args(["--crate-name", "fx"])
+        .stdin(Stdio::null());
     for (key, value) in &envs {
         command.env(key, value);
     }
@@ -489,6 +694,7 @@ fn bound_socket_without_protocol_readiness_is_not_a_healthy_daemon() {
 #[test]
 fn daemon_alive_consult_succeeds_and_breaker_stays_closed() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
     struct OwnedDaemon {
@@ -548,6 +754,16 @@ fn daemon_alive_consult_succeeds_and_breaker_stays_closed() {
         "printf '%s' \"$RABS_TEST_BINARY_ENV\"\nexit 0\n",
     );
     let breaker = dir.path().join("breaker");
+    let read_breaker = || match std::fs::read(&breaker) {
+        Ok(bytes) => rabs_protocol::wrapper_breaker::decode_state(&bytes)
+            .expect("published breaker state must be valid"),
+        // Successful consults can keep the initial fresh state implicit. The
+        // daemon receipts below separately prove that every consult happened.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            rabs_protocol::wrapper_breaker::BreakerState::fresh()
+        }
+        Err(error) => panic!("read breaker state: {error}"),
+    };
     let raw_value = b"binary-\xff\xfe";
     let mut observations = Vec::new();
     for iteration in 0..5 {
@@ -569,17 +785,17 @@ fn daemon_alive_consult_succeeds_and_breaker_stays_closed() {
         command.env(OsString::from_vec(b"RABS_TEST_\xff".to_vec()), "untouched");
         let started = Instant::now();
         let output = command.fixture_output().unwrap();
-        let state = std::fs::read(&breaker).unwrap();
-        observations.push((
-            iteration,
-            started.elapsed(),
-            rabs_protocol::wrapper_breaker::decode_state(&state),
-        ));
+        let state = read_breaker();
+        observations.push((iteration, started.elapsed(), state));
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_eq!(output.stdout.as_slice(), raw_value);
+        assert_eq!(
+            state,
+            rabs_protocol::wrapper_breaker::BreakerState::fresh(),
+            "successful consult must keep the breaker closed-fresh; observations={observations:?}"
+        );
     }
-    let decoded =
-        rabs_protocol::wrapper_breaker::decode_state(&std::fs::read(&breaker).unwrap()).unwrap();
+    let decoded = read_breaker();
     assert_eq!(
         decoded,
         rabs_protocol::wrapper_breaker::BreakerState::fresh(),

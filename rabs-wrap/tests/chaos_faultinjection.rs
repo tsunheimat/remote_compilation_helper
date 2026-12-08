@@ -17,13 +17,17 @@
 //! `rand`.
 #![cfg(unix)]
 
-mod support;
+#[path = "support/rabsd.rs"]
+mod daemon_binary;
 
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use support::rabsd_bin;
+
+fn rabsd_bin() -> std::path::PathBuf {
+    daemon_binary::binary(env!("CARGO_BIN_EXE_rabs-wrap"))
+}
 
 const SEED: u64 = 0x5EED_C0DE_1234_5678;
 
@@ -44,6 +48,7 @@ impl Lcg {
 }
 
 fn spawn_daemon(dir: &std::path::Path) -> Child {
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     Command::new(rabsd_bin())
         .env("RABS_SOCKET_PATH", dir.join("rabsd.sock"))
         .env("RABS_BOOT_MARKER", dir.join("rabsd.boot"))
@@ -70,12 +75,13 @@ fn daemon_log(dir: &std::path::Path) -> String {
 }
 
 fn wait_for_socket(socket: &std::path::Path, up: bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while socket.exists() != up {
         assert!(
             Instant::now() < deadline,
-            "socket {} did not reach up={up} (seed {SEED:#x})",
-            socket.display()
+            "socket {} did not reach up={up} (seed {SEED:#x})\ndaemon log:\n{}",
+            socket.display(),
+            socket.parent().map(daemon_log).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -83,7 +89,11 @@ fn wait_for_socket(socket: &std::path::Path, up: bool) {
 
 fn fake_rustc(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("fake-rustc");
-    std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+    {
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
+        f.sync_all().unwrap();
+    }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }

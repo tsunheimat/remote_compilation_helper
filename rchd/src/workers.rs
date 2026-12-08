@@ -3,21 +3,25 @@
 #![allow(dead_code)] // Scaffold code - methods will be used in future beads
 
 use crate::DaemonContext;
+use crate::admission::{ExecutionRequirements, TOOLCHAIN_PREFLIGHT_TTL};
 use crate::disk_pressure::{
     DiskCapacityObservation, DiskPressurePolicyConfig, DiskSlotPolicy, PressureAssessment,
-    evaluate_pressure_policy,
+    PressureState, refresh_pressure_policy,
 };
-use crate::health::probe_worker_capabilities;
+use crate::health::probe_worker_capabilities_until;
+use rch_common::bypass_record::AdminDisableStore;
+use rch_common::timing::scale_duration;
+use rch_common::types::CircuitSelectionPermit;
 use rch_common::{
-    CircuitBreakerConfig, CircuitState, CircuitStats, WorkerCapabilities, WorkerConfig, WorkerId,
-    WorkerStatus,
+    CircuitBreakerConfig, CircuitState, CircuitStats, RequiredRuntime, WorkerCapabilities,
+    WorkerConfig, WorkerId, WorkerStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{RwLock, RwLockReadGuard, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, RwLockReadGuard, watch};
 use tracing::debug;
 
 // Sized for a *loaded* worker, not an idle one.
@@ -388,15 +392,581 @@ fn lifecycle_accepts_new_builds(lifecycle: WorkerLifecycle) -> bool {
 enum DrainCompletionAction {
     #[default]
     StayDrained,
-    RemoveFromPool,
+    /// The inventory removal itself requested this drain. Reintroducing the
+    /// config may resume it only while no later operator action supersedes it.
+    ResumeOnConfigReturn,
     Disable {
         reason: Option<String>,
     },
 }
 
+/// Transport recovery is independent of both operator intent and capability
+/// quarantine. Current health checks and historical ownership recovery share
+/// this state even after an endpoint leaves the configured inventory.
+#[derive(Debug, Default)]
+struct WorkerTransportState {
+    failures: u32,
+    down: bool,
+    connected: bool,
+    positive_evidence: Option<TransportProbeDeadline>,
+    next_probe: Option<TransportProbeDeadline>,
+}
+
+#[derive(Debug, Clone)]
+struct RecoveryTransportPolicy {
+    circuit: CircuitBreakerConfig,
+    normal_interval: Duration,
+    probe_timeout: Duration,
+}
+
+impl Default for RecoveryTransportPolicy {
+    fn default() -> Self {
+        let health = crate::health::HealthConfig::default();
+        Self {
+            circuit: health.circuit,
+            normal_interval: health.check_interval,
+            probe_timeout: health.check_timeout,
+        }
+    }
+}
+
+/// A transport belongs to immutable connection coordinates, not a mutable
+/// worker ID. Retargeting A -> B -> A must not reset A's outage clock or allow
+/// cancellation and lease recovery to become independent outage probes.
+#[derive(Debug)]
+struct EndpointTransport {
+    state: Mutex<WorkerTransportState>,
+    probe: Arc<Mutex<()>>,
+    recovery: Arc<Mutex<()>>,
+    changes: watch::Sender<u64>,
+    /// Shared by current inventory and historical owners of this endpoint.
+    /// A transport loss invalidates every pre-outage disk observation.
+    disk_capacity_generation: Arc<AtomicU64>,
+}
+
+impl EndpointTransport {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WorkerTransportState::default()),
+            probe: Arc::new(Mutex::new(())),
+            recovery: Arc::new(Mutex::new(())),
+            changes: watch::channel(0).0,
+            disk_capacity_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn revision(&self) -> u64 {
+        *self.changes.borrow()
+    }
+
+    fn revision_guard(&self) -> BackgroundProbe {
+        let changes = self.changes.subscribe();
+        let revision = *changes.borrow();
+        BackgroundProbe {
+            changes,
+            revision,
+            transport: None,
+        }
+    }
+
+    fn revoke(&self) {
+        self.disk_capacity_generation.fetch_add(1, Ordering::AcqRel);
+        self.changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    async fn reset(&self) {
+        let mut state = self.state.lock().await;
+        *state = WorkerTransportState::default();
+        self.revoke();
+    }
+
+    async fn record_result(
+        &self,
+        connected: bool,
+        normal_interval: Duration,
+        circuit: &CircuitBreakerConfig,
+    ) -> (bool, bool) {
+        let mut state = self.state.lock().await;
+        self.record_result_locked(&mut state, connected, normal_interval, circuit)
+    }
+
+    async fn record_probe_result(
+        &self,
+        network: &BackgroundProbe,
+        connected: bool,
+        normal_interval: Duration,
+        circuit: &CircuitBreakerConfig,
+    ) -> Option<(bool, bool)> {
+        let mut state = self.state.lock().await;
+        network
+            .is_current()
+            .then(|| self.record_result_locked(&mut state, connected, normal_interval, circuit))
+    }
+
+    async fn record_probe_result_until(
+        &self,
+        network: &BackgroundProbe,
+        connected: bool,
+        normal_interval: Duration,
+        circuit: &CircuitBreakerConfig,
+        deadline: tokio::time::Instant,
+    ) -> Option<(bool, bool)> {
+        let observed_at = tokio::time::Instant::now();
+        if observed_at >= deadline {
+            return None;
+        }
+        let positive_evidence = connected.then_some(TransportProbeDeadline {
+            started_at: observed_at,
+            interval: normal_interval,
+        });
+        let mut state = tokio::time::timeout_at(deadline, self.state.lock())
+            .await
+            .ok()?;
+        if tokio::time::Instant::now() >= deadline
+            || !network.is_current()
+            || positive_evidence.is_some_and(|evidence| evidence.remaining().is_zero())
+        {
+            return None;
+        }
+        let outcome = self.record_result_locked(&mut state, connected, normal_interval, circuit);
+        // Publication contention consumes the proof's lifetime. Keep the
+        // existing intervals without renewing freshness or delaying a recovered
+        // endpoint's next probe beyond the observation's original due time.
+        state.positive_evidence = positive_evidence;
+        if connected && outcome.0 {
+            state.next_probe = positive_evidence;
+        }
+        Some(outcome)
+    }
+
+    fn record_result_locked(
+        &self,
+        state: &mut WorkerTransportState,
+        connected: bool,
+        normal_interval: Duration,
+        circuit: &CircuitBreakerConfig,
+    ) -> (bool, bool) {
+        let was_down = state.down;
+        state.connected = connected;
+        state.positive_evidence = connected.then(|| TransportProbeDeadline::new(normal_interval));
+        if connected {
+            state.failures = 0;
+            state.down = false;
+        } else {
+            state.failures = state.failures.saturating_add(1);
+            state.down |= state.failures >= circuit.failure_threshold.max(1);
+        }
+        let down = state.down;
+        if down || was_down {
+            state.next_probe = Some(TransportProbeDeadline::new(if down {
+                circuit.recovery_probe_interval()
+            } else {
+                normal_interval
+            }));
+        }
+        if !connected {
+            // All producers, including a current worker reintroduced during a
+            // historical probe, lose their old network permission together.
+            self.revoke();
+        }
+        (was_down, down)
+    }
+
+    async fn historical_recovery_eligible(&self) -> bool {
+        if self.recovery.try_lock().is_err() {
+            return false;
+        }
+        let state = self.state.lock().await;
+        let due = state
+            .next_probe
+            .is_none_or(|deadline| deadline.remaining().is_zero());
+        (state.connected
+            && !state.down
+            && state
+                .positive_evidence
+                .is_some_and(|evidence| !evidence.remaining().is_zero()))
+            || (due && self.probe.try_lock().is_ok())
+    }
+}
+
+#[derive(Debug, Default)]
+struct EndpointTransports {
+    endpoints: std::sync::Mutex<HashMap<WorkerEndpointIdentity, Arc<EndpointTransport>>>,
+}
+
+impl EndpointTransports {
+    fn get(&self, config: &WorkerConfig) -> Arc<EndpointTransport> {
+        let identity = WorkerEndpointIdentity::from_config(config);
+        let mut endpoints = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(transport) = endpoints.get(&identity) {
+            return transport.clone();
+        }
+        // A failed or unproven endpoint must retain its threshold and slow
+        // cadence even once the next probe becomes due. Only expired positive
+        // evidence with no worker/operation owner is safe to forget.
+        endpoints.retain(|_, transport| {
+            if Arc::strong_count(transport) != 1 {
+                return true;
+            }
+            let Ok(state) = transport.state.try_lock() else {
+                return true;
+            };
+            !(state.connected
+                && !state.down
+                && state.failures == 0
+                && state
+                    .positive_evidence
+                    .is_some_and(|evidence| evidence.remaining().is_zero()))
+        });
+        endpoints
+            .entry(identity)
+            .or_insert_with(|| Arc::new(EndpointTransport::new()))
+            .clone()
+    }
+}
+
+/// Store elapsed-time arithmetic instead of adding an operator-supplied u64
+/// duration to Instant. Overflow must never turn a long interval into a probe
+/// that appears immediately due.
+#[derive(Debug, Clone, Copy)]
+struct TransportProbeDeadline {
+    started_at: tokio::time::Instant,
+    interval: Duration,
+}
+
+impl TransportProbeDeadline {
+    fn new(interval: Duration) -> Self {
+        Self {
+            started_at: tokio::time::Instant::now(),
+            interval,
+        }
+    }
+
+    fn remaining(self) -> Duration {
+        self.interval.saturating_sub(self.started_at.elapsed())
+    }
+}
+
+/// Revocable permission for background network I/O. A disable, outage or
+/// endpoint replacement cancels the future (and its owned SSH child) rather
+/// than letting a queued operation dial after the operator's acknowledgement.
+#[derive(Debug, Clone)]
+pub(crate) struct BackgroundProbe {
+    changes: watch::Receiver<u64>,
+    revision: u64,
+    transport: Option<(watch::Receiver<u64>, u64)>,
+}
+
+impl BackgroundProbe {
+    pub(crate) fn is_current(&self) -> bool {
+        *self.changes.borrow() == self.revision
+            && self
+                .transport
+                .as_ref()
+                .is_none_or(|(changes, revision)| *changes.borrow() == *revision)
+    }
+
+    /// Fence one synchronous commit against both worker and shared-transport
+    /// revocation. The operation must not await or reborrow either watch: a
+    /// queued writer could otherwise block that nested read indefinitely.
+    fn with_current<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
+        let current = self.changes.borrow();
+        if *current != self.revision {
+            return None;
+        }
+        let transport = self
+            .transport
+            .as_ref()
+            .map(|(changes, revision)| (changes.borrow(), *revision));
+        if transport
+            .as_ref()
+            .is_some_and(|(current, revision)| **current != *revision)
+        {
+            return None;
+        }
+        Some(operation())
+    }
+
+    /// Boxes `operation` before any state machine captures it: as an
+    /// `async fn` parameter it was stored twice (argument and select arm),
+    /// and every probe caller inlined both copies up the selection, health
+    /// and cleanup chains until debug test stacks overflowed (bd-4ncr5).
+    pub(crate) fn run<F: std::future::Future>(
+        &mut self,
+        operation: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>> {
+        let operation = Box::pin(operation);
+        async move {
+            if !self.is_current() {
+                return None;
+            }
+            let result = tokio::select! {
+                biased;
+                _ = self.changes.changed() => None,
+                () = async {
+                    match &mut self.transport {
+                        Some((changes, _)) => { let _ = changes.changed().await; }
+                        None => std::future::pending().await,
+                    }
+                } => None,
+                result = operation => Some(result),
+            };
+            self.is_current().then_some(result).flatten()
+        }
+    }
+}
+
+pub(crate) struct HealthProbePermit {
+    pub(crate) network: BackgroundProbe,
+    pub(crate) endpoint: WorkerEndpointSnapshot,
+    /// Recovery uses a fresh, bounded connection rather than reviving either
+    /// warm pool before the worker has proved it can run a command.
+    pub(crate) isolated: bool,
+    transport: Arc<EndpointTransport>,
+    _singleflight: OwnedMutexGuard<()>,
+}
+
+/// A completed registry probe established storage pressure or an intact
+/// pending recovery claim, rather than an unavailable transport, unsafe
+/// namespace, or unknown recovery state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistryStoragePressure {
+    InsufficientHeadroom,
+    NoSpace,
+    QuotaExhausted,
+    RecoveryPending,
+}
+
+/// The daemon's collection scripts use POSIX process and descriptor snapshots.
+/// Git for Windows can provide those commands without exposing native Cargo
+/// processes, so successful snapshots there cannot authorize deletion. Keep
+/// this check on the config actually used to dispatch every mutating sweep,
+/// including an explicitly requested cleanup that skips scheduling policy.
+pub(crate) fn ensure_posix_gc_worker(config: &WorkerConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        rch_common::types::declared_os(&config.tags).as_deref() != Some("windows"),
+        "Windows collection is unavailable without native process/handle and durable ownership checks; use rch gc --dry-run for inventory"
+    );
+    Ok(())
+}
+
+/// Resolve the staging root used by this worker's isolated jobs.
+/// The worker override replaces the fallback; selecting it does not authorize
+/// broader scans or waive the source ownership and activity checks.
+pub(crate) fn staging_gc_base(config: &WorkerConfig, fallback: &str) -> anyhow::Result<String> {
+    ensure_posix_gc_worker(config)?;
+    let base = config.remote_base.as_deref().unwrap_or(fallback);
+    rch_common::types::validate_worker_remote_base(base, None).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid staging cleanup root for worker {}: {error}",
+            config.id
+        )
+    })
+}
+
+#[derive(Debug, Clone)]
+struct RegistryStoragePressureEvidence {
+    reason: RegistryStoragePressure,
+    endpoint_generation: u64,
+    network: BackgroundProbe,
+}
+
+/// Speculative admission is side-effect free. The operation lane and any due
+/// historical probe are claimed only when `run` is polled under the caller's
+/// stable worker-ID administrative permit.
+pub(crate) struct OwnedRecoveryPermit {
+    endpoint: WorkerConfig,
+    transport: Arc<EndpointTransport>,
+    policy: RecoveryTransportPolicy,
+    current: Option<BackgroundProbe>,
+    health_changes: watch::Sender<u64>,
+}
+
+/// The health monitor may have skipped a reintroduced endpoint while its
+/// historical probe held this lane. Wake it after releasing the mutex even
+/// when the probe future is cancelled, without resetting the shared deadline.
+struct HistoricalProbeFlight {
+    singleflight: Option<OwnedMutexGuard<()>>,
+    health_changes: watch::Sender<u64>,
+}
+
+impl Drop for HistoricalProbeFlight {
+    fn drop(&mut self) {
+        // Notify only once the monitor can acquire the lane; notifying first
+        // could make it observe a busy lane and sleep through the next probe.
+        drop(self.singleflight.take());
+        self.health_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+}
+
+impl OwnedRecoveryPermit {
+    pub(crate) async fn run<F: std::future::Future>(&mut self, operation: F) -> Option<F::Output> {
+        let endpoint = self.endpoint.clone();
+        let timeout = self.policy.probe_timeout;
+        self.run_with_probe(
+            operation,
+            crate::health::probe_owned_recovery_transport(&endpoint, timeout),
+        )
+        .await
+    }
+
+    /// Preserve one cancellation deadline through admission, historical
+    /// transport proof, publication, and the authorized recovery operation.
+    pub(crate) async fn run_until<F: std::future::Future>(
+        &mut self,
+        operation: F,
+        deadline: tokio::time::Instant,
+    ) -> Option<F::Output> {
+        let endpoint = self.endpoint.clone();
+        let timeout = self.policy.probe_timeout;
+        self.run_with_probe_before(
+            operation,
+            crate::health::probe_owned_recovery_transport_until(&endpoint, timeout, deadline),
+            Some(deadline),
+        )
+        .await
+    }
+
+    async fn run_with_probe<F: std::future::Future, P: std::future::Future<Output = bool>>(
+        &mut self,
+        operation: F,
+        probe: P,
+    ) -> Option<F::Output> {
+        self.run_with_probe_before(operation, probe, None).await
+    }
+
+    async fn run_with_probe_before<
+        F: std::future::Future,
+        P: std::future::Future<Output = bool>,
+    >(
+        &mut self,
+        operation: F,
+        probe: P,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<F::Output> {
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return None;
+        }
+        let operation = self.run_with_probe_admitted(operation, probe, deadline);
+        match deadline {
+            Some(deadline) => tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => None,
+                result = operation => result.filter(|_| tokio::time::Instant::now() < deadline),
+            },
+            None => operation.await,
+        }
+    }
+
+    async fn run_with_probe_admitted<
+        F: std::future::Future,
+        P: std::future::Future<Output = bool>,
+    >(
+        &mut self,
+        operation: F,
+        probe: P,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<F::Output> {
+        let in_budget = || deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline);
+        if !in_budget() {
+            return None;
+        }
+        let _operation = self.transport.recovery.clone().try_lock_owned().ok()?;
+        if let Some(current) = &mut self.current {
+            if !current.is_current() || self.transport.state.lock().await.down || !in_budget() {
+                return None;
+            }
+            return current.run(operation).await;
+        }
+
+        let mut network = self.transport.revision_guard();
+        let needs_probe = {
+            let state = self.transport.state.lock().await;
+            if !in_budget() {
+                return None;
+            }
+            !(state.connected
+                && !state.down
+                && state
+                    .positive_evidence
+                    .is_some_and(|evidence| !evidence.remaining().is_zero()))
+        };
+        if needs_probe {
+            let flight = HistoricalProbeFlight {
+                singleflight: Some(self.transport.probe.clone().try_lock_owned().ok()?),
+                health_changes: self.health_changes.clone(),
+            };
+            {
+                let mut state = self.transport.state.lock().await;
+                if !in_budget()
+                    || state
+                        .next_probe
+                        .is_some_and(|deadline| !deadline.remaining().is_zero())
+                {
+                    return None;
+                }
+                // Reserve the next probe before any SSH work, including the
+                // local capability check. Aborting this future cannot grant
+                // unchecked recovery or move the next attempt earlier.
+                state.connected = false;
+                state.positive_evidence = None;
+                state.next_probe = Some(TransportProbeDeadline::new(if state.down {
+                    self.policy.circuit.recovery_probe_interval()
+                } else {
+                    self.policy.normal_interval
+                }));
+            }
+            if !in_budget() {
+                return None;
+            }
+            let connected = network.run(probe).await?;
+            if !in_budget() {
+                return None;
+            }
+            match deadline {
+                Some(deadline) => {
+                    self.transport
+                        .record_probe_result_until(
+                            &network,
+                            connected,
+                            self.policy.normal_interval,
+                            &self.policy.circuit,
+                            deadline,
+                        )
+                        .await?;
+                }
+                None => {
+                    self.transport
+                        .record_probe_result(
+                            &network,
+                            connected,
+                            self.policy.normal_interval,
+                            &self.policy.circuit,
+                        )
+                        .await?;
+                }
+            }
+            if !connected {
+                return None;
+            }
+            drop(flight);
+        }
+        if !in_budget() {
+            return None;
+        }
+        network.run(operation).await
+    }
+}
+
 /// State of a single worker.
 #[derive(Debug)]
 pub struct WorkerState {
+    id: WorkerId,
     /// Worker configuration.
     pub config: RwLock<WorkerConfig>,
     /// Runtime-only identity: restored ownership must not reuse a generation
@@ -413,6 +983,15 @@ pub struct WorkerState {
     /// consumer, so a bypassed or canary-pending worker stays out of the
     /// scheduler automatically with no extra bookkeeping.
     lifecycle: RwLock<WorkerLifecycle>,
+    transport: std::sync::RwLock<Arc<EndpointTransport>>,
+    endpoint_transports: Arc<EndpointTransports>,
+    connection_ready: AtomicBool,
+    ready_transport_revision: AtomicU64,
+    network_changes: watch::Sender<u64>,
+    network_transition: Mutex<()>,
+    /// Both daemon SSH pools obey the same worker lifecycle. Keeping their
+    /// registrations on the worker also covers disables outside the HTTP API.
+    ssh_pools: RwLock<Vec<Arc<rch_common::SshPool>>>,
     /// Number of slots currently in use.
     used_slots: Arc<AtomicU32>,
     /// Speed score from benchmarking (0-100).
@@ -446,14 +1025,18 @@ pub struct WorkerState {
     circuit: RwLock<CircuitStats>,
     /// Last error message.
     last_error_msg: RwLock<Option<String>>,
+    /// Exact storage-pressure evidence from this endpoint's latest health
+    /// result. Diagnostic text alone never authorizes background recovery.
+    registry_storage_pressure: RwLock<Option<RegistryStoragePressureEvidence>>,
     /// Runtime capabilities (Bun, Node, Rust versions).
     capabilities: RwLock<WorkerCapabilities>,
     disk_capacity_generation: Arc<AtomicU64>,
     disk_capacity_observation: RwLock<Option<DiskCapacityObservation>>,
     /// Serialize daemon-side capability requests from health, operators and selection.
     capability_probe: tokio::sync::Mutex<()>,
-    /// Cached per-toolchain preflight verdicts.
-    toolchain_preflight: RwLock<HashMap<String, ToolchainPreflightStatus>>,
+    /// Cached verdicts and the probes allowed to replace them. Capability
+    /// publication and reload revoke both completed and in-flight evidence.
+    toolchain_preflight: RwLock<ToolchainPreflightCache>,
     /// Latest daemon-side pressure policy assessment for this worker.
     pressure_assessment: RwLock<PressureAssessment>,
     /// Disk budget shared by all workers created by the same daemon pool.
@@ -465,6 +1048,10 @@ pub struct WorkerState {
     disabled_reason: RwLock<Option<String>>,
     /// Administrative intent to apply when a draining worker reaches zero slots.
     drain_completion: RwLock<DrainCompletionAction>,
+    /// Inventory removal is independent of operator intent. A disabled worker
+    /// must remain dormant while its owned slots drain, yet still be removable
+    /// once they are released. Mutations serialize under `network_transition`.
+    removal_pending: AtomicBool,
     /// Unix timestamp (seconds since epoch) when worker was disabled.
     ///
     /// **Why atomic:** Queried during worker selection to skip disabled workers.
@@ -483,6 +1070,18 @@ pub(crate) struct CapabilityProbeContext {
     pub config: WorkerConfig,
     started_at: Instant,
     generation: u64,
+    network_revision: u64,
+    transport_generation: u64,
+    current_transport_generation: Arc<AtomicU64>,
+    preflight_epoch: Arc<()>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl CapabilityProbeContext {
+    pub(crate) fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
 }
 
 /// Configuration and identity of the endpoint a network operation actually used.
@@ -495,6 +1094,11 @@ pub(crate) struct WorkerEndpointSnapshot {
     incarnation: Option<Arc<WorkerEndpointIncarnation>>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct WorkerSlotAdmission {
+    pub disk_capacity: Option<DiskCapacityObservation>,
+}
+
 #[derive(Debug)]
 struct WorkerEndpointIncarnation {
     generation: AtomicU64,
@@ -503,7 +1107,7 @@ struct WorkerEndpointIncarnation {
 
 /// Stable coordinates used by durable filesystem obligations. CPU capacity
 /// and descriptive tags do not change the filesystem that failed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkerEndpointIdentity {
     pub id: WorkerId,
@@ -566,31 +1170,451 @@ impl WorkerState {
     }
 
     fn with_disk_slot_policy(config: WorkerConfig, disk_slot_policy: DiskSlotPolicy) -> Self {
+        Self::with_endpoint_transports(
+            config,
+            disk_slot_policy,
+            Arc::new(EndpointTransports::default()),
+        )
+    }
+
+    fn with_endpoint_transports(
+        config: WorkerConfig,
+        disk_slot_policy: DiskSlotPolicy,
+        endpoint_transports: Arc<EndpointTransports>,
+    ) -> Self {
+        let transport = endpoint_transports.get(&config);
+        let capabilities = Self::unmeasured_capabilities(&config);
+        let pressure = if capabilities.staging_disk.is_some() {
+            refresh_pressure_policy(
+                &capabilities,
+                &PressureAssessment::default(),
+                &DiskPressurePolicyConfig::configured(),
+            )
+        } else {
+            PressureAssessment::default()
+        };
         Self {
+            id: config.id.clone(),
             config: RwLock::new(config),
             endpoint_incarnation: Arc::new(WorkerEndpointIncarnation {
                 generation: AtomicU64::new(0),
                 retired: AtomicBool::new(false),
             }),
             lifecycle: RwLock::new(WorkerLifecycle::new()),
+            transport: std::sync::RwLock::new(transport),
+            endpoint_transports,
+            connection_ready: AtomicBool::new(true),
+            ready_transport_revision: AtomicU64::new(0),
+            network_changes: watch::channel(0).0,
+            network_transition: Mutex::new(()),
+            ssh_pools: RwLock::new(Vec::new()),
             used_slots: Arc::new(AtomicU32::new(0)),
             speed_score: AtomicU64::new(50.0_f64.to_bits()), // Default mid-range score
             last_latency_ms: AtomicU64::new(0),
             cached_projects: RwLock::new(Vec::new()),
             circuit: RwLock::new(CircuitStats::new()),
             last_error_msg: RwLock::new(None),
-            capabilities: RwLock::new(WorkerCapabilities::new()),
+            registry_storage_pressure: RwLock::new(None),
+            capabilities: RwLock::new(capabilities),
             disk_capacity_generation: Arc::new(AtomicU64::new(0)),
             disk_capacity_observation: RwLock::new(None),
             capability_probe: tokio::sync::Mutex::new(()),
-            toolchain_preflight: RwLock::new(HashMap::new()),
-            pressure_assessment: RwLock::new(PressureAssessment::default()),
+            toolchain_preflight: RwLock::new(ToolchainPreflightCache::default()),
+            pressure_assessment: RwLock::new(pressure),
             disk_slot_policy,
             unmeasured_capacity_hold_until: std::sync::Mutex::new(None),
             disabled_reason: RwLock::new(None),
             drain_completion: RwLock::new(DrainCompletionAction::default()),
+            removal_pending: AtomicBool::new(false),
             disabled_at: AtomicI64::new(0),
         }
+    }
+
+    fn unmeasured_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
+        WorkerCapabilities {
+            staging_disk: config.remote_base.as_ref().map(|root| {
+                rch_common::types::StagingDiskProbe {
+                    root: rch_common::types::validate_worker_remote_base(root, None)
+                        .unwrap_or_else(|_| root.clone()),
+                    ..Default::default()
+                }
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn revoke_background_network(&self) {
+        // Reconnecting or re-enabling cannot renew a pre-outage capacity
+        // sample, including a clone already handed to admission/history.
+        self.disk_capacity_generation.fetch_add(1, Ordering::AcqRel);
+        self.network_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    fn transport(&self) -> Arc<EndpointTransport> {
+        self.transport
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn connection_is_ready(&self) -> bool {
+        self.connection_ready.load(Ordering::Acquire)
+            && self.ready_transport_revision.load(Ordering::Acquire) == self.transport().revision()
+    }
+
+    pub(crate) fn require_connection_probe(&self) {
+        self.connection_ready.store(false, Ordering::Release);
+        self.revoke_background_network();
+    }
+
+    async fn admin_allows_network(&self) -> bool {
+        let admin = self.lifecycle.read().await.admin;
+        !matches!(admin, AdminIntent::Disabled | AdminIntent::Drained)
+            && !matches!(
+                *self.drain_completion.read().await,
+                DrainCompletionAction::Disable { .. }
+            )
+            && !self.is_endpoint_retired()
+    }
+
+    pub(crate) async fn background_network_allowed(&self) -> bool {
+        self.connection_is_ready() && self.admin_allows_network().await
+    }
+
+    pub(crate) async fn background_probe(&self) -> Option<BackgroundProbe> {
+        let permit = self.network_revision_guard();
+        (self.background_network_allowed().await && permit.is_current()).then_some(permit)
+    }
+
+    /// Admit one newly unreachable worker without queueing the fleet's recovery
+    /// scan behind its reload or another publication. The caller holds the
+    /// bypass store; every worker guard is acquired before the synchronous
+    /// callback can change either durable quarantine or live eligibility.
+    pub(crate) fn try_with_unreachable_bypass<T>(
+        &self,
+        publish: impl FnOnce(&WorkerConfig, &mut WorkerLifecycle, Option<&str>) -> T,
+    ) -> Option<T> {
+        let config = self.config.try_read().ok()?;
+        let provenance = self.network_revision_guard();
+        let _publication = self.network_transition.try_lock().ok()?;
+        let circuit = self.circuit.try_read().ok()?;
+        let last_error = self.last_error_msg.try_read().ok()?;
+        let mut lifecycle = self.lifecycle.try_write().ok()?;
+        let drain = self.drain_completion.try_read().ok()?;
+        if !self.connection_is_ready()
+            || self.is_endpoint_retired()
+            || lifecycle.admin != AdminIntent::Active
+            || lifecycle.eligibility != EligibilityState::Unreachable
+            || matches!(*drain, DrainCompletionAction::Disable { .. })
+            || (circuit.state() == CircuitState::Closed
+                && circuit.consecutive_failures() == 0
+                && circuit.consecutive_command_failures() == 0)
+        {
+            return None;
+        }
+        provenance.with_current(|| publish(&config, &mut lifecycle, last_error.as_deref()))
+    }
+
+    /// Publish or clear the latest exact registry-storage result while the
+    /// health monitor holds its endpoint and network-publication guards.
+    /// Every non-pressure result, including an inconclusive/failed transport,
+    /// clears the previous exception before that transport generation changes.
+    pub(crate) async fn record_registry_storage_pressure(
+        &self,
+        endpoint: &WorkerEndpointSnapshot,
+        network: &BackgroundProbe,
+        pressure: Option<RegistryStoragePressure>,
+    ) -> bool {
+        let mut evidence = self.registry_storage_pressure.write().await;
+        if self.is_endpoint_retired()
+            || endpoint.generation != self.endpoint_incarnation.generation.load(Ordering::Acquire)
+            || !endpoint
+                .incarnation
+                .as_ref()
+                .is_some_and(|incarnation| Arc::ptr_eq(incarnation, &self.endpoint_incarnation))
+        {
+            return false;
+        }
+        let next = pressure.map(|reason| RegistryStoragePressureEvidence {
+            reason,
+            endpoint_generation: endpoint.generation,
+            network: network.clone(),
+        });
+        network.with_current(|| *evidence = next).is_some()
+    }
+
+    /// Current storage evidence can skip a cleanup service's idle delay; it
+    /// cannot bypass that service's lifecycle, transport, or circuit gates.
+    pub(crate) async fn registry_storage_pressure(&self) -> Option<RegistryStoragePressure> {
+        let evidence = self.registry_storage_pressure.read().await;
+        let evidence = evidence.as_ref()?;
+        (!self.is_endpoint_retired()
+            && evidence.endpoint_generation
+                == self.endpoint_incarnation.generation.load(Ordering::Acquire)
+            && evidence.network.is_current())
+        .then_some(evidence.reason)
+    }
+
+    /// Permit disk recovery on healthy workers and on a responsive worker
+    /// excluded specifically by confirmed registry storage pressure. This is
+    /// not build admission or recovery from an open command/transport circuit.
+    /// Callers still execute under a revocable background network permit.
+    pub(crate) async fn background_disk_recovery_allowed(&self) -> bool {
+        if ensure_posix_gc_worker(&*self.config.read().await).is_err() {
+            return false;
+        }
+        let Some(network) = self.background_probe().await else {
+            return false;
+        };
+        // Match circuit-before-lifecycle publication order. Holding the read
+        // guards prevents a mixed snapshot from blessing an open/quarantined
+        // worker; the returned bool remains only a preflight, not a permit.
+        let circuit = self.circuit.read().await;
+        let pressure = self.registry_storage_pressure.read().await;
+        let lifecycle = self.lifecycle.read().await;
+        if circuit.state() != CircuitState::Closed || lifecycle.admin != AdminIntent::Active {
+            return false;
+        }
+        let eligible = match lifecycle.eligibility {
+            EligibilityState::Healthy => true,
+            EligibilityState::Degraded | EligibilityState::Unreachable => {
+                pressure.as_ref().is_some_and(|evidence| {
+                    evidence.endpoint_generation
+                        == self.endpoint_incarnation.generation.load(Ordering::Acquire)
+                        && evidence.network.is_current()
+                })
+            }
+            EligibilityState::TemporaryBypass | EligibilityState::RecoveredPendingCanary => false,
+        };
+        eligible && !self.is_endpoint_retired() && network.is_current()
+    }
+
+    /// Capture cancellation only. Recovery of a recorded orphan may use this
+    /// after independently validating its durable evidence; it does not grant
+    /// permission to probe an administratively disabled worker.
+    pub(crate) fn network_revision_guard(&self) -> BackgroundProbe {
+        let changes = self.network_changes.subscribe();
+        let revision = *changes.borrow();
+        let transport_changes = self.transport().changes.subscribe();
+        let transport_revision = *transport_changes.borrow();
+        BackgroundProbe {
+            changes,
+            revision,
+            transport: Some((transport_changes, transport_revision)),
+        }
+    }
+
+    /// Fence publication against disable/enable ABA. Endpoint guards protect
+    /// retargeting; this short-lived lock protects the administrative epoch.
+    /// Lock order: endpoint/config, then network publication; never hold it
+    /// during network I/O.
+    pub(crate) async fn lock_network_publication(
+        &self,
+        permit: &BackgroundProbe,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.network_transition.lock().await;
+        permit.is_current().then_some(guard)
+    }
+
+    pub(crate) async fn transport_is_down(&self) -> bool {
+        self.transport().state.lock().await.down
+    }
+
+    pub(crate) async fn next_health_probe_in(&self) -> Option<Duration> {
+        let transport = self.transport();
+        if !self.admin_allows_network().await || transport.probe.try_lock().is_err() {
+            return None;
+        }
+        Some(
+            transport
+                .state
+                .lock()
+                .await
+                .next_probe
+                .map_or(Duration::ZERO, TransportProbeDeadline::remaining),
+        )
+    }
+
+    /// Newly settled ownership may make a failed worker worth probing again.
+    /// This schedules work only: it does not supply health evidence, clear a
+    /// circuit/quarantine, reopen connections, or release any reservations.
+    /// The caller holds the bypass store before entering this endpoint/admin
+    /// fence, and its callback may only advance the matching probe schedule.
+    pub(crate) async fn request_probe_after_settlement(
+        &self,
+        endpoint: &WorkerEndpointSnapshot,
+        deadline: tokio::time::Instant,
+        request_bypass_probe: impl FnOnce() -> bool,
+    ) -> bool {
+        let config = self.config.read().await;
+        // A restored durable owner has no process-local incarnation. Its
+        // exact saved coordinates can request a new probe, never publish a
+        // recovered status. Live owners retain the stronger ABA fence.
+        if self.is_endpoint_retired()
+            || !same_endpoint(&config, &endpoint.config)
+            || endpoint.incarnation.as_ref().is_some_and(|incarnation| {
+                !Arc::ptr_eq(incarnation, &self.endpoint_incarnation)
+                    || endpoint.generation
+                        != self.endpoint_incarnation.generation.load(Ordering::Acquire)
+            })
+        {
+            return false;
+        }
+        let _publication = self.network_transition.lock().await;
+        let lifecycle = self.lifecycle.read().await;
+        if lifecycle.admin != AdminIntent::Active
+            || self.removal_pending.load(Ordering::Acquire)
+            || matches!(
+                *self.drain_completion.read().await,
+                DrainCompletionAction::Disable { .. }
+            )
+        {
+            return false;
+        }
+        let transport = self.transport();
+        // A running probe owns its next outcome and backoff. Do not queue an
+        // extra transport trial behind it or renew its original deadline.
+        let probe = transport.probe.try_lock();
+        let mut state = transport.state.lock().await;
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        let health_requested = probe.is_ok()
+            && (state.down || !self.connection_is_ready() || !lifecycle.is_schedulable());
+        let bypass_requested = request_bypass_probe();
+        let health_requested = health_requested && tokio::time::Instant::now() < deadline;
+        if health_requested {
+            state.next_probe = None;
+        }
+        health_requested || bypass_requested
+    }
+
+    pub(crate) async fn attach_ssh_pool(&self, pool: Arc<rch_common::SshPool>) {
+        let _transition = self.network_transition.lock().await;
+        let enabled = self.background_network_allowed().await;
+        pool.set_worker_enabled(&self.id, enabled).await;
+        self.ssh_pools.write().await.push(pool);
+    }
+
+    async fn set_pooled_connections_enabled(&self, enabled: bool) {
+        let pools = self.ssh_pools.read().await.clone();
+        for pool in pools {
+            pool.set_worker_enabled(&self.id, enabled).await;
+        }
+    }
+
+    /// Claim one due health check. The deadline is set on admission as well as
+    /// completion so cancellation cannot turn a slow recovery cadence into a
+    /// retry storm. Different workers never wait for this worker's lock.
+    pub(crate) async fn health_probe_permit(
+        &self,
+        normal_interval: Duration,
+        circuit: &CircuitBreakerConfig,
+    ) -> Option<HealthProbePermit> {
+        let config = self.config.read().await;
+        let transport = self.transport();
+        let singleflight = transport.probe.clone().try_lock_owned().ok()?;
+        let network = self.network_revision_guard();
+        if !self.admin_allows_network().await || !network.is_current() {
+            return None;
+        }
+        let mut state = transport.state.lock().await;
+        if state
+            .next_probe
+            .is_some_and(|deadline| !deadline.remaining().is_zero())
+        {
+            return None;
+        }
+        let delay = if state.down {
+            circuit.recovery_probe_interval()
+        } else {
+            normal_interval
+        };
+        state.next_probe = Some(TransportProbeDeadline::new(delay));
+        drop(state);
+        Some(HealthProbePermit {
+            network,
+            endpoint: WorkerEndpointSnapshot {
+                config: config.clone(),
+                generation: self.endpoint_incarnation.generation.load(Ordering::Acquire),
+                incarnation: Some(self.endpoint_incarnation.clone()),
+            },
+            isolated: !self.connection_is_ready(),
+            transport,
+            _singleflight: singleflight,
+        })
+    }
+
+    /// Apply connection-stage evidence only. Command/storage failures remain
+    /// governed by the existing circuit and bypass policy. A successful full
+    /// health command restores transport service on its first recovery probe.
+    pub(crate) async fn record_transport_result(
+        &self,
+        connected: bool,
+        normal_interval: Duration,
+        circuit: &CircuitBreakerConfig,
+    ) -> (bool, bool) {
+        self.record_transport_result_for(&self.transport(), connected, normal_interval, circuit)
+            .await
+    }
+
+    /// The health task owns the governor it actually probed. Its publication
+    /// must never follow a mutable worker ID to a replacement endpoint.
+    pub(crate) async fn record_health_transport_result(
+        &self,
+        permit: &HealthProbePermit,
+        connected: bool,
+        normal_interval: Duration,
+        circuit: &CircuitBreakerConfig,
+    ) -> Option<(bool, bool)> {
+        if !permit.network.is_current() || !Arc::ptr_eq(&self.transport(), &permit.transport) {
+            return None;
+        }
+        Some(
+            self.record_transport_result_for(
+                &permit.transport,
+                connected,
+                normal_interval,
+                circuit,
+            )
+            .await,
+        )
+    }
+
+    async fn record_transport_result_for(
+        &self,
+        transport: &EndpointTransport,
+        connected: bool,
+        normal_interval: Duration,
+        circuit: &CircuitBreakerConfig,
+    ) -> (bool, bool) {
+        let (was_down, down) = transport
+            .record_result(connected, normal_interval, circuit)
+            .await;
+        if connected {
+            // Do not reopen pools after a disable that raced the completed
+            // probe. The health publisher also fences its network generation.
+            let lifecycle = self.lifecycle.read().await;
+            if !matches!(
+                lifecycle.admin,
+                AdminIntent::Disabled | AdminIntent::Drained
+            ) && !matches!(
+                *self.drain_completion.read().await,
+                DrainCompletionAction::Disable { .. }
+            ) && !self.is_endpoint_retired()
+            {
+                self.ready_transport_revision
+                    .store(transport.revision(), Ordering::Release);
+                self.connection_ready.store(true, Ordering::Release);
+                self.set_pooled_connections_enabled(true).await;
+            }
+        } else {
+            self.connection_ready.store(false, Ordering::Release);
+            self.revoke_background_network();
+            self.set_pooled_connections_enabled(false).await;
+        }
+        (was_down, down)
     }
 
     /// Snapshot the endpoint without retaining a configuration lock during I/O.
@@ -654,60 +1678,140 @@ impl WorkerState {
     /// can never credit the ID after a replacement is installed.
     async fn retire_endpoint(&self) {
         let _config = self.config.write().await;
+        let _transition = self.network_transition.lock().await;
         self.endpoint_incarnation
             .retired
             .store(true, Ordering::Release);
+        self.require_connection_probe();
+        self.set_pooled_connections_enabled(false).await;
     }
 
-    /// Update configuration, returning whether the connection endpoint changed.
+    /// Update configuration, returning whether health/recovery monitors need
+    /// to wake for a new endpoint, changed tool declarations, or a resumed
+    /// inventory drain. Resuming the same endpoint preserves its existing
+    /// transport recovery deadline.
     pub async fn update_config(&self, new_config: WorkerConfig) -> bool {
-        let endpoint_changed = {
-            let mut config = self.config.write().await;
-            let endpoint_changed = !same_endpoint(&config, &new_config);
-            self.disk_capacity_generation.fetch_add(1, Ordering::AcqRel);
-            if endpoint_changed {
-                self.endpoint_incarnation
-                    .generation
-                    .fetch_add(1, Ordering::AcqRel);
-                // Observations of the previous host/key/OS cannot condemn (or
-                // qualify) its replacement. Preserve build ownership and the
-                // operator's administrative intent, including an active bypass.
-                *self.circuit.write().await = CircuitStats::new();
-                *self.last_error_msg.write().await = None;
-                self.last_latency_ms.store(0, Ordering::Relaxed);
-                self.cached_projects.write().await.clear();
-                self.toolchain_preflight.write().await.clear();
-                *self.capabilities.write().await = WorkerCapabilities::new();
-                *self.disk_capacity_observation.write().await = None;
-                *self.pressure_assessment.write().await = PressureAssessment::default();
-                self.lifecycle
-                    .write()
-                    .await
-                    .observe_health(EligibilityState::Unreachable);
+        let mut config = self.config.write().await;
+        let _transition = self.network_transition.lock().await;
+        let endpoint_changed = !same_endpoint(&config, &new_config);
+        let tools_changed = config.tools != new_config.tools;
+        let storage_changed = config.remote_base != new_config.remote_base;
+        self.disk_capacity_generation.fetch_add(1, Ordering::AcqRel);
+        if endpoint_changed {
+            self.require_connection_probe();
+            *self
+                .transport
+                .write()
+                .unwrap_or_else(|error| error.into_inner()) =
+                self.endpoint_transports.get(&new_config);
+            self.set_pooled_connections_enabled(false).await;
+            self.endpoint_incarnation
+                .generation
+                .fetch_add(1, Ordering::AcqRel);
+            // Observations of the previous host/key/OS cannot condemn (or
+            // qualify) its replacement. Preserve build ownership and the
+            // operator's administrative intent, including an active bypass.
+            *self.circuit.write().await = CircuitStats::new();
+            *self.last_error_msg.write().await = None;
+            *self.registry_storage_pressure.write().await = None;
+            self.last_latency_ms.store(0, Ordering::Relaxed);
+            self.cached_projects.write().await.clear();
+            self.toolchain_preflight.write().await.invalidate();
+            let capabilities = Self::unmeasured_capabilities(&new_config);
+            let pressure = if capabilities.staging_disk.is_some() {
+                refresh_pressure_policy(
+                    &capabilities,
+                    &PressureAssessment::default(),
+                    &DiskPressurePolicyConfig::configured(),
+                )
+            } else {
+                PressureAssessment::default()
+            };
+            *self.capabilities.write().await = capabilities;
+            *self.disk_capacity_observation.write().await = None;
+            *self.pressure_assessment.write().await = pressure;
+            self.lifecycle
+                .write()
+                .await
+                .observe_health(EligibilityState::Unreachable);
+        } else if tools_changed {
+            // A successful old argv cannot qualify its replacement merely
+            // because the operator kept the same tool name. Keep evidence only
+            // when every declaration for that name is unchanged; comparing all
+            // entries also handles inventories containing duplicate names.
+            // The config guard prevents admission during this invalidation,
+            // and the generation bump above fences probes already in flight.
+            let unchanged = |name: &String| {
+                let before = config.tools.iter().filter(|tool| tool.name == *name);
+                let mut after = new_config
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.name == *name)
+                    .peekable();
+                after.peek().is_some() && before.eq(after)
+            };
+            let mut capabilities = self.capabilities.write().await;
+            capabilities.tools_present.retain(unchanged);
+            capabilities.tools_absent.retain(unchanged);
+            capabilities.tools_pending.retain(unchanged);
+            for tool in &new_config.tools {
+                if !unchanged(&tool.name) && !capabilities.tools_pending.contains(&tool.name) {
+                    capabilities.tools_pending.push(tool.name.clone());
+                }
             }
-            *config = new_config;
-            endpoint_changed
-        };
+            drop(capabilities);
+        }
 
-        let cancelled_pending_removal = {
-            let mut completion = self.drain_completion.write().await;
-            let should_cancel = *completion == DrainCompletionAction::RemoveFromPool;
-            if should_cancel {
-                *completion = DrainCompletionAction::StayDrained;
-            }
-            should_cancel
-        };
+        if !endpoint_changed && storage_changed {
+            let mut capabilities = self.capabilities.write().await;
+            capabilities.staging_disk = Self::unmeasured_capabilities(&new_config).staging_disk;
+            let mut pressure = self.pressure_assessment.write().await;
+            *pressure = refresh_pressure_policy(
+                &capabilities,
+                &pressure,
+                &DiskPressurePolicyConfig::configured(),
+            );
+            *self.disk_capacity_observation.write().await = None;
+        }
 
-        if cancelled_pending_removal {
-            let mut lifecycle = self.lifecycle.write().await;
-            if matches!(
-                lifecycle.admin,
-                AdminIntent::Draining | AdminIntent::Drained
-            ) {
-                lifecycle.set_admin(AdminIntent::Active);
+        if !endpoint_changed && (tools_changed || storage_changed) {
+            // A healthy idle worker can refresh new declarations or storage now.
+            // A running health check already owns its next capability refresh;
+            // an offline worker must keep its bounded recovery cadence.
+            let transport = self.transport();
+            if let Ok(_probe) = transport.probe.try_lock() {
+                let mut state = transport.state.lock().await;
+                if self.connection_is_ready() && !state.down {
+                    state.next_probe = None;
+                }
             }
         }
-        endpoint_changed
+        *config = new_config;
+
+        let resume_inventory_drain = {
+            let removed = self.removal_pending.swap(false, Ordering::AcqRel);
+            let mut completion = self.drain_completion.write().await;
+            let resume = removed && *completion == DrainCompletionAction::ResumeOnConfigReturn;
+            if resume {
+                *completion = DrainCompletionAction::StayDrained;
+            }
+            resume
+        };
+
+        if resume_inventory_drain {
+            {
+                let mut lifecycle = self.lifecycle.write().await;
+                if matches!(
+                    lifecycle.admin,
+                    AdminIntent::Draining | AdminIntent::Drained
+                ) {
+                    lifecycle.set_admin(AdminIntent::Active);
+                }
+            }
+            self.set_pooled_connections_enabled(self.background_network_allowed().await)
+                .await;
+        }
+        endpoint_changed || tools_changed || storage_changed || resume_inventory_drain
     }
 
     /// Get the current worker status as the legacy single-axis [`WorkerStatus`].
@@ -738,6 +1842,10 @@ impl WorkerState {
     /// [`Self::promote_from_canary`], [`Self::apply_health_status`]) move the
     /// two axes independently and must be used for quarantine/recovery.
     pub async fn set_status(&self, status: WorkerStatus) {
+        if status == WorkerStatus::Disabled {
+            self.disable(None).await;
+            return;
+        }
         *self.lifecycle.write().await = WorkerLifecycle::from_worker_status(status);
     }
 
@@ -840,65 +1948,149 @@ impl WorkerState {
         self.disk_slot_policy.headroom(&assessment)
     }
 
-    /// Reserve slots for a job. Returns true if successful.
+    /// Reserve capacity without an await after ownership is committed.
     ///
-    /// Re-reads disk capacity on each CAS iteration and keeps the config and
-    /// pressure snapshot locked through the reservation to avoid overallocation.
-    ///
-    /// Also re-checks status on each iteration and refuses reservations on
-    /// workers that are `Draining`, `Drained`, or `Disabled`. The selector
-    /// filters by `healthy_workers()` up-front, but between that filter and
-    /// this CAS an operator may run `rch workers drain`, which would
-    /// otherwise let a new build land on a worker that was just asked to
-    /// stop accepting work — defeating the entire drain contract.
+    /// All admission evidence is collected before the CAS. Retaining the
+    /// config, pressure, and lifecycle read guards through the CAS prevents
+    /// administrative, pressure, or capacity changes from racing that commit.
+    /// Recheck Critical pressure here even if selection previously admitted the
+    /// worker. Cancellation while awaiting those guards never changes accounting.
     pub async fn reserve_slots(&self, count: u32) -> bool {
         if count == 0 {
             return false;
         }
+        let config = self.config.read().await;
+        let pressure = self.pressure_assessment.read().await;
+        let lifecycle = self.lifecycle.read().await;
+        if !lifecycle.is_schedulable() || pressure.state == PressureState::Critical {
+            return false;
+        }
+        let total_slots = self.slots_for(config.total_slots, &pressure);
+        self.reserve_slots_accounting(count, total_slots, None)
+    }
 
+    /// Reserve slots against the exact endpoint selected for a build and carry
+    /// that endpoint's disk-capacity evidence across the durable-history handoff.
+    ///
+    /// There is no await after slot accounting succeeds. The caller can therefore
+    /// synchronously publish durable ownership before cancellation becomes
+    /// observable again. A retarget, retirement, stale lifecycle, Critical
+    /// pressure, unsatisfied execution requirements, or insufficient capacity is
+    /// refused before accounting changes.
+    pub(crate) async fn reserve_slots_for_endpoint(
+        &self,
+        count: u32,
+        endpoint: &WorkerEndpointSnapshot,
+        requirements: &ExecutionRequirements<'_>,
+    ) -> Option<WorkerSlotAdmission> {
+        self.reserve_slots_for_selection(count, endpoint, requirements, None)
+            .await
+    }
+
+    /// Revalidate the selection's circuit permit with endpoint and capacity
+    /// evidence before accounting. Without a permit only a closed circuit may
+    /// admit work. The caller commits the permit once durable ownership exists.
+    pub(crate) async fn reserve_slots_for_selection(
+        &self,
+        count: u32,
+        endpoint: &WorkerEndpointSnapshot,
+        requirements: &ExecutionRequirements<'_>,
+        permit: Option<&CircuitSelectionPermit>,
+    ) -> Option<WorkerSlotAdmission> {
+        if count == 0 {
+            return None;
+        }
+        let config = self.config.read().await;
+        // Recovery publishes circuit before lifecycle. Retain the circuit
+        // guard through accounting without reversing that lock order.
+        let circuit = self.circuit.read().await;
+        // Match publish_capabilities' capability-before-pressure order and
+        // retain this guard through the CAS. Every execution requirement must
+        // still hold when a refresh publishes after selection. The optional
+        // toolchain guard similarly fences a newly failed preflight without
+        // cloning the inventory or doing remote work under these locks.
+        let capabilities = self.capabilities.read().await;
+        let toolchain_preflight = if requirements.preflight_cache_key().is_some() {
+            Some(self.toolchain_preflight.read().await)
+        } else {
+            None
+        };
+        let pressure = self.pressure_assessment.read().await;
+        let lifecycle = self.lifecycle.read().await;
+        let disk_capacity = self.disk_capacity_observation.read().await.clone();
+
+        let endpoint_current = !self.endpoint_incarnation.retired.load(Ordering::Acquire)
+            && endpoint
+                .incarnation
+                .as_ref()
+                .is_some_and(|incarnation| Arc::ptr_eq(incarnation, &self.endpoint_incarnation))
+            && endpoint.generation == self.endpoint_incarnation.generation.load(Ordering::Acquire)
+            && same_endpoint(&config, &endpoint.config)
+            // Changing storage placement does not erase old physical-root
+            // fences, but a new reservation must use its captured placement.
+            && config.remote_base == endpoint.config.remote_base;
+        if !endpoint_current
+            || !permit.map_or(circuit.state() == CircuitState::Closed, |permit| {
+                circuit.allows_selection(permit)
+            })
+            || !lifecycle.is_schedulable()
+            || pressure.state == PressureState::Critical
+            || !requirements.capabilities_satisfied(&capabilities)
+        {
+            return None;
+        }
+        let total_slots = self.slots_for(config.total_slots, &pressure);
+        let preflight_provenance = match requirements.preflight_cache_key() {
+            Some(cache_key) => {
+                let evidence = toolchain_preflight.as_ref()?.verdicts.get(cache_key)?;
+                if !evidence.verdict.usable || !evidence.verdict.is_fresh(TOOLCHAIN_PREFLIGHT_TTL) {
+                    return None;
+                }
+                Some(&evidence.provenance)
+            }
+            None => None,
+        };
+
+        self.reserve_slots_accounting(count, total_slots, preflight_provenance)
+            .then_some(WorkerSlotAdmission { disk_capacity })
+    }
+
+    /// Synchronous accounting boundary shared by ordinary and endpoint-bound
+    /// admission. Successful ownership is returned in the same poll that
+    /// changes the counter; there is no cancellable post-commit validation.
+    fn reserve_slots_accounting(
+        &self,
+        count: u32,
+        total_slots: u32,
+        preflight_provenance: Option<&BackgroundProbe>,
+    ) -> bool {
         let mut current = self.used_slots.load(Ordering::Relaxed);
         loop {
-            // Re-read the lifecycle on each iteration so a concurrent `drain()`
-            // / `disable()` (admin axis) or a freshly-entered `TemporaryBypass`
-            // / `RecoveredPendingCanary` quarantine (eligibility axis) becomes
-            // authoritative as soon as it's written, not only on the next
-            // selection round.
-            if !lifecycle_accepts_new_builds(*self.lifecycle.read().await) {
+            if !self.connection_is_ready() {
                 return false;
             }
-            let config = self.config.read().await;
-            let pressure = self.pressure_assessment.read().await;
-            let total_slots = self.slots_for(config.total_slots, &pressure);
             let Some(next) = current.checked_add(count) else {
                 return false;
             };
             if next > total_slots {
                 return false;
             }
-            let reserved = self.used_slots.compare_exchange(
-                current,
-                next,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            );
-            drop(pressure);
-            drop(config);
-            match reserved {
-                Ok(_) => {
-                    // TOCTOU defense: re-check the lifecycle after a successful
-                    // slot reservation. If a concurrent drain()/disable() or a
-                    // bypass quarantine landed between our initial read and the
-                    // CAS, roll the reservation back.
-                    if lifecycle_accepts_new_builds(*self.lifecycle.read().await)
-                        && self.used_slots() <= self.effective_total_slots().await
-                    {
-                        return true;
-                    }
-                    // Roll back the reservation; release_slots also handles
-                    // transitioning Draining -> Drained if this was the last slot.
-                    self.release_slots(count).await;
-                    return false;
-                }
+            // Check readiness before acquiring watch guards. Retain the
+            // preflight's original epochs across this CAS only, and recheck
+            // them on every retry. Reconnection cannot revive old evidence.
+            let commit = || {
+                self.used_slots
+                    .compare_exchange(current, next, Ordering::SeqCst, Ordering::Relaxed)
+            };
+            let result = match preflight_provenance {
+                Some(provenance) => match provenance.with_current(commit) {
+                    Some(result) => result,
+                    None => return false,
+                },
+                None => commit(),
+            };
+            match result {
+                Ok(_) => return true,
                 Err(actual) => current = actual,
             }
         }
@@ -991,6 +2183,13 @@ impl WorkerState {
         self.circuit.read().await.clone()
     }
 
+    /// Take the circuit failures, trips and recoveries not yet exported as
+    /// metrics. Counted on this authoritative circuit, they include every
+    /// writer: health probes, command outcomes, recovery and admin actions.
+    pub async fn take_circuit_event_counts(&self) -> rch_common::CircuitEventCounts {
+        self.circuit.write().await.take_event_counts()
+    }
+
     /// Record a successful operation for circuit breaker.
     pub async fn record_success(&self) {
         let mut circuit = self.circuit.write().await;
@@ -1037,6 +2236,57 @@ impl WorkerState {
         (previous, new)
     }
 
+    /// Acquire command-evidence publication within the caller's original
+    /// deadline. Callers retain endpoint then network guards before this lock
+    /// and commit without another await once all destination locks are held.
+    pub(crate) async fn lock_command_outcome_before(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Option<tokio::sync::RwLockWriteGuard<'_, CircuitStats>> {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let guard = tokio::time::timeout_at(deadline, self.circuit.write())
+            .await
+            .ok()?;
+        (tokio::time::Instant::now() < deadline).then_some(guard)
+    }
+
+    /// Acquire every live recovery destination before its durable commit.
+    /// Callers retain store, endpoint, then network-publication guards. Match
+    /// command failure's circuit-before-error order; lifecycle is acquired last.
+    /// The callback must commit synchronously, without awaiting or reborrowing
+    /// the admission watches, so cancellation cannot retire a durable quarantine
+    /// and then abandon its matching live transition.
+    pub(crate) async fn with_recovery_state_before<T>(
+        &self,
+        deadline: tokio::time::Instant,
+        provenance: &BackgroundProbe,
+        commit: impl FnOnce(&mut WorkerLifecycle, &mut CircuitStats, &mut Option<String>) -> T,
+    ) -> Option<T> {
+        if tokio::time::Instant::now() >= deadline || !provenance.is_current() {
+            return None;
+        }
+        let acquire = async {
+            let circuit = self.circuit.write().await;
+            let last_error = self.last_error_msg.write().await;
+            let lifecycle = self.lifecycle.write().await;
+            (lifecycle, circuit, last_error)
+        };
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => None,
+            (mut lifecycle, mut circuit, mut last_error) = acquire => {
+                provenance.with_current(|| {
+                    if tokio::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    Some(commit(&mut lifecycle, &mut circuit, &mut last_error))
+                }).flatten()
+            }
+        }
+    }
+
     /// Record a failed operation for circuit breaker.
     pub async fn record_failure(&self, error_msg: Option<String>) {
         let mut circuit = self.circuit.write().await;
@@ -1070,6 +2320,15 @@ impl WorkerState {
     /// Start a probe request.
     pub async fn start_probe(&self, config: &CircuitBreakerConfig) -> bool {
         self.circuit.write().await.start_probe(config)
+    }
+
+    /// Claim a selection's circuit admission atomically, with cancellation
+    /// returning an unused half-open probe without another async operation.
+    pub(crate) async fn reserve_circuit_selection(
+        &self,
+        config: &CircuitBreakerConfig,
+    ) -> Option<CircuitSelectionPermit> {
+        self.circuit.write().await.reserve_selection(config)
     }
 
     /// Open the circuit.
@@ -1114,70 +2373,122 @@ impl WorkerState {
 
     pub(crate) async fn capability_probe_context(&self) -> CapabilityProbeContext {
         let config = self.config.read().await;
+        let transport = self.transport();
+        let preflight_epoch = Arc::clone(&self.toolchain_preflight.read().await.epoch);
         CapabilityProbeContext {
             config: config.clone(),
             started_at: Instant::now(),
             generation: self.disk_capacity_generation.load(Ordering::Acquire),
+            network_revision: *self.network_changes.borrow(),
+            transport_generation: transport.disk_capacity_generation.load(Ordering::Acquire),
+            current_transport_generation: Arc::clone(&transport.disk_capacity_generation),
+            preflight_epoch,
+            deadline: None,
         }
     }
 
     /// Publish a probe only for the endpoint/generation that launched it. No
     /// config lock is held over SSH; this short read lock fences local publish
-    /// against retargeting while the three in-memory snapshots are updated.
+    /// against retargeting while the snapshots and preflight invalidation are
+    /// committed together. Inventory is a reason to recheck execution, never
+    /// a substitute for a successful concrete-toolchain execution probe.
     pub(crate) async fn publish_capabilities(
         &self,
         context: CapabilityProbeContext,
-        capabilities: WorkerCapabilities,
+        mut capabilities: WorkerCapabilities,
     ) -> bool {
-        let config = self.config.read().await;
-        if config.id != context.config.id
-            || config.host != context.config.host
-            || config.user != context.config.user
-            || config.identity_file != context.config.identity_file
-        {
+        let deadline = context.deadline;
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return false;
         }
-        let generation = context.generation.wrapping_add(1);
-        if self
-            .disk_capacity_generation
-            .compare_exchange(
-                context.generation,
+        let publication = async {
+            let config = self.config.read().await;
+            let _publication = self.network_transition.lock().await;
+            // Match reservation's capability -> preflight -> pressure -> disk order.
+            // Acquire every destination before changing generation or any
+            // cached snapshot: cancellation while queued keeps old evidence.
+            let mut cached = self.capabilities.write().await;
+            let mut preflight = self.toolchain_preflight.write().await;
+            let mut pressure = self.pressure_assessment.write().await;
+            let mut disk = self.disk_capacity_observation.write().await;
+            if *self.network_changes.borrow() != context.network_revision
+                || context.current_transport_generation.load(Ordering::Acquire)
+                    != context.transport_generation
+                || !Arc::ptr_eq(&context.preflight_epoch, &preflight.epoch)
+            {
+                return false;
+            }
+            if config.id != context.config.id
+                || config.host != context.config.host
+                || config.user != context.config.user
+                || config.identity_file != context.config.identity_file
+                || config.remote_base != context.config.remote_base
+            {
+                return false;
+            }
+            let expected_root = Self::unmeasured_capabilities(&config)
+                .staging_disk
+                .map(|probe| probe.root);
+            match expected_root.as_deref() {
+                Some(root)
+                    if capabilities
+                        .staging_disk
+                        .as_ref()
+                        .map(|probe| probe.root.as_str())
+                        != Some(root) =>
+                {
+                    capabilities.staging_disk = Some(rch_common::types::StagingDiskProbe {
+                        root: root.to_owned(),
+                        ..Default::default()
+                    });
+                    capabilities.probe_warnings.push(format!(
+                        "staging disk probe did not acknowledge configured root {root}"
+                    ));
+                }
+                None => capabilities.staging_disk = None,
+                _ => {}
+            }
+            let pressure_config = DiskPressurePolicyConfig::configured();
+            let next_pressure = refresh_pressure_policy(&capabilities, &pressure, &pressure_config);
+            let generation = context.generation.wrapping_add(1);
+            let observation = DiskCapacityObservation::from_capabilities(
+                config.id.to_string(),
+                &capabilities,
                 generation,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return false;
+                Arc::clone(&self.disk_capacity_generation),
+                context.transport_generation,
+                context.current_transport_generation,
+                context.started_at,
+            );
+            if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                return false;
+            }
+            if self
+                .disk_capacity_generation
+                .compare_exchange(
+                    context.generation,
+                    generation,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            // No await follows the commit. Readers cannot observe a cancelled
+            // publication's new disk generation paired with old capabilities.
+            *disk = observation;
+            *cached = capabilities;
+            *pressure = next_pressure;
+            preflight.invalidate();
+            true
+        };
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, publication)
+                .await
+                .unwrap_or(false),
+            None => publication.await,
         }
-        let observation = DiskCapacityObservation::from_capabilities(
-            config.id.to_string(),
-            &capabilities,
-            generation,
-            Arc::clone(&self.disk_capacity_generation),
-            context.started_at,
-        );
-        *self.disk_capacity_observation.write().await = observation;
-        let pressure_config = DiskPressurePolicyConfig::configured();
-        let pressure = evaluate_pressure_policy(&capabilities, None, &pressure_config);
-        *self.capabilities.write().await = capabilities;
-
-        let now_ms = current_unix_ms();
-        let mut current = self.pressure_assessment.write().await;
-        if pressure.state != crate::disk_pressure::PressureState::Critical
-            && refresh_preserved_pressure_age(&mut current, &pressure_config, now_ms)
-        {
-            current.disk_free_gb = pressure.disk_free_gb;
-            current.disk_total_gb = pressure.disk_total_gb;
-            current.disk_free_ratio = pressure.disk_free_ratio;
-            current.build_disk_free_gb = pressure.build_disk_free_gb;
-            current.build_disk_total_gb = pressure.build_disk_total_gb;
-            current.evaluated_at_unix_ms = now_ms;
-            return true;
-        }
-
-        *current = pressure;
-        true
     }
 
     /// Get worker capabilities.
@@ -1189,24 +2500,129 @@ impl WorkerState {
         self.disk_capacity_observation.read().await.clone()
     }
 
-    /// Cache a toolchain preflight verdict for selection-time routing.
+    /// Re-evaluate concrete toolchains after a successful inventory reload.
+    /// Keep existing ownership, health and disk observations, but also fence
+    /// capability probes that started before this explicit refresh boundary.
+    pub(crate) async fn invalidate_toolchain_preflight(&self) {
+        let _config = self.config.read().await;
+        let _publication = self.network_transition.lock().await;
+        self.toolchain_preflight.write().await.invalidate();
+    }
+
+    /// Join the current probe for this toolchain or become its scoped owner.
+    /// The registry lock never spans remote I/O, and dropping an owner removes
+    /// its entry even when selection is cancelled before a verdict is stored.
+    pub(crate) async fn claim_toolchain_preflight(
+        &self,
+        toolchain: &str,
+    ) -> ToolchainPreflightAdmission {
+        self.toolchain_preflight
+            .read()
+            .await
+            .flights
+            .claim(toolchain)
+    }
+
+    /// Register the latest attempt for one toolchain before remote I/O.
+    /// Different toolchains can probe concurrently. For the same toolchain,
+    /// only the newest attempt may publish, regardless of completion order.
+    pub(crate) async fn begin_toolchain_preflight(
+        &self,
+        toolchain: &str,
+    ) -> ToolchainPreflightProbe {
+        let probe = ToolchainPreflightProbe {
+            toolchain: toolchain.to_owned(),
+            identity: Arc::new(()),
+        };
+        self.toolchain_preflight
+            .write()
+            .await
+            .probes
+            .insert(probe.toolchain.clone(), Arc::clone(&probe.identity));
+        probe
+    }
+
+    /// Seed a current verdict in tests without running a remote probe.
+    #[cfg(test)]
     pub async fn record_toolchain_preflight(
         &self,
         toolchain: String,
         usable: bool,
         reason: Option<String>,
     ) {
-        self.toolchain_preflight.write().await.insert(
+        self.record_toolchain_preflight_at(toolchain, usable, reason, current_unix_ms())
+            .await;
+    }
+
+    /// Seed expired or future-dated evidence without sleeping in regressions.
+    #[cfg(test)]
+    pub(crate) async fn record_toolchain_preflight_at(
+        &self,
+        toolchain: String,
+        usable: bool,
+        reason: Option<String>,
+        checked_at_unix_ms: i64,
+    ) {
+        let mut cache = self.toolchain_preflight.write().await;
+        cache.probes.remove(&toolchain);
+        cache.verdicts.insert(
             toolchain,
-            ToolchainPreflightStatus {
-                usable,
-                reason,
-                checked_at_unix_ms: current_unix_ms(),
+            ToolchainPreflightEvidence {
+                verdict: ToolchainPreflightStatus {
+                    usable,
+                    reason,
+                    checked_at_unix_ms,
+                },
+                provenance: self.network_revision_guard(),
             },
         );
     }
 
-    /// Retrieve a cached toolchain preflight verdict.
+    /// Publish a completed verdict only for the latest attempt in its original
+    /// inventory/network epochs and budget. Waiting for the cache lock cannot
+    /// renew revoked, superseded or late evidence.
+    pub(crate) async fn record_toolchain_preflight_before(
+        &self,
+        probe: &ToolchainPreflightProbe,
+        usable: bool,
+        reason: Option<String>,
+        provenance: &BackgroundProbe,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        if tokio::time::Instant::now() >= deadline || !provenance.is_current() {
+            return false;
+        }
+        let Ok(mut cache) =
+            tokio::time::timeout_at(deadline, self.toolchain_preflight.write()).await
+        else {
+            return false;
+        };
+        if tokio::time::Instant::now() >= deadline
+            || !provenance.is_current()
+            || !cache
+                .probes
+                .get(&probe.toolchain)
+                .is_some_and(|current| Arc::ptr_eq(current, &probe.identity))
+        {
+            return false;
+        }
+        cache.probes.remove(&probe.toolchain);
+        cache.verdicts.insert(
+            probe.toolchain.clone(),
+            ToolchainPreflightEvidence {
+                verdict: ToolchainPreflightStatus {
+                    usable,
+                    reason,
+                    checked_at_unix_ms: current_unix_ms(),
+                },
+                provenance: provenance.clone(),
+            },
+        );
+        true
+    }
+
+    /// Retrieve a verdict only while its original worker and transport epochs
+    /// remain current. Recovery requires a new probe for successes and failures.
     pub async fn toolchain_preflight_status(
         &self,
         toolchain: &str,
@@ -1214,8 +2630,10 @@ impl WorkerState {
         self.toolchain_preflight
             .read()
             .await
+            .verdicts
             .get(toolchain)
-            .cloned()
+            .filter(|evidence| evidence.provenance.is_current())
+            .map(|evidence| evidence.verdict.clone())
     }
 
     /// Update the latest disk-pressure policy assessment.
@@ -1226,6 +2644,11 @@ impl WorkerState {
     /// Get the latest disk-pressure policy assessment.
     pub async fn pressure_assessment(&self) -> PressureAssessment {
         self.pressure_assessment.read().await.clone()
+    }
+
+    /// Check current capability evidence for a command's required runtime.
+    pub async fn has_runtime(&self, required: RequiredRuntime) -> bool {
+        self.capabilities.read().await.has_runtime(required)
     }
 
     /// Check if this worker has Bun installed.
@@ -1261,11 +2684,46 @@ impl WorkerState {
     /// Disable the worker with an optional reason.
     /// Sets status to Disabled and records the timestamp and reason.
     pub async fn disable(&self, reason: Option<String>) {
+        let _transition = self.network_transition.lock().await;
+        self.disable_locked(reason).await;
+    }
+
+    /// Apply a completed probe's disable policy only to the worker and
+    /// administrative decision that admitted it. Retain both guards through
+    /// the transition so retarget, removal, and a later enable cannot race the
+    /// comparison. Existing build reservations remain owned by this state.
+    pub(crate) async fn disable_from_probe(
+        &self,
+        endpoint: &WorkerEndpointSnapshot,
+        admission: &BackgroundProbe,
+        admitted_admin: AdminIntent,
+        reason: Option<String>,
+    ) -> bool {
+        let Some(_endpoint) = self.lock_current_endpoint(endpoint).await else {
+            return false;
+        };
+        let Some(_transition) = self.lock_network_publication(admission).await else {
+            return false;
+        };
+        if self.lifecycle.read().await.admin != admitted_admin
+            || !self.background_network_allowed().await
+        {
+            return false;
+        }
+        self.disable_locked(reason).await;
+        true
+    }
+
+    /// Caller owns network_transition; conditional publishers also retain the
+    /// endpoint guard. Do not reacquire either lock while applying the change.
+    async fn disable_locked(&self, reason: Option<String>) {
         *self.drain_completion.write().await = DrainCompletionAction::StayDrained;
         self.lifecycle
             .write()
             .await
             .set_admin(AdminIntent::Disabled);
+        self.require_connection_probe();
+        self.set_pooled_connections_enabled(false).await;
         *self.disabled_reason.write().await = reason;
         self.disabled_at
             .store(current_unix_secs_for_disabled_at(), Ordering::Relaxed);
@@ -1273,41 +2731,98 @@ impl WorkerState {
 
     /// Start draining the worker (no new jobs, but finish existing).
     pub async fn drain(&self) {
-        *self.drain_completion.write().await = DrainCompletionAction::StayDrained;
-        self.lifecycle
-            .write()
-            .await
-            .set_admin(AdminIntent::Draining);
+        let transition = self.network_transition.lock().await;
+        let admin = self.lifecycle.read().await.admin;
+        let disabled = admin == AdminIntent::Disabled
+            || matches!(
+                *self.drain_completion.read().await,
+                DrainCompletionAction::Disable { .. }
+            );
+        if !disabled {
+            *self.drain_completion.write().await = DrainCompletionAction::StayDrained;
+            if admin == AdminIntent::Active {
+                self.lifecycle
+                    .write()
+                    .await
+                    .set_admin(AdminIntent::Draining);
+            }
+        }
+        drop(transition);
         self.check_drain_complete().await;
     }
 
     /// Start draining a worker that should be removed once active jobs finish.
     pub async fn drain_for_removal(&self) {
-        *self.drain_completion.write().await = DrainCompletionAction::RemoveFromPool;
-        self.lifecycle
-            .write()
-            .await
-            .set_admin(AdminIntent::Draining);
+        let transition = self.network_transition.lock().await;
+        self.removal_pending.store(true, Ordering::Release);
+        let admin = self.lifecycle.read().await.admin;
+        if admin == AdminIntent::Active {
+            *self.drain_completion.write().await = DrainCompletionAction::ResumeOnConfigReturn;
+            self.lifecycle
+                .write()
+                .await
+                .set_admin(AdminIntent::Draining);
+        }
+        drop(transition);
         self.check_drain_complete().await;
     }
 
     /// Start draining a worker that should become disabled once active jobs finish.
     pub async fn drain_then_disable(&self, reason: Option<String>) {
-        *self.drain_completion.write().await = DrainCompletionAction::Disable { reason };
-        self.lifecycle
-            .write()
-            .await
-            .set_admin(AdminIntent::Draining);
+        let transition = self.network_transition.lock().await;
+        let disabled = self.lifecycle.read().await.admin == AdminIntent::Disabled;
+        if disabled {
+            // A repeated disable with drain requested must not relax an
+            // already effective disable while its existing builds finish.
+            *self.disabled_reason.write().await = reason;
+            self.disabled_at
+                .store(current_unix_secs_for_disabled_at(), Ordering::Relaxed);
+        } else {
+            *self.drain_completion.write().await = DrainCompletionAction::Disable { reason };
+            self.lifecycle
+                .write()
+                .await
+                .set_admin(AdminIntent::Draining);
+        }
+        self.require_connection_probe();
+        self.set_pooled_connections_enabled(false).await;
+        drop(transition);
         self.check_drain_complete().await;
     }
 
     /// Enable a previously disabled/draining worker.
     /// Clears disabled reason and timestamp, sets status to Healthy.
     pub async fn enable(&self) {
-        *self.drain_completion.write().await = DrainCompletionAction::StayDrained;
-        // Operator re-enable is an authoritative override: restore both axes to
-        // fully in-service (Active + Healthy) and clear any bypass cause.
-        *self.lifecycle.write().await = WorkerLifecycle::new();
+        let _transition = self.network_transition.lock().await;
+        let removed = self.removal_pending.load(Ordering::Acquire);
+        *self.drain_completion.write().await = if removed {
+            DrainCompletionAction::ResumeOnConfigReturn
+        } else {
+            DrainCompletionAction::StayDrained
+        };
+        // Operator re-enable clears administrative disable and quarantine. It
+        // does not reintroduce missing inventory: those owners remain draining
+        // until their builds finish or configuration explicitly restores them.
+        let mut lifecycle = WorkerLifecycle::new();
+        if removed {
+            lifecycle.set_admin(if self.used_slots() == 0 {
+                AdminIntent::Drained
+            } else {
+                AdminIntent::Draining
+            });
+        }
+        *self.lifecycle.write().await = lifecycle;
+        self.revoke_background_network();
+        let ready = self.connection_is_ready();
+        let transport = self.transport();
+        transport.reset().await;
+        self.connection_ready.store(ready, Ordering::Release);
+        self.ready_transport_revision
+            .store(transport.revision(), Ordering::Release);
+        // Admission still requires the next health probe for monitored daemon
+        // workers. An explicit enable does not prove the SSH endpoint is up.
+        self.set_pooled_connections_enabled(self.background_network_allowed().await)
+            .await;
         *self.disabled_reason.write().await = None;
         self.disabled_at.store(0, Ordering::Relaxed);
         // Also reset the circuit breaker — `WorkerState.circuit` is the single
@@ -1340,6 +2855,7 @@ impl WorkerState {
     /// Plain drains transition to `Drained`, config-removal drains become pruneable, and
     /// drain-before-disable transitions to `Disabled` while preserving the disable reason.
     pub async fn check_drain_complete(&self) {
+        let _transition = self.network_transition.lock().await;
         let used = self.used_slots.load(Ordering::Acquire);
         if used != 0 || self.lifecycle.read().await.admin != AdminIntent::Draining {
             return;
@@ -1353,7 +2869,7 @@ impl WorkerState {
         }
 
         let disable_reason = match completion {
-            DrainCompletionAction::StayDrained | DrainCompletionAction::RemoveFromPool => {
+            DrainCompletionAction::StayDrained | DrainCompletionAction::ResumeOnConfigReturn => {
                 lifecycle.set_admin(AdminIntent::Drained);
                 None
             }
@@ -1364,6 +2880,9 @@ impl WorkerState {
         };
         drop(lifecycle);
 
+        self.revoke_background_network();
+        self.set_pooled_connections_enabled(false).await;
+
         if let Some(reason) = disable_reason {
             *self.disabled_reason.write().await = reason;
             self.disabled_at
@@ -1372,8 +2891,8 @@ impl WorkerState {
         }
     }
 
-    async fn remove_after_drain_pending(&self) -> bool {
-        *self.drain_completion.read().await == DrainCompletionAction::RemoveFromPool
+    pub(crate) async fn remove_after_drain_pending(&self) -> bool {
+        self.removal_pending.load(Ordering::Acquire)
     }
 
     /// Get the reason this worker was disabled (if any).
@@ -1408,6 +2927,135 @@ impl WorkerState {
     }
 }
 
+/// Opaque attempt identity. Clearing the cache revokes every outstanding
+/// ticket, including a probe that finishes after a refresh or worker removal.
+pub(crate) struct ToolchainPreflightProbe {
+    toolchain: String,
+    identity: Arc<()>,
+}
+
+#[derive(Debug, Default)]
+struct ToolchainPreflightCache {
+    /// Capability probes retain this identity to reject pre-reload inventory.
+    epoch: Arc<()>,
+    probes: HashMap<String, Arc<()>>,
+    verdicts: HashMap<String, ToolchainPreflightEvidence>,
+    flights: ToolchainPreflightFlights,
+}
+
+impl ToolchainPreflightCache {
+    fn invalidate(&mut self) {
+        self.epoch = Arc::new(());
+        self.probes.clear();
+        self.verdicts.clear();
+        self.flights.invalidate();
+    }
+}
+
+/// Only live probe owners occupy this registry. In particular, arbitrary
+/// requested toolchain names do not leave a permanent map of mutexes behind.
+#[derive(Debug, Default)]
+struct ToolchainPreflightFlights {
+    owners: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<ToolchainPreflightFlight>>>>,
+}
+
+#[derive(Debug)]
+struct ToolchainPreflightFlight {
+    current: watch::Sender<bool>,
+}
+
+pub(crate) enum ToolchainPreflightAdmission {
+    Owner(ToolchainPreflightOwner),
+    Waiting(watch::Receiver<bool>),
+}
+
+pub(crate) struct ToolchainPreflightOwner {
+    toolchain: String,
+    flight: Arc<ToolchainPreflightFlight>,
+    owners: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<ToolchainPreflightFlight>>>>,
+}
+
+impl ToolchainPreflightFlights {
+    fn claim(&self, toolchain: &str) -> ToolchainPreflightAdmission {
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(current) = owners.get(toolchain).and_then(std::sync::Weak::upgrade) {
+            return ToolchainPreflightAdmission::Waiting(current.current.subscribe());
+        }
+        let (current, _) = watch::channel(true);
+        let flight = Arc::new(ToolchainPreflightFlight { current });
+        owners.insert(toolchain.to_owned(), Arc::downgrade(&flight));
+        ToolchainPreflightAdmission::Owner(ToolchainPreflightOwner {
+            toolchain: toolchain.to_owned(),
+            flight,
+            owners: Arc::clone(&self.owners),
+        })
+    }
+
+    fn invalidate(&self) {
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for owner in owners.drain().filter_map(|(_, owner)| owner.upgrade()) {
+            // Wake existing waiters and cancel obsolete probe work. A fresh
+            // request can claim this toolchain without waiting for old I/O.
+            owner.current.send_replace(false);
+        }
+    }
+}
+
+impl ToolchainPreflightOwner {
+    pub(crate) fn run<F: std::future::Future>(
+        &mut self,
+        operation: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>> {
+        // Match BackgroundProbe: box before an async state machine captures
+        // the large selection/SSH future, rather than storing it twice.
+        let operation = Box::pin(operation);
+        async move {
+            let mut current = self.flight.current.subscribe();
+            if !*current.borrow() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = current.changed() => None,
+                result = operation => (*current.borrow()).then_some(result),
+            }
+        }
+    }
+}
+
+impl Drop for ToolchainPreflightOwner {
+    fn drop(&mut self) {
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if owners
+            .get(&self.toolchain)
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &self.flight))
+        {
+            owners.remove(&self.toolchain);
+        }
+        // Completion, cancellation and unwind all release waiters. This is
+        // only a wakeup: they must reload current, fenced cache evidence.
+        self.flight.current.send_replace(false);
+    }
+}
+
+/// A completed preflight retains the permission that admitted its remote I/O.
+/// Keep one entry per toolchain; revoked entries are replaced on the next probe.
+#[derive(Debug, Clone)]
+struct ToolchainPreflightEvidence {
+    verdict: ToolchainPreflightStatus,
+    provenance: BackgroundProbe,
+}
+
 /// Cached result of checking a concrete Rust toolchain on a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolchainPreflightStatus {
@@ -1423,22 +3071,25 @@ impl ToolchainPreflightStatus {
     /// Whether this verdict is fresh enough to reuse for dispatch decisions.
     pub fn is_fresh(&self, ttl: Duration) -> bool {
         let age_ms = current_unix_ms().saturating_sub(self.checked_at_unix_ms);
-        age_ms <= duration_millis_i64(ttl)
+        age_ms >= 0 && age_ms <= duration_millis_i64(ttl)
     }
 
     /// Whether this verdict says anything about the toolchain itself.
     ///
-    /// Only `toolchain_preflight_command_failed` means the probe ran and the
-    /// toolchain is missing or broken. A connect failure or timeout (the probe
-    /// runs over SSH against possibly loaded workers) says nothing about the
-    /// toolchain, and caching it as "unusable" for the full TTL excluded a
-    /// healthy worker from every build for that toolchain for 10 minutes.
+    /// Only `toolchain_preflight_command_failed` with an ordinary command
+    /// failure means the probe ran and the toolchain is missing or broken.
+    /// A connect failure, SSH 255, timeout, or killed probe says nothing about
+    /// the toolchain. Caching those as "unusable" for the full TTL would exclude
+    /// a healthy worker from every build for that toolchain for 10 minutes.
     pub fn is_definitive(&self) -> bool {
         self.usable
             || self
                 .reason
                 .as_deref()
-                .is_some_and(|reason| reason.starts_with("toolchain_preflight_command_failed"))
+                .and_then(|reason| reason.strip_prefix("toolchain_preflight_command_failed:"))
+                .and_then(|detail| detail.split_once(':'))
+                .and_then(|(code, _)| code.parse::<i32>().ok())
+                .is_some_and(|code| matches!(code, 1..=123 | 126..=127))
     }
 
     /// How long to reuse this verdict: `definitive_ttl` for a real answer,
@@ -1451,6 +3102,9 @@ impl ToolchainPreflightStatus {
         })
     }
 }
+
+/// Upper bound on per-worker project lanes: each lane is a full extra mirror.
+pub const MAX_PROJECT_LANES: u32 = 8;
 
 /// Pool of all workers.
 #[derive(Clone)]
@@ -1466,8 +3120,19 @@ pub struct WorkerPool {
     disk_slot_policy: DiskSlotPolicy,
     /// Zero-slot hold for each newly added worker until its first disk sample.
     unmeasured_capacity_hold: Option<std::time::Duration>,
+    /// Per-worker project lanes from daemon.toml `[project_lanes]` (bd-sgvod).
+    project_lanes: Arc<std::sync::RwLock<HashMap<String, u32>>>,
     /// Broadcast retargets to health and bypass recovery even while they probe.
     endpoint_changes: watch::Sender<u64>,
+    monitor_connections: bool,
+    ssh_pools: Arc<RwLock<Vec<Arc<rch_common::SshPool>>>>,
+    admin_disable_store: Option<Arc<Mutex<AdminDisableStore>>>,
+    /// Shared across pool clones, including those created before the recovery
+    /// service starts. A reintroduced ID must inherit its durable quarantine.
+    bypass_store:
+        Arc<std::sync::RwLock<Option<Arc<Mutex<rch_common::bypass_record::BypassRecordStore>>>>>,
+    endpoint_transports: Arc<EndpointTransports>,
+    recovery_transport_policy: RecoveryTransportPolicy,
 }
 
 impl WorkerPool {
@@ -1484,8 +3149,270 @@ impl WorkerPool {
             worker_count: Arc::new(AtomicUsize::new(0)),
             disk_slot_policy: DiskSlotPolicy::from(config),
             unmeasured_capacity_hold: None,
+            project_lanes: Arc::new(std::sync::RwLock::new(HashMap::new())),
             endpoint_changes: watch::channel(0).0,
+            monitor_connections: false,
+            ssh_pools: Arc::new(RwLock::new(Vec::new())),
+            admin_disable_store: None,
+            bypass_store: Arc::new(std::sync::RwLock::new(None)),
+            endpoint_transports: Arc::new(EndpointTransports::default()),
+            recovery_transport_policy: RecoveryTransportPolicy::default(),
         }
+    }
+
+    /// Production pools verify a new/reloaded endpoint before any service can
+    /// dial it or dispatch a build. This also makes restart ordering explicit.
+    pub fn with_connection_monitoring(mut self) -> Self {
+        self.monitor_connections = true;
+        self
+    }
+
+    /// Historical endpoints obey the same failure threshold, normal cadence,
+    /// recovery cadence and total probe budget as current health checks.
+    pub fn with_recovery_transport_policy(
+        mut self,
+        circuit: CircuitBreakerConfig,
+        normal_interval: Duration,
+        probe_timeout: Duration,
+    ) -> Self {
+        self.recovery_transport_policy = RecoveryTransportPolicy {
+            circuit,
+            normal_interval: normal_interval.max(Duration::from_millis(1)),
+            probe_timeout: probe_timeout.max(Duration::from_millis(1)),
+        };
+        self
+    }
+
+    /// Inspect eligibility without taking a lane, consuming a due probe, or
+    /// performing I/O. Lease-directory scans may freely discard this permit;
+    /// `run` rechecks and claims admission under the caller's admin guard.
+    pub(crate) async fn owned_recovery_admission(
+        &self,
+        endpoint: &WorkerConfig,
+    ) -> Option<OwnedRecoveryPermit> {
+        {
+            let workers = self.workers.read().await;
+            if let Some(worker) = workers.get(&endpoint.id) {
+                let config = worker.config.read().await;
+                if same_endpoint(&config, endpoint) && !worker.is_endpoint_retired() {
+                    let transport = worker.transport();
+                    let network = worker.network_revision_guard();
+                    let state = transport.state.lock().await;
+                    if state.down
+                        || (!state.connected && !worker.connection_is_ready())
+                        || !network.is_current()
+                        || transport.recovery.try_lock().is_err()
+                    {
+                        return None;
+                    }
+                    drop(state);
+                    return Some(OwnedRecoveryPermit {
+                        endpoint: endpoint.clone(),
+                        transport,
+                        policy: self.recovery_transport_policy.clone(),
+                        current: Some(network),
+                        health_changes: self.endpoint_changes.clone(),
+                    });
+                }
+            }
+        }
+        let transport = self.endpoint_transports.get(endpoint);
+        if !transport.historical_recovery_eligible().await {
+            return None;
+        }
+        Some(OwnedRecoveryPermit {
+            endpoint: endpoint.clone(),
+            transport,
+            policy: self.recovery_transport_policy.clone(),
+            current: None,
+            health_changes: self.endpoint_changes.clone(),
+        })
+    }
+
+    /// Supply explicit transport evidence in tests that exercise admission
+    /// around a local future rather than spawning an actual SSH subprocess.
+    #[cfg(test)]
+    pub(crate) async fn record_owned_recovery_transport_result(
+        &self,
+        endpoint: &WorkerConfig,
+        connected: bool,
+    ) {
+        self.endpoint_transports
+            .get(endpoint)
+            .record_result(
+                connected,
+                self.recovery_transport_policy.normal_interval,
+                &self.recovery_transport_policy.circuit,
+            )
+            .await;
+    }
+
+    pub fn with_admin_disable_store(mut self, store: Arc<Mutex<AdminDisableStore>>) -> Self {
+        self.admin_disable_store = Some(store);
+        self
+    }
+
+    pub(crate) fn attach_bypass_store(
+        &self,
+        store: Arc<Mutex<rch_common::bypass_record::BypassRecordStore>>,
+    ) {
+        *self
+            .bypass_store
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(store);
+    }
+
+    /// Honor only durable, explicit deadlines. Publish recovery quarantine
+    /// before retiring administrative intent, so every crash boundary restores
+    /// either the disable or the obligation to pass fresh probes and a canary.
+    /// No reservation, circuit, disk fault, or missing-inventory state is reset.
+    pub(crate) async fn expire_admin_disables(
+        &self,
+        bypass_store: &Mutex<rch_common::bypass_record::BypassRecordStore>,
+        now_ms: u64,
+    ) -> usize {
+        let Some(admin_store) = &self.admin_disable_store else {
+            return 0;
+        };
+        let Ok(mut administrative) = admin_store.try_lock() else {
+            return 0;
+        };
+        let due: Vec<_> = administrative
+            .all()
+            .into_iter()
+            .filter(|record| record.expiry_due(now_ms))
+            .cloned()
+            .collect();
+        let mut expired = 0;
+        for record in due {
+            // A failed newer write remains effective intent, even when the
+            // older successfully persisted deadline is now due.
+            if administrative.effective_disable(&record.worker_id).as_ref() != Some(&record) {
+                continue;
+            }
+            // Match administrative handlers: store -> registry -> bypass ->
+            // endpoint -> network publication. A busy worker or store is
+            // retried on the next scan without holding up unrelated recovery.
+            let Ok(workers) = self.workers.try_read() else {
+                continue;
+            };
+            let Some(worker) = workers.get(&WorkerId::new(&record.worker_id)) else {
+                // Admission saved this quarantine while its endpoint was
+                // known. Retiring expired intent permits only exact-owned
+                // historical recovery; it does not recreate worker inventory.
+                let Ok(mut bypass) = bypass_store.try_lock() else {
+                    continue;
+                };
+                let Some(recovery) = bypass.get(&record.worker_id).cloned() else {
+                    tracing::warn!(worker = %record.worker_id, "timed disable remains active: absent worker has no durable recovery quarantine");
+                    continue;
+                };
+                if let Err(error) = bypass.upsert(recovery) {
+                    tracing::warn!(worker = %record.worker_id, %error, "timed disable remains active: absent recovery quarantine was not persisted");
+                    continue;
+                }
+                if let Err(error) = administrative.remove(&record.worker_id) {
+                    tracing::warn!(worker = %record.worker_id, %error, "timed disable remains active: absent administrative retirement was not persisted");
+                    continue;
+                }
+                expired += 1;
+                continue;
+            };
+            let Ok(mut bypass) = bypass_store.try_lock() else {
+                continue;
+            };
+            let Ok(config) = worker.config.try_read() else {
+                continue;
+            };
+            let Ok(_publication) = worker.network_transition.try_lock() else {
+                continue;
+            };
+            if worker.is_endpoint_retired() {
+                continue;
+            }
+            let Ok(mut lifecycle) = worker.lifecycle.try_write() else {
+                continue;
+            };
+            let Ok(mut drain) = worker.drain_completion.try_write() else {
+                continue;
+            };
+            let Ok(mut reason) = worker.disabled_reason.try_write() else {
+                continue;
+            };
+            if lifecycle.admin != AdminIntent::Disabled
+                && !(lifecycle.admin == AdminIntent::Draining
+                    && matches!(*drain, DrainCompletionAction::Disable { .. }))
+            {
+                continue;
+            }
+            let recovery = crate::bypass_recovery_service::recovery_after_timed_disable(
+                bypass.get(&record.worker_id),
+                &config,
+                now_ms,
+            );
+            let failure_class = recovery.failure_class;
+            if let Err(error) = bypass.upsert(recovery) {
+                tracing::warn!(worker = %record.worker_id, %error, "timed disable remains active: recovery quarantine was not persisted");
+                continue;
+            }
+            if let Err(error) = administrative.remove(&record.worker_id) {
+                tracing::warn!(worker = %record.worker_id, %error, "timed disable remains active: administrative retirement was not persisted");
+                continue;
+            }
+            // Every live destination is already locked. There is no await
+            // between durable retirement and this matching live transition.
+            worker.require_connection_probe();
+            lifecycle.enter_bypass(failure_class);
+            if worker.removal_pending.load(Ordering::Acquire) {
+                lifecycle.set_admin(if worker.used_slots() == 0 {
+                    AdminIntent::Drained
+                } else {
+                    AdminIntent::Draining
+                });
+                *drain = DrainCompletionAction::ResumeOnConfigReturn;
+            } else {
+                lifecycle.set_admin(AdminIntent::Active);
+                *drain = DrainCompletionAction::StayDrained;
+            }
+            *reason = None;
+            worker.disabled_at.store(0, Ordering::Relaxed);
+            expired += 1;
+        }
+        drop(administrative);
+        if expired > 0 {
+            self.notify_endpoint_change();
+        }
+        expired
+    }
+
+    pub async fn attach_ssh_pool(&self, pool: Arc<rch_common::SshPool>) {
+        let mut pools = self.ssh_pools.write().await;
+        for worker in self.all_workers().await {
+            worker.attach_ssh_pool(pool.clone()).await;
+        }
+        pools.push(pool);
+    }
+
+    /// Replace the per-worker project lane counts (`[project_lanes]` in
+    /// daemon.toml, bd-sgvod). Unlisted workers keep one lane.
+    pub fn set_project_lanes(&self, lanes: HashMap<String, u32>) {
+        *self
+            .project_lanes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = lanes;
+    }
+
+    /// How many builds of one project this worker may run at once, each in its
+    /// own mirror (`<root>.rch-lane-<k>`). At least 1, at most
+    /// [`MAX_PROJECT_LANES`].
+    pub fn project_lanes(&self, worker_id: &str) -> u32 {
+        self.project_lanes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(worker_id)
+            .copied()
+            .unwrap_or(1)
+            .clamp(1, MAX_PROJECT_LANES)
     }
 
     /// Give every worker this pool adds a zero-slot hold until its first disk
@@ -1499,7 +3426,7 @@ impl WorkerPool {
         self.endpoint_changes.subscribe()
     }
 
-    fn notify_endpoint_change(&self) {
+    pub(crate) fn notify_endpoint_change(&self) {
         self.endpoint_changes
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
@@ -1519,13 +3446,34 @@ impl WorkerPool {
             }
         }
 
-        let state = Arc::new(WorkerState::with_disk_slot_policy(
+        let state = Arc::new(WorkerState::with_endpoint_transports(
             config,
             self.disk_slot_policy,
+            self.endpoint_transports.clone(),
         ));
+        // Keep the durable intent lock through registry publication. Otherwise
+        // an enable racing a remove/re-add could publish a stale disable (or
+        // admit a previously disabled ID before its record is applied).
+        let durable = match &self.admin_disable_store {
+            Some(store) => Some(store.lock().await),
+            None => None,
+        };
+        if let Some(record) = durable
+            .as_ref()
+            .and_then(|store| store.effective_disable(id.as_str()))
+        {
+            state.disable(record.reason).await;
+        }
+        if self.monitor_connections {
+            state.require_connection_probe();
+        }
         if let Some(hold) = self.unmeasured_capacity_hold {
             state.hold_until_capacity_measured(hold);
         }
+        // Match attach_ssh_pool's pools -> workers order. Only the state that
+        // wins registry insertion may change admission for this worker ID;
+        // a discarded candidate must not revoke the winner's healthy pools.
+        let pools = self.ssh_pools.read().await;
         let mut workers = self.workers.write().await;
         // Check again under write lock
         if let Some(existing) = workers.get(&id) {
@@ -1536,6 +3484,31 @@ impl WorkerPool {
                 self.notify_endpoint_change();
             }
         } else {
+            let bypass_store = self
+                .bypass_store
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            if let Some(store) = bypass_store {
+                let mut store = store.lock().await;
+                if let Some(mut record) = store.get(id.as_str()).cloned() {
+                    let config = state.config.read().await;
+                    // A newly registered incarnation cannot inherit a prior
+                    // endpoint's partially successful recovery sequence.
+                    crate::bypass_recovery_service::reset_recovery(
+                        &mut record,
+                        &config,
+                        u64::try_from(current_unix_ms()).unwrap_or(0),
+                    );
+                    state.enter_bypass(record.failure_class).await;
+                    if let Err(error) = store.upsert(record) {
+                        tracing::warn!(worker = %id, %error, "reintroduced worker retains quarantine: fresh recovery state was not persisted");
+                    }
+                }
+            }
+            for pool in pools.iter() {
+                state.attach_ssh_pool(pool.clone()).await;
+            }
             // Publish a reintroduced worker only after restoring its surviving
             // builds. Holding the registry's write lock makes this transfer
             // atomic with release_slots, including a completion that arrived
@@ -1560,8 +3533,20 @@ impl WorkerPool {
 
     /// Add a worker with a pre-configured state (for testing).
     #[cfg(test)]
-    pub async fn add_worker_state(&self, state: WorkerState) {
-        let id = state.config.read().await.id.clone();
+    pub async fn add_worker_state(&self, mut state: WorkerState) {
+        let config = state.config.read().await.clone();
+        let id = config.id.clone();
+        // Preserve the explicitly prepared test state's evidence while making
+        // later inventory changes use the same endpoint registry as the pool.
+        self.endpoint_transports
+            .endpoints
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                WorkerEndpointIdentity::from_config(&config),
+                state.transport(),
+            );
+        state.endpoint_transports = self.endpoint_transports.clone();
         let mut workers = self.workers.write().await;
         if workers.insert(id.clone(), Arc::new(state)).is_none() {
             self.worker_count.fetch_add(1, Ordering::SeqCst);
@@ -1600,7 +3585,7 @@ impl WorkerPool {
             worker.check_drain_complete().await;
             let status = worker.status().await;
 
-            if status == WorkerStatus::Drained
+            if matches!(status, WorkerStatus::Drained | WorkerStatus::Disabled)
                 && worker.used_slots() == 0
                 && worker.remove_after_drain_pending().await
             {
@@ -1619,8 +3604,10 @@ impl WorkerPool {
             }
 
             worker.check_drain_complete().await;
-            let should_remove = worker.status().await == WorkerStatus::Drained
-                && worker.used_slots() == 0
+            let should_remove = matches!(
+                worker.status().await,
+                WorkerStatus::Drained | WorkerStatus::Disabled
+            ) && worker.used_slots() == 0
                 && worker.remove_after_drain_pending().await;
             if should_remove {
                 worker.retire_endpoint().await;
@@ -1661,7 +3648,9 @@ impl WorkerPool {
         let mut healthy = Vec::new();
         for worker in workers.values() {
             let status = worker.status().await;
-            if status == WorkerStatus::Healthy || status == WorkerStatus::Degraded {
+            if (status == WorkerStatus::Healthy || status == WorkerStatus::Degraded)
+                && worker.connection_is_ready()
+            {
                 healthy.push(worker.clone());
             }
         }
@@ -1753,29 +3742,6 @@ fn current_unix_ms() -> i64 {
         .unwrap_or_default()
 }
 
-fn refresh_preserved_pressure_age(
-    assessment: &mut PressureAssessment,
-    config: &DiskPressurePolicyConfig,
-    now_ms: i64,
-) -> bool {
-    if !assessment.telemetry_fresh {
-        return false;
-    }
-
-    let Some(previous_age_secs) = assessment.telemetry_age_secs else {
-        return false;
-    };
-
-    let elapsed_secs = now_ms
-        .saturating_sub(assessment.evaluated_at_unix_ms)
-        .max(0) as u64
-        / 1_000;
-    let age_secs = previous_age_secs.saturating_add(elapsed_secs);
-    assessment.telemetry_age_secs = Some(age_secs);
-    assessment.telemetry_fresh = age_secs <= config.telemetry_stale_after.as_secs();
-    assessment.telemetry_fresh
-}
-
 // ============================================================================
 // Worker API Response Types
 // ============================================================================
@@ -1787,6 +3753,10 @@ pub struct WorkerCapabilitiesInfo {
     pub host: String,
     pub user: String,
     pub capabilities: WorkerCapabilities,
+    /// Permanent incompatibilities for specific requested namespaces. Ordinary
+    /// capability/liveness success is not evidence that these mappings changed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source_topology_mismatches: Vec<rch_common::SourceTopologyMismatch>,
     pub pressure_assessment: PressureAssessment,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh: Option<WorkerCapabilitiesRefreshInfo>,
@@ -1842,6 +3812,9 @@ pub struct WorkerStateResponse {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_slots: Option<u32>,
+    /// Confirmed durable deadline; absent for permanent disables and errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_unix_ms: Option<u64>,
 }
 
 // ============================================================================
@@ -1852,11 +3825,35 @@ pub struct WorkerStateResponse {
 pub async fn get_workers_capabilities(
     ctx: &DaemonContext,
     refresh: bool,
+    worker_id: Option<&WorkerId>,
 ) -> WorkerCapabilitiesResponse {
-    let workers = ctx.pool.all_workers().await;
+    // A CLI probe refreshes only the daemon's current incarnation of that
+    // worker. Never accept capability facts collected by an outside caller.
+    let workers = match worker_id {
+        Some(id) => ctx.pool.get(id).await.into_iter().collect(),
+        None => ctx.pool.all_workers().await,
+    };
     let mut entries = Vec::with_capacity(workers.len());
     let mut refresh_results = if refresh {
-        refresh_worker_capabilities_concurrently(&workers).await
+        // Both probes are read-only and independent. Preserve the existing
+        // response budget instead of adding a second serial network timeout.
+        let (results, ()) =
+            tokio::join!(refresh_worker_capabilities_concurrently(&workers), async {
+                let mut revalidations = tokio::task::JoinSet::new();
+                for worker in &workers {
+                    let worker = Arc::clone(worker);
+                    let history = Arc::clone(&ctx.history);
+                    revalidations.spawn(async move {
+                        revalidate_source_topologies(&worker, &history).await
+                    });
+                }
+                while let Some(result) = revalidations.join_next().await {
+                    if let Err(error) = result {
+                        tracing::warn!("source topology revalidation task failed: {error}");
+                    }
+                }
+            });
+        results
     } else {
         HashMap::new()
     };
@@ -1871,6 +3868,8 @@ pub async fn get_workers_capabilities(
             )
         };
         let capabilities = worker.capabilities().await;
+        let source_topology_mismatches =
+            source_topology_mismatches(&ctx.history, &*worker.config.read().await, &capabilities);
         let pressure_assessment = worker.pressure_assessment().await;
         let refresh = refresh_results.remove(&id);
 
@@ -1879,12 +3878,206 @@ pub async fn get_workers_capabilities(
             host,
             user,
             capabilities,
+            source_topology_mismatches,
             pressure_assessment,
             refresh,
         });
     }
 
     WorkerCapabilitiesResponse { workers: entries }
+}
+
+pub(crate) fn source_topology_mismatches(
+    history: &crate::history::BuildHistory,
+    config: &WorkerConfig,
+    capabilities: &WorkerCapabilities,
+) -> Vec<rch_common::SourceTopologyMismatch> {
+    let mut mismatches: Vec<_> = history
+        .source_topology_fences()
+        .into_iter()
+        .filter(|fence| fence.endpoint.matches_config(config))
+        .map(|fence| fence.mismatch)
+        .collect();
+    if let Some(probed) = capabilities.source_topology_mismatch()
+        && !mismatches
+            .iter()
+            .any(|recorded| recorded.topology == probed.topology)
+    {
+        mismatches.push(probed);
+    }
+    mismatches
+}
+
+/// The same read-only physical-directory predicate used by namespace
+/// initialization. No alias is created/replaced and no source grant is taken.
+fn source_topology_revalidation_command(fences: &[crate::history::SourceTopologyFence]) -> String {
+    // Define the production predicate once, in a subshell because it exits
+    // after its check. Large fleets must not repeat the entire program for
+    // every previously refused mapping.
+    let mut command = format!(
+        "set -eu\nrch_source_topology_matches() (\nset -- check \"$1\" \"$2\"\n{}\n)\n",
+        // rchd's own copy, so the published package builds; the hook's file
+        // stays canonical and a test below fails when the two drift.
+        rch_common::source_namespace_paths::shell_script(include_str!("source_namespace_paths.sh")),
+    );
+    for (index, fence) in fences.iter().enumerate() {
+        let topology = &fence.mismatch.topology;
+        command.push_str(&format!(
+            "if rch_source_topology_matches {} {}; then printf '%s\\n' '{index}'; fi\n",
+            shell_escape::escape(topology.canonical_root.as_str().into()),
+            shell_escape::escape(topology.alias_root.as_str().into()),
+        ));
+    }
+    command.push_str("printf 'RCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\\n'\n");
+    command
+}
+
+// System SSH carries `sh -c <quoted command>` in an argument. Leave margin
+// below Linux's 128 KiB single-argument limit, including the outer quoting.
+const SOURCE_TOPOLOGY_REVALIDATION_MAX_ARG_BYTES: usize = 120 * 1024;
+
+fn source_topology_revalidation_batches(
+    fences: &[crate::history::SourceTopologyFence],
+) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < fences.len() {
+        let mut accepted = None;
+        for end in start + 1..=fences.len() {
+            let command = source_topology_revalidation_command(&fences[start..end]);
+            let argument_bytes =
+                shell_escape::escape(command.as_str().into()).len() + "sh -c ".len();
+            if argument_bytes > SOURCE_TOPOLOGY_REVALIDATION_MAX_ARG_BYTES {
+                break;
+            }
+            accepted = Some((end, command));
+        }
+        if let Some((end, command)) = accepted {
+            batches.push((start..end, command));
+            start = end;
+        } else {
+            // Corrupt or future oversized metadata cannot strand unrelated
+            // mappings. Its exclusion remains until a bounded probe is possible.
+            start += 1;
+        }
+    }
+    batches
+}
+
+fn revalidated_source_topologies(output: &rch_common::CommandResult, count: usize) -> Vec<usize> {
+    if !output.success() {
+        return Vec::new();
+    }
+    let Some(indices) = output
+        .stdout
+        .strip_suffix("RCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\n")
+    else {
+        return Vec::new();
+    };
+    let parsed = indices
+        .lines()
+        .map(|line| line.parse::<usize>().ok().filter(|index| *index < count))
+        .collect::<Option<Vec<_>>>();
+    parsed.unwrap_or_default()
+}
+
+// False means the shared deadline expired. Timely but invalid output contributes
+// no indices; neither case may discard acknowledgments from an earlier batch.
+fn acknowledge_source_topology_batch(
+    output: &rch_common::CommandResult,
+    range: std::ops::Range<usize>,
+    deadline: tokio::time::Instant,
+    revalidated: &mut Vec<usize>,
+) -> bool {
+    if tokio::time::Instant::now() >= deadline {
+        return false;
+    }
+    let indices = revalidated_source_topologies(output, range.len());
+    // Parsing is part of the observation, including for an already-ready result.
+    if tokio::time::Instant::now() >= deadline {
+        return false;
+    }
+    revalidated.extend(indices.into_iter().map(|index| range.start + index));
+    true
+}
+
+async fn revalidate_source_topologies(
+    worker: &Arc<WorkerState>,
+    history: &crate::history::BuildHistory,
+) {
+    let endpoint = worker.endpoint_snapshot().await;
+    let fences = history
+        .source_topology_fences()
+        .into_iter()
+        .filter(|fence| fence.endpoint.matches_config(&endpoint.config))
+        .collect::<Vec<_>>();
+    if fences.is_empty() {
+        return;
+    }
+    let Some(mut permit) = worker.background_probe().await else {
+        return;
+    };
+    let batches = source_topology_revalidation_batches(&fences);
+    if batches.is_empty() {
+        return;
+    }
+    let Some(deadline) =
+        tokio::time::Instant::now().checked_add(scale_duration(Duration::from_secs(20)))
+    else {
+        return;
+    };
+    let mut revalidated = Vec::new();
+    let probe = async {
+        let mut client = rch_common::SshClient::new(
+            endpoint.config.clone(),
+            rch_common::SshOptions {
+                connect_timeout: scale_duration(Duration::from_secs(10)),
+                command_timeout: scale_duration(Duration::from_secs(15)),
+                control_master: false,
+                ..Default::default()
+            },
+        );
+        client.connect().await?;
+        let result = async {
+            for (range, command) in batches {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                let output = client.execute(&command).await?;
+                if !acknowledge_source_topology_batch(&output, range, deadline, &mut revalidated) {
+                    break;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        let _ = client.disconnect().await;
+        result
+    };
+    // Preserve fully acknowledged earlier batches even if a later read-only
+    // probe fails or exceeds the overall budget. Incomplete or late output
+    // proves nothing and never contributes an index to this list.
+    if permit
+        .run(tokio::time::timeout_at(deadline, probe))
+        .await
+        .is_none()
+        || revalidated.is_empty()
+    {
+        return;
+    }
+    let Some(_endpoint_guard) = worker.lock_current_endpoint(&endpoint).await else {
+        return;
+    };
+    let Some(_network_guard) = worker.lock_network_publication(&permit).await else {
+        return;
+    };
+    let observed: Vec<_> = revalidated
+        .into_iter()
+        .map(|index| fences[index].clone())
+        .collect();
+    if let Err(error) = history.clear_source_topology_fences(&observed) {
+        tracing::warn!(worker = %endpoint.config.id, "could not persist source topology revalidation: {error}");
+    }
 }
 
 async fn refresh_worker_capabilities_concurrently(
@@ -1921,30 +4114,38 @@ async fn refresh_worker_capabilities_concurrently(
 async fn refresh_worker_capabilities_for_worker(
     worker: Arc<WorkerState>,
 ) -> WorkerCapabilitiesRefreshInfo {
-    let probe = tokio::time::timeout(
-        CAPABILITIES_REFRESH_WORKER_BUDGET,
-        // On-demand capability refresh (the `rch workers capabilities` API path)
-        // uses a throwaway SSH session — it is a low-frequency operator query, not
-        // one of the ~30s periodic poll loops the shared pool exists to de-flood.
-        probe_worker_capabilities(&worker, CAPABILITIES_REFRESH_PROBE_TIMEOUT, None),
-    )
-    .await;
+    let probe_timeout = scale_duration(CAPABILITIES_REFRESH_PROBE_TIMEOUT);
+    let worker_budget = scale_duration(CAPABILITIES_REFRESH_WORKER_BUDGET);
+    let Some(deadline) = tokio::time::Instant::now().checked_add(worker_budget) else {
+        return WorkerCapabilitiesRefreshInfo::cached_after_probe_failure(
+            "capabilities probe deadline exceeds the monotonic clock range",
+        );
+    };
+    // Carry the operator response deadline through collection and publication;
+    // a ready inner future must not publish after this shorter outer budget.
+    let probe = probe_worker_capabilities_until(&worker, probe_timeout, None, deadline).await;
 
     match probe {
-        Ok(Some(_capabilities)) => WorkerCapabilitiesRefreshInfo::live_probe(),
-        Ok(None) => WorkerCapabilitiesRefreshInfo::cached_after_probe_failure(
+        Some(_capabilities) => WorkerCapabilitiesRefreshInfo::live_probe(),
+        None if tokio::time::Instant::now() >= deadline => {
+            WorkerCapabilitiesRefreshInfo::cached_after_probe_failure(format!(
+                "capabilities probe exceeded {}s response budget; returning cached capability snapshot",
+                worker_budget.as_secs_f64()
+            ))
+        }
+        None => WorkerCapabilitiesRefreshInfo::cached_after_probe_failure(
             "capabilities probe failed; returning cached capability snapshot",
         ),
-        Err(_) => WorkerCapabilitiesRefreshInfo::cached_after_probe_failure(format!(
-            "capabilities probe exceeded {}s response budget; returning cached capability snapshot",
-            CAPABILITIES_REFRESH_WORKER_BUDGET.as_secs()
-        )),
     }
 }
 
 /// Handle a worker drain request.
 pub async fn handle_worker_drain(ctx: &DaemonContext, worker_id: &WorkerId) -> WorkerStateResponse {
-    match ctx.pool.get(worker_id).await {
+    // Keep the resolved incarnation registered through publication, just as
+    // enable/disable do. Reload cannot replace it while this action waits on
+    // an existing transition and then receive a drain of only its retired Arc.
+    let workers = ctx.pool.workers.read().await;
+    match workers.get(worker_id) {
         Some(worker) => {
             let active_slots = worker.used_slots();
             worker.drain().await;
@@ -1961,6 +4162,7 @@ pub async fn handle_worker_drain(ctx: &DaemonContext, worker_id: &WorkerId) -> W
                     active_slots,
                 )),
                 active_slots: Some(active_slots),
+                expires_unix_ms: None,
             }
         }
         None => WorkerStateResponse {
@@ -1971,8 +4173,23 @@ pub async fn handle_worker_drain(ctx: &DaemonContext, worker_id: &WorkerId) -> W
             reason: None,
             message: Some(format!("Worker '{}' not found", worker_id)),
             active_slots: None,
+            expires_unix_ms: None,
         },
     }
+}
+
+fn clear_bypass_for_enable(
+    ctx: &DaemonContext,
+    worker_id: &WorkerId,
+    store: Option<&mut rch_common::BypassRecordStore>,
+) -> std::io::Result<()> {
+    if let Some(store) = store {
+        if let Some(record) = store.get(worker_id.as_str()) {
+            ctx.history.retain_cancel_incidents(record)?;
+        }
+        store.remove(worker_id.as_str())?;
+    }
+    Ok(())
 }
 
 /// Handle a worker enable request.
@@ -1980,50 +4197,125 @@ pub async fn handle_worker_enable(
     ctx: &DaemonContext,
     worker_id: &WorkerId,
 ) -> WorkerStateResponse {
-    match ctx.pool.get(worker_id).await {
+    // Historical builds survive inventory removal and daemon restart. Read
+    // their ownership before taking administration/registry locks; no history
+    // guard may span durable writes or publication of administrative intent.
+    let historical_slots = historical_worker_slots(ctx, worker_id);
+    // Resolve the ID only after serializing durable intent, and retain the
+    // registry lease through the live change. Otherwise reload can replace a
+    // worker while this handler waits, and an acknowledged enable can affect
+    // only a retired Arc. Match add_worker: durable store -> registry -> worker.
+    let mut durable = match &ctx.admin_disable_store {
+        Some(store) => Some(store.lock().await),
+        None => None,
+    };
+    let workers = ctx.pool.workers.read().await;
+    // Keep retirement and live enable ordered with fault publication. A
+    // different build's new incident must win if it arrives after enable.
+    let mut bypass = match &ctx.bypass_store {
+        Some(store) => Some(store.lock().await),
+        None => None,
+    };
+    match workers.get(worker_id) {
         Some(worker) => {
             let old_status = worker.status().await;
-            worker.enable().await;
             // Operator re-enable must be DURABLE: delete the worker's persisted
             // bypass record too. `worker.enable()` only resets the in-memory
             // lifecycle/circuit; if the record survives, `reconcile_on_start`
             // re-quarantines the worker from it on the next daemon restart (and
             // the live recovery loop can re-touch it). Mirrors `rejoin`'s
             // `store.remove(worker_id)`. (2026-07-16 offload meltdown follow-up.)
-            if let Some(store) = &ctx.bypass_store {
-                let _ = store.lock().await.remove(worker_id.as_str());
+            if let Err(error) = clear_bypass_for_enable(ctx, worker_id, bypass.as_deref_mut()) {
+                return WorkerStateResponse {
+                    status: "error".into(),
+                    worker_id: worker_id.to_string(),
+                    action: "enable".into(),
+                    new_status: Some(worker_status_label(old_status).into()),
+                    reason: None,
+                    message: Some(format!(
+                        "Worker remains disabled: could not clear durable bypass: {error}"
+                    )),
+                    active_slots: Some(worker.used_slots()),
+                    expires_unix_ms: None,
+                };
             }
             // Same durability rule for the admin-disable record (bd-8zxz7):
             // an enable that leaves the record behind would be undone by the
             // next daemon restart's re-apply pass.
-            if let Some(store) = &ctx.admin_disable_store
-                && let Err(e) = store.lock().await.remove(worker_id.as_str())
+            if let Some(store) = &mut durable
+                && let Err(e) = store.remove(worker_id.as_str())
             {
-                tracing::warn!(
-                    "Failed to remove durable admin-disable record for {}: {}",
-                    worker_id,
-                    e
-                );
+                return WorkerStateResponse {
+                    status: "error".into(),
+                    worker_id: worker_id.to_string(),
+                    action: "enable".into(),
+                    new_status: Some(worker_status_label(old_status).into()),
+                    reason: None,
+                    message: Some(format!(
+                        "Worker remains disabled: could not clear durable disable: {e}"
+                    )),
+                    active_slots: Some(worker.used_slots()),
+                    expires_unix_ms: None,
+                };
             }
+            worker.enable().await;
+            ctx.pool.notify_endpoint_change();
             WorkerStateResponse {
                 status: "ok".to_string(),
                 worker_id: worker_id.to_string(),
                 action: "enable".to_string(),
-                new_status: Some("healthy".to_string()),
+                new_status: Some(worker_status_label(worker.status().await).to_string()),
                 reason: None,
                 message: Some(format!("Worker enabled (was {:?})", old_status)),
                 active_slots: None,
+                expires_unix_ms: None,
             }
         }
-        None => WorkerStateResponse {
-            status: "error".to_string(),
-            worker_id: worker_id.to_string(),
-            action: "enable".to_string(),
-            new_status: None,
-            reason: None,
-            message: Some(format!("Worker '{}' not found", worker_id)),
-            active_slots: None,
-        },
+        None => {
+            let mut response = WorkerStateResponse {
+                status: "error".to_string(),
+                worker_id: worker_id.to_string(),
+                action: "enable".to_string(),
+                new_status: None,
+                reason: None,
+                message: Some(format!("Worker '{}' not found", worker_id)),
+                active_slots: None,
+                expires_unix_ms: None,
+            };
+            let known_disable = durable
+                .as_ref()
+                .is_some_and(|store| store.effective_disable(worker_id.as_str()).is_some());
+            if historical_slots.is_none() && !known_disable {
+                return response;
+            }
+            response.active_slots = Some(historical_slots.unwrap_or(0));
+            let Some(store) = &mut durable else {
+                response.message = Some(
+                    "Historical worker administration requires durable administrative state".into(),
+                );
+                return response;
+            };
+            if let Err(error) = clear_bypass_for_enable(ctx, worker_id, bypass.as_deref_mut()) {
+                response.message = Some(format!(
+                    "Could not clear durable bypass for historical worker: {error}"
+                ));
+                return response;
+            }
+            if let Err(error) = store.remove(worker_id.as_str()) {
+                response.message = Some(format!(
+                    "Could not clear durable disable for historical worker: {error}"
+                ));
+                return response;
+            }
+            // Clearing intent permits only recovery of already-owned work.
+            // Keep the ID absent from inventory and leave its slots/history
+            // untouched. A concurrent re-add inherits the durable enable.
+            response.status = "ok".into();
+            response.message = Some(
+                "Historical worker enabled for recovery; it remains absent from inventory".into(),
+            );
+            response
+        }
     }
 }
 
@@ -2033,31 +4325,128 @@ pub async fn handle_worker_disable(
     worker_id: &WorkerId,
     reason: Option<String>,
     drain_first: bool,
+    for_secs: Option<u64>,
 ) -> WorkerStateResponse {
-    match ctx.pool.get(worker_id).await {
+    let disabled_unix_ms = u64::try_from(current_unix_ms()).unwrap_or(0);
+    let expires_unix_ms = match for_secs {
+        None => None,
+        Some(seconds) => match seconds
+            .checked_mul(1000)
+            .filter(|duration| *duration > 0)
+            .and_then(|duration| disabled_unix_ms.checked_add(duration))
+        {
+            Some(deadline) if ctx.admin_disable_store.is_some() && ctx.bypass_store.is_some() => {
+                Some(deadline)
+            }
+            _ => {
+                return WorkerStateResponse {
+                    status: "error".into(),
+                    worker_id: worker_id.to_string(),
+                    action: "disable".into(),
+                    new_status: None,
+                    reason,
+                    message: Some("Timed disable requires durable administrative state and a positive duration with a representable deadline".into()),
+                    active_slots: None,
+                    expires_unix_ms: None,
+                };
+            }
+        },
+    };
+    let historical_slots = historical_worker_slots(ctx, worker_id);
+    let historical_endpoint = for_secs.and_then(|_| {
+        ctx.history.active_builds().into_iter().find_map(|build| {
+            (build.worker_id == worker_id.as_str())
+                .then_some(build.worker_endpoint)
+                .flatten()
+                .map(|endpoint| endpoint.config)
+        })
+    });
+    // Keep the same store -> registry -> worker order as enable and insertion.
+    // A concurrent remove/re-add must either precede this lookup or inherit the
+    // disable after publication; it cannot remain active behind a successful
+    // response that changed only its retired predecessor.
+    let mut durable = match &ctx.admin_disable_store {
+        Some(store) => Some(store.lock().await),
+        None => None,
+    };
+    let workers = ctx.pool.workers.read().await;
+    match workers.get(worker_id) {
         Some(worker) => {
             let active_slots = worker.used_slots();
+            let mut persistence_error = None;
+            if for_secs.is_some() {
+                let endpoint = worker.config.read().await.clone();
+                if let Err(error) = prepare_timed_disable_recovery(
+                    ctx,
+                    worker_id,
+                    Some(&endpoint),
+                    disabled_unix_ms,
+                )
+                .await
+                {
+                    // The disable intent still fences traffic when recovery
+                    // persistence fails. Refuse the timer and retain a
+                    // permanent disable until an explicit successful change.
+                    if let Some(store) = &mut durable {
+                        let _ = store.upsert(rch_common::bypass_record::AdminDisableRecord {
+                            worker_id: worker_id.to_string(),
+                            reason: reason.clone(),
+                            disabled_unix_ms,
+                            expires_unix_ms: None,
+                        });
+                    }
+                    worker.disable(reason.clone()).await;
+                    return WorkerStateResponse {
+                        status: "error".into(),
+                        worker_id: worker_id.to_string(),
+                        action: "disable".into(),
+                        new_status: Some(worker_status_label(worker.status().await).into()),
+                        reason,
+                        message: Some(format!("Worker disabled without automatic expiry: {error}")),
+                        active_slots: Some(active_slots),
+                        expires_unix_ms: None,
+                    };
+                }
+            }
 
             // Durable admin disable (bd-8zxz7): persist the intent BEFORE the
             // in-memory flip, for both the drain and immediate branches — a
-            // disable that only lives in memory evaporates on daemon restart
-            // (observed live: the ovh-b cpu-capability quarantine rejoined the
-            // pool after a kickstart). Persist failure is logged but does not
-            // block the in-memory disable (fail-open, matches bypass_store).
-            if let Some(store) = &ctx.admin_disable_store {
+            // disable that only lives in memory evaporates on daemon restart.
+            // Persistence failures still stop live traffic, but return an
+            // error so the caller knows restart durability was not achieved.
+            if let Some(store) = &mut durable {
                 let record = rch_common::bypass_record::AdminDisableRecord {
                     worker_id: worker_id.to_string(),
                     reason: reason.clone(),
-                    disabled_unix_ms: u64::try_from(chrono::Utc::now().timestamp_millis())
-                        .unwrap_or(0),
+                    disabled_unix_ms,
+                    expires_unix_ms,
                 };
-                if let Err(e) = store.lock().await.upsert(record) {
+                if let Err(e) = store.upsert(record) {
                     tracing::warn!(
                         "Failed to persist durable admin-disable record for {}: {}",
                         worker_id,
                         e
                     );
+                    persistence_error = Some(e.to_string());
                 }
+            }
+
+            if let Some(error) = persistence_error {
+                // Stop live traffic even when disk persistence fails, but do
+                // not promise that this disable will survive a restart.
+                worker.disable(reason.clone()).await;
+                return WorkerStateResponse {
+                    status: "error".into(),
+                    worker_id: worker_id.to_string(),
+                    action: "disable".into(),
+                    new_status: Some("disabled".into()),
+                    reason,
+                    message: Some(format!(
+                        "Worker disabled in this daemon; durable state could not be saved: {error}"
+                    )),
+                    active_slots: Some(active_slots),
+                    expires_unix_ms: None,
+                };
             }
 
             if drain_first && active_slots > 0 {
@@ -2076,6 +4465,7 @@ pub async fn handle_worker_disable(
                         reason.as_deref().unwrap_or("none provided")
                     )),
                     active_slots: Some(active_slots),
+                    expires_unix_ms,
                 }
             } else {
                 // Disable immediately
@@ -2091,19 +4481,127 @@ pub async fn handle_worker_disable(
                         reason.as_deref().unwrap_or("none provided")
                     )),
                     active_slots: Some(active_slots),
+                    expires_unix_ms,
                 }
             }
         }
-        None => WorkerStateResponse {
-            status: "error".to_string(),
-            worker_id: worker_id.to_string(),
-            action: "disable".to_string(),
-            new_status: None,
-            reason,
-            message: Some(format!("Worker '{}' not found", worker_id)),
-            active_slots: None,
-        },
+        None => {
+            let mut response = WorkerStateResponse {
+                status: "error".to_string(),
+                worker_id: worker_id.to_string(),
+                action: "disable".to_string(),
+                new_status: None,
+                reason: reason.clone(),
+                message: Some(format!("Worker '{}' not found", worker_id)),
+                active_slots: None,
+                expires_unix_ms: None,
+            };
+            let known_disable = durable
+                .as_ref()
+                .is_some_and(|store| store.effective_disable(worker_id.as_str()).is_some());
+            if historical_slots.is_none() && !known_disable {
+                return response;
+            }
+            if for_secs.is_some()
+                && let Err(error) = prepare_timed_disable_recovery(
+                    ctx,
+                    worker_id,
+                    historical_endpoint.as_ref(),
+                    disabled_unix_ms,
+                )
+                .await
+            {
+                if let Some(store) = &mut durable {
+                    let _ = store.upsert(rch_common::bypass_record::AdminDisableRecord {
+                        worker_id: worker_id.to_string(),
+                        reason: reason.clone(),
+                        disabled_unix_ms,
+                        expires_unix_ms: None,
+                    });
+                }
+                response.message = Some(format!(
+                    "Worker recovery disabled without automatic expiry: {error}"
+                ));
+                return response;
+            }
+            response.active_slots = Some(historical_slots.unwrap_or(0));
+            let Some(store) = &mut durable else {
+                response.message = Some(
+                    "Historical worker administration requires durable administrative state".into(),
+                );
+                return response;
+            };
+            // An absent worker has no live drain state. Suspend automatic
+            // historical recovery immediately even for drain-first requests,
+            // retaining the build's exact endpoint and reservation. Upsert
+            // revokes active stable-ID permits before its fallible write.
+            let saved = store.upsert(rch_common::bypass_record::AdminDisableRecord {
+                worker_id: worker_id.to_string(),
+                reason,
+                disabled_unix_ms,
+                expires_unix_ms,
+            });
+            response.new_status = Some("disabled".into());
+            match saved {
+                Ok(()) => {
+                    response.status = "ok".into();
+                    response.expires_unix_ms = expires_unix_ms;
+                    response.message = Some(
+                        "Historical worker disabled for automatic recovery; existing ownership and slots are retained".into(),
+                    );
+                }
+                Err(error) => {
+                    response.message = Some(format!(
+                        "Worker recovery suspended in this daemon; durable state could not be saved: {error}"
+                    ));
+                }
+            }
+            response
+        }
     }
+}
+
+async fn prepare_timed_disable_recovery(
+    ctx: &DaemonContext,
+    worker_id: &WorkerId,
+    endpoint: Option<&WorkerConfig>,
+    now_ms: u64,
+) -> Result<(), String> {
+    let store = ctx
+        .bypass_store
+        .as_ref()
+        .ok_or_else(|| "Timed disable requires durable recovery state".to_owned())?;
+    ctx.pool.attach_bypass_store(Arc::clone(store));
+    let mut store = store.lock().await;
+    let mut recovery = if let Some(endpoint) = endpoint {
+        crate::bypass_recovery_service::recovery_after_timed_disable(
+            store.get(worker_id.as_str()),
+            endpoint,
+            now_ms,
+        )
+    } else {
+        store.get(worker_id.as_str()).cloned().ok_or_else(|| {
+            "Timed disable requires a known worker endpoint or existing durable quarantine"
+                .to_owned()
+        })?
+    };
+    recovery.state = rch_common::bypass_record::BypassState::TemporaryBypass;
+    recovery.consecutive_passes = 0;
+    recovery.auto_rejoin.required_consecutive_passes =
+        recovery.auto_rejoin.required_consecutive_passes.max(2);
+    recovery.auto_rejoin.canary_required = true;
+    store.upsert(recovery).map_err(|error| {
+        format!("Timed disable was not recorded: could not persist recovery quarantine: {error}")
+    })
+}
+
+fn historical_worker_slots(ctx: &DaemonContext, worker_id: &WorkerId) -> Option<u32> {
+    ctx.history
+        .active_builds()
+        .into_iter()
+        .filter(|build| build.worker_id == worker_id.as_str())
+        .map(|build| build.slots)
+        .reduce(u32::saturating_add)
 }
 
 fn worker_status_label(status: WorkerStatus) -> &'static str {
@@ -2121,6 +4619,322 @@ fn worker_status_label(status: WorkerStatus) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_packaged_topology_predicate_matches_the_hook_script() {
+        assert!(
+            include_str!("source_namespace_paths.sh")
+                == include_str!("../../rch/src/hook/source_namespace_paths.sh"),
+            "rchd/src/source_namespace_paths.sh is stale: copy rch/src/hook/source_namespace_paths.sh over it"
+        );
+    }
+
+    #[test]
+    fn source_topology_revalidation_batches_bound_ssh_arguments_and_keep_exact_indices() {
+        let endpoint =
+            WorkerEndpointIdentity::from_config(&recovered_worker_config("many-layouts", 8));
+        let fences = (0..64)
+            .map(|index| crate::history::SourceTopologyFence {
+                endpoint: endpoint.clone(),
+                mismatch: rch_common::SourceTopologyMismatch {
+                    topology: rch_common::SourceTopology {
+                        canonical_root: format!("/{}-canonical-{index}", "'".repeat(3500)),
+                        alias_root: format!("/{}-alias-{index}", "'".repeat(3500)),
+                    },
+                    detail: "conflicting alias base".into(),
+                },
+                build_id: index + 1,
+            })
+            .collect::<Vec<_>>();
+        for fence in &fences {
+            fence.mismatch.validate().unwrap();
+        }
+        let batches = source_topology_revalidation_batches(&fences);
+        assert!(batches.len() > 1);
+        let mut covered = Vec::new();
+        for (range, command) in batches {
+            assert!(
+                shell_escape::escape(command.as_str().into()).len() + "sh -c ".len()
+                    <= SOURCE_TOPOLOGY_REVALIDATION_MAX_ARG_BYTES
+            );
+            assert_eq!(command.matches("rch_wkr_locate() {").count(), 1);
+            assert_eq!(command.matches("source-namespace-paths probe").count(), 1);
+            assert_eq!(
+                command.matches("if rch_source_topology_matches ").count(),
+                range.len()
+            );
+            covered.extend(range);
+        }
+        assert_eq!(covered, (0..fences.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn source_topology_revalidation_oversized_mapping_does_not_block_other_records() {
+        let endpoint =
+            WorkerEndpointIdentity::from_config(&recovered_worker_config("bounded-layout", 8));
+        let fence = |canonical: String, build_id| crate::history::SourceTopologyFence {
+            endpoint: endpoint.clone(),
+            mismatch: rch_common::SourceTopologyMismatch {
+                topology: rch_common::SourceTopology {
+                    canonical_root: canonical,
+                    alias_root: "/alias".into(),
+                },
+                detail: "conflicting alias base".into(),
+            },
+            build_id,
+        };
+        let fences = [
+            fence("/first".into(), 1),
+            fence(
+                format!(
+                    "/{}",
+                    "x".repeat(SOURCE_TOPOLOGY_REVALIDATION_MAX_ARG_BYTES)
+                ),
+                2,
+            ),
+            fence("/last".into(), 3),
+        ];
+        // Persistence rejects this today. The builder still fails closed if
+        // oversized metadata ever reaches it, while valid peers make progress.
+        assert!(fences[1].mismatch.validate().is_err());
+        let batches = source_topology_revalidation_batches(&fences);
+        let covered = batches
+            .into_iter()
+            .flat_map(|(range, _)| range)
+            .collect::<Vec<_>>();
+        assert_eq!(covered, [0, 2]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_topology_revalidation_checks_physical_mappings_without_writing() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().join("canonical ' $(not-a-command)");
+        let other = temp.path().join("other");
+        let alias = temp.path().join("alias");
+        let compatible_alias = temp.path().join("compatible-alias");
+        std::fs::create_dir(&canonical).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(canonical.join("preserved"), b"canonical contents").unwrap();
+        std::fs::write(other.join("preserved"), b"other contents").unwrap();
+        symlink(&other, &alias).unwrap();
+        symlink(&canonical, &compatible_alias).unwrap();
+        let endpoint =
+            WorkerEndpointIdentity::from_config(&recovered_worker_config("layout-worker", 8));
+        let fence = |canonical: &std::path::Path, alias: &std::path::Path, build_id| {
+            crate::history::SourceTopologyFence {
+                endpoint: endpoint.clone(),
+                mismatch: rch_common::SourceTopologyMismatch {
+                    topology: rch_common::SourceTopology::from_policy(
+                        &rch_common::path_topology::PathTopologyPolicy::new(
+                            canonical.into(),
+                            alias.into(),
+                        ),
+                    ),
+                    detail: "conflicting alias base".into(),
+                },
+                build_id,
+            }
+        };
+        let fences = vec![
+            fence(&canonical, &alias, 1),
+            fence(&canonical, &compatible_alias, 2),
+            fence(
+                &temp.path().join("missing-canonical"),
+                &temp.path().join("missing-alias"),
+                3,
+            ),
+        ];
+        let run = || {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(source_topology_revalidation_command(&fences))
+                .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+                .output()
+                .unwrap();
+            rch_common::CommandResult {
+                exit_code: output.status.code().unwrap_or(1),
+                stdout: String::from_utf8(output.stdout).unwrap(),
+                stderr: String::from_utf8(output.stderr).unwrap(),
+                duration_ms: 0,
+            }
+        };
+        let output = run();
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        assert_eq!(
+            revalidated_source_topologies(&output, fences.len()),
+            vec![1]
+        );
+        assert_eq!(std::fs::read_link(&alias).unwrap(), other);
+        assert_eq!(
+            std::fs::read(canonical.join("preserved")).unwrap(),
+            b"canonical contents"
+        );
+        assert_eq!(
+            std::fs::read(other.join("preserved")).unwrap(),
+            b"other contents"
+        );
+        assert!(!temp.path().join("missing-canonical").exists());
+        assert!(!temp.path().join("missing-alias").exists());
+
+        // Simulate a deliberate repair that preserves the previous directory
+        // and leaves the existing alias untouched. Only a fresh matching
+        // physical-directory check can make this stored refusal eligible again.
+        let preserved = temp.path().join("preserved-canonical");
+        std::fs::rename(&canonical, &preserved).unwrap();
+        symlink(&other, &canonical).unwrap();
+        let repaired = run();
+        assert_eq!(
+            revalidated_source_topologies(&repaired, fences.len()),
+            vec![0, 1]
+        );
+        assert_eq!(
+            std::fs::read(preserved.join("preserved")).unwrap(),
+            b"canonical contents"
+        );
+        assert_eq!(std::fs::read_link(&alias).unwrap(), other);
+    }
+
+    #[test]
+    fn source_topology_revalidation_requires_complete_successful_protocol() {
+        let output = |exit_code, stdout: &str| rch_common::CommandResult {
+            exit_code,
+            stdout: stdout.into(),
+            stderr: String::new(),
+            duration_ms: 0,
+        };
+        assert_eq!(
+            revalidated_source_topologies(
+                &output(0, "0\nRCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\n"),
+                1
+            ),
+            vec![0]
+        );
+        for response in [
+            output(1, "0\nRCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\n"),
+            output(0, "0\n"),
+            output(0, "1\nRCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\n"),
+            output(0, "0\nunknown\nRCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\n"),
+        ] {
+            assert!(revalidated_source_topologies(&response, 1).is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_topology_acknowledgments_require_time_remaining() {
+        let output = rch_common::CommandResult {
+            exit_code: 0,
+            stdout: "0\n1\nRCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\n".into(),
+            stderr: String::new(),
+            duration_ms: 0,
+        };
+        for scale in [1.0, 2.0, 10.0] {
+            let timing = rch_common::timing::TimingScale::try_from(scale).unwrap();
+            let budget = timing.duration(Duration::from_secs(20));
+            let deadline = tokio::time::Instant::now().checked_add(budget).unwrap();
+            let mut revalidated = Vec::new();
+            tokio::time::advance(budget - Duration::from_millis(1)).await;
+            assert!(acknowledge_source_topology_batch(
+                &output,
+                10..12,
+                deadline,
+                &mut revalidated,
+            ));
+            assert_eq!(revalidated, [10, 11]);
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert_eq!(tokio::time::Instant::now(), deadline);
+            assert!(!acknowledge_source_topology_batch(
+                &output,
+                20..22,
+                deadline,
+                &mut revalidated,
+            ));
+            assert_eq!(revalidated, [10, 11]);
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(!acknowledge_source_topology_batch(
+                &output,
+                30..32,
+                deadline,
+                &mut revalidated,
+            ));
+            assert_eq!(revalidated, [10, 11]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_topology_acknowledgments_preserve_earlier_valid_evidence() {
+        let output = |exit_code, stdout: &str| rch_common::CommandResult {
+            exit_code,
+            stdout: stdout.into(),
+            stderr: String::new(),
+            duration_ms: 0,
+        };
+        let ready = output(0, "0\n1\nRCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\n");
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_secs(20))
+            .unwrap();
+        let mut revalidated = Vec::new();
+        assert!(acknowledge_source_topology_batch(
+            &ready,
+            0..2,
+            deadline,
+            &mut revalidated,
+        ));
+        for invalid in [
+            output(1, "0\nRCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\n"),
+            output(0, "0\n"),
+            output(0, "2\nRCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\n"),
+        ] {
+            assert!(acknowledge_source_topology_batch(
+                &invalid,
+                2..4,
+                deadline,
+                &mut revalidated,
+            ));
+            assert_eq!(revalidated, [0, 1]);
+        }
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert!(!acknowledge_source_topology_batch(
+            &ready,
+            2..4,
+            deadline,
+            &mut revalidated,
+        ));
+        assert_eq!(revalidated, [0, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_ready_source_topology_acknowledgment_cannot_win_timeout_race() {
+        let output = rch_common::CommandResult {
+            exit_code: 0,
+            stdout: "0\nRCH_SOURCE_TOPOLOGY_REVALIDATION_COMPLETE\n".into(),
+            stderr: String::new(),
+            duration_ms: 0,
+        };
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_secs(20))
+            .unwrap();
+        let mut revalidated = Vec::new();
+        assert!(acknowledge_source_topology_batch(
+            &output,
+            7..8,
+            deadline,
+            &mut revalidated,
+        ));
+        tokio::time::advance(Duration::from_secs(20)).await;
+        // A ready future can finish even when the enclosing timeout is due.
+        // Either timeout ordering must leave the late batch unacknowledged.
+        let result = tokio::time::timeout_at(deadline, async {
+            let output = std::future::ready(&output).await;
+            acknowledge_source_topology_batch(output, 20..21, deadline, &mut revalidated)
+        })
+        .await;
+        assert!(!result.unwrap_or(false));
+        assert_eq!(revalidated, [7]);
+    }
+
     fn recovered_worker_config(id: &str, slots: u32) -> WorkerConfig {
         WorkerConfig {
             id: WorkerId::new(id),
@@ -2131,7 +4945,3742 @@ mod tests {
             priority: 100,
             tags: Vec::new(),
             tools: Vec::new(),
+            remote_base: None,
         }
+    }
+
+    fn execution_request(required_runtime: RequiredRuntime) -> rch_common::SelectionRequest {
+        rch_common::SelectionRequest {
+            project: "admission-fixture".into(),
+            command: None,
+            command_priority: rch_common::CommandPriority::Normal,
+            estimated_cores: 1,
+            disk_headroom_gib: 0,
+            disk_observation_version: 0,
+            preferred_workers: Vec::new(),
+            toolchain: None,
+            required_runtime,
+            classification_duration_us: None,
+            job_mode: false,
+            required_tools: Vec::new(),
+            source_topology: None,
+            isolated_source: false,
+            hook_pid: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reservation_cancelled_while_waiting_does_not_consume_capacity() {
+        let worker = WorkerState::new(recovered_worker_config("cancel-wait", 8));
+        assert!(worker.reserve_slots(3).await);
+        let pressure = worker.pressure_assessment.write().await;
+        {
+            let pending = worker.reserve_slots(2);
+            tokio::pin!(pending);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        drop(pressure);
+        assert_eq!(worker.used_slots(), 3);
+        assert!(worker.reserve_slots(5).await);
+        assert_eq!(worker.used_slots(), 8);
+    }
+
+    #[tokio::test]
+    async fn failed_slot_reservation_returns_selection_probe_and_preserves_other_owners() {
+        let worker = WorkerState::new(recovered_worker_config("probe-capacity", 8));
+        assert!(worker.reserve_slots(7).await);
+        let endpoint = worker.endpoint_snapshot().await;
+        let request = execution_request(RequiredRuntime::None);
+        let requirements = ExecutionRequirements::new(&request);
+        let circuit = CircuitBreakerConfig {
+            half_open_max_probes: 1,
+            ..Default::default()
+        };
+        worker.half_open_circuit().await;
+        let permit = worker.reserve_circuit_selection(&circuit).await.unwrap();
+        assert!(
+            worker
+                .reserve_slots_for_selection(2, &endpoint, &requirements, Some(&permit))
+                .await
+                .is_none()
+        );
+        drop(permit);
+        assert_eq!(worker.used_slots(), 7);
+        assert!(worker.can_probe(&circuit).await);
+
+        let permit = worker.reserve_circuit_selection(&circuit).await.unwrap();
+        assert!(
+            worker
+                .reserve_slots_for_selection(1, &endpoint, &requirements, Some(&permit))
+                .await
+                .is_some()
+        );
+        permit.commit();
+        assert_eq!(worker.used_slots(), 8);
+        assert!(!worker.can_probe(&circuit).await);
+        worker.record_success().await;
+        worker.release_slots(1).await;
+        assert_eq!(worker.used_slots(), 7);
+        assert!(worker.can_probe(&circuit).await);
+    }
+
+    #[tokio::test]
+    async fn cancelled_slot_reservation_returns_selection_probe_without_spending_slots() {
+        let worker = WorkerState::new(recovered_worker_config("probe-cancel", 8));
+        assert!(worker.reserve_slots(3).await);
+        let endpoint = worker.endpoint_snapshot().await;
+        let request = execution_request(RequiredRuntime::None);
+        let requirements = ExecutionRequirements::new(&request);
+        let circuit = CircuitBreakerConfig {
+            half_open_max_probes: 1,
+            ..Default::default()
+        };
+        worker.half_open_circuit().await;
+        let lifecycle = worker.lifecycle.write().await;
+        {
+            let pending = async {
+                let permit = worker.reserve_circuit_selection(&circuit).await.unwrap();
+                worker
+                    .reserve_slots_for_selection(2, &endpoint, &requirements, Some(&permit))
+                    .await
+            };
+            tokio::pin!(pending);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(!worker.can_probe(&circuit).await);
+        }
+        assert!(worker.can_probe(&circuit).await);
+        assert_eq!(worker.used_slots(), 3);
+        drop(lifecycle);
+    }
+
+    #[tokio::test]
+    async fn slot_reservation_rejects_circuit_changes_after_selection() {
+        let worker = WorkerState::new(recovered_worker_config("probe-generation", 8));
+        let endpoint = worker.endpoint_snapshot().await;
+        let request = execution_request(RequiredRuntime::None);
+        let requirements = ExecutionRequirements::new(&request);
+        let circuit = CircuitBreakerConfig {
+            half_open_max_probes: 1,
+            ..Default::default()
+        };
+        let closed = worker.reserve_circuit_selection(&circuit).await.unwrap();
+        worker.open_circuit().await;
+        assert!(
+            worker
+                .reserve_slots_for_selection(1, &endpoint, &requirements, Some(&closed))
+                .await
+                .is_none()
+        );
+        worker.half_open_circuit().await;
+        assert!(
+            worker
+                .reserve_slots_for_selection(1, &endpoint, &requirements, Some(&closed))
+                .await
+                .is_none()
+        );
+        let old = worker.reserve_circuit_selection(&circuit).await.unwrap();
+        worker.open_circuit().await;
+        worker.half_open_circuit().await;
+        let current = worker.reserve_circuit_selection(&circuit).await.unwrap();
+        assert!(
+            worker
+                .reserve_slots_for_selection(1, &endpoint, &requirements, Some(&old))
+                .await
+                .is_none()
+        );
+        drop(old);
+        assert_eq!(worker.used_slots(), 0);
+        assert!(!worker.can_probe(&circuit).await);
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &endpoint, &requirements)
+                .await
+                .is_none(),
+            "a caller without a permit cannot bypass the recovery probe budget"
+        );
+        assert!(
+            worker
+                .reserve_slots_for_selection(1, &endpoint, &requirements, Some(&current))
+                .await
+                .is_some()
+        );
+        current.commit();
+        assert_eq!(worker.used_slots(), 1);
+    }
+
+    #[tokio::test]
+    async fn reservation_uses_current_lifecycle_and_preserves_existing_owner() {
+        let worker = WorkerState::new(recovered_worker_config("stale-selection", 8));
+        assert!(worker.reserve_slots(3).await);
+        worker.apply_health_status(WorkerStatus::Unreachable).await;
+        assert!(!worker.reserve_slots(2).await);
+        assert_eq!(worker.used_slots(), 3);
+        worker.apply_health_status(WorkerStatus::Healthy).await;
+        assert!(worker.reserve_slots(2).await);
+        worker.release_slots(2).await;
+        worker.disable(Some("operator maintenance".into())).await;
+        assert!(!worker.reserve_slots(1).await);
+        assert_eq!(worker.used_slots(), 3);
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_rejects_retarget_without_spending_slots() {
+        let pool = WorkerPool::new();
+        let original = recovered_worker_config("endpoint-bound-retarget", 8);
+        pool.add_worker(original.clone()).await;
+        let worker = pool.get(&original.id).await.unwrap();
+        assert!(worker.reserve_slots(3).await);
+        let selected = worker.endpoint_snapshot().await;
+
+        let mut replacement = original.clone();
+        replacement.host = "replacement.invalid".into();
+        worker.update_config(replacement).await;
+
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(
+                    2,
+                    &selected,
+                    &ExecutionRequirements::new(&execution_request(RequiredRuntime::None)),
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(worker.used_slots(), 3);
+    }
+
+    #[tokio::test]
+    async fn staging_capacity_is_root_bound_and_reload_preserves_existing_ownership() {
+        let mut config = recovered_worker_config("staging-capacity", 8);
+        config.remote_base = Some("/mnt/original/rch///".into());
+        let worker = WorkerState::new(config.clone());
+        assert!(!worker.reserve_slots(1).await);
+        let capabilities = |root: Option<&str>| WorkerCapabilities {
+            rustc_version: Some("1.97.0".into()),
+            disk_free_gb: Some(300.0),
+            disk_total_gb: Some(1000.0),
+            build_disk_free_gb: Some(300.0),
+            build_disk_total_gb: Some(1000.0),
+            staging_disk: root.map(|root| rch_common::types::StagingDiskProbe {
+                root: root.to_owned(),
+                free_gb: Some(80.0),
+                total_gb: Some(100.0),
+            }),
+            ..Default::default()
+        };
+        for root in [None, Some("/mnt/unrelated/rch")] {
+            worker.set_capabilities(capabilities(root)).await;
+            assert!(worker.disk_capacity_observation().await.is_none());
+            assert!(!worker.reserve_slots(1).await);
+            assert_eq!(worker.used_slots(), 0);
+            let observed = worker.capabilities().await.staging_disk.unwrap();
+            assert_eq!(observed.root, "/mnt/original/rch");
+            assert_eq!(observed.measured_gb(), None);
+        }
+
+        worker
+            .set_capabilities(capabilities(Some("/mnt/original/rch")))
+            .await;
+        let old_capacity = worker.disk_capacity_observation().await.unwrap();
+        assert_eq!(old_capacity.current_free_gib("staging-capacity"), Some(80));
+        assert!(worker.reserve_slots(1).await);
+        worker
+            .record_toolchain_preflight("stable".into(), true, None)
+            .await;
+        let in_flight = worker.capability_probe_context().await;
+        config.remote_base = Some("/mnt/replacement/rch///".into());
+        assert!(
+            worker.update_config(config).await,
+            "root changes must wake probes"
+        );
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(worker.status().await, WorkerStatus::Healthy);
+        assert!(worker.toolchain_preflight_status("stable").await.is_some());
+        assert!(worker.disk_capacity_observation().await.is_none());
+        assert_eq!(old_capacity.current_free_gib("staging-capacity"), None);
+        assert!(!worker.reserve_slots(1).await);
+        assert!(
+            !worker
+                .publish_capabilities(in_flight, capabilities(Some("/mnt/original/rch")))
+                .await
+        );
+        worker
+            .set_capabilities(capabilities(Some("/mnt/replacement/rch")))
+            .await;
+        assert!(worker.reserve_slots(1).await);
+        assert_eq!(worker.used_slots(), 2);
+        worker.release_slots(2).await;
+    }
+
+    #[tokio::test]
+    async fn worker_remote_base_reservation_rechecks_placement_and_exact_topology() {
+        let mut config = recovered_worker_config("staging-reservation", 8);
+        config.remote_base = Some("/mnt/original/rch".into());
+        let worker = WorkerState::new(config.clone());
+        let original = worker.endpoint_snapshot().await;
+        let request = execution_request(RequiredRuntime::None);
+        let original_topology = rch_common::SourceTopology {
+            canonical_root: "/mnt/original/rch".into(),
+            alias_root: "/mnt/original/rch".into(),
+        };
+        config.remote_base = Some("/mnt/replacement/rch".into());
+        worker.update_config(config).await;
+        assert!(
+            !original.source_was_retargeted(),
+            "physical endpoint identity is unchanged"
+        );
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(
+                    1,
+                    &original,
+                    &ExecutionRequirements::new(&request).with_source_topology(&original_topology),
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(worker.used_slots(), 0);
+
+        let current = worker.endpoint_snapshot().await;
+        let current_topology = rch_common::SourceTopology {
+            canonical_root: "/mnt/replacement/rch".into(),
+            alias_root: "/mnt/replacement/rch".into(),
+        };
+        let mut caps = WorkerCapabilities {
+            build_disk_free_gb: Some(100.0),
+            build_disk_total_gb: Some(200.0),
+            staging_disk: Some(rch_common::types::StagingDiskProbe {
+                root: "/mnt/replacement/rch".into(),
+                free_gb: Some(100.0),
+                total_gb: Some(200.0),
+            }),
+            projects_root_ok: Some(false),
+            projects_root_topology: Some(original_topology),
+            projects_root_issue: Some("canonical_not_directory".into()),
+            ..Default::default()
+        };
+        worker.set_capabilities(caps.clone()).await;
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(
+                    1,
+                    &current,
+                    &ExecutionRequirements::new(&request).with_source_topology(&current_topology),
+                )
+                .await
+                .is_some()
+        );
+        caps.projects_root_topology = Some(current_topology.clone());
+        worker.set_capabilities(caps).await;
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(
+                    1,
+                    &current,
+                    &ExecutionRequirements::new(&request).with_source_topology(&current_topology),
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            worker.used_slots(),
+            1,
+            "rejected refresh cannot consume another slot"
+        );
+        worker.release_slots(1).await;
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_carries_same_generation_disk_evidence() {
+        let worker = WorkerState::new(recovered_worker_config("endpoint-bound-disk", 8));
+        let selected = worker.endpoint_snapshot().await;
+        let before = worker.disk_capacity_observation().await;
+        let admission = worker
+            .reserve_slots_for_endpoint(
+                2,
+                &selected,
+                &ExecutionRequirements::new(&execution_request(RequiredRuntime::None)),
+            )
+            .await
+            .expect("current healthy endpoint should reserve");
+        assert_eq!(admission.disk_capacity.is_some(), before.is_some());
+        assert_eq!(worker.used_slots(), 2);
+        worker.release_slots(2).await;
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_waits_for_current_runtime_evidence() {
+        let _guard = rch_common::test_guard!();
+        for owned_slots in [0, 3] {
+            for required in [RequiredRuntime::Rust, RequiredRuntime::Zig] {
+                let worker = WorkerState::new(recovered_worker_config("runtime-race", 8));
+                let request = execution_request(required);
+                let requirements = ExecutionRequirements::new(&request);
+                let available = WorkerCapabilities {
+                    rustc_version: Some("rustc fixture".into()),
+                    rustup_toolchains: vec!["nightly-fixture".into()],
+                    rustup_components: vec!["nightly-fixture:clippy".into()],
+                    node_version: Some("node fixture".into()),
+                    zig_version: Some("zig fixture".into()),
+                    cargo_zigbuild_version: Some("cargo-zigbuild fixture".into()),
+                    ..Default::default()
+                };
+                worker.set_capabilities(available.clone()).await;
+                if owned_slots > 0 {
+                    assert!(worker.reserve_slots(owned_slots).await);
+                }
+                let selected = worker.endpoint_snapshot().await;
+                assert!(worker.has_runtime(required).await);
+
+                // Pause the real reservation at the capability lock, after an
+                // eligible endpoint was selected. No sleeps or scheduler races
+                // are needed to publish a refusal before admission resumes.
+                let mut publication = worker.capabilities.write().await;
+                let pending = worker.reserve_slots_for_endpoint(1, &selected, &requirements);
+                tokio::pin!(pending);
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert_eq!(worker.used_slots(), owned_slots);
+                publication.rustc_version = None;
+                publication
+                    .probe_warnings
+                    .push("Cargo execution check failed: fixture wrapper refusal".into());
+                drop(publication);
+
+                assert!(pending.await.is_none(), "{required:?}");
+                assert_eq!(worker.used_slots(), owned_slots);
+                let unavailable = worker.capabilities().await;
+                assert_eq!(unavailable.rustup_toolchains, available.rustup_toolchains);
+                assert_eq!(unavailable.rustup_components, available.rustup_components);
+                for independent in [RequiredRuntime::Node, RequiredRuntime::None] {
+                    assert!(
+                        worker
+                            .reserve_slots_for_endpoint(
+                                1,
+                                &selected,
+                                &ExecutionRequirements::new(&execution_request(independent)),
+                            )
+                            .await
+                            .is_some(),
+                        "{independent:?} remains usable"
+                    );
+                    assert_eq!(worker.used_slots(), owned_slots + 1);
+                    worker.release_slots(1).await;
+                }
+
+                worker.set_capabilities(available).await;
+                assert!(
+                    worker
+                        .reserve_slots_for_endpoint(1, &selected, &requirements)
+                        .await
+                        .is_some(),
+                    "fresh successful evidence restores admission for {required:?}"
+                );
+                assert_eq!(worker.used_slots(), owned_slots + 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_retains_runtime_guard_until_accounting() {
+        let _guard = rch_common::test_guard!();
+        let worker = WorkerState::new(recovered_worker_config("runtime-publication", 8));
+        worker
+            .set_capabilities(WorkerCapabilities::mock_with_rust())
+            .await;
+        let selected = worker.endpoint_snapshot().await;
+        let pressure = worker.pressure_assessment.write().await;
+        let request = execution_request(RequiredRuntime::Rust);
+        let requirements = ExecutionRequirements::new(&request);
+        let pending = worker.reserve_slots_for_endpoint(1, &selected, &requirements);
+        tokio::pin!(pending);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(
+            worker.capabilities.try_write().is_err(),
+            "admission must retain capability evidence while awaiting the remaining guards"
+        );
+
+        let publication = worker.set_capabilities(WorkerCapabilities::default());
+        tokio::pin!(publication);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(worker.used_slots(), 0);
+        drop(pressure);
+
+        // The reservation already holds the positive evidence, so its CAS
+        // linearizes before the waiting publisher. Neither side deadlocks.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), pending)
+                .await
+                .expect("reservation completes before capability publication")
+                .is_some()
+        );
+        tokio::time::timeout(Duration::from_secs(1), publication)
+            .await
+            .expect("publication resumes after admission releases its guards");
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &requirements)
+                .await
+                .is_none()
+        );
+        assert_eq!(worker.used_slots(), 1, "existing ownership is preserved");
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_rechecks_every_execution_requirement() {
+        let _guard = rch_common::test_guard!();
+        for case in [
+            "tool", "native", "node", "bun", "clippy", "rustfmt", "channel", "version",
+        ] {
+            let worker = WorkerState::new(recovered_worker_config("requirements-race", 8));
+            let mut request = execution_request(RequiredRuntime::Rust);
+            let available = WorkerCapabilities {
+                rustc_version: Some("rustc 1.90.0 (fixture)".into()),
+                node_version: Some("v26.7.0".into()),
+                bun_version: Some("1.3.0".into()),
+                tools_present: vec!["clang".into(), "node@26.7.0".into(), "bun@1.3.0".into()],
+                native_tools: rch_common::types::NativeToolCapabilities {
+                    present: vec!["clang".into()],
+                    ..Default::default()
+                },
+                rustup_toolchains: vec!["nightly-2026-08-31-x86_64-unknown-linux-gnu".into()],
+                rustup_components: vec![
+                    "nightly-2026-08-31-x86_64-unknown-linux-gnu:clippy".into(),
+                    "nightly-2026-08-31-x86_64-unknown-linux-gnu:rustfmt".into(),
+                ],
+                ..Default::default()
+            };
+            let mut unavailable = available.clone();
+            match case {
+                "tool" => {
+                    request.required_runtime = RequiredRuntime::None;
+                    request.required_tools.push("clang".into());
+                    unavailable.tools_present.retain(|tool| tool != "clang");
+                    unavailable.tools_absent.push("clang".into());
+                }
+                "native" => {
+                    request.required_runtime = RequiredRuntime::None;
+                    request.command = Some("clang -c source.c".into());
+                    unavailable.native_tools.pending.push("clang".into());
+                }
+                "node" => {
+                    request.required_runtime = RequiredRuntime::Node;
+                    request.required_tools.push("node@26.7.0".into());
+                    unavailable.node_version = Some("v22.0.0".into());
+                }
+                "bun" => {
+                    request.required_runtime = RequiredRuntime::Bun;
+                    request.required_tools.push("bun@1.3.0".into());
+                    unavailable.bun_version = Some("1.2.9".into());
+                }
+                "clippy" | "rustfmt" => {
+                    request.toolchain = Some(rch_common::ToolchainInfo::new(
+                        "nightly",
+                        Some("2026-08-31".into()),
+                        "nightly-2026-08-31",
+                    ));
+                    request.command = Some(if case == "clippy" {
+                        "cargo clippy --workspace".into()
+                    } else {
+                        request.project.push_str("::clean-overlay::fixture");
+                        "cargo fmt --check".into()
+                    });
+                    unavailable
+                        .rustup_components
+                        .retain(|component| !component.ends_with(&format!(":{case}")));
+                }
+                "channel" => {
+                    request.toolchain = Some(rch_common::ToolchainInfo::new(
+                        "stable",
+                        None,
+                        "rustc 1.90.0 (fixture)",
+                    ));
+                    unavailable.rustc_version = Some("rustc 1.91.0-nightly (fixture)".into());
+                }
+                "version" => {
+                    request.toolchain = Some(rch_common::ToolchainInfo::new(
+                        "1.90.0",
+                        None,
+                        "rustc 1.90.0 (fixture)",
+                    ));
+                    unavailable.rustc_version = Some("rustc 1.90.1 (fixture)".into());
+                }
+                _ => unreachable!(),
+            }
+            let requirements = ExecutionRequirements::new(&request);
+            worker.set_capabilities(available.clone()).await;
+            if let Some(toolchain) = requirements.preflight_cache_key() {
+                worker
+                    .record_toolchain_preflight(toolchain.to_owned(), true, None)
+                    .await;
+            }
+            let selected = worker.endpoint_snapshot().await;
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(3, &selected, &requirements)
+                    .await
+                    .is_some(),
+                "{case}: initial evidence admits an existing owner"
+            );
+
+            // Publish through the real inventory boundary while admission is
+            // queued behind its writer. Runtime presence stays true throughout.
+            let publication = worker.capabilities.write().await;
+            assert!(unavailable.has_runtime(request.required_runtime), "{case}");
+            let update = worker.set_capabilities(unavailable);
+            tokio::pin!(update);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(update.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let pending = worker.reserve_slots_for_endpoint(1, &selected, &requirements);
+            tokio::pin!(pending);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(publication);
+            update.await;
+            if let Some(toolchain) = requirements.preflight_cache_key() {
+                // A different default compiler does not invalidate a named
+                // toolchain. Its exact post-refresh probe determines admission.
+                let usable = !matches!(case, "channel" | "version");
+                worker
+                    .record_toolchain_preflight(
+                        toolchain.to_owned(),
+                        usable,
+                        (!usable).then(|| format!("selected_toolchain_{case}_unavailable")),
+                    )
+                    .await;
+            }
+            assert!(
+                pending.await.is_none(),
+                "{case}: stale selection is refused"
+            );
+            assert_eq!(
+                worker.used_slots(),
+                3,
+                "{case}: existing owner is untouched"
+            );
+
+            let independent = execution_request(if case == "node" {
+                RequiredRuntime::Bun
+            } else {
+                RequiredRuntime::Node
+            });
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(
+                        1,
+                        &selected,
+                        &ExecutionRequirements::new(&independent)
+                    )
+                    .await
+                    .is_some(),
+                "{case}: unrelated commands remain available"
+            );
+            worker.release_slots(1).await;
+            worker.set_capabilities(available).await;
+            if let Some(toolchain) = requirements.preflight_cache_key() {
+                assert!(
+                    worker
+                        .reserve_slots_for_endpoint(1, &selected, &requirements)
+                        .await
+                        .is_none(),
+                    "{case}: restored inventory still requires new concrete-toolchain proof"
+                );
+                assert_eq!(worker.used_slots(), 3);
+                worker
+                    .record_toolchain_preflight(toolchain.to_owned(), true, None)
+                    .await;
+            }
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &selected, &requirements)
+                    .await
+                    .is_some(),
+                "{case}: fresh successful evidence restores admission"
+            );
+            assert_eq!(worker.used_slots(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_requires_exact_target_set_and_owner() {
+        let _guard = rch_common::test_guard!();
+        let worker = WorkerState::new(recovered_worker_config("target-proof", 8));
+        worker
+            .set_capabilities(WorkerCapabilities::mock_with_rust())
+            .await;
+        let selected = worker.endpoint_snapshot().await;
+        let mut request = execution_request(RequiredRuntime::Rust);
+        request.toolchain = Some(rch_common::ToolchainInfo::new("stable", None, ""));
+        request.command = Some("cargo +nightly build --target wasm32-wasip1".into());
+        let requirements = ExecutionRequirements::new(&request);
+        let key = requirements.preflight_cache_key().unwrap();
+        for (command, toolchain) in [
+            ("cargo build", "nightly"),
+            ("cargo +stable build --target wasm32-wasip1", "stable"),
+            (
+                "cargo +nightly build --target thumbv7em-none-eabi",
+                "nightly",
+            ),
+        ] {
+            let mut other_request = request.clone();
+            other_request.command = Some(command.into());
+            other_request.toolchain = Some(rch_common::ToolchainInfo::new(toolchain, None, ""));
+            let other = ExecutionRequirements::new(&other_request);
+            let other_key = other.preflight_cache_key().unwrap();
+            assert_ne!(key, other_key);
+            worker
+                .record_toolchain_preflight(other_key.to_owned(), true, None)
+                .await;
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &selected, &requirements)
+                    .await
+                    .is_none(),
+                "{command}"
+            );
+            assert_eq!(worker.used_slots(), 0);
+        }
+
+        worker
+            .record_toolchain_preflight(key.to_owned(), true, None)
+            .await;
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &requirements)
+                .await
+                .is_some()
+        );
+        assert_eq!(worker.used_slots(), 1);
+        worker
+            .record_toolchain_preflight(
+                key.to_owned(),
+                false,
+                Some("missing_rustup_target:nightly:wasm32-wasip1".into()),
+            )
+            .await;
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &requirements)
+                .await
+                .is_none()
+        );
+        assert_eq!(worker.used_slots(), 1, "existing owner is retained");
+
+        worker
+            .set_capabilities(WorkerCapabilities::mock_with_rust())
+            .await;
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &requirements)
+                .await
+                .is_none()
+        );
+        worker
+            .record_toolchain_preflight(key.to_owned(), true, None)
+            .await;
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &requirements)
+                .await
+                .is_some()
+        );
+        assert_eq!(worker.used_slots(), 2);
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_requires_current_toolchain_preflight() {
+        let _guard = rch_common::test_guard!();
+        for case in ["missing", "expired", "failed", "transport-failed"] {
+            let worker = WorkerState::new(recovered_worker_config("preflight-race", 8));
+            worker
+                .set_capabilities(WorkerCapabilities::mock_with_rust())
+                .await;
+            let mut request = execution_request(RequiredRuntime::Rust);
+            request.toolchain = Some(rch_common::ToolchainInfo::new(
+                "nightly",
+                Some("2026-08-31".into()),
+                "nightly-2026-08-31",
+            ));
+            let requirements = ExecutionRequirements::new(&request);
+            let toolchain = requirements.preflight_toolchain().unwrap();
+            worker
+                .record_toolchain_preflight(toolchain.to_owned(), true, None)
+                .await;
+            let selected = worker.endpoint_snapshot().await;
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(3, &selected, &requirements)
+                    .await
+                    .is_some()
+            );
+
+            let mut publication = worker.toolchain_preflight.write().await;
+            let pending = worker.reserve_slots_for_endpoint(1, &selected, &requirements);
+            tokio::pin!(pending);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            match case {
+                "missing" => {
+                    let verdict = publication.verdicts.remove(toolchain).unwrap();
+                    publication
+                        .verdicts
+                        .insert("another-toolchain".into(), verdict);
+                }
+                "expired" => {
+                    publication
+                        .verdicts
+                        .get_mut(toolchain)
+                        .unwrap()
+                        .verdict
+                        .checked_at_unix_ms = current_unix_ms()
+                        .saturating_sub(duration_millis_i64(TOOLCHAIN_PREFLIGHT_TTL) + 1000);
+                }
+                "failed" | "transport-failed" => {
+                    let verdict = &mut publication.verdicts.get_mut(toolchain).unwrap().verdict;
+                    verdict.usable = false;
+                    verdict.reason = Some(if case == "failed" {
+                        "toolchain_preflight_command_failed:1:wrapper refused".into()
+                    } else {
+                        "toolchain_preflight_connect_failed:fixture timeout".into()
+                    });
+                }
+                _ => unreachable!(),
+            }
+            drop(publication);
+            assert!(pending.await.is_none(), "{case}");
+            assert_eq!(worker.used_slots(), 3, "{case}: no additional ownership");
+            assert!(worker.has_runtime(RequiredRuntime::Rust).await);
+
+            // No toolchain requirement means this cache cannot condemn a
+            // command, and a later successful probe can restore the pinned one.
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(
+                        1,
+                        &selected,
+                        &ExecutionRequirements::new(&execution_request(RequiredRuntime::None)),
+                    )
+                    .await
+                    .is_some()
+            );
+            worker.release_slots(1).await;
+            worker
+                .record_toolchain_preflight(toolchain.to_owned(), true, None)
+                .await;
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &selected, &requirements)
+                    .await
+                    .is_some()
+            );
+            assert_eq!(worker.used_slots(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn capability_refresh_revokes_toolchain_preflight_before_new_slot_admission() {
+        for old_usable in [false, true] {
+            let worker = WorkerState::new(recovered_worker_config("refreshed-toolchain", 8));
+            let caps = WorkerCapabilities::mock_with_rust();
+            worker.set_capabilities(caps.clone()).await;
+            let mut request = execution_request(RequiredRuntime::Rust);
+            request.toolchain = Some(rch_common::ToolchainInfo::new(
+                "nightly",
+                Some("2026-11-11".into()),
+                "nightly-2026-11-11",
+            ));
+            let requirements = ExecutionRequirements::new(&request);
+            let toolchain = requirements.preflight_toolchain().unwrap();
+            worker
+                .record_toolchain_preflight(
+                    toolchain.into(),
+                    old_usable,
+                    (!old_usable)
+                        .then(|| "toolchain_preflight_command_failed:1:not installed".into()),
+                )
+                .await;
+            assert!(worker.reserve_slots(2).await);
+            let selected = worker.endpoint_snapshot().await;
+            let old_probe = worker.begin_toolchain_preflight(toolchain).await;
+            let permission = worker.background_probe().await.unwrap();
+
+            // Even an unchanged inventory is new evidence: it does not attest
+            // that rustup's named Cargo/rustc entry points can execute.
+            worker.set_capabilities(caps).await;
+            assert!(worker.toolchain_preflight_status(toolchain).await.is_none());
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &selected, &requirements)
+                    .await
+                    .is_none(),
+                "inventory alone cannot authorize a concrete toolchain"
+            );
+            assert!(
+                !worker
+                    .record_toolchain_preflight_before(
+                        &old_probe,
+                        old_usable,
+                        None,
+                        &permission,
+                        tokio::time::Instant::now() + Duration::from_secs(1),
+                    )
+                    .await,
+                "a pre-refresh completion cannot repopulate the cache"
+            );
+            assert_eq!(worker.used_slots(), 2, "existing ownership is retained");
+
+            let fresh = worker.begin_toolchain_preflight(toolchain).await;
+            assert!(
+                worker
+                    .record_toolchain_preflight_before(
+                        &fresh,
+                        true,
+                        None,
+                        &permission,
+                        tokio::time::Instant::now() + Duration::from_secs(1),
+                    )
+                    .await
+            );
+            for _ in 0..3 {
+                assert!(
+                    worker
+                        .reserve_slots_for_endpoint(1, &selected, &requirements)
+                        .await
+                        .is_some(),
+                    "a fresh execution verdict must support repeated builds"
+                );
+                worker.release_slots(1).await;
+            }
+            assert_eq!(worker.used_slots(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_invalidation_fences_capability_probe_without_revoking_disk_or_slots() {
+        use crate::disk_pressure::DiskHeadroomAdmission;
+
+        let worker = WorkerState::new(recovered_worker_config("reload-toolchain", 8));
+        let caps = WorkerCapabilities {
+            build_disk_free_gb: Some(80.0),
+            build_disk_total_gb: Some(100.0),
+            ..WorkerCapabilities::mock_with_rust()
+        };
+        worker.set_capabilities(caps.clone()).await;
+        worker
+            .record_toolchain_preflight("stable".into(), false, Some("old failure".into()))
+            .await;
+        assert!(worker.reserve_slots(2).await);
+        let disk = DiskHeadroomAdmission {
+            requested_gib: 64,
+            floor_gib: 0,
+            warm_policy: None,
+            capacity: worker.disk_capacity_observation().await,
+        };
+        let stale_inventory = worker.capability_probe_context().await;
+        worker.invalidate_toolchain_preflight().await;
+        assert!(worker.toolchain_preflight_status("stable").await.is_none());
+        assert!(disk.check("reload-toolchain", 0).is_ok());
+        assert_eq!(worker.used_slots(), 2);
+        assert!(worker.background_network_allowed().await);
+        worker
+            .record_toolchain_preflight("stable".into(), true, None)
+            .await;
+
+        assert!(!worker.publish_capabilities(stale_inventory, caps).await);
+        assert!(
+            worker
+                .toolchain_preflight_status("stable")
+                .await
+                .unwrap()
+                .usable
+        );
+        assert!(disk.check("reload-toolchain", 0).is_ok());
+        assert_eq!(worker.used_slots(), 2);
+    }
+
+    #[tokio::test]
+    async fn replacement_worker_rejects_original_capability_and_toolchain_probe_tickets() {
+        let pool = WorkerPool::new();
+        let config = recovered_worker_config("replaced-toolchain", 8);
+        pool.add_worker(config.clone()).await;
+        let original = pool.get(&config.id).await.unwrap();
+        let inventory = original.capability_probe_context().await;
+        let attempt = original.begin_toolchain_preflight("stable").await;
+        let original_permission = original.background_probe().await.unwrap();
+        pool.remove_worker(&config.id).await;
+        pool.add_worker(config.clone()).await;
+        let replacement = pool.get(&config.id).await.unwrap();
+        replacement
+            .set_capabilities(WorkerCapabilities::mock_with_rust())
+            .await;
+        replacement
+            .record_toolchain_preflight("stable".into(), false, Some("new failure".into()))
+            .await;
+        let permission = replacement.background_probe().await.unwrap();
+        assert!(
+            !replacement
+                .publish_capabilities(inventory, WorkerCapabilities::mock_with_rust())
+                .await,
+            "identical coordinates do not make an old worker incarnation current"
+        );
+        for (worker, provenance) in [
+            (original.as_ref(), &original_permission),
+            (replacement.as_ref(), &permission),
+        ] {
+            assert!(
+                !worker
+                    .record_toolchain_preflight_before(
+                        &attempt,
+                        true,
+                        None,
+                        provenance,
+                        tokio::time::Instant::now() + Duration::from_secs(1),
+                    )
+                    .await
+            );
+        }
+        let verdict = replacement
+            .toolchain_preflight_status("stable")
+            .await
+            .unwrap();
+        assert!(!verdict.usable);
+        assert_eq!(verdict.reason.as_deref(), Some("new failure"));
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_retains_preflight_guard_until_accounting() {
+        let _guard = rch_common::test_guard!();
+        let worker = WorkerState::new(recovered_worker_config("preflight-publication", 8));
+        worker
+            .set_capabilities(WorkerCapabilities::mock_with_rust())
+            .await;
+        let mut request = execution_request(RequiredRuntime::Rust);
+        request.toolchain = Some(rch_common::ToolchainInfo::new(
+            "nightly",
+            Some("2026-08-31".into()),
+            "nightly-2026-08-31",
+        ));
+        let requirements = ExecutionRequirements::new(&request);
+        let toolchain = requirements.preflight_toolchain().unwrap();
+        worker
+            .record_toolchain_preflight(toolchain.to_owned(), true, None)
+            .await;
+        let selected = worker.endpoint_snapshot().await;
+        let pressure = worker.pressure_assessment.write().await;
+        let pending = worker.reserve_slots_for_endpoint(1, &selected, &requirements);
+        tokio::pin!(pending);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(worker.capabilities.try_write().is_err());
+        assert!(worker.toolchain_preflight.try_write().is_err());
+
+        let publication = worker.record_toolchain_preflight(
+            toolchain.to_owned(),
+            false,
+            Some("toolchain_preflight_command_failed:1:wrapper refused".into()),
+        );
+        tokio::pin!(publication);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(worker.used_slots(), 0);
+        drop(pressure);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), pending)
+                .await
+                .expect("positive admission precedes waiting publication")
+                .is_some()
+        );
+        tokio::time::timeout(Duration::from_secs(1), publication)
+            .await
+            .expect("preflight publication resumes after accounting");
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &requirements)
+                .await
+                .is_none()
+        );
+        assert_eq!(worker.used_slots(), 1, "existing ownership is preserved");
+    }
+
+    #[tokio::test]
+    async fn recovered_worker_requires_new_toolchain_evidence_without_losing_slots() {
+        for transition in [
+            "disable-enable",
+            "transport-failure",
+            "shared-transport-failure",
+        ] {
+            for old_usable in [false, true] {
+                let worker = WorkerState::new(recovered_worker_config("preflight-recovery", 8));
+                worker
+                    .set_capabilities(WorkerCapabilities::mock_with_rust())
+                    .await;
+                let mut request = execution_request(RequiredRuntime::Rust);
+                request.toolchain = Some(rch_common::ToolchainInfo::new(
+                    "nightly",
+                    Some("2026-08-31".into()),
+                    "nightly-2026-08-31",
+                ));
+                let requirements = ExecutionRequirements::new(&request);
+                let toolchain = requirements.preflight_toolchain().unwrap();
+                worker
+                    .record_toolchain_preflight(
+                        toolchain.to_owned(),
+                        old_usable,
+                        (!old_usable)
+                            .then(|| "toolchain_preflight_command_failed:1:old failure".into()),
+                    )
+                    .await;
+                assert!(worker.reserve_slots(3).await);
+                let selected = worker.endpoint_snapshot().await;
+                let original = worker.background_probe().await.unwrap();
+                let heartbeat = Duration::from_secs(30);
+                let circuit = CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                };
+                match transition {
+                    "disable-enable" => {
+                        worker.disable(Some("maintenance".into())).await;
+                        worker.enable().await;
+                    }
+                    "transport-failure" => {
+                        worker
+                            .record_transport_result(false, heartbeat, &circuit)
+                            .await;
+                    }
+                    "shared-transport-failure" => {
+                        // Historical recovery revokes the shared endpoint
+                        // without changing this worker's local watch revision.
+                        worker
+                            .transport()
+                            .record_result(false, heartbeat, &circuit)
+                            .await;
+                        assert_eq!(*original.changes.borrow(), original.revision);
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(!original.is_current(), "{transition}, usable={old_usable}");
+                assert!(!worker.background_network_allowed().await);
+                worker
+                    .record_transport_result(true, heartbeat, &circuit)
+                    .await;
+                assert!(worker.background_network_allowed().await);
+                assert!(worker.lock_current_endpoint(&selected).await.is_some());
+                assert!(worker.has_runtime(RequiredRuntime::Rust).await);
+                assert!(worker.toolchain_preflight_status(toolchain).await.is_none());
+                assert!(
+                    worker
+                        .reserve_slots_for_endpoint(1, &selected, &requirements)
+                        .await
+                        .is_none(),
+                    "{transition}, usable={old_usable}: recovery cannot revive old evidence"
+                );
+                assert_eq!(worker.used_slots(), 3, "existing ownership is preserved");
+
+                // Transport is healthy and unrelated work is eligible, but the
+                // pinned toolchain must publish new evidence before admission.
+                assert!(worker.reserve_slots(1).await);
+                worker.release_slots(1).await;
+                let fresh = worker.background_probe().await.unwrap();
+                let attempt = worker.begin_toolchain_preflight(toolchain).await;
+                assert!(
+                    worker
+                        .record_toolchain_preflight_before(
+                            &attempt,
+                            true,
+                            None,
+                            &fresh,
+                            tokio::time::Instant::now() + Duration::from_secs(1),
+                        )
+                        .await
+                );
+                assert!(
+                    worker
+                        .reserve_slots_for_endpoint(1, &selected, &requirements)
+                        .await
+                        .is_some()
+                );
+                assert_eq!(worker.used_slots(), 4);
+                assert_eq!(worker.toolchain_preflight.read().await.verdicts.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn critical_pressure_after_selection_cannot_spend_remaining_slots() {
+        let worker = WorkerState::new(recovered_worker_config("pressure-race", 8));
+        let caps = WorkerCapabilities {
+            disk_free_gb: Some(30.0),
+            disk_total_gb: Some(900.0),
+            build_disk_free_gb: Some(30.0),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        worker.set_capabilities(caps.clone()).await;
+        assert_eq!(
+            worker.pressure_assessment().await.state,
+            PressureState::Warning
+        );
+        assert!(worker.reserve_slots(1).await);
+        let selected = worker.endpoint_snapshot().await;
+
+        // The endpoint and absolute slot capacity are unchanged, but an
+        // operator's unconditional ratio rule makes this worker Critical after
+        // selection. Admission must recheck that verdict before its CAS.
+        let strict = DiskPressurePolicyConfig::from_selection(&rch_common::SelectionConfig {
+            disk_critical_ratio_cap_gb: None,
+            ..Default::default()
+        });
+        worker
+            .set_pressure_assessment(crate::disk_pressure::evaluate_pressure_policy(
+                &caps, None, &strict,
+            ))
+            .await;
+        assert_eq!(
+            worker.pressure_assessment().await.state,
+            PressureState::Critical
+        );
+        assert_eq!(worker.available_slots().await, 1);
+        assert!(!worker.reserve_slots(1).await);
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(
+                    1,
+                    &selected,
+                    &ExecutionRequirements::new(&execution_request(RequiredRuntime::None)),
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            worker.used_slots(),
+            1,
+            "the existing owner keeps its reservation"
+        );
+
+        // Re-evaluating recovery permits new work without resetting usage.
+        worker.set_capabilities(caps).await;
+        assert_eq!(
+            worker.pressure_assessment().await.state,
+            PressureState::Warning
+        );
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(
+                    1,
+                    &selected,
+                    &ExecutionRequirements::new(&execution_request(RequiredRuntime::None)),
+                )
+                .await
+                .is_some()
+        );
+        assert_eq!(worker.used_slots(), 2);
+        assert!(!worker.reserve_slots(1).await);
+        worker.release_slots(2).await;
+    }
+
+    #[tokio::test]
+    async fn offline_worker_racing_registration_cannot_revoke_the_healthy_winner() {
+        let pool = WorkerPool::new().with_connection_monitoring();
+        let ssh_pool = Arc::new(rch_common::SshPool::new(rch_common::SshOptions {
+            connect_timeout: Duration::ZERO,
+            ..Default::default()
+        }));
+        pool.attach_ssh_pool(ssh_pool.clone()).await;
+        let config = recovered_worker_config("concurrent-registration", 4);
+
+        // Suspend one actual add after it has observed the ID absent and
+        // constructed a candidate. Another add can then publish first.
+        let registrations = pool.ssh_pools.write().await;
+        let late_registration = pool.add_worker(config.clone());
+        tokio::pin!(late_registration);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(late_registration.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(registrations);
+        tokio::time::timeout(Duration::from_secs(1), pool.add_worker(config.clone()))
+            .await
+            .expect("another registration can acquire the shared pool lock and win");
+
+        let winner = pool.get(&config.id).await.unwrap();
+        winner
+            .record_transport_result(
+                true,
+                Duration::from_secs(30),
+                &CircuitBreakerConfig::default(),
+            )
+            .await;
+        assert!(winner.background_network_allowed().await);
+        late_registration.await;
+        assert!(Arc::ptr_eq(&winner, &pool.get(&config.id).await.unwrap()));
+        assert!(winner.background_network_allowed().await);
+        assert_eq!(winner.ssh_pools.read().await.len(), 1);
+
+        // A zero connection budget refuses before any SSH process or socket.
+        // Reaching that refusal proves the losing candidate did not revoke
+        // the already-healthy winner's shared worker-ID pool admission.
+        let error = ssh_pool
+            .get_or_connect(&config)
+            .await
+            .err()
+            .expect("the zero connection budget must refuse without dialing");
+        assert!(
+            format!("{error:#}").contains("SSH connection timed out before spawn"),
+            "the healthy winner lost pooled admission: {error:#}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_worker_retired_endpoint_rejects_late_build_reservations() {
+        let pool = WorkerPool::new();
+        let config = recovered_worker_config("removed-worker", 4);
+        pool.add_worker(config.clone()).await;
+        let retired = pool.get(&config.id).await.unwrap();
+        let old_probe = retired.background_probe().await.unwrap();
+        assert!(pool.remove_worker(&config.id).await);
+        assert!(!old_probe.is_current());
+        assert!(!retired.reserve_slots(1).await);
+        assert_eq!(retired.used_slots(), 0);
+
+        pool.add_worker(config.clone()).await;
+        let replacement = pool.get(&config.id).await.unwrap();
+        assert!(replacement.reserve_slots(1).await);
+        assert!(!retired.reserve_slots(1).await);
+        replacement.release_slots(1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_worker_owned_recovery_uses_only_matching_transport_evidence() {
+        let config = recovered_worker_config("owned-recovery", 4);
+        let pool = WorkerPool::new();
+        pool.add_worker(config.clone()).await;
+        let worker = pool.get(&config.id).await.unwrap();
+        worker
+            .record_transport_result(
+                true,
+                Duration::from_secs(30),
+                &CircuitBreakerConfig::default(),
+            )
+            .await;
+        worker.require_connection_probe();
+        worker.open_circuit().await;
+        worker
+            .enter_bypass(BypassFailureClass::DiskInodePressure)
+            .await;
+        assert!(!worker.background_network_allowed().await);
+        // Admission/readiness and storage/circuit quarantine cannot prohibit
+        // recovery of a process group that this worker already owns.
+        let mut permit = pool
+            .owned_recovery_admission(&config)
+            .await
+            .expect("non-transport quarantine blocked authenticated owned recovery");
+        let operation = permit.run(std::future::pending::<()>());
+        tokio::pin!(operation);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(operation.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let circuit = CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        };
+        worker
+            .record_transport_result(false, Duration::from_secs(30), &circuit)
+            .await;
+        assert!(
+            operation.await.is_none(),
+            "new outage must revoke in-flight recovery"
+        );
+        assert!(pool.owned_recovery_admission(&config).await.is_none());
+
+        let historical = WorkerConfig {
+            host: "old-owned.example".into(),
+            ..config.clone()
+        };
+        assert!(pool.owned_recovery_admission(&historical).await.is_some());
+        worker
+            .record_transport_result(true, Duration::from_secs(30), &circuit)
+            .await;
+        assert!(pool.owned_recovery_admission(&config).await.is_some());
+        assert_eq!(
+            worker.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+        assert_eq!(worker.circuit_state().await, Some(CircuitState::Open));
+    }
+
+    fn historical_transport_policy() -> CircuitBreakerConfig {
+        CircuitBreakerConfig {
+            failure_threshold: 3,
+            open_cooldown_secs: 900,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_recovery_deadline_fences_queued_admission_and_allows_fresh_retry() {
+        for lateness in [Duration::ZERO, Duration::from_millis(1)] {
+            let pool = WorkerPool::new();
+            let endpoint = recovered_worker_config("historical-caller-deadline", 8);
+            let mut permit = pool.owned_recovery_admission(&endpoint).await.unwrap();
+            let transport = pool.endpoint_transports.get(&endpoint);
+            let blocked = transport.state.lock().await;
+            let attempted = AtomicBool::new(false);
+            let executed = AtomicBool::new(false);
+            let allowance = Duration::from_secs(2);
+            let deadline = tokio::time::Instant::now() + allowance;
+            let operation = permit.run_with_probe_before(
+                async {
+                    executed.store(true, Ordering::SeqCst);
+                    7
+                },
+                async {
+                    attempted.store(true, Ordering::SeqCst);
+                    true
+                },
+                Some(deadline),
+            );
+            tokio::pin!(operation);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(operation.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::time::advance(allowance + lateness).await;
+            drop(blocked);
+            assert!(operation.await.is_none());
+            assert!(!attempted.load(Ordering::SeqCst));
+            assert!(!executed.load(Ordering::SeqCst));
+            let state = transport.state.lock().await;
+            assert!(state.next_probe.is_none());
+            assert!(state.positive_evidence.is_none());
+            assert_eq!(state.failures, 0);
+            drop(state);
+            let mut fresh = pool.owned_recovery_admission(&endpoint).await.unwrap();
+            assert_eq!(
+                fresh.run_with_probe(async { 9 }, async { true }).await,
+                Some(9)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_recovery_deadline_stops_a_ready_pending_operation() {
+        for lateness in [Duration::ZERO, Duration::from_millis(1)] {
+            let pool = WorkerPool::new();
+            let endpoint = recovered_worker_config("historical-pending-operation", 8);
+            let mut permit = pool.owned_recovery_admission(&endpoint).await.unwrap();
+            let (release, pending) = tokio::sync::oneshot::channel::<()>();
+            let started = AtomicBool::new(false);
+            let executed = AtomicBool::new(false);
+            let allowance = Duration::from_secs(2);
+            let operation = permit.run_with_probe_before(
+                async {
+                    started.store(true, Ordering::SeqCst);
+                    let _ = pending.await;
+                    executed.store(true, Ordering::SeqCst);
+                    7
+                },
+                async { true },
+                Some(tokio::time::Instant::now() + allowance),
+            );
+            tokio::pin!(operation);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(operation.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(started.load(Ordering::SeqCst));
+            tokio::time::advance(allowance + lateness).await;
+            release.send(()).unwrap();
+            assert!(operation.await.is_none());
+            assert!(!executed.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_probe_publication_cannot_refresh_after_queued_state_lock_expires() {
+        for connected in [false, true] {
+            for lateness in [Duration::ZERO, Duration::from_millis(1)] {
+                let transport = EndpointTransport::new();
+                let network = transport.revision_guard();
+                let blocked = transport.state.lock().await;
+                let circuit = CircuitBreakerConfig::default();
+                let budget = Duration::from_secs(2);
+                let publication = transport.record_probe_result_until(
+                    &network,
+                    connected,
+                    Duration::from_secs(30),
+                    &circuit,
+                    tokio::time::Instant::now() + budget,
+                );
+                tokio::pin!(publication);
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                tokio::time::advance(budget + lateness).await;
+                drop(blocked);
+                assert!(publication.await.is_none());
+                let state = transport.state.lock().await;
+                assert!(state.positive_evidence.is_none());
+                assert_eq!(state.failures, 0);
+                assert!(!state.down);
+                assert!(network.is_current());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_probe_publication_preserves_the_observed_proof_age() {
+        let transport = EndpointTransport::new();
+        let network = transport.revision_guard();
+        let circuit = CircuitBreakerConfig::default();
+        let mut blocked = transport.state.lock().await;
+        blocked.down = true;
+        blocked.failures = 3;
+        let observed_at = tokio::time::Instant::now();
+        let publication = transport.record_probe_result_until(
+            &network,
+            true,
+            Duration::from_secs(30),
+            &circuit,
+            observed_at + Duration::from_secs(120),
+        );
+        tokio::pin!(publication);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::advance(Duration::from_secs(20)).await;
+        drop(blocked);
+        assert_eq!(publication.await, Some((true, false)));
+        let state = transport.state.lock().await;
+        let proof = state.positive_evidence.unwrap();
+        assert_eq!(proof.started_at, observed_at);
+        assert_eq!(proof.remaining(), Duration::from_secs(10));
+        assert_eq!(state.failures, 0);
+        assert!(state.connected);
+        assert!(!state.down);
+        assert_eq!(
+            state.next_probe.unwrap().remaining(),
+            Duration::from_secs(10),
+            "the next probe retains the observation's original due time"
+        );
+        drop(state);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let state = transport.state.lock().await;
+        assert!(state.positive_evidence.unwrap().remaining().is_zero());
+        assert!(state.next_probe.unwrap().remaining().is_zero());
+        drop(state);
+        assert!(transport.historical_recovery_eligible().await);
+        assert!(network.is_current());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_historical_proof_is_refused_even_with_caller_budget_remaining() {
+        for delay in [Duration::from_secs(30), Duration::from_secs(31)] {
+            let transport = EndpointTransport::new();
+            let network = transport.revision_guard();
+            let circuit = CircuitBreakerConfig::default();
+            let mut blocked = transport.state.lock().await;
+            blocked.down = true;
+            blocked.failures = 3;
+            blocked.next_probe = Some(TransportProbeDeadline::new(Duration::from_secs(120)));
+            let observed_at = tokio::time::Instant::now();
+            let publication = transport.record_probe_result_until(
+                &network,
+                true,
+                Duration::from_secs(30),
+                &circuit,
+                observed_at + Duration::from_secs(120),
+            );
+            tokio::pin!(publication);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::time::advance(delay).await;
+            drop(blocked);
+            assert!(publication.await.is_none());
+            let state = transport.state.lock().await;
+            assert_eq!(state.failures, 3);
+            assert!(state.down);
+            assert!(!state.connected);
+            assert!(state.positive_evidence.is_none());
+            assert_eq!(
+                state.next_probe.unwrap().remaining(),
+                Duration::from_secs(120) - delay
+            );
+            assert!(network.is_current());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_endpoint_probe_threshold_and_scans_share_one_clock() {
+        let circuit = historical_transport_policy();
+        let heartbeat = Duration::from_secs(30);
+        let pool = WorkerPool::new().with_recovery_transport_policy(
+            circuit.clone(),
+            heartbeat,
+            Duration::from_secs(10),
+        );
+        let endpoint = recovered_worker_config("historical-threshold", 16);
+        let attempts = AtomicUsize::new(0);
+
+        for failure in 1..=5 {
+            // Repeated speculative scans and abandoned permits consume no
+            // probe and do not push the shared deadline into the future.
+            for _ in 0..16 {
+                assert!(pool.owned_recovery_admission(&endpoint).await.is_some());
+            }
+            let mut admitted = pool.owned_recovery_admission(&endpoint).await.unwrap();
+            assert!(
+                admitted
+                    .run_with_probe(
+                        async { panic!("a failed preflight cannot poll owned recovery") },
+                        async {
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            false
+                        },
+                    )
+                    .await
+                    .is_none()
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), failure);
+            let delay = if failure < 3 {
+                heartbeat
+            } else {
+                Duration::from_secs(900)
+            };
+            for _ in 0..16 {
+                assert!(pool.owned_recovery_admission(&endpoint).await.is_none());
+            }
+            tokio::time::advance(delay - Duration::from_secs(1)).await;
+            assert!(pool.owned_recovery_admission(&endpoint).await.is_none());
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+
+        // An unrelated lookup after the outage deadline has expired must not
+        // prune this down endpoint and reset its consecutive-failure history.
+        assert!(
+            pool.owned_recovery_admission(&recovered_worker_config("other", 4))
+                .await
+                .is_some()
+        );
+        let state = pool.endpoint_transports.get(&endpoint);
+        assert_eq!(state.state.lock().await.failures, 5);
+        assert!(state.state.lock().await.down);
+
+        let mut recovered = pool.owned_recovery_admission(&endpoint).await.unwrap();
+        assert_eq!(
+            recovered.run_with_probe(async { 7 }, async { true }).await,
+            Some(7)
+        );
+        // Positive evidence is shared, so several owners can finish at the
+        // producer cadence rather than one owner per heartbeat interval.
+        for owner in 0..16 {
+            let mut admitted = pool.owned_recovery_admission(&endpoint).await.unwrap();
+            assert_eq!(
+                admitted
+                    .run_with_probe(async { owner }, async {
+                        panic!("fresh evidence should be reused")
+                    },)
+                    .await,
+                Some(owner)
+            );
+        }
+        assert_eq!(state.state.lock().await.failures, 0);
+        assert!(!state.state.lock().await.down);
+        tokio::time::advance(heartbeat).await;
+        let mut stale = pool.owned_recovery_admission(&endpoint).await.unwrap();
+        assert!(
+            stale
+                .run_with_probe(
+                    async { panic!("expired positive evidence cannot bypass a failed probe") },
+                    async { false },
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(state.state.lock().await.failures, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_endpoint_cancelled_probe_keeps_deadline_and_shared_flight() {
+        let heartbeat = Duration::from_secs(30);
+        let pool = WorkerPool::new().with_recovery_transport_policy(
+            historical_transport_policy(),
+            heartbeat,
+            Duration::from_secs(10),
+        );
+        let endpoint = recovered_worker_config("historical-cancelled-probe", 4);
+        let mut first = pool.owned_recovery_admission(&endpoint).await.unwrap();
+        let mut queued = pool.owned_recovery_admission(&endpoint).await.unwrap();
+        let attempts = AtomicUsize::new(0);
+        {
+            let pending = first.run_with_probe(
+                async { panic!("unfinished preflight cannot poll the recovery") },
+                async {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending().await
+                },
+            );
+            tokio::pin!(pending);
+            std::future::poll_fn(|context| {
+                assert!(std::future::Future::poll(pending.as_mut(), context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert!(pool.owned_recovery_admission(&endpoint).await.is_none());
+            assert!(
+                queued
+                    .run_with_probe(async { panic!("competing recovery was polled") }, async {
+                        panic!("competing preflight was polled")
+                    },)
+                    .await
+                    .is_none()
+            );
+
+            // Reintroducing A cannot create a second health-probe mutex.
+            pool.add_worker(endpoint.clone()).await;
+            let worker = pool.get(&endpoint.id).await.unwrap();
+            assert!(
+                worker
+                    .health_probe_permit(heartbeat, &historical_transport_policy())
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        pool.remove_worker(&endpoint.id).await;
+        assert!(pool.owned_recovery_admission(&endpoint).await.is_none());
+        tokio::time::advance(heartbeat - Duration::from_secs(1)).await;
+        assert!(pool.owned_recovery_admission(&endpoint).await.is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(pool.owned_recovery_admission(&endpoint).await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_endpoint_probe_release_wakes_reintroduced_health_without_resetting_deadline()
+     {
+        let heartbeat = Duration::from_secs(30);
+        let circuit = historical_transport_policy();
+        for down in [false, true] {
+            for completed in [false, true] {
+                let pool = WorkerPool::new()
+                    .with_connection_monitoring()
+                    .with_recovery_transport_policy(
+                        circuit.clone(),
+                        heartbeat,
+                        Duration::from_secs(10),
+                    );
+                let endpoint = recovered_worker_config("historical-probe-return", 8);
+                if down {
+                    for _ in 0..circuit.failure_threshold {
+                        pool.record_owned_recovery_transport_result(&endpoint, false)
+                            .await;
+                    }
+                    tokio::time::advance(Duration::from_secs(900)).await;
+                }
+                let mut admitted = pool.owned_recovery_admission(&endpoint).await.unwrap();
+                let mut changes;
+                let worker;
+                {
+                    let (complete, result) = tokio::sync::oneshot::channel();
+                    let pending =
+                        admitted.run_with_probe(async { 7 }, async { result.await.unwrap() });
+                    tokio::pin!(pending);
+                    std::future::poll_fn(|context| {
+                        assert!(std::future::Future::poll(pending.as_mut(), context).is_pending());
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+
+                    // Health sees the new current A, but its shared flight is
+                    // busy and the monitor may choose the 900-second fallback.
+                    pool.add_worker(endpoint.clone()).await;
+                    pool.restore_recovered_slots(&endpoint.id, 3).await.unwrap();
+                    worker = pool.get(&endpoint.id).await.unwrap();
+                    assert!(worker.next_health_probe_in().await.is_none());
+                    changes = pool.subscribe_endpoint_changes();
+                    tokio::time::advance(Duration::from_secs(5)).await;
+                    assert!(!changes.has_changed().unwrap());
+                    if completed {
+                        complete.send(true).unwrap();
+                        assert_eq!(pending.await, Some(7));
+                    }
+                    // Otherwise dropping the actual probe future exercises
+                    // the same release path as administrative cancellation.
+                }
+                assert!(
+                    changes.has_changed().unwrap(),
+                    "probe completion/cancellation must wake current health"
+                );
+                changes.changed().await.unwrap();
+                let remaining = if down && completed {
+                    heartbeat
+                } else if down {
+                    Duration::from_secs(895)
+                } else {
+                    Duration::from_secs(25)
+                };
+                assert_eq!(worker.next_health_probe_in().await, Some(remaining));
+                assert!(!worker.background_network_allowed().await);
+                assert_eq!(worker.used_slots(), 3);
+                tokio::time::advance(remaining).await;
+                assert!(
+                    worker
+                        .health_probe_permit(heartbeat, &circuit)
+                        .await
+                        .is_some()
+                );
+                assert_eq!(worker.used_slots(), 3);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_endpoint_operation_lane_leaves_health_free_and_revocable() {
+        let heartbeat = Duration::from_secs(30);
+        let circuit = CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..historical_transport_policy()
+        };
+        let pool = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_recovery_transport_policy(circuit.clone(), heartbeat, Duration::from_secs(10));
+        let endpoint = recovered_worker_config("historical-active-recovery", 8);
+        pool.record_owned_recovery_transport_result(&endpoint, true)
+            .await;
+        let mut first = pool.owned_recovery_admission(&endpoint).await.unwrap();
+        let mut queued = pool.owned_recovery_admission(&endpoint).await.unwrap();
+        let pending = first.run_with_probe(std::future::pending::<()>(), async {
+            panic!("recent positive evidence should need no probe")
+        });
+        tokio::pin!(pending);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(pending.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(
+            queued
+                .run_with_probe(
+                    async { panic!("lease and cancellation must not overlap this endpoint") },
+                    async { panic!("a competing operation cannot launch a probe") },
+                )
+                .await
+                .is_none()
+        );
+
+        pool.add_worker(endpoint.clone()).await;
+        pool.restore_recovered_slots(&endpoint.id, 3).await.unwrap();
+        let current = pool.get(&endpoint.id).await.unwrap();
+        let probe = current
+            .health_probe_permit(heartbeat, &circuit)
+            .await
+            .expect("owned work must not hold the health probe lane");
+        assert_eq!(
+            current
+                .record_health_transport_result(&probe, false, heartbeat, &circuit)
+                .await,
+            Some((false, true))
+        );
+        assert!(
+            pending.await.is_none(),
+            "current health revokes historical recovery"
+        );
+        assert_eq!(current.used_slots(), 3);
+        assert!(pool.owned_recovery_admission(&endpoint).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_endpoint_failure_revokes_reintroduced_background_without_rejoining_it() {
+        let heartbeat = Duration::from_secs(30);
+        let circuit = CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..historical_transport_policy()
+        };
+        let pool = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_recovery_transport_policy(circuit.clone(), heartbeat, Duration::from_secs(10));
+        let endpoint = recovered_worker_config("historical-background", 8);
+        pool.add_worker(endpoint.clone()).await;
+        let worker = pool.get(&endpoint.id).await.unwrap();
+        worker
+            .record_transport_result(true, heartbeat, &circuit)
+            .await;
+        assert!(worker.reserve_slots(3).await);
+        let mut background = worker.background_probe().await.unwrap();
+        let pending = background.run(std::future::pending::<()>());
+        tokio::pin!(pending);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(pending.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        // This is the same governor publication a historical probe performs
+        // if A returns to inventory while its SSH command is in flight.
+        pool.record_owned_recovery_transport_result(&endpoint, false)
+            .await;
+        assert!(pending.await.is_none());
+        assert!(!worker.background_network_allowed().await);
+        assert!(!worker.reserve_slots(1).await);
+        assert!(pool.healthy_workers().await.is_empty());
+        pool.record_owned_recovery_transport_result(&endpoint, true)
+            .await;
+        assert!(
+            !worker.background_network_allowed().await,
+            "a historical echo is not current scheduling health"
+        );
+        assert!(!worker.reserve_slots(1).await);
+        assert_eq!(worker.used_slots(), 3);
+        worker
+            .record_transport_result(true, heartbeat, &circuit)
+            .await;
+        assert!(worker.background_network_allowed().await);
+        assert_eq!(worker.used_slots(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_endpoint_late_publication_cannot_overwrite_enable_reset() {
+        let transport = Arc::new(EndpointTransport::new());
+        let network = transport.revision_guard();
+        let circuit = historical_transport_policy();
+        let state = transport.state.lock().await;
+        let reset = transport.reset();
+        tokio::pin!(reset);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(reset.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let publication =
+            transport.record_probe_result(&network, true, Duration::from_secs(30), &circuit);
+        tokio::pin!(publication);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(publication.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(state);
+        reset.await;
+        assert!(
+            publication.await.is_none(),
+            "the queued pre-enable result has lost its epoch"
+        );
+        let state = transport.state.lock().await;
+        assert!(!state.connected);
+        assert!(state.positive_evidence.is_none());
+        assert!(state.next_probe.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_endpoint_enable_and_late_health_preserve_other_endpoint_clock() {
+        let heartbeat = Duration::from_secs(30);
+        let circuit = CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..historical_transport_policy()
+        };
+        let pool = WorkerPool::new().with_recovery_transport_policy(
+            circuit.clone(),
+            heartbeat,
+            Duration::from_secs(10),
+        );
+        let original = recovered_worker_config("historical-enable", 8);
+        pool.add_worker(original.clone()).await;
+        let worker = pool.get(&original.id).await.unwrap();
+        assert!(worker.reserve_slots(3).await);
+        let old_probe = worker
+            .health_probe_permit(heartbeat, &circuit)
+            .await
+            .unwrap();
+        worker
+            .record_transport_result(false, heartbeat, &circuit)
+            .await;
+        let mut replacement = original.clone();
+        replacement.host = "replacement.example".into();
+        pool.add_worker(replacement).await;
+        worker.enable().await;
+        assert!(
+            worker
+                .record_health_transport_result(&old_probe, true, heartbeat, &circuit)
+                .await
+                .is_none()
+        );
+        assert!(!worker.background_network_allowed().await);
+        assert!(pool.owned_recovery_admission(&original).await.is_none());
+        assert_eq!(worker.used_slots(), 3);
+        drop(old_probe);
+        tokio::time::advance(Duration::from_secs(899)).await;
+        pool.add_worker(original.clone()).await;
+        assert!(worker.transport_is_down().await);
+        assert_eq!(
+            worker.next_health_probe_in().await,
+            Some(Duration::from_secs(1))
+        );
+        assert!(pool.owned_recovery_admission(&original).await.is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            worker
+                .health_probe_permit(heartbeat, &circuit)
+                .await
+                .is_some()
+        );
+        assert_eq!(worker.used_slots(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn historical_endpoint_startup_unknown_current_waits_for_health_evidence() {
+        let pool = WorkerPool::new().with_connection_monitoring();
+        let endpoint = recovered_worker_config("historical-startup", 4);
+        pool.add_worker(endpoint.clone()).await;
+        pool.restore_recovered_slots(&endpoint.id, 3).await.unwrap();
+        let worker = pool.get(&endpoint.id).await.unwrap();
+        assert!(pool.owned_recovery_admission(&endpoint).await.is_none());
+        let circuit = CircuitBreakerConfig::default();
+        let probe = worker
+            .health_probe_permit(Duration::from_secs(30), &circuit)
+            .await
+            .unwrap();
+        assert!(pool.owned_recovery_admission(&endpoint).await.is_none());
+        worker
+            .record_health_transport_result(&probe, true, Duration::from_secs(30), &circuit)
+            .await
+            .unwrap();
+        let mut owned = pool.owned_recovery_admission(&endpoint).await.unwrap();
+        assert_eq!(
+            owned
+                .run_with_probe(async { 7 }, async {
+                    panic!("current health already proved transport")
+                })
+                .await,
+            Some(7)
+        );
+        assert_eq!(worker.used_slots(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_worker_day_long_outage_has_one_bounded_probe_per_interval() {
+        let worker = Arc::new(WorkerState::new(recovered_worker_config("offline", 4)));
+        let config = CircuitBreakerConfig::default();
+        let heartbeat = Duration::from_secs(30);
+        let mut attempts = 0;
+        for failure in 1..=config.failure_threshold {
+            let permit = worker
+                .health_probe_permit(heartbeat, &config)
+                .await
+                .unwrap();
+            worker
+                .record_transport_result(false, heartbeat, &config)
+                .await;
+            attempts += 1;
+            assert!(!worker.background_network_allowed().await);
+            assert!(!worker.reserve_slots(1).await);
+            assert_eq!(
+                worker.transport_is_down().await,
+                failure == config.failure_threshold
+            );
+            drop(permit);
+            if failure < config.failure_threshold {
+                tokio::time::advance(heartbeat).await;
+            }
+        }
+
+        // Run an entire virtual day, exercising the real deadline/admission
+        // code. No shortened production interval or sleep timing tolerance.
+        for _ in 0..288 {
+            tokio::time::advance(Duration::from_secs(299)).await;
+            assert!(
+                worker
+                    .health_probe_permit(heartbeat, &config)
+                    .await
+                    .is_none()
+            );
+            assert!(worker.background_probe().await.is_none());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let permit = worker
+                .health_probe_permit(heartbeat, &config)
+                .await
+                .unwrap();
+            assert!(permit.isolated);
+            // Concurrent consumers cannot turn the due recovery into a fanout.
+            let mut contenders = tokio::task::JoinSet::new();
+            for _ in 0..32 {
+                let worker = worker.clone();
+                let config = config.clone();
+                contenders.spawn(async move {
+                    worker
+                        .health_probe_permit(heartbeat, &config)
+                        .await
+                        .is_none()
+                });
+            }
+            while let Some(result) = contenders.join_next().await {
+                assert!(result.unwrap());
+            }
+            worker
+                .record_transport_result(false, heartbeat, &config)
+                .await;
+            attempts += 1;
+            drop(permit);
+        }
+        assert_eq!(attempts, 291, "3 initial failures + 288 five-minute probes");
+        assert_eq!(worker.lifecycle().await.admin, AdminIntent::Active);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_worker_long_circuit_cooldown_controls_recovery_and_first_success() {
+        let worker = WorkerState::new(recovered_worker_config("vpn", 4));
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_cooldown_secs: 900,
+            ..Default::default()
+        };
+        let heartbeat = Duration::from_secs(30);
+        let initial = worker
+            .health_probe_permit(heartbeat, &config)
+            .await
+            .unwrap();
+        worker
+            .record_transport_result(false, heartbeat, &config)
+            .await;
+        drop(initial);
+        tokio::time::advance(Duration::from_secs(899)).await;
+        assert!(
+            worker
+                .health_probe_permit(heartbeat, &config)
+                .await
+                .is_none()
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let recovery = worker
+            .health_probe_permit(heartbeat, &config)
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .record_transport_result(true, heartbeat, &config)
+                .await,
+            (true, false)
+        );
+        assert!(worker.background_network_allowed().await);
+        assert!(worker.reserve_slots(1).await);
+        worker.release_slots(1).await;
+        drop(recovery);
+        tokio::time::advance(heartbeat).await;
+        assert!(
+            worker
+                .health_probe_permit(heartbeat, &config)
+                .await
+                .is_some()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_probe_hint_preserves_endpoint_admin_and_health_authority() {
+        for case in [
+            "current", "restored", "retarget", "aba", "disabled", "draining", "removing",
+            "retired", "expired",
+        ] {
+            let config = recovered_worker_config("settled-worker", 4);
+            let worker = WorkerState::new(config.clone());
+            assert!(worker.reserve_slots(2).await);
+            let mut endpoint = worker.endpoint_snapshot().await;
+            worker
+                .enter_bypass(BypassFailureClass::ProcessObservation)
+                .await;
+            worker.open_circuit().await;
+            worker
+                .set_error("retained observation failure".into())
+                .await;
+            let circuit = CircuitBreakerConfig {
+                failure_threshold: 1,
+                open_cooldown_secs: 900,
+                ..Default::default()
+            };
+            worker
+                .record_transport_result(false, Duration::from_secs(30), &circuit)
+                .await;
+            match case {
+                "restored" => {
+                    endpoint =
+                        serde_json::from_slice(&serde_json::to_vec(&endpoint).unwrap()).unwrap();
+                    assert!(!endpoint.has_runtime_identity());
+                }
+                "retarget" | "aba" => {
+                    let mut replacement = config.clone();
+                    replacement.host = "replacement.invalid".into();
+                    worker.update_config(replacement).await;
+                    if case == "aba" {
+                        worker.update_config(config).await;
+                    }
+                }
+                "disabled" => worker.disable(Some("operator maintenance".into())).await,
+                "draining" => worker.drain().await,
+                "removing" => worker.drain_for_removal().await,
+                "retired" => worker.retire_endpoint().await,
+                _ => {}
+            }
+            let lifecycle = worker.lifecycle().await;
+            let old_circuit = worker.circuit_stats().await;
+            let old_error = worker.last_error().await;
+            let old_due = worker.next_health_probe_in().await;
+            let called = std::cell::Cell::new(false);
+            let deadline = tokio::time::Instant::now()
+                + if case == "expired" {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(1)
+                };
+            let requested = worker
+                .request_probe_after_settlement(&endpoint, deadline, || {
+                    called.set(true);
+                    false
+                })
+                .await;
+            let allowed = matches!(case, "current" | "restored");
+            assert_eq!(requested, allowed, "{case}");
+            assert_eq!(called.get(), allowed, "{case}");
+            assert_eq!(worker.lifecycle().await, lifecycle, "{case}");
+            let current_circuit = worker.circuit_stats().await;
+            assert_eq!(current_circuit.state(), old_circuit.state(), "{case}");
+            assert_eq!(
+                current_circuit.opened_at(),
+                old_circuit.opened_at(),
+                "{case}"
+            );
+            assert_eq!(
+                current_circuit.consecutive_failures(),
+                old_circuit.consecutive_failures(),
+                "{case}"
+            );
+            assert_eq!(
+                current_circuit.consecutive_command_failures(),
+                old_circuit.consecutive_command_failures(),
+                "{case}"
+            );
+            assert_eq!(worker.last_error().await, old_error, "{case}");
+            assert_eq!(worker.used_slots(), 2, "{case}");
+            assert_eq!(
+                worker.next_health_probe_in().await,
+                if allowed {
+                    Some(Duration::ZERO)
+                } else {
+                    old_due
+                },
+                "{case}",
+            );
+            assert!(
+                !worker.reserve_slots(1).await,
+                "a scheduling hint is not health: {case}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_probe_hint_preserves_health_singleflight_and_failure_backoff() {
+        let worker = WorkerState::new(recovered_worker_config("settlement-singleflight", 4));
+        let endpoint = worker.endpoint_snapshot().await;
+        let circuit = CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_cooldown_secs: 900,
+            ..Default::default()
+        };
+        let heartbeat = Duration::from_secs(30);
+        worker
+            .record_transport_result(false, heartbeat, &circuit)
+            .await;
+        assert!(
+            worker
+                .request_probe_after_settlement(
+                    &endpoint,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                    || false,
+                )
+                .await
+        );
+        let permit = worker
+            .health_probe_permit(heartbeat, &circuit)
+            .await
+            .unwrap();
+        assert!(permit.isolated);
+        for _ in 0..3 {
+            assert!(
+                !worker
+                    .request_probe_after_settlement(
+                        &endpoint,
+                        tokio::time::Instant::now() + Duration::from_secs(1),
+                        || false,
+                    )
+                    .await
+            );
+            assert!(
+                worker
+                    .health_probe_permit(heartbeat, &circuit)
+                    .await
+                    .is_none()
+            );
+        }
+        worker
+            .record_health_transport_result(&permit, false, heartbeat, &circuit)
+            .await
+            .unwrap();
+        drop(permit);
+        assert_eq!(
+            worker.next_health_probe_in().await,
+            Some(Duration::from_secs(900))
+        );
+        assert!(
+            worker
+                .health_probe_permit(heartbeat, &circuit)
+                .await
+                .is_none()
+        );
+        tokio::time::advance(Duration::from_secs(900)).await;
+        assert!(
+            worker
+                .health_probe_permit(heartbeat, &circuit)
+                .await
+                .is_some()
+        );
+        assert!(
+            worker.transport_is_down().await,
+            "retry admission supplies no positive evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_worker_disable_revokes_inflight_permission_across_immediate_enable() {
+        let worker = Arc::new(WorkerState::new(recovered_worker_config("disabled", 4)));
+        let mut old = worker.background_probe().await.unwrap();
+        worker.disable(Some("operator maintenance".into())).await;
+        worker.enable().await;
+        assert!(
+            old.run(async { panic!("stale probe reached SSH") })
+                .await
+                .is_none()
+        );
+        assert!(
+            old.run(async { 42 }).await.is_none(),
+            "revocation remains permanent after observing it"
+        );
+        assert!(
+            !worker.reserve_slots(1).await,
+            "enable requests a probe; it does not prove reachability"
+        );
+        assert!(
+            worker
+                .health_probe_permit(Duration::from_secs(30), &CircuitBreakerConfig::default())
+                .await
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_disable_expiry_preserves_faults_slots_and_requires_new_health() {
+        let (_directory, context, id) = timed_disable_fixture().await;
+        let worker = context.pool.get(&id).await.unwrap();
+        assert!(worker.reserve_slots(2).await);
+        worker
+            .record_failure(Some("retained disk failure".into()))
+            .await;
+        worker.open_circuit().await;
+        let mut fault = rch_common::bypass_record::BypassRecord::new(
+            id.to_string(),
+            "original-host",
+            "original-user",
+            BypassFailureClass::DiskInodePressure,
+            1,
+        );
+        fault.consecutive_failures = 7;
+        fault.consecutive_passes = 5;
+        fault.state = rch_common::bypass_record::BypassState::RecoveredPendingCanary;
+        fault.disk_roots = vec!["/owned/build-root".into()];
+        fault.details.insert("incident:test".into(), "keep".into());
+        fault.auto_rejoin.required_consecutive_passes = 1;
+        fault.auto_rejoin.canary_required = false;
+        let bypass = context.bypass_store.as_ref().unwrap();
+        bypass.lock().await.upsert(fault).unwrap();
+        let response =
+            handle_worker_disable(&context, &id, Some("maintenance".into()), true, Some(1)).await;
+        assert_eq!(response.status, "ok", "{response:?}");
+        assert_eq!(response.new_status.as_deref(), Some("draining"));
+        let deadline = response.expires_unix_ms.unwrap();
+        assert_eq!(
+            context
+                .pool
+                .expire_admin_disables(bypass, deadline - 1)
+                .await,
+            0
+        );
+        assert_eq!(
+            context.pool.expire_admin_disables(bypass, deadline).await,
+            1
+        );
+        let record = bypass.lock().await.get(id.as_str()).cloned().unwrap();
+        assert_eq!(record.failure_class, BypassFailureClass::DiskInodePressure);
+        assert_eq!(record.consecutive_failures, 7);
+        assert_eq!(record.consecutive_passes, 0);
+        assert_eq!(record.disk_roots, ["/owned/build-root"]);
+        assert_eq!(
+            record.details.get("incident:test").map(String::as_str),
+            Some("keep")
+        );
+        assert_eq!(record.auto_rejoin.required_consecutive_passes, 2);
+        assert!(record.auto_rejoin.canary_required);
+        assert_eq!(worker.lifecycle().await.admin, AdminIntent::Active);
+        assert_eq!(
+            worker.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+        assert_eq!(worker.circuit_state().await, Some(CircuitState::Open));
+        assert_eq!(
+            worker.last_error().await.as_deref(),
+            Some("retained disk failure")
+        );
+        assert_eq!(worker.used_slots(), 2);
+        assert!(!worker.reserve_slots(1).await);
+        assert!(worker.background_probe().await.is_none());
+        worker
+            .record_transport_result(
+                true,
+                Duration::from_secs(30),
+                &CircuitBreakerConfig::default(),
+            )
+            .await;
+        worker.apply_health_status(WorkerStatus::Healthy).await;
+        assert!(worker.background_probe().await.is_some());
+        assert_eq!(
+            worker.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+        assert!(
+            !worker.reserve_slots(1).await,
+            "connection success is not a canary"
+        );
+    }
+
+    async fn timed_disable_fixture() -> (tempfile::TempDir, DaemonContext, WorkerId) {
+        let directory = tempfile::tempdir().unwrap();
+        let administrative = Arc::new(Mutex::new(
+            AdminDisableStore::try_load(directory.path().join("admin.json")).unwrap(),
+        ));
+        let bypass = Arc::new(Mutex::new(
+            rch_common::bypass_record::BypassRecordStore::with_path(
+                directory.path().join("bypass.json"),
+            ),
+        ));
+        let pool = WorkerPool::new().with_admin_disable_store(administrative.clone());
+        pool.attach_bypass_store(bypass.clone());
+        let config = recovered_worker_config("timed-worker", 4);
+        let id = config.id.clone();
+        pool.add_worker(config).await;
+        let mut context = crate::test_daemon_context(pool);
+        context.admin_disable_store = Some(administrative);
+        context.bypass_store = Some(bypass);
+        (directory, context, id)
+    }
+
+    #[tokio::test]
+    async fn timed_disable_invalid_duration_and_missing_durability_do_not_change_worker() {
+        let (_directory, mut context, id) = timed_disable_fixture().await;
+        for duration in [0, u64::MAX, u64::MAX / 1000 + 1] {
+            let response = handle_worker_disable(&context, &id, None, false, Some(duration)).await;
+            assert_eq!(response.status, "error");
+            assert_eq!(response.expires_unix_ms, None);
+            assert!(
+                context
+                    .admin_disable_store
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .await
+                    .get(id.as_str())
+                    .is_none()
+            );
+            assert!(!context.pool.get(&id).await.unwrap().is_disabled().await);
+        }
+        context.bypass_store = None;
+        let response = handle_worker_disable(&context, &id, None, false, Some(1)).await;
+        assert_eq!(response.status, "error");
+        assert!(!context.pool.get(&id).await.unwrap().is_disabled().await);
+    }
+
+    #[tokio::test]
+    async fn timed_disable_restart_and_readdition_restore_quarantine_before_visibility() {
+        let (directory, context, id) = timed_disable_fixture().await;
+        let response = handle_worker_disable(&context, &id, None, false, Some(1)).await;
+        let deadline = response.expires_unix_ms.unwrap();
+        let administrative = Arc::new(Mutex::new(
+            AdminDisableStore::try_load(directory.path().join("admin.json")).unwrap(),
+        ));
+        let bypass = Arc::new(Mutex::new(
+            rch_common::bypass_record::BypassRecordStore::load(
+                directory.path().join("bypass.json"),
+            ),
+        ));
+        let restarted = WorkerPool::new().with_admin_disable_store(administrative.clone());
+        restarted.attach_bypass_store(bypass.clone());
+        restarted
+            .add_worker(recovered_worker_config(id.as_str(), 4))
+            .await;
+        assert!(restarted.get(&id).await.unwrap().is_disabled().await);
+        assert_eq!(restarted.expire_admin_disables(&bypass, deadline).await, 1);
+        assert!(administrative.lock().await.get(id.as_str()).is_none());
+        assert!(restarted.remove_worker(&id).await);
+        let mut replacement = recovered_worker_config(id.as_str(), 4);
+        replacement.host = "replacement-host".into();
+        restarted.add_worker(replacement.clone()).await;
+        let worker = restarted.get(&id).await.unwrap();
+        assert_eq!(
+            worker.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+        assert!(!worker.reserve_slots(1).await);
+        let restored = bypass.lock().await.get(id.as_str()).cloned().unwrap();
+        assert_eq!(restored.host, replacement.host);
+        assert_eq!(restored.consecutive_passes, 0);
+        assert!(restored.auto_rejoin.canary_required);
+        assert!(
+            rch_common::bypass_record::BypassRecordStore::load(
+                directory.path().join("bypass.json")
+            )
+            .contains(id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_disable_removal_before_deadline_allows_only_historical_recovery() {
+        let (_directory, context, id) = timed_disable_fixture().await;
+        let response = handle_worker_disable(&context, &id, None, false, Some(1)).await;
+        let deadline = response.expires_unix_ms.unwrap();
+        assert!(context.pool.remove_worker(&id).await);
+        let admin = context.admin_disable_store.as_ref().unwrap();
+        assert!(
+            admin
+                .lock()
+                .await
+                .automatic_network_permit(id.as_str())
+                .is_none()
+        );
+        let bypass = context.bypass_store.as_ref().unwrap();
+        assert_eq!(
+            context.pool.expire_admin_disables(bypass, deadline).await,
+            1
+        );
+        assert!(context.pool.get(&id).await.is_none());
+        assert!(
+            admin
+                .lock()
+                .await
+                .automatic_network_permit(id.as_str())
+                .is_some()
+        );
+        assert!(bypass.lock().await.contains(id.as_str()));
+        context
+            .pool
+            .add_worker(recovered_worker_config(id.as_str(), 4))
+            .await;
+        let worker = context.pool.get(&id).await.unwrap();
+        assert_eq!(
+            worker.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+        assert!(!worker.reserve_slots(1).await);
+    }
+
+    #[tokio::test]
+    async fn timed_disable_expiry_does_not_restore_inventory_removed_during_drain() {
+        let (_directory, context, id) = timed_disable_fixture().await;
+        let worker = context.pool.get(&id).await.unwrap();
+        assert!(worker.reserve_slots(2).await);
+        let response = handle_worker_disable(&context, &id, None, true, Some(1)).await;
+        worker.drain_for_removal().await;
+        let bypass = context.bypass_store.as_ref().unwrap();
+        assert_eq!(
+            context
+                .pool
+                .expire_admin_disables(bypass, response.expires_unix_ms.unwrap())
+                .await,
+            1
+        );
+        assert_eq!(worker.lifecycle().await.admin, AdminIntent::Draining);
+        assert!(worker.remove_after_drain_pending().await);
+        assert_eq!(worker.used_slots(), 2);
+        assert!(!worker.reserve_slots(1).await);
+    }
+
+    #[tokio::test]
+    async fn timed_disable_admission_failure_keeps_permanent_intent_without_a_timer() {
+        let (directory, context, id) = timed_disable_fixture().await;
+        std::fs::create_dir(directory.path().join("bypass.json")).unwrap();
+        let response =
+            handle_worker_disable(&context, &id, Some("maintenance".into()), false, Some(1)).await;
+        assert_eq!(response.status, "error");
+        assert_eq!(response.expires_unix_ms, None);
+        assert!(context.pool.get(&id).await.unwrap().is_disabled().await);
+        let administrative = context.admin_disable_store.as_ref().unwrap();
+        let record = administrative
+            .lock()
+            .await
+            .effective_disable(id.as_str())
+            .unwrap();
+        assert_eq!(record.expires_unix_ms, None);
+        assert_eq!(
+            AdminDisableStore::try_load(directory.path().join("admin.json"))
+                .unwrap()
+                .get(id.as_str()),
+            Some(&record)
+        );
+        assert_eq!(
+            context
+                .pool
+                .expire_admin_disables(context.bypass_store.as_ref().unwrap(), u64::MAX)
+                .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_disable_expiry_retains_admin_refusal_when_either_durable_write_fails() {
+        for blocked in ["admin.json", "bypass.json"] {
+            let (directory, context, id) = timed_disable_fixture().await;
+            let worker = context.pool.get(&id).await.unwrap();
+            assert!(worker.reserve_slots(2).await);
+            let response = handle_worker_disable(&context, &id, None, false, Some(1)).await;
+            let deadline = response.expires_unix_ms.unwrap();
+            let path = directory.path().join(blocked);
+            let saved = directory.path().join("saved-document");
+            std::fs::rename(&path, &saved).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let bypass = context.bypass_store.as_ref().unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    context.pool.expire_admin_disables(bypass, deadline).await,
+                    0,
+                    "{blocked}"
+                );
+                assert!(worker.is_disabled().await, "{blocked}");
+                assert_eq!(worker.used_slots(), 2);
+                let mut admin = context.admin_disable_store.as_ref().unwrap().lock().await;
+                assert!(admin.get(id.as_str()).is_some());
+                assert!(admin.automatic_network_permit(id.as_str()).is_none());
+            }
+            std::fs::rename(&path, directory.path().join("retained-obstruction")).unwrap();
+            std::fs::rename(&saved, &path).unwrap();
+            assert_eq!(
+                context.pool.expire_admin_disables(bypass, deadline).await,
+                1
+            );
+            assert_eq!(
+                worker.eligibility().await,
+                EligibilityState::TemporaryBypass
+            );
+            assert_eq!(worker.used_slots(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_disable_failed_newer_intent_and_manual_overrides_cannot_expire_old_timer() {
+        for replacement in ["permanent", "later", "enable", "failed-permanent"] {
+            let (directory, context, id) = timed_disable_fixture().await;
+            let old = handle_worker_disable(&context, &id, None, false, Some(1)).await;
+            let deadline = old.expires_unix_ms.unwrap();
+            if replacement == "enable" {
+                assert_eq!(handle_worker_enable(&context, &id).await.status, "ok");
+            } else {
+                if replacement == "failed-permanent" {
+                    let path = directory.path().join("admin.json");
+                    std::fs::rename(&path, directory.path().join("saved-admin")).unwrap();
+                    std::fs::create_dir(path).unwrap();
+                }
+                let updated = handle_worker_disable(
+                    &context,
+                    &id,
+                    Some(replacement.into()),
+                    false,
+                    (replacement == "later").then_some(60),
+                )
+                .await;
+                assert_eq!(
+                    updated.status,
+                    if replacement == "failed-permanent" {
+                        "error"
+                    } else {
+                        "ok"
+                    }
+                );
+            }
+            let bypass = context.bypass_store.as_ref().unwrap();
+            assert_eq!(
+                context.pool.expire_admin_disables(bypass, deadline).await,
+                0,
+                "{replacement}"
+            );
+            let mut admin = context.admin_disable_store.as_ref().unwrap().lock().await;
+            if replacement == "enable" {
+                assert!(admin.effective_disable(id.as_str()).is_none());
+                assert!(bypass.lock().await.get(id.as_str()).is_none());
+            } else {
+                let effective = admin.effective_disable(id.as_str()).unwrap();
+                assert_eq!(effective.reason.as_deref(), Some(replacement));
+                assert!(admin.automatic_network_permit(id.as_str()).is_none());
+                assert!(context.pool.get(&id).await.unwrap().is_disabled().await);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_disable_expiry_skips_busy_publication_without_retiring_intent() {
+        async fn expire_while_held<T>(
+            held: T,
+            pool: &WorkerPool,
+            bypass: &Mutex<rch_common::bypass_record::BypassRecordStore>,
+            deadline: u64,
+        ) -> usize {
+            let expiry = pool.expire_admin_disables(bypass, deadline);
+            tokio::pin!(expiry);
+            let expired =
+                std::future::poll_fn(|cx| match std::future::Future::poll(expiry.as_mut(), cx) {
+                    std::task::Poll::Ready(expired) => std::task::Poll::Ready(expired),
+                    std::task::Poll::Pending => {
+                        panic!("a busy expiry must not queue the recovery scan")
+                    }
+                })
+                .await;
+            drop(held);
+            expired
+        }
+
+        for busy in ["administrative", "config", "network", "reason"] {
+            let (directory, context, id) = timed_disable_fixture().await;
+            let worker = context.pool.get(&id).await.unwrap();
+            assert!(worker.reserve_slots(2).await);
+            let response =
+                handle_worker_disable(&context, &id, Some("maintenance".into()), false, Some(1))
+                    .await;
+            assert_eq!(response.status, "ok", "{response:?}");
+            let deadline = response.expires_unix_ms.unwrap();
+            let administrative = context.admin_disable_store.as_ref().unwrap();
+            let bypass = context.bypass_store.as_ref().unwrap();
+            let old_admin = administrative.lock().await.get(id.as_str()).cloned();
+            let old_bypass = bypass.lock().await.get(id.as_str()).cloned();
+            let old_lifecycle = worker.lifecycle().await;
+            let old_reason = worker.disabled_reason.read().await.clone();
+            let old_admin_bytes = std::fs::read(directory.path().join("admin.json")).unwrap();
+            let old_bypass_bytes = std::fs::read(directory.path().join("bypass.json")).unwrap();
+            let network = worker.network_revision_guard();
+
+            let expired = match busy {
+                "administrative" => {
+                    expire_while_held(administrative.lock().await, &context.pool, bypass, deadline)
+                        .await
+                }
+                "config" => {
+                    expire_while_held(worker.config.write().await, &context.pool, bypass, deadline)
+                        .await
+                }
+                "network" => {
+                    expire_while_held(
+                        worker.network_transition.lock().await,
+                        &context.pool,
+                        bypass,
+                        deadline,
+                    )
+                    .await
+                }
+                "reason" => {
+                    expire_while_held(
+                        worker.disabled_reason.write().await,
+                        &context.pool,
+                        bypass,
+                        deadline,
+                    )
+                    .await
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(expired, 0, "{busy}");
+            assert_eq!(
+                administrative.lock().await.get(id.as_str()),
+                old_admin.as_ref(),
+                "{busy}"
+            );
+            assert_eq!(
+                bypass.lock().await.get(id.as_str()),
+                old_bypass.as_ref(),
+                "{busy}"
+            );
+            assert_eq!(worker.lifecycle().await, old_lifecycle, "{busy}");
+            assert_eq!(*worker.disabled_reason.read().await, old_reason, "{busy}");
+            assert_eq!(
+                std::fs::read(directory.path().join("admin.json")).unwrap(),
+                old_admin_bytes,
+                "{busy}"
+            );
+            assert_eq!(
+                std::fs::read(directory.path().join("bypass.json")).unwrap(),
+                old_bypass_bytes,
+                "{busy}"
+            );
+            assert!(
+                network.is_current(),
+                "a skipped expiry must not revoke admission: {busy}"
+            );
+            assert_eq!(worker.used_slots(), 2, "{busy}");
+
+            assert_eq!(
+                context.pool.expire_admin_disables(bypass, deadline).await,
+                1,
+                "{busy}"
+            );
+            assert!(
+                administrative.lock().await.get(id.as_str()).is_none(),
+                "{busy}"
+            );
+            assert!(bypass.lock().await.get(id.as_str()).is_some(), "{busy}");
+            assert_eq!(
+                worker.lifecycle().await.admin,
+                AdminIntent::Active,
+                "{busy}"
+            );
+            assert_eq!(
+                worker.eligibility().await,
+                EligibilityState::TemporaryBypass,
+                "{busy}"
+            );
+            assert_eq!(worker.used_slots(), 2, "{busy}");
+            assert!(
+                !worker.reserve_slots(1).await,
+                "expiry requires fresh recovery: {busy}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_disable_expiry_racing_redisable_keeps_the_newest_permanent_intent() {
+        let (_directory, context, id) = timed_disable_fixture().await;
+        let response = handle_worker_disable(&context, &id, None, false, Some(1)).await;
+        let deadline = response.expires_unix_ms.unwrap();
+        let worker = context.pool.get(&id).await.unwrap();
+        let publication = worker.network_transition.lock().await;
+        let bypass = context.bypass_store.as_ref().unwrap();
+        assert_eq!(
+            context.pool.expire_admin_disables(bypass, deadline).await,
+            0
+        );
+        let newer =
+            handle_worker_disable(&context, &id, Some("remain offline".into()), false, None);
+        tokio::pin!(newer);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(newer.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(publication);
+        assert_eq!(newer.await.status, "ok");
+        assert_eq!(
+            context.pool.expire_admin_disables(bypass, deadline).await,
+            0
+        );
+        assert!(worker.is_disabled().await);
+        let mut administrative = context.admin_disable_store.as_ref().unwrap().lock().await;
+        let record = administrative.effective_disable(id.as_str()).unwrap();
+        assert_eq!(record.reason.as_deref(), Some("remain offline"));
+        assert_eq!(record.expires_unix_ms, None);
+        assert!(
+            administrative
+                .automatic_network_permit(id.as_str())
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_worker_disable_persists_through_inventory_removal_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let mut store = AdminDisableStore::try_load(&path).unwrap();
+        store
+            .upsert(rch_common::bypass_record::AdminDisableRecord {
+                worker_id: "sleeping".into(),
+                reason: Some("operator".into()),
+                disabled_unix_ms: 123,
+                expires_unix_ms: None,
+            })
+            .unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let pool = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_admin_disable_store(store);
+        pool.add_worker(recovered_worker_config("sleeping", 4))
+            .await;
+        let worker = pool.get(&WorkerId::new("sleeping")).await.unwrap();
+        assert!(worker.is_disabled().await);
+        pool.remove_worker(&WorkerId::new("sleeping")).await;
+        pool.add_worker(recovered_worker_config("sleeping", 4))
+            .await;
+        let worker = pool.get(&WorkerId::new("sleeping")).await.unwrap();
+        assert!(worker.is_disabled().await);
+        assert!(worker.background_probe().await.is_none());
+        assert!(
+            worker
+                .health_probe_permit(Duration::from_secs(30), &CircuitBreakerConfig::default())
+                .await
+                .is_none()
+        );
+        let restarted = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_admin_disable_store(Arc::new(Mutex::new(
+                AdminDisableStore::try_load(path).unwrap(),
+            )));
+        restarted
+            .add_worker(recovered_worker_config("sleeping", 4))
+            .await;
+        assert!(
+            restarted
+                .get(&WorkerId::new("sleeping"))
+                .await
+                .unwrap()
+                .is_disabled()
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_worker_enable_racing_replacement_changes_current_incarnation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let store = Arc::new(Mutex::new(AdminDisableStore::try_load(&path).unwrap()));
+        let pool = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_admin_disable_store(store.clone());
+        let config = recovered_worker_config("replaced", 4);
+        let id = config.id.clone();
+        pool.add_worker(config.clone()).await;
+        let original = pool.get(&id).await.unwrap();
+        let mut context = crate::test_daemon_context(pool.clone());
+        context.admin_disable_store = Some(store);
+        assert_eq!(
+            handle_worker_disable(&context, &id, Some("operator".into()), false, None)
+                .await
+                .status,
+            "ok"
+        );
+
+        // Suspend the real API handler while reading the old incarnation's
+        // status. Previously it had already resolved an Arc, but had not yet
+        // acquired the durable intent lock, so reload could replace that Arc.
+        let lifecycle = original.lifecycle.write().await;
+        let enable = handle_worker_enable(&context, &id);
+        tokio::pin!(enable);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(enable.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        let replacement = async {
+            assert!(pool.remove_worker(&id).await);
+            pool.add_worker(config.clone()).await;
+        };
+        tokio::pin!(replacement);
+        let replaced_early = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(replacement.as_mut(), cx).is_ready())
+        })
+        .await;
+
+        drop(lifecycle);
+        let response = tokio::time::timeout(Duration::from_secs(1), enable)
+            .await
+            .expect("enable must complete after its status read is released");
+        assert_eq!(response.status, "ok");
+        if !replaced_early {
+            tokio::time::timeout(Duration::from_secs(1), replacement)
+                .await
+                .expect("replacement must complete after administrative publication");
+        }
+
+        let current = pool.get(&id).await.unwrap();
+        assert!(!Arc::ptr_eq(&original, &current));
+        assert!(original.is_endpoint_retired());
+        assert!(
+            !current.is_disabled().await,
+            "successful enable must affect the current worker, not only a retired Arc"
+        );
+        assert!(!current.background_network_allowed().await);
+        assert!(
+            current
+                .health_probe_permit(Duration::from_secs(30), &CircuitBreakerConfig::default())
+                .await
+                .is_some(),
+            "the replacement may now prove connectivity and automatically resume"
+        );
+        assert!(
+            AdminDisableStore::try_load(&path)
+                .unwrap()
+                .get(id.as_str())
+                .is_none()
+        );
+
+        let restarted = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_admin_disable_store(Arc::new(Mutex::new(
+                AdminDisableStore::try_load(path).unwrap(),
+            )));
+        restarted.add_worker(config.clone()).await;
+        assert!(!restarted.get(&id).await.unwrap().is_disabled().await);
+    }
+
+    #[tokio::test]
+    async fn offline_worker_disable_racing_replacement_remains_durable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let store = Arc::new(Mutex::new(AdminDisableStore::try_load(&path).unwrap()));
+        let pool = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_admin_disable_store(store.clone());
+        let config = recovered_worker_config("replaced", 4);
+        let id = config.id.clone();
+        pool.add_worker(config.clone()).await;
+        let original = pool.get(&id).await.unwrap();
+        original
+            .record_transport_result(
+                true,
+                Duration::from_secs(30),
+                &CircuitBreakerConfig::default(),
+            )
+            .await;
+        let mut old_probe = original.background_probe().await.unwrap();
+        let mut context = crate::test_daemon_context(pool.clone());
+        context.admin_disable_store = Some(store);
+
+        // Keep disable pending at the real transport publication boundary while
+        // a remove/re-add tries to publish a replacement for the same worker ID.
+        let transition = original.network_transition.lock().await;
+        let disable = handle_worker_disable(&context, &id, Some("operator".into()), false, None);
+        tokio::pin!(disable);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(disable.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let replacement = async {
+            assert!(pool.remove_worker(&id).await);
+            pool.add_worker(config.clone()).await;
+        };
+        tokio::pin!(replacement);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(replacement.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(transition);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), disable)
+                .await
+                .expect("disable must complete after transport publication is released")
+                .status,
+            "ok"
+        );
+        tokio::time::timeout(Duration::from_secs(1), replacement)
+            .await
+            .expect("replacement must complete after disable publishes its intent");
+
+        let current = pool.get(&id).await.unwrap();
+        assert!(!Arc::ptr_eq(&original, &current));
+        assert!(current.is_disabled().await);
+        assert!(!current.background_network_allowed().await);
+        assert!(
+            current
+                .health_probe_permit(Duration::from_secs(30), &CircuitBreakerConfig::default())
+                .await
+                .is_none()
+        );
+        assert!(
+            old_probe
+                .run(async { panic!("a replaced and disabled probe must never dial") })
+                .await
+                .is_none()
+        );
+        let restarted = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_admin_disable_store(Arc::new(Mutex::new(
+                AdminDisableStore::try_load(path).unwrap(),
+            )));
+        restarted.add_worker(config.clone()).await;
+        assert!(restarted.get(&id).await.unwrap().is_disabled().await);
+    }
+
+    #[tokio::test]
+    async fn offline_worker_failed_durable_enable_never_changes_live_intent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let mut store = AdminDisableStore::try_load(&path).unwrap();
+        store
+            .upsert(rch_common::bypass_record::AdminDisableRecord {
+                worker_id: "disabled".into(),
+                reason: Some("operator".into()),
+                disabled_unix_ms: 123,
+                expires_unix_ms: None,
+            })
+            .unwrap();
+        let pool = WorkerPool::new();
+        pool.add_worker(recovered_worker_config("disabled", 4))
+            .await;
+        let worker = pool.get(&WorkerId::new("disabled")).await.unwrap();
+        worker.disable(Some("operator".into())).await;
+        let store = Arc::new(Mutex::new(store));
+        let mut context = crate::test_daemon_context(pool);
+        context.admin_disable_store = Some(store.clone());
+        std::fs::rename(&path, directory.path().join("saved-admin.json")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for _ in 0..2 {
+            let response = handle_worker_enable(&context, &WorkerId::new("disabled")).await;
+            assert_eq!(response.status, "error");
+            assert!(worker.is_disabled().await);
+            assert!(worker.background_probe().await.is_none());
+            assert!(store.lock().await.get("disabled").is_some());
+        }
+        assert!(
+            AdminDisableStore::try_load(path).is_err(),
+            "restart must refuse unreadable intent"
+        );
+    }
+
+    async fn removed_worker_administration_fixture(
+        disabled: bool,
+    ) -> (tempfile::TempDir, DaemonContext, WorkerConfig, u64, u64) {
+        use crate::history::BuildHistory;
+
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.jsonl");
+        let admin_path = directory.path().join("admin.json");
+        let config = recovered_worker_config("historical-worker", 8);
+        let original = WorkerState::new(config.clone());
+        let history = BuildHistory::new(10).with_persistence(history_path.clone());
+        let wrapper = rch_common::job_identity::JobIdentity::new_local().local_wrapper_id;
+        let build = history
+            .try_start_active_build_with_waiter(
+                "historical-project".into(),
+                config.id.to_string(),
+                "cargo check".into(),
+                0,
+                Some(wrapper.clone()),
+                3,
+                rch_common::BuildLocation::Remote,
+                None,
+                crate::disk_pressure::DiskHeadroomAdmission::default(),
+                Some(original.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        history
+            .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                build_id: build.id,
+                worker_id: config.id.clone(),
+                hook_pid: None,
+                local_wrapper_id: Some(wrapper),
+                remote_pgid_file: Some("/owned/historical-build.pgid".into()),
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .unwrap();
+        let peer = history.start_active_build(
+            "unrelated-project".into(),
+            "peer".into(),
+            "cargo test".into(),
+            0,
+            2,
+            rch_common::BuildLocation::Remote,
+        );
+        if disabled {
+            AdminDisableStore::with_path(&admin_path)
+                .upsert(rch_common::bypass_record::AdminDisableRecord {
+                    worker_id: config.id.to_string(),
+                    reason: Some("intentional maintenance".into()),
+                    disabled_unix_ms: 1,
+                    expires_unix_ms: None,
+                })
+                .unwrap();
+        }
+        drop(history);
+        let store = Arc::new(Mutex::new(AdminDisableStore::try_load(admin_path).unwrap()));
+        let pool = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_admin_disable_store(store.clone());
+        pool.add_worker(recovered_worker_config("peer", 8)).await;
+        let mut context = crate::test_daemon_context(pool.clone());
+        context.admin_disable_store = Some(store);
+        context.history = Arc::new(BuildHistory::load_from_file(&history_path, 10).unwrap());
+        for active in context.history.active_builds() {
+            pool.restore_recovered_slots(&WorkerId::new(&active.worker_id), active.slots)
+                .await
+                .unwrap();
+        }
+        assert!(pool.get(&config.id).await.is_none());
+        assert_eq!(pool.recovered_absent_slots.read().await[&config.id], 3);
+        (directory, context, config, build.id, peer.id)
+    }
+
+    #[tokio::test]
+    async fn timed_disable_can_expire_an_absent_historical_worker_without_releasing_ownership() {
+        let (directory, mut context, config, build, peer) =
+            removed_worker_administration_fixture(false).await;
+        let bypass = Arc::new(Mutex::new(
+            rch_common::bypass_record::BypassRecordStore::with_path(
+                directory.path().join("timed-bypass.json"),
+            ),
+        ));
+        context.bypass_store = Some(bypass.clone());
+        let response = handle_worker_disable(
+            &context,
+            &config.id,
+            Some("historical maintenance".into()),
+            false,
+            Some(1),
+        )
+        .await;
+        assert_eq!(response.status, "ok", "{response:?}");
+        let deadline = response.expires_unix_ms.unwrap();
+        assert_eq!(response.active_slots, Some(3));
+        assert_eq!(
+            context.pool.expire_admin_disables(&bypass, deadline).await,
+            1
+        );
+        assert!(context.pool.get(&config.id).await.is_none());
+        assert_eq!(
+            context.pool.recovered_absent_slots.read().await[&config.id],
+            3
+        );
+        assert!(context.history.active_build(build).is_some());
+        assert!(context.history.active_build(peer).is_some());
+        assert!(
+            context
+                .admin_disable_store
+                .as_ref()
+                .unwrap()
+                .lock()
+                .await
+                .automatic_network_permit(config.id.as_str())
+                .is_some()
+        );
+        context.pool.add_worker(config.clone()).await;
+        let worker = context.pool.get(&config.id).await.unwrap();
+        assert_eq!(worker.used_slots(), 3);
+        assert_eq!(
+            worker.eligibility().await,
+            EligibilityState::TemporaryBypass
+        );
+        assert!(!worker.reserve_slots(1).await);
+    }
+
+    #[tokio::test]
+    async fn offline_worker_removed_restart_can_disable_historical_recovery() {
+        for drain in [false, true] {
+            let (directory, context, config, build, peer) =
+                removed_worker_administration_fixture(false).await;
+            let store = context.admin_disable_store.as_ref().unwrap();
+            let mut admitted = store
+                .lock()
+                .await
+                .automatic_network_permit(config.id.as_str())
+                .unwrap();
+            let response = handle_worker_disable(
+                &context,
+                &config.id,
+                Some("stop historical recovery".into()),
+                drain,
+                None,
+            )
+            .await;
+            assert_eq!(response.status, "ok", "{response:?}");
+            assert_eq!(response.new_status.as_deref(), Some("disabled"));
+            assert_eq!(response.active_slots, Some(3));
+            assert!(
+                admitted
+                    .run(async { panic!("disabled historical recovery was polled") })
+                    .await
+                    .is_none()
+            );
+            assert!(context.pool.get(&config.id).await.is_none());
+            assert_eq!(
+                context.pool.recovered_absent_slots.read().await[&config.id],
+                3
+            );
+            let cancelled = context
+                .cancellation
+                .cancel_build(
+                    &context,
+                    build,
+                    crate::cancellation::CancelReason::StuckDetector,
+                    true,
+                )
+                .await;
+            assert_eq!(cancelled.status, "deferred");
+            assert_eq!(cancelled.slots_released, 0);
+            assert!(context.history.active_build(build).is_some());
+            assert!(context.history.active_build(peer).is_some());
+            assert_eq!(
+                context
+                    .pool
+                    .get(&WorkerId::new("peer"))
+                    .await
+                    .unwrap()
+                    .used_slots(),
+                2
+            );
+
+            let restarted = Arc::new(Mutex::new(
+                AdminDisableStore::try_load(directory.path().join("admin.json")).unwrap(),
+            ));
+            assert!(
+                restarted
+                    .lock()
+                    .await
+                    .automatic_network_permit(config.id.as_str())
+                    .is_none()
+            );
+            let pool = WorkerPool::new().with_admin_disable_store(restarted);
+            pool.restore_recovered_slots(&config.id, 3).await.unwrap();
+            pool.add_worker(config.clone()).await;
+            let returned = pool.get(&config.id).await.unwrap();
+            assert!(returned.is_disabled().await);
+            assert_eq!(returned.used_slots(), 3);
+            assert!(
+                returned
+                    .health_probe_permit(Duration::from_secs(30), &CircuitBreakerConfig::default())
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_worker_removed_restart_can_enable_historical_recovery() {
+        let (directory, context, config, build, peer) =
+            removed_worker_administration_fixture(true).await;
+        let store = context.admin_disable_store.as_ref().unwrap();
+        assert!(
+            store
+                .lock()
+                .await
+                .automatic_network_permit(config.id.as_str())
+                .is_none()
+        );
+        let response = handle_worker_enable(&context, &config.id).await;
+        assert_eq!(response.status, "ok", "{response:?}");
+        assert_eq!(response.active_slots, Some(3));
+        assert!(context.pool.get(&config.id).await.is_none());
+        assert_eq!(
+            context.pool.recovered_absent_slots.read().await[&config.id],
+            3
+        );
+        let mut admitted = store
+            .lock()
+            .await
+            .automatic_network_permit(config.id.as_str())
+            .unwrap();
+        assert_eq!(admitted.run(async { 7 }).await, Some(7));
+        assert!(
+            AdminDisableStore::try_load(directory.path().join("admin.json"))
+                .unwrap()
+                .get(config.id.as_str())
+                .is_none()
+        );
+        let original = context.history.active_build(build).unwrap();
+        assert_eq!(original.worker_endpoint.unwrap().config.host, config.host);
+        assert!(context.history.active_build(peer).is_some());
+        assert_eq!(
+            context
+                .pool
+                .get(&WorkerId::new("peer"))
+                .await
+                .unwrap()
+                .used_slots(),
+            2
+        );
+        context.pool.add_worker(config.clone()).await;
+        let returned = context.pool.get(&config.id).await.unwrap();
+        assert!(!returned.is_disabled().await);
+        assert_eq!(returned.used_slots(), 3);
+        assert!(!returned.background_network_allowed().await);
+        assert!(
+            returned
+                .health_probe_permit(Duration::from_secs(30), &CircuitBreakerConfig::default())
+                .await
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_worker_absent_admin_failure_retains_suspension_until_durable_enable() {
+        let (directory, context, config, build, peer) =
+            removed_worker_administration_fixture(false).await;
+        let path = directory.path().join("admin.json");
+        let store = context.admin_disable_store.as_ref().unwrap();
+        let mut old_permit = store
+            .lock()
+            .await
+            .automatic_network_permit(config.id.as_str())
+            .unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let disabled = handle_worker_disable(
+            &context,
+            &config.id,
+            Some("maintenance".into()),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(disabled.status, "error");
+        assert_eq!(disabled.new_status.as_deref(), Some("disabled"));
+        assert!(
+            disabled
+                .message
+                .unwrap()
+                .contains("durable state could not be saved")
+        );
+        assert!(store.lock().await.get(config.id.as_str()).is_none());
+        assert!(
+            store
+                .lock()
+                .await
+                .automatic_network_permit(config.id.as_str())
+                .is_none()
+        );
+        for _ in 0..2 {
+            let enabled = handle_worker_enable(&context, &config.id).await;
+            assert_eq!(enabled.status, "error");
+            assert!(
+                enabled
+                    .message
+                    .unwrap()
+                    .contains("Could not clear durable disable")
+            );
+            assert!(
+                store
+                    .lock()
+                    .await
+                    .automatic_network_permit(config.id.as_str())
+                    .is_none()
+            );
+        }
+        std::fs::rename(&path, directory.path().join("blocked-admin-path")).unwrap();
+        assert_eq!(
+            handle_worker_enable(&context, &config.id).await.status,
+            "ok"
+        );
+        assert!(
+            store
+                .lock()
+                .await
+                .automatic_network_permit(config.id.as_str())
+                .is_some()
+        );
+        assert!(
+            old_permit
+                .run(async { panic!("an old permission survived disable/enable") })
+                .await
+                .is_none()
+        );
+        assert!(
+            AdminDisableStore::try_load(&path)
+                .unwrap()
+                .get(config.id.as_str())
+                .is_none()
+        );
+        assert!(context.pool.get(&config.id).await.is_none());
+        assert_eq!(
+            context.pool.recovered_absent_slots.read().await[&config.id],
+            3
+        );
+        assert!(context.history.active_build(build).is_some());
+        assert!(context.history.active_build(peer).is_some());
+    }
+
+    #[tokio::test]
+    async fn offline_worker_absent_administration_rejects_unknown_but_accepts_retained_intent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let mut persisted = AdminDisableStore::with_path(&path);
+        persisted
+            .upsert(rch_common::bypass_record::AdminDisableRecord {
+                worker_id: "remembered".into(),
+                reason: Some("hardware maintenance".into()),
+                disabled_unix_ms: 1,
+                expires_unix_ms: None,
+            })
+            .unwrap();
+        drop(persisted);
+        let store = Arc::new(Mutex::new(AdminDisableStore::try_load(&path).unwrap()));
+        let pool = WorkerPool::new().with_admin_disable_store(store.clone());
+        let mut context = crate::test_daemon_context(pool.clone());
+        context.admin_disable_store = Some(store.clone());
+        let before = std::fs::read(&path).unwrap();
+        let unknown = WorkerId::new("never-configured-or-owned");
+        assert_eq!(
+            handle_worker_disable(&context, &unknown, None, false, None)
+                .await
+                .status,
+            "error"
+        );
+        assert_eq!(
+            handle_worker_enable(&context, &unknown).await.status,
+            "error"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            store
+                .lock()
+                .await
+                .effective_disable(unknown.as_str())
+                .is_none()
+        );
+        let known = WorkerId::new("remembered");
+        let refreshed =
+            handle_worker_disable(&context, &known, Some("still offline".into()), true, None).await;
+        assert_eq!(refreshed.status, "ok");
+        assert_eq!(refreshed.active_slots, Some(0));
+        assert_eq!(
+            store
+                .lock()
+                .await
+                .get(known.as_str())
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("still offline")
+        );
+        let enabled = handle_worker_enable(&context, &known).await;
+        assert_eq!(enabled.status, "ok");
+        assert_eq!(enabled.active_slots, Some(0));
+        assert!(pool.is_empty());
+        assert!(AdminDisableStore::try_load(&path).unwrap().all().is_empty());
+    }
+
+    #[tokio::test]
+    async fn offline_worker_historical_administration_serializes_reintroduction() {
+        for enabling in [false, true] {
+            let (_directory, context, config, build, peer) =
+                removed_worker_administration_fixture(enabling).await;
+            let store = context.admin_disable_store.as_ref().unwrap();
+            let durable = store.lock().await;
+            let transition = async {
+                if enabling {
+                    handle_worker_enable(&context, &config.id).await
+                } else {
+                    handle_worker_disable(
+                        &context,
+                        &config.id,
+                        Some("operator".into()),
+                        false,
+                        None,
+                    )
+                    .await
+                }
+            };
+            tokio::pin!(transition);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(transition.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let replacement = WorkerConfig {
+                host: "replacement.example.invalid".into(),
+                ..config.clone()
+            };
+            let addition = context.pool.add_worker(replacement.clone());
+            tokio::pin!(addition);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(addition.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(durable);
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(transition, addition)
+            })
+            .await
+            .expect("historical administration and registration must complete");
+            assert_eq!(response.status, "ok");
+            let current = context.pool.get(&config.id).await.unwrap();
+            assert_eq!(current.is_disabled().await, !enabling);
+            assert_eq!(current.config.read().await.host, replacement.host);
+            assert_eq!(current.used_slots(), 3);
+            assert!(context.pool.recovered_absent_slots.read().await.is_empty());
+            assert_eq!(
+                context
+                    .history
+                    .active_build(build)
+                    .unwrap()
+                    .worker_endpoint
+                    .unwrap()
+                    .config
+                    .host,
+                config.host
+            );
+            assert!(context.history.active_build(peer).is_some());
+            assert_eq!(
+                context
+                    .pool
+                    .get(&WorkerId::new("peer"))
+                    .await
+                    .unwrap()
+                    .used_slots(),
+                2
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_worker_failed_durable_disable_stops_live_network_but_reports_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = WorkerPool::new();
+        pool.add_worker(recovered_worker_config("disabled", 4))
+            .await;
+        let worker = pool.get(&WorkerId::new("disabled")).await.unwrap();
+        let mut old_probe = worker.background_probe().await.unwrap();
+        let mut context = crate::test_daemon_context(pool);
+        // A directory cannot be atomically replaced with the state document.
+        context.admin_disable_store = Some(Arc::new(Mutex::new(AdminDisableStore::with_path(
+            directory.path(),
+        ))));
+        let response = handle_worker_disable(
+            &context,
+            &WorkerId::new("disabled"),
+            Some("operator".into()),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(response.status, "error");
+        assert_eq!(response.new_status.as_deref(), Some("disabled"));
+        assert!(worker.is_disabled().await);
+        assert!(
+            old_probe
+                .run(async { panic!("disabled operation dialed") })
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_worker_failed_disable_survives_inventory_replacement_in_this_daemon() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let store = Arc::new(Mutex::new(AdminDisableStore::with_path(&path)));
+        let pool = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_admin_disable_store(store.clone());
+        let config = recovered_worker_config("failed-save", 4);
+        let id = config.id.clone();
+        pool.add_worker(config.clone()).await;
+        let original = pool.get(&id).await.unwrap();
+        let mut context = crate::test_daemon_context(pool.clone());
+        context.admin_disable_store = Some(store.clone());
+        std::fs::create_dir(&path).unwrap();
+        let response = handle_worker_disable(
+            &context,
+            &id,
+            Some("operator: powered off".into()),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(
+            response.status, "error",
+            "failed save must remain visible to the operator"
+        );
+        assert!(store.lock().await.get(id.as_str()).is_none());
+        assert!(original.is_disabled().await);
+        assert!(pool.remove_worker(&id).await);
+        pool.add_worker(config.clone()).await;
+        let replacement = pool.get(&id).await.unwrap();
+        assert!(!Arc::ptr_eq(&original, &replacement));
+        assert!(replacement.is_disabled().await);
+        assert_eq!(
+            replacement.disabled_reason().await.as_deref(),
+            Some("operator: powered off")
+        );
+        assert!(replacement.background_probe().await.is_none());
+        assert!(
+            replacement
+                .health_probe_permit(Duration::from_secs(30), &CircuitBreakerConfig::default())
+                .await
+                .is_none()
+        );
+        assert!(
+            store
+                .lock()
+                .await
+                .automatic_network_permit(id.as_str())
+                .is_none()
+        );
+
+        // This was deliberately not a successful durable disable. After the
+        // obstruction is moved away, restart sees the unchanged empty disk
+        // state; retaining live intent must not invent a persistence guarantee.
+        std::fs::rename(&path, directory.path().join("obstruction")).unwrap();
+        let restarted = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_admin_disable_store(Arc::new(Mutex::new(
+                AdminDisableStore::try_load(&path).unwrap(),
+            )));
+        restarted.add_worker(config).await;
+        let after_restart = restarted.get(&id).await.unwrap();
+        assert!(!after_restart.is_disabled().await);
+        assert!(
+            after_restart
+                .health_probe_permit(Duration::from_secs(30), &CircuitBreakerConfig::default())
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -2199,6 +8748,8 @@ mod tests {
             .await;
         let first = DiskHeadroomAdmission {
             requested_gib: 64,
+            floor_gib: 0,
+            warm_policy: None,
             capacity: worker.disk_capacity_observation().await,
         };
         assert!(first.check("disk-worker", 0).is_ok());
@@ -2225,6 +8776,8 @@ mod tests {
         );
         let second = DiskHeadroomAdmission {
             requested_gib: 64,
+            floor_gib: 0,
+            warm_policy: None,
             capacity: worker.disk_capacity_observation().await,
         };
         assert!(matches!(
@@ -2253,6 +8806,8 @@ mod tests {
             .await;
         let before_reload = DiskHeadroomAdmission {
             requested_gib: 64,
+            floor_gib: 0,
+            warm_policy: None,
             capacity: worker.disk_capacity_observation().await,
         };
         let mut config = recovered_worker_config("disk-worker", 8);
@@ -2267,6 +8822,160 @@ mod tests {
                 .disk_capacity_observation()
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capability_publication_requires_time_remaining_after_all_destination_locks() {
+        use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
+
+        for scale in [1.0, 2.0, 10.0] {
+            let policy = rch_common::timing::TimingScale::try_from(scale).unwrap();
+            let allowance = policy.duration(Duration::from_secs(2));
+            for elapsed in [
+                allowance - Duration::from_millis(1),
+                allowance,
+                allowance + Duration::from_millis(1),
+            ] {
+                let worker = WorkerState::new(recovered_worker_config("disk-deadline", 8));
+                let capabilities = |free| WorkerCapabilities {
+                    build_disk_free_gb: Some(free),
+                    build_disk_total_gb: Some(100.0),
+                    ..Default::default()
+                };
+                worker.set_capabilities(capabilities(51.0)).await;
+                worker
+                    .record_toolchain_preflight("stable".into(), true, None)
+                    .await;
+                let old_budget = DiskHeadroomAdmission {
+                    requested_gib: 64,
+                    floor_gib: 0,
+                    warm_policy: None,
+                    capacity: worker.disk_capacity_observation().await,
+                };
+                let context = worker
+                    .capability_probe_context()
+                    .await
+                    .with_deadline(tokio::time::Instant::now() + allowance);
+                // Queue at the last destination lock. Neither capabilities,
+                // disk generation nor capacity may change before this lock.
+                let disk_guard = worker.disk_capacity_observation.write().await;
+                let mut publication =
+                    Box::pin(worker.publish_capabilities(context, capabilities(90.0)));
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                tokio::time::advance(elapsed).await;
+                drop(disk_guard);
+                let accepted = publication.await;
+                assert_eq!(accepted, elapsed < allowance, "scale={scale}");
+                assert_eq!(
+                    worker.toolchain_preflight_status("stable").await.is_none(),
+                    accepted,
+                    "only an accepted publication may revoke execution evidence"
+                );
+                if accepted {
+                    assert_eq!(
+                        old_budget.check("disk-deadline", 0),
+                        Err(DiskHeadroomRejection::Stale)
+                    );
+                    assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(90.0));
+                } else {
+                    assert!(
+                        matches!(
+                            old_budget.check("disk-deadline", 0),
+                            Err(DiskHeadroomRejection::Insufficient { .. })
+                        ),
+                        "expiry must retain the previous complete capacity observation"
+                    );
+                    assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(51.0));
+                }
+                let current_budget = DiskHeadroomAdmission {
+                    requested_gib: 64,
+                    floor_gib: 0,
+                    warm_policy: None,
+                    capacity: worker.disk_capacity_observation().await,
+                };
+                assert_eq!(
+                    current_budget.check("disk-deadline", 0).is_ok(),
+                    accepted,
+                    "an expired generous observation must never fund new admission"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_capability_publication_preserves_old_evidence_and_allows_recovery() {
+        use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
+
+        let worker = WorkerState::new(recovered_worker_config("disk-cancelled", 8));
+        let capabilities = |free| WorkerCapabilities {
+            build_disk_free_gb: Some(free),
+            build_disk_total_gb: Some(100.0),
+            ..Default::default()
+        };
+        worker.set_capabilities(capabilities(51.0)).await;
+        worker
+            .record_toolchain_preflight("stable".into(), false, Some("old failure".into()))
+            .await;
+        let old_preflight = worker.toolchain_preflight_status("stable").await.unwrap();
+        let old_budget = DiskHeadroomAdmission {
+            requested_gib: 64,
+            floor_gib: 0,
+            warm_policy: None,
+            capacity: worker.disk_capacity_observation().await,
+        };
+        let context = worker
+            .capability_probe_context()
+            .await
+            .with_deadline(tokio::time::Instant::now() + Duration::from_secs(20));
+        let disk_guard = worker.disk_capacity_observation.write().await;
+        let mut publication = Box::pin(worker.publish_capabilities(context, capabilities(90.0)));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // Drop the owned future itself, while its final lock is still queued.
+        drop(publication);
+        drop(disk_guard);
+        assert!(matches!(
+            old_budget.check("disk-cancelled", 0),
+            Err(DiskHeadroomRejection::Insufficient { .. })
+        ));
+        assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(51.0));
+        assert_eq!(
+            worker.toolchain_preflight_status("stable").await,
+            Some(old_preflight),
+            "cancellation cannot partially invalidate preflight evidence"
+        );
+
+        let fresh_context = worker
+            .capability_probe_context()
+            .await
+            .with_deadline(tokio::time::Instant::now() + Duration::from_secs(1));
+        assert!(
+            worker
+                .publish_capabilities(fresh_context, capabilities(90.0))
+                .await
+        );
+        assert_eq!(
+            old_budget.check("disk-cancelled", 0),
+            Err(DiskHeadroomRejection::Stale),
+            "only the later complete publication may revoke the old token"
+        );
+        assert!(
+            DiskHeadroomAdmission {
+                requested_gib: 64,
+                floor_gib: 0,
+                warm_policy: None,
+                capacity: worker.disk_capacity_observation().await,
+            }
+            .check("disk-cancelled", 0)
+            .is_ok()
         );
     }
 
@@ -2297,12 +9006,63 @@ mod tests {
         assert_eq!(
             DiskHeadroomAdmission {
                 requested_gib: 64,
+                floor_gib: 0,
+                warm_policy: None,
                 capacity: worker.disk_capacity_observation().await,
             }
             .check("disk-worker", 0),
             Err(DiskHeadroomRejection::Stale),
             "probe duration is part of age"
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_pressure_does_not_fund_stale_large_disk_capacity() {
+        use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
+        let worker = WorkerState::new(test_config("stale-large-disk"));
+        let caps = WorkerCapabilities {
+            disk_free_gb: Some(30.0),
+            disk_total_gb: Some(900.0),
+            build_disk_free_gb: Some(30.0),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        let mut delayed = worker.capability_probe_context().await;
+        delayed.started_at = Instant::now() - Duration::from_secs(91);
+        assert!(worker.publish_capabilities(delayed, caps.clone()).await);
+        let mut cpu_refresh = worker.pressure_assessment().await;
+        cpu_refresh.telemetry_age_secs = Some(0);
+        cpu_refresh.telemetry_fresh = true;
+        cpu_refresh.disk_io_util_pct = Some(0.0);
+        cpu_refresh.memory_pressure = Some(10.0);
+        cpu_refresh.evaluated_at_unix_ms = current_unix_ms();
+        worker.set_pressure_assessment(cpu_refresh).await;
+        assert_eq!(
+            worker.pressure_assessment().await.state,
+            PressureState::Warning
+        );
+        let mut budget = DiskHeadroomAdmission {
+            requested_gib: 20,
+            floor_gib: 10,
+            warm_policy: None,
+            capacity: worker.disk_capacity_observation().await,
+        };
+        assert_eq!(
+            budget.check("stale-large-disk", 0),
+            Err(DiskHeadroomRejection::Stale)
+        );
+
+        worker.set_capabilities(caps).await;
+        assert_eq!(
+            budget.check("stale-large-disk", 0),
+            Err(DiskHeadroomRejection::Stale)
+        );
+        budget.capacity = worker.disk_capacity_observation().await;
+        assert!(budget.check("stale-large-disk", 0).is_ok());
+        assert!(matches!(
+            budget.check("stale-large-disk", 1),
+            Err(DiskHeadroomRejection::Insufficient { .. })
+        ));
     }
 
     #[tokio::test]
@@ -2527,6 +9287,9 @@ mod tests {
                     exit_code: 0,
                     duration_ms: None,
                     bytes_transferred: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                     timing: None,
                     cancellation: None,
                 },
@@ -2545,17 +9308,7 @@ mod tests {
     // =========================================================================
 
     /// Every concrete failure class, for exhaustive bypass-attribution tests.
-    const ALL_FAILURE_CLASSES: &[BypassFailureClass] = &[
-        BypassFailureClass::Ssh,
-        BypassFailureClass::WorkerBinary,
-        BypassFailureClass::RuntimeToolchain,
-        BypassFailureClass::DiskInodePressure,
-        BypassFailureClass::StaleTelemetry,
-        BypassFailureClass::PathSync,
-        BypassFailureClass::ArtifactRetrieval,
-        BypassFailureClass::CircuitBreaker,
-        BypassFailureClass::OsArchMismatch,
-    ];
+    const ALL_FAILURE_CLASSES: &[BypassFailureClass] = BypassFailureClass::ALL;
 
     #[test]
     fn lifecycle_new_is_active_healthy_and_schedulable() {
@@ -2894,6 +9647,22 @@ mod tests {
         assert!(status.is_fresh(Duration::from_millis(u64::MAX)));
     }
 
+    #[test]
+    fn toolchain_preflight_expired_or_future_success_cannot_authorize_execution() {
+        for checked_at_unix_ms in [
+            current_unix_ms() - duration_millis_i64(TOOLCHAIN_PREFLIGHT_TTL) - 1000,
+            current_unix_ms() + 60_000,
+            i64::MAX,
+        ] {
+            let status = ToolchainPreflightStatus {
+                usable: true,
+                reason: None,
+                checked_at_unix_ms,
+            };
+            assert!(!status.is_fresh(TOOLCHAIN_PREFLIGHT_TTL));
+        }
+    }
+
     /// Only a probe that ran and failed says the toolchain is broken; an
     /// unreachable or timed-out worker must not be excluded for the full TTL.
     #[test]
@@ -2914,9 +9683,33 @@ mod tests {
         assert!(broken.is_definitive());
         assert!(broken.is_reusable(long, short));
 
-        let unreachable = verdict(false, Some("toolchain_preflight_connect_failed:timed out"));
-        assert!(!unreachable.is_definitive());
-        assert!(!unreachable.is_reusable(long, short));
+        for reason in [
+            "toolchain_preflight_connect_failed:timed out",
+            "toolchain_preflight_transport_failed:255:Connection reset by peer",
+            "toolchain_preflight_inconclusive:137:Killed",
+            "toolchain_preflight_command_failed:255:Connection reset by peer",
+            "toolchain_preflight_command_failed:137:Killed",
+            "toolchain_preflight_command_failed:124:Timed out",
+            "toolchain_preflight_command_failed:125:Wrapper failed",
+            "toolchain_preflight_command_failed:-1:No exit status",
+            "toolchain_preflight_command_failed:0:Invalid failure",
+            "toolchain_preflight_command_failed:unavailable",
+            "toolchain_preflight_command_failed_extra:1:Invalid reason",
+        ] {
+            let unreachable = verdict(false, Some(reason));
+            assert!(!unreachable.is_definitive(), "{reason}");
+            assert!(!unreachable.is_reusable(long, short), "{reason}");
+        }
+
+        for reason in [
+            "toolchain_preflight_command_failed:101:Toolchain panicked",
+            "toolchain_preflight_command_failed:126:Cannot execute",
+            "toolchain_preflight_command_failed:127:Command not found",
+        ] {
+            let broken = verdict(false, Some(reason));
+            assert!(broken.is_definitive(), "{reason}");
+            assert!(broken.is_reusable(long, short), "{reason}");
+        }
 
         let healthy = verdict(true, None);
         assert!(healthy.is_definitive());
@@ -2934,6 +9727,68 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
+        }
+    }
+
+    #[test]
+    fn staging_gc_base_prefers_worker_override_and_preserves_literal_path() {
+        let _guard = rch_common::test_guard!();
+        let mut config = test_config("gc-root");
+        assert_eq!(
+            staging_gc_base(&config, "/data/tmp/rch/").unwrap(),
+            "/data/tmp/rch"
+        );
+
+        config.remote_base = Some("/Volumes/Build Disk/rch///".into());
+        assert_eq!(
+            staging_gc_base(&config, "/").unwrap(),
+            "/Volumes/Build Disk/rch"
+        );
+
+        let literal = "/srv/$HOME/rch'cache";
+        config.remote_base = Some(literal.into());
+        assert_eq!(staging_gc_base(&config, "/data/tmp/rch").unwrap(), literal);
+    }
+
+    #[test]
+    fn staging_gc_base_rejects_unsafe_override_and_fallback() {
+        let _guard = rch_common::test_guard!();
+        let mut config = test_config("gc-root");
+        for root in [
+            "",
+            "/",
+            "/tmp",
+            "relative/rch",
+            "~/rch",
+            "/data/../rch",
+            "/data/./rch",
+            "/data//rch",
+            "/data/rch\nother",
+            "/data\\rch/cache",
+        ] {
+            config.remote_base = Some(root.into());
+            assert!(
+                staging_gc_base(&config, "/data/tmp/rch").is_err(),
+                "unsafe worker root accepted: {root:?}"
+            );
+            config.remote_base = None;
+            assert!(
+                staging_gc_base(&config, root).is_err(),
+                "unsafe fallback root accepted: {root:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn staging_gc_base_keeps_windows_collection_disabled() {
+        let _guard = rch_common::test_guard!();
+        let mut config = test_config("windows-gc-root");
+        config.tags = vec!["os:WiNdOwS".into()];
+        for remote_base in [None, Some("/srv/rch".to_string())] {
+            config.remote_base = remote_base;
+            let error = staging_gc_base(&config, "/data/tmp/rch").unwrap_err();
+            assert!(error.to_string().contains("Windows collection"), "{error}");
         }
     }
 
@@ -3309,6 +10164,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let state = WorkerState::new(config);
@@ -3842,6 +10698,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn operator_disable_dominates_subsequent_drain_requests() {
+        for drain_first in [false, true] {
+            for removal in [false, true] {
+                let state = WorkerState::new(test_config("disabled"));
+                assert!(state.reserve_slots(3).await);
+                if drain_first {
+                    state.drain_then_disable(Some("maintenance".into())).await;
+                } else {
+                    state.disable(Some("maintenance".into())).await;
+                }
+                let status = state.status().await;
+                if removal {
+                    state.drain_for_removal().await;
+                }
+                state.drain().await;
+                assert_eq!(state.status().await, status);
+                assert!(state.background_probe().await.is_none());
+                assert!(state.next_health_probe_in().await.is_none());
+                assert!(
+                    state
+                        .health_probe_permit(
+                            Duration::from_secs(30),
+                            &CircuitBreakerConfig::default()
+                        )
+                        .await
+                        .is_none(),
+                    "drain_first={drain_first}, removal={removal}: disable must still forbid SSH"
+                );
+                assert!(!state.reserve_slots(1).await);
+                assert_eq!(state.used_slots(), 3);
+                assert_eq!(state.remove_after_drain_pending().await, removal);
+                state.release_slots(3).await;
+                assert!(state.is_disabled().await);
+                assert_eq!(
+                    state.disabled_reason().await.as_deref(),
+                    Some("maintenance")
+                );
+                assert_eq!(state.remove_after_drain_pending().await, removal);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_reintroduction_preserves_later_operator_intent() {
+        for intent in ["drain", "disable", "disable-after-drain"] {
+            let config = test_config("operator");
+            let state = WorkerState::new(config.clone());
+            assert!(state.reserve_slots(1).await);
+            state.drain_for_removal().await;
+            match intent {
+                "disable" => state.disable(Some("maintenance".into())).await,
+                "disable-after-drain" => {
+                    state.drain_then_disable(Some("maintenance".into())).await;
+                }
+                _ => state.drain().await,
+            }
+            assert!(state.remove_after_drain_pending().await, "{intent}");
+            let status = state.status().await;
+            state.update_config(config).await;
+            assert_eq!(state.status().await, status, "{intent}");
+            assert!(!state.remove_after_drain_pending().await);
+            assert_eq!(state.used_slots(), 1);
+            state.release_slots(1).await;
+            if intent == "drain" {
+                assert!(state.is_drained().await);
+            } else {
+                assert!(state.is_disabled().await);
+                assert_eq!(
+                    state.disabled_reason().await.as_deref(),
+                    Some("maintenance")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_drain_keeps_owned_monitoring_and_restores_pools_on_return() {
+        for enable_while_absent in [false, true] {
+            let config = test_config("returning");
+            let state = WorkerState::new(config.clone());
+            let mut pools = Vec::new();
+            for _ in 0..2 {
+                let pool = Arc::new(rch_common::SshPool::new(rch_common::SshOptions {
+                    connect_timeout: Duration::ZERO,
+                    ..Default::default()
+                }));
+                state.attach_ssh_pool(pool.clone()).await;
+                pools.push(pool);
+            }
+            assert!(state.reserve_slots(1).await);
+            state.drain_for_removal().await;
+            if enable_while_absent {
+                state.enable().await;
+            }
+            assert!(state.is_draining().await);
+            assert!(state.remove_after_drain_pending().await);
+            assert_eq!(state.used_slots(), 1);
+            assert!(!state.reserve_slots(1).await);
+            assert!(state.background_probe().await.is_some());
+            assert!(
+                state
+                    .health_probe_permit(Duration::from_secs(30), &CircuitBreakerConfig::default())
+                    .await
+                    .is_some(),
+                "reachable draining builds still require normal monitoring"
+            );
+            state.release_slots(1).await;
+            assert!(state.is_drained().await);
+            for pool in &pools {
+                let error = pool.get_or_connect(&config).await.err().unwrap();
+                assert!(
+                    format!("{error:#}").contains("disabled or its pool admission was revoked")
+                );
+            }
+
+            // Config reappears after the last owner finishes but before prune.
+            // The endpoint remains verified; both pools must match its resumed
+            // admission instead of causing a false transport failure at health.
+            state.update_config(config.clone()).await;
+            assert!(!state.remove_after_drain_pending().await);
+            assert!(state.lifecycle().await.is_schedulable());
+            assert!(state.background_probe().await.is_some());
+            for pool in pools {
+                let error = pool.get_or_connect(&config).await.err().unwrap();
+                assert!(
+                    format!("{error:#}").contains("SSH connection timed out before spawn"),
+                    "verified inventory return must restore pool admission without dialing: {error:#}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_cached_projects() {
         let state = WorkerState::new(test_config("test"));
 
@@ -3894,6 +10883,242 @@ mod tests {
 
         state.set_last_latency_ms(None);
         assert!(state.last_latency_ms().is_none());
+    }
+
+    #[tokio::test]
+    async fn storage_recovery_never_uses_posix_collection_for_windows_workers() {
+        for (tag, supported) in [
+            (None, true),
+            (Some("os:linux"), true),
+            (Some("os:darwin"), true),
+            (Some("os:windows"), false),
+            (Some("os:WiNdOwS"), false),
+        ] {
+            let mut config = test_config("storage-platform");
+            config.tags = tag.into_iter().map(str::to_owned).collect();
+            let worker = WorkerState::new(config);
+            assert_eq!(
+                worker.background_disk_recovery_allowed().await,
+                supported,
+                "healthy worker: {tag:?}"
+            );
+            // Storage pressure may permit otherwise excluded POSIX workers,
+            // but it cannot make the MSYS process view authoritative.
+            let endpoint = worker.endpoint_snapshot().await;
+            let network = worker.background_probe().await.unwrap();
+            assert!(
+                worker
+                    .record_registry_storage_pressure(
+                        &endpoint,
+                        &network,
+                        Some(RegistryStoragePressure::NoSpace),
+                    )
+                    .await
+            );
+            worker.apply_health_status(WorkerStatus::Unreachable).await;
+            assert_eq!(
+                worker.background_disk_recovery_allowed().await,
+                supported,
+                "worker with confirmed pressure: {tag:?}"
+            );
+            assert!(worker.background_probe().await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_recovery_requires_current_typed_pressure_for_nonhealthy_workers() {
+        let worker = WorkerState::new(test_config("registry-pressure"));
+        assert!(worker.background_disk_recovery_allowed().await);
+        let endpoint = worker.endpoint_snapshot().await;
+        let network = worker.background_probe().await.unwrap();
+        for status in [WorkerStatus::Degraded, WorkerStatus::Unreachable] {
+            worker.apply_health_status(status).await;
+            assert!(!worker.background_disk_recovery_allowed().await);
+            worker
+                .set_error("RCH_SOURCE_REGISTRY_UNWRITABLE: no space left on device".into())
+                .await;
+            assert!(
+                !worker.background_disk_recovery_allowed().await,
+                "untyped diagnostic text cannot authorize recovery"
+            );
+            for pressure in [
+                RegistryStoragePressure::InsufficientHeadroom,
+                RegistryStoragePressure::NoSpace,
+                RegistryStoragePressure::QuotaExhausted,
+                RegistryStoragePressure::RecoveryPending,
+            ] {
+                assert!(
+                    worker
+                        .record_registry_storage_pressure(&endpoint, &network, Some(pressure))
+                        .await
+                );
+                assert_eq!(worker.registry_storage_pressure().await, Some(pressure));
+                assert!(worker.background_disk_recovery_allowed().await);
+                assert_eq!(worker.status().await, status, "recovery is not admission");
+                assert!(
+                    worker
+                        .record_registry_storage_pressure(&endpoint, &network, None)
+                        .await
+                );
+                assert!(worker.registry_storage_pressure().await.is_none());
+                assert!(!worker.background_disk_recovery_allowed().await);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_recovery_respects_admin_quarantine_and_circuit_guards() {
+        for denied in [
+            "draining",
+            "drained",
+            "disabled",
+            "bypass",
+            "canary",
+            "open",
+            "half-open",
+        ] {
+            let worker = WorkerState::new(test_config(denied));
+            let endpoint = worker.endpoint_snapshot().await;
+            let network = worker.background_probe().await.unwrap();
+            worker
+                .record_registry_storage_pressure(
+                    &endpoint,
+                    &network,
+                    Some(RegistryStoragePressure::NoSpace),
+                )
+                .await;
+            worker.apply_health_status(WorkerStatus::Unreachable).await;
+            assert!(worker.background_disk_recovery_allowed().await);
+            match denied {
+                "draining" => worker.set_status(WorkerStatus::Draining).await,
+                "drained" => worker.set_status(WorkerStatus::Drained).await,
+                "disabled" => worker.disable(Some("operator maintenance".into())).await,
+                "bypass" => {
+                    worker
+                        .enter_bypass(BypassFailureClass::DiskInodePressure)
+                        .await
+                }
+                "canary" => {
+                    worker
+                        .enter_bypass(BypassFailureClass::DiskInodePressure)
+                        .await;
+                    worker.recover_to_canary().await.unwrap();
+                }
+                "open" => worker.open_circuit().await,
+                "half-open" => worker.half_open_circuit().await,
+                _ => unreachable!(),
+            }
+            let lifecycle = worker.lifecycle().await;
+            let circuit = worker.circuit_state().await;
+            assert!(!worker.background_disk_recovery_allowed().await, "{denied}");
+            assert_eq!(worker.lifecycle().await, lifecycle);
+            assert_eq!(worker.circuit_state().await, circuit);
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_recovery_rejects_stale_endpoint_and_network_generations() {
+        let config = test_config("registry-generations");
+        let worker = WorkerState::new(config.clone());
+        let original_endpoint = worker.endpoint_snapshot().await;
+        let original_network = worker.background_probe().await.unwrap();
+        worker
+            .record_registry_storage_pressure(
+                &original_endpoint,
+                &original_network,
+                Some(RegistryStoragePressure::NoSpace),
+            )
+            .await;
+        worker.apply_health_status(WorkerStatus::Unreachable).await;
+        assert!(worker.background_disk_recovery_allowed().await);
+        let mut replacement = config.clone();
+        replacement.host = "replacement.example".into();
+        worker.update_config(replacement).await;
+        worker.update_config(config).await;
+        assert!(worker.registry_storage_pressure().await.is_none());
+        assert!(!worker.background_disk_recovery_allowed().await);
+        worker
+            .record_transport_result(
+                true,
+                Duration::from_secs(30),
+                &CircuitBreakerConfig::default(),
+            )
+            .await;
+        assert!(!worker.background_disk_recovery_allowed().await);
+        let current_network = worker.background_probe().await.unwrap();
+        assert!(
+            !worker
+                .record_registry_storage_pressure(
+                    &original_endpoint,
+                    &current_network,
+                    Some(RegistryStoragePressure::NoSpace),
+                )
+                .await,
+            "an A-B-A endpoint change must not reuse old storage evidence"
+        );
+        let current_endpoint = worker.endpoint_snapshot().await;
+        assert!(
+            !worker
+                .record_registry_storage_pressure(
+                    &current_endpoint,
+                    &original_network,
+                    Some(RegistryStoragePressure::NoSpace),
+                )
+                .await
+        );
+        assert!(
+            worker
+                .record_registry_storage_pressure(
+                    &current_endpoint,
+                    &current_network,
+                    Some(RegistryStoragePressure::NoSpace),
+                )
+                .await
+        );
+        assert!(worker.background_disk_recovery_allowed().await);
+        worker.retire_endpoint().await;
+        assert!(worker.registry_storage_pressure().await.is_none());
+        assert!(!worker.background_disk_recovery_allowed().await);
+    }
+
+    #[tokio::test]
+    async fn storage_recovery_does_not_survive_transport_failure_and_reconnect() {
+        let worker = WorkerState::new(test_config("registry-outage"));
+        let endpoint = worker.endpoint_snapshot().await;
+        let network = worker.background_probe().await.unwrap();
+        worker
+            .record_registry_storage_pressure(
+                &endpoint,
+                &network,
+                Some(RegistryStoragePressure::QuotaExhausted),
+            )
+            .await;
+        worker.apply_health_status(WorkerStatus::Unreachable).await;
+        assert!(worker.background_disk_recovery_allowed().await);
+        let config = CircuitBreakerConfig::default();
+        worker
+            .record_transport_result(false, Duration::from_secs(30), &config)
+            .await;
+        assert!(worker.registry_storage_pressure().await.is_none());
+        assert!(!worker.background_disk_recovery_allowed().await);
+        worker
+            .record_transport_result(true, Duration::from_secs(30), &config)
+            .await;
+        assert!(worker.background_network_allowed().await);
+        assert!(worker.registry_storage_pressure().await.is_none());
+        assert!(
+            !worker.background_disk_recovery_allowed().await,
+            "network recovery cannot refresh an old filesystem-pressure result"
+        );
+        assert!(
+            !worker
+                .record_registry_storage_pressure(
+                    &endpoint,
+                    &network,
+                    Some(RegistryStoragePressure::QuotaExhausted),
+                )
+                .await
+        );
     }
 
     #[tokio::test]
@@ -4007,6 +11232,7 @@ mod tests {
                 disk_io_util_pct: Some(0.0),
                 memory_pressure: Some(10.0),
                 telemetry_age_secs: Some(10),
+                telemetry_received_at_unix_ms: None,
                 telemetry_fresh: true,
                 evaluated_at_unix_ms: current_unix_ms(),
             })
@@ -4020,7 +11246,8 @@ mod tests {
 
         let pressure = state.pressure_assessment().await;
         assert_eq!(pressure.state, crate::disk_pressure::PressureState::Healthy);
-        assert_eq!(pressure.reason_code, "all_pressure_rules_within_threshold");
+        assert_eq!(pressure.reason_code, "pressure_healthy");
+        assert_eq!(pressure.policy_rule, "all_pressure_rules_within_threshold");
         assert_eq!(pressure.disk_free_gb, Some(90.0));
         assert_eq!(pressure.disk_total_gb, Some(120.0));
         assert_eq!(pressure.disk_free_ratio, Some(0.75));
@@ -4047,6 +11274,7 @@ mod tests {
                 disk_io_util_pct: Some(0.0),
                 memory_pressure: Some(10.0),
                 telemetry_age_secs: Some(10),
+                telemetry_received_at_unix_ms: None,
                 telemetry_fresh: true,
                 evaluated_at_unix_ms: current_unix_ms(),
             })
@@ -4063,12 +11291,435 @@ mod tests {
             pressure.state,
             crate::disk_pressure::PressureState::Critical
         );
-        assert_eq!(
-            pressure.reason_code,
-            "disk_critical_without_fresh_telemetry"
-        );
+        assert_eq!(pressure.reason_code, "disk_free_below_critical_gb");
         assert_eq!(pressure.disk_free_gb, Some(2.0));
-        assert!(!pressure.telemetry_fresh);
+        assert!(pressure.telemetry_fresh);
+        assert_eq!(pressure.disk_io_util_pct, Some(0.0));
+        assert_eq!(pressure.memory_pressure, Some(10.0));
+    }
+
+    #[tokio::test]
+    async fn capability_refresh_restores_large_disk_capacity_without_erasing_owners() {
+        let worker = WorkerState::new(test_config("large-disk-recovery"));
+        let caps = |free| WorkerCapabilities {
+            disk_free_gb: Some(free),
+            disk_total_gb: Some(900.0),
+            build_disk_free_gb: Some(free),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        worker.set_capabilities(caps(30.0)).await;
+        assert!(worker.reserve_slots(1).await);
+
+        let mut low = crate::disk_pressure::evaluate_pressure_policy(
+            &caps(8.0),
+            None,
+            &DiskPressurePolicyConfig::default(),
+        );
+        low.telemetry_fresh = true;
+        low.telemetry_age_secs = Some(5);
+        low.disk_io_util_pct = Some(0.0);
+        low.memory_pressure = Some(10.0);
+        worker.set_pressure_assessment(low).await;
+        assert_eq!(worker.available_slots().await, 0);
+        assert_eq!(worker.used_slots(), 1);
+
+        // Fresh CPU/IO evidence must not freeze the old disk Critical verdict
+        // when a new capability probe demonstrates recovery above the cap.
+        worker.set_capabilities(caps(30.0)).await;
+        let recovered = worker.pressure_assessment().await;
+        assert_eq!(recovered.state, PressureState::Warning);
+        assert_eq!(recovered.reason_code, "disk_ratio_below_warning");
+        assert!(recovered.telemetry_fresh);
+        assert_eq!(recovered.memory_pressure, Some(10.0));
+        assert!(recovered.telemetry_age_secs.unwrap() >= 5);
+        assert_eq!(worker.effective_total_slots().await, 2);
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(worker.available_slots().await, 1);
+        assert!(worker.reserve_slots(1).await);
+        assert!(!worker.reserve_slots(1).await);
+        worker.release_slots(2).await;
+    }
+
+    #[tokio::test]
+    async fn capability_refresh_does_not_erase_fresh_memory_or_io_pressure() {
+        for (free, total, io, memory, reason) in [
+            (30.0, 900.0, 0.0, 98.0, "memory_pressure_critical"),
+            (
+                24.0,
+                200.0,
+                99.0,
+                10.0,
+                "disk_io_saturated_with_low_headroom",
+            ),
+        ] {
+            let worker = WorkerState::new(test_config(reason));
+            let mut previous = crate::disk_pressure::evaluate_pressure_policy(
+                &WorkerCapabilities {
+                    disk_free_gb: Some(2.0),
+                    disk_total_gb: Some(total),
+                    ..Default::default()
+                },
+                None,
+                &DiskPressurePolicyConfig::default(),
+            );
+            previous.disk_io_util_pct = Some(io);
+            previous.memory_pressure = Some(memory);
+            previous.telemetry_age_secs = Some(5);
+            previous.telemetry_fresh = true;
+            worker.set_pressure_assessment(previous).await;
+            worker
+                .set_capabilities(WorkerCapabilities {
+                    disk_free_gb: Some(free),
+                    disk_total_gb: Some(total),
+                    build_disk_free_gb: Some(free),
+                    build_disk_total_gb: Some(total),
+                    ..Default::default()
+                })
+                .await;
+            let pressure = worker.pressure_assessment().await;
+            assert_eq!(pressure.state, PressureState::Critical, "{reason}");
+            assert_eq!(pressure.reason_code, reason);
+            assert!(pressure.telemetry_fresh);
+            assert_eq!(pressure.memory_pressure, Some(memory));
+            assert_eq!(pressure.disk_io_util_pct, Some(io));
+            assert!(worker.available_slots().await > 0);
+            assert!(!worker.reserve_slots(1).await, "{reason}");
+            assert_eq!(worker.used_slots(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn capability_refresh_ages_previous_telemetry_instead_of_rejuvenating_it() {
+        let worker = WorkerState::new(test_config("aged-pressure"));
+        worker
+            .set_pressure_assessment(PressureAssessment {
+                state: PressureState::Critical,
+                memory_pressure: Some(98.0),
+                disk_io_util_pct: Some(0.0),
+                telemetry_age_secs: Some(89),
+                telemetry_fresh: true,
+                evaluated_at_unix_ms: current_unix_ms() - 2_001,
+                ..Default::default()
+            })
+            .await;
+        let caps = WorkerCapabilities {
+            disk_free_gb: Some(30.0),
+            disk_total_gb: Some(900.0),
+            build_disk_free_gb: Some(30.0),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            worker.set_capabilities(caps.clone()).await;
+            let pressure = worker.pressure_assessment().await;
+            assert_eq!(pressure.state, PressureState::Warning);
+            assert!(!pressure.telemetry_fresh);
+            assert!(pressure.telemetry_age_secs.unwrap() >= 91);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_publication_waits_for_every_destination_before_committing() {
+        for destination in ["circuit", "error", "lifecycle"] {
+            for elapsed in [
+                Duration::from_millis(19),
+                Duration::from_millis(20),
+                Duration::from_millis(21),
+            ] {
+                let worker = WorkerState::new(test_config("recovery-publication"));
+                assert!(worker.reserve_slots(1).await);
+                worker.enter_bypass(BypassFailureClass::Ssh).await;
+                worker.open_circuit().await;
+                worker.set_error("original failure".into()).await;
+                let original = worker.lifecycle().await;
+                let provenance = worker.network_revision_guard();
+                let circuit = if destination == "circuit" {
+                    Some(worker.circuit.write().await)
+                } else {
+                    None
+                };
+                let error = if destination == "error" {
+                    Some(worker.last_error_msg.write().await)
+                } else {
+                    None
+                };
+                let lifecycle = if destination == "lifecycle" {
+                    Some(worker.lifecycle.write().await)
+                } else {
+                    None
+                };
+                let committed = std::cell::Cell::new(false);
+                let mut publication = Box::pin(worker.with_recovery_state_before(
+                    tokio::time::Instant::now() + Duration::from_millis(20),
+                    &provenance,
+                    |lifecycle, circuit, error| {
+                        committed.set(true);
+                        lifecycle.recover_to_canary().unwrap();
+                        lifecycle.promote_from_canary().unwrap();
+                        circuit.close();
+                        *error = None;
+                    },
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert!(!committed.get());
+                tokio::time::advance(elapsed).await;
+                drop((circuit, error, lifecycle));
+                let timely = elapsed < Duration::from_millis(20);
+                assert_eq!(publication.await.is_some(), timely, "{destination}");
+                assert_eq!(committed.get(), timely, "{destination}");
+                assert_eq!(
+                    worker.used_slots(),
+                    1,
+                    "recovery never retires a build owner"
+                );
+                if timely {
+                    assert!(worker.lifecycle().await.is_schedulable());
+                    assert_eq!(worker.circuit_stats().await.state(), CircuitState::Closed);
+                    assert_eq!(worker.last_error().await, None);
+                } else {
+                    assert_eq!(worker.lifecycle().await, original);
+                    assert_eq!(worker.circuit_stats().await.state(), CircuitState::Open);
+                    assert_eq!(
+                        worker.last_error().await.as_deref(),
+                        Some("original failure")
+                    );
+                    assert!(
+                        worker
+                            .with_recovery_state_before(
+                                tokio::time::Instant::now() + Duration::from_millis(20),
+                                &provenance,
+                                |lifecycle, circuit, error| {
+                                    lifecycle.recover_to_canary().unwrap();
+                                    lifecycle.promote_from_canary().unwrap();
+                                    circuit.close();
+                                    *error = None;
+                                },
+                            )
+                            .await
+                            .is_some()
+                    );
+                    assert!(worker.lifecycle().await.is_schedulable());
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_or_revoked_recovery_publication_retains_all_old_evidence() {
+        for revoke in [false, true] {
+            let worker = WorkerState::new(test_config("recovery-revoked"));
+            worker.enter_bypass(BypassFailureClass::Ssh).await;
+            worker.open_circuit().await;
+            worker.set_error("retained failure".into()).await;
+            let original = worker.lifecycle().await;
+            let provenance = worker.network_revision_guard();
+            let lifecycle = worker.lifecycle.write().await;
+            let committed = std::cell::Cell::new(false);
+            let mut publication = Box::pin(worker.with_recovery_state_before(
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                &provenance,
+                |_, _, _| committed.set(true),
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            if revoke {
+                worker
+                    .network_changes
+                    .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+                drop(lifecycle);
+                assert!(publication.await.is_none());
+            } else {
+                drop(publication);
+                drop(lifecycle);
+            }
+            assert!(!committed.get());
+            assert_eq!(worker.lifecycle().await, original);
+            assert_eq!(worker.circuit_stats().await.state(), CircuitState::Open);
+            assert_eq!(
+                worker.last_error().await.as_deref(),
+                Some("retained failure")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_toolchain_registry_reclaims_completed_cancelled_and_panicked_owners() {
+        let flights = ToolchainPreflightFlights::default();
+        for index in 0..128 {
+            let toolchain = format!("requested-toolchain-{index}");
+            let ToolchainPreflightAdmission::Owner(mut owner) = flights.claim(&toolchain) else {
+                panic!("an unused toolchain must have an owner");
+            };
+            let ToolchainPreflightAdmission::Waiting(mut waiter) = flights.claim(&toolchain) else {
+                panic!("the second request must wait for the first observation");
+            };
+            assert!(*waiter.borrow());
+            if index % 2 == 0 {
+                assert_eq!(owner.run(async { index }).await, Some(index));
+            }
+            // The odd cases cancel before polling any remote work. Neither
+            // those names nor successfully completed names remain registered.
+            drop(owner);
+            waiter.changed().await.unwrap();
+            assert!(!*waiter.borrow());
+            assert!(flights.owners.lock().unwrap().is_empty());
+        }
+
+        let ToolchainPreflightAdmission::Owner(owner) = flights.claim("panicked-toolchain") else {
+            panic!("the panic fixture must own its probe");
+        };
+        let ToolchainPreflightAdmission::Waiting(mut waiter) = flights.claim("panicked-toolchain")
+        else {
+            panic!("the second panic-fixture request must wait");
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _owner = owner;
+            panic!("probe owner panic fixture");
+        }));
+        assert!(result.is_err());
+        waiter.changed().await.unwrap();
+        assert!(!*waiter.borrow());
+        assert!(flights.owners.lock().unwrap().is_empty());
+        assert!(matches!(
+            flights.claim("panicked-toolchain"),
+            ToolchainPreflightAdmission::Owner(_)
+        ));
+        assert!(flights.owners.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn toolchain_cache_publication_does_not_refresh_evidence_after_waiting_past_deadline() {
+        let worker = WorkerState::new(test_config("toolchain-cache-deadline"));
+        worker
+            .record_toolchain_preflight("stable".into(), false, Some("previous refusal".into()))
+            .await;
+        let original = worker.toolchain_preflight_status("stable").await.unwrap();
+        let provenance = worker.network_revision_guard();
+        let attempt = worker.begin_toolchain_preflight("stable").await;
+        for usable in [false, true] {
+            for lateness in [Duration::ZERO, Duration::from_millis(1)] {
+                let guard = worker.toolchain_preflight.write().await;
+                let budget = Duration::from_secs(2);
+                let mut publication = Box::pin(worker.record_toolchain_preflight_before(
+                    &attempt,
+                    usable,
+                    Some("late replacement".into()),
+                    &provenance,
+                    tokio::time::Instant::now() + budget,
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                tokio::time::advance(budget + lateness).await;
+                drop(guard);
+                assert!(!publication.await);
+                let cached = worker.toolchain_preflight_status("stable").await.unwrap();
+                assert!(!cached.usable);
+                assert_eq!(cached.reason, original.reason);
+                assert_eq!(cached.checked_at_unix_ms, original.checked_at_unix_ms);
+            }
+        }
+        assert!(
+            worker
+                .record_toolchain_preflight_before(
+                    &attempt,
+                    true,
+                    None,
+                    &provenance,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+                .await
+        );
+        assert!(
+            worker
+                .toolchain_preflight_status("stable")
+                .await
+                .unwrap()
+                .usable
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_toolchain_cache_publication_rejects_revoked_original_permission() {
+        for shared_transport in [false, true] {
+            for usable in [false, true] {
+                let worker = WorkerState::new(test_config("queued-preflight"));
+                let provenance = worker.background_probe().await.unwrap();
+                let attempt = worker.begin_toolchain_preflight("stable").await;
+                let transition = worker.lock_network_publication(&provenance).await.unwrap();
+                let cache = worker.toolchain_preflight.write().await;
+                let mut publication = Box::pin(worker.record_toolchain_preflight_before(
+                    &attempt,
+                    usable,
+                    (!usable).then(|| "toolchain_preflight_command_failed:1:old failure".into()),
+                    &provenance,
+                    tokio::time::Instant::now() + Duration::from_secs(30),
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+
+                let heartbeat = Duration::from_secs(30);
+                let circuit = CircuitBreakerConfig::default();
+                if shared_transport {
+                    worker
+                        .transport()
+                        .record_result(false, heartbeat, &circuit)
+                        .await;
+                    assert_eq!(*provenance.changes.borrow(), provenance.revision);
+                } else {
+                    worker.require_connection_probe();
+                }
+                worker
+                    .record_transport_result(true, heartbeat, &circuit)
+                    .await;
+                assert!(worker.background_network_allowed().await);
+                assert!(!provenance.is_current());
+                drop(cache);
+                assert!(
+                    !publication.await,
+                    "shared={shared_transport}, usable={usable}: queued evidence retains its original epoch"
+                );
+                drop(transition);
+                assert!(worker.toolchain_preflight.read().await.verdicts.is_empty());
+
+                let fresh = worker.background_probe().await.unwrap();
+                let attempt = worker.begin_toolchain_preflight("stable").await;
+                assert!(
+                    worker
+                        .record_toolchain_preflight_before(
+                            &attempt,
+                            !usable,
+                            usable.then(|| {
+                                "toolchain_preflight_command_failed:1:fresh failure".into()
+                            }),
+                            &fresh,
+                            tokio::time::Instant::now() + Duration::from_secs(1),
+                        )
+                        .await
+                );
+                assert_eq!(
+                    worker
+                        .toolchain_preflight_status("stable")
+                        .await
+                        .unwrap()
+                        .usable,
+                    !usable
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -4192,6 +11843,91 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn named_tool_reload_wakes_idle_health_and_preserves_other_probe_deadlines() {
+        let heartbeat = Duration::from_secs(600);
+        let circuit = CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_cooldown_secs: 900,
+            ..Default::default()
+        };
+        for connected in [true, false] {
+            for busy in [false, true] {
+                let pool = WorkerPool::new().with_connection_monitoring();
+                let mut config = test_config("tool-change");
+                config.tools = vec![rch_common::types::WorkerToolProbe {
+                    name: "clang".into(),
+                    command: vec!["clang".into(), "--version".into()],
+                }];
+                pool.add_worker(config.clone()).await;
+                let worker = pool.get(&config.id).await.unwrap();
+                worker
+                    .record_transport_result(true, heartbeat, &circuit)
+                    .await;
+                assert!(worker.reserve_slots(1).await);
+                let permit = worker
+                    .health_probe_permit(heartbeat, &circuit)
+                    .await
+                    .unwrap();
+                worker
+                    .record_transport_result(connected, heartbeat, &circuit)
+                    .await;
+                let in_flight = busy.then_some(permit);
+                let transport = worker.transport();
+                let before = transport.state.lock().await.next_probe.unwrap().remaining();
+                let network = worker.network_revision_guard();
+                let mut changes = pool.subscribe_endpoint_changes();
+
+                config.tools[0].command[0] = "/opt/new/bin/clang".into();
+                pool.add_worker(config.clone()).await;
+                assert!(changes.has_changed().unwrap());
+                changes.changed().await.unwrap();
+                assert_eq!(worker.used_slots(), 1);
+                assert_eq!(worker.transport_is_down().await, !connected);
+                assert!(
+                    network.is_current(),
+                    "tool edits must not cancel active I/O"
+                );
+                assert_eq!(
+                    transport
+                        .state
+                        .lock()
+                        .await
+                        .next_probe
+                        .map_or(Duration::ZERO, TransportProbeDeadline::remaining),
+                    if connected && !busy {
+                        Duration::ZERO
+                    } else {
+                        before
+                    },
+                    "connected={connected}, busy={busy}",
+                );
+                if busy || !connected {
+                    assert!(
+                        worker
+                            .health_probe_permit(heartbeat, &circuit)
+                            .await
+                            .is_none()
+                    );
+                } else {
+                    assert!(
+                        worker
+                            .health_probe_permit(heartbeat, &circuit)
+                            .await
+                            .is_some()
+                    );
+                }
+                pool.add_worker(config.clone()).await;
+                assert!(
+                    !changes.has_changed().unwrap(),
+                    "unchanged tools need no wake"
+                );
+                drop(in_flight);
+                worker.release_slots(1).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn endpoint_changes_notify_all_monitors_without_losing_busy_subscribers() {
         let pool = WorkerPool::new();
@@ -4209,6 +11945,104 @@ mod tests {
         health.changed().await.unwrap();
         recovery.changed().await.unwrap();
         assert_eq!(*health.borrow_and_update(), *recovery.borrow_and_update());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inventory_resume_wakes_health_without_resetting_recovery_deadline() {
+        let heartbeat = Duration::from_secs(30);
+        let circuit = CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_cooldown_secs: 900,
+            ..Default::default()
+        };
+        for connected in [true, false] {
+            let pool = WorkerPool::new().with_connection_monitoring();
+            let config = test_config("returning");
+            pool.add_worker(config.clone()).await;
+            let worker = pool.get(&config.id).await.unwrap();
+            worker
+                .record_transport_result(true, heartbeat, &circuit)
+                .await;
+            assert!(worker.reserve_slots(1).await);
+            let initial = worker
+                .health_probe_permit(heartbeat, &circuit)
+                .await
+                .unwrap();
+            worker
+                .record_transport_result(connected, heartbeat, &circuit)
+                .await;
+            drop(initial);
+
+            worker.drain_for_removal().await;
+            worker.release_slots(1).await;
+            assert!(worker.is_drained().await);
+            assert!(worker.next_health_probe_in().await.is_none());
+            let mut changes = pool.subscribe_endpoint_changes();
+            tokio::time::advance(heartbeat).await;
+
+            // With its sole worker drained, the monitor may be asleep for the
+            // 900s fallback. Returning identical inventory must wake it even
+            // though the connection endpoint and its existing clock are intact.
+            pool.add_worker(config.clone()).await;
+            assert!(
+                changes.has_changed().unwrap(),
+                "inventory resume must wake health"
+            );
+            changes.changed().await.unwrap();
+            assert!(Arc::ptr_eq(&worker, &pool.get(&config.id).await.unwrap()));
+            assert_eq!(worker.transport_is_down().await, !connected);
+            assert_eq!(
+                worker.next_health_probe_in().await,
+                Some(if connected {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(870)
+                })
+            );
+            pool.add_worker(config.clone()).await;
+            assert!(
+                !changes.has_changed().unwrap(),
+                "unchanged active inventory needs no wake"
+            );
+
+            if connected {
+                let due = worker
+                    .health_probe_permit(heartbeat, &circuit)
+                    .await
+                    .unwrap();
+                assert!(
+                    !due.isolated,
+                    "the verified healthy endpoint is immediately due"
+                );
+            } else {
+                assert!(
+                    worker
+                        .health_probe_permit(heartbeat, &circuit)
+                        .await
+                        .is_none()
+                );
+                tokio::time::advance(Duration::from_secs(869)).await;
+                assert_eq!(
+                    worker.next_health_probe_in().await,
+                    Some(Duration::from_secs(1))
+                );
+                assert!(
+                    worker
+                        .health_probe_permit(heartbeat, &circuit)
+                        .await
+                        .is_none()
+                );
+                tokio::time::advance(Duration::from_secs(1)).await;
+                let due = worker
+                    .health_probe_permit(heartbeat, &circuit)
+                    .await
+                    .unwrap();
+                assert!(
+                    due.isolated,
+                    "outage recovery still waits the full 900 seconds"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -4404,6 +12238,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         });
         pool.add_worker_state(active).await;
 
@@ -4418,6 +12253,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         });
         user_drained_empty.drain().await;
         pool.add_worker_state(user_drained_empty).await;
@@ -4433,6 +12269,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         });
         removed_empty.drain_for_removal().await;
         pool.add_worker_state(removed_empty).await;
@@ -4453,6 +12290,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         });
         assert!(removed_busy.reserve_slots(1).await);
         removed_busy.drain_for_removal().await;
@@ -4501,5 +12339,79 @@ mod tests {
     async fn test_pool_default() {
         let pool = WorkerPool::default();
         assert!(pool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_transport_failure_invalidates_disk_capacity_until_fresh_probe() {
+        use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
+
+        let worker = WorkerState::new(recovered_worker_config("shared-disk-worker", 8));
+        let caps = WorkerCapabilities {
+            disk_free_gb: Some(30.0),
+            disk_total_gb: Some(900.0),
+            build_disk_free_gb: Some(30.0),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        worker.set_capabilities(caps.clone()).await;
+        assert!(worker.reserve_slots(1).await);
+        let before_failure = worker.capability_probe_context().await;
+        let mut budget = DiskHeadroomAdmission {
+            requested_gib: 8,
+            floor_gib: 10,
+            warm_policy: None,
+            capacity: worker.disk_capacity_observation().await,
+        };
+        assert!(budget.check("shared-disk-worker", 12).is_ok());
+        let heartbeat = Duration::from_secs(30);
+        let circuit = CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        };
+
+        // Historical recovery can revoke this shared endpoint directly,
+        // without invoking the current Worker's disconnect callback.
+        worker
+            .transport()
+            .record_result(false, heartbeat, &circuit)
+            .await;
+        assert!(!worker.reserve_slots(1).await);
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(
+            budget.check("shared-disk-worker", 12),
+            Err(DiskHeadroomRejection::Stale)
+        );
+        worker
+            .record_transport_result(true, heartbeat, &circuit)
+            .await;
+        assert!(
+            !worker
+                .publish_capabilities(before_failure, caps.clone())
+                .await
+        );
+        assert_eq!(
+            budget.check("shared-disk-worker", 12),
+            Err(DiskHeadroomRejection::Stale)
+        );
+        assert_eq!(worker.used_slots(), 1);
+
+        worker.set_capabilities(caps).await;
+        assert_eq!(
+            budget.check("shared-disk-worker", 12),
+            Err(DiskHeadroomRejection::Stale),
+            "fresh telemetry cannot revive a previously captured admission token"
+        );
+        budget.capacity = worker.disk_capacity_observation().await;
+        assert!(budget.check("shared-disk-worker", 12).is_ok());
+        budget.requested_gib = 9;
+        assert_eq!(
+            budget.check("shared-disk-worker", 12),
+            Err(DiskHeadroomRejection::Insufficient {
+                free_gib: 30,
+                required_gib: 31,
+            })
+        );
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(worker.available_slots().await, 1);
     }
 }

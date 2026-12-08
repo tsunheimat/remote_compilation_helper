@@ -19,28 +19,41 @@
 //!    is answered [`FactsMiss::Pending`]; the compiler then runs exactly as
 //!    it would without RABS.
 
-use rabs_cas::digest_set::{DigestRequest, StreamingObjectWriter};
+use crate::coord::live_dependency::canonical::CanonicalGeneratedRoot;
+use rabs_cas::digest_set::DigestRequest;
+#[cfg(test)]
+use rabs_cas::digest_set::StreamingObjectWriter;
 use rabs_key::canonical::CanonicalEncoder;
 use rabs_key::live_dependency::{
     DependencyActionPlan, DependencyDirectoryFact, DependencySourceKind, ExternFact, ToolchainFacts,
 };
 use rabs_key::typed_digest::compute;
-use rabs_protocol::result_identity::TypedDigest;
+use rabs_protocol::input_evidence::{
+    ActionInputManifest, DirectoryEnumeration, InputFileType, PositiveInput,
+};
+use rabs_protocol::raw_bytes::RawBytes;
+use rabs_protocol::result_identity::{ObjectId, TypedDigest};
 use rabs_sandbox::snapshot_capture::{
     MemberDisposition, MemberKind, SealedSourceSnapshot, capture_sealed_source, member_disposition,
 };
-use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod dependency_artifacts;
 mod package_capture;
 mod stable_file;
 mod toolchain_hashing;
 mod toolchain_observation;
 mod toolchain_probe;
+mod toolchain_runtime;
+
+pub(crate) use dependency_artifacts::RetainedDependencyArtifact;
+use dependency_artifacts::{MAX_DEPENDENCY_BYTES, MAX_DEPENDENCY_FILES};
+pub use stable_file::{FileSig, digest_stable, read_stable};
+use stable_file::{digest_stable_at, lstat_regular};
 
 /// Domain of the sysroot tree digest.
 pub const DOMAIN_SYSROOT_TREE: &str = "rabs.live-dependency.sysroot-tree.v1";
@@ -49,53 +62,28 @@ pub const PACKAGE_ROOT: &str = "package";
 /// Separate sealed root for compiler inputs produced by a Cargo build script.
 pub const GENERATED_ROOT: &str = "generated";
 
+/// A separate root in the same coherent snapshot for each propagated OUT_DIR.
+pub fn native_snapshot_root(index: usize) -> String {
+    format!("native-{index:04}")
+}
+
 /// Largest package tree the lane captures at all.
 const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// Packages up to this size are captured on the request path.
 const SYNCHRONOUS_PACKAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// Most files one package may contain.
 const MAX_PACKAGE_FILES: usize = 20_000;
-/// Bound on memoized file digests before the memo is reset.
+/// Maximum number of file generations with a retained digest.
 const MAX_MEMOIZED_FILES: usize = 65_536;
+/// Bound simultaneous dependency digest reservations independently of memo retention.
+const MAX_DEPENDENCY_READS: usize = 128;
 /// Bound on retained package snapshots (their bytes stay in memory).
 const MAX_RETAINED_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 /// A failed toolchain probe is retried after this long.
 const PROBE_RETRY: Duration = Duration::from_secs(30);
 /// Concurrent background warms (each hashes a lot of bytes).
 const MAX_WARMING: usize = 2;
-const MAX_DEPENDENCY_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_DEPENDENCY_FILES: usize = 4096;
 const MAX_DEPENDENCY_MEMOS: usize = 128;
-
-/// Identity of one filesystem object at one moment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FileSig {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
-}
-
-impl FileSig {
-    /// The identity recorded in `meta`.
-    #[must_use]
-    pub fn of(meta: &std::fs::Metadata) -> Self {
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.size(),
-            mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-            ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-        }
-    }
-
-    /// Logical byte length.
-    #[must_use]
-    pub const fn size(&self) -> u64 {
-        self.size
-    }
-}
 
 /// Why a fact is not available for this request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,64 +101,6 @@ impl std::fmt::Display for FactsMiss {
             Self::Refused(detail) => write!(f, "facts-refused: {detail}"),
         }
     }
-}
-
-fn lstat_regular(path: &Path) -> std::io::Result<FileSig> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    Ok(FileSig::of(&meta))
-}
-
-/// Read a whole regular file through one descriptor whose identity must
-/// not move during the read. `max_bytes` bounds the allocation.
-///
-/// # Errors
-/// I/O failures, non-regular files, oversized files, or identity movement.
-pub fn read_stable(path: &Path, max_bytes: u64) -> std::io::Result<(FileSig, Vec<u8>)> {
-    stable_file::read_at(path, lstat_regular(path)?, max_bytes)
-}
-
-/// Stream-hash a regular file into its CAS object identity, with the same
-/// identity discipline as [`read_stable`].
-///
-/// # Errors
-/// As [`read_stable`].
-pub fn digest_stable(path: &Path) -> std::io::Result<(FileSig, TypedDigest)> {
-    digest_stable_at(path, lstat_regular(path)?)
-}
-
-fn digest_stable_at(
-    path: &Path,
-    before: FileSig,
-) -> Result<(FileSig, TypedDigest), std::io::Error> {
-    let mut file = stable_file::open(path, before)?;
-    let mut writer = StreamingObjectWriter::new(DigestRequest::default(), Some(before.size));
-    let mut buffer = vec![0_u8; 256 * 1024];
-    let mut remaining = before.size;
-    while remaining > 0 {
-        let limit =
-            usize::try_from(remaining.min(buffer.len() as u64)).map_err(std::io::Error::other)?;
-        let read = file.read(&mut buffer[..limit])?;
-        if read == 0 {
-            return Err(std::io::Error::other("file shrank while it was hashed"));
-        }
-        writer
-            .write(&buffer[..read])
-            .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
-        remaining -= read as u64;
-    }
-    let mut extra = [0_u8; 1];
-    if file.read(&mut extra)? != 0 {
-        return Err(std::io::Error::other("file grew while it was hashed"));
-    }
-    stable_file::verify(&file, path, before)?;
-    let digest = writer
-        .finish()
-        .map_err(|error| std::io::Error::other(format!("{error:?}")))?
-        .atp_content_id;
-    Ok((before, digest))
 }
 
 /// Files and directory generations observed BEFORE running either probe.
@@ -228,7 +158,10 @@ fn toolchain_entries(directory: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-fn observe_toolchain_inputs(compiler: &Path, sysroot: &Path) -> Result<ToolchainInputs, String> {
+fn observe_toolchain_inputs(
+    compiler: &Path,
+    sysroot: &Path,
+) -> Result<(ToolchainInputs, toolchain_runtime::Aliases), String> {
     let compiler_sig = lstat_regular(compiler).map_err(|error| format!("compiler: {error}"))?;
     let mut inputs = ToolchainInputs {
         compiler: (compiler.to_path_buf(), compiler_sig),
@@ -246,20 +179,11 @@ fn observe_toolchain_inputs(compiler: &Path, sysroot: &Path) -> Result<Toolchain
     ] {
         inputs.record_directory(&root)?;
     }
-    // Preserve the existing Linux runtime-library selection and key order.
-    // A selected symlink or unreadable file can no longer disappear from
-    // the closure just because lstat_regular failed.
-    for path in toolchain_entries(&lib)? {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or("non-UTF-8 toolchain runtime entry")?;
-        if name.contains(".so") {
-            let sig = lstat_regular(&path)
-                .map_err(|error| format!("toolchain runtime {name}: {error}"))?;
-            inputs.runtime_libraries.push((path, sig));
-        }
-    }
+    // SONAME aliases are admitted only through a closed sibling-link profile.
+    // Terminal files retain the existing selected-name order and stable hasher;
+    // the separate alias witness binds their layout and original generations.
+    let runtime = toolchain_runtime::observe(&lib)?;
+    inputs.runtime_libraries = runtime.files;
     let mut pending = Vec::new();
     for target in toolchain_entries(&rustlib)? {
         let meta = std::fs::symlink_metadata(&target)
@@ -297,10 +221,10 @@ fn observe_toolchain_inputs(compiler: &Path, sysroot: &Path) -> Result<Toolchain
         }
     }
     inputs.sysroot_files.sort_by(|a, b| a.0.cmp(&b.0));
-    if !inputs.still_current() {
+    if !inputs.still_current() || !runtime.aliases.still_current() {
         return Err("toolchain inputs changed during enumeration".into());
     }
-    Ok(inputs)
+    Ok((inputs, runtime.aliases))
 }
 
 /// A probed toolchain plus its complete observed file/directory closure.
@@ -308,11 +232,14 @@ fn observe_toolchain_inputs(compiler: &Path, sysroot: &Path) -> Result<Toolchain
 struct ProbedToolchain {
     facts: ToolchainFacts,
     inputs: ToolchainInputs,
+    runtime_aliases: toolchain_runtime::Aliases,
 }
 
 impl ProbedToolchain {
     fn still_current(&self) -> bool {
-        self.inputs.still_current()
+        self.runtime_aliases.still_current()
+            && self.inputs.still_current()
+            && self.runtime_aliases.still_current()
     }
 }
 
@@ -326,6 +253,31 @@ pub struct ToolchainGuard {
 }
 
 impl ToolchainGuard {
+    /// The original sysroot observed for this request, never a refreshed probe.
+    #[must_use]
+    pub fn sysroot(&self) -> &Path {
+        // Admission constructs guards only for <sysroot>/bin/rustc.
+        self.observed
+            .inputs
+            .compiler
+            .0
+            .parent()
+            .and_then(Path::parent)
+            .expect("admitted compiler has a sysroot")
+    }
+
+    /// Exact file membership in the sysroot observation used by this request's
+    /// key. A path merely residing below the sysroot is not a captured input.
+    /// The caller must still revalidate this guard before and after capture.
+    #[must_use]
+    pub(crate) fn contains_sysroot_file(&self, path: &Path) -> bool {
+        self.observed
+            .inputs
+            .sysroot_files
+            .binary_search_by(|(observed, _)| observed.as_path().cmp(path))
+            .is_ok()
+    }
+
     /// Recheck the original compiler path and all its observed inputs without
     /// warming, probing, or adopting a newer memo generation.
     ///
@@ -362,10 +314,23 @@ pub struct PackageFacts {
     pub generated_files: Vec<(String, TypedDigest, bool)>,
     /// Exact Cargo build-script stdout record, bound into the action key.
     pub build_script_output: Option<Vec<u8>>,
+    /// Complete propagated native trees, in the planner's sorted root order.
+    pub native: Vec<NativePackageFacts>,
+    /// Every `env!`/`option_env!` name spelled in a captured package or
+    /// generated file (`rabs_key::live_dependency::source_env_reads`),
+    /// sorted: what `dependency-env-v3` keys among ambient variables.
+    pub source_env_reads: Vec<String>,
     source_kind: DependencySourceKind,
     members: Vec<(String, MemberSig)>,
     generated: Option<GeneratedObservation>,
+    native_observations: Vec<GeneratedObservation>,
     bytes: u64,
+}
+
+#[derive(Debug)]
+pub struct NativePackageFacts {
+    pub files: Vec<(String, TypedDigest, bool)>,
+    pub build_script_output: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -377,6 +342,9 @@ enum MemberSig {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GeneratedObservation {
     root: PathBuf,
+    // Cargo writes the compiler-visible spelling. Ordinary execution uses
+    // `root`; canonical execution retains a driver-owned logical name here.
+    record_root: PathBuf,
     members: Vec<(String, MemberSig)>,
     // Unlike compiler output directories this is a read-only input tree.
     // Retain every directory generation to detect transient added inputs.
@@ -386,6 +354,152 @@ struct GeneratedObservation {
 }
 
 impl PackageFacts {
+    /// Exact directory topology from the same sealed image as the generated
+    /// file bytes. Root and empty directory listings are semantic inputs too:
+    /// `empty/../value.rs` cannot be opened unless `empty` actually exists.
+    pub fn generated_directory_enumerations(
+        &self,
+        plan: &DependencyActionPlan,
+    ) -> Result<Vec<DirectoryEnumeration>, String> {
+        match (
+            self.snapshot.manifest(GENERATED_ROOT),
+            plan.generated_root.as_ref(),
+        ) {
+            (None, None) => return Ok(Vec::new()),
+            (Some(_), Some(_)) => {}
+            _ => return Err("generated directory capture differs from the action plan".into()),
+        }
+        self.directory_enumerations(GENERATED_ROOT, &plan.generated_virtual_root())
+    }
+
+    /// Complete workspace membership from the exact sealed bytes used for this
+    /// fresh execution. Sibling packages and empty directories remain inputs.
+    pub fn source_directory_enumerations(
+        &self,
+        plan: &DependencyActionPlan,
+    ) -> Result<Vec<DirectoryEnumeration>, String> {
+        if !self.source_kind.is_workspace()
+            || plan.source_kind != self.source_kind
+            || !plan.canonical_cargo
+            || plan.source_root != rabs_sandbox::layout::WORKSPACE
+        {
+            return Err(
+                "workspace directory capture requires its retained execution profile".into(),
+            );
+        }
+        self.directory_enumerations(PACKAGE_ROOT, &plan.source_virtual_root())
+    }
+
+    /// Bind every propagated tree and its completed Cargo stdout record to the
+    /// action's input evidence. The record is evidence, not a compiler mount.
+    pub fn append_native_inputs(
+        &self,
+        plan: &DependencyActionPlan,
+        inputs: &mut ActionInputManifest,
+    ) -> Result<(), String> {
+        if self.native.len() != plan.native_roots.len()
+            || self.native_observations.len() != plan.native_roots.len()
+        {
+            return Err("native input capture differs from the action plan".into());
+        }
+        for (index, (native, observed)) in self
+            .native
+            .iter()
+            .zip(&self.native_observations)
+            .enumerate()
+        {
+            if observed.record_root != Path::new(&plan.native_roots[index]) {
+                return Err("native input record differs from the canonical root".into());
+            }
+            inputs
+                .directory_enumerations
+                .extend(self.directory_enumerations(
+                    &native_snapshot_root(index),
+                    &plan.native_input_virtual_root(index),
+                )?);
+            inputs
+                .inputs
+                .extend(
+                    native
+                        .files
+                        .iter()
+                        .map(|(relative, object, executable)| PositiveInput {
+                            virtual_path: RawBytes::new(
+                                plan.native_input_virtual_path(index, relative).into_bytes(),
+                            ),
+                            object: ObjectId(object.clone()),
+                            file_type: InputFileType::Regular,
+                            executable: *executable,
+                            symlink_resolution: Vec::new(),
+                        }),
+                );
+            let record = rabs_cas::digest_set::digest_set(
+                &native.build_script_output,
+                DigestRequest::default(),
+                None,
+            )
+            .map_err(|error| format!("native Cargo record digest: {error:?}"))?;
+            inputs.inputs.push(PositiveInput {
+                virtual_path: RawBytes::new(plan.native_record_virtual_path(index).into_bytes()),
+                object: ObjectId(record.atp_content_id),
+                file_type: InputFileType::Regular,
+                executable: false,
+                symlink_resolution: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    fn directory_enumerations(
+        &self,
+        root: &str,
+        virtual_root: &str,
+    ) -> Result<Vec<DirectoryEnumeration>, String> {
+        let captured = self
+            .snapshot
+            .manifest(root)
+            .ok_or("input root was not captured")?;
+        let mut directories = BTreeMap::<String, Vec<RawBytes>>::new();
+        directories.insert(String::new(), Vec::new());
+        for (path, member) in &captured.members {
+            match member {
+                MemberKind::Directory => {
+                    directories.insert(path.clone(), Vec::new());
+                }
+                MemberKind::Regular { .. } => {}
+                MemberKind::Symlink { .. } => {
+                    return Err("input directory capture contains a symlink".into());
+                }
+            }
+        }
+        rabs_sandbox::generated_source::validate_generated_directories(
+            &directories
+                .keys()
+                .filter(|path| !path.is_empty())
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| format!("input directory capture: {error}"))?;
+        for path in captured.members.keys() {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            directories
+                .get_mut(parent)
+                .ok_or("input directory capture is missing a parent")?
+                .push(RawBytes::new(name.as_bytes().to_vec()));
+        }
+        Ok(directories
+            .into_iter()
+            .map(|(relative, entries)| DirectoryEnumeration {
+                virtual_path: RawBytes::new(if relative.is_empty() {
+                    virtual_root.as_bytes().to_vec()
+                } else {
+                    format!("{virtual_root}/{relative}").into_bytes()
+                }),
+                entries,
+            })
+            .collect())
+    }
+
     /// Re-walk `root` and require exactly the captured members with the
     /// captured identities. Used after the compiler ran against the live
     /// tree: a result is only publishable if its inputs never moved.
@@ -394,10 +508,10 @@ impl PackageFacts {
     /// A description of the first difference.
     pub fn verify_unchanged(&self, root: &Path) -> Result<(), String> {
         let (members, _) = walk_package(root, self.source_kind)?;
-        if let Some(generated) = &self.generated
-            && observe_generated(&generated.root)?.0 != *generated
-        {
-            return Err("generated inputs changed during execution".into());
+        for generated in self.generated.iter().chain(&self.native_observations) {
+            if observe_generated(&generated.root, &generated.record_root)?.0 != *generated {
+                return Err("generated inputs changed during execution".into());
+            }
         }
         if members == self.members {
             Ok(())
@@ -409,9 +523,23 @@ impl PackageFacts {
     /// Generated inputs must never alias directories or files the compiler
     /// or a cache installation can write. Rechecked at both delivery gates.
     pub fn verify_generated_disjoint(&self, plan: &DependencyActionPlan) -> Result<(), String> {
-        let Some(generated) = &self.generated else {
+        match (&self.generated, &plan.generated_root) {
+            (None, None) => {}
+            (Some(generated), Some(root)) if generated.root == Path::new(root) => {}
+            _ => return Err("generated inputs differ from the observed compiler plan".into()),
+        }
+        if self.native_observations.len() != plan.native_roots.len()
+            || self
+                .native_observations
+                .iter()
+                .zip(&plan.native_roots)
+                .any(|(observed, root)| observed.root != Path::new(root))
+        {
+            return Err("native inputs differ from the observed compiler plan".into());
+        }
+        if self.generated.is_none() && self.native_observations.is_empty() {
             return Ok(());
-        };
+        }
         let output = std::fs::symlink_metadata(&plan.out_dir)
             .map_err(|error| format!("output directory: {error}"))?;
         let source = std::fs::symlink_metadata(&plan.source_root)
@@ -419,31 +547,36 @@ impl PackageFacts {
         if !output.is_dir() || !source.is_dir() {
             return Err("source/output root is not a real directory".into());
         }
-        for other in [&plan.out_dir, &plan.source_root] {
-            let canonical = std::fs::canonicalize(other)
-                .map_err(|error| format!("source/output topology: {error}"))?;
-            if generated.root.starts_with(&canonical) || canonical.starts_with(&generated.root) {
-                return Err("generated input tree overlaps source or compiler output".into());
+        for generated in self.generated.iter().chain(&self.native_observations) {
+            for other in [&plan.out_dir, &plan.source_root] {
+                let canonical = std::fs::canonicalize(other)
+                    .map_err(|error| format!("source/output topology: {error}"))?;
+                if generated.root.starts_with(&canonical) || canonical.starts_with(&generated.root)
+                {
+                    return Err("generated input tree overlaps source or compiler output".into());
+                }
             }
-        }
-        for (_, sig) in &generated.directories {
-            if [(output.dev(), output.ino()), (source.dev(), source.ino())]
-                .contains(&(sig.dev, sig.ino))
-            {
-                return Err("generated input directory aliases source or compiler output".into());
+            for (_, sig) in &generated.directories {
+                if [(output.dev(), output.ino()), (source.dev(), source.ino())]
+                    .contains(&(sig.dev, sig.ino))
+                {
+                    return Err(
+                        "generated input directory aliases source or compiler output".into(),
+                    );
+                }
             }
-        }
-        for name in plan.output_names() {
-            let path = Path::new(&plan.out_dir).join(name);
-            let meta = match std::fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(format!("output identity: {error}")),
-            };
-            if [(generated.script_output.1.dev, generated.script_output.1.ino), (generated.root_output.1.dev, generated.root_output.1.ino)].contains(&(meta.dev(), meta.ino())) || generated.members.iter().any(|(_, member)| {
+            for name in plan.output_names() {
+                let path = Path::new(&plan.out_dir).join(name);
+                let meta = match std::fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(format!("output identity: {error}")),
+                };
+                if [(generated.script_output.1.dev, generated.script_output.1.ino), (generated.root_output.1.dev, generated.root_output.1.ino)].contains(&(meta.dev(), meta.ino())) || generated.members.iter().any(|(_, member)| {
                 matches!(member, MemberSig::File(sig) if sig.dev == meta.dev() && sig.ino == meta.ino())
             }) {
                 return Err("generated input aliases a declared compiler output".into());
+            }
             }
         }
         Ok(())
@@ -456,7 +589,7 @@ impl PackageFacts {
 pub struct DependencyFacts {
     /// Pure facts bound to the action key, in first-use directory order.
     pub directories: Vec<DependencyDirectoryFact>,
-    roots: Vec<(PathBuf, Vec<String>)>,
+    roots: DependencyRoots,
     members: Vec<Vec<(String, FileSig)>>,
     output: DependencyOutput,
     // Each root must remain the same real directory. Its generation is NOT
@@ -468,9 +601,108 @@ pub struct DependencyFacts {
     // remove them during a build; another local writer could, as it could
     // equally rewrite package sources the instant after a check.
     root_identities: Vec<(u64, u64)>,
+    artifact_bytes: dependency_artifacts::ArtifactCache,
 }
 
 impl DependencyFacts {
+    /// Original path, generation and object identity of every retained Rust
+    /// candidate. These observations do not establish committed provenance.
+    pub(crate) fn candidate_generations(
+        &self,
+    ) -> Result<Vec<(PathBuf, FileSig, TypedDigest)>, String> {
+        self.verify_unchanged()?;
+        if self.roots.len() != self.members.len() || self.roots.len() != self.directories.len() {
+            return Err("dependency candidate observation is incomplete".into());
+        }
+        let mut candidates = Vec::new();
+        for ((root, _, _), (members, directory)) in self
+            .roots
+            .iter()
+            .zip(self.members.iter().zip(&self.directories))
+        {
+            if root.to_str() != Some(directory.path.as_str())
+                || members.len() != directory.artifacts.len()
+            {
+                return Err(
+                    "dependency candidate facts differ from their original inventory".into(),
+                );
+            }
+            for ((name, signature), fact) in members.iter().zip(&directory.artifacts) {
+                let path = root.join(name);
+                if path.to_str() != Some(fact.path.as_str())
+                    || candidates.len() >= MAX_DEPENDENCY_FILES
+                {
+                    return Err("dependency candidate path or count is invalid".into());
+                }
+                candidates.push((path, *signature, fact.content_digest.clone()));
+            }
+        }
+        self.verify_unchanged()?;
+        Ok(candidates)
+    }
+
+    /// Retain the exact candidate bytes for a remote metadata action.
+    ///
+    /// Paths are relative to the shared source transfer manifest:
+    /// `dependencies/{first-use-directory-index:04}/{basename}`. Empty roots
+    /// contribute no files but keep their index, so the execution context can
+    /// reproduce every original search directory without reordering it.
+    ///
+    /// This acquisition runs after remote acceptance in the bounded execution
+    /// lane. It does not borrow cached digests as permission to upload newer
+    /// bytes: each descriptor, path, content digest and complete inventory is
+    /// checked against the observation used to compute this action's key.
+    pub(crate) fn retained_artifacts(
+        &self,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Vec<(String, Arc<RetainedDependencyArtifact>)>, String> {
+        if stopped() {
+            return Err("dependency artifact retention cancelled".into());
+        }
+        self.verify_unchanged()?;
+        if self.roots.len() != self.members.len() || self.roots.len() != self.directories.len() {
+            return Err("retained dependency inventory is incomplete".into());
+        }
+        let mut retained = Vec::new();
+        let mut remaining = MAX_DEPENDENCY_BYTES;
+        for (index, ((root, _, _), (members, directory))) in self
+            .roots
+            .iter()
+            .zip(self.members.iter().zip(&self.directories))
+            .enumerate()
+        {
+            if root.to_str() != Some(directory.path.as_str())
+                || members.len() != directory.artifacts.len()
+            {
+                return Err("retained dependency facts differ from the captured inventory".into());
+            }
+            for ((name, signature), fact) in members.iter().zip(&directory.artifacts) {
+                if retained.len() >= MAX_DEPENDENCY_FILES {
+                    return Err("retained dependency file count exceeds its bound".into());
+                }
+                let path = root.join(name);
+                if path.to_str() != Some(fact.path.as_str()) {
+                    return Err("retained dependency candidate path differs from its key".into());
+                }
+                remaining = remaining
+                    .checked_sub(signature.size)
+                    .ok_or("retained dependency bytes exceed their bound")?;
+                let artifact = self.artifact_bytes.acquire(
+                    &path,
+                    *signature,
+                    &fact.content_digest,
+                    &stopped,
+                )?;
+                retained.push((format!("dependencies/{index:04}/{name}"), artifact));
+            }
+        }
+        if stopped() {
+            return Err("dependency artifact retention cancelled".into());
+        }
+        self.verify_unchanged()?;
+        Ok(retained)
+    }
+
     /// Refuse changes to any candidate, member name, root or root type.
     pub fn verify_unchanged(&self) -> Result<(), String> {
         let (members, _) = walk_dependencies(&self.roots)?;
@@ -485,14 +717,50 @@ impl DependencyFacts {
     }
 }
 
-type DependencyRoots = Vec<(PathBuf, Vec<String>)>;
+// Real root, excluded owned outputs, and exact --extern rlib basenames.
+// Selection belongs to the observation identity as well as its rechecks:
+// a metadata-only waiter must not lend its projected inventory to an
+// invocation that explicitly consumes an archive in the same directory.
+type DependencyRoots = Vec<(PathBuf, Vec<String>, Vec<String>)>;
 type DependencyMembers = Vec<Vec<(String, FileSig)>>;
 type DependencyOutput = (PathBuf, Vec<String>);
+
+fn dependency_roots(plan: &DependencyActionPlan) -> DependencyRoots {
+    use rabs_key::live_dependency::PlannedExtern;
+    plan.dependency_dirs
+        .iter()
+        .map(|root| {
+            let mut explicit_rlibs: Vec<String> = plan
+                .externs
+                .iter()
+                .filter_map(|entry| match entry {
+                    PlannedExtern::File { path, .. } => {
+                        let (parent, name) = path.rsplit_once('/')?;
+                        (parent == root.as_str() && name.ends_with(".rlib"))
+                            .then(|| name.to_owned())
+                    }
+                    PlannedExtern::Toolchain { .. } => None,
+                })
+                .collect();
+            explicit_rlibs.sort();
+            explicit_rlibs.dedup();
+            (
+                PathBuf::from(root),
+                if root == &plan.out_dir {
+                    plan.output_names()
+                } else {
+                    Vec::new()
+                },
+                explicit_rlibs,
+            )
+        })
+        .collect()
+}
 
 fn dependency_root_identities(roots: &DependencyRoots) -> Result<Vec<(u64, u64)>, String> {
     roots
         .iter()
-        .map(|(root, _)| dependency_root_identity(root))
+        .map(|(root, _, _)| dependency_root_identity(root))
         .collect()
 }
 
@@ -510,7 +778,7 @@ fn reject_dependency_output_aliases(
         if !output.is_dir() {
             return Err("output root is not a real directory".into());
         }
-        for (root, _) in roots {
+        for (root, _, _) in roots {
             let dependency = std::fs::symlink_metadata(root).map_err(|error| error.to_string())?;
             if root != out_dir
                 && dependency.dev() == output.dev()
@@ -536,17 +804,25 @@ fn reject_dependency_output_aliases(
 }
 
 /// Whether rustc's crate locator can ever consider `name` as a crate.
-/// Every candidate family is `lib<crate>…`; scratch files and ordinary
-/// compiler outputs are therefore excluded before any metadata read.
+/// Candidate families start with `lib`, but so do the ordinary outputs of
+/// crates named `libc`, `libm` or `libloading`. Their dep-info and codegen
+/// intermediates are NOT crate candidates. Exclude only these known suffixes;
+/// interface (.rs), static-library (.a), and unknown lib-prefixed names keep
+/// their conservative refusal in the walker. See rustc_metadata::locator's
+/// prefix AND suffix queries, not just its prefix prefilter.
 ///
-/// Dynamic candidates need one additional class-specific rule below:
-/// Cargo passes an actually consumed proc-macro/dylib as an explicit
-/// `--extern name=/.../libname.so` (or `.dylib`), and action planning
-/// refuses that invocation before filesystem observation. A dynamic artifact
-/// merely sharing `-L dependency` with an admitted metadata-only compile is
-/// consequently not selectable by that compile and must not poison its key.
+/// Dynamic candidates cannot be dismissed as unrelated merely because no
+/// explicit `--extern` names them. A regular metadata dependency can reexport
+/// a procedural macro, which rustc loads transitively from `-L dependency`.
+/// That macro can read files or environment values absent from dep-info. Until
+/// the complete transitive macro closure is proven, these directories must
+/// refuse live serving even for a metadata-only consumer.
 fn crate_locator_may_open(name: &std::ffi::OsStr) -> bool {
-    name.as_encoded_bytes().starts_with(b"lib")
+    let bytes = name.as_encoded_bytes();
+    bytes.starts_with(b"lib")
+        && ![b".d".as_slice(), b".o", b".bc", b".ll", b".s", b".dwo"]
+            .iter()
+            .any(|suffix| bytes.ends_with(suffix))
 }
 
 /// The same real directory, ignoring the generation churn that other
@@ -563,7 +839,7 @@ fn walk_dependencies(roots: &DependencyRoots) -> Result<(DependencyMembers, u64)
     let mut inventories = Vec::new();
     let mut bytes = 0_u64;
     let mut count = 0_usize;
-    for (root, excluded_outputs) in roots {
+    for (root, excluded_outputs, explicit_rlibs) in roots {
         let before = dependency_root_identity(root)?;
         let mut members = Vec::new();
         for entry in std::fs::read_dir(root).map_err(|e| e.to_string())? {
@@ -579,12 +855,13 @@ fn walk_dependencies(roots: &DependencyRoots) -> Result<(DependencyMembers, u64)
             if excluded_outputs.contains(&name) {
                 continue;
             }
-            // Actual dynamic extern consumption is refused by the planner.
-            // Shared Cargo dependency directories still contain proc-macro
-            // outputs for unrelated units; those files cannot be selected by
-            // this admitted metadata-only invocation, so they are not inputs.
+            // An admitted regular --extern may reexport a proc macro. The
+            // dynamic artifact is executable input even when it is absent
+            // from argv, and hashing its bytes would not close its reads.
             if name.ends_with(".so") || name.ends_with(".dylib") {
-                continue;
+                return Err(format!(
+                    "dynamic dependency candidate {name} may provide an untracked transitive procedural macro"
+                ));
             }
             count += 1;
             if count > MAX_DEPENDENCY_FILES {
@@ -592,9 +869,8 @@ fn walk_dependencies(roots: &DependencyRoots) -> Result<(DependencyMembers, u64)
             }
             let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
             // Interface (`.rs`), static-library and unknown lib-prefixed
-            // candidates remain refusals: unlike unrelated dynamic outputs,
-            // the admitted class has no earlier argument-level proof that
-            // rustc cannot select these names.
+            // candidates remain refusals: the admitted class has no proof
+            // that rustc cannot select these names.
             if !meta.is_file() || !(name.ends_with(".rlib") || name.ends_with(".rmeta")) {
                 return Err(format!("unsupported dependency directory member {name}"));
             }
@@ -603,7 +879,7 @@ fn walk_dependencies(roots: &DependencyRoots) -> Result<(DependencyMembers, u64)
         if dependency_root_identity(root)? != before {
             return Err("dependency directory changed while enumerating".into());
         }
-        let members = metadata_shadowed_rlibs_removed(members)?;
+        let members = metadata_shadowed_rlibs_removed(members, explicit_rlibs)?;
         for (_, sig) in &members {
             bytes = bytes
                 .checked_add(sig.size)
@@ -626,8 +902,12 @@ fn walk_dependencies(roots: &DependencyRoots) -> Result<(DependencyMembers, u64)
 /// `.rmeta`, so only a non-empty sibling shadows the `.rlib`. An `.rlib`
 /// strictly OLDER than its `.rmeta` comes from a different compile than the
 /// metadata and might still be selected by hash: refuse that mixed pair.
+/// This search-path optimization does NOT apply to an archive named by an
+/// exact `--extern`: rustc's exact-path lookup does not discover its sibling
+/// rmeta. Those bytes remain inputs even if a sibling exists or is newer.
 fn metadata_shadowed_rlibs_removed(
     mut members: Vec<(String, FileSig)>,
+    explicit_rlibs: &[String],
 ) -> Result<Vec<(String, FileSig)>, String> {
     let metadata: BTreeMap<String, FileSig> = members
         .iter()
@@ -635,7 +915,8 @@ fn metadata_shadowed_rlibs_removed(
         .collect();
     let mut kept = Vec::with_capacity(members.len());
     for (name, sig) in members.drain(..) {
-        if let Some(stem) = name.strip_suffix(".rlib")
+        if !explicit_rlibs.contains(&name)
+            && let Some(stem) = name.strip_suffix(".rlib")
             && let Some(rmeta) = metadata.get(stem)
             && rmeta.size > 0
         {
@@ -661,7 +942,7 @@ fn capture_dependencies(
 ) -> Result<DependencyFacts, FactsMiss> {
     let root_identities = dependency_root_identities(&roots).map_err(FactsMiss::Refused)?;
     let mut directories = Vec::new();
-    for ((root, _), inventory) in roots.iter().zip(&members) {
+    for ((root, _, _), inventory) in roots.iter().zip(&members) {
         let mut artifacts = Vec::new();
         for (name, sig) in inventory {
             let path = root.join(name);
@@ -687,6 +968,7 @@ fn capture_dependencies(
         members,
         output,
         root_identities,
+        artifact_bytes: facts.artifact_bytes.clone(),
     };
     captured.verify_unchanged().map_err(FactsMiss::Refused)?;
     Ok(captured)
@@ -759,7 +1041,10 @@ fn walk_package(
     Ok((members, total))
 }
 
-fn observe_generated(root: &Path) -> Result<(GeneratedObservation, u64), String> {
+fn observe_generated(
+    root: &Path,
+    record_root: &Path,
+) -> Result<(GeneratedObservation, u64), String> {
     // A lexical root reached through an ancestor symlink may overlap the
     // compiler's writable tree despite the planner's disjoint-path check.
     for ancestor in root.ancestors() {
@@ -821,7 +1106,12 @@ fn observe_generated(root: &Path) -> Result<(GeneratedObservation, u64), String>
     let root_output = run.join("root-output");
     let (root_sig, root_bytes) = read_stable(&root_output, 64 * 1024)
         .map_err(|error| format!("build-script root-output: {error}"))?;
-    if root_bytes != root.to_str().ok_or("non-UTF-8 generated root")?.as_bytes() {
+    if root_bytes
+        != record_root
+            .to_str()
+            .ok_or("non-UTF-8 generated record root")?
+            .as_bytes()
+    {
         return Err("Cargo build-script record names a different OUT_DIR".into());
     }
     let script_output = run.join(script_record);
@@ -833,6 +1123,7 @@ fn observe_generated(root: &Path) -> Result<(GeneratedObservation, u64), String>
     Ok((
         GeneratedObservation {
             root: root.to_path_buf(),
+            record_root: record_root.to_path_buf(),
             members,
             directories,
             script_output: (script_output, script_sig),
@@ -852,24 +1143,21 @@ fn captured_files(
     let manifest = snapshot
         .manifest(logical_root)
         .ok_or("capture lost its root")?;
-    let captured_count = manifest
-        .members
-        .values()
-        .filter(|member| matches!(member, MemberKind::Regular { .. }))
-        .count();
-    let observed_count = observed
-        .iter()
-        .filter(|(_, sig)| matches!(sig, MemberSig::File(_)))
-        .count();
-    if captured_count != observed_count
-        || manifest
-            .members
-            .values()
-            .any(|member| matches!(member, MemberKind::Symlink { .. }))
+    if manifest.members.len() != observed.len()
+        || manifest.members.iter().zip(observed).any(
+            |((captured_path, captured), (observed_path, observed))| {
+                captured_path != observed_path
+                    || !matches!(
+                        (captured, observed),
+                        (MemberKind::Directory, MemberSig::Directory)
+                            | (MemberKind::Regular { .. }, MemberSig::File(_))
+                    )
+            },
+        )
     {
         return Err("capture does not cover the complete input tree".into());
     }
-    let mut files = Vec::with_capacity(captured_count);
+    let mut files = Vec::new();
     for (relative, member) in &manifest.members {
         if let MemberKind::Regular { mode, .. } = member {
             let bytes = snapshot
@@ -884,22 +1172,59 @@ fn captured_files(
     Ok(files)
 }
 
+/// The environment names every sealed regular file of `roots` spells in an
+/// `env!`/`option_env!` literal. Any file may be `include!`d, so none is
+/// skipped by extension; a spurious name only keys more.
+fn sealed_env_reads(snapshot: &SealedSourceSnapshot, roots: &[&str]) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for root in roots {
+        let Some(manifest) = snapshot.manifest(root) else {
+            continue;
+        };
+        for (relative, member) in &manifest.members {
+            if matches!(member, MemberKind::Regular { .. })
+                && let Some(bytes) = snapshot.file_bytes(root, relative)
+            {
+                names.extend(rabs_key::live_dependency::source_env_reads(bytes));
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 fn capture_package(
     root: &Path,
     source_kind: DependencySourceKind,
     generated_root: Option<&Path>,
+    generated_record_root: Option<&Path>,
+    native_roots: &[(PathBuf, PathBuf)],
 ) -> Result<PackageFacts, String> {
+    if native_roots.len() > rabs_key::live_dependency::remote::MAX_CANONICAL_NATIVE_ROOTS {
+        return Err("too many propagated native input trees".into());
+    }
     let (before, bytes) = walk_package(root, source_kind)?;
-    let (generated, generated_bytes) = match generated_root {
-        Some(root) => {
-            let (observation, size) = observe_generated(root)?;
+    let (generated, generated_bytes) = match (generated_root, generated_record_root) {
+        (Some(root), Some(record_root)) => {
+            let (observation, size) = observe_generated(root, record_root)?;
             (Some(observation), size)
         }
-        None => (None, 0),
+        (None, None) => (None, 0),
+        _ => return Err("generated tree lacks its Cargo record binding".into()),
     };
-    let bytes = bytes.saturating_add(generated_bytes);
+    let mut bytes = bytes.saturating_add(generated_bytes);
+    let mut native_observations = Vec::with_capacity(native_roots.len());
+    for (root, record_root) in native_roots {
+        let (observed, size) = observe_generated(root, record_root)?;
+        bytes = bytes.saturating_add(size);
+        native_observations.push(observed);
+    }
     if bytes > MAX_PACKAGE_BYTES
-        || before.len() + generated.as_ref().map_or(0, |tree| tree.members.len())
+        || before.len()
+            + generated.as_ref().map_or(0, |tree| tree.members.len())
+            + native_observations
+                .iter()
+                .map(|tree| tree.members.len())
+                .sum::<usize>()
             > MAX_PACKAGE_FILES
     {
         return Err("combined source and generated inputs exceed capture bounds".into());
@@ -917,6 +1242,9 @@ fn capture_package(
     if let Some(root) = generated_root {
         roots.push((GENERATED_ROOT.to_owned(), root.to_path_buf()));
     }
+    for (index, (root, _)) in native_roots.iter().enumerate() {
+        roots.push((native_snapshot_root(index), root.clone()));
+    }
     let snapshot = capture_sealed_source(&roots, false, 3, MAX_PACKAGE_BYTES)
         .map_err(|error| format!("capture: {error:?}"))?;
     let (after, _) = walk_package(root, source_kind)?;
@@ -930,7 +1258,7 @@ fn capture_package(
             if sig != tree.script_output.1 {
                 return Err("build-script output record changed during capture".into());
             }
-            if observe_generated(&tree.root)?.0 != *tree {
+            if observe_generated(&tree.root, &tree.record_root)?.0 != *tree {
                 return Err("generated inputs changed during capture".into());
             }
             (
@@ -940,15 +1268,40 @@ fn capture_package(
         }
         None => (Vec::new(), None),
     };
+    let mut native = Vec::with_capacity(native_observations.len());
+    for (index, tree) in native_observations.iter().enumerate() {
+        let (sig, output) = read_stable(&tree.script_output.0, 1024 * 1024)
+            .map_err(|error| format!("native build-script stdout capture: {error}"))?;
+        if sig != tree.script_output.1
+            || observe_generated(&tree.root, &tree.record_root)?.0 != *tree
+        {
+            return Err("native inputs changed during capture".into());
+        }
+        native.push(NativePackageFacts {
+            files: captured_files(&snapshot, &native_snapshot_root(index), &tree.members)?,
+            build_script_output: output,
+        });
+    }
+    // Revalidate the complete set together after all record reads. No tree may
+    // borrow an earlier observation while another root is being sealed.
+    for tree in generated.iter().chain(&native_observations) {
+        if observe_generated(&tree.root, &tree.record_root)?.0 != *tree {
+            return Err("generated input set changed during capture".into());
+        }
+    }
     let files = captured_files(&snapshot, PACKAGE_ROOT, &before)?;
+    let source_env_reads = sealed_env_reads(&snapshot, &[PACKAGE_ROOT, GENERATED_ROOT]);
     Ok(PackageFacts {
         snapshot: Arc::new(snapshot),
         files,
         generated_files,
         build_script_output,
+        native,
+        source_env_reads,
         source_kind,
         members: before,
         generated,
+        native_observations,
         bytes,
     })
 }
@@ -963,7 +1316,7 @@ fn probe_toolchain(compiler: &Path, env: &[(String, String)]) -> Result<ProbedTo
     let sysroot = bin.parent().ok_or("compiler has no sysroot")?;
     // Probe output, binary bytes and library facts must belong to this one
     // observed generation, not successive stages of a toolchain update.
-    let inputs = observe_toolchain_inputs(compiler, sysroot)?;
+    let (inputs, runtime_aliases) = observe_toolchain_inputs(compiler, sysroot)?;
     // The shared warm pool must not be held forever by a hung version/sysroot
     // child, an inherited pipe, or unbounded diagnostic output. The existing
     // process supervisor owns cleanup before a failed observation is returned.
@@ -997,14 +1350,17 @@ fn probe_toolchain(compiler: &Path, env: &[(String, String)]) -> Result<ProbedTo
     for (relative, digest) in &tree {
         enc.str(relative).str(digest.domain).bytes(&digest.bytes);
     }
+    let mut runtime_libraries = digests.runtime;
+    runtime_aliases.bind_layout(&mut runtime_libraries);
     let probed = ProbedToolchain {
         facts: ToolchainFacts {
             compiler_binary_digest: digests.compiler,
             verbose_version,
             sysroot_root_digest: compute(DOMAIN_SYSROOT_TREE, &enc.finish()),
-            runtime_libraries: digests.runtime,
+            runtime_libraries,
         },
         inputs,
+        runtime_aliases,
     };
     if !probed.still_current() {
         return Err("toolchain inputs changed while it was probed".into());
@@ -1012,17 +1368,80 @@ fn probe_toolchain(compiler: &Path, env: &[(String, String)]) -> Result<ProbedTo
     Ok(probed)
 }
 
+/// A hardlinked Cargo artifact can appear in several inventories. Keep one
+/// digest per exact generation, with its original path for the same-path
+/// fast path. Evict one old generation at capacity, even during long builds.
+#[derive(Debug, Default)]
+struct FileDigests {
+    entries: HashMap<FileSig, (PathBuf, TypedDigest)>,
+    order: VecDeque<FileSig>,
+    reading: HashMap<FileSig, Arc<()>>,
+}
+
+impl FileDigests {
+    fn cached(&self, path: &Path, sig: FileSig) -> Option<(bool, TypedDigest)> {
+        self.entries
+            .get(&sig)
+            .map(|(original, digest)| (original.as_path() != path, digest.clone()))
+    }
+
+    fn insert(&mut self, path: &Path, sig: FileSig, digest: TypedDigest, capacity: usize) {
+        if self.entries.contains_key(&sig) {
+            return;
+        }
+        if self.entries.len() >= capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(sig, (path.to_path_buf(), digest));
+        self.order.push_back(sig);
+    }
+}
+
+/// Own one exact dependency file read, independently of its inventory/output
+/// mapping. Background followers return Pending rather than blocking a warm
+/// thread; foreground followers retain their bounded synchronous read. The
+/// completed digest enters the existing memo before this owner retires;
+/// failure and unwinding release only this reservation's token.
+struct DependencyRead<'a> {
+    files: &'a Mutex<FileDigests>,
+    signature: FileSig,
+    token: Arc<()>,
+}
+
+impl Drop for DependencyRead<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut files) = self.files.lock()
+            && files
+                .reading
+                .get(&self.signature)
+                .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        {
+            files.reading.remove(&self.signature);
+        }
+    }
+}
+
 /// The memoized observation state shared by every edge connection.
 #[derive(Debug, Default)]
 pub struct LiveFacts {
-    files: Mutex<HashMap<PathBuf, (FileSig, TypedDigest)>>,
+    files: Mutex<FileDigests>,
     toolchains: Mutex<HashMap<PathBuf, Slot<ProbedToolchain>>>,
     packages: Mutex<package_capture::PackageMemos>,
     dependencies: Mutex<DependencyMemos>,
+    artifact_bytes: dependency_artifacts::ArtifactCache,
     warming: Mutex<usize>,
 }
 
-type PackageKey = (PathBuf, DependencySourceKind, Option<PathBuf>);
+// Both generated spellings identify an observation. Equal physical bytes
+// cannot lend a memo to another expected Cargo `root-output` record.
+type PackageKey = (
+    PathBuf,
+    DependencySourceKind,
+    Option<PathBuf>,
+    Option<PathBuf>,
+);
 
 /// Host-local memo identity, NOT an action key or serving authority. A
 /// reservation/backoff for one observed inventory must not mask a newer
@@ -1039,11 +1458,76 @@ struct DependencyObservation {
 #[derive(Debug)]
 enum DependencySlot {
     Warming(Arc<()>),
-    Ready(Arc<DependencyFacts>),
-    Failed { reason: String, at: Instant },
+    Ready {
+        captured: Arc<DependencyFacts>,
+        last_used: Instant,
+    },
+    Failed {
+        reason: String,
+        at: Instant,
+    },
+}
+
+impl DependencySlot {
+    /// Retention recency is advisory: the caller has already reobserved every
+    /// dependency candidate and root before looking up this exact generation.
+    fn reuse(&mut self, now: Instant) -> Option<Result<Arc<DependencyFacts>, FactsMiss>> {
+        match self {
+            Self::Ready {
+                captured,
+                last_used,
+            } => {
+                *last_used = (*last_used).max(now);
+                Some(Ok(Arc::clone(captured)))
+            }
+            Self::Warming(_) => Some(Err(FactsMiss::Pending)),
+            Self::Failed { reason, at } if now.saturating_duration_since(*at) < PROBE_RETRY => {
+                Some(Err(FactsMiss::Refused(reason.clone())))
+            }
+            Self::Failed { .. } => None,
+        }
+    }
+
+    fn eviction_rank(&self, now: Instant) -> Option<(u8, Instant)> {
+        match self {
+            Self::Failed { at, .. } if now.saturating_duration_since(*at) >= PROBE_RETRY => {
+                Some((0, *at))
+            }
+            Self::Ready { last_used, .. } => Some((1, *last_used)),
+            Self::Failed { at, .. } => Some((2, *at)),
+            Self::Warming(_) => None,
+        }
+    }
 }
 
 type DependencyMemos = HashMap<Arc<DependencyObservation>, DependencySlot>;
+
+/// At capacity, make room for one observation rather than discarding every
+/// ready inventory. An expired failure for this key already owns its slot.
+/// Active captures are never evicted, including superseded generations.
+fn make_dependency_entry_room(
+    memos: &mut DependencyMemos,
+    incoming: &Arc<DependencyObservation>,
+    now: Instant,
+) -> bool {
+    if memos.contains_key(incoming) {
+        return true;
+    }
+    while memos.len() >= MAX_DEPENDENCY_MEMOS {
+        let victim = memos
+            .iter()
+            .filter_map(|(observation, slot)| {
+                slot.eviction_rank(now)
+                    .map(|rank| (rank, Arc::clone(observation)))
+            })
+            .min_by_key(|(rank, _)| *rank);
+        let Some((_, victim)) = victim else {
+            return false;
+        };
+        memos.remove(&victim);
+    }
+    true
+}
 
 /// One capture owns only its exact observation and reservation token.
 /// Abandonment must not erase another capture or leave a permanent Warming
@@ -1105,7 +1589,10 @@ impl DependencyReservation {
                 Ok(captured) => {
                     memos.insert(
                         Arc::clone(&self.observation),
-                        DependencySlot::Ready(Arc::clone(captured)),
+                        DependencySlot::Ready {
+                            captured: Arc::clone(captured),
+                            last_used: Instant::now(),
+                        },
                     );
                 }
                 Err(FactsMiss::Refused(reason)) if retain_failure => {
@@ -1143,6 +1630,21 @@ struct WarmPermit {
     facts: Arc<LiveFacts>,
 }
 
+impl WarmPermit {
+    /// The work closure owns its capture reservations. Calling it inside the
+    /// permit's thread frame retires that work before releasing shared warm
+    /// capacity, including when a capture unwinds.
+    fn start(self, work: impl FnOnce(&LiveFacts) + Send + 'static) -> bool {
+        std::thread::Builder::new()
+            .name("rabs-facts-warm".to_owned())
+            .spawn(move || {
+                let active_permit = self;
+                work(&active_permit.facts);
+            })
+            .is_ok()
+    }
+}
+
 impl Drop for WarmPermit {
     fn drop(&mut self) {
         if let Ok(mut warming) = self.facts.warming.lock() {
@@ -1166,20 +1668,7 @@ impl LiveFacts {
         self: &Arc<Self>,
         plan: &DependencyActionPlan,
     ) -> Result<Arc<DependencyFacts>, FactsMiss> {
-        let roots: DependencyRoots = plan
-            .dependency_dirs
-            .iter()
-            .map(|root| {
-                (
-                    PathBuf::from(root),
-                    if root == &plan.out_dir {
-                        plan.output_names()
-                    } else {
-                        Vec::new()
-                    },
-                )
-            })
-            .collect();
+        let roots = dependency_roots(plan);
         let (members, _) = walk_dependencies(&roots).map_err(FactsMiss::Refused)?;
         let output = (PathBuf::from(&plan.out_dir), plan.output_names());
         reject_dependency_output_aliases(&roots, &members, &output).map_err(FactsMiss::Refused)?;
@@ -1190,48 +1679,62 @@ impl LiveFacts {
             members,
             root_identities,
         });
-        let reservation = {
+        let (reservation, warm) = {
             let mut memos = self
                 .dependencies
                 .lock()
                 .map_err(|_| FactsMiss::Refused("dependency memo poisoned".into()))?;
-            match memos.get(&observation) {
-                Some(DependencySlot::Ready(captured)) => return Ok(Arc::clone(captured)),
-                Some(DependencySlot::Warming(_)) => return Err(FactsMiss::Pending),
-                Some(DependencySlot::Failed { reason, at }) if at.elapsed() < PROBE_RETRY => {
-                    return Err(FactsMiss::Refused(reason.clone()));
-                }
-                _ => {}
+            let now = Instant::now();
+            if let Some(result) = memos.get_mut(&observation).and_then(|slot| slot.reuse(now)) {
+                return result;
             }
-            if memos.len() >= MAX_DEPENDENCY_MEMOS {
-                memos.retain(|_, slot| matches!(slot, DependencySlot::Warming(_)));
-            }
-            if memos.len() >= MAX_DEPENDENCY_MEMOS {
+            // A request known to need background hashing must own its warm
+            // capacity BEFORE any useful inventory is evicted. The budget
+            // estimate only reads the digest memo, with no filesystem I/O.
+            // Actual foreground reads independently enforce the same budget.
+            let warm =
+                if self.dependency_budget_fits(&observation.members, SYNCHRONOUS_PACKAGE_BYTES) {
+                    None
+                } else {
+                    let Some(permit) = self.reserve_warm() else {
+                        return Err(FactsMiss::Pending);
+                    };
+                    Some(permit)
+                };
+            if !make_dependency_entry_room(&mut memos, &observation, now) {
                 return Err(FactsMiss::Pending);
             }
-            DependencyReservation::insert(self, &mut memos, Arc::clone(&observation))
-        };
-
-        let captured = if self.dependency_budget_fits(
-            &observation.roots,
-            &observation.members,
-            SYNCHRONOUS_PACKAGE_BYTES,
-        ) {
-            capture_dependencies(
-                self,
-                observation.roots.clone(),
-                observation.members.clone(),
-                observation.output.clone(),
-                Some(SYNCHRONOUS_PACKAGE_BYTES),
+            (
+                DependencyReservation::insert(self, &mut memos, Arc::clone(&observation)),
+                warm,
             )
-        } else {
-            Err(FactsMiss::Pending)
         };
-        if !matches!(captured, Err(FactsMiss::Pending)) {
-            return reservation.finish(captured, false);
-        }
 
-        self.start_warm(move |facts| {
+        let warm = match warm {
+            Some(permit) => permit,
+            None => {
+                let captured = capture_dependencies(
+                    self,
+                    observation.roots.clone(),
+                    observation.members.clone(),
+                    observation.output.clone(),
+                    Some(SYNCHRONOUS_PACKAGE_BYTES),
+                );
+                if !matches!(captured, Err(FactsMiss::Pending)) {
+                    return reservation.finish(captured, false);
+                }
+                // A digest evicted after the estimate can exhaust the bounded
+                // foreground read. Continue only with real shared capacity;
+                // otherwise dropping this owner releases its exact inventory.
+                let Some(permit) = self.reserve_warm() else {
+                    return Err(FactsMiss::Pending);
+                };
+                permit
+            }
+        };
+        // Keep the already reserved permit across thread creation. The work
+        // closure retires its inventory owner before the permit is released.
+        warm.start(move |facts| {
             let captured = capture_dependencies(
                 facts,
                 observation.roots.clone(),
@@ -1244,31 +1747,56 @@ impl LiveFacts {
         Err(FactsMiss::Pending)
     }
 
+    /// Reserve the existing shared warm pool without starting a thread. This
+    /// lets cold observation admission precede advisory cache eviction.
+    fn reserve_warm(self: &Arc<Self>) -> Option<WarmPermit> {
+        let mut warming = self.warming.lock().ok()?;
+        if *warming >= MAX_WARMING {
+            return None;
+        }
+        *warming += 1;
+        Some(WarmPermit {
+            facts: Arc::clone(self),
+        })
+    }
+
     /// Scheduling estimate only. The foreground capture independently charges
     /// each actual cache miss, without holding this mutex over filesystem I/O.
-    fn dependency_budget_fits(
-        &self,
-        roots: &DependencyRoots,
-        members: &DependencyMembers,
-        mut budget: u64,
-    ) -> bool {
+    fn dependency_budget_fits(&self, members: &DependencyMembers, mut budget: u64) -> bool {
         let files = self.files.lock().ok();
-        for ((root, _), inventory) in roots.iter().zip(members) {
-            for (name, sig) in inventory {
-                if files
-                    .as_ref()
-                    .and_then(|files| files.get(&root.join(name)))
-                    .is_some_and(|(cached, _)| cached == sig)
-                {
-                    continue;
-                }
-                let Some(remaining) = budget.checked_sub(sig.size) else {
-                    return false;
-                };
-                budget = remaining;
+        let mut cold = HashSet::new();
+        for (_, sig) in members.iter().flatten() {
+            if files
+                .as_ref()
+                .is_some_and(|files| files.entries.contains_key(sig))
+                || !cold.insert(*sig)
+            {
+                continue;
             }
+            let Some(remaining) = budget.checked_sub(sig.size) else {
+                return false;
+            };
+            budget = remaining;
         }
         true
+    }
+
+    /// Callers have already checked the requested path's signature. A new
+    /// spelling must also open successfully in its own right before sharing
+    /// another path's digest. Never hold the memo lock during that open.
+    fn cached_digest(&self, path: &Path, sig: FileSig) -> std::io::Result<Option<TypedDigest>> {
+        let hit = self
+            .files
+            .lock()
+            .ok()
+            .and_then(|files| files.cached(path, sig));
+        let Some((alias, digest)) = hit else {
+            return Ok(None);
+        };
+        if alias {
+            drop(stable_file::open(path, sig)?);
+        }
+        Ok(Some(digest))
     }
 
     /// Charge only a real memo miss, using the inventory's admitted size.
@@ -1279,49 +1807,74 @@ impl LiveFacts {
         expected: FileSig,
         cold_budget: &mut Option<u64>,
     ) -> Result<TypedDigest, FactsMiss> {
+        self.dependency_digest_with(path, expected, cold_budget, digest_stable_at)
+    }
+
+    fn dependency_digest_with(
+        &self,
+        path: &Path,
+        expected: FileSig,
+        cold_budget: &mut Option<u64>,
+        read: impl FnOnce(&Path, FileSig) -> std::io::Result<(FileSig, TypedDigest)>,
+    ) -> Result<TypedDigest, FactsMiss> {
         let now = lstat_regular(path).map_err(|error| FactsMiss::Refused(error.to_string()))?;
         if now != expected {
             return Err(FactsMiss::Refused(
                 "dependency changed after enumeration".into(),
             ));
         }
-        if let Ok(files) = self.files.lock()
-            && let Some((sig, digest)) = files.get(path)
-            && *sig == expected
-        {
-            return Ok(digest.clone());
+        // Lookup and read reservation are atomic, but no filesystem operation
+        // runs under this mutex. In particular an alias must still open using
+        // its OWN name before borrowing the completed generation's digest.
+        let (cached, _reservation) = match self.files.lock() {
+            Ok(mut files) => match files.cached(path, expected) {
+                Some(cached) => (Some(cached), None),
+                None if files.reading.contains_key(&expected) => {
+                    if cold_budget.is_none() {
+                        return Err(FactsMiss::Pending);
+                    }
+                    // A small foreground capture can still complete within
+                    // its byte budget. Turning contention into Pending here
+                    // would forfeit this request's cache lookup/offload. Keep
+                    // the existing owner while allowing that bounded read.
+                    (None, None)
+                }
+                None if files.reading.len() < MAX_DEPENDENCY_READS => {
+                    let token = Arc::new(());
+                    files.reading.insert(expected, Arc::clone(&token));
+                    (
+                        None,
+                        Some(DependencyRead {
+                            files: &self.files,
+                            signature: expected,
+                            token,
+                        }),
+                    )
+                }
+                // Saturated/poisoned advisory state falls back to an ordinary
+                // budgeted verified read. Existing owners are never evicted.
+                None => (None, None),
+            },
+            Err(_) => (None, None),
+        };
+        if let Some((alias, digest)) = cached {
+            if alias {
+                drop(
+                    stable_file::open(path, expected)
+                        .map_err(|error| FactsMiss::Refused(error.to_string()))?,
+                );
+            }
+            return Ok(digest);
         }
         if let Some(remaining) = cold_budget {
             *remaining = remaining
                 .checked_sub(expected.size)
                 .ok_or(FactsMiss::Pending)?;
         }
-        let (sig, digest) = digest_stable_at(path, expected)
-            .map_err(|error| FactsMiss::Refused(error.to_string()))?;
+        let (sig, digest) =
+            read(path, expected).map_err(|error| FactsMiss::Refused(error.to_string()))?;
         self.remember(path, sig, digest.clone());
         Ok(digest)
-    }
-
-    fn start_warm(self: &Arc<Self>, work: impl FnOnce(&Self) + Send + 'static) -> bool {
-        {
-            let Ok(mut warming) = self.warming.lock() else {
-                return false;
-            };
-            if *warming >= MAX_WARMING {
-                return false;
-            }
-            *warming += 1;
-        }
-        let permit = WarmPermit {
-            facts: Arc::clone(self),
-        };
-        std::thread::Builder::new()
-            .name("rabs-facts-warm".to_owned())
-            .spawn(move || {
-                let active_permit = permit;
-                work(&active_permit.facts);
-            })
-            .is_ok()
     }
 
     /// The content digest of a regular file, memoized by identity.
@@ -1330,13 +1883,10 @@ impl LiveFacts {
     /// I/O failures and identity movement while hashing.
     pub fn file_digest(&self, path: &Path) -> std::io::Result<TypedDigest> {
         let now = lstat_regular(path)?;
-        if let Ok(files) = self.files.lock()
-            && let Some((sig, digest)) = files.get(path)
-            && *sig == now
-        {
-            return Ok(digest.clone());
+        if let Some(digest) = self.cached_digest(path, now)? {
+            return Ok(digest);
         }
-        let (sig, digest) = digest_stable(path)?;
+        let (sig, digest) = digest_stable_at(path, now)?;
         self.remember(path, sig, digest.clone());
         Ok(digest)
     }
@@ -1345,10 +1895,7 @@ impl LiveFacts {
     /// exact bytes (ingested outputs, materialized hits).
     pub fn remember(&self, path: &Path, sig: FileSig, digest: TypedDigest) {
         if let Ok(mut files) = self.files.lock() {
-            if files.len() >= MAX_MEMOIZED_FILES {
-                files.clear();
-            }
-            files.insert(path.to_path_buf(), (sig, digest));
+            files.insert(path, sig, digest, MAX_MEMOIZED_FILES);
         }
     }
 
@@ -1408,6 +1955,45 @@ impl LiveFacts {
     ) -> Result<Arc<PackageFacts>, FactsMiss> {
         package_capture::observe(self, root, source_kind, generated_root)
     }
+
+    /// Observe canonical generated inputs through an opaque driver binding.
+    /// The physical plan is for I/O only; its environment and the captured
+    /// Cargo stdout/root-output records keep their exact logical bytes.
+    pub(crate) fn package_canonical(
+        self: &Arc<Self>,
+        physical: &DependencyActionPlan,
+        generated: Option<&CanonicalGeneratedRoot>,
+        native: &[CanonicalGeneratedRoot],
+    ) -> Result<Arc<PackageFacts>, FactsMiss> {
+        let mut recorded = physical
+            .execution_env
+            .iter()
+            .filter(|(name, _)| name == "OUT_DIR")
+            .map(|(_, value)| value.as_str());
+        if !physical.canonical_cargo
+            || physical.generated_root.as_deref().map(Path::new)
+                != generated.map(CanonicalGeneratedRoot::physical)
+            || recorded.next() != generated.and_then(|root| root.logical().to_str())
+            || recorded.next().is_some()
+            || physical.native_roots.len() != native.len()
+            || physical
+                .native_roots
+                .iter()
+                .zip(native)
+                .any(|(root, binding)| Path::new(root) != binding.physical())
+        {
+            return Err(FactsMiss::Refused(
+                "canonical package capture lacks its generated-root binding".into(),
+            ));
+        }
+        package_capture::observe_canonical(
+            self,
+            Path::new(&physical.source_root),
+            physical.source_kind,
+            generated,
+            native,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1415,20 +2001,7 @@ mod tests {
     use super::*;
 
     fn dependency_observation(plan: &DependencyActionPlan) -> Arc<DependencyObservation> {
-        let roots: DependencyRoots = plan
-            .dependency_dirs
-            .iter()
-            .map(|root| {
-                (
-                    PathBuf::from(root),
-                    if root == &plan.out_dir {
-                        plan.output_names()
-                    } else {
-                        Vec::new()
-                    },
-                )
-            })
-            .collect();
+        let roots = dependency_roots(plan);
         let (members, _) = walk_dependencies(&roots).unwrap();
         let output = (PathBuf::from(&plan.out_dir), plan.output_names());
         reject_dependency_output_aliases(&roots, &members, &output).unwrap();
@@ -1472,6 +2045,211 @@ mod tests {
         (dir, plan, paths)
     }
 
+    fn fill_dependency_memos(
+        facts: &Arc<LiveFacts>,
+        root: &Path,
+        plan: &DependencyActionPlan,
+        count: usize,
+    ) -> Vec<(DependencyActionPlan, Arc<DependencyFacts>)> {
+        (0..count)
+            .map(|index| {
+                let mut mapping = plan.clone();
+                mapping.out_dir = root
+                    .join(format!("output-{index}"))
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let captured = facts.dependencies(&mapping).unwrap();
+                (mapping, captured)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dependency_memo_pressure_keeps_recent_hits_and_active_captures() {
+        let (dir, plan, _paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let active_observation = dependency_observation(&plan);
+        let active = dependency_reservation(&facts, &active_observation);
+        let ready = fill_dependency_memos(&facts, dir.path(), &plan, MAX_DEPENDENCY_MEMOS - 1);
+        let before = Instant::now() - Duration::from_secs(2);
+        {
+            let mut memos = facts.dependencies.lock().unwrap();
+            for (index, (mapping, _)) in ready.iter().enumerate() {
+                let DependencySlot::Ready { last_used, .. } =
+                    memos.get_mut(&dependency_observation(mapping)).unwrap()
+                else {
+                    panic!("completed dependency capture must remain ready");
+                };
+                *last_used = before + Duration::from_millis(index as u64);
+            }
+        }
+        // The formerly oldest inventory was just used. The next eviction must
+        // choose output-1, not flush it and every unrelated completed capture.
+        assert!(Arc::ptr_eq(
+            &ready[0].1,
+            &facts.dependencies(&ready[0].0).unwrap()
+        ));
+        let mut incoming = plan.clone();
+        incoming.out_dir = dir
+            .path()
+            .join("incoming-output")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let incoming = facts.dependencies(&incoming).unwrap();
+        incoming.verify_unchanged().unwrap();
+        {
+            let memos = facts.dependencies.lock().unwrap();
+            assert_eq!(memos.len(), MAX_DEPENDENCY_MEMOS);
+            assert!(!memos.contains_key(&dependency_observation(&ready[1].0)));
+            assert!(matches!(memos.get(&active_observation),
+                Some(DependencySlot::Warming(token)) if Arc::ptr_eq(token, &active.token)));
+        }
+        for (index, (mapping, captured)) in ready.iter().enumerate() {
+            if index != 1 {
+                assert!(Arc::ptr_eq(captured, &facts.dependencies(mapping).unwrap()));
+                captured.verify_unchanged().unwrap();
+            }
+        }
+        drop(active);
+        assert_eq!(
+            facts.dependencies.lock().unwrap().len(),
+            MAX_DEPENDENCY_MEMOS - 1
+        );
+    }
+
+    #[test]
+    fn saturated_dependency_warmer_cannot_flush_ready_inventories() {
+        let (dir, plan, _paths) = dependency_budget_fixture(&[17]);
+        let (_cold_dir, cold_plan, cold_paths) =
+            dependency_budget_fixture(&[SYNCHRONOUS_PACKAGE_BYTES + 1]);
+        let facts = LiveFacts::new();
+        let ready = fill_dependency_memos(&facts, dir.path(), &plan, MAX_DEPENDENCY_MEMOS);
+        let permits: Vec<_> = (0..MAX_WARMING)
+            .map(|_| facts.reserve_warm().unwrap())
+            .collect();
+        assert!(matches!(
+            facts.dependencies(&cold_plan),
+            Err(FactsMiss::Pending)
+        ));
+        assert_eq!(
+            facts.dependencies.lock().unwrap().len(),
+            MAX_DEPENDENCY_MEMOS
+        );
+        assert!(
+            !facts
+                .files
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&lstat_regular(&cold_paths[0]).unwrap())
+        );
+        for (mapping, captured) in &ready {
+            assert!(Arc::ptr_eq(captured, &facts.dependencies(mapping).unwrap()));
+        }
+        assert_eq!(*facts.warming.lock().unwrap(), MAX_WARMING);
+        drop(permits);
+        assert_eq!(*facts.warming.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn dependency_pressure_reclaims_expired_failures_before_ready_inventories() {
+        let (dir, plan, _paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let ready = fill_dependency_memos(&facts, dir.path(), &plan, MAX_DEPENDENCY_MEMOS);
+        let expired = dependency_observation(&ready[0].0);
+        let recent = dependency_observation(&ready[1].0);
+        let now = Instant::now();
+        {
+            let mut memos = facts.dependencies.lock().unwrap();
+            memos.insert(
+                Arc::clone(&expired),
+                DependencySlot::Failed {
+                    reason: "expired observation failure".into(),
+                    at: now - PROBE_RETRY,
+                },
+            );
+            memos.insert(
+                Arc::clone(&recent),
+                DependencySlot::Failed {
+                    reason: "recent observation failure".into(),
+                    at: now,
+                },
+            );
+        }
+        facts
+            .dependencies(&plan)
+            .unwrap()
+            .verify_unchanged()
+            .unwrap();
+        assert_eq!(
+            facts.dependencies.lock().unwrap().len(),
+            MAX_DEPENDENCY_MEMOS
+        );
+        assert!(!facts.dependencies.lock().unwrap().contains_key(&expired));
+        assert!(matches!(facts.dependencies(&ready[1].0),
+            Err(FactsMiss::Refused(reason)) if reason == "recent observation failure"));
+        for (mapping, captured) in &ready[2..] {
+            assert!(Arc::ptr_eq(captured, &facts.dependencies(mapping).unwrap()));
+        }
+    }
+
+    #[test]
+    fn dependency_retry_reuses_its_expired_slot_without_evicting_a_neighbor() {
+        let (dir, plan, _paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let ready = fill_dependency_memos(&facts, dir.path(), &plan, MAX_DEPENDENCY_MEMOS);
+        let expired = dependency_observation(&ready[0].0);
+        facts.dependencies.lock().unwrap().insert(
+            expired,
+            DependencySlot::Failed {
+                reason: "expired observation failure".into(),
+                at: Instant::now() - PROBE_RETRY,
+            },
+        );
+        let retried = facts.dependencies(&ready[0].0).unwrap();
+        assert!(!Arc::ptr_eq(&retried, &ready[0].1));
+        retried.verify_unchanged().unwrap();
+        assert_eq!(
+            facts.dependencies.lock().unwrap().len(),
+            MAX_DEPENDENCY_MEMOS
+        );
+        for (mapping, captured) in &ready[1..] {
+            assert!(Arc::ptr_eq(captured, &facts.dependencies(mapping).unwrap()));
+        }
+    }
+
+    #[test]
+    fn cold_dependency_entry_pressure_returns_its_reserved_warm_capacity() {
+        let (dir, plan, _paths) = dependency_budget_fixture(&[SYNCHRONOUS_PACKAGE_BYTES + 1]);
+        let facts = LiveFacts::new();
+        let owners: Vec<_> = (0..MAX_DEPENDENCY_MEMOS)
+            .map(|index| {
+                let mut mapping = plan.clone();
+                mapping.out_dir = dir
+                    .path()
+                    .join(format!("active-{index}"))
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                dependency_reservation(&facts, &dependency_observation(&mapping))
+            })
+            .collect();
+        assert!(matches!(facts.dependencies(&plan), Err(FactsMiss::Pending)));
+        assert_eq!(*facts.warming.lock().unwrap(), 0);
+        assert!(facts.files.lock().unwrap().entries.is_empty());
+        let memos = facts.dependencies.lock().unwrap();
+        assert_eq!(memos.len(), MAX_DEPENDENCY_MEMOS);
+        for owner in &owners {
+            assert!(matches!(memos.get(&owner.observation),
+                Some(DependencySlot::Warming(token)) if Arc::ptr_eq(token, &owner.token)));
+        }
+        drop(memos);
+        drop(owners);
+        assert!(facts.dependencies.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn warm_dependency_bytes_admit_new_output_mappings_without_a_warm_slot() {
         let (dir, mut plan, paths) = dependency_budget_fixture(&[SYNCHRONOUS_PACKAGE_BYTES + 1]);
@@ -1512,6 +2290,48 @@ mod tests {
     }
 
     #[test]
+    fn hardlinked_candidates_share_one_cold_read_but_keep_both_names() {
+        let size = SYNCHRONOUS_PACKAGE_BYTES / 2 + 1;
+        let (_dir, plan, paths) = dependency_budget_fixture(&[size]);
+        let alias = Path::new(&plan.out_dir).join("libalias.rmeta");
+        std::fs::hard_link(&paths[0], &alias).unwrap();
+        let facts = LiveFacts::new();
+        *facts.warming.lock().unwrap() = MAX_WARMING;
+        let captured = facts.dependencies(&plan).expect("one cold generation fits");
+        let artifacts = &captured.directories[0].artifacts;
+        assert_eq!(artifacts.len(), 2);
+        assert_ne!(artifacts[0].path, artifacts[1].path);
+        assert_eq!(artifacts[0].content_digest, artifacts[1].content_digest);
+        captured.verify_unchanged().unwrap();
+
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::write(&alias, b"replacement").unwrap();
+        assert!(captured.verify_unchanged().is_err());
+        assert_eq!(
+            facts.dependency_digest(&alias, lstat_regular(&alias).unwrap(), &mut Some(0)),
+            Err(FactsMiss::Pending)
+        );
+    }
+
+    #[test]
+    fn refreshing_a_full_file_memo_preserves_unrelated_warm_generations() {
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[1, 2, 3]);
+        let mut memo = FileDigests::default();
+        let known: Vec<_> = paths
+            .iter()
+            .map(|path| digest_stable(path).unwrap())
+            .collect();
+        for &i in &[0, 1, 0, 2] {
+            memo.insert(&paths[i], known[i].0, known[i].1.clone(), 2);
+        }
+        assert_eq!(memo.entries.len(), 2);
+        assert_eq!(memo.order.len(), 2);
+        assert!(!memo.entries.contains_key(&known[0].0));
+        assert!(memo.entries.contains_key(&known[1].0));
+        assert!(memo.entries.contains_key(&known[2].0));
+    }
+
+    #[test]
     fn dependency_read_budget_is_shared_and_memo_hits_are_free() {
         let (_dir, _plan, paths) = dependency_budget_fixture(&[9, 7]);
         let facts = LiveFacts::new();
@@ -1534,7 +2354,377 @@ mod tests {
             Err(FactsMiss::Pending)
         );
         assert_eq!(budget, Some(0));
-        assert!(!facts.files.lock().unwrap().contains_key(&paths[1]));
+        assert!(!facts.files.lock().unwrap().entries.contains_key(&second));
+    }
+
+    #[test]
+    fn concurrent_background_dependency_inventories_share_one_read_without_waiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let size = SYNCHRONOUS_PACKAGE_BYTES + 1;
+        let (dir, plan, paths) = dependency_budget_fixture(&[size]);
+        let alias = Path::new(&plan.out_dir).join("libshared.rmeta");
+        std::fs::hard_link(&paths[0], &alias).unwrap();
+        let signature = lstat_regular(&paths[0]).unwrap();
+        assert_eq!(lstat_regular(&alias).unwrap(), signature);
+        let expected = digest_stable(&paths[0]).unwrap().1;
+        let facts = LiveFacts::new();
+        let reads = AtomicUsize::new(0);
+        let (entered, entering) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let mut other_plan = plan.clone();
+        let other_output = dir.path().join("another-output");
+        std::fs::create_dir(&other_output).unwrap();
+        other_plan.out_dir = other_output.to_str().unwrap().to_owned();
+        // Pending input must release its inventory reservation even when the
+        // warm pool is already full. Neither output mapping owns this read.
+        *facts.warming.lock().unwrap() = MAX_WARMING;
+
+        std::thread::scope(|scope| {
+            let owner_facts = &facts;
+            let owner_path = &paths[0];
+            let owner_reads = &reads;
+            let owner = scope.spawn(move || {
+                let mut budget = None;
+                let digest = owner_facts.dependency_digest_with(
+                    owner_path,
+                    signature,
+                    &mut budget,
+                    |path, observed| {
+                        owner_reads.fetch_add(1, Ordering::SeqCst);
+                        assert!(
+                            owner_facts.files.try_lock().is_ok(),
+                            "read holds the memo mutex"
+                        );
+                        entered.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(5)).unwrap();
+                        digest_stable_at(path, observed)
+                    },
+                );
+                assert_eq!(budget, None);
+                digest
+            });
+            entering.recv_timeout(Duration::from_secs(5)).unwrap();
+            for path in [&paths[0], &alias] {
+                let mut budget = None;
+                assert_eq!(
+                    facts.dependency_digest_with(path, signature, &mut budget, |_, _| {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        panic!("an active generation must not start another read")
+                    }),
+                    Err(FactsMiss::Pending)
+                );
+                assert_eq!(budget, None);
+            }
+            for mapping in [&plan, &other_plan] {
+                assert!(matches!(
+                    facts.dependencies(mapping),
+                    Err(FactsMiss::Pending)
+                ));
+                assert!(facts.dependencies.lock().unwrap().is_empty());
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            assert_eq!(facts.files.lock().unwrap().reading.len(), 1);
+            release.send(()).unwrap();
+            assert_eq!(owner.join().unwrap().unwrap(), expected);
+        });
+
+        assert!(facts.files.lock().unwrap().reading.is_empty());
+        // The alias must independently open, but no bytes are read or charged.
+        let mut budget = Some(0);
+        assert_eq!(
+            facts
+                .dependency_digest_with(&alias, signature, &mut budget, |_, _| {
+                    panic!("completed shared bytes must remain memoized")
+                })
+                .unwrap(),
+            expected
+        );
+        for mapping in [&plan, &other_plan] {
+            let captured = facts.dependencies(mapping).unwrap();
+            captured.verify_unchanged().unwrap();
+            assert!(
+                captured.directories[0]
+                    .artifacts
+                    .iter()
+                    .all(|artifact| artifact.content_digest == expected)
+            );
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(*facts.warming.lock().unwrap(), MAX_WARMING);
+    }
+
+    #[test]
+    fn foreground_dependency_follower_keeps_bounded_read_and_original_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let (_dir, plan, paths) = dependency_budget_fixture(&[17]);
+        let signature = lstat_regular(&paths[0]).unwrap();
+        let expected = digest_stable(&paths[0]).unwrap().1;
+        let facts = LiveFacts::new();
+        let reads = AtomicUsize::new(0);
+        let (entered, entering) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *facts.warming.lock().unwrap() = MAX_WARMING;
+
+        std::thread::scope(|scope| {
+            let owner_facts = &facts;
+            let owner_path = &paths[0];
+            let owner_reads = &reads;
+            let owner = scope.spawn(move || {
+                let mut budget = Some(17);
+                let result = owner_facts.dependency_digest_with(
+                    owner_path,
+                    signature,
+                    &mut budget,
+                    |path, observed| {
+                        owner_reads.fetch_add(1, Ordering::SeqCst);
+                        entered.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(5)).unwrap();
+                        digest_stable_at(path, observed)
+                    },
+                );
+                assert_eq!(budget, Some(0));
+                result
+            });
+            entering.recv_timeout(Duration::from_secs(5)).unwrap();
+            let owner_token = facts.files.lock().unwrap().reading[&signature].clone();
+            assert_eq!(
+                facts.dependency_digest_with(&paths[0], signature, &mut None, |_, _| {
+                    panic!("background work should share the foreground owner")
+                }),
+                Err(FactsMiss::Pending)
+            );
+
+            let mut budget = Some(17);
+            let actual = facts
+                .dependency_digest_with(&paths[0], signature, &mut budget, |path, observed| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    assert!(facts.files.try_lock().is_ok());
+                    digest_stable_at(path, observed)
+                })
+                .expect("a bounded foreground follower must still complete");
+            assert_eq!(budget, Some(0));
+            assert_eq!(actual, expected);
+            assert!(Arc::ptr_eq(
+                facts.files.lock().unwrap().reading.get(&signature).unwrap(),
+                &owner_token
+            ));
+            assert_eq!(reads.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                facts
+                    .dependency_digest_with(&paths[0], signature, &mut Some(0), |_, _| {
+                        panic!("foreground completion must publish its verified digest")
+                    })
+                    .unwrap(),
+                expected
+            );
+            let captured = facts.dependencies(&plan).unwrap();
+            captured.verify_unchanged().unwrap();
+            assert_eq!(
+                captured.directories[0].artifacts[0].content_digest,
+                expected
+            );
+            assert_eq!(*facts.warming.lock().unwrap(), MAX_WARMING);
+
+            release.send(()).unwrap();
+            assert_eq!(owner.join().unwrap().unwrap(), expected);
+        });
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(facts.files.lock().unwrap().reading.is_empty());
+    }
+
+    #[test]
+    fn changed_dependency_generation_and_unrelated_files_do_not_wait_for_old_reader() {
+        use std::sync::mpsc;
+
+        let (dir, _plan, paths) = dependency_budget_fixture(&[17, 7]);
+        let facts = LiveFacts::new();
+        let original = lstat_regular(&paths[0]).unwrap();
+        let (entered, entering) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let owner_facts = &facts;
+            let owner_path = &paths[0];
+            let owner = scope.spawn(move || {
+                owner_facts.dependency_digest_with(
+                    owner_path,
+                    original,
+                    &mut None,
+                    |path, observed| {
+                        entered.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(5)).unwrap();
+                        digest_stable_at(path, observed)
+                    },
+                )
+            });
+            entering.recv_timeout(Duration::from_secs(5)).unwrap();
+            let unrelated = facts
+                .dependency_digest(&paths[1], lstat_regular(&paths[1]).unwrap(), &mut Some(7))
+                .unwrap();
+            assert_eq!(unrelated, digest_stable(&paths[1]).unwrap().1);
+
+            std::fs::rename(&paths[0], dir.path().join("prior-generation")).unwrap();
+            std::fs::write(&paths[0], b"new-generation").unwrap();
+            let current = lstat_regular(&paths[0]).unwrap();
+            assert_ne!(original, current);
+            let actual = facts
+                .dependency_digest(&paths[0], current, &mut Some(current.size))
+                .unwrap();
+            assert_eq!(actual, digest_stable(&paths[0]).unwrap().1);
+            assert_eq!(facts.files.lock().unwrap().reading.len(), 1);
+            release.send(()).unwrap();
+            assert!(matches!(owner.join().unwrap(), Err(FactsMiss::Refused(_))));
+            assert!(facts.files.lock().unwrap().reading.is_empty());
+            assert!(!facts.files.lock().unwrap().entries.contains_key(&original));
+            assert_eq!(
+                facts
+                    .dependency_digest(&paths[0], current, &mut Some(0))
+                    .unwrap(),
+                actual
+            );
+        });
+    }
+
+    #[test]
+    fn memoized_dependency_alias_must_still_open_independently() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[17]);
+        let alias = paths[0].with_file_name("libunreadable-alias.rmeta");
+        std::fs::hard_link(&paths[0], &alias).unwrap();
+        let digest = digest_stable(&paths[0]).unwrap().1;
+        std::fs::set_permissions(&paths[0], std::fs::Permissions::from_mode(0o0)).unwrap();
+        if std::fs::File::open(&alias).is_ok() {
+            // Root/CAP_DAC_OVERRIDE can bypass this ordinary DAC denial.
+            eprintln!("unreadable alias check requires an unprivileged test user");
+            return;
+        }
+        let facts = LiveFacts::new();
+        let signature = lstat_regular(&paths[0]).unwrap();
+        // chmod changed no bytes. This models a caller that already established
+        // them, while the new alias has never supplied an independent open.
+        facts.remember(&paths[0], signature, digest);
+        let mut budget = Some(0);
+        assert!(matches!(
+            facts.dependency_digest_with(&alias, signature, &mut budget, |_, _| {
+                panic!("an alias hit must not turn into a cold read")
+            }),
+            Err(FactsMiss::Refused(_))
+        ));
+        assert_eq!(budget, Some(0));
+        assert!(facts.files.lock().unwrap().reading.is_empty());
+    }
+
+    #[test]
+    fn failed_or_panicking_dependency_reads_release_their_exact_reservations() {
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[17]);
+        let signature = lstat_regular(&paths[0]).unwrap();
+        for panic in [false, true] {
+            let facts = LiveFacts::new();
+            let mut budget = Some(17);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                facts.dependency_digest_with(&paths[0], signature, &mut budget, |_, _| {
+                    assert!(facts.files.try_lock().is_ok());
+                    if panic {
+                        panic!("injected dependency reader unwind");
+                    }
+                    Err(std::io::Error::other("injected dependency read failure"))
+                })
+            }));
+            if panic {
+                assert!(result.is_err());
+            } else {
+                assert!(matches!(result.unwrap(), Err(FactsMiss::Refused(_))));
+            }
+            assert_eq!(budget, Some(0));
+            let files = facts.files.lock().unwrap();
+            assert!(files.reading.is_empty());
+            assert!(files.entries.is_empty());
+            drop(files);
+            assert_eq!(
+                facts
+                    .dependency_digest(&paths[0], signature, &mut Some(17))
+                    .unwrap(),
+                digest_stable(&paths[0]).unwrap().1
+            );
+        }
+    }
+
+    #[test]
+    fn insufficient_dependency_budget_releases_read_ownership_without_reading() {
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let signature = lstat_regular(&paths[0]).unwrap();
+        let mut budget = Some(16);
+        assert_eq!(
+            facts.dependency_digest_with(&paths[0], signature, &mut budget, |_, _| {
+                panic!("an exhausted foreground budget cannot authorize a read")
+            }),
+            Err(FactsMiss::Pending)
+        );
+        assert_eq!(budget, Some(16));
+        assert!(facts.files.lock().unwrap().reading.is_empty());
+        assert!(facts.files.lock().unwrap().entries.is_empty());
+        facts
+            .dependency_digest(&paths[0], signature, &mut None)
+            .unwrap();
+    }
+
+    #[test]
+    fn saturated_dependency_read_tracking_preserves_owners_and_falls_back_to_verified_reads() {
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let signature = lstat_regular(&paths[0]).unwrap();
+        {
+            let mut files = facts.files.lock().unwrap();
+            for index in 0..MAX_DEPENDENCY_READS {
+                files.reading.insert(
+                    FileSig {
+                        size: index as u64 + 100,
+                        ..signature
+                    },
+                    Arc::new(()),
+                );
+            }
+        }
+        assert_eq!(
+            facts
+                .dependency_digest(&paths[0], signature, &mut Some(17))
+                .unwrap(),
+            digest_stable(&paths[0]).unwrap().1
+        );
+        assert_eq!(
+            facts.files.lock().unwrap().reading.len(),
+            MAX_DEPENDENCY_READS
+        );
+        assert!(facts.files.lock().unwrap().entries.contains_key(&signature));
+    }
+
+    #[test]
+    fn obsolete_dependency_read_owner_cannot_retire_a_successor() {
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let signature = lstat_regular(&paths[0]).unwrap();
+        let previous = Arc::new(());
+        let successor = Arc::new(());
+        facts
+            .files
+            .lock()
+            .unwrap()
+            .reading
+            .insert(signature, Arc::clone(&successor));
+        drop(DependencyRead {
+            files: &facts.files,
+            signature,
+            token: previous,
+        });
+        assert!(Arc::ptr_eq(
+            facts.files.lock().unwrap().reading.get(&signature).unwrap(),
+            &successor
+        ));
     }
 
     #[test]
@@ -1542,10 +2732,10 @@ mod tests {
         let (_dir, plan, paths) = dependency_budget_fixture(&[17]);
         let facts = LiveFacts::new();
         facts.file_digest(&paths[0]).unwrap();
-        let roots = vec![(PathBuf::from(&plan.out_dir), plan.output_names())];
+        let roots = dependency_roots(&plan);
         let (members, _) = walk_dependencies(&roots).unwrap();
-        assert!(facts.dependency_budget_fits(&roots, &members, 0));
-        facts.files.lock().unwrap().clear();
+        assert!(facts.dependency_budget_fits(&members, 0));
+        *facts.files.lock().unwrap() = FileDigests::default();
         assert!(matches!(
             capture_dependencies(
                 &facts,
@@ -1556,7 +2746,7 @@ mod tests {
             ),
             Err(FactsMiss::Pending)
         ));
-        assert!(!facts.files.lock().unwrap().contains_key(&paths[0]));
+        assert!(facts.files.lock().unwrap().entries.is_empty());
     }
 
     #[test]
@@ -1572,7 +2762,7 @@ mod tests {
             Err(FactsMiss::Refused(reason)) if reason.contains("after enumeration")
         ));
         assert_eq!(budget, Some(17));
-        assert!(facts.files.lock().unwrap().is_empty());
+        assert!(facts.files.lock().unwrap().entries.is_empty());
     }
 
     #[test]
@@ -1645,7 +2835,7 @@ mod tests {
         let facts = LiveFacts::new();
         *facts.warming.lock().unwrap() = MAX_WARMING;
         assert!(matches!(facts.dependencies(&plan), Err(FactsMiss::Pending)));
-        assert!(facts.files.lock().unwrap().is_empty());
+        assert!(facts.files.lock().unwrap().entries.is_empty());
     }
 
     #[test]
@@ -1671,7 +2861,7 @@ mod tests {
             facts.dependencies.lock().unwrap().len(),
             MAX_DEPENDENCY_MEMOS
         );
-        assert!(facts.files.lock().unwrap().is_empty());
+        assert!(facts.files.lock().unwrap().entries.is_empty());
         assert_eq!(*facts.warming.lock().unwrap(), 0);
     }
 
@@ -1872,6 +3062,70 @@ mod tests {
     }
 
     #[test]
+    fn generated_directory_listings_are_sealed_with_files_and_include_empty_subtrees() {
+        let (_dir, plan) = generated_fixture();
+        let source = Path::new(&plan.source_root);
+        let generated = Path::new(plan.generated_root.as_ref().unwrap());
+        std::fs::create_dir_all(generated.join("empty/child")).unwrap();
+        std::fs::create_dir(generated.join("nested")).unwrap();
+        std::fs::write(generated.join("nested/value.rs"), b"captured").unwrap();
+        let facts = LiveFacts::new();
+        let captured = facts
+            .package(source, plan.source_kind, Some(generated))
+            .unwrap();
+        let listings = captured.generated_directory_enumerations(&plan).unwrap();
+        let readable = listings
+            .iter()
+            .map(|listing| {
+                (
+                    String::from_utf8(listing.virtual_path.as_bytes().to_vec()).unwrap(),
+                    listing
+                        .entries
+                        .iter()
+                        .map(|name| String::from_utf8(name.as_bytes().to_vec()).unwrap())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            readable,
+            vec![
+                (
+                    plan.generated_virtual_root(),
+                    vec!["empty".into(), "nested".into(), "value.rs".into()]
+                ),
+                (
+                    plan.generated_input_virtual_path("empty"),
+                    vec!["child".into()]
+                ),
+                (plan.generated_input_virtual_path("empty/child"), vec![]),
+                (
+                    plan.generated_input_virtual_path("nested"),
+                    vec!["value.rs".into()]
+                ),
+            ]
+        );
+        std::fs::rename(
+            generated.join("empty/child"),
+            generated.join("empty/renamed"),
+        )
+        .unwrap();
+        assert!(captured.verify_unchanged(source).is_err());
+        assert_eq!(
+            captured.generated_directory_enumerations(&plan).unwrap(),
+            listings,
+            "retained listings must not reopen a mutable OUT_DIR"
+        );
+        let next = facts
+            .package(source, plan.source_kind, Some(generated))
+            .unwrap();
+        assert_ne!(
+            next.generated_directory_enumerations(&plan).unwrap(),
+            listings
+        );
+    }
+
+    #[test]
     fn generated_inputs_capture_revalidate_bytes_members_and_script_record() {
         let (_dir, plan) = generated_fixture();
         let source = Path::new(&plan.source_root);
@@ -1923,6 +3177,131 @@ mod tests {
         .unwrap();
         assert!(current.verify_unchanged(source).is_err());
         assert_ne!(current.build_script_output, capture().build_script_output);
+    }
+
+    #[test]
+    fn warmed_generated_capture_retains_canonical_recorded_root_and_rejects_rebinding() {
+        use crate::coord::live_dependency::canonical::CanonicalPaths;
+        use rabs_key::live_dependency::{
+            LiveRustcRequest, plan_canonical_remote_dependency_action,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let (directory, _) = generated_fixture();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = Arc::new(directory);
+        let mappings = [
+            ("/__rabs/workspace", "workspace"),
+            ("/__rabs/cargo-home", "cargo-home"),
+            ("/__rabs/toolchain", "toolchain"),
+            ("/__rabs/out/cargo", "canonical-target"),
+            ("/__rabs/home", "home"),
+        ]
+        .into_iter()
+        .map(|(visible, relative)| {
+            let backing = owner.path().join(relative);
+            std::fs::create_dir_all(&backing).unwrap();
+            std::fs::set_permissions(&backing, std::fs::Permissions::from_mode(0o700)).unwrap();
+            (PathBuf::from(visible), backing)
+        })
+        .collect();
+        let target = owner.path().join("canonical-target");
+        std::fs::create_dir_all(target.join("debug/build")).unwrap();
+        std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+        std::fs::rename(
+            owner.path().join("build-script"),
+            target.join("debug/build/generated-123"),
+        )
+        .unwrap();
+        let paths = CanonicalPaths::new(Arc::clone(&owner), mappings).unwrap();
+        let package = "/__rabs/cargo-home/registry/src/index/generated-1.0";
+        let visible = "/__rabs/out/cargo/debug/build/generated-123/out";
+        let argv = vec![
+            "/__rabs/toolchain/bin/rustc".into(),
+            "--crate-name=generated".into(),
+            "--crate-type=lib".into(),
+            "--emit=dep-info,metadata".into(),
+            "--cap-lints=allow".into(),
+            "--error-format=json".into(),
+            "--out-dir=/__rabs/out/cargo/debug/deps".into(),
+            format!("{package}/lib.rs"),
+        ];
+        let env = vec![
+            ("CARGO_HOME".into(), "/__rabs/cargo-home".into()),
+            ("HOME".into(), "/__rabs/home".into()),
+            ("CARGO_MANIFEST_DIR".into(), package.into()),
+            ("CARGO_PKG_NAME".into(), "generated".into()),
+            ("OUT_DIR".into(), visible.into()),
+        ];
+        let logical = plan_canonical_remote_dependency_action(
+            LiveRustcRequest {
+                argv: &argv,
+                cwd: package,
+                env: &env,
+            },
+            "x86_64-unknown-linux-gnu",
+            None,
+        )
+        .unwrap();
+        let physical = paths.project_plan(&logical).unwrap();
+        let binding = paths.generated_root(&logical, &physical).unwrap().unwrap();
+        let source = Path::new(&physical.source_root);
+        let record = binding.physical().parent().unwrap().join("run/root-output");
+        std::fs::write(&record, visible).unwrap();
+        // Force the actual background capture path: the borrowed logical name
+        // must survive in its owned observation, not fall back to the backing.
+        std::fs::File::create(source.join("large-input.bin"))
+            .unwrap()
+            .set_len(SYNCHRONOUS_PACKAGE_BYTES + 1)
+            .unwrap();
+        let facts = LiveFacts::new();
+        assert!(matches!(
+            facts.package_canonical(&physical, Some(&binding), &[]),
+            Err(FactsMiss::Pending)
+        ));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let captured = loop {
+            match facts.package_canonical(&physical, Some(&binding), &[]) {
+                Ok(captured) => break captured,
+                Err(FactsMiss::Pending) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "generated capture did not finish"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("canonical generated capture refused: {error}"),
+            }
+        };
+        assert_eq!(
+            captured.generated.as_ref().unwrap().record_root,
+            Path::new(visible)
+        );
+        assert!(Arc::ptr_eq(
+            &captured,
+            &facts
+                .package_canonical(&physical, Some(&binding), &[])
+                .unwrap()
+        ));
+        captured.verify_unchanged(source).unwrap();
+        captured.verify_generated_disjoint(&physical).unwrap();
+        let mut rebound = physical.clone();
+        rebound
+            .execution_env
+            .iter_mut()
+            .find(|(name, _)| name == "OUT_DIR")
+            .unwrap()
+            .1 = "/__rabs/out/cargo/debug/build/different/out".into();
+        assert!(matches!(
+            facts.package_canonical(&rebound, Some(&binding), &[]),
+            Err(FactsMiss::Refused(_))
+        ));
+        std::fs::write(&record, binding.physical().to_str().unwrap()).unwrap();
+        assert!(captured.verify_unchanged(source).is_err());
+        assert!(matches!(
+            facts.package_canonical(&physical, Some(&binding), &[]),
+            Err(FactsMiss::Refused(_))
+        ));
     }
 
     #[test]
@@ -1986,28 +3365,36 @@ mod tests {
         std::fs::write(unit.join("root-output"), out.to_str().unwrap()).unwrap();
         std::fs::write(unit.join("stderr"), b"").unwrap();
         std::fs::write(unit.join("invoked.timestamp"), b"This file has an mtime").unwrap();
-        let (observed, _) = observe_generated(&out).unwrap();
+        let (observed, _) = observe_generated(&out, &out).unwrap();
         assert_eq!(observed.script_output.0, unit.join("output"));
         assert_eq!(observed.root_output.0, unit.join("root-output"));
-        assert_eq!(observe_generated(&out).unwrap().0, observed);
+        assert_eq!(observe_generated(&out, &out).unwrap().0, observed);
         // A rerun of the build script rewrites the record: never the same.
         std::fs::write(unit.join("output"), b"cargo:rustc-cfg=other\n").unwrap();
-        assert_ne!(observe_generated(&out).unwrap().0, observed);
+        assert_ne!(observe_generated(&out, &out).unwrap().0, observed);
         // The record must name THIS OUT_DIR.
         std::fs::write(unit.join("root-output"), b"/elsewhere/out").unwrap();
         assert!(
-            observe_generated(&out)
+            observe_generated(&out, &out)
                 .unwrap_err()
                 .contains("different OUT_DIR")
         );
         // A `run` entry that is not a directory is neither layout: refuse.
         std::fs::write(unit.join("root-output"), out.to_str().unwrap()).unwrap();
         std::fs::write(unit.join("run"), b"not a directory").unwrap();
-        assert!(observe_generated(&out).unwrap_err().contains("not real"));
+        assert!(
+            observe_generated(&out, &out)
+                .unwrap_err()
+                .contains("not real")
+        );
         // Without any record there is nothing to bind: refuse.
         std::fs::remove_file(unit.join("run")).unwrap();
         std::fs::remove_file(unit.join("output")).unwrap();
-        assert!(observe_generated(&out).unwrap_err().contains("stdout"));
+        assert!(
+            observe_generated(&out, &out)
+                .unwrap_err()
+                .contains("stdout")
+        );
     }
 
     #[test]
@@ -2057,6 +3444,244 @@ mod tests {
         );
     }
 
+    fn retained_dependency_fixture() -> (tempfile::TempDir, DependencyFacts) {
+        let directory = tempfile::tempdir().unwrap();
+        let empty = directory.path().join("empty");
+        let first = directory.path().join("z-first");
+        let second = directory.path().join("a-second");
+        for root in [&empty, &first, &second] {
+            std::fs::create_dir(root).unwrap();
+        }
+        std::fs::write(first.join("libmiddle.rmeta"), [0, 255, 10, 128]).unwrap();
+        std::fs::write(first.join("libtransitive.rmeta"), b"transitive metadata").unwrap();
+        std::fs::write(first.join("middle.d"), b"ignored dependency placement").unwrap();
+        std::fs::write(
+            second.join("libarchive.rlib"),
+            b"complete archive object bytes",
+        )
+        .unwrap();
+        std::fs::write(second.join("libarchive.rmeta"), b"archive metadata only").unwrap();
+        // A direct archive stays whole even when its metadata sibling exists.
+        let roots = vec![
+            (empty, Vec::new(), Vec::new()),
+            (first, Vec::new(), Vec::new()),
+            (second, Vec::new(), vec!["libarchive.rlib".into()]),
+        ];
+        let (members, _) = walk_dependencies(&roots).unwrap();
+        let captured = capture_dependencies(
+            &LiveFacts::new(),
+            roots,
+            members,
+            (directory.path().join("out"), Vec::new()),
+            None,
+        )
+        .unwrap();
+        (directory, captured)
+    }
+
+    #[test]
+    fn retained_dependencies_preserve_first_use_roots_and_exact_complete_artifacts() {
+        let (_directory, captured) = retained_dependency_fixture();
+        let retained = captured.retained_artifacts(|| false).unwrap();
+        assert_eq!(
+            retained
+                .iter()
+                .map(|(path, artifact)| (path.clone(), artifact.bytes().to_vec()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "dependencies/0001/libmiddle.rmeta".into(),
+                    vec![0, 255, 10, 128],
+                ),
+                (
+                    "dependencies/0001/libtransitive.rmeta".into(),
+                    b"transitive metadata".to_vec(),
+                ),
+                (
+                    "dependencies/0002/libarchive.rlib".into(),
+                    b"complete archive object bytes".to_vec(),
+                ),
+                (
+                    "dependencies/0002/libarchive.rmeta".into(),
+                    b"archive metadata only".to_vec(),
+                ),
+            ]
+        );
+        // Acquisition owns the bytes: a later source mutation cannot change
+        // this upload, and cannot obtain another upload under the original key.
+        std::fs::write(
+            &captured.directories[2].artifacts[0].path,
+            b"changed archive object bytes",
+        )
+        .unwrap();
+        assert_eq!(retained[2].1.bytes(), b"complete archive object bytes");
+        assert!(captured.retained_artifacts(|| false).is_err());
+    }
+
+    #[test]
+    fn empty_metadata_keeps_its_generation_transport_bytes_and_output_alias_fence() {
+        use rabs_key::live_dependency::is_empty_metadata_artifact;
+
+        for mutation in ["filled", "replaced", "symlink", "output-alias"] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("deps");
+            std::fs::create_dir(&root).unwrap();
+            let empty = root.join("libchecked_binary.rmeta");
+            std::fs::write(&empty, b"").unwrap();
+            std::fs::write(root.join("libdependency.rmeta"), b"real metadata").unwrap();
+            let roots = vec![(root.clone(), vec!["libcurrent.rmeta".into()], Vec::new())];
+            let output = (root.clone(), vec!["libcurrent.rmeta".into()]);
+            let (members, _) = walk_dependencies(&roots).unwrap();
+            let observed =
+                capture_dependencies(&LiveFacts::new(), roots, members, output, None).unwrap();
+            let candidates = observed.candidate_generations().unwrap();
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(candidates[0].0, empty);
+            assert_eq!(candidates[0].1.size(), 0);
+            assert!(is_empty_metadata_artifact(
+                empty.to_str().unwrap(),
+                &candidates[0].2,
+            ));
+            let retained = observed.retained_artifacts(|| false).unwrap();
+            assert_eq!(retained.len(), 2);
+            assert_eq!(retained[0].0, "dependencies/0000/libchecked_binary.rmeta");
+            assert!(retained[0].1.bytes().is_empty());
+            assert_eq!(retained[1].1.bytes(), b"real metadata");
+            match mutation {
+                "filled" => std::fs::write(&empty, b"new unregistered crate bytes").unwrap(),
+                "replaced" => {
+                    std::fs::rename(&empty, root.join("old-placeholder")).unwrap();
+                    std::fs::write(&empty, b"").unwrap();
+                }
+                "symlink" => {
+                    std::fs::rename(&empty, root.join("old-placeholder")).unwrap();
+                    std::os::unix::fs::symlink("old-placeholder", &empty).unwrap();
+                }
+                _ => std::fs::hard_link(&empty, root.join("libcurrent.rmeta")).unwrap(),
+            }
+            if mutation == "output-alias" {
+                let (current_members, _) = walk_dependencies(&observed.roots).unwrap();
+                assert!(matches!(
+                    capture_dependencies(
+                        &LiveFacts::new(),
+                        observed.roots.clone(),
+                        current_members,
+                        observed.output.clone(),
+                        None,
+                    ),
+                    Err(FactsMiss::Refused(reason)) if reason.contains("aliases a declared output")
+                ));
+            }
+            assert!(observed.verify_unchanged().is_err(), "{mutation}");
+            assert!(observed.candidate_generations().is_err(), "{mutation}");
+            assert!(observed.retained_artifacts(|| false).is_err(), "{mutation}");
+            assert!(retained[0].1.bytes().is_empty(), "sealed bytes changed");
+        }
+    }
+
+    #[test]
+    fn overlapping_dependency_actions_reuse_bytes_while_each_inventory_stays_exact() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("deps");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("libfirst.rmeta"), b"first real dependency bytes").unwrap();
+        let facts = LiveFacts::new();
+        let roots = vec![(root.clone(), Vec::new(), Vec::new())];
+        let capture = |output: &str| {
+            let (members, _) = walk_dependencies(&roots).unwrap();
+            capture_dependencies(
+                &facts,
+                roots.clone(),
+                members,
+                (directory.path().join(output), Vec::new()),
+                None,
+            )
+            .unwrap()
+        };
+        let first = capture("first-output");
+        let retained = first.retained_artifacts(|| false).unwrap();
+        let different_output = capture("second-output");
+        let reused = different_output.retained_artifacts(|| false).unwrap();
+        assert!(Arc::ptr_eq(&retained[0].1, &reused[0].1));
+
+        // Cargo can finish another crate before the next action observes its
+        // search directory. Only that fresh inventory may include the new file.
+        std::fs::write(root.join("libsecond.rmeta"), b"new real dependency bytes").unwrap();
+        assert!(first.retained_artifacts(|| false).is_err());
+        let later = capture("third-output");
+        let extended = later.retained_artifacts(|| false).unwrap();
+        assert_eq!(extended.len(), 2);
+        assert!(Arc::ptr_eq(&retained[0].1, &extended[0].1));
+        assert_eq!(extended[1].1.bytes(), b"new real dependency bytes");
+    }
+
+    #[test]
+    fn warm_artifact_reuse_keeps_the_final_complete_inventory_fence() {
+        let (directory, captured) = retained_dependency_fixture();
+        let warm = captured.retained_artifacts(|| false).unwrap();
+        let first = Arc::clone(&warm[0].1);
+        let owners = Arc::strong_count(&first);
+        let changed = std::cell::Cell::new(false);
+        let result = captured.retained_artifacts(|| {
+            // A temporary cache-hit lease proves acquisition has crossed its
+            // first inventory fence. The original artifact itself stays intact.
+            if Arc::strong_count(&first) > owners && !changed.replace(true) {
+                std::fs::write(
+                    directory.path().join("z-first/libnew.rmeta"),
+                    b"new candidate during a warm acquisition",
+                )
+                .unwrap();
+            }
+            false
+        });
+        assert!(changed.get());
+        assert!(result.unwrap_err().contains("candidates changed"));
+        assert_eq!(first.bytes(), [0, 255, 10, 128]);
+    }
+
+    #[test]
+    fn retained_dependencies_require_key_facts_to_match_the_observed_inventory() {
+        for corruption in 0..3 {
+            let (_directory, mut captured) = retained_dependency_fixture();
+            // A warm object must not hide corruption of the action's facts.
+            let _warm = captured.retained_artifacts(|| false).unwrap();
+            match corruption {
+                0 => {
+                    captured.directories[1].artifacts[0].content_digest =
+                        compute("rabs.test.v1", b"not the candidate content identity")
+                }
+                1 => {
+                    captured.directories[1].artifacts[0].path = "/unobserved/libother.rmeta".into()
+                }
+                2 => {
+                    captured.directories[1].artifacts.pop();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                captured.retained_artifacts(|| false).is_err(),
+                "altered key facts must not authorize an upload: {corruption}"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_dependencies_refuse_new_candidates_or_replaced_roots() {
+        for replace_root in [false, true] {
+            let (directory, captured) = retained_dependency_fixture();
+            let _warm = captured.retained_artifacts(|| false).unwrap();
+            let root = directory.path().join("z-first");
+            if replace_root {
+                let moved = directory.path().join("retained-original");
+                std::fs::rename(&root, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &root).unwrap();
+            } else {
+                std::fs::write(root.join("libnew.rmeta"), b"new transitive candidate").unwrap();
+            }
+            assert!(captured.retained_artifacts(|| false).is_err());
+        }
+    }
+
     #[test]
     fn dependency_candidates_revalidate_content_membership_and_root_type() {
         let dir = tempfile::tempdir().unwrap();
@@ -2065,7 +3690,7 @@ mod tests {
         let artifact = root.join("libdep.rmeta");
         std::fs::write(&artifact, b"first").unwrap();
         std::fs::write(root.join("dep.d"), b"arbitrary dep-info placement").unwrap();
-        let roots = vec![(root.clone(), vec!["libcurrent.rmeta".into()])];
+        let roots = vec![(root.clone(), vec!["libcurrent.rmeta".into()], Vec::new())];
         let memo = LiveFacts::new();
         let capture = || {
             let (members, _) = walk_dependencies(&roots).unwrap();
@@ -2107,32 +3732,33 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_dynamic_outputs_do_not_poison_metadata_dependency_closure() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-        std::fs::write(root.join("libdep-0123.rmeta"), b"metadata").unwrap();
-        let roots = vec![(root.clone(), Vec::new())];
-        let (members, _) = walk_dependencies(&roots).unwrap();
-        let captured = capture_dependencies(
-            &LiveFacts::new(),
-            roots.clone(),
-            members.clone(),
-            (dir.path().join("out"), Vec::new()),
-            None,
-        )
-        .unwrap();
-
-        // Cargo puts proc-macro artifacts for sibling units in the same
-        // target/deps directory. An admitted action cannot consume either:
-        // an explicit dynamic --extern is rejected during planning.
-        std::fs::write(root.join("libderive-1111.so"), b"proc macro").unwrap();
-        std::fs::write(root.join("libderive-2222.dylib"), b"proc macro").unwrap();
-        assert_eq!(walk_dependencies(&roots).unwrap().0, members);
-        captured.verify_unchanged().unwrap();
-
-        // Metadata remains part of the exact negative/positive closure.
-        std::fs::write(root.join("libother-4567.rmeta"), b"other metadata").unwrap();
-        assert!(captured.verify_unchanged().is_err());
+    fn dynamic_candidates_refuse_new_and_previously_observed_dependency_closures() {
+        for name in ["libderive-1111.so", "libderive-2222.dylib"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            std::fs::write(root.join("libdep-0123.rmeta"), b"metadata").unwrap();
+            let roots = vec![(root.clone(), Vec::new(), Vec::new())];
+            let (members, _) = walk_dependencies(&roots).unwrap();
+            let captured = capture_dependencies(
+                &LiveFacts::new(),
+                roots.clone(),
+                members,
+                (dir.path().join("out"), Vec::new()),
+                None,
+            )
+            .unwrap();
+            // No explicit dynamic extern is necessary: a normal metadata
+            // dependency may reexport this macro to the current consumer.
+            std::fs::write(root.join(name), b"proc macro").unwrap();
+            assert!(
+                walk_dependencies(&roots)
+                    .unwrap_err()
+                    .contains("untracked transitive procedural macro"),
+                "{name}"
+            );
+            assert!(captured.verify_unchanged().is_err(), "{name}");
+            assert!(captured.retained_artifacts(|| false).is_err(), "{name}");
+        }
     }
 
     #[test]
@@ -2143,16 +3769,21 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(name), b"not a Rust candidate").unwrap();
             assert!(
-                walk_dependencies(&vec![(dir.path().to_path_buf(), Vec::new())]).is_err(),
+                walk_dependencies(&vec![(dir.path().to_path_buf(), Vec::new(), Vec::new())])
+                    .is_err(),
                 "{name}"
             );
         }
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("libnested.rlib")).unwrap();
-        assert!(walk_dependencies(&vec![(dir.path().to_path_buf(), Vec::new())]).is_err());
+        assert!(
+            walk_dependencies(&vec![(dir.path().to_path_buf(), Vec::new(), Vec::new())]).is_err()
+        );
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("missing", dir.path().join("libalias.rmeta")).unwrap();
-        assert!(walk_dependencies(&vec![(dir.path().to_path_buf(), Vec::new())]).is_err());
+        assert!(
+            walk_dependencies(&vec![(dir.path().to_path_buf(), Vec::new(), Vec::new())]).is_err()
+        );
     }
 
     #[test]
@@ -2162,7 +3793,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         std::fs::write(root.join("libdep-0123.rmeta"), b"metadata").unwrap();
-        let roots = vec![(root.clone(), Vec::new())];
+        let roots = vec![(root.clone(), Vec::new(), Vec::new())];
         let (members, _) = walk_dependencies(&roots).unwrap();
         let captured = capture_dependencies(
             &LiveFacts::new(),
@@ -2195,10 +3826,102 @@ mod tests {
     }
 
     #[test]
+    fn lib_prefixed_crate_scratch_does_not_invalidate_live_dependency_facts() {
+        let (_dir, mut plan, _) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let first = facts.dependencies(&plan).unwrap();
+        let root = PathBuf::from(&plan.out_dir);
+        for name in [
+            "libc-a123.d",
+            "libc-a123.libc.abcd-cgu.0.rcgu.o",
+            "libloading-b234.libloading.ef01-cgu.1.rcgu.bc",
+            "libm-c345.ll",
+            "libm-c345.s",
+            "libc-a123.libc.abcd-cgu.0.rcgu.dwo",
+        ] {
+            std::fs::write(root.join(name), b"not crate metadata").unwrap();
+            first.verify_unchanged().unwrap();
+            assert!(Arc::ptr_eq(&first, &facts.dependencies(&plan).unwrap()));
+        }
+        // This is not an own-output exemption: another operation with a
+        // different output root sees exactly the same dependency candidates.
+        plan.out_dir = root
+            .parent()
+            .unwrap()
+            .join("other-output")
+            .to_str()
+            .unwrap()
+            .into();
+        let other = facts.dependencies(&plan).unwrap();
+        assert_eq!(other.directories, first.directories);
+        std::fs::write(root.join("libnew-4567.rmeta"), b"new candidate").unwrap();
+        assert!(first.verify_unchanged().is_err());
+        assert!(other.verify_unchanged().is_err());
+    }
+
+    #[test]
+    fn scratch_suffixes_are_checked_before_following_any_filesystem_entry() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let roots = vec![(root.to_path_buf(), Vec::new(), Vec::new())];
+        std::fs::write(root.join("libreal.rmeta"), b"metadata").unwrap();
+        let before = walk_dependencies(&roots).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("libc-123.d")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("libc-123.o")).unwrap();
+        std::fs::create_dir(root.join("libc-123.bc")).unwrap();
+        let raw = OsString::from_vec(b"libc-\xff.d".to_vec());
+        std::fs::write(root.join(raw), b"unrelated byte-path dep-info").unwrap();
+        assert_eq!(walk_dependencies(&roots).unwrap(), before);
+        // The same suffix embedded INSIDE a candidate must not hide it.
+        std::os::unix::fs::symlink("missing", root.join("libc-123.d.rmeta")).unwrap();
+        assert!(walk_dependencies(&roots).is_err());
+    }
+
+    #[test]
+    fn lib_prefixed_scratch_does_not_spend_the_crate_candidate_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..=MAX_DEPENDENCY_FILES {
+            std::fs::write(dir.path().join(format!("libc-{index}.d")), b"scratch").unwrap();
+        }
+        std::fs::write(dir.path().join("libreal.rmeta"), b"metadata").unwrap();
+        let roots = vec![(dir.path().to_path_buf(), Vec::new(), Vec::new())];
+        let (members, bytes) =
+            walk_dependencies(&roots).expect("scratch count is not the candidate count");
+        assert_eq!(members[0].len(), 1);
+        assert_eq!(members[0][0].0, "libreal.rmeta");
+        assert_eq!(bytes, 8);
+    }
+
+    #[test]
+    fn scratch_exemption_does_not_widen_the_admitted_crate_formats() {
+        for name in [
+            "libnative.a",
+            "libiface.rs",
+            "libunknown",
+            "libfoo.d.rmeta",
+            "libfoo.o.rlib",
+            "libfoo.dwo.so",
+            "libfoo.bc.dylib",
+        ] {
+            assert!(crate_locator_may_open(std::ffi::OsStr::new(name)), "{name}");
+        }
+        for name in ["libunknown", "libnative.a", "libiface.rs", "libfoo.d.rmeta"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            assert!(
+                walk_dependencies(&vec![(dir.path().to_path_buf(), Vec::new(), Vec::new())])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn a_pipelined_rlib_is_shadowed_by_its_metadata_and_stale_pairs_refuse() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        let roots = vec![(root.clone(), Vec::new())];
+        let roots = vec![(root.clone(), Vec::new(), Vec::new())];
         let rmeta = root.join("libdep-0123.rmeta");
         std::fs::write(&rmeta, b"metadata").unwrap();
         let (before, _) = walk_dependencies(&roots).unwrap();
@@ -2238,8 +3961,179 @@ mod tests {
         let lone = tempfile::tempdir().unwrap();
         std::fs::write(lone.path().join("libsolo-89.rlib"), b"archive").unwrap();
         let (members, _) =
-            walk_dependencies(&vec![(lone.path().to_path_buf(), Vec::new())]).unwrap();
+            walk_dependencies(&vec![(lone.path().to_path_buf(), Vec::new(), Vec::new())]).unwrap();
         assert_eq!(members[0].len(), 1);
+    }
+
+    fn require_archive(plan: &mut DependencyActionPlan, path: &Path) {
+        use rabs_key::extern_resolution::DependencyArtifactKind;
+        use rabs_key::live_dependency::PlannedExtern;
+        let path = path.to_str().unwrap().to_owned();
+        plan.invocation
+            .externs
+            .push(("upstream".into(), Some(path.clone())));
+        plan.externs.push(PlannedExtern::File {
+            name: "upstream".into(),
+            path,
+            kind: DependencyArtifactKind::Rlib,
+        });
+    }
+
+    fn dependency_archive_pair(root: &Path, archive_time: u64) -> PathBuf {
+        let metadata = root.join("libupstream-0123.rmeta");
+        let archive = root.join("libupstream-0123.rlib");
+        std::fs::write(&metadata, b"metadata").unwrap();
+        std::fs::write(&archive, b"archive-v1").unwrap();
+        // Explicit ordering, not a filesystem-resolution-sensitive sleep.
+        for (path, seconds) in [(&metadata, 20), (&archive, archive_time)] {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+        archive
+    }
+
+    #[test]
+    fn exact_extern_archives_are_never_replaced_by_a_metadata_sibling() {
+        for archive_time in [10, 30] {
+            let (_dir, mut plan, _) = dependency_budget_fixture(&[]);
+            let archive = dependency_archive_pair(Path::new(&plan.out_dir), archive_time);
+            require_archive(&mut plan, &archive);
+            let facts = LiveFacts::new();
+            let captured = facts
+                .dependencies(&plan)
+                .expect("exact rlib remains an input");
+            let candidates = &captured.directories[0].artifacts;
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(candidates[0].path, archive.to_str().unwrap());
+            assert_eq!(
+                candidates[0].content_digest,
+                digest_stable(&archive).unwrap().1
+            );
+            captured.verify_unchanged().unwrap();
+            std::fs::write(&archive, b"archive-v2").unwrap();
+            assert!(captured.verify_unchanged().is_err());
+            let changed = facts.dependencies(&plan).unwrap();
+            assert_ne!(
+                changed.directories[0].artifacts,
+                captured.directories[0].artifacts
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_projection_and_exact_archive_consumption_keep_separate_memos() {
+        let (_dir, plan, _) = dependency_budget_fixture(&[]);
+        let archive = dependency_archive_pair(Path::new(&plan.out_dir), 30);
+        let facts = LiveFacts::new();
+        let projected = facts.dependencies(&plan).unwrap();
+        assert_eq!(projected.directories[0].artifacts.len(), 1);
+        let mut exact = plan.clone();
+        require_archive(&mut exact, &archive);
+        let full = facts.dependencies(&exact).unwrap();
+        assert_eq!(full.directories[0].artifacts.len(), 2);
+        assert!(!Arc::ptr_eq(&projected, &full));
+        assert!(Arc::ptr_eq(&projected, &facts.dependencies(&plan).unwrap()));
+        std::fs::write(&archive, b"a later completed archive").unwrap();
+        projected.verify_unchanged().unwrap();
+        assert!(full.verify_unchanged().is_err());
+        assert!(Arc::ptr_eq(&projected, &facts.dependencies(&plan).unwrap()));
+    }
+
+    #[test]
+    fn explicit_archive_selection_is_scoped_to_its_real_directory() {
+        let (dir, mut plan, _) = dependency_budget_fixture(&[]);
+        let first = dependency_archive_pair(Path::new(&plan.out_dir), 30);
+        let other = dir.path().join("other-dependencies");
+        std::fs::create_dir(&other).unwrap();
+        let second = dependency_archive_pair(&other, 30);
+        plan.dependency_dirs.push(other.to_str().unwrap().into());
+        require_archive(&mut plan, &first);
+        let facts = LiveFacts::new();
+        let captured = facts.dependencies(&plan).unwrap();
+        assert_eq!(captured.directories[0].artifacts.len(), 2);
+        assert_eq!(captured.directories[1].artifacts.len(), 1);
+        std::fs::write(&second, b"unconsumed archive replacement").unwrap();
+        captured.verify_unchanged().unwrap();
+        std::fs::write(&first, b"consumed archive replacement").unwrap();
+        assert!(captured.verify_unchanged().is_err());
+    }
+
+    #[test]
+    fn a_projected_capture_reservation_cannot_hide_an_explicit_archive_request() {
+        let (_dir, mut plan, _) = dependency_budget_fixture(&[]);
+        let archive = dependency_archive_pair(Path::new(&plan.out_dir), 30);
+        let facts = LiveFacts::new();
+        let projected = dependency_observation(&plan);
+        let owner = dependency_reservation(&facts, &projected);
+        require_archive(&mut plan, &archive);
+        let captured = facts.dependencies(&plan).expect("distinct input selection");
+        assert_eq!(captured.directories[0].artifacts.len(), 2);
+        drop(owner);
+        assert!(Arc::ptr_eq(&captured, &facts.dependencies(&plan).unwrap()));
+    }
+
+    #[test]
+    fn explicit_archives_spend_the_actual_cold_byte_and_total_inventory_budgets() {
+        for size in [SYNCHRONOUS_PACKAGE_BYTES + 1, MAX_DEPENDENCY_BYTES + 1] {
+            let (_dir, mut plan, _) = dependency_budget_fixture(&[]);
+            let archive = dependency_archive_pair(Path::new(&plan.out_dir), 30);
+            std::fs::File::options()
+                .write(true)
+                .open(&archive)
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+            let facts = LiveFacts::new();
+            *facts.warming.lock().unwrap() = MAX_WARMING;
+            assert_eq!(
+                facts.dependencies(&plan).unwrap().directories[0]
+                    .artifacts
+                    .len(),
+                1
+            );
+            require_archive(&mut plan, &archive);
+            if size > MAX_DEPENDENCY_BYTES {
+                assert!(matches!(
+                    facts.dependencies(&plan),
+                    Err(FactsMiss::Refused(reason)) if reason.contains("bytes exceed")
+                ));
+            } else {
+                assert!(matches!(facts.dependencies(&plan), Err(FactsMiss::Pending)));
+                let sig = lstat_regular(&archive).unwrap();
+                assert!(!facts.files.lock().unwrap().entries.contains_key(&sig));
+                facts.file_digest(&archive).unwrap();
+                assert_eq!(
+                    facts.dependencies(&plan).unwrap().directories[0]
+                        .artifacts
+                        .len(),
+                    2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_archive_capture_still_rejects_output_aliases_and_replaced_roots() {
+        let (dir, mut plan, _) = dependency_budget_fixture(&[]);
+        let archive = dependency_archive_pair(Path::new(&plan.out_dir), 30);
+        require_archive(&mut plan, &archive);
+        let facts = LiveFacts::new();
+        let captured = facts.dependencies(&plan).unwrap();
+        let output = Path::new(&plan.out_dir).join(&plan.output_names()[0]);
+        std::fs::hard_link(&archive, output).unwrap();
+        assert!(matches!(
+            facts.dependencies(&plan),
+            Err(FactsMiss::Refused(reason)) if reason.contains("aliases a declared output")
+        ));
+        assert!(captured.verify_unchanged().is_err());
+        let root = PathBuf::from(&plan.out_dir);
+        let retained = dir.path().join("retained-dependencies");
+        std::fs::rename(&root, &retained).unwrap();
+        std::os::unix::fs::symlink(retained, &root).unwrap();
+        assert!(captured.verify_unchanged().is_err());
+        assert!(facts.dependencies(&plan).is_err());
     }
 
     #[test]
@@ -2251,7 +4145,7 @@ mod tests {
         std::fs::create_dir_all(&dependencies).unwrap();
         std::fs::create_dir(&out).unwrap();
         std::fs::write(dependencies.join("libdep.rlib"), b"dependency bytes").unwrap();
-        let roots = vec![(dependencies.clone(), Vec::new())];
+        let roots = vec![(dependencies.clone(), Vec::new(), Vec::new())];
         let output = (out.clone(), vec!["libcurrent.rlib".into()]);
         let (members, _) = walk_dependencies(&roots).unwrap();
         let captured =
@@ -2274,7 +4168,7 @@ mod tests {
         // roots still identify the same real directory and cannot be input/output.
         let alias_parent = dir.path().join("alias");
         std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
-        let alias_roots = vec![(alias_parent.join("deps"), Vec::new())];
+        let alias_roots = vec![(alias_parent.join("deps"), Vec::new(), Vec::new())];
         let (members, _) = walk_dependencies(&alias_roots).unwrap();
         assert!(
             reject_dependency_output_aliases(&alias_roots, &members, &(dependencies, Vec::new()))
@@ -2291,7 +4185,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(&out).unwrap();
         std::fs::write(root.join("libstable.rlib"), b"stable").unwrap();
-        let roots = vec![(root.clone(), Vec::new())];
+        let roots = vec![(root.clone(), Vec::new(), Vec::new())];
         let (members, _) = walk_dependencies(&roots).unwrap();
         let captured = capture_dependencies(
             &LiveFacts::new(),
@@ -2377,14 +4271,20 @@ mod tests {
                 .unwrap()
         ));
         captured.verify_unchanged(&root).unwrap();
-        std::fs::write(root.join("src/extra.rs"), b"").unwrap();
+        assert!(captured.source_env_reads.is_empty());
+        // Any captured file may be include!d: every one is scanned.
+        std::fs::write(
+            root.join("src/extra.rs"),
+            b"const V: Option<&str> = option_env!(\"ITOA_FLAVOR\");\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("table.in"), b"env!(\"TABLE_SEED\")").unwrap();
         assert!(captured.verify_unchanged(&root).is_err());
-        assert!(!Arc::ptr_eq(
-            &captured,
-            &facts
-                .package(&root, DependencySourceKind::RegistryPackage, None)
-                .unwrap()
-        ));
+        let rescanned = facts
+            .package(&root, DependencySourceKind::RegistryPackage, None)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&captured, &rescanned));
+        assert_eq!(rescanned.source_env_reads, ["ITOA_FLAVOR", "TABLE_SEED"]);
         std::os::unix::fs::symlink("lib.rs", root.join("src/alias.rs")).unwrap();
         assert!(matches!(
             facts.package(&root, DependencySourceKind::RegistryPackage, None),
@@ -2767,6 +4667,32 @@ esac
     }
 
     #[test]
+    fn binary_dep_info_sysroot_membership_uses_the_original_keyed_observation() {
+        let (_dir, compiler) = toolchain_fixture();
+        let root = compiler.parent().unwrap().parent().unwrap();
+        let guard = ToolchainGuard {
+            observed: Arc::new(probe_toolchain(&compiler, &[]).unwrap()),
+        };
+        let core = root.join("lib/rustlib/test-host/lib/libcore.rlib");
+        let new = root.join("lib/rustlib/test-host/lib/libnew.rmeta");
+        assert!(guard.contains_sysroot_file(&core));
+        assert!(!guard.contains_sysroot_file(&compiler));
+        assert!(!guard.contains_sysroot_file(&root.join("lib/libdriver.so")));
+        assert!(!guard.contains_sysroot_file(&new));
+        guard.verify_unchanged(&compiler).unwrap();
+        std::fs::write(&new, b"added after keying").unwrap();
+        assert!(!guard.contains_sysroot_file(&new));
+        assert!(guard.verify_unchanged(&compiler).is_err());
+        let refreshed = ToolchainGuard {
+            observed: Arc::new(probe_toolchain(&compiler, &[]).unwrap()),
+        };
+        assert!(refreshed.contains_sysroot_file(&new));
+        assert!(!guard.contains_sysroot_file(&new));
+        std::fs::write(&core, b"changed original binary input").unwrap();
+        assert!(refreshed.verify_unchanged(&compiler).is_err());
+    }
+
+    #[test]
     fn added_toolchain_libraries_and_target_roots_invalidate_warm_facts() {
         for relative in [
             "lib/libanother.so",
@@ -2850,7 +4776,7 @@ esac
     #[test]
     fn linked_toolchain_members_refuse_before_running_a_probe() {
         for (relative, target) in [
-            ("lib/libalias.so", "libdriver.so"),
+            ("lib/libalias.so", "../libdriver.so"),
             ("lib/rustlib/test-host/lib/libalias.rlib", "libcore.rlib"),
             ("lib/rustlib/test-host/lib/nested", "self-contained"),
             ("lib/rustlib/linked-target", "test-host"),

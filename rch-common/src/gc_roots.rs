@@ -2,7 +2,7 @@
 //!
 //! # Why this module exists
 //!
-//! rch creates long-lived, multi-GB runtime state on a worker in exactly three
+//! rch creates long-lived, multi-GB runtime state on a worker in four
 //! places, and every one of them is derived from a value that already lives
 //! somewhere else in this crate:
 //!
@@ -17,6 +17,9 @@
 //!    `$TMPDIR` → `/data/tmp` → `/tmp`. Both the durable per-worker Cargo
 //!    caches ([`RCH_CARGO_CACHE_PREFIX`], issue #42)
 //!    and staged `.rch-target-*` dirs live under it.
+//! 4. **Historical source roots** — exact paths in the worker source-claim
+//!    registry, including session mirrors outside today's configured bases.
+//!    These add discovery hints; they never authorize collection by themselves.
 //!
 //! Before this module the GC scan set was a **second, hardcoded list**: the
 //! surface config built `[remote_base, store_base]` by hand and the reap script
@@ -29,15 +32,102 @@
 //! hundreds of GB of `.rch-target-*-pool-*` and `rch-cargo-cache-*` sat on disk
 //! (~700 GB fleet-wide before the 2026-09 sweep).
 //!
-//! [`derive_gc_roots`] is now the only place a root set is constructed. It
-//! folds the config-derived roots, any operator-configured extra roots
+//! This module constructs the platform-specific root sets. [`derive_gc_roots`]
+//! folds the POSIX config-derived roots, any operator-configured extra roots
 //! (`[remediation.pooled_target] gc_extra_roots`) and any `--root` flags into
 //! one validated, de-duplicated, order-stable list, and it always reports the
 //! worker temp base as a first-class root so `rch gc` output names every place
 //! it looked.
+//!
+//! [`derive_windows_gc_roots`] instead starts from the Windows tar transport's
+//! drive-letter base. Windows inventory reports native process/handle exclusion
+//! as unavailable and cannot authorize collection.
 
 use crate::remediation_config::PooledTargetConfig;
-use crate::stale_target_reap::is_safe_reap_base;
+use crate::stale_target_reap::is_safe_gc_base;
+
+/// Version of the worker's read-only source-claim root inventory.
+pub const SOURCE_CLAIM_ROOTS_SCHEMA_VERSION: u32 = 1;
+/// Bound discovery before allocating or sending an unbounded scan command.
+pub const SOURCE_CLAIM_ROOTS_MAX_ROOTS: usize = 1024;
+/// Includes JSON framing, not just the sum of path lengths.
+pub const SOURCE_CLAIM_ROOTS_MAX_BYTES: usize = 256 * 1024;
+
+/// Exact project roots retained in the worker's authenticated source registry.
+///
+/// These are discovery hints only. An old claim never proves that a current
+/// target is idle or unowned; the ordinary GC gates must still admit it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceClaimRootsInventory {
+    pub schema_version: u32,
+    pub roots: Vec<String>,
+}
+
+/// Accept only exact absolute spellings that the POSIX scanner can safely
+/// quote and frame. Do not trim, canonicalize, or infer a broader parent here.
+#[must_use]
+pub fn is_safe_source_claim_root(path: &str) -> bool {
+    is_safe_gc_base(path)
+}
+
+impl SourceClaimRootsInventory {
+    /// Validate all paths before using any supplemental root. Wire readers
+    /// additionally bound the complete JSON framing before decoding it.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SOURCE_CLAIM_ROOTS_SCHEMA_VERSION {
+            return Err("unsupported source-claim roots inventory version".into());
+        }
+        if self.roots.len() > SOURCE_CLAIM_ROOTS_MAX_ROOTS {
+            return Err("source-claim roots inventory exceeds the root limit".into());
+        }
+        if self
+            .roots
+            .iter()
+            .any(|root| !is_safe_source_claim_root(root))
+        {
+            return Err(
+                "source-claim roots inventory contains an unsafe or non-normalized path".into(),
+            );
+        }
+        if self.roots.iter().map(String::len).sum::<usize>() > SOURCE_CLAIM_ROOTS_MAX_BYTES {
+            return Err("source-claim roots inventory exceeds the byte limit".into());
+        }
+        Ok(())
+    }
+}
+
+/// Decode one complete worker response. A malformed or oversized response is
+/// not an empty inventory and must be reported by the caller.
+pub fn parse_source_claim_roots_inventory(
+    stdout: &str,
+) -> Result<SourceClaimRootsInventory, String> {
+    if stdout.len() > SOURCE_CLAIM_ROOTS_MAX_BYTES {
+        return Err("source-claim roots inventory exceeds the byte limit".into());
+    }
+    let inventory: SourceClaimRootsInventory = serde_json::from_str(stdout)
+        .map_err(|error| format!("invalid source-claim roots inventory: {error}"))?;
+    inventory.validate()?;
+    Ok(inventory)
+}
+
+/// Locate the deployed worker and request its bounded read-only inventory.
+/// Missing/older binaries refuse explicitly; there is no shell implementation
+/// of registry ownership or record authentication to drift from the worker.
+#[must_use]
+pub fn source_claim_roots_command() -> String {
+    format!(
+        "{}\n\
+         rch_wkr_locate || {{ echo RCH_SOURCE_CLAIM_ROOTS_UNAVAILABLE >&2; exit 127; }}\n\
+         \"$RCH_WKR\" source-claim-roots inventory",
+        crate::wkr_locate::WKR_LOCATE_SHELL
+    )
+}
+
+/// The build base used by the Windows tar transport. Keep discovery and
+/// creation tied to one constant: the dispatcher's POSIX configuration does
+/// not describe the Windows worker's drive layout.
+pub const WINDOWS_REMOTE_BASE: &str = "C:/rch";
 
 // These pure path constants and shell builders must remain platform-neutral:
 // shared GC classification uses them even on a native Windows worker, where
@@ -123,14 +213,20 @@ pub fn remote_cargo_cache_expr(worker: &str) -> String {
 /// `rch gc` output can tell a default from something they configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GcRootSource {
+    /// The Windows tar transport's native drive-letter build base.
+    WindowsRemoteBase,
     /// `[remediation.pooled_target] remote_base` — the project mirror.
     PooledRemoteBase,
     /// `[remediation.pooled_target] store_base` — a relocated pooled store.
     PooledStoreBase,
+    /// A worker's isolated/off-root staging base from `workers.toml`.
+    WorkerRemoteBase,
     /// `[remediation.pooled_target] gc_extra_roots` — operator-configured.
     ConfiguredExtra,
     /// A `--root` flag on this invocation.
     CommandLine,
+    /// An exact historical source root reported by the worker's registry.
+    SourceClaimRegistry,
     /// The worker temp base, resolved on the worker at sweep time by
     /// [`remote_cargo_home_base_prelude`].
     WorkerTempBase,
@@ -141,10 +237,13 @@ impl GcRootSource {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::WindowsRemoteBase => "windows_remote_base",
             Self::PooledRemoteBase => "pooled_remote_base",
             Self::PooledStoreBase => "pooled_store_base",
+            Self::WorkerRemoteBase => "worker_remote_base",
             Self::ConfiguredExtra => "configured_extra",
             Self::CommandLine => "command_line",
+            Self::SourceClaimRegistry => "source_claim_registry",
             Self::WorkerTempBase => "worker_temp_base",
         }
     }
@@ -153,10 +252,13 @@ impl GcRootSource {
     #[must_use]
     pub const fn origin_hint(self) -> &'static str {
         match self {
+            Self::WindowsRemoteBase => "Windows transfer base",
             Self::PooledRemoteBase => "[remediation.pooled_target] remote_base",
             Self::PooledStoreBase => "[remediation.pooled_target] store_base",
+            Self::WorkerRemoteBase => "[[workers]] remote_base",
             Self::ConfiguredExtra => "[remediation.pooled_target] gc_extra_roots",
             Self::CommandLine => "--root",
+            Self::SourceClaimRegistry => "worker source-claim registry (discovery only)",
             Self::WorkerTempBase => "$TMPDIR → /data/tmp → /tmp (resolved on the worker)",
         }
     }
@@ -196,9 +298,9 @@ impl GcRoot {
 }
 
 /// A root that failed validation. Rejected roots are never scanned — the path
-/// is embedded into a generated remote shell command, so anything that could
-/// escape its double-quoted context, traverse upward, or name the filesystem
-/// root is refused outright rather than sanitized.
+/// is passed literally into a generated remote shell command. Traversal,
+/// ambiguous components, control characters, and the filesystem root are
+/// refused outright rather than sanitized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcRootRejection {
     /// The offending value, verbatim.
@@ -226,13 +328,95 @@ impl std::fmt::Display for GcRootRejection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcRootSet {
     /// Roots to scan, in a stable order: pooled remote base, pooled store
-    /// base, configured extras, `--root` flags, then the worker temp base.
+    /// base, configured extras, `--root` flags, worker staging, then worker temp.
     pub roots: Vec<GcRoot>,
     /// Roots that failed validation and will NOT be scanned.
     pub rejected: Vec<GcRootRejection>,
 }
 
 impl GcRootSet {
+    /// Include the exact staging base of this worker without replacing shared
+    /// mirrors or borrowing another worker's storage. Literal staging paths
+    /// use the same quoting and exact records as configured GC roots.
+    #[must_use]
+    pub fn with_worker_remote_base(mut self, worker: &crate::WorkerConfig) -> Self {
+        let Some(raw) = worker.remote_base.as_deref() else {
+            return self;
+        };
+        let os = crate::types::declared_os(&worker.tags);
+        let resolved =
+            crate::types::validate_worker_remote_base(raw, os.as_deref()).and_then(|path| {
+                if is_safe_gc_base(&path) {
+                    Ok(path)
+                } else {
+                    Err(
+                        "worker staging path is not a normalized, control-free absolute GC root"
+                            .to_string(),
+                    )
+                }
+            });
+        match resolved {
+            Ok(path) => {
+                if !self.roots.iter().any(|root| root.path == path) {
+                    let position = self
+                        .roots
+                        .iter()
+                        .position(GcRoot::is_worker_resolved)
+                        .unwrap_or(self.roots.len());
+                    self.roots.insert(
+                        position,
+                        GcRoot {
+                            path,
+                            source: GcRootSource::WorkerRemoteBase,
+                        },
+                    );
+                }
+            }
+            Err(reason) => {
+                let rejection = GcRootRejection {
+                    path: raw.to_owned(),
+                    source: GcRootSource::WorkerRemoteBase,
+                    reason,
+                };
+                if !self.rejected.contains(&rejection) {
+                    self.rejected.push(rejection);
+                }
+            }
+        }
+        self
+    }
+
+    /// Add authenticated discovery hints without broadening them to ancestors.
+    /// Keep nested roots: the normal root walk has a depth limit, so a deeply
+    /// nested registered mirror may still be invisible beneath a configured
+    /// ancestor. Physical aliases are deduplicated by candidate enumeration.
+    pub fn extend_source_claim_roots(
+        &mut self,
+        inventory: &SourceClaimRootsInventory,
+    ) -> Result<(), String> {
+        inventory.validate()?;
+        let mut seen: std::collections::HashSet<String> =
+            self.roots.iter().map(|root| root.path.clone()).collect();
+        let mut position = self
+            .roots
+            .iter()
+            .position(GcRoot::is_worker_resolved)
+            .unwrap_or(self.roots.len());
+        for path in &inventory.roots {
+            if seen.insert(path.clone()) {
+                self.roots.insert(
+                    position,
+                    GcRoot {
+                        path: path.clone(),
+                        source: GcRootSource::SourceClaimRegistry,
+                    },
+                );
+                position += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// The client-resolvable roots, i.e. every root except the worker temp
     /// base. These are the paths handed to the remote enumeration/sweep
     /// scripts as `$base`.
@@ -285,10 +469,9 @@ pub fn path_is_under(path: &str, base: &str) -> bool {
 }
 
 fn normalize(path: &str) -> String {
-    let trimmed = path.trim();
-    let stripped = trimmed.trim_end_matches('/');
+    let stripped = path.trim_end_matches('/');
     if stripped.is_empty() {
-        trimmed.to_string()
+        path.to_string()
     } else {
         stripped.to_string()
     }
@@ -298,7 +481,7 @@ fn normalize(path: &str) -> String {
 ///
 /// `pooled` supplies the config-derived roots; `cli_roots` are `--root` flags
 /// (already in the order the operator gave them). Every candidate is validated
-/// with [`is_safe_reap_base`]; failures land in [`GcRootSet::rejected`] rather
+/// with [`is_safe_gc_base`]; failures land in [`GcRootSet::rejected`] rather
 /// than aborting, so one bad `--root` cannot stop the sweep of the good ones —
 /// but a rejected root is never scanned, and callers surface the rejection.
 ///
@@ -322,12 +505,11 @@ pub fn derive_gc_roots(pooled: &PooledTargetConfig, cli_roots: &[String]) -> GcR
             });
             return;
         }
-        if !is_safe_reap_base(&path) {
+        if !is_safe_gc_base(&path) {
             rejected.push(GcRootRejection {
                 path: raw.to_string(),
                 source,
-                reason: "not an absolute, `..`-free path of at least one segment built from \
-                         [A-Za-z0-9/._-] (it is embedded in a remote shell command)"
+                reason: "not a normalized absolute, `..`-free, control-free path of at least one segment"
                     .to_string(),
             });
             return;
@@ -356,12 +538,359 @@ pub fn derive_gc_roots(pooled: &PooledTargetConfig, cli_roots: &[String]) -> GcR
     GcRootSet { roots, rejected }
 }
 
+/// Validate a Windows inventory root before embedding it in a quoted Git-sh
+/// command. This is deliberately separate from deletion's POSIX predicates:
+/// accepting a drive path for inventory must not grant collection authority.
+#[must_use]
+pub fn is_safe_windows_gc_base(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..3] == *b":/"
+        && path.len() <= 4096
+        && path[3..].split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | ' '))
+        })
+}
+
+/// Windows builds use the tar transport's drive-letter base, never the
+/// dispatcher's `/data/projects`. Explicit additional roots are still
+/// platform-checked and reported. The worker temp base is resolved remotely by
+/// the same prelude used when creating Cargo caches.
+#[must_use]
+pub fn derive_windows_gc_roots(pooled: &PooledTargetConfig, cli_roots: &[String]) -> GcRootSet {
+    let mut set = GcRootSet {
+        roots: vec![GcRoot {
+            path: WINDOWS_REMOTE_BASE.to_string(),
+            source: GcRootSource::WindowsRemoteBase,
+        }],
+        rejected: Vec::new(),
+    };
+    let mut seen = std::collections::HashSet::from([WINDOWS_REMOTE_BASE.to_ascii_lowercase()]);
+    for (raw, source) in pooled
+        .store_base
+        .iter()
+        .map(|path| (path, GcRootSource::PooledStoreBase))
+        .chain(
+            pooled
+                .gc_extra_roots
+                .iter()
+                .map(|path| (path, GcRootSource::ConfiguredExtra)),
+        )
+        .chain(
+            cli_roots
+                .iter()
+                .map(|path| (path, GcRootSource::CommandLine)),
+        )
+    {
+        let path = normalize(&raw.replace('\\', "/"));
+        if !is_safe_windows_gc_base(&path) {
+            set.rejected.push(GcRootRejection {
+                path: raw.clone(),
+                source,
+                reason: "Windows inventory requires a drive-letter absolute directory below the drive root, without traversal or shell metacharacters".to_string(),
+            });
+        } else if seen.insert(path.to_ascii_lowercase()) {
+            set.roots.push(GcRoot { path, source });
+        }
+    }
+    set.roots.push(GcRoot {
+        path: WORKER_TEMP_BASE_PLACEHOLDER.to_string(),
+        source: GcRootSource::WorkerTempBase,
+    });
+    set
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn cfg() -> PooledTargetConfig {
         PooledTargetConfig::default()
+    }
+
+    #[test]
+    fn worker_staging_roots_preserve_shared_roots_and_worker_boundaries() {
+        let config = PooledTargetConfig {
+            store_base: Some("/mnt/warm-pools".into()),
+            gc_extra_roots: vec!["/srv/old-rch".into()],
+            ..cfg()
+        };
+        let shared = derive_gc_roots(&config, &["/opt/rch".into()]);
+        let mut worker = crate::WorkerConfig {
+            remote_base: Some("/mnt/worker-one/rch/".into()),
+            ..Default::default()
+        };
+        let roots = shared.clone().with_worker_remote_base(&worker);
+        assert_eq!(
+            roots.scan_bases(),
+            [
+                "/data/projects",
+                "/mnt/warm-pools",
+                "/srv/old-rch",
+                "/opt/rch",
+                "/mnt/worker-one/rch",
+            ]
+        );
+        assert!(roots.rejected.is_empty());
+        assert!(roots.roots.last().unwrap().is_worker_resolved());
+        assert_eq!(
+            roots
+                .attribute("/mnt/worker-one/rch/project/.rch-target-w-pool-x")
+                .unwrap()
+                .source,
+            GcRootSource::WorkerRemoteBase
+        );
+        assert!(roots.attribute("/mnt/worker-one/unrelated").is_none());
+        assert_eq!(roots.clone().with_worker_remote_base(&worker), roots);
+        worker.remote_base = Some("/mnt/worker-two/rch".into());
+        let other = shared.clone().with_worker_remote_base(&worker);
+        assert!(other.scan_bases().contains(&"/mnt/worker-two/rch".into()));
+        assert!(!other.scan_bases().contains(&"/mnt/worker-one/rch".into()));
+        worker.remote_base = Some("/mnt/warm-pools/".into());
+        assert_eq!(shared.clone().with_worker_remote_base(&worker), shared);
+        worker.remote_base = None;
+        assert_eq!(shared.clone().with_worker_remote_base(&worker), shared);
+    }
+
+    #[test]
+    fn unsupported_worker_staging_roots_are_reported_without_changing_scan_scope() {
+        let shared = derive_gc_roots(&cfg(), &[]);
+        for raw in [
+            "/",
+            "/mnt/../etc",
+            "~/rch",
+            "/mnt/line\nbreak",
+            "/mnt/./rch",
+            "/mnt//rch",
+        ] {
+            let worker = crate::WorkerConfig {
+                remote_base: Some(raw.into()),
+                ..Default::default()
+            };
+            let roots = shared.clone().with_worker_remote_base(&worker);
+            assert_eq!(roots.roots, shared.roots, "{raw}");
+            assert_eq!(roots.rejected.len(), 1, "{raw}");
+            assert_eq!(roots.rejected[0].path, raw);
+            assert_eq!(roots.rejected[0].source, GcRootSource::WorkerRemoteBase);
+            assert_eq!(roots.clone().with_worker_remote_base(&worker), roots);
+        }
+        let windows = derive_windows_gc_roots(&cfg(), &[]);
+        let worker = crate::WorkerConfig {
+            tags: vec!["os:WiNdOwS".into()],
+            remote_base: Some("/mnt/posix-rch".into()),
+            ..Default::default()
+        };
+        let roots = windows.clone().with_worker_remote_base(&worker);
+        assert_eq!(roots.roots, windows.roots);
+        assert_eq!(roots.rejected.len(), 1);
+        assert!(roots.rejected[0].reason.contains("POSIX worker"));
+    }
+
+    #[test]
+    fn literal_worker_staging_roots_are_scannable_without_expansion() {
+        let shared = derive_gc_roots(&cfg(), &[]);
+        for raw in [
+            "/mnt/Build Disk/rch",
+            "/mnt/$(touch injected)/rch",
+            "/mnt/rch'quoted",
+            "/mnt/rch*?[glob]",
+            "/mnt/trailing ",
+        ] {
+            let worker = crate::WorkerConfig {
+                remote_base: Some(raw.into()),
+                ..Default::default()
+            };
+            let roots = shared.clone().with_worker_remote_base(&worker);
+            assert!(roots.rejected.is_empty(), "{raw:?}: {:?}", roots.rejected);
+            assert_eq!(roots.scan_bases(), ["/data/projects", raw]);
+            assert!(roots.roots.last().unwrap().is_worker_resolved());
+        }
+    }
+
+    #[test]
+    fn registry_discovery_adds_exact_off_root_mirrors_without_broadening() {
+        let mut roots = derive_gc_roots(&cfg(), &[]);
+        let inventory = parse_source_claim_roots_inventory(
+            r#"{"schema_version":1,"roots":["/private/tmp/claude-501/project/session","/data/projects","/private/tmp/claude-501/project/session","/data/projects/repo/deep/member"]}"#,
+        )
+        .unwrap();
+        roots.extend_source_claim_roots(&inventory).unwrap();
+        assert_eq!(
+            roots.scan_bases(),
+            [
+                "/data/projects",
+                "/private/tmp/claude-501/project/session",
+                "/data/projects/repo/deep/member",
+            ]
+        );
+        assert_eq!(roots.roots[0].source, GcRootSource::PooledRemoteBase);
+        assert_eq!(roots.roots[1].source, GcRootSource::SourceClaimRegistry);
+        assert!(roots.roots.last().unwrap().is_worker_resolved());
+        assert!(
+            roots
+                .attribute("/private/tmp/unrelated/.rch-target-w-pool-x")
+                .is_none()
+        );
+        assert_eq!(
+            roots
+                .attribute("/private/tmp/claude-501/project/session/.rch-target-w-pool-x")
+                .unwrap()
+                .source,
+            GcRootSource::SourceClaimRegistry
+        );
+    }
+
+    #[test]
+    fn registry_discovery_rejects_the_whole_invalid_inventory_without_mutation() {
+        for path in [
+            "/",
+            "relative",
+            "/private/tmp/../etc",
+            "/private/./tmp",
+            "/private//tmp",
+            "/private/tmp/",
+            " /private/tmp",
+            "/tmp/line\nbreak",
+            "/tmp/tab\troot",
+            "/tmp/control\u{85}root",
+            "C:/rch",
+        ] {
+            let mut roots = derive_gc_roots(&cfg(), &[]);
+            let before = roots.clone();
+            let inventory = SourceClaimRootsInventory {
+                schema_version: SOURCE_CLAIM_ROOTS_SCHEMA_VERSION,
+                roots: vec!["/private/tmp/valid-project".into(), path.into()],
+            };
+            assert!(
+                roots.extend_source_claim_roots(&inventory).is_err(),
+                "{path:?}"
+            );
+            assert_eq!(
+                roots, before,
+                "valid prefix must not escape a refused inventory"
+            );
+            assert!(
+                parse_source_claim_roots_inventory(&serde_json::to_string(&inventory).unwrap())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn literal_roots_retain_exact_identity_through_derivation_and_inventory() {
+        let literals = [
+            "/mnt/Build Disk",
+            "/mnt/it's \"quoted\"",
+            "/tmp/$HOME/$(id)",
+            r"/tmp/back\slash",
+            "/tmp/*?[root]",
+            "/tmp/trailing ",
+            "/tmp/é",
+        ];
+        let mut config = cfg();
+        config.gc_extra_roots = literals.iter().map(|path| (*path).to_owned()).collect();
+        let mut set = derive_gc_roots(&config, &[]);
+        assert!(set.rejected.is_empty());
+        assert_eq!(&set.scan_bases()[1..], literals);
+        let inventory = SourceClaimRootsInventory {
+            schema_version: SOURCE_CLAIM_ROOTS_SCHEMA_VERSION,
+            roots: literals.iter().map(|path| (*path).to_owned()).collect(),
+        };
+        let decoded =
+            parse_source_claim_roots_inventory(&serde_json::to_string(&inventory).unwrap())
+                .unwrap();
+        set.extend_source_claim_roots(&decoded).unwrap();
+        assert_eq!(&set.scan_bases()[1..], literals);
+        assert_eq!(
+            set.attribute("/tmp/trailing /.rch-target").unwrap().path,
+            "/tmp/trailing "
+        );
+        assert!(set.attribute("/tmp/trailing/.rch-target").is_none());
+        assert!(set.attribute("/tmp/back/slash/.rch-target").is_none());
+    }
+
+    #[test]
+    fn registry_discovery_requires_complete_bounded_versioned_json() {
+        for response in [
+            "",
+            "{}",
+            "{\"schema_version\":1,\"roots\":[",
+            r#"{"schema_version":2,"roots":[]}"#,
+            r#"{"schema_version":1,"roots":[],"truncated":true}"#,
+            r#"{"schema_version":1,"schema_version":1,"roots":[]}"#,
+            r#"{"schema_version":1,"roots":["/private/tmp/valid"]} trailing"#,
+        ] {
+            assert!(
+                parse_source_claim_roots_inventory(response).is_err(),
+                "{response:?}"
+            );
+        }
+        let too_many = SourceClaimRootsInventory {
+            schema_version: SOURCE_CLAIM_ROOTS_SCHEMA_VERSION,
+            roots: vec!["/private/tmp/project".into(); SOURCE_CLAIM_ROOTS_MAX_ROOTS + 1],
+        };
+        assert!(too_many.validate().is_err());
+        assert!(
+            parse_source_claim_roots_inventory(&" ".repeat(SOURCE_CLAIM_ROOTS_MAX_BYTES + 1))
+                .is_err()
+        );
+        let empty =
+            parse_source_claim_roots_inventory(r#"{"schema_version":1,"roots":[]}"#).unwrap();
+        assert!(
+            empty.roots.is_empty(),
+            "a successful empty inventory is explicit"
+        );
+    }
+
+    #[test]
+    fn windows_roots_follow_the_transfer_base_and_preserve_explicit_drives() {
+        let mut config = cfg();
+        config.store_base = Some("D:\\warm pools".into());
+        config.gc_extra_roots = vec!["c:/RCH/".into(), "/data/projects".into()];
+        let roots = derive_windows_gc_roots(&config, &["E:/build-cache".into()]);
+        assert_eq!(
+            roots.scan_bases(),
+            vec![WINDOWS_REMOTE_BASE, "D:/warm pools", "E:/build-cache"]
+        );
+        assert_eq!(roots.roots[0].source, GcRootSource::WindowsRemoteBase);
+        assert_eq!(roots.rejected.len(), 1);
+        assert_eq!(roots.rejected[0].path, "/data/projects");
+        assert!(roots.roots.last().unwrap().is_worker_resolved());
+        assert_eq!(
+            derive_gc_roots(&config, &[]).scan_bases(),
+            vec!["/data/projects"]
+        );
+    }
+
+    #[test]
+    fn windows_inventory_does_not_relax_deletion_or_shell_boundaries() {
+        for path in [
+            "C:/",
+            "C:",
+            "C:relative",
+            "//server/share",
+            "C:/../Windows",
+            "C:/rch/./target",
+            "C:/rch//target",
+            "C:/rch/$HOME",
+            "C:/rch/`id`",
+            "C:/rch/\"bad",
+            "C:/rch/line\nbreak",
+            "C:/rch/alternate:stream",
+        ] {
+            assert!(!is_safe_windows_gc_base(path), "{path}");
+        }
+        assert!(is_safe_windows_gc_base("C:/build cache"));
+        assert!(!crate::stale_target_reap::is_safe_reap_base(
+            WINDOWS_REMOTE_BASE
+        ));
+        assert!(!is_safe_gc_base(WINDOWS_REMOTE_BASE));
     }
 
     #[test]
@@ -428,8 +957,10 @@ mod tests {
             "/",
             "relative/path",
             "/tmp/../etc",
-            "/tmp/$(whoami)",
-            "/tmp/rch; rm -rf x",
+            "/tmp/./root",
+            "/tmp//root",
+            "/tmp/line\nbreak",
+            "/tmp/carriage\rreturn",
             "",
             "   ",
         ];

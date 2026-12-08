@@ -32,30 +32,519 @@
 //! submodules (`transfer_orchestration`, `repo_updater`) can call them; the two
 //! shell-script builders stay private to this module.
 
+use super::daemon_ipc::ssh_transport::{DaemonSshLease, LeaseWatch};
 use super::*;
 use crate::transfer::WorkerPlatform;
+
+/// A socket selects its already authenticated endpoint, regardless of the host
+/// later supplied to `ssh`. Never lend it to a different worker configuration.
+struct OffloadSshTransport {
+    worker: WorkerConfig,
+    arguments: Vec<std::ffi::OsString>,
+    shell_arguments: String,
+    lease: Option<LeaseWatch>,
+}
+
+impl OffloadSshTransport {
+    fn matches(&self, worker: &WorkerConfig) -> bool {
+        self.worker.id == worker.id
+            && self.worker.host == worker.host
+            && self.worker.user == worker.user
+            && self.worker.identity_file == worker.identity_file
+            && rch_common::declared_os(&self.worker.tags) == rch_common::declared_os(&worker.tags)
+            && !WorkerPlatform::from_worker(worker).is_windows()
+    }
+
+    fn revoked(&self) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|lease| lease.lost_reason().is_some())
+    }
+}
+
+/// Revocation is different from opting out. Keep an explicit transport that
+/// cannot attach or dial, including from infallible rsync command builders.
+/// These options precede every configured proxy and multiplexing option.
+fn revoked_transport_arguments() -> Vec<std::ffi::OsString> {
+    [
+        "-S",
+        "none",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPersist=no",
+        "-o",
+        "ProxyCommand=false",
+        "-o",
+        "ConnectionAttempts=1",
+        "-o",
+        "BatchMode=yes",
+        "-T",
+    ]
+    .map(std::ffi::OsString::from)
+    .to_vec()
+}
+
+fn transport_shell_arguments(arguments: &[std::ffi::OsString]) -> anyhow::Result<String> {
+    arguments
+        .iter()
+        .map(|argument| {
+            let value = argument
+                .to_str()
+                .context("SSH transport argument is not UTF-8")?;
+            rch_common::ssh_utils::shell_escape_value(value)
+                .context("SSH transport argument is not shell-safe")
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map(|arguments| arguments.join(" "))
+}
+
+tokio::task_local! {
+    /// Scoped to one complete dispatch, including its preparation cleanup.
+    /// Spawned tasks drain existing pipes; they do not inherit this capability.
+    static OFFLOAD_SSH_TRANSPORT: Option<OffloadSshTransport>;
+}
+
+/// Configure explicitly requested connection reuse for a Unix dispatch.
+/// Unset and zero retain the one-shot transport; only a positive idle window
+/// opts into the existing owned foreground connection on Unix workers.
+fn owned_offload_ssh_options(
+    worker: &WorkerConfig,
+    transfer: &TransferConfig,
+) -> Option<rch_common::ssh::SshOptions> {
+    let idle = transfer
+        .ssh_control_persist_secs
+        .filter(|seconds| *seconds > 0)?;
+    if WorkerPlatform::from_worker(worker).is_windows() {
+        return None;
+    }
+    Some(rch_common::ssh::SshOptions {
+        connect_timeout: rch_common::timing::scale_duration(
+            rch_common::ssh::SshOptions::default().connect_timeout,
+        ),
+        control_master: true,
+        control_persist_idle: Some(Duration::from_secs(idle)),
+        server_alive_interval: Some(Duration::from_secs(
+            transfer.ssh_server_alive_interval_secs.unwrap_or(15),
+        )),
+        ..Default::default()
+    })
+}
+
+/// Prefer a matching daemon-owned connection for an explicitly opted-in Unix
+/// dispatch, keeping its lease through cancellation cleanup. Before receiving
+/// a grant, unavailable pooling falls back to the dedicated foreground owner.
+/// Neither path creates a background master or redials a lost capability.
+pub(super) async fn with_owned_offload_ssh<T>(
+    worker: WorkerConfig,
+    transfer: &TransferConfig,
+    socket_path: &str,
+    build_id: Option<u64>,
+    local_wrapper_id: Option<&str>,
+    operation: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let options = if crate::transfer::use_mock_transport(&worker)
+        || !crate::commands::jobs::automatic_recovery_ssh_options().is_empty()
+    {
+        None
+    } else {
+        owned_offload_ssh_options(&worker, transfer)
+    };
+    let Some(options) = options else {
+        return OFFLOAD_SSH_TRANSPORT.scope(None, operation).await;
+    };
+    if let (Some(build_id), Some(local_wrapper_id)) = (build_id, local_wrapper_id) {
+        use rch_common::ssh_transport_lease::{
+            SSH_TRANSPORT_LEASE_ACQUIRE_TIMEOUT_MS, SSH_TRANSPORT_LEASE_VERSION,
+            SshTransportEndpoint, SshTransportLeaseRequest,
+        };
+        let request = SshTransportLeaseRequest {
+            version: SSH_TRANSPORT_LEASE_VERSION,
+            build_id,
+            local_wrapper_id: local_wrapper_id.to_owned(),
+            endpoint: SshTransportEndpoint::from_worker(&worker),
+            server_alive_interval_secs: transfer.ssh_server_alive_interval_secs.unwrap_or(15),
+            idle_timeout_secs: transfer.ssh_control_persist_secs.unwrap_or_default(),
+        };
+        let budget = rch_common::timing::scale_duration(Duration::from_millis(
+            SSH_TRANSPORT_LEASE_ACQUIRE_TIMEOUT_MS,
+        ));
+        if let Some(lease) = super::daemon_ipc::ssh_transport::acquire(socket_path, request, budget)
+            .await
+            .map_err(|error| {
+                // A rejected or malformed grant cannot validate this admitted
+                // owner. Preserve its reservation for exact-identity recovery;
+                // the ordinary retry/fail-open path must not bypass rejection.
+                error.context(crate::transfer::RemoteExecutionUnconfirmed)
+            })?
+        {
+            return with_daemon_offload_ssh(worker, lease, operation).await;
+        }
+    }
+    let mut client = rch_common::ssh::SshClient::new(worker.clone(), options);
+    client
+        .connect()
+        .await
+        .context("connect owned offload SSH transport")?;
+    let transport = client.external_transport()?;
+    let context = OffloadSshTransport {
+        worker,
+        arguments: transport.arguments()?,
+        shell_arguments: transport.shell_args()?,
+        lease: None,
+    };
+    let outcome = OFFLOAD_SSH_TRANSPORT.scope(Some(context), operation).await;
+    if outcome.is_ok() {
+        transport.complete();
+    } else {
+        drop(transport);
+    }
+    // A cleanup problem cannot erase an already verified remote result. The
+    // client's supervisor still owns, signals, and reaps its foreground child.
+    if let Err(error) = client.disconnect().await {
+        warn!("Failed to finish owned offload SSH cleanup: {error:#}");
+    }
+    outcome
+}
+
+/// Keep the IPC lease and its monitor alive through preparation, execution,
+/// publication, and settlement. The daemon owns the pooled SSH child; a normal
+/// finish releases only our active-use guard and leaves that child reusable.
+pub(in crate::hook) async fn with_daemon_offload_ssh<T>(
+    worker: WorkerConfig,
+    lease: DaemonSshLease,
+    operation: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let arguments = lease
+        .arguments()
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+    let context = OffloadSshTransport {
+        worker,
+        shell_arguments: transport_shell_arguments(&arguments)?,
+        arguments,
+        lease: Some(lease.watch()),
+    };
+    let outcome = OFFLOAD_SSH_TRANSPORT.scope(Some(context), operation).await;
+    if outcome.is_ok()
+        && let Err(error) = lease.complete().await
+    {
+        // The verified payload/result is independent of whether the
+        // daemon received our permission to reuse its transport.
+        warn!("Could not confirm daemon SSH transport release: {error:#}");
+    }
+    outcome
+}
+
+/// Cancel only the inner pipeline on lease loss. The caller's preparation
+/// settlement remains outside this future, so loss cannot skip durable cleanup.
+/// A ready verified result wins a simultaneous disconnect; an error never
+/// gains retry or local-fallback authority from that race.
+pub(in crate::hook) async fn guard_offload_ssh_operation<T>(
+    operation: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let lease = OFFLOAD_SSH_TRANSPORT
+        .try_with(|context| context.as_ref().and_then(|context| context.lease.clone()))
+        .ok()
+        .flatten();
+    let Some(lease) = lease else {
+        return operation.await;
+    };
+    if let Some(reason) = lease.lost_reason() {
+        return Err(anyhow::anyhow!(reason).context(crate::transfer::RemoteExecutionUnconfirmed));
+    }
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        outcome = &mut operation => {
+            match (outcome, lease.lost_reason()) {
+                (Err(error), Some(reason)) => Err(error.context(reason).context(crate::transfer::RemoteExecutionUnconfirmed)),
+                (outcome, _) => outcome,
+            }
+        }
+        reason = lease.lost() => {
+            Err(anyhow::anyhow!(reason).context(crate::transfer::RemoteExecutionUnconfirmed))
+        }
+    }
+}
+
+pub(crate) fn offload_ssh_transport_arguments(
+    worker: &WorkerConfig,
+) -> Option<Vec<std::ffi::OsString>> {
+    // `-S` overrides even an earlier `-o ControlPath=none`, so automatic
+    // recovery must bypass socket attachment rather than rely on option order.
+    if !crate::commands::jobs::automatic_recovery_ssh_options().is_empty() {
+        return None;
+    }
+    OFFLOAD_SSH_TRANSPORT
+        .try_with(|context| {
+            context
+                .as_ref()
+                .filter(|context| context.matches(worker))
+                .map(|context| {
+                    if context.revoked() {
+                        revoked_transport_arguments()
+                    } else {
+                        context.arguments.clone()
+                    }
+                })
+        })
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn configure_offload_ssh_transport(
+    command: &mut std::process::Command,
+    worker: &WorkerConfig,
+) {
+    if let Some(arguments) = offload_ssh_transport_arguments(worker) {
+        command.args(arguments);
+    }
+}
+
+pub(crate) fn offload_ssh_transport_shell_arguments(worker: &WorkerConfig) -> Option<String> {
+    if !crate::commands::jobs::automatic_recovery_ssh_options().is_empty() {
+        return None;
+    }
+    OFFLOAD_SSH_TRANSPORT
+        .try_with(|context| {
+            context
+                .as_ref()
+                .filter(|context| context.matches(worker))
+                .map(|context| {
+                    if context.revoked() {
+                        // Every argument is a fixed ASCII literal.
+                        "-S none -o ControlMaster=no -o ControlPersist=no -o ProxyCommand=false -o ConnectionAttempts=1 -o BatchMode=yes -T".to_owned()
+                    } else {
+                        context.shell_arguments.clone()
+                    }
+                })
+        })
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+pub(crate) async fn with_offload_ssh_arguments_for_test<F: std::future::Future>(
+    worker: WorkerConfig,
+    arguments: Vec<std::ffi::OsString>,
+    operation: F,
+) -> F::Output {
+    let shell_arguments = arguments
+        .iter()
+        .map(|argument| {
+            shell_escape::escape(
+                argument
+                    .to_str()
+                    .expect("UTF-8 SSH fixture argument")
+                    .into(),
+            )
+            .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    OFFLOAD_SSH_TRANSPORT
+        .scope(
+            Some(OffloadSshTransport {
+                worker,
+                arguments,
+                shell_arguments,
+                lease: None,
+            }),
+            operation,
+        )
+        .await
+}
+
+/// Control evidence is valid only while its original deadline is open.
+/// Tokio polls an operation before its timer, so a ready or non-yielding
+/// operation also needs an elapsed-time check after it returns.
+async fn control_timeout_at<T>(
+    deadline: tokio::time::Instant,
+    operation: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, ()> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(());
+    }
+    match tokio::time::timeout_at(deadline, operation).await {
+        Ok(result) if tokio::time::Instant::now() < deadline => Ok(result),
+        _ => Err(()),
+    }
+}
 
 const MAX_OFFLOAD_SSH_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SOURCE_LOCK_READY_BYTES: usize = 4096;
 const MAX_SOURCE_LOCK_OUTPUT_BYTES: usize = 64 * 1024;
-const REMOTE_SOURCE_AUTHORITY_LOCK_DIR: &str = "/tmp/rch-source-authority-locks";
-const SOURCE_AUTHORITY_LOCK_HOLDER: &str = include_str!("source_lock_holder.sh");
+const SOURCE_LOCK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const SOURCE_LOCK_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+const SOURCE_LOCK_HEARTBEAT_FRAME: &[u8] = b"RCH_SOURCE_LOCK_HEARTBEAT\n";
+const SOURCE_LOCK_SESSION_READY: &str = "RCH_SOURCE_LOCK_SESSION_READY";
+const REMOTE_SOURCE_AUTHORITY_LOCK_DIR: &str = "/var/tmp/rch-source-authority-locks";
+// Observe cancellation without publishing retirement or changing ownership.
+// The heartbeat supervisor remains responsible for transport liveness; this
+// waiter only relinquishes kernel locks for this exact cancelled invocation.
+const SOURCE_AUTHORITY_RELEASE_WAITER: &str = r#"
+set -eu
+if ! rch_wkr_locate; then
+    printf '%s\n' 'RCH: source release wait failed: rch-wkr is not installed on this worker' >&2
+    exit 73
+fi
+if ! rch_release_probe=$("$RCH_WKR" source-release probe </dev/null) \
+    || [ "$rch_release_probe" != 'rch-wkr source-release v1' ]; then
+    printf '%s\n' 'RCH: source release wait failed: deploy the matching rch-wkr with source-release support' >&2
+    exit 73
+fi
+exec "$RCH_WKR" source-release wait "$@"
+"#;
+const SOURCE_AUTHORITY_SETTLEMENT: &str = r#"
+set -eu
+if ! rch_wkr_locate; then
+    printf '%s\n' 'RCH_SOURCE_CANCELLATION_UNSETTLED rch-wkr is not installed on this worker' >&2
+    exit 73
+fi
+if ! rch_settlement_probe=$("$RCH_WKR" source-settlement probe </dev/null) \
+    || [ "$rch_settlement_probe" != 'rch-wkr source-settlement v1' ]; then
+    printf '%s\n' 'RCH_SOURCE_CANCELLATION_UNSETTLED deploy the matching rch-wkr with source-settlement support' >&2
+    exit 73
+fi
+exec "$RCH_WKR" source-settlement "$@"
+"#;
+// Every caller holds the pair flock; claim additionally holds the registry
+// metadata mutex after checking its cancellation fences. Private same-directory
+// writes prevent a failed write or killed initializer from truncating the last
+// complete owner. A receipt is immutable and always durable before owner release.
+// This helper never removes or repairs ambiguous records, nor grants source access.
+const SOURCE_PAIR_CUSTODY: &str = r#"
+if ! rch_wkr_locate; then
+    printf '%s\n' 'RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED deploy rch-wkr with source-pair support' >&2
+    exit 73
+fi
+if ! rch_pair_probe=$("$RCH_WKR" source-pair probe </dev/null) \
+    || [ "$rch_pair_probe" != 'rch-wkr source-pair v1' ]; then
+    printf '%s\n' 'RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED deploy the matching rch-wkr with source-pair support' >&2
+    exit 73
+fi
+exec "$RCH_WKR" source-pair "$@"
+"#;
 const SOURCE_CLAIM_REGISTRY: &str = include_str!("source_claim_registry.sh");
-const REMOTE_SOURCE_CLAIM_REGISTRY: &str = "/tmp/rch-source-authority-locks/claims-v1";
+const REMOTE_SOURCE_CLAIM_REGISTRY: &str = "/var/tmp/rch-source-authority-locks/claims-v1";
+const LEGACY_SOURCE_CLAIM_REGISTRY: &str = "/tmp/rch-source-authority-locks/claims-v1";
+
+/// A source grant binds both durable records and kernel locks to one worker
+/// namespace. Old journals must discover this binding before changing either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SourceAuthorityNamespace {
+    Current,
+    Legacy,
+}
+
+impl SourceAuthorityNamespace {
+    fn registry(self) -> &'static str {
+        match self {
+            Self::Current => REMOTE_SOURCE_CLAIM_REGISTRY,
+            Self::Legacy => LEGACY_SOURCE_CLAIM_REGISTRY,
+        }
+    }
+
+    fn lock_dir(self) -> &'static str {
+        match self {
+            Self::Current => REMOTE_SOURCE_AUTHORITY_LOCK_DIR,
+            Self::Legacy => "/tmp/rch-source-authority-locks",
+        }
+    }
+
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    pub(crate) fn activity_prefix(self, identity: &str, cleanup: bool) -> anyhow::Result<String> {
+        source_authority_activity_prefix_for_mode(self.registry(), identity, cleanup)
+    }
+}
 
 /// Keeps the worker-side advisory locks for a mutable Cargo source closure alive.
 ///
-/// The remote holder blocks on this SSH session's stdin after acquiring every
-/// lock. EOF/HUP releases kernel locks but retains a durable ownership claim.
-/// Only explicit, acknowledged release permits an overlapping future writer.
+/// The remote holder waits for release input after acquiring every lock and
+/// yields kernel locks when this exact grant is fenced for cancellation.
+/// EOF/HUP also releases kernel locks but retains the ownership claim. Only
+/// explicit, acknowledged retirement permits an overlapping future writer.
+/// POSIX sessions also expire without client heartbeats; expiry retains every
+/// durable claim and never terminates a separate compiler/rsync activity.
 pub(super) struct RemoteSourceAuthorityLock {
     worker_id: WorkerId,
     child: Option<tokio::process::Child>,
     stdin: Option<tokio::process::ChildStdin>,
     stdout_drain: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
     stderr_drain: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
+    heartbeat: Option<SourceLockHeartbeat>,
     release_request: Option<String>,
     pair_root: Option<String>,
+    namespace: SourceAuthorityNamespace,
+}
+
+/// The single stdin writer serializes complete heartbeat/release frames. In
+/// particular release must not abort a half-written heartbeat and concatenate
+/// its suffix with a valid ownership-release request.
+struct SourceLockHeartbeat {
+    release: Option<tokio::sync::oneshot::Sender<Option<String>>>,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl SourceLockHeartbeat {
+    fn start(mut stdin: tokio::process::ChildStdin, period: Duration) -> Self {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (release, mut requested) = tokio::sync::oneshot::channel::<Option<String>>();
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    request = &mut requested => {
+                        let request = request.map_err(|_| std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "source-lock heartbeat owner was dropped",
+                        ))?;
+                        if let Some(request) = request {
+                            stdin.write_all(format!("{request}\n").as_bytes()).await?;
+                        }
+                        return stdin.shutdown().await;
+                    }
+                    _ = interval.tick() => {
+                        stdin.write_all(SOURCE_LOCK_HEARTBEAT_FRAME).await?;
+                        stdin.flush().await?;
+                    }
+                }
+            }
+        });
+        Self {
+            release: Some(release),
+            task,
+        }
+    }
+
+    async fn release(&mut self, request: Option<String>) -> anyhow::Result<()> {
+        let sender = self
+            .release
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("source-lock release was already requested"))?;
+        // If the receiver already failed, awaiting its task below preserves
+        // the actual write error rather than substituting a channel error.
+        let _ = sender.send(request);
+        (&mut self.task).await??;
+        Ok(())
+    }
+}
+
+impl Drop for SourceLockHeartbeat {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl RemoteSourceAuthorityLock {
@@ -79,6 +568,16 @@ impl RemoteSourceAuthorityLock {
 
     /// Fail closed if the lock-holder SSH process disappeared before Cargo starts.
     pub(super) fn ensure_held(&mut self) -> anyhow::Result<()> {
+        if self
+            .heartbeat
+            .as_ref()
+            .is_some_and(|heartbeat| heartbeat.task.is_finished())
+        {
+            anyhow::bail!(
+                "source-authority heartbeat on {} ended; durable ownership remains fenced",
+                self.worker_id,
+            );
+        }
         let child = self
             .child
             .as_mut()
@@ -95,15 +594,21 @@ impl RemoteSourceAuthorityLock {
 
     /// Release the locks after Cargo exits and prove the holder stayed healthy.
     pub(super) async fn release(self) -> anyhow::Result<()> {
-        self.release_with_timeout(Duration::from_secs(15)).await
+        let budget = rch_common::timing::scale_duration(Duration::from_secs(15));
+        self.release_with_timeout(budget).await
     }
 
     async fn release_with_timeout(mut self, budget: Duration) -> anyhow::Result<()> {
         use tokio::io::AsyncWriteExt as _;
 
-        let deadline = tokio::time::Instant::now() + budget;
+        let budget = budget.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
+        let deadline = tokio::time::Instant::now()
+            .checked_add(budget)
+            .context("source-authority release deadline exceeds the clock range")?;
         let collect = async {
-            if let Some(request) = self.release_request.as_ref() {
+            if let Some(heartbeat) = self.heartbeat.as_mut() {
+                heartbeat.release(self.release_request.clone()).await?;
+            } else if let Some(request) = self.release_request.as_ref() {
                 let stdin = self
                     .stdin
                     .as_mut()
@@ -145,7 +650,7 @@ impl RemoteSourceAuthorityLock {
         };
         // A successful wait() does not imply EOF: descendants can retain the
         // pipes. The same deadline must cover the write, wait and BOTH drains.
-        match tokio::time::timeout_at(deadline, collect).await {
+        match control_timeout_at(deadline, collect).await {
             Ok(result) => result,
             Err(_) => anyhow::bail!(
                 "timed out releasing remote source-authority lock on {}",
@@ -157,6 +662,9 @@ impl RemoteSourceAuthorityLock {
 
 impl Drop for RemoteSourceAuthorityLock {
     fn drop(&mut self) {
+        // Abort the writer before killing the transport. A cancelled caller
+        // must not detach a task that keeps renewing remote source locks.
+        drop(self.heartbeat.take());
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
         }
@@ -179,11 +687,16 @@ async fn join_lock_drain(
 }
 
 fn source_authority_lock_path(root: &str) -> String {
+    source_authority_lock_path_in(root, SourceAuthorityNamespace::Current)
+}
+
+fn source_authority_lock_path_in(root: &str, namespace: SourceAuthorityNamespace) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"rch.remote_source_authority_lock.v1\0");
     hasher.update(root.as_bytes());
     format!(
-        "{REMOTE_SOURCE_AUTHORITY_LOCK_DIR}/{}.lock",
+        "{}/{}.lock",
+        namespace.lock_dir(),
         hasher.finalize().to_hex()
     )
 }
@@ -304,11 +817,11 @@ fn build_remote_source_authority_lock_cmd(
         anyhow::bail!("invalid source-authority ready marker");
     }
     // The closure is data on fd 3, not an argument to SSH, sh, or flock.
-    // The fixed holder re-execs with --no-fork and inherits each acquired
-    // descriptor, avoiding both E2BIG and one live flock process per root.
+    // The native holder execs the terminal with each acquired descriptor,
+    // avoiding both E2BIG and one live flock process per root.
     // One descriptor per root is still necessary; exhaustion fails before
     // readiness and process exit releases every partially acquired lock.
-    let holder = shell_escape::escape(SOURCE_AUTHORITY_LOCK_HOLDER.into());
+    let holder = shell_escape::escape(crate::transfer::source_lock_holder_script().into());
     let records = locks
         .iter()
         .map(|lock| format!("{} {}", if lock.shared { "s" } else { "x" }, lock.path))
@@ -382,7 +895,7 @@ pub(super) fn source_registry_setup(registry: &str) -> String {
             .map(|parent| parent.join(".").display().to_string()),
     );
     let borrowed: Vec<_> = paths.iter().map(String::as_str).collect();
-    format!(
+    let setup = format!(
         "set -eu; umask 077; registry={registry}; \
          [ ! -L \"$registry\" ]; mkdir -p -- \"$registry\"; \
          for directory in \"$registry/released\" \"$registry/cancelled\" \"$registry/quarantine\"; do \
@@ -390,7 +903,61 @@ pub(super) fn source_registry_setup(registry: &str) -> String {
          [ ! -L \"$registry/metadata.lock\" ]; {sync_registry};\n",
         registry = quote(registry),
         sync_registry = crate::transfer::file_fsync_command(&borrowed),
+    );
+    #[cfg(test)]
+    {
+        format!("{}{setup}", test_worker_default())
+    }
+    #[cfg(not(test))]
+    {
+        setup
+    }
+}
+
+/// Local protocol fixtures use the matching build, while failure-injection
+/// fixtures may deliberately supply a wrapper around that worker. Export the
+/// default so setup, nested registry transactions and reserve payloads agree.
+#[cfg(test)]
+fn test_worker_default() -> String {
+    format!(
+        "if [ \"${{RCH_WKR_BIN+x}}\" != x ]; then RCH_WKR_BIN={}; fi; export RCH_WKR_BIN;\n",
+        shell_escape::escape(tests::tree_rch_wkr().to_string_lossy()),
     )
+}
+
+/// Every recovery-reserve wrapper this module emits passes through here, so
+/// unit tests run the rch-wkr built from this tree, never one a test host
+/// happens to have installed, unless a fixture explicitly supplies a worker.
+/// Production wrappers are unchanged.
+fn reserve_wrapper(wrapper: String) -> String {
+    #[cfg(test)]
+    {
+        format!("( {}{wrapper} )", test_worker_default())
+    }
+    #[cfg(not(test))]
+    {
+        wrapper
+    }
+}
+
+/// Every entry point embeds the same locator, record helpers and transaction.
+/// The registry's exact-file sync adapter must also exist in topology and
+/// cancellation transactions, not only ordinary source admission.
+pub(super) fn source_registry_script() -> String {
+    let script = format!(
+        "{}\n{}\n{}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        rch_common::stale_target_reap::SOURCE_CLAIM_RECORD_HELPERS,
+        SOURCE_CLAIM_REGISTRY,
+    );
+    #[cfg(test)]
+    {
+        format!("{}{script}", test_worker_default())
+    }
+    #[cfg(not(test))]
+    {
+        script
+    }
 }
 
 fn source_registry_invocation(
@@ -400,12 +967,8 @@ fn source_registry_invocation(
     operation: &str,
 ) -> String {
     let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
-    let script = format!(
-        "{}\n{}",
-        rch_common::stale_target_reap::SOURCE_CLAIM_RECORD_HELPERS,
-        SOURCE_CLAIM_REGISTRY,
-    );
-    format!(
+    let script = source_registry_script();
+    let command = format!(
         "flock -x -- {lock} sh -c {script} rch-source-registry {registry} {identity} {digest} {operation}",
         lock = quote(&format!("{registry}/metadata.lock")),
         script = quote(&script),
@@ -413,7 +976,36 @@ fn source_registry_invocation(
         identity = quote(identity),
         digest = quote(digest),
         operation = quote(operation),
-    )
+    );
+    if registry == LEGACY_SOURCE_CLAIM_REGISTRY {
+        // Current admission and GC publish/read under the current metadata
+        // mutex. Hold it before the legacy mutex throughout cleanup grants.
+        format!(
+            "env RCH_LEGACY_SOURCE_CLAIM_REGISTRY={peer} flock -x -- {lock} {command}",
+            peer = quote(REMOTE_SOURCE_CLAIM_REGISTRY),
+            lock = quote(&format!("{REMOTE_SOURCE_CLAIM_REGISTRY}/metadata.lock")),
+        )
+    } else if matches!(operation, "acquire" | "try-acquire" | "topology") {
+        // Only the short grant transaction owns this shared lease. The source
+        // holder's release waiter and compilation must never keep emergency
+        // bytes unavailable to worker GC.
+        reserve_wrapper(rch_common::recovery_reserve::admission_command(
+            registry, &command,
+        ))
+    } else {
+        command
+    }
+}
+
+fn source_registry_recovery_setup(registry: &str) -> String {
+    let mut setup = String::new();
+    if registry == LEGACY_SOURCE_CLAIM_REGISTRY {
+        // Only initialize the shared mutex namespace; no current claim or
+        // cancellation receipt may be manufactured for a legacy identity.
+        setup.push_str(&source_registry_setup(REMOTE_SOURCE_CLAIM_REGISTRY));
+    }
+    setup.push_str(&source_registry_setup(registry));
+    setup
 }
 
 fn source_authority_activity_prefix_at(registry: &str, identity: &str) -> anyhow::Result<String> {
@@ -460,17 +1052,50 @@ fn source_authority_activity_prefix_for_mode(
 /// Prefix an actual remote process, including rsync's server or `sh -s`, while
 /// preserving stdin for its command/input protocol. A HUP-resistant flock
 /// supervisor retains the lease even when the actual tool closes inherited FDs.
-/// Activities within one grant serialize: a surviving writer cannot overlap a
-/// later verifier or compiler. Preparation failures still cancel the token;
-/// flock ordering is not permission to retry an uncertain mutator in place.
+/// Activities using this prefix serialize with every upload: a surviving
+/// writer cannot overlap a later verifier or compiler. Preparation failures
+/// still cancel the token; flock ordering is not permission to retry an
+/// uncertain mutator in place.
 pub(crate) fn source_authority_activity_prefix(identity: &str) -> anyhow::Result<String> {
     source_authority_activity_prefix_at(REMOTE_SOURCE_CLAIM_REGISTRY, identity)
 }
 
-/// Cleanup-only authority for an already owned, durably cancelling grant. It
-/// cannot start a new normal operation or recover an absent source claim.
-pub(crate) fn source_authority_cleanup_prefix(identity: &str) -> anyhow::Result<String> {
-    source_authority_activity_prefix_for_mode(REMOTE_SOURCE_CLAIM_REGISTRY, identity, true)
+fn source_authority_upload_prefix_at(
+    registry: &str,
+    identity: &str,
+    root: &str,
+) -> anyhow::Result<String> {
+    validate_source_identity(identity)?;
+    source_authority_lock_plan(&[root.to_owned()], false)?;
+    anyhow::ensure!(root != "/", "cannot upload the filesystem root");
+    let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
+    let launcher = format!(
+        "{}\n\
+         rch_wkr_locate || {{ echo 'RCH: source upload authority: native worker unavailable' >&2; exit 73; }}; \
+         __rch_upload_probe=$(\"$RCH_WKR\" source-upload probe </dev/null) || \
+         {{ echo 'RCH: source upload authority: native worker probe failed' >&2; exit 73; }}; \
+         [ \"$__rch_upload_probe\" = 'rch-wkr source-upload v1' ] || \
+         {{ echo 'RCH: source upload authority: incompatible native worker' >&2; exit 73; }}; \
+         exec \"$RCH_WKR\" source-upload run \"$@\"",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+    );
+    #[cfg(test)]
+    let launcher = format!("{}{launcher}", test_worker_default());
+    Ok(format!(
+        "nohup sh -c {launcher} rch-source-upload {registry} {identity} {root}",
+        launcher = quote(&launcher),
+        registry = quote(registry),
+        identity = quote(identity),
+        root = quote(root),
+    ))
+}
+
+/// Admit only an ordinary source receiver to concurrent, disjoint root upload.
+/// Verification, execution, retrieval and cleanup must retain the exclusive
+/// [`source_authority_activity_prefix`]. The remote check binds the destination
+/// to the active grant and falls back to exclusive activity for path aliases.
+pub(crate) fn source_authority_upload_prefix(identity: &str, root: &str) -> anyhow::Result<String> {
+    source_authority_upload_prefix_at(REMOTE_SOURCE_CLAIM_REGISTRY, identity, root)
 }
 
 pub(crate) fn wrap_remote_source_activity(command: &str, identity: &str) -> anyhow::Result<String> {
@@ -479,6 +1104,39 @@ pub(crate) fn wrap_remote_source_activity(command: &str, identity: &str) -> anyh
         source_authority_activity_prefix(identity)?,
         shell_escape::escape(command.into()),
     ))
+}
+
+/// Wait in the holder's foreground process tree. Cancellation relinquishes
+/// kernel locks only; it never changes a claim or acknowledges source release.
+/// The selector is a source digest or one canonical pair root, never the full
+/// closure, so large grants do not become an exec argument.
+fn source_release_waiter_command(
+    mode: &str,
+    registry: &str,
+    identity: &str,
+    selector: &str,
+    release: &str,
+) -> String {
+    let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
+    let waiter = format!(
+        "{}\n{}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        SOURCE_AUTHORITY_RELEASE_WAITER,
+    );
+    #[cfg(test)]
+    let waiter = format!("{}{waiter}", test_worker_default());
+    // The waiter must return to this terminal: only the terminal may retire
+    // durable ownership and acknowledge release after a successful wait.
+    // Its fresh child shell receives the locator without consuming stdin.
+    format!(
+        "sh -c {waiter} rch-source-release {mode} {registry} {identity} {selector} {release}",
+        waiter = quote(&waiter),
+        mode = quote(mode),
+        registry = quote(registry),
+        identity = quote(identity),
+        selector = quote(selector),
+        release = quote(release),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -500,10 +1158,10 @@ fn build_durable_source_authority_lock_cmd(
     let terminal = format!(
         "set -eu; ready=$1; roots=$(cat <&4); exec 4<&-; \
          printf '%s\\n' \"$roots\" | {transaction}; \
-         printf '%s\\n' \"$ready\"; IFS= read -r request; \
-         [ \"$request\" = {release} ]; \
+         printf '%s\\n' \"$ready\"; {waiter}; \
          printf '%s\\n' \"$roots\" | flock -x -- {activity} {retirement}; \
          printf '%s\\n' {release}",
+        waiter = source_release_waiter_command("source", registry, identity, &digest, &release),
         release = quote(&release),
         activity = quote(&format!("{registry}/{identity}.activity.lock")),
     );
@@ -512,7 +1170,7 @@ fn build_durable_source_authority_lock_cmd(
         // owns its complete root through a validated live source-pair guard.
         format!(
             "exec 3</dev/null; exec sh -c {holder} {holder} 0 {ready}",
-            holder = quote(SOURCE_AUTHORITY_LOCK_HOLDER),
+            holder = quote(&crate::transfer::source_lock_holder_script()),
             ready = quote(ready_marker),
         )
     } else {
@@ -520,7 +1178,7 @@ fn build_durable_source_authority_lock_cmd(
     };
     Ok(format!(
         "{}exec 4<<'RCH_SOURCE_CLAIM_ROOTS'\n{roots}RCH_SOURCE_CLAIM_ROOTS\n{base} {terminal}",
-        source_registry_setup(registry),
+        source_registry_recovery_setup(registry),
         terminal = quote(&terminal),
     ))
 }
@@ -540,10 +1198,60 @@ fn source_intent_command(
             shell_escape::escape(format!("{registry}/{identity}.activity.lock").into()),
         );
     }
-    Ok(format!(
-        "{}{invocation} <<'RCH_SOURCE_CLAIM_ROOTS'\n{roots}RCH_SOURCE_CLAIM_ROOTS\n",
-        source_registry_setup(registry),
-    ))
+    // Bash spills large heredocs to a regular file. Recovery must remain
+    // callable after the build fills the worker, so stream the literal roots
+    // through a builtin instead. Registry matching/hashed publication still
+    // rejects incomplete input; no closure enters an external exec argument.
+    let command = format!(
+        "{}printf '%s' {roots} | {invocation}\n",
+        source_registry_recovery_setup(registry),
+        roots = shell_escape::escape(roots.into()),
+    );
+    if matches!(operation, "cancel" | "finish-cancel") {
+        // Hold emergency storage before setup, activity and metadata locks.
+        // Hard-linking the immutable closure avoids data allocation, but a
+        // full filesystem can still need bytes for directories and barriers.
+        // The finite RPC guardian owns every process inheriting this lease.
+        Ok(reserve_wrapper(
+            rch_common::recovery_reserve::recovery_command(registry, &command),
+        ))
+    } else {
+        Ok(command)
+    }
+}
+
+/// Pair the native namespace controller adapter with the shared worker locator.
+pub(super) fn source_namespace_control_script() -> String {
+    format!(
+        "{}\n{}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        include_str!("source_namespace_control.sh"),
+    )
+}
+
+/// Bound the worker process tree as well as the local SSH client. A client
+/// timeout alone can leave a queued flock transaction that wakes much later
+/// and publishes cancellation after its caller has gone. The controller
+/// validates the exact finite reply only after draining its private group.
+async fn run_source_metadata_rpc(
+    worker: &WorkerConfig,
+    command: &str,
+    contract: &str,
+    client_timeout: Duration,
+) -> anyhow::Result<Output> {
+    let controller = format!(
+        "{}set -- {}\n{}",
+        rch_common::timing::shell_prefix(),
+        shell_escape::escape(contract.into()),
+        source_namespace_control_script(),
+    );
+    run_offload_ssh_command_with_stdin(
+        worker,
+        &controller,
+        command.as_bytes(),
+        rch_common::timing::scale_duration(client_timeout),
+    )
+    .await
 }
 
 /// Probe whether a started remote execution is gone for good. Every activity
@@ -563,8 +1271,10 @@ fn remote_execution_probe_script(
     let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
     Ok(format!(
         "[ -d {registry} ] || {{ echo RCH_EXEC_LOST; exit 0; }}; \
-         flock -n {lock} sh -c 'if [ -e \"$1\" ] || [ -L \"$1\" ]; then echo RCH_EXEC_COMPLETED; \
-         else echo RCH_EXEC_LOST; fi' rch-exec-probe {receipt} || echo RCH_EXEC_ACTIVE",
+         if flock -n -E 75 {lock} sh -c 'if [ -e \"$1\" ] || [ -L \"$1\" ]; then echo RCH_EXEC_COMPLETED; \
+         else echo RCH_EXEC_LOST; fi' rch-exec-probe {receipt}; then :; \
+         else status=$?; if [ \"$status\" -eq 75 ]; then echo RCH_EXEC_ACTIVE; \
+         else exit \"$status\"; fi; fi",
         registry = quote(registry),
         lock = quote(&format!("{registry}/{identity}.activity.lock")),
         receipt = quote(receipt),
@@ -572,25 +1282,40 @@ fn remote_execution_probe_script(
 }
 
 /// True only when the probe proves the execution is lost (see
-/// [`remote_execution_probe_script`]); any other answer or error keeps the
-/// conservative "not complete yet" verdict.
+/// [`remote_execution_probe_script`]). Active or newly completed executions
+/// remain pending; malformed or failed probes remain errors so they cannot
+/// bypass automatic recovery's failure backoff.
 pub(super) async fn remote_execution_lost(
     worker: &WorkerConfig,
     identity: &str,
     receipt: &str,
+    namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<bool> {
-    let script = remote_execution_probe_script(REMOTE_SOURCE_CLAIM_REGISTRY, identity, receipt)?;
+    let script = remote_execution_probe_script(namespace.registry(), identity, receipt)?;
     let output = run_offload_ssh_command_with_stdin(
         worker,
         "sh -s",
         script.as_bytes(),
-        Duration::from_secs(15),
+        rch_common::timing::scale_duration(Duration::from_secs(15)),
     )
     .await?;
-    Ok(output.status.success()
-        && String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|line| line.trim() == "RCH_EXEC_LOST"))
+    parse_remote_execution_probe(&output)
+}
+
+fn parse_remote_execution_probe(output: &Output) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        output.status.success(),
+        "remote execution probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    match std::str::from_utf8(&output.stdout)
+        .context("remote execution probe response is not UTF-8")?
+        .trim()
+    {
+        "RCH_EXEC_LOST" => Ok(true),
+        "RCH_EXEC_ACTIVE" | "RCH_EXEC_COMPLETED" => Ok(false),
+        _ => anyhow::bail!("invalid remote execution probe response; ownership retained"),
+    }
 }
 
 /// Reconcile an exact release after completed retrieval. This grants no source
@@ -599,13 +1324,14 @@ pub(super) async fn remote_source_authority_was_released(
     worker: &WorkerConfig,
     roots: &[String],
     identity: &str,
+    namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<bool> {
-    let command = source_intent_command(REMOTE_SOURCE_CLAIM_REGISTRY, roots, identity, "released")?;
-    let output = run_offload_ssh_command_with_stdin(
+    let command = source_intent_command(namespace.registry(), roots, identity, "released")?;
+    let output = run_source_metadata_rpc(
         worker,
-        "sh -s",
-        command.as_bytes(),
-        Duration::from_secs(15),
+        &command,
+        "RCH_SOURCE_INTENT_RELEASED",
+        Duration::from_secs(30),
     )
     .await?;
     anyhow::ensure!(
@@ -620,48 +1346,55 @@ pub(super) async fn remote_source_authority_was_released(
     }
 }
 
-/// Reconcile an exact cancellation receipt for a dead job (bd-ey7fr). Like
-/// the release probe, this grants no source read or mutation authority.
-pub(super) async fn remote_source_intent_was_cancelled(
+/// Locate an exact cancellation intent, including interruption before the
+/// completed receipt. This proves only that normal activity is fenced. It
+/// grants no source access and does not prove cleanup or source retirement;
+/// recovery must independently establish those obligations before finishing
+/// cancellation under the activity mutex.
+pub(super) async fn remote_source_intent_has_cancellation(
     worker: &WorkerConfig,
     roots: &[String],
     identity: &str,
+    namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<bool> {
     let command =
-        source_intent_command(REMOTE_SOURCE_CLAIM_REGISTRY, roots, identity, "cancelled")?;
-    let output = run_offload_ssh_command_with_stdin(
+        source_intent_command(namespace.registry(), roots, identity, "cancellation-state")?;
+    let output = run_source_metadata_rpc(
         worker,
-        "sh -s",
-        command.as_bytes(),
-        Duration::from_secs(15),
+        &command,
+        "RCH_SOURCE_INTENT_CANCELLATION_STATE",
+        Duration::from_secs(30),
     )
     .await?;
     anyhow::ensure!(
         output.status.success(),
-        "cannot reconcile durable source cancellation: {}",
+        "cannot locate durable source cancellation: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     match output.stdout.as_slice() {
-        b"cancelled" => Ok(true),
+        b"cancellation" => Ok(true),
         b"pending" => Ok(false),
-        _ => anyhow::bail!("invalid durable source cancellation response"),
+        _ => anyhow::bail!("invalid durable source cancellation state response"),
     }
 }
 
-/// Begin cancellation of a persisted pre-execution intent, draining normal
+/// Begin or resume cancellation of an owned persisted intent, draining normal
 /// activity and fencing delayed acquisition. True retains the existing claim
-/// for cleanup; false grants no source authority. Execution must never have
-/// started. Cleanup must finish before `finish_cancel_remote_source_authority_intent`.
+/// for cleanup; false grants no source authority. The caller must prove either
+/// pre-execution intent, exact execution completion/loss, or already completed
+/// tree/pair retirement. Cleanup must finish before
+/// `finish_cancel_remote_source_authority_intent`.
 pub(super) async fn cancel_remote_source_authority_intent(
     worker: &WorkerConfig,
     roots: &[String],
     identity: &str,
+    namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<bool> {
-    let command = source_intent_command(REMOTE_SOURCE_CLAIM_REGISTRY, roots, identity, "cancel")?;
-    let output = run_offload_ssh_command_with_stdin(
+    let command = source_intent_command(namespace.registry(), roots, identity, "cancel")?;
+    let output = run_source_metadata_rpc(
         worker,
-        "sh -s",
-        command.as_bytes(),
+        &command,
+        "RCH_SOURCE_INTENT_CANCEL",
         Duration::from_secs(30),
     )
     .await?;
@@ -682,17 +1415,13 @@ pub(super) async fn finish_cancel_remote_source_authority_intent(
     worker: &WorkerConfig,
     roots: &[String],
     identity: &str,
+    namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<()> {
-    let command = source_intent_command(
-        REMOTE_SOURCE_CLAIM_REGISTRY,
-        roots,
-        identity,
-        "finish-cancel",
-    )?;
-    let output = run_offload_ssh_command_with_stdin(
+    let command = source_intent_command(namespace.registry(), roots, identity, "finish-cancel")?;
+    let output = run_source_metadata_rpc(
         worker,
-        "sh -s",
-        command.as_bytes(),
+        &command,
+        "RCH_SOURCE_INTENT_FINISHED",
         Duration::from_secs(30),
     )
     .await?;
@@ -700,6 +1429,169 @@ pub(super) async fn finish_cancel_remote_source_authority_intent(
         output.status.success(),
         "cannot finish durable source cancellation: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn source_cancellation_settlement_command(
+    registry: &str,
+    legacy_registry: &str,
+    roots: &[String],
+    identity: &str,
+    operation: &str,
+    expected_namespace: &str,
+) -> anyhow::Result<String> {
+    validate_source_identity(identity)?;
+    let (roots, digest) = source_claim_roots(roots)?;
+    let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
+    let transaction = source_registry_script();
+    let coordinator = format!(
+        "{}\n{}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        SOURCE_AUTHORITY_SETTLEMENT,
+    );
+    #[cfg(test)]
+    let coordinator = format!("{}{coordinator}", test_worker_default());
+    let command = format!(
+        "printf '%s' {roots} | sh -c {coordinator} rch-source-settlement {registry} {legacy} {identity} {digest} {transaction} {operation} {expected}\n",
+        roots = quote(&roots),
+        coordinator = quote(&coordinator),
+        registry = quote(registry),
+        legacy = quote(legacy_registry),
+        identity = quote(identity),
+        digest = quote(&digest),
+        transaction = quote(&transaction),
+        operation = quote(operation),
+        expected = quote(expected_namespace),
+    );
+    if operation == "settle-cancel" {
+        let selected = match expected_namespace {
+            "current" => registry,
+            "legacy" => legacy_registry,
+            _ => anyhow::bail!("invalid terminal cancellation namespace"),
+        };
+        // The coordinator takes both namespaces' activity/metadata locks.
+        // Borrow storage outside it, in the same order as cancel/finish-cancel.
+        // Only the recorded namespace can supply storage; a legacy /tmp
+        // registry must not borrow a reserve from another filesystem.
+        Ok(reserve_wrapper(
+            rch_common::recovery_reserve::recovery_command(selected, &command),
+        ))
+    } else {
+        // Discovery remains read-only and cannot spend emergency storage.
+        Ok(command)
+    }
+}
+
+/// Discover exact legacy evidence without admitting activity or publishing
+/// cancellation. The caller must checkpoint this binding before any mutation.
+pub(super) async fn locate_remote_source_authority_namespace(
+    worker: &WorkerConfig,
+    roots: &[String],
+    identity: &str,
+) -> anyhow::Result<SourceAuthorityNamespace> {
+    let command = source_cancellation_settlement_command(
+        REMOTE_SOURCE_CLAIM_REGISTRY,
+        LEGACY_SOURCE_CLAIM_REGISTRY,
+        roots,
+        identity,
+        "locate",
+        "",
+    )?;
+    let output = run_source_metadata_rpc(
+        worker,
+        &command,
+        "RCH_SOURCE_AUTHORITY_NAMESPACE",
+        Duration::from_secs(30),
+    )
+    .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "cannot locate exact source ownership on {} (status {:?}): {}",
+        worker.id,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).trim(),
+    );
+    match output.stdout.as_slice() {
+        b"RCH_SOURCE_AUTHORITY_NAMESPACE current\n" => Ok(SourceAuthorityNamespace::Current),
+        b"RCH_SOURCE_AUTHORITY_NAMESPACE legacy\n" => Ok(SourceAuthorityNamespace::Legacy),
+        _ => anyhow::bail!("invalid source ownership namespace response"),
+    }
+}
+
+/// Observe an optional namespace for explicit recovery of an already retired
+/// legacy lease. Confirmed absence grants no authority and must leave its
+/// journal unchanged; malformed or ambiguous evidence remains an error.
+/// Normal ownership recovery still uses the mandatory locator above.
+pub(super) async fn discover_remote_source_authority_namespace(
+    worker: &WorkerConfig,
+    roots: &[String],
+    identity: &str,
+) -> anyhow::Result<Option<SourceAuthorityNamespace>> {
+    let command = source_cancellation_settlement_command(
+        REMOTE_SOURCE_CLAIM_REGISTRY,
+        LEGACY_SOURCE_CLAIM_REGISTRY,
+        roots,
+        identity,
+        "discover",
+        "",
+    )?;
+    let output = run_source_metadata_rpc(
+        worker,
+        &command,
+        "RCH_SOURCE_AUTHORITY_DISCOVERY",
+        Duration::from_secs(30),
+    )
+    .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "cannot discover terminal source ownership on {} (status {:?}): {}",
+        worker.id,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).trim(),
+    );
+    match output.stdout.as_slice() {
+        b"RCH_SOURCE_AUTHORITY_DISCOVERY current\n" => Ok(Some(SourceAuthorityNamespace::Current)),
+        b"RCH_SOURCE_AUTHORITY_DISCOVERY legacy\n" => Ok(Some(SourceAuthorityNamespace::Legacy)),
+        b"RCH_SOURCE_AUTHORITY_DISCOVERY absent\n" => Ok(None),
+        _ => anyhow::bail!("invalid terminal source ownership discovery response"),
+    }
+}
+
+/// Settle cancellation metadata only after the caller has validated its exact
+/// durable failed-result and source/tree/pair retirement evidence. Detached
+/// recovery must retain its journal ownership across this call. Independent
+/// worker activity/metadata locks and matching records are also required;
+/// neither a terminal daemon lease nor a missing worker record grants authority.
+/// The legacy registry participates because pre-migration recipes did not store
+/// their registry location. Ambiguous cross-registry identity fails closed.
+pub(super) async fn settle_remote_source_cancellation(
+    worker: &WorkerConfig,
+    roots: &[String],
+    identity: &str,
+    namespace: SourceAuthorityNamespace,
+) -> anyhow::Result<()> {
+    let command = source_cancellation_settlement_command(
+        REMOTE_SOURCE_CLAIM_REGISTRY,
+        LEGACY_SOURCE_CLAIM_REGISTRY,
+        roots,
+        identity,
+        "settle-cancel",
+        namespace.wire_name(),
+    )?;
+    let output = run_source_metadata_rpc(
+        worker,
+        &command,
+        "RCH_SOURCE_CANCELLATION_SETTLED",
+        Duration::from_secs(30),
+    )
+    .await?;
+    anyhow::ensure!(
+        output.status.success() && output.stdout.as_slice() == b"RCH_SOURCE_CANCELLATION_SETTLED\n",
+        "cannot settle terminal source cancellation on {} (status {:?}): {}",
+        worker.id,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).trim(),
     );
     Ok(())
 }
@@ -722,6 +1614,21 @@ fn source_authority_lock_transport(
     (reader, Some(format!("{{\n{remote_cmd}\n}}\n")))
 }
 
+/// Supervise only this session, including waits for hierarchy and metadata
+/// locks. An expired session retains durable ownership; it cannot authorize
+/// source cleanup or terminate an independently launched activity.
+fn source_authority_live_session_command(remote_cmd: &str, idle: Duration) -> String {
+    let holder = shell_escape::escape(crate::transfer::source_lock_holder_script().into());
+    // Keep heredoc writers parented to the delivery shell. Exec would let
+    // their normal exit reach the observer that must revoke on any SIGCHLD.
+    // The explicit exit also prevents shell tail-exec or another stdin read.
+    format!(
+        "set -eu\nexec 3<<'RCH_SOURCE_LOCK_SESSION_PROGRAM'\n{remote_cmd}\nRCH_SOURCE_LOCK_SESSION_PROGRAM\n\
+         sh -c {holder} {holder} --rch-session {seconds}\nexit $?",
+        seconds = idle.as_secs(),
+    )
+}
+
 /// Acquire sorted, worker-side locks for every mutable canonical source root.
 /// One persistent SSH session owns the whole set, so separate coordinator
 /// processes cannot overwrite any member of a Cargo closure while it compiles.
@@ -739,6 +1646,7 @@ pub(super) async fn acquire_remote_source_authority_lock(
         identity,
         "acquire",
         wait_timeout,
+        SourceAuthorityNamespace::Current,
     )
     .await
 }
@@ -751,6 +1659,7 @@ pub(super) async fn recover_remote_source_authority_lock(
     source_pair: Option<&mut RemoteSourceAuthorityLock>,
     identity: &str,
     wait_timeout: Duration,
+    namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<RemoteSourceAuthorityLock> {
     source_authority_lock(
         worker,
@@ -759,6 +1668,7 @@ pub(super) async fn recover_remote_source_authority_lock(
         identity,
         "recover",
         wait_timeout,
+        namespace,
     )
     .await
 }
@@ -770,6 +1680,7 @@ async fn source_authority_lock(
     identity: &str,
     operation: &str,
     wait_timeout: Duration,
+    namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<RemoteSourceAuthorityLock> {
     // A validated clean-overlay pair already holds its container exclusively.
     // Its private descendants retain their exact locks; re-locking their parent
@@ -779,8 +1690,8 @@ async fn source_authority_lock(
     let (include_ancestors, paired_root) = if let Some(pair) = source_pair {
         pair.ensure_held()?;
         anyhow::ensure!(
-            pair.pair_token().is_some(),
-            "source pair has no owner token"
+            pair.pair_token() == Some(identity) && pair.namespace == namespace,
+            "source pair identity or namespace does not match the source grant"
         );
         let root = pair
             .pair_root
@@ -795,11 +1706,22 @@ async fn source_authority_lock(
         .filter(|root| paired_root.as_ref() != Some(*root))
         .cloned()
         .collect::<Vec<_>>();
-    let locks = source_authority_lock_plan(&lock_roots, include_ancestors)?;
+    let mut locks = source_authority_lock_plan(&lock_roots, include_ancestors)?;
+    if namespace == SourceAuthorityNamespace::Legacy {
+        for lock in &mut locks {
+            let name = Path::new(&lock.path)
+                .file_name()
+                .context("source lock has no file name")?;
+            lock.path = Path::new(namespace.lock_dir())
+                .join(name)
+                .display()
+                .to_string();
+        }
+    }
     let ready_marker = format!("RCH_SOURCE_AUTHORITY_READY:{}", uuid::Uuid::new_v4());
     let remote_cmd = build_durable_source_authority_lock_cmd(
-        REMOTE_SOURCE_AUTHORITY_LOCK_DIR,
-        REMOTE_SOURCE_CLAIM_REGISTRY,
+        namespace.lock_dir(),
+        namespace.registry(),
         &locks,
         authority_roots,
         identity,
@@ -809,6 +1731,7 @@ async fn source_authority_lock(
     let mut guard =
         spawn_source_authority_lock(worker, &remote_cmd, &ready_marker, wait_timeout).await?;
     guard.release_request = Some(format!("RCH_SOURCE_AUTHORITY_RELEASE:{identity}"));
+    guard.namespace = namespace;
     Ok(guard)
 }
 
@@ -841,35 +1764,56 @@ pub(super) async fn recover_clean_overlay_source_pair(
     source_root: &str,
     token: &str,
     wait_timeout: Duration,
+    namespace: SourceAuthorityNamespace,
+) -> anyhow::Result<RemoteSourceAuthorityLock> {
+    recover_clean_overlay_source_pair_with_mode(
+        worker,
+        source_root,
+        token,
+        wait_timeout,
+        SourcePairRecoveryMode::Normal,
+        namespace,
+    )
+    .await
+}
+
+enum SourcePairRecoveryMode {
+    Normal,
+    CancellationCleanup,
+}
+
+async fn recover_clean_overlay_source_pair_with_mode(
+    worker: &WorkerConfig,
+    source_root: &str,
+    token: &str,
+    wait_timeout: Duration,
+    mode: SourcePairRecoveryMode,
+    namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<RemoteSourceAuthorityLock> {
     validate_source_identity(token)?;
-    let lock_path = source_authority_lock_paths(&[source_root.to_owned()])
-        .pop()
-        .expect("one source root");
+    let lock_path = source_authority_lock_path_in(source_root, namespace);
     let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
     let ready = format!("RCH_SOURCE_PAIR_READY:{token}");
     let release = format!("RCH_SOURCE_PAIR_RELEASE:{token}");
-    let owner = format!("{lock_path}.owner");
-    let receipt = format!(
-        "{lock_path}.released-{}",
-        blake3::hash(token.as_bytes()).to_hex()
-    );
     let script = format!(
-        "set -eu; owner={owner}; root={root}; token={token}; \
-         [ ! -L \"$owner\" ] && [ \"$(cat \"$owner\")\" = \"$token\" ]; \
-         printf '%s\\n' {ready}; IFS= read -r request; \
-         [ \"$request\" = {release} ]; [ \"$(cat \"$owner\")\" = \"$token\" ]; \
-         [ ! -e \"$root\" ] && [ ! -L \"$root\" ]; \
-         printf '%s\\n' {token} > {receipt}; {flush_receipt}; \
-         printf 'released\\n' > \"$owner\"; {flush_owner}; printf '%s\\n' {release}",
-        owner = quote(&owner),
-        root = quote(source_root),
-        token = quote(token),
+        "set -eu; {recover}; printf '%s\\n' {ready}; {waiter}; \
+         {retire}; printf '%s\\n' {release}",
+        recover = source_pair_custody_command("recover", &lock_path, source_root, token),
         ready = quote(&ready),
+        waiter = source_release_waiter_command(
+            match mode {
+                SourcePairRecoveryMode::Normal => "pair",
+                // This guard was acquired to complete the cancellation.
+                // Its existing fence must not discard the cleanup lock.
+                SourcePairRecoveryMode::CancellationCleanup => "cleanup-pair",
+            },
+            namespace.registry(),
+            token,
+            &canonical_source_authority_root(source_root),
+            &release,
+        ),
         release = quote(&release),
-        receipt = quote(&receipt),
-        flush_receipt = source_pair_fsync(&receipt),
-        flush_owner = source_pair_fsync(&owner),
+        retire = source_pair_custody_command("release", &lock_path, source_root, token),
     );
     let command = format!(
         "exec flock -x {} sh -c {}",
@@ -879,6 +1823,7 @@ pub(super) async fn recover_clean_overlay_source_pair(
     let mut guard = spawn_source_authority_lock(worker, &command, &ready, wait_timeout).await?;
     guard.release_request = Some(release);
     guard.pair_root = Some(source_root.to_owned());
+    guard.namespace = namespace;
     Ok(guard)
 }
 
@@ -890,10 +1835,11 @@ pub(super) async fn cancel_clean_overlay_source_pair_intent(
     source_root: &str,
     token: &str,
     wait_timeout: Duration,
+    namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<Option<RemoteSourceAuthorityLock>> {
     validate_source_identity(token)?;
     let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
-    let lock = source_authority_lock_path(source_root);
+    let lock = source_authority_lock_path_in(source_root, namespace);
     let script = format!(
         "set -eu; registry={registry}; token={token}; \
          set -- \"$registry/$token.\"*.claim; active=$1; owned=0; \
@@ -904,36 +1850,33 @@ pub(super) async fn cancel_clean_overlay_source_pair_intent(
          [ ! -e \"$active\" ] && [ ! -L \"$active\" ]; \
          set -- \"$registry/cancelled/$token.\"*.claim; \
          [ \"$#\" -eq 1 ] && [ ! -L \"$1\" ] && [ -f \"$1\" ]; fi; \
-         owner={owner}; [ ! -L \"$owner\" ]; \
-         if [ -f \"$owner\" ] && [ \"$(cat \"$owner\")\" = \"$token\" ]; \
-         then if [ \"$owned\" -eq 1 ]; then printf owned; else \
-         printf '%s\\n' \"$token\" > {receipt}; {flush_receipt}; \
-         printf 'released\\n' > \"$owner\"; {flush_owner}; printf unowned; fi; \
-         else printf unowned; fi",
-        registry = quote(REMOTE_SOURCE_CLAIM_REGISTRY),
+         if [ \"$owned\" -eq 1 ]; then {owned}; else {unowned}; fi",
+        registry = quote(namespace.registry()),
         token = quote(token),
-        owner = quote(&format!("{lock}.owner")),
-        receipt = quote(&format!(
-            "{lock}.released-{}",
-            blake3::hash(token.as_bytes()).to_hex()
-        )),
-        flush_receipt = source_pair_fsync(&format!(
-            "{lock}.released-{}",
-            blake3::hash(token.as_bytes()).to_hex()
-        )),
-        flush_owner = source_pair_fsync(&format!("{lock}.owner")),
+        owned = source_pair_custody_command("cancel-owned", &lock, source_root, token),
+        unowned = source_pair_custody_command("cancel-unowned", &lock, source_root, token),
     );
     let command = format!("flock -x -- {} sh -c {}", quote(&lock), quote(&script));
     let output =
-        run_offload_ssh_command_with_stdin(worker, "sh -s", command.as_bytes(), wait_timeout)
-            .await?;
+        run_source_metadata_rpc(worker, &command, "RCH_SOURCE_INTENT_CANCEL", wait_timeout).await?;
     anyhow::ensure!(
         output.status.success(),
-        "cannot reconcile cancelled source pair"
+        "cannot reconcile cancelled source pair on {} (status {:?}): {}",
+        worker.id,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).trim(),
     );
     match output.stdout.as_slice() {
         b"owned" => Ok(Some(
-            recover_clean_overlay_source_pair(worker, source_root, token, wait_timeout).await?,
+            recover_clean_overlay_source_pair_with_mode(
+                worker,
+                source_root,
+                token,
+                wait_timeout,
+                SourcePairRecoveryMode::CancellationCleanup,
+                namespace,
+            )
+            .await?,
         )),
         b"unowned" => Ok(None),
         _ => anyhow::bail!("invalid cancelled source-pair response"),
@@ -946,41 +1889,25 @@ pub(super) async fn clean_overlay_source_pair_was_released(
     worker: &WorkerConfig,
     source_root: &str,
     token: &str,
+    namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<bool> {
-    let lock_path = source_authority_lock_paths(&[source_root.to_owned()])
-        .pop()
-        .expect("one source root");
+    let lock_path = source_authority_lock_path_in(source_root, namespace);
     let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
-    let owner = format!("{lock_path}.owner");
-    let receipt = format!(
-        "{lock_path}.released-{}",
-        blake3::hash(token.as_bytes()).to_hex()
-    );
-    let script = format!(
-        "set -eu; [ ! -L {receipt} ]; \
-         if [ ! -f {receipt} ]; then printf pending; exit 0; fi; \
-         [ \"$(cat {receipt})\" = {token} ]; {flush_receipt}; [ ! -L {owner} ]; \
-         if [ \"$(cat {owner})\" = {token} ]; then \
-         [ ! -e {root} ] && [ ! -L {root} ]; \
-         printf 'released\\n' > {owner}; fi; {flush_owner}; printf released",
-        receipt = quote(&receipt),
-        token = quote(token),
-        owner = quote(&owner),
-        root = quote(source_root),
-        flush_receipt = source_pair_fsync(&receipt),
-        flush_owner = source_pair_fsync(&owner),
-    );
+    let script = source_pair_custody_command("released", &lock_path, source_root, token);
     let command = format!("flock -x {} sh -c {}", quote(&lock_path), quote(&script));
-    let output = run_offload_ssh_command_with_stdin(
+    let output = run_source_metadata_rpc(
         worker,
-        "sh -s",
-        command.as_bytes(),
-        Duration::from_secs(15),
+        &command,
+        "RCH_SOURCE_INTENT_RELEASED",
+        Duration::from_secs(30),
     )
     .await?;
     anyhow::ensure!(
         output.status.success(),
-        "cannot verify source-pair release receipt"
+        "cannot verify source-pair release receipt on {} (status {:?}): {}",
+        worker.id,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).trim(),
     );
     match output.stdout.as_slice() {
         b"released" => Ok(true),
@@ -989,13 +1916,34 @@ pub(super) async fn clean_overlay_source_pair_was_released(
     }
 }
 
-// Persist the record and its directory entry. A filesystem-wide sync can stall
-// behind unrelated builds; file-only fsync would lose a newly created name.
-fn source_pair_fsync(path: &str) -> String {
-    let parent = std::path::Path::new(path)
-        .parent()
-        .expect("source pair has a parent");
-    crate::transfer::file_fsync_command(&[path, &format!("{}/.", parent.display())])
+fn source_pair_custody_command(
+    operation: &str,
+    lock_path: &str,
+    source_root: &str,
+    token: &str,
+) -> String {
+    let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
+    let owner = format!("{lock_path}.owner");
+    let receipt = format!(
+        "{lock_path}.released-{}",
+        blake3::hash(token.as_bytes()).to_hex()
+    );
+    let program = format!(
+        "{}\n{}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        SOURCE_PAIR_CUSTODY,
+    );
+    #[cfg(test)]
+    let program = format!("{}{program}", test_worker_default());
+    format!(
+        "sh -c {program} rch-source-pair {operation} {owner} {receipt} {token} {root}",
+        program = quote(&program),
+        operation = quote(operation),
+        owner = quote(&owner),
+        receipt = quote(&receipt),
+        token = quote(token),
+        root = quote(source_root),
+    )
 }
 
 fn clean_overlay_source_pair_lock_command(
@@ -1006,47 +1954,38 @@ fn clean_overlay_source_pair_lock_command(
     release: &str,
 ) -> String {
     let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
-    let owner = format!("{lock_path}.owner");
-    let receipt = format!(
-        "{lock_path}.released-{}",
-        blake3::hash(token.as_bytes()).to_hex()
-    );
     let creation = format!(
-        "set -eu; owner={owner}; root={root}; token={token}; \
-         registry={registry}; \
+        "set -eu; token={token}; registry={registry}; \
          for cancelled in \"$registry/cancelled/$token.\"*.claim \"$registry/$token.\"*.cancelling; do \
          if [ -e \"$cancelled\" ] || [ -L \"$cancelled\" ]; then \
          echo 'RCH: source pair intent was cancelled' >&2; exit 1; fi; done; \
-         if [ -L \"$owner\" ] || {{ [ -e \"$owner\" ] && [ \"$(cat \"$owner\")\" != released ]; }}; then \
-         echo 'RCH: source pair has an unfinished owner; inspect the prior job or use RCH_DISABLE_TARGET_REUSE=1' >&2; exit 1; fi; \
-         if [ -e \"$root\" ] || [ -L \"$root\" ]; then \
-         echo 'RCH: source pair has unretired source; refusing reuse' >&2; exit 1; fi; \
-         printf '%s\\n' \"$token\" > \"$owner\"; {flush_owner}",
-        owner = quote(&owner),
-        root = quote(source_root),
+         {claim}",
         token = quote(token),
         registry = quote(REMOTE_SOURCE_CLAIM_REGISTRY),
-        flush_owner = source_pair_fsync(&owner),
+        claim = source_pair_custody_command("claim", lock_path, source_root, token),
     );
+    let creation = reserve_wrapper(rch_common::recovery_reserve::admission_command(
+        REMOTE_SOURCE_CLAIM_REGISTRY,
+        &format!(
+            "flock -x -- {} sh -c {}",
+            quote(&format!("{REMOTE_SOURCE_CLAIM_REGISTRY}/metadata.lock")),
+            quote(&creation),
+        ),
+    ));
     let script = format!(
-        "{setup}flock -x -- {metadata_lock} sh -c {creation}; \
-         owner={owner}; root={root}; token={token}; \
-         printf '%s\\n' {ready}; IFS= read -r request; \
-         [ \"$request\" = {release} ]; [ \"$(cat \"$owner\")\" = \"$token\" ]; \
-         [ ! -e \"$root\" ] && [ ! -L \"$root\" ]; \
-         printf '%s\\n' {token} > {receipt}; {flush_receipt}; \
-         printf 'released\\n' > \"$owner\"; {flush_owner}; printf '%s\\n' {release}",
-        owner = quote(&owner),
-        root = quote(source_root),
-        token = quote(token),
+        "{setup}{creation}; \
+         printf '%s\\n' {ready}; {waiter}; {retire}; printf '%s\\n' {release}",
         ready = quote(ready),
+        waiter = source_release_waiter_command(
+            "pair",
+            REMOTE_SOURCE_CLAIM_REGISTRY,
+            token,
+            &canonical_source_authority_root(source_root),
+            release,
+        ),
         release = quote(release),
-        receipt = quote(&receipt),
         setup = source_registry_setup(REMOTE_SOURCE_CLAIM_REGISTRY),
-        metadata_lock = quote(&format!("{REMOTE_SOURCE_CLAIM_REGISTRY}/metadata.lock")),
-        creation = quote(&creation),
-        flush_receipt = source_pair_fsync(&receipt),
-        flush_owner = source_pair_fsync(&owner),
+        retire = source_pair_custody_command("release", lock_path, source_root, token),
     );
     format!(
         "mkdir -p {} && exec flock -x {} sh -c {}",
@@ -1063,51 +2002,128 @@ async fn spawn_source_authority_lock(
     wait_timeout: Duration,
 ) -> anyhow::Result<RemoteSourceAuthorityLock> {
     use anyhow::Context as _;
+    let wait_timeout = wait_timeout.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(wait_timeout)
+        .context("source-authority acquisition deadline exceeds the clock range")?;
     let identity_file = shellexpand::tilde(&worker.identity_file);
     let destination = format!("{}@{}", worker.user, worker.host);
     let mut cmd = Command::new("ssh");
+    crate::commands::jobs::configure_automatic_recovery_ssh(&mut cmd);
+    configure_offload_ssh_transport(cmd.as_std_mut(), worker);
     cmd.arg("-o").arg("BatchMode=yes");
     cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
-    cmd.arg("-o").arg("ConnectTimeout=10");
+    cmd.arg("-o").arg(format!(
+        "ConnectTimeout={}",
+        rch_common::timing::ceil_seconds(rch_common::timing::scale_duration(Duration::from_secs(
+            10
+        ),))
+    ));
+    cmd.arg("-o").arg("ServerAliveInterval=10");
+    cmd.arg("-o").arg("ServerAliveCountMax=3");
     cmd.arg("-i").arg(identity_file.as_ref());
     if let Some(opts) = rch_common::ssh_utils::identities_only_args(identity_file.as_ref()) {
         cmd.args(opts);
     }
     cmd.arg(&destination);
+    let platform = WorkerPlatform::from_worker(worker);
+    // Native session supervision is available on Linux/Darwin, not Windows.
+    // Windows retains its existing transport until a native liveness backend
+    // has been qualified; never silently claim that TCP keepalive is the same.
+    let heartbeat = !platform.is_windows();
+    let supervised = heartbeat
+        .then(|| source_authority_live_session_command(remote_cmd, SOURCE_LOCK_HEARTBEAT_TIMEOUT));
     let (remote_arg, stdin_bootstrap) =
-        source_authority_lock_transport(WorkerPlatform::from_worker(worker), remote_cmd);
+        source_authority_lock_transport(platform, supervised.as_deref().unwrap_or(remote_cmd));
     cmd.arg(remote_arg);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+    if tokio::time::Instant::now() >= deadline {
+        return Err(anyhow::Error::new(crate::transfer::SourceAuthorityBusy(
+            format!(
+                "timed out waiting {:?} for source-authority locks on {}",
+                wait_timeout, worker.id
+            ),
+        )));
+    }
     let child = cmd
         .spawn()
         .with_context(|| format!("failed to start source-authority lock on {destination}"))?;
-    finish_source_authority_lock_acquisition(
+    finish_source_authority_lock_acquisition_until(
         child,
         worker.id.clone(),
         ready_marker,
         stdin_bootstrap.as_deref(),
-        wait_timeout,
+        deadline,
+        heartbeat,
     )
     .await
 }
 
+async fn read_source_lock_frame(
+    stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
+    observed: &mut String,
+) -> std::io::Result<usize> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+
+    let read = stdout
+        .take((MAX_SOURCE_LOCK_READY_BYTES + 1) as u64)
+        .read_line(observed)
+        .await?;
+    if read > MAX_SOURCE_LOCK_READY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "source-authority ready frame exceeded its byte limit",
+        ));
+    }
+    Ok(read)
+}
+
+// Existing local fixtures supply a duration. Production captures its absolute
+// deadline before building and spawning SSH, and passes it to the same body.
+#[cfg(test)]
 async fn finish_source_authority_lock_acquisition(
-    mut child: tokio::process::Child,
+    child: tokio::process::Child,
     worker_id: WorkerId,
     ready_marker: &str,
     stdin_bootstrap: Option<&str>,
     wait_timeout: Duration,
+    heartbeat: bool,
 ) -> anyhow::Result<RemoteSourceAuthorityLock> {
-    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+    let wait_timeout = wait_timeout.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(wait_timeout)
+        .context("source-authority acquisition deadline exceeds the clock range")?;
+    finish_source_authority_lock_acquisition_until(
+        child,
+        worker_id,
+        ready_marker,
+        stdin_bootstrap,
+        deadline,
+        heartbeat,
+    )
+    .await
+}
 
-    let mut stdin = child
+async fn finish_source_authority_lock_acquisition_until(
+    mut child: tokio::process::Child,
+    worker_id: WorkerId,
+    ready_marker: &str,
+    stdin_bootstrap: Option<&str>,
+    deadline: tokio::time::Instant,
+    heartbeat: bool,
+) -> anyhow::Result<RemoteSourceAuthorityLock> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let wait_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| anyhow::anyhow!("source-authority lock stdin was not piped"))?;
+    let mut stdin = Some(stdin);
     let stdout = child
         .stdout
         .take()
@@ -1129,38 +2145,54 @@ async fn finish_source_authority_lock_acquisition(
         stdin: None,
         stdout_drain: None,
         stderr_drain: Some(stderr_drain),
+        heartbeat: None,
         release_request: None,
         pair_root: None,
+        namespace: SourceAuthorityNamespace::Current,
     };
 
     let mut observed = String::new();
     let acquisition = async {
         let write_bootstrap = async {
             if let Some(bootstrap) = stdin_bootstrap {
-                stdin.write_all(bootstrap.as_bytes()).await?;
-                stdin.flush().await?;
+                let pipe = stdin
+                    .as_mut()
+                    .expect("stdin owned until bootstrap completes");
+                pipe.write_all(bootstrap.as_bytes()).await?;
+                pipe.flush().await?;
             }
             Ok::<(), std::io::Error>(())
         };
-        let read_ready = async {
-            // Bound the read itself, not just the buffer after read_line has
-            // waited for an arbitrarily large or never-terminated frame.
-            let read = (&mut stdout)
-                .take((MAX_SOURCE_LOCK_READY_BYTES + 1) as u64)
-                .read_line(&mut observed)
-                .await?;
-            if read > MAX_SOURCE_LOCK_READY_BYTES {
+        let ((), mut read) = tokio::try_join!(
+            write_bootstrap,
+            read_source_lock_frame(&mut stdout, &mut observed)
+        )?;
+        if heartbeat {
+            // Until the monitor acknowledges control ownership, shell
+            // read-ahead can consume a prefix of the first heartbeat. This
+            // handoff grants no source authority: still require the separate
+            // exact ready marker within the original acquisition deadline.
+            if observed
+                .strip_suffix('\n')
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                != Some(SOURCE_LOCK_SESSION_READY)
+            {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "source-authority ready frame exceeded its byte limit",
+                    "source-authority control handoff was not acknowledged",
                 ));
             }
-            Ok(read)
-        };
-        tokio::try_join!(write_bootstrap, read_ready)
+            guard.heartbeat = Some(SourceLockHeartbeat::start(
+                stdin.take().expect("bootstrap retains stdin"),
+                SOURCE_LOCK_HEARTBEAT_INTERVAL,
+            ));
+            observed.clear();
+            read = read_source_lock_frame(&mut stdout, &mut observed).await?;
+        }
+        Ok::<((), usize), std::io::Error>(((), read))
     };
     let mut timed_out = false;
-    let failure = match timeout(wait_timeout, acquisition).await {
+    let failure = match control_timeout_at(deadline, acquisition).await {
         Ok(Ok(((), 0))) => Some(format!(
             "source-authority lock on {} exited before acquisition",
             guard.worker_id
@@ -1191,6 +2223,7 @@ async fn finish_source_authority_lock_acquisition(
         }
     };
     if let Some(failure) = failure {
+        drop(guard.heartbeat.take());
         drop(stdin);
         if let Some(child) = guard.child.as_mut() {
             let _ = child.start_kill();
@@ -1219,7 +2252,7 @@ async fn finish_source_authority_lock_acquisition(
         });
     }
 
-    guard.stdin = Some(stdin);
+    guard.stdin = stdin;
     guard.stdout_drain = Some(tokio::spawn(crate::transfer::read_bounded_output_stream(
         stdout,
         MAX_SOURCE_LOCK_OUTPUT_BYTES,
@@ -1307,10 +2340,16 @@ async fn run_offload_ssh_command_with_optional_stdin(
     stdin_payload: Option<&[u8]>,
     timeout_duration: Duration,
 ) -> anyhow::Result<Output> {
+    let timeout_duration = timeout_duration.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout_duration)
+        .context("SSH command deadline exceeds the clock range")?;
     let identity_file = shellexpand::tilde(&worker.identity_file);
     let destination = format!("{}@{}", worker.user, worker.host);
 
     let mut cmd = Command::new("ssh");
+    crate::commands::jobs::configure_automatic_recovery_ssh(&mut cmd);
+    configure_offload_ssh_transport(cmd.as_std_mut(), worker);
     cmd.arg("-o").arg("BatchMode=yes");
     cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
     // The per-file verifier after the rsync barrier also requires clean stderr.
@@ -1318,7 +2357,13 @@ async fn run_offload_ssh_command_with_optional_stdin(
     crate::transfer::source_content_barrier::configure_ssh_command(cmd.as_std_mut());
     cmd.arg("-o").arg(format!(
         "ConnectTimeout={}",
-        timeout_duration.as_secs().max(1)
+        // A large closure or a batch of bounded operations may legitimately
+        // run for minutes. It must not also wait minutes to authenticate an
+        // unreachable endpoint before the first operation can start.
+        rch_common::timing::ceil_seconds(
+            timeout_duration.min(rch_common::timing::scale_duration(Duration::from_secs(20))),
+        )
+        .max(1)
     ));
     cmd.arg("-i").arg(identity_file.as_ref());
     if let Some(opts) = rch_common::ssh_utils::identities_only_args(identity_file.as_ref()) {
@@ -1346,11 +2391,29 @@ async fn run_offload_ssh_command_with_optional_stdin(
     cmd.kill_on_drop(true);
 
     use anyhow::Context as _;
-    use tokio::io::AsyncWriteExt as _;
 
-    let mut child = cmd
+    anyhow::ensure!(
+        tokio::time::Instant::now() < deadline,
+        "SSH command timed out after {:?}",
+        timeout_duration
+    );
+    let child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn ssh to {}", destination))?;
+
+    collect_offload_ssh_child(child, stdin_payload, timeout_duration, deadline).await
+}
+
+/// Collect the configured foreground transport, preserving explicit refusals
+/// while requiring a complete upload before accepting a successful response.
+async fn collect_offload_ssh_child(
+    mut child: tokio::process::Child,
+    stdin_payload: Option<&[u8]>,
+    timeout_duration: Duration,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<Output> {
+    use anyhow::Context as _;
+    use tokio::io::AsyncWriteExt as _;
 
     // Drain stdout/stderr concurrently with the wait so that even verbose
     // remote output never deadlocks the child on a full pipe buffer.
@@ -1361,11 +2424,24 @@ async fn run_offload_ssh_command_with_optional_stdin(
     let collect = async {
         let stdin_fut = async {
             if let (Some(mut pipe), Some(payload)) = (stdin_pipe.take(), stdin_payload.as_deref()) {
-                pipe.write_all(payload).await?;
-                pipe.shutdown().await?;
+                let written = async {
+                    pipe.write_all(payload).await?;
+                    pipe.shutdown().await
+                }
+                .await;
                 drop(pipe);
+                match written {
+                    Ok(()) => {}
+                    // A worker can refuse before reading its program. Keep
+                    // draining its diagnostic and require an actual failure
+                    // status before treating this early closure as a reply.
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                        return Ok(Some(error));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            Ok::<_, std::io::Error>(())
+            Ok::<_, std::io::Error>(None)
         };
         let stdout_fut = async {
             match stdout_pipe.take() {
@@ -1385,8 +2461,16 @@ async fn run_offload_ssh_command_with_optional_stdin(
                 None => Ok(Vec::new()),
             }
         };
-        let ((), stdout_bytes, stderr_bytes) = tokio::try_join!(stdin_fut, stdout_fut, stderr_fut)?;
+        let (upload_error, stdout_bytes, stderr_bytes) =
+            tokio::try_join!(stdin_fut, stdout_fut, stderr_fut)?;
         let status = child.wait().await?;
+        // A success receipt cannot establish that an incompletely uploaded
+        // program ran. Preserve the original upload error in that case.
+        if status.success()
+            && let Some(error) = upload_error
+        {
+            return Err(error);
+        }
         Ok::<_, std::io::Error>(Output {
             status,
             stdout: stdout_bytes,
@@ -1394,7 +2478,7 @@ async fn run_offload_ssh_command_with_optional_stdin(
         })
     };
 
-    match timeout(timeout_duration, collect).await {
+    match control_timeout_at(deadline, collect).await {
         Ok(result) => result.context("Failed to collect ssh output"),
         Err(_) => {
             // collect future is dropped here; with kill_on_drop=true the
@@ -1426,7 +2510,8 @@ pub(super) fn remote_preflight_topology_policy(
     remote_base: &str,
     dispatch_closure_roots: &[PathBuf],
 ) -> anyhow::Result<PathTopologyPolicy> {
-    if !clean_overlay && !source_content_receipt {
+    let off_root = !clean_overlay && !source_content_receipt && controller_policy.is_off_root();
+    if !clean_overlay && !source_content_receipt && !off_root {
         return Ok(controller_policy.clone());
     }
 
@@ -1435,7 +2520,14 @@ pub(super) fn remote_preflight_topology_policy(
     if remote_base.chars().any(char::is_control) || remote_base.contains('\\') {
         anyhow::bail!("isolated staging base contains an invalid path character");
     }
-    let staging_root = PathBuf::from(remote_base);
+    let staging_root = PathBuf::from(&remote_base);
+    let required_parent = if off_root {
+        controller_policy
+            .offroot_worker_canonical_root(&remote_base)
+            .map_err(|error| anyhow::anyhow!("invalid off-root staging base: {error}"))?
+    } else {
+        staging_root.clone()
+    };
     if dispatch_closure_roots.is_empty() {
         anyhow::bail!("isolated staging preflight requires a planned source root");
     }
@@ -1449,7 +2541,7 @@ pub(super) fn remote_preflight_topology_policy(
         {
             anyhow::bail!("invalid isolated source destination: {}", root.display());
         }
-        let relative = root.strip_prefix(&staging_root).ok().filter(|relative| {
+        let relative = root.strip_prefix(&required_parent).ok().filter(|relative| {
             !relative.as_os_str().is_empty()
                 && relative
                     .components()
@@ -1459,15 +2551,17 @@ pub(super) fn remote_preflight_topology_policy(
             anyhow::bail!(
                 "isolated source destination {} is not a strict descendant of staging base {}",
                 root.display(),
-                staging_root.display()
+                required_parent.display()
             );
         }
     }
-    // No worker-global alias is required for an invocation-owned source tree.
+    // No worker-global alias is required for an invocation-owned or off-root source tree.
     Ok(PathTopologyPolicy::new(staging_root.clone(), staging_root))
 }
 
-fn build_worker_projects_topology_probe_cmd(topology_policy: &PathTopologyPolicy) -> String {
+pub(super) fn build_worker_projects_topology_probe_cmd(
+    topology_policy: &PathTopologyPolicy,
+) -> String {
     format!(
         "set -eu; \
          if {{ [ ! -e {canonical} ] && [ ! -L {canonical} ]; }} \
@@ -1479,39 +2573,9 @@ fn build_worker_projects_topology_probe_cmd(topology_policy: &PathTopologyPolicy
     )
 }
 
-/// Probe without changing paths so initialization can be included in the exact
-/// durable grant before any topology or source mutation. The later preflight
-/// refuses creation if this observation becomes stale in the other direction.
-pub(super) async fn worker_projects_topology_requires_initialization(
-    worker: &WorkerConfig,
-    topology_policy: &PathTopologyPolicy,
-) -> anyhow::Result<bool> {
-    let command = build_worker_projects_topology_probe_cmd(topology_policy);
-    let output = run_offload_ssh_command_with_stdin(
-        worker,
-        "sh -s",
-        command.as_bytes(),
-        Duration::from_secs(20),
-    )
-    .await?;
-    anyhow::ensure!(
-        output.status.success(),
-        "remote topology initialization probe failed on {} (status {:?}): {}",
-        worker.id,
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr).trim(),
-    );
-    match output.stdout.as_slice() {
-        b"RCH_TOPOLOGY_INITIALIZATION_REQUIRED\n" => Ok(true),
-        b"RCH_TOPOLOGY_PATHS_PRESENT\n" => Ok(false),
-        other => anyhow::bail!(
-            "unrecognized topology initialization probe response from {}: {:?}",
-            worker.id,
-            String::from_utf8_lossy(other),
-        ),
-    }
-}
-
+// A missing canonical root beside an alias that already names a real directory
+// is restored as a link. A `mkdir` there would mint a second physical tree and
+// make the mapping a permanent alias conflict (bd-r2gcc).
 fn build_worker_projects_topology_cmd(
     topology_policy: &PathTopologyPolicy,
     allow_initialization: bool,
@@ -1525,7 +2589,18 @@ fn build_worker_projects_topology_cmd(
         "set -e; {separation} \
          if [ ! -e {canonical} ] && [ ! -L {canonical} ]; then \
            if [ {allow_initialization} != true ]; then printf 'RCH_TOPOLOGY_ERR_INITIALIZATION_REQUIRED:path=%s\\n' {canonical} >&2; exit 48; fi; \
-           mkdir_stderr=$(mkdir -p -- {canonical} 2>&1) || {{ printf 'RCH_TOPOLOGY_ERR_CANONICAL_CREATE_FAILED:path=%s:%s\\n' {canonical} \"$mkdir_stderr\" >&2; exit 45; }}; fi; \
+           if [ -L {alias} ] && [ -d {alias} ]; then \
+             alias_real=$(readlink -f -- {alias} 2>/dev/null || true); \
+             case {canonical}/ in \"$alias_real\"/*) ;; *) \
+               if [ -n \"$alias_real\" ]; then \
+                 mkdir -p -- \"$(dirname -- {canonical})\" 2>/dev/null || true; \
+                 if command -v gln >/dev/null 2>&1; then \
+                   gln -sT -- \"$alias_real\" {canonical} 2>/dev/null || true; \
+                 else ln -sT -- \"$alias_real\" {canonical} 2>/dev/null || true; fi; fi;; esac; \
+             if [ ! -e {canonical} ] && [ ! -L {canonical} ]; then \
+               printf 'RCH_TOPOLOGY_ERR_ALIAS_TARGET_CONFLICT:path=%s:target=%s:expected=%s\\n' {alias} \"$alias_real\" {canonical} >&2; exit 43; fi; \
+           else \
+             mkdir_stderr=$(mkdir -p -- {canonical} 2>&1) || {{ printf 'RCH_TOPOLOGY_ERR_CANONICAL_CREATE_FAILED:path=%s:%s\\n' {canonical} \"$mkdir_stderr\" >&2; exit 45; }}; fi; fi; \
          if [ ! -d {canonical} ]; then printf 'RCH_TOPOLOGY_ERR_CANONICAL_NOT_DIRECTORY:path=%s\\n' {canonical} >&2; exit 41; fi; \
          canonical_real=$(readlink -f -- {canonical} 2>/dev/null || printf '%s' {canonical}); \
          ensure_alias_symlink() {{ \
@@ -1550,7 +2625,7 @@ fn build_worker_projects_topology_cmd(
            printf 'RCH_TOPOLOGY_ERR_ALIAS_CREATE_FAILED:path=%s:target=%s:%s\\n' {alias} {canonical} \"$create_stderr\" >&2; return 44; \
          fi; \
          }}; \
-         ensure_alias_symlink; \
+         ensure_alias_symlink || exit $?; \
          echo RCH_TOPOLOGY_OK",
         canonical = shell_escape::escape(canonical_display.into()),
         canonical_slash = shell_escape::escape(canonical_slash_display.into()),
@@ -1724,6 +2799,53 @@ pub(crate) async fn probe_worker_mirror_ownership(
     }
 }
 
+/// Verify topology, then repair only this dispatch's source roots on the same
+/// SSH channel. Each activity retains its own admission check, deadline and
+/// descendant teardown; a failed topology check cannot start a repair.
+fn worker_mirror_preflight_command(
+    worker: &WorkerConfig,
+    topology_policy: &PathTopologyPolicy,
+    dispatch_closure_roots: &[PathBuf],
+    source_identity: Option<&str>,
+    allow_initialization: bool,
+) -> anyhow::Result<(String, Duration)> {
+    let topology_timeout = Duration::from_secs(20);
+    let repair_timeout = Duration::from_secs(600);
+    let activity = source_identity
+        .map(source_authority_activity_prefix)
+        .transpose()?;
+    let bounded = |script: String, deadline| match &activity {
+        Some(prefix) => crate::transfer::source_activity_bounded_script(prefix, &script, deadline),
+        None => script,
+    };
+    let topology = bounded(
+        format!(
+            "{}\n{}",
+            topology_source_separation_cmd(topology_policy, dispatch_closure_roots),
+            build_worker_projects_topology_cmd(topology_policy, allow_initialization),
+        ),
+        topology_timeout,
+    );
+    // Root already owns its receiver writes; its sweep would count everything
+    // as drift and then fail because chown-to-root changes nothing (bd-gc0ze).
+    if worker.user == "root" {
+        return Ok((topology, topology_timeout));
+    }
+    let roots = if dispatch_closure_roots.is_empty() {
+        vec![topology_policy.canonical_root().to_path_buf()]
+    } else {
+        dispatch_closure_roots.to_vec()
+    };
+    let repair = bounded(
+        build_worker_ownership_repair_cmd(&roots, &worker.user),
+        repair_timeout,
+    );
+    Ok((
+        format!("(\n{topology}\n) || exit $?\n(\n{repair}\n)"),
+        topology_timeout + repair_timeout,
+    ))
+}
+
 pub(super) async fn ensure_worker_projects_topology(
     worker: &WorkerConfig,
     reporter: &HookReporter,
@@ -1747,25 +2869,31 @@ pub(super) async fn ensure_worker_projects_topology(
 
     let canonical_display = topology_policy.canonical_root().display().to_string();
     let alias_display = topology_policy.alias_root().display().to_string();
-    let topology_cmd = format!(
-        "{}\n{}",
-        topology_source_separation_cmd(topology_policy, dispatch_closure_roots),
-        build_worker_projects_topology_cmd(topology_policy, allow_initialization)
-    );
-    let remote_reader = match source_identity {
-        Some(identity) => format!("{} sh -s", source_authority_activity_prefix(identity)?),
-        None => "sh -s".to_owned(),
-    };
-    let output = run_offload_ssh_command_with_stdin(
+    let (script, timeout) = worker_mirror_preflight_command(
         worker,
-        &remote_reader,
-        topology_cmd.as_bytes(),
-        Duration::from_secs(20),
-    )
-    .await?;
+        topology_policy,
+        dispatch_closure_roots,
+        source_identity,
+        allow_initialization,
+    )?;
+    // The closure-sized program stays off argv (#71); one channel owns both
+    // finite activities and is reaped on cancellation or the combined bound.
+    let output =
+        run_offload_ssh_command_with_stdin(worker, "sh -s", script.as_bytes(), timeout).await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if stdout.lines().any(|line| line == "RCH_TOPOLOGY_OK") {
+            anyhow::bail!(
+                "worker mirror ownership repair failed on {} (status {:?}): stdout='{}' stderr='{}' — \
+                 root-owned entries under the dispatch closure block rsync-as-{} (bd-8iwkm)",
+                worker.id,
+                output.status.code(),
+                stdout.trim(),
+                stderr,
+                worker.user,
+            );
+        }
         // A non-symlink alias that does NOT resolve to the canonical root is a
         // path_topology *policy* problem, not a worker fault — every worker will
         // refuse it identically. Name the config sources so operators fix the
@@ -1785,7 +2913,7 @@ pub(super) async fn ensure_worker_projects_topology(
             "remote topology preflight failed on {} (status {:?}): stdout='{}' stderr='{}'{}",
             worker.id,
             output.status.code(),
-            stdout,
+            stdout.trim(),
             stderr,
             policy_hint
         );
@@ -1794,25 +2922,10 @@ pub(super) async fn ensure_worker_projects_topology(
         "[RCH] topology preflight ok on {} ({} -> {} enforced)",
         worker.id, alias_display, canonical_display
     ));
-    // bd-8iwkm: root-owned entries inside the canonical mirror tree make
-    // rsync-as-ssh-user fail exit 23 on replace/unlink even when topology is
-    // healthy. Repair them before sync so the failure window closes here
-    // instead of mid-transfer.
-    // bd-gc0ze follow-up: scope the ownership sweep to THIS dispatch's closure
-    // roots instead of the whole canonical mirror. A global scan walks every
-    // mirrored repo (13GB+ franken_engine mirrors included) on every dispatch,
-    // which blew the fixed SSH budget and failed closed on E104 before any
-    // rsync started. The drift that breaks THIS transfer can only live under
-    // the remote roots THIS transfer writes into.
-    let ownership_scan_roots: Vec<PathBuf> = if dispatch_closure_roots.is_empty() {
-        vec![topology_policy.canonical_root().to_path_buf()]
-    } else {
-        dispatch_closure_roots.to_vec()
-    };
-    let repaired =
-        repair_worker_mirror_ownership(worker, reporter, &ownership_scan_roots, source_identity)
-            .await?;
-    if repaired > 0 {
+    if let Some(repaired) = stdout.lines().find_map(|line| {
+        line.strip_prefix("RCH_OWNERSHIP_REPAIRED:count=")
+            .and_then(|value| value.parse::<u64>().ok())
+    }) {
         reporter.summary(&format!(
             "[RCH] repaired ownership drift on {}: {repaired} root-owned entries chowned to {}",
             worker.id, worker.user
@@ -1821,81 +2934,593 @@ pub(super) async fn ensure_worker_projects_topology(
     Ok(())
 }
 
-/// bd-8iwkm: detect and repair root-owned entries under the dispatch's closure
-/// roots on the worker's canonical mirror. Returns the number of repaired
-/// entries; zero means either no drift or a fail-open check-unavailable (never
-/// blocks dispatch). Scoped to the closure roots (see caller) so cost tracks
-/// the trees about to be rsynced rather than the entire mirror.
-async fn repair_worker_mirror_ownership(
-    worker: &WorkerConfig,
-    reporter: &HookReporter,
-    roots: &[PathBuf],
-    source_identity: Option<&str>,
-) -> anyhow::Result<u64> {
-    if should_skip_remote_preflight(worker) {
-        reporter.verbose("[RCH] ownership preflight skipped in mock mode");
-        return Ok(0);
-    }
-    if crate::transfer::WorkerPlatform::from_worker(worker).is_windows() {
-        reporter.verbose("[RCH] ownership preflight skipped for Windows worker");
-        return Ok(0);
-    }
-    // bd-8iwkm/bd-gc0ze: when the SSH user IS root, rsync already runs as
-    // root and root-owned entries cannot block replace/unlink. Counting them
-    // would flag the entire mirror as drift while the repair chown is a
-    // no-op, so the sweep would report RCH_OWNERSHIP_PARTIAL forever and
-    // fail-closed every dispatch on root-login workers.
-    if worker.user == "root" {
-        reporter.verbose("[RCH] ownership preflight skipped for root-login worker");
-        return Ok(0);
-    }
-    let cmd = build_worker_ownership_repair_cmd(roots, &worker.user);
-    let remote_reader = match source_identity {
-        Some(identity) => format!("{} sh -s", source_authority_activity_prefix(identity)?),
-        None => "sh -s".to_owned(),
-    };
-    // bd-gc0ze: closure-scoped sweeps normally finish in seconds; 600s bounds
-    // pathological trees without failing every dispatch the way the old fixed
-    // 60s budget did once mirrors grew past multi-GB.
-    // rch#71: keep the closure-sized script off argv. The existing stdin
-    // executor retains the timeout, concurrent output drains and kill-on-drop.
-    let output = run_offload_ssh_command_with_stdin(
-        worker,
-        &remote_reader,
-        cmd.as_bytes(),
-        Duration::from_secs(600),
-    )
-    .await?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        anyhow::bail!(
-            "worker mirror ownership repair failed on {} (status {:?}): stdout='{}' stderr='{}' — \
-             root-owned entries under the dispatch closure block rsync-as-{} (bd-8iwkm)",
-            worker.id,
-            output.status.code(),
-            stdout,
-            stderr,
-            worker.user
-        );
-    }
-    if let Some(count) = stdout
-        .strip_prefix("RCH_OWNERSHIP_REPAIRED:count=")
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        reporter.verbose(&format!(
-            "[RCH] ownership drift repaired on {}: {count} entries chowned to {}",
-            worker.id, worker.user
-        ));
-        return Ok(count);
-    }
-    Ok(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rch_common::test_guard;
+
+    #[cfg(unix)]
+    fn offload_capture_fixture(program: &str) -> tokio::process::Child {
+        tokio::process::Command::new("sh")
+            .args(["-c", program])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offload_capture_preserves_early_refusal_after_incomplete_upload() {
+        // The child never reads stdin, so this cannot fit into its pipe before
+        // closure. Exercise the same post-spawn collector used by real SSH.
+        let input = vec![b'x'; 8 * 1024 * 1024];
+        for status in [2, 73, 75] {
+            let child = offload_capture_fixture(&format!(
+                "exec 0<&-; printf 'partial reply\\n'; printf 'early refusal\\n' >&2; exit {status}"
+            ));
+            let budget = Duration::from_secs(5);
+            let output = collect_offload_ssh_child(
+                child,
+                Some(&input),
+                budget,
+                tokio::time::Instant::now() + budget,
+            )
+            .await
+            .unwrap();
+            assert_eq!(output.status.code(), Some(status));
+            assert_eq!(output.stdout, b"partial reply\n");
+            assert_eq!(output.stderr, b"early refusal\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offload_capture_rejects_success_after_incomplete_upload() {
+        let input = vec![b'x'; 8 * 1024 * 1024];
+        let child = offload_capture_fixture("exec 0<&-; printf 'RCH_TOPOLOGY_OK\\n'; exit 0");
+        let budget = Duration::from_secs(5);
+        let error = collect_offload_ssh_child(
+            child,
+            Some(&input),
+            budget,
+            tokio::time::Instant::now() + budget,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe,
+        );
+    }
+
+    /// The rch-wkr Cargo built beside this test executable. Cargo uplifts it
+    /// to the profile directory, an ancestor of the test binary in both the
+    /// `deps/` and the `build/<package>/<hash>/out/` layouts. Without one, a
+    /// path that names the fix: every wrapper run then refuses (exit 74), and
+    /// tests that only inspect command text still pass.
+    pub(super) fn tree_rch_wkr() -> &'static std::path::Path {
+        static BINARY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        BINARY.get_or_init(|| {
+            let name = format!("rch-wkr{}", std::env::consts::EXE_SUFFIX);
+            std::env::current_exe()
+                .ok()
+                .and_then(|executable| {
+                    executable
+                        .ancestors()
+                        .skip(1)
+                        .take(6)
+                        .map(|directory| directory.join(&name))
+                        .find(|candidate| candidate.is_file())
+                })
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(
+                        "/nonexistent/build rch-wkr beside these tests: \
+                         cargo test -p rch-wkr -p rch --test setsid --bin rch",
+                    )
+                })
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    mod native_source_release_waiter {
+        use super::super::source_release_waiter_command;
+        use std::fs;
+        use std::io::Write as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        use std::path::{Path, PathBuf};
+        use std::process::{Command, Output, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct Fixture {
+            root: PathBuf,
+            registry: PathBuf,
+            pair_root: PathBuf,
+            tools: PathBuf,
+            content: Vec<u8>,
+            digest: String,
+            token: &'static str,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                use sha2::{Digest as _, Sha256};
+
+                let root = super::source_lock_test_dir();
+                let registry = root.join("registry ' $HOME; $(false) `false` α");
+                for directory in [
+                    registry.clone(),
+                    registry.join("cancelled"),
+                    registry.join("released"),
+                    registry.join("quarantine"),
+                ] {
+                    fs::create_dir(&directory).unwrap();
+                    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                let mutex = registry.join("metadata.lock");
+                fs::write(&mutex, b"").unwrap();
+                fs::set_permissions(&mutex, fs::Permissions::from_mode(0o600)).unwrap();
+                let pair_root = root.join("source ' $HOME; $(false) `false` α");
+                fs::create_dir(&pair_root).unwrap();
+                let content = format!("{}\n", pair_root.display()).into_bytes();
+                let digest = Sha256::digest(&content)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                let tools = root.join("native-only-tools");
+                fs::create_dir(&tools).unwrap();
+                symlink("/bin/sh", tools.join("sh")).unwrap();
+                Self {
+                    root,
+                    registry,
+                    pair_root,
+                    tools,
+                    content,
+                    digest,
+                    token: "aa-123",
+                }
+            }
+
+            fn release(&self, mode: &str) -> String {
+                let kind = if mode == "source" {
+                    "AUTHORITY"
+                } else {
+                    "PAIR"
+                };
+                format!("RCH_SOURCE_{kind}_RELEASE:{}", self.token)
+            }
+
+            fn retirement(&self) -> PathBuf {
+                self.root.join("retirement reached")
+            }
+
+            fn cancel(&self) -> (PathBuf, PathBuf) {
+                let stem = format!("{}.{}", self.token, self.digest);
+                let claim = self.registry.join(format!("{stem}.claim"));
+                let fence = self.registry.join(format!("{stem}.cancelling"));
+                fs::write(&claim, &self.content).unwrap();
+                fs::set_permissions(&claim, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::hard_link(&claim, &fence).unwrap();
+                (claim, fence)
+            }
+
+            fn run(&self, mode: &str, input: Option<&[u8]>, worker: &Path) -> Output {
+                let release = self.release(mode);
+                let selector = if mode == "source" {
+                    &self.digest
+                } else {
+                    self.pair_root.to_str().unwrap()
+                };
+                let waiter = source_release_waiter_command(
+                    mode,
+                    self.registry.to_str().unwrap(),
+                    self.token,
+                    selector,
+                    &release,
+                );
+                // This is the real caller boundary: set -e gates retirement
+                // and the terminal's acknowledgement on the child waiter's
+                // successful return. The marker represents that continuation,
+                // not a fixture-produced durable ownership receipt.
+                let terminal = format!(
+                    "set -eu; {waiter}; printf 'retired\\n' > {}; printf '%s\\n' {}",
+                    shell_escape::escape(self.retirement().to_string_lossy()),
+                    shell_escape::escape(release.into()),
+                );
+                let mut child = Command::new("/bin/sh")
+                    .args(["-c", &terminal])
+                    .env("PATH", &self.tools)
+                    .env("RCH_WKR_BIN", worker)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                if let Some(bytes) = input {
+                    let mut stdin = child.stdin.take().unwrap();
+                    stdin.write_all(bytes).unwrap();
+                }
+                // Keep stdin open for cancellation and worker-refusal controls
+                // so EOF cannot accidentally account for their exit status.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while child.try_wait().unwrap().is_none() {
+                    if Instant::now() >= deadline {
+                        drop(child.stdin.take());
+                        let _ = child.kill();
+                        let output = child.wait_with_output().unwrap();
+                        panic!("release waiter did not finish: {output:?}");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                child.wait_with_output().unwrap()
+            }
+        }
+
+        #[test]
+        fn exact_release_returns_to_terminal_with_literal_paths() {
+            let worker = rch_common::testing::worker_binary();
+            for mode in ["source", "pair", "cleanup-pair"] {
+                let fixture = Fixture::new();
+                let frame = format!("{}\n", fixture.release(mode));
+                let output = fixture.run(mode, Some(frame.as_bytes()), &worker);
+                assert!(output.status.success(), "mode={mode}: {output:?}");
+                assert_eq!(output.stdout, frame.as_bytes());
+                assert!(output.stderr.is_empty(), "{output:?}");
+                assert_eq!(fs::read(fixture.retirement()).unwrap(), b"retired\n");
+            }
+        }
+
+        #[test]
+        fn cancellation_stops_retirement_while_cleanup_accepts_explicit_release() {
+            let worker = rch_common::testing::worker_binary();
+            for mode in ["source", "pair"] {
+                let fixture = Fixture::new();
+                let (claim, fence) = fixture.cancel();
+                let inode = fs::metadata(&claim).unwrap().ino();
+                let output = fixture.run(mode, None, &worker);
+                assert_eq!(output.status.code(), Some(75), "mode={mode}: {output:?}");
+                assert!(output.stdout.is_empty(), "{output:?}");
+                assert!(!fixture.retirement().exists());
+                assert!(String::from_utf8_lossy(&output.stderr).contains("cancelled"));
+
+                let frame = format!("{}\n", fixture.release("cleanup-pair"));
+                let cleanup = fixture.run("cleanup-pair", Some(frame.as_bytes()), &worker);
+                assert!(cleanup.status.success(), "{cleanup:?}");
+                assert_eq!(cleanup.stdout, frame.as_bytes());
+                assert_eq!(fs::read(fixture.retirement()).unwrap(), b"retired\n");
+                for record in [claim, fence] {
+                    assert_eq!(fs::read(&record).unwrap(), fixture.content);
+                    let metadata = fs::metadata(record).unwrap();
+                    assert_eq!(metadata.ino(), inode);
+                    assert_eq!(metadata.nlink(), 2);
+                }
+            }
+        }
+
+        #[test]
+        fn malformed_or_incomplete_release_never_retires_or_acknowledges() {
+            let worker = rch_common::testing::worker_binary();
+            for input in [
+                "",
+                "RCH_SOURCE_AUTHORITY_RELEASE:aa-123",
+                "RCH_SOURCE_AUTHORITY_RELEASE:wrong\n",
+                "RCH_SOURCE_AUTHORITY_RELEASE:aa-123\ntrailing\n",
+            ] {
+                let fixture = Fixture::new();
+                let output = fixture.run("source", Some(input.as_bytes()), &worker);
+                assert_eq!(
+                    output.status.code(),
+                    Some(73),
+                    "input={input:?}: {output:?}"
+                );
+                assert!(output.stdout.is_empty(), "{output:?}");
+                assert!(!fixture.retirement().exists());
+            }
+        }
+
+        #[test]
+        fn matching_worker_is_required_before_waiting_or_retiring() {
+            for probe in [
+                None,
+                Some("exit 2"),
+                Some("printf '%s\\n' 'rch-wkr source-release v0'"),
+                Some("printf '%s\\n' 'rch-wkr source-release v1' 'surplus'"),
+                Some("printf '%s\\n' 'rch-wkr source-release v1'; exit 9"),
+            ] {
+                let fixture = Fixture::new();
+                let worker = fixture.root.join("worker ' wrong");
+                let reached_wait = fixture.root.join("unexpected wait");
+                if let Some(probe) = probe {
+                    let script = format!(
+                        "#!/bin/sh\nif [ \"$2\" = probe ]; then {probe}; exit $?; fi\nprintf called > {}; exit 98\n",
+                        shell_escape::escape(reached_wait.to_string_lossy()),
+                    );
+                    fs::write(&worker, script).unwrap();
+                    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                let output = fixture.run("source", None, &worker);
+                assert_eq!(
+                    output.status.code(),
+                    Some(73),
+                    "probe={probe:?}: {output:?}"
+                );
+                assert!(output.stdout.is_empty(), "{output:?}");
+                assert!(!fixture.retirement().exists());
+                assert!(!reached_wait.exists());
+                assert!(String::from_utf8_lossy(&output.stderr).contains("release wait failed"));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_path_control_deadline_checks_before_and_after_polling() {
+        let polled = std::cell::Cell::new(false);
+        let result = control_timeout_at(tokio::time::Instant::now(), async {
+            polled.set(true);
+            "READY"
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(
+            !polled.get(),
+            "an expired budget must not start control work"
+        );
+
+        let budget = Duration::from_secs(10);
+        for (delay, expected) in [(Duration::from_secs(9), true), (budget, false)] {
+            let deadline = tokio::time::Instant::now() + budget;
+            let result = control_timeout_at(deadline, async {
+                tokio::time::sleep(delay).await;
+                "READY"
+            })
+            .await;
+            assert_eq!(result.is_ok(), expected, "delay={delay:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_path_control_deadline_drops_pending_operation() {
+        struct Dropped(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owned = Dropped(dropped.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let result = control_timeout_at(deadline, async move {
+            let _owned = owned;
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn slow_path_control_deadline_rejects_non_yielding_success() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+        let result = control_timeout_at(deadline, async {
+            std::thread::sleep(Duration::from_millis(30));
+            "READY"
+        })
+        .await;
+        assert!(
+            result.is_err(),
+            "late ready evidence must not beat the timer"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn slow_path_source_acquisition_keeps_expired_deadline_and_reaps_child() {
+        let child = Command::new("sh")
+            .args(["-c", "exec sleep 60"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let result = timeout(
+            Duration::from_secs(2),
+            finish_source_authority_lock_acquisition_until(
+                child,
+                WorkerId::new("expired-source-acquisition"),
+                "READY",
+                None,
+                tokio::time::Instant::now(),
+                false,
+            ),
+        )
+        .await
+        .expect("acquisition reset an expired deadline after spawning");
+        let error = match result {
+            Ok(_) => panic!("expired acquisition authorized source ownership"),
+            Err(error) => error,
+        };
+        assert!(crate::transfer::source_authority_busy(&error));
+        assert!(error.to_string().contains("timed out waiting"));
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[tokio::test]
+    async fn owned_offload_socket_is_bound_to_endpoint_and_task() {
+        let worker = WorkerConfig {
+            id: WorkerId::new("selected-worker"),
+            host: "selected.invalid".into(),
+            user: "builder".into(),
+            identity_file: "/selected/key".into(),
+            ..WorkerConfig::default()
+        };
+        let arguments = ["-S", "/selected/control socket", "-o", "ProxyCommand=false"]
+            .map(std::ffi::OsString::from)
+            .to_vec();
+        assert!(offload_ssh_transport_arguments(&worker).is_none());
+        with_offload_ssh_arguments_for_test(worker.clone(), arguments.clone(), async {
+            assert_eq!(
+                offload_ssh_transport_arguments(&worker),
+                Some(arguments.clone())
+            );
+            for changed in ["id", "host", "user", "identity", "platform"] {
+                let mut other = worker.clone();
+                match changed {
+                    "id" => other.id = WorkerId::new("different-worker"),
+                    "host" => other.host = "other.invalid".into(),
+                    "user" => other.user = "other-user".into(),
+                    "identity" => other.identity_file = "/other/key".into(),
+                    "platform" => other.tags = vec!["os:windows".into()],
+                    _ => unreachable!(),
+                }
+                assert!(
+                    offload_ssh_transport_arguments(&other).is_none(),
+                    "{changed}"
+                );
+            }
+            let child_worker = worker.clone();
+            assert!(
+                tokio::spawn(
+                    async move { offload_ssh_transport_arguments(&child_worker).is_none() }
+                )
+                .await
+                .unwrap()
+            );
+            assert_eq!(
+                offload_ssh_transport_arguments(&worker),
+                Some(arguments.clone())
+            );
+        })
+        .await;
+        assert!(offload_ssh_transport_arguments(&worker).is_none());
+    }
+
+    #[tokio::test]
+    async fn owned_offload_socket_never_overrides_automatic_recovery() {
+        let worker = WorkerConfig::default();
+        let arguments = ["-S", "/selected/control", "-o", "ProxyCommand=false"]
+            .map(std::ffi::OsString::from)
+            .to_vec();
+        with_offload_ssh_arguments_for_test(worker.clone(), arguments.clone(), async {
+            for can_disable_background in [false, true] {
+                crate::commands::jobs::run_automatic_recovery(
+                    can_disable_background,
+                    std::future::pending::<()>(),
+                    async {
+                        assert!(offload_ssh_transport_arguments(&worker).is_none());
+                        let mut command = std::process::Command::new("ssh");
+                        configure_offload_ssh_transport(&mut command, &worker);
+                        assert_eq!(command.get_args().count(), 0);
+                        for setting in [None, Some(60)] {
+                            let transfer = TransferConfig {
+                                ssh_control_persist_secs: setting,
+                                ..TransferConfig::default()
+                            };
+                            with_owned_offload_ssh(
+                                worker.clone(),
+                                &transfer,
+                                "",
+                                None,
+                                None,
+                                async {
+                                    assert!(offload_ssh_transport_arguments(&worker).is_none());
+                                    Ok(())
+                                },
+                            )
+                            .await
+                            .expect("automatic recovery must not create a reusable connection");
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(offload_ssh_transport_arguments(&worker), Some(arguments));
+        })
+        .await;
+    }
+
+    #[test]
+    fn owned_offload_reuse_requires_positive_opt_in_and_unix_worker() {
+        let worker = WorkerConfig::default();
+        for seconds in [1, 60] {
+            let transfer = TransferConfig {
+                ssh_control_persist_secs: Some(seconds),
+                ..TransferConfig::default()
+            };
+            let options = owned_offload_ssh_options(&worker, &transfer)
+                .expect("positive settings opt into an owned Unix connection");
+            assert!(options.control_master);
+            assert_eq!(
+                options.control_persist_idle,
+                Some(Duration::from_secs(seconds))
+            );
+            assert_eq!(options.server_alive_interval, Some(Duration::from_secs(15)));
+        }
+        for setting in [None, Some(0)] {
+            let disabled = TransferConfig {
+                ssh_control_persist_secs: setting,
+                ..TransferConfig::default()
+            };
+            assert!(owned_offload_ssh_options(&worker, &disabled).is_none());
+        }
+        let configured = TransferConfig {
+            ssh_control_persist_secs: Some(60),
+            ssh_server_alive_interval_secs: Some(30),
+            ..TransferConfig::default()
+        };
+        assert_eq!(
+            owned_offload_ssh_options(&worker, &configured)
+                .unwrap()
+                .server_alive_interval,
+            Some(Duration::from_secs(30))
+        );
+        let mut windows = worker;
+        windows.tags = vec!["os:windows".into()];
+        assert!(owned_offload_ssh_options(&windows, &configured).is_none());
+    }
+
+    #[tokio::test]
+    async fn owned_offload_reuse_exclusions_do_not_connect() {
+        let worker = WorkerConfig {
+            host: "must-not-connect.invalid".into(),
+            ..WorkerConfig::default()
+        };
+        for setting in [None, Some(0)] {
+            let transfer = TransferConfig {
+                ssh_control_persist_secs: setting,
+                ..TransferConfig::default()
+            };
+            let value = with_owned_offload_ssh(worker.clone(), &transfer, "", None, None, async {
+                assert!(offload_ssh_transport_arguments(&worker).is_none());
+                Ok(42)
+            })
+            .await
+            .unwrap();
+            assert_eq!(value, 42);
+        }
+        let mut windows = worker.clone();
+        windows.tags = vec!["os:windows".into()];
+        let mut mock = worker;
+        mock.host = "mock://dispatch".into();
+        for excluded in [windows, mock] {
+            for setting in [None, Some(0), Some(60)] {
+                let transfer = TransferConfig {
+                    ssh_control_persist_secs: setting,
+                    ..TransferConfig::default()
+                };
+                with_owned_offload_ssh(excluded.clone(), &transfer, "", None, None, async {
+                    assert!(offload_ssh_transport_arguments(&excluded).is_none());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        }
+    }
 
     #[test]
     fn claim_write_failure_is_a_storage_fault_on_the_registry_filesystem() {
@@ -1954,22 +3579,24 @@ mod tests {
             // An existing, shell-sensitive root at the end also proves that
             // the large payload was not truncated or its roots reinterpreted.
             roots.push(PathBuf::from(std::env::var_os(ROOT_ENV).unwrap()));
-            let script = build_worker_ownership_repair_cmd(&roots, &worker.user);
+            let topology = dir.join("topology");
+            std::fs::create_dir(&topology).unwrap();
+            let policy = PathTopologyPolicy::new(topology.clone(), topology);
+            let (script, _) =
+                worker_mirror_preflight_command(&worker, &policy, &roots, None, false).unwrap();
             assert!(script.len() > 128 * 1024);
 
-            for (mode, count, error, calls) in [
-                ("healthy", 0, None, "detect\n"),
-                ("repair", 1, None, "detect\nrepair\ndetect\n"),
-                ("check-unavailable", 0, None, "detect\n"),
+            for (mode, error, calls) in [
+                ("healthy", None, "detect\n"),
+                ("repair", None, "detect\nrepair\ndetect\n"),
+                ("check-unavailable", None, "detect\n"),
                 (
                     "unavailable",
-                    0,
                     Some((46, "RCH_OWNERSHIP_REPAIR_UNAVAILABLE:detected=1")),
                     "detect\nrepair\n",
                 ),
                 (
                     "partial",
-                    0,
                     Some((47, "RCH_OWNERSHIP_PARTIAL:remaining=1")),
                     "detect\nrepair\ndetect\n",
                 ),
@@ -1977,9 +3604,12 @@ mod tests {
                 std::fs::write(dir.join("mode"), mode).unwrap();
                 std::fs::write(dir.join("state"), "pending").unwrap();
                 std::fs::write(dir.join("calls"), "").unwrap();
+                std::fs::write(dir.join("ssh_calls"), "").unwrap();
                 let result = timeout(
                     Duration::from_secs(20),
-                    repair_worker_mirror_ownership(&worker, &reporter, &roots, None),
+                    ensure_worker_projects_topology(
+                        &worker, &reporter, &policy, &roots, None, false,
+                    ),
                 )
                 .await
                 .expect("ownership repair must not hang on stdin/EOF");
@@ -1988,14 +3618,76 @@ mod tests {
                     assert!(error.contains(&format!("status Some({code})")), "{error}");
                     assert!(error.contains(marker), "{error}");
                 } else {
-                    assert_eq!(result.expect(mode), count, "{mode}");
+                    result.expect(mode);
                 }
                 assert_eq!(
                     std::fs::read(dir.join("payload")).unwrap(),
                     script.as_bytes()
                 );
                 assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap(), calls);
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("ssh_calls")).unwrap(),
+                    "request\n",
+                    "topology and ownership must share one remote round trip",
+                );
             }
+            std::fs::write(dir.join("calls"), "").unwrap();
+            std::fs::write(dir.join("ssh_calls"), "").unwrap();
+            let missing = dir.join("missing topology");
+            let unavailable = PathTopologyPolicy::new(missing.clone(), missing.clone());
+            let error = ensure_worker_projects_topology(
+                &worker,
+                &reporter,
+                &unavailable,
+                &roots,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("RCH_TOPOLOGY_ERR_INITIALIZATION_REQUIRED")
+            );
+            assert!(!missing.exists());
+            assert!(
+                std::fs::read(dir.join("calls")).unwrap().is_empty(),
+                "topology failure must prevent every ownership operation"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("ssh_calls")).unwrap(),
+                "request\n"
+            );
+            // A function's nonzero return is different from an explicit
+            // shell exit. The batching caller must not suppress errexit and
+            // let an alias conflict fall through to ownership repair.
+            std::fs::write(dir.join("ssh_calls"), "").unwrap();
+            let conflict = dir.join("conflicting alias");
+            std::fs::create_dir(&conflict).unwrap();
+            let conflicting =
+                PathTopologyPolicy::new(policy.canonical_root().to_path_buf(), conflict.clone());
+            let error = ensure_worker_projects_topology(
+                &worker,
+                &reporter,
+                &conflicting,
+                &roots,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("RCH_TOPOLOGY_ERR_ALIAS_NOT_SYMLINK")
+            );
+            assert!(conflict.is_dir() && !conflict.is_symlink());
+            assert!(std::fs::read(dir.join("calls")).unwrap().is_empty());
+            assert_eq!(
+                std::fs::read_to_string(dir.join("ssh_calls")).unwrap(),
+                "request\n"
+            );
             std::fs::write(dir.join("finished"), "ok").unwrap();
             return;
         }
@@ -2014,11 +3706,15 @@ set -eu
 LC_ALL=C
 export LC_ALL
 remote=''
+connect_timeout=''
 for arg; do
     [ "${#arg}" -lt 131072 ] || exit 90
+    case "$arg" in ConnectTimeout=*) connect_timeout=$arg ;; esac
     remote=$arg
 done
 [ "$remote" = "sh -lc 'sh -s'" ] || exit 91
+[ "$connect_timeout" = ConnectTimeout=20 ] || exit 99
+echo request >> "$RCH_OWNERSHIP_TEST_DIR/ssh_calls"
 cat > "$RCH_OWNERSHIP_TEST_DIR/payload"
 # Execute the real remote wrapper and script, replacing only privileged work.
 {
@@ -2212,7 +3908,10 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
             .unwrap();
             let output = Command::new("sh").arg("-c").arg(script).output().unwrap();
             assert!(output.status.success());
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            let lost = parse_remote_execution_probe(&output).unwrap();
+            let verdict = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+            assert_eq!(lost, verdict == "RCH_EXEC_LOST");
+            verdict
         };
 
         assert_eq!(probe(&registry), "RCH_EXEC_LOST", "free lock, no receipt");
@@ -2250,21 +3949,130 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
         assert_eq!(probe(&registry), "RCH_EXEC_ACTIVE", "lock held");
         holder.kill().unwrap();
         holder.wait().unwrap();
+        assert_eq!(
+            probe(&registry),
+            "RCH_EXEC_LOST",
+            "killed and reaped activity owner without a receipt"
+        );
 
         std::fs::write(&receipt, "id 0\n").unwrap();
         assert_eq!(probe(&registry), "RCH_EXEC_COMPLETED", "receipt present");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn execution_probe_requires_one_exact_successful_worker_verdict() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for (stdout, expected) in [
+            ("RCH_EXEC_ACTIVE\n", Some(false)),
+            ("RCH_EXEC_COMPLETED\n", Some(false)),
+            ("RCH_EXEC_LOST\n", Some(true)),
+            ("", None),
+            ("RCH_EXEC_UNKNOWN\n", None),
+            ("diagnostic\nRCH_EXEC_LOST\n", None),
+            ("RCH_EXEC_ACTIVE\nRCH_EXEC_LOST\n", None),
+            ("RCH_EXEC_LOST\nRCH_EXEC_LOST\n", None),
+        ] {
+            let output = Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            };
+            assert_eq!(
+                parse_remote_execution_probe(&output).ok(),
+                expected,
+                "{stdout:?}"
+            );
+        }
+        for stdout in [
+            b"RCH_EXEC_LOST\n".as_slice(),
+            b"RCH_EXEC_ACTIVE\n".as_slice(),
+        ] {
+            let output = Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: stdout.to_vec(),
+                stderr: b"worker probe failed".to_vec(),
+            };
+            assert!(parse_remote_execution_probe(&output).is_err());
+        }
+        let invalid_utf8 = Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: vec![0xff],
+            stderr: Vec::new(),
+        };
+        assert!(parse_remote_execution_probe(&invalid_utf8).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_execution_probe_keeps_flock_failures_distinct_from_contention() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let directory = tempfile::tempdir().unwrap();
+        let registry = directory.path().join("registry");
+        let bin = directory.path().join("bin");
+        let absent_bin = directory.path().join("empty-bin");
+        for path in [&registry, &bin, &absent_bin] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let script = remote_execution_probe_script(
+            registry.to_str().unwrap(),
+            "0123456789abcdef0123456789abcdef",
+            directory.path().join("receipt").to_str().unwrap(),
+        )
+        .unwrap();
+        let flock = bin.join("flock");
+        std::fs::write(
+            &flock,
+            "#!/bin/sh\n[ \"$1\" = -n ] && [ \"$2\" = -E ] && [ \"$3\" = 75 ] || exit 99\nexit \"$RCH_TEST_FLOCK_STATUS\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&flock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for status in [1, 2, 66, 69, 75, 127] {
+            let output = Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("PATH", &bin)
+                .env("RCH_TEST_FLOCK_STATUS", status.to_string())
+                .output()
+                .unwrap();
+            if status == 75 {
+                assert!(output.status.success());
+                assert_eq!(output.stdout, b"RCH_EXEC_ACTIVE\n");
+                assert!(!parse_remote_execution_probe(&output).unwrap());
+            } else {
+                assert_eq!(output.status.code(), Some(status));
+                assert!(output.stdout.is_empty());
+                assert!(parse_remote_execution_probe(&output).is_err());
+            }
+        }
+        let unavailable = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", absent_bin)
+            .output()
+            .unwrap();
+        assert_eq!(unavailable.status.code(), Some(127));
+        assert!(unavailable.stdout.is_empty());
+        assert!(parse_remote_execution_probe(&unavailable).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     fn source_lock_test_dir() -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
         // RCH places TMPDIR inside its exclusively held source snapshot.
         // These tests acquire real hierarchical source locks, so their
         // independent repositories must be outside that enclosing grant.
-        tempfile::Builder::new()
+        let directory = tempfile::Builder::new()
             .prefix("rch-source-lock-test-")
             .tempdir_in("/tmp")
             .unwrap()
-            .keep()
+            .keep();
+        // Custody rejects writable-by-others parents independently of the
+        // caller's umask. Positive fixtures must establish that contract.
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        directory
     }
 
     #[cfg(target_os = "linux")]
@@ -2283,6 +4091,7 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
             "CLOSURE_READY",
             bootstrap.as_deref(),
             Duration::from_secs(10),
+            false,
         )
         .await
         .unwrap()
@@ -2312,6 +4121,7 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
             "DURABLE_READY",
             bootstrap.as_deref(),
             Duration::from_secs(10),
+            false,
         )
         .await?;
         guard.release_request = Some(format!("RCH_SOURCE_AUTHORITY_RELEASE:{identity}"));
@@ -2319,6 +4129,18 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
     }
 
     #[cfg(target_os = "linux")]
+    /// A registry fixture's parent, owner-only like the tree production
+    /// creates under `umask 077`. A plain tempdir follows the caller's umask
+    /// (0775 under the fleet's 002), and the registry refuses a group-writable
+    /// parent (bd-t19ig).
+    #[cfg(target_os = "linux")]
+    fn private_tempdir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        directory
+    }
+
     async fn test_source_intent(
         registry: &Path,
         roots: &[String],
@@ -2335,6 +4157,842 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
             .output()
             .await
             .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn source_upload_test_receiver(
+        registry: &Path,
+        identity: &str,
+        root: &Path,
+    ) -> tokio::process::Child {
+        let prefix = source_authority_upload_prefix_at(
+            registry.to_str().unwrap(),
+            identity,
+            root.to_str().unwrap(),
+        )
+        .unwrap();
+        // A receiver may sanitize inherited FDs. The upload supervisor, not
+        // this test shell's descriptor convention, must retain the locks.
+        let receiver = "exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; printf ready; IFS= read -r payload || exit 79; printf '%s' \"$payload\" > \"$1/uploaded\"";
+        Command::new("sh")
+            .args([
+                "-c",
+                &format!(
+                    "exec {prefix} sh -c {} upload-test {}",
+                    shell_escape::escape(receiver.into()),
+                    shell_escape::escape(root.to_string_lossy()),
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn source_upload_test_ready(child: &mut tokio::process::Child) {
+        use tokio::io::AsyncReadExt as _;
+        let mut ready = [0; 5];
+        timeout(
+            Duration::from_secs(10),
+            child.stdout.as_mut().unwrap().read_exact(&mut ready),
+        )
+        .await
+        .expect("source upload did not start")
+        .expect("source upload readiness stream closed");
+        assert_eq!(&ready, b"ready");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn source_upload_test_finish(mut child: tokio::process::Child, payload: &str) {
+        use tokio::io::AsyncWriteExt as _;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{payload}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(child.stdin.take());
+        let output = timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_uploads_overlap_disjoint_roots_and_fence_exclusive_activity() {
+        let directory = source_lock_test_dir();
+        let registry = directory.join("registry");
+        let first_root = directory.join("first ' quoted");
+        let second_root = directory.join("second $literal");
+        std::fs::create_dir_all(&first_root).unwrap();
+        std::fs::create_dir_all(&second_root).unwrap();
+        let roots = vec![
+            first_root.display().to_string(),
+            second_root.display().to_string(),
+        ];
+        let owner = claim_test_durable_source_closure(&registry, &roots, "c001", "acquire")
+            .await
+            .unwrap();
+        let mut first = source_upload_test_receiver(&registry, "c001", &first_root);
+        let mut second = source_upload_test_receiver(&registry, "c001", &second_root);
+        source_upload_test_ready(&mut first).await;
+        source_upload_test_ready(&mut second).await;
+        // Both receivers reached their held point before either was released.
+        // HUP and sanitized child FDs must not let verification pass them.
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &first.id().unwrap().to_string()])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let prefix =
+            source_authority_activity_prefix_at(registry.to_str().unwrap(), "c001").unwrap();
+        let artifact = directory.join("verified");
+        let mut verifier = Command::new("sh")
+            .args([
+                "-c",
+                &format!(
+                    "exec {prefix} sh -c 'cat -- \"$1/uploaded\" \"$2/uploaded\" > \"$3\"' verify {} {} {}",
+                    shell_escape::escape(first_root.to_string_lossy()),
+                    shell_escape::escape(second_root.to_string_lossy()),
+                    shell_escape::escape(artifact.to_string_lossy()),
+                ),
+            ])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(150), verifier.wait())
+                .await
+                .is_err()
+        );
+        source_upload_test_finish(first, "first").await;
+        assert!(
+            timeout(Duration::from_millis(150), verifier.wait())
+                .await
+                .is_err()
+        );
+        assert!(!artifact.exists());
+        source_upload_test_finish(second, "second").await;
+        assert!(
+            timeout(Duration::from_secs(10), verifier.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(std::fs::read_to_string(artifact).unwrap(), "firstsecond");
+        owner.release().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_uploads_serialize_same_and_nested_roots() {
+        use tokio::io::AsyncReadExt as _;
+        let directory = source_lock_test_dir();
+        let registry = directory.join("registry");
+        let root = directory.join("source");
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let owner = claim_test_durable_source_closure(
+            &registry,
+            &[root.display().to_string()],
+            "c002",
+            "acquire",
+        )
+        .await
+        .unwrap();
+        for second_root in [&root, &nested] {
+            let mut first = source_upload_test_receiver(&registry, "c002", &root);
+            source_upload_test_ready(&mut first).await;
+            let mut second = source_upload_test_receiver(&registry, "c002", second_root);
+            let mut ready = [0; 5];
+            assert!(
+                timeout(
+                    Duration::from_millis(150),
+                    second.stdout.as_mut().unwrap().read_exact(&mut ready)
+                )
+                .await
+                .is_err()
+            );
+            source_upload_test_finish(first, "parent").await;
+            source_upload_test_ready(&mut second).await;
+            source_upload_test_finish(second, "child").await;
+            assert_eq!(
+                std::fs::read_to_string(second_root.join("uploaded")).unwrap(),
+                "child"
+            );
+        }
+        owner.release().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_upload_cancellation_drains_every_receiver_and_fences_late_uploads() {
+        let directory = source_lock_test_dir();
+        let registry = directory.join("registry");
+        let first_root = directory.join("first");
+        let second_root = directory.join("second");
+        std::fs::create_dir_all(&first_root).unwrap();
+        std::fs::create_dir_all(&second_root).unwrap();
+        let roots = vec![
+            first_root.display().to_string(),
+            second_root.display().to_string(),
+        ];
+        let owner = claim_test_durable_source_closure(&registry, &roots, "c003", "acquire")
+            .await
+            .unwrap();
+        let mut first = source_upload_test_receiver(&registry, "c003", &first_root);
+        let mut second = source_upload_test_receiver(&registry, "c003", &second_root);
+        source_upload_test_ready(&mut first).await;
+        source_upload_test_ready(&mut second).await;
+        let mut cancellation = Box::pin(test_source_intent(&registry, &roots, "c003", "cancel"));
+        assert!(
+            timeout(Duration::from_millis(150), &mut cancellation)
+                .await
+                .is_err()
+        );
+        source_upload_test_finish(first, "one").await;
+        assert!(
+            timeout(Duration::from_millis(150), &mut cancellation)
+                .await
+                .is_err()
+        );
+        source_upload_test_finish(second, "two").await;
+        let cancelled = timeout(Duration::from_secs(10), cancellation)
+            .await
+            .unwrap();
+        assert!(cancelled.status.success());
+        assert_eq!(cancelled.stdout, b"owned");
+        let late = source_upload_test_receiver(&registry, "c003", &first_root);
+        let output = timeout(Duration::from_secs(10), late.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("source grant is cancelling"));
+        assert_eq!(
+            std::fs::read_to_string(first_root.join("uploaded")).unwrap(),
+            "one"
+        );
+        let finished = test_source_intent(&registry, &roots, "c003", "finish-cancel").await;
+        assert!(finished.status.success());
+        drop(owner);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_upload_checks_claim_coverage_and_content_before_receiver() {
+        let directory = source_lock_test_dir();
+        let registry = directory.join("registry");
+        let root = directory.join("source");
+        let outside = directory.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let roots = vec![root.display().to_string()];
+        let owner = claim_test_durable_source_closure(&registry, &roots, "c005", "acquire")
+            .await
+            .unwrap();
+        let outside_upload = source_upload_test_receiver(&registry, "c005", &outside);
+        let output = timeout(Duration::from_secs(10), outside_upload.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("outside its source grant"));
+        assert!(!outside.join("uploaded").exists());
+
+        let (contents, digest) = source_claim_roots(&roots).unwrap();
+        let claim = registry.join(format!("c005.{digest}.claim"));
+        std::fs::write(&claim, format!("{}\n", outside.display())).unwrap();
+        let changed = source_upload_test_receiver(&registry, "c005", &root);
+        let output = timeout(Duration::from_secs(10), changed.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("source grant content changed"));
+        assert!(!root.join("uploaded").exists());
+        std::fs::write(&claim, contents).unwrap();
+        owner.release().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_upload_queued_before_cancellation_rechecks_after_activity_lock() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let directory = source_lock_test_dir();
+        let registry = directory.join("registry");
+        let root = directory.join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        let roots = vec![root.display().to_string()];
+        let owner = claim_test_durable_source_closure(&registry, &roots, "c006", "acquire")
+            .await
+            .unwrap();
+        let (contents, digest) = source_claim_roots(&roots).unwrap();
+        let cancel =
+            source_registry_invocation(registry.to_str().unwrap(), "c006", &digest, "cancel");
+        // Hold the real exclusive activity lock before the queued upload.
+        // Publish the production cancellation transaction under that lock,
+        // making the ordering deterministic without relying on flock fairness.
+        let terminal = format!(
+            "printf ready; IFS= read -r proceed || exit 79; {cancel} <<'RCH_TEST_CANCEL_ROOTS'\n{contents}RCH_TEST_CANCEL_ROOTS\n"
+        );
+        let command = format!(
+            "exec flock -x -- {} sh -c {}",
+            shell_escape::escape(registry.join("c006.activity.lock").to_string_lossy()),
+            shell_escape::escape(terminal.into()),
+        );
+        let mut cancellation = Command::new("sh")
+            .args(["-c", &command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        source_upload_test_ready(&mut cancellation).await;
+        let mut queued = source_upload_test_receiver(&registry, "c006", &root);
+        let mut ready = [0; 5];
+        assert!(
+            timeout(
+                Duration::from_millis(150),
+                queued.stdout.as_mut().unwrap().read_exact(&mut ready)
+            )
+            .await
+            .is_err()
+        );
+        cancellation
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"cancel\n")
+            .await
+            .unwrap();
+        drop(cancellation.stdin.take());
+        let output = timeout(Duration::from_secs(10), cancellation.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"owned");
+        let output = timeout(Duration::from_secs(10), queued.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("source grant is cancelling"));
+        assert!(!root.join("uploaded").exists());
+        assert!(
+            test_source_intent(&registry, &roots, "c006", "finish-cancel")
+                .await
+                .status
+                .success()
+        );
+        drop(owner);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_upload_aliases_use_exclusive_activity_without_consuming_stdin() {
+        use tokio::io::AsyncReadExt as _;
+        for alias_kind in ["root", "scratch", "stamp"] {
+            let directory = source_lock_test_dir();
+            let registry = directory.join("registry");
+            let first_root = directory.join("first");
+            let second_root = directory.join("second");
+            let alias = directory.join("alias");
+            std::fs::create_dir_all(&first_root).unwrap();
+            std::fs::create_dir_all(&second_root).unwrap();
+            let selected = match alias_kind {
+                "root" => {
+                    std::os::unix::fs::symlink(&first_root, &alias).unwrap();
+                    &alias
+                }
+                "scratch" => {
+                    std::os::unix::fs::symlink(&second_root, first_root.join(".rch-tmp")).unwrap();
+                    &first_root
+                }
+                "stamp" => {
+                    std::fs::create_dir_all(first_root.join(".rch-tmp")).unwrap();
+                    let target = directory.join("stamp-target");
+                    std::fs::write(&target, "untouched").unwrap();
+                    std::os::unix::fs::symlink(
+                        target,
+                        first_root.join(".rch-tmp/.rch-prune-stamp"),
+                    )
+                    .unwrap();
+                    &first_root
+                }
+                _ => unreachable!(),
+            };
+            let roots = vec![
+                selected.display().to_string(),
+                second_root.display().to_string(),
+            ];
+            let owner = claim_test_durable_source_closure(&registry, &roots, "c004", "acquire")
+                .await
+                .unwrap();
+            let mut first = source_upload_test_receiver(&registry, "c004", selected);
+            source_upload_test_ready(&mut first).await;
+            let mut second = source_upload_test_receiver(&registry, "c004", &second_root);
+            let mut ready = [0; 5];
+            assert!(
+                timeout(
+                    Duration::from_millis(150),
+                    second.stdout.as_mut().unwrap().read_exact(&mut ready)
+                )
+                .await
+                .is_err(),
+                "{alias_kind} alias did not retain exclusive activity"
+            );
+            source_upload_test_finish(first, "literal ' $ payload").await;
+            source_upload_test_ready(&mut second).await;
+            source_upload_test_finish(second, "second").await;
+            assert_eq!(
+                std::fs::read_to_string(first_root.join("uploaded")).unwrap(),
+                "literal ' $ payload"
+            );
+            owner.release().await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_upload_requires_matching_native_worker_before_receiver() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for probe in [
+            None,
+            Some("exit 2"),
+            Some("printf '%s\\n' 'rch-wkr source-upload v0'"),
+            Some("printf '%s\\n' 'rch-wkr source-upload v1' 'surplus'"),
+            Some("printf '%s\\n' 'rch-wkr source-upload v1'; exit 9"),
+        ] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let worker = directory.path().join("worker ' wrong");
+            let reached = directory.path().join("unexpected-upload");
+            if let Some(probe) = probe {
+                let script = format!(
+                    "#!/bin/sh\nif [ \"$2\" = probe ]; then {probe}; exit $?; fi\nprintf called > {}; exit 98\n",
+                    shell_escape::escape(reached.to_string_lossy()),
+                );
+                std::fs::write(&worker, script).unwrap();
+                std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let prefix = source_authority_upload_prefix_at(
+                directory.path().join("registry").to_str().unwrap(),
+                "c001",
+                directory.path().join("source").to_str().unwrap(),
+            )
+            .unwrap();
+            let output = std::process::Command::new("sh")
+                .args(["-c", &format!("exec {prefix} sh -c 'exit 99'")])
+                .env("RCH_WKR_BIN", &worker)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(73), "{probe:?}: {output:?}");
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("source upload authority"));
+            assert!(
+                !reached.exists(),
+                "incompatible worker must not receive the upload"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_cancellation_requires_matching_native_settlement_worker() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for probe in [
+            None,
+            Some("exit 2"),
+            Some("printf '%s\\n' 'rch-wkr source-settlement v0'"),
+            Some("printf '%s\\n' 'rch-wkr source-settlement v1' 'surplus'"),
+            Some("printf '%s\\n' 'rch-wkr source-settlement v1'; exit 9"),
+        ] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let worker = directory.path().join("worker ' wrong");
+            let reached = directory.path().join("unexpected-settlement");
+            if let Some(probe) = probe {
+                let script = format!(
+                    "#!/bin/sh\nif [ \"$2\" = probe ]; then {probe}; exit $?; fi\nprintf called > {}; exit 98\n",
+                    shell_escape::escape(reached.to_string_lossy()),
+                );
+                std::fs::write(&worker, script).unwrap();
+                std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let command = source_cancellation_settlement_command(
+                directory.path().join("current").to_str().unwrap(),
+                directory.path().join("legacy").to_str().unwrap(),
+                &["/owned/source".to_owned()],
+                "ac05",
+                "locate",
+                "",
+            )
+            .unwrap();
+            let output = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .env("RCH_WKR_BIN", &worker)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(73),
+                "probe={probe:?}: {output:?}"
+            );
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(!reached.exists());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("RCH_SOURCE_CANCELLATION_UNSETTLED")
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn terminal_cancellation_command_preserves_quoted_evidence_and_exact_control_result() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        use tokio::io::AsyncWriteExt as _;
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let registry = directory.path().join("registry ' ; $literal `literal`");
+        let legacy = directory.path().join("absent legacy ' registry");
+        let control = directory.path().join("control receipts");
+        std::fs::create_dir(&registry).unwrap();
+        std::fs::create_dir(&control).unwrap();
+        for path in [directory.path(), registry.as_path(), control.as_path()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for name in ["released", "cancelled", "quarantine"] {
+            let path = registry.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let source = directory
+            .path()
+            .join("source ' ; $(touch expanded-dollar) `touch expanded-backtick`");
+        let roots = vec![source.display().to_string()];
+        let identity = "ac03";
+        // A previously cancelled token retains its original mutex inodes.
+        // Settlement must drain these, never create a new activity-lock inode
+        // and mistake it for evidence that an old holder has finished.
+        for name in [
+            "metadata.lock".to_owned(),
+            format!("{identity}.activity.lock"),
+        ] {
+            let lock = registry.join(name);
+            std::fs::write(&lock, b"").unwrap();
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let (body, digest) = source_claim_roots(&roots).unwrap();
+        let fence = registry.join(format!("{identity}.{digest}.cancelling"));
+        let receipt = registry
+            .join("cancelled")
+            .join(format!("{identity}.{digest}.claim"));
+        std::fs::write(&fence, &body).unwrap();
+        std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for attempt in 0..6 {
+            let discover = attempt == 0;
+            let locate = attempt == 1;
+            let command = source_cancellation_settlement_command(
+                registry.to_str().unwrap(),
+                legacy.to_str().unwrap(),
+                &roots,
+                identity,
+                if discover {
+                    "discover"
+                } else if locate {
+                    "locate"
+                } else {
+                    "settle-cancel"
+                },
+                if discover || locate { "" } else { "current" },
+            )
+            .unwrap();
+            let contract = if discover {
+                "RCH_SOURCE_AUTHORITY_DISCOVERY"
+            } else if locate {
+                "RCH_SOURCE_AUTHORITY_NAMESPACE"
+            } else {
+                "RCH_SOURCE_CANCELLATION_SETTLED"
+            };
+            let remote = build_remote_shell_command(
+                WorkerPlatform::Posix,
+                &format!("set -- {contract}\n{}", source_namespace_control_script()),
+            );
+            if attempt == 4 {
+                // Replace just this name: the complete receipt and original
+                // immutable fence inode remain intact, and a contradictory
+                // replacement must not be repaired or acknowledged.
+                std::fs::rename(&fence, registry.join("retained-cancellation-fence")).unwrap();
+                std::fs::write(&fence, b"/incomplete\n").unwrap();
+            } else if attempt == 5 {
+                // Separately corrupt the shared immutable inode in place.
+                // Both names must now fail the roots digest; neither may be
+                // rewritten from caller-supplied roots to manufacture success.
+                std::fs::rename(&fence, registry.join("retained-invalid-fence")).unwrap();
+                std::fs::hard_link(&receipt, &fence).unwrap();
+                std::fs::write(&fence, b"/incomplete\n").unwrap();
+                assert_eq!(
+                    std::fs::metadata(&fence).unwrap().ino(),
+                    std::fs::metadata(&receipt).unwrap().ino()
+                );
+                assert_eq!(std::fs::read(&receipt).unwrap(), b"/incomplete\n");
+            }
+            let refused_evidence = (attempt >= 4).then(|| {
+                [&fence, &receipt].map(|path| {
+                    (
+                        std::fs::metadata(path).unwrap().ino(),
+                        std::fs::read(path).unwrap(),
+                    )
+                })
+            });
+            // Use the real generated upload, login-shell quoting and bounded
+            // controller, including the exact shell boundaries used in
+            // production to preserve quoted evidence and reply contracts.
+            let mut child = Command::new("sh")
+                .args(["-c", &remote])
+                .current_dir(directory.path())
+                .env("TMPDIR", &control)
+                .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            input.write_all(command.as_bytes()).await.unwrap();
+            drop(input);
+            let output = timeout(Duration::from_secs(30), child.wait_with_output())
+                .await
+                .expect("metadata controller did not terminate")
+                .unwrap();
+            if attempt < 4 {
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    output.stdout,
+                    if discover {
+                        b"RCH_SOURCE_AUTHORITY_DISCOVERY current\n".as_slice()
+                    } else if locate {
+                        b"RCH_SOURCE_AUTHORITY_NAMESPACE current\n".as_slice()
+                    } else {
+                        b"RCH_SOURCE_CANCELLATION_SETTLED\n".as_slice()
+                    }
+                );
+                assert_eq!(std::fs::read(&fence).unwrap(), body.as_bytes());
+            } else {
+                assert_eq!(output.status.code(), Some(73));
+                assert!(output.stdout.is_empty());
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("RCH_SOURCE_CANCELLATION_UNSETTLED")
+                );
+                assert_eq!(std::fs::read(&fence).unwrap(), b"/incomplete\n");
+                for (path, (inode, bytes)) in [&fence, &receipt]
+                    .into_iter()
+                    .zip(refused_evidence.as_ref().unwrap())
+                {
+                    assert_eq!(std::fs::metadata(path).unwrap().ino(), *inode);
+                    assert_eq!(std::fs::read(path).unwrap(), *bytes);
+                }
+                assert!(!registry.join(format!("{identity}.{digest}.claim")).exists());
+                assert!(
+                    !registry
+                        .join(format!("{identity}.{digest}.pending"))
+                        .exists()
+                );
+            }
+            if discover || locate {
+                assert!(
+                    !receipt.exists(),
+                    "namespace discovery published a cancellation receipt"
+                );
+            } else {
+                assert_eq!(
+                    std::fs::read(&receipt).unwrap(),
+                    if attempt == 5 {
+                        b"/incomplete\n".as_slice()
+                    } else {
+                        body.as_bytes()
+                    }
+                );
+            }
+            assert!(!source.exists(), "metadata recovery created a source root");
+            assert!(!directory.path().join("expanded-dollar").exists());
+            assert!(!directory.path().join("expanded-backtick").exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn large_source_cancellation_commands_need_no_regular_file_writes() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        async fn run(command: &str, directory: &Path) -> Output {
+            // Execute the actual generated upload under Bash with the kernel
+            // denying regular-file writes. Large heredocs cannot silently
+            // spool into /tmp; pipes and metadata-only hard links remain real.
+            let mut child = Command::new("bash")
+                .args(["-c", "ulimit -f 0; exec bash -s"])
+                .current_dir(directory)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            input.write_all(command.as_bytes()).await.unwrap();
+            drop(input);
+            timeout(Duration::from_secs(30), child.wait_with_output())
+                .await
+                .expect("source cancellation did not terminate")
+                .unwrap()
+        }
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let registry = directory.path().join("registry ' literal");
+        let legacy = directory.path().join("absent-legacy");
+        for path in [
+            directory.path().to_path_buf(),
+            registry.clone(),
+            registry.join("released"),
+            registry.join("cancelled"),
+            registry.join("quarantine"),
+        ] {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let identity = "ac04";
+        for name in [
+            "metadata.lock".to_owned(),
+            format!("{identity}.activity.lock"),
+        ] {
+            let path = registry.join(name);
+            std::fs::write(&path, b"").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let source = directory
+            .path()
+            .join("source ' ; $(touch expanded-dollar) `touch expanded-backtick`");
+        let roots: Vec<_> = (0..384)
+            .map(|index| {
+                source
+                    .join(format!("unit-{index:04}-{}", "x".repeat(160)))
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        let (body, digest) = source_claim_roots(&roots).unwrap();
+        assert!(body.len() > 65536, "must exceed Bash's heredoc pipe limit");
+        let active = registry.join(format!("{identity}.{digest}.claim"));
+        let fence = active.with_extension("cancelling");
+        let receipt = registry.join("cancelled").join(active.file_name().unwrap());
+        std::fs::write(&active, &body).unwrap();
+        std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = std::fs::metadata(&active).unwrap().ino();
+        let cancel =
+            source_intent_command(registry.to_str().unwrap(), &roots, identity, "cancel").unwrap();
+        let output = run(&cancel, directory.path()).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"owned");
+        assert!(output.stderr.is_empty());
+        for (operation, expected, response) in [
+            (
+                "locate",
+                "",
+                b"RCH_SOURCE_AUTHORITY_NAMESPACE current\n".as_slice(),
+            ),
+            (
+                "settle-cancel",
+                "current",
+                b"RCH_SOURCE_CANCELLATION_SETTLED\n".as_slice(),
+            ),
+            (
+                "settle-cancel",
+                "current",
+                b"RCH_SOURCE_CANCELLATION_SETTLED\n".as_slice(),
+            ),
+        ] {
+            let command = source_cancellation_settlement_command(
+                registry.to_str().unwrap(),
+                legacy.to_str().unwrap(),
+                &roots,
+                identity,
+                operation,
+                expected,
+            )
+            .unwrap();
+            let output = run(&command, directory.path()).await;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout, response);
+            assert!(output.stderr.is_empty());
+        }
+        assert!(!active.exists());
+        for path in [&fence, &receipt] {
+            assert_eq!(std::fs::metadata(path).unwrap().ino(), inode);
+            assert_eq!(std::fs::read(path).unwrap(), body.as_bytes());
+        }
+        let output = run(&cancel, directory.path()).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"unowned");
+        assert!(!source.exists());
+        assert!(!directory.path().join("expanded-dollar").exists());
+        assert!(!directory.path().join("expanded-backtick").exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -2409,13 +5067,32 @@ printf 'legacy identity escaped its fence\n' > "$marker"
             test_source_intent(&registry, &roots, "aa04", "acquire"),
         );
         assert_ne!(first.status.success(), second.status.success());
-        let (winner, success, failure) = if first.status.success() {
-            ("aa03", first, second)
+        let (winner, loser, success, mut failure) = if first.status.success() {
+            ("aa03", "aa04", first, second)
         } else {
-            ("aa04", second, first)
+            ("aa04", "aa03", second, first)
         };
         assert!(String::from_utf8_lossy(&success.stderr).contains("RCH_SOURCE_CLAIM_QUARANTINED"));
-        assert!(String::from_utf8_lossy(&failure.stderr).contains("overlapping"));
+        // Reserve setup may contend before the metadata lock is acquired.
+        // Once the winner releases that lease, its claim must still exclude the loser.
+        if failure.status.code() == Some(74) {
+            let busy = format!(
+                "RCH_RECOVERY_RESERVE_UNSAFE {}: recovery lease busy",
+                registry.display()
+            );
+            assert!(
+                String::from_utf8_lossy(&failure.stderr)
+                    .lines()
+                    .any(|line| line == busy),
+                "{failure:?}"
+            );
+            failure = test_source_intent(&registry, &roots, loser, "acquire").await;
+        }
+        assert!(!failure.status.success());
+        assert!(
+            String::from_utf8_lossy(&failure.stderr).contains("overlapping"),
+            "{failure:?}"
+        );
         for (token, bytes) in damaged {
             let name = format!("{token}.{digest}.pending");
             assert!(!registry.join(&name).exists());
@@ -2509,15 +5186,19 @@ printf 'legacy identity escaped its fence\n' > "$marker"
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn durable_source_registry_repairs_empty_legacy_cancellation_as_unowned() {
-        let directory = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = private_tempdir();
         let registry = directory.path().join("registry");
         std::fs::create_dir_all(&registry).unwrap();
+        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o700)).unwrap();
         let roots = vec![directory.path().join("source").display().to_string()];
         let (content, digest) = source_claim_roots(&roots).unwrap();
         // rch <= 2.1.16 left exactly this when its cancellation redirect hit
         // ENOSPC: the record was created and never written.
         let cancelling = registry.join(format!("ad02.{digest}.cancelling"));
         std::fs::write(&cancelling, b"").unwrap();
+        std::fs::set_permissions(&cancelling, std::fs::Permissions::from_mode(0o600)).unwrap();
         let acquire = test_source_intent(&registry, &roots, "ad02", "acquire").await;
         assert_eq!(acquire.status.code(), Some(73));
         assert_eq!(std::fs::read(&cancelling).unwrap(), b"");
@@ -2537,10 +5218,30 @@ printf 'legacy identity escaped its fence\n' > "$marker"
         let cancelled = registry
             .join("cancelled")
             .join(format!("ad02.{digest}.claim"));
-        assert_eq!(std::fs::read(cancelled).unwrap(), content.as_bytes());
-        assert!(!cancelling.exists());
+        assert_eq!(std::fs::read(&cancelled).unwrap(), content.as_bytes());
+        // Cancellation has retained a permanent, complete fence since
+        // 2070d439. Removing it would let receipt collection revive a delayed
+        // acquire. Repair must replace the empty legacy bytes, not the fence.
+        assert_eq!(std::fs::read(&cancelling).unwrap(), content.as_bytes());
+        assert!(!registry.join(format!("ad02.{digest}.claim")).exists());
+        assert!(!registry.join(format!("ad02.{digest}.pending")).exists());
+        assert!(!directory.path().join("source").exists());
         let late = test_source_intent(&registry, &roots, "ad02", "acquire").await;
         assert_eq!(late.status.code(), Some(73));
+        // Model receipt collection without deleting the evidence. The fence
+        // alone must still deny a delayed acquire and permit exact settlement.
+        std::fs::rename(
+            &cancelled,
+            directory.path().join("retired-cancellation-receipt"),
+        )
+        .unwrap();
+        let late = test_source_intent(&registry, &roots, "ad02", "acquire").await;
+        assert_eq!(late.status.code(), Some(73));
+        let settled = test_source_intent(&registry, &roots, "ad02", "cancel").await;
+        assert!(settled.status.success(), "{settled:?}");
+        assert_eq!(settled.stdout, b"unowned");
+        assert_eq!(std::fs::read(&cancelled).unwrap(), content.as_bytes());
+        assert_eq!(std::fs::read(&cancelling).unwrap(), content.as_bytes());
     }
 
     #[cfg(target_os = "linux")]
@@ -2572,9 +5273,27 @@ printf 'legacy identity escaped its fence\n' > "$marker"
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn durable_source_registry_write_failure_keeps_partial_bytes_private() {
+        use std::os::unix::fs::PermissionsExt as _;
         for limit in [0, 1] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = private_tempdir();
             let registry = directory.path().join("registry");
+            let bin = directory.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            // Establish the real emergency reserve before applying the
+            // write limit to the registry transaction. A reserve-file failure
+            // cannot exercise private claim publication.
+            let shell = bin.join("sh");
+            std::fs::write(
+                &shell,
+                format!(
+                    "#!/bin/sh\n\
+                     if [ \"$1\" = -c ] && [ \"${{3-}}\" = rch-source-registry ]; then\n\
+                     exec /bin/sh -c 'trap \"\" XFSZ; ulimit -f {limit}; exec /bin/sh \"$@\"' rch-write-limit \"$@\"\n\
+                     fi\nexec /bin/sh \"$@\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
             // Real EFBIG from RLIMIT_FSIZE exercises zero-byte and truncated
             // writes, without a mocked printf, filesystem, sync, or rename.
             let roots = vec![format!(
@@ -2587,7 +5306,8 @@ printf 'legacy identity escaped its fence\n' > "$marker"
                 source_intent_command(registry.to_str().unwrap(), &roots, "bb01", "acquire")
                     .unwrap();
             let output = Command::new("sh")
-                .args(["-c", &format!("trap '' XFSZ; ulimit -f {limit}; {script}")])
+                .args(["-c", &script])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                 .kill_on_drop(true)
                 .output()
                 .await
@@ -2624,7 +5344,7 @@ printf 'legacy identity escaped its fence\n' > "$marker"
             assert_eq!(cancelled.stdout, b"unowned");
         }
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_tempdir();
         let registry = directory.path().join("registry");
         let roots = vec![directory.path().join("source").display().to_string()];
         let (contents, digest) = source_claim_roots(&roots).unwrap();
@@ -2636,13 +5356,29 @@ printf 'legacy identity escaped its fence\n' > "$marker"
         );
         let script =
             source_intent_command(registry.to_str().unwrap(), &roots, "bc01", "cancel").unwrap();
+        let worker = directory.path().join("link-failure-worker");
+        std::fs::write(
+            &worker,
+            "#!/bin/sh\nif [ \"$1 $2\" = 'source-claim-link link' ]; then printf 'injected link failure\\n' >&2; exit 74; fi\nexec \"$RCH_TEST_REAL_WKR\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
         let output = Command::new("sh")
-            .args(["-c", &format!("trap '' XFSZ; ulimit -f 0; {script}")])
+            .args(["-c", &script])
+            .env("RCH_WKR_BIN", &worker)
+            .env(
+                "RCH_TEST_REAL_WKR",
+                crate::transfer::native_control_worker_for_test(),
+            )
             .kill_on_drop(true)
             .output()
             .await
             .unwrap();
         assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("injected link failure"),
+            "{output:?}"
+        );
         assert!(!registry.join(format!("bc01.{digest}.cancelling")).exists());
         assert_eq!(
             std::fs::read_to_string(registry.join(format!("bc01.{digest}.claim"))).unwrap(),
@@ -2654,7 +5390,14 @@ printf 'legacy identity escaped its fence\n' > "$marker"
                 .status
                 .success()
         );
-        let cancelled = test_source_intent(&registry, &roots, "bc01", "cancel").await;
+        // Active cancellation links the existing claim, even when no new file
+        // data can be written. It must still fence the competing acquisition.
+        let cancelled = Command::new("sh")
+            .args(["-c", &format!("trap '' XFSZ; ulimit -f 0; {script}")])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
         assert!(cancelled.status.success());
         assert_eq!(cancelled.stdout, b"owned");
         assert!(
@@ -2792,11 +5535,7 @@ printf 'legacy identity escaped its fence\n' > "$marker"
     /// to a Mac worker was refused at the registry (2026-10-13).
     #[test]
     fn source_registry_script_parses_under_the_system_sh() {
-        let script = format!(
-            "{}\n{}",
-            rch_common::stale_target_reap::SOURCE_CLAIM_RECORD_HELPERS,
-            SOURCE_CLAIM_REGISTRY,
-        );
+        let script = source_registry_script();
         let output = std::process::Command::new("/bin/sh")
             .args(["-n", "-c", &script])
             .output()
@@ -2812,12 +5551,6 @@ printf 'legacy identity escaped its fence\n' > "$marker"
     #[tokio::test]
     async fn durable_source_registry_flushes_only_named_objects_and_fails_closed() {
         use std::os::unix::fs::PermissionsExt;
-        let python = std::process::Command::new("python3")
-            .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
-            .output()
-            .unwrap();
-        assert!(python.status.success());
-        let python = String::from_utf8(python.stdout).unwrap().trim().to_owned();
         let retained = tempfile::tempdir().unwrap().keep();
         for mode in ["ok", "registry", "pending"] {
             let root = retained.join(mode);
@@ -2828,24 +5561,27 @@ printf 'legacy identity escaped its fence\n' > "$marker"
             std::fs::create_dir(&source).unwrap();
             // Utility sync must never be invoked: uutils may flush the whole
             // machine even with a file operand. The wrapper otherwise delegates
-            // to real Python and real fsync, injecting only the named failure.
+            // to the native worker's fsync, injecting only the named failure.
             std::fs::write(
                 bin.join("sync"),
                 "#!/bin/sh\necho unexpected-global-sync >&2\nexit 97\n",
             )
             .unwrap();
-            std::fs::write(bin.join("python3"), format!(
-                r#"#!{python}
-import os, sys
-args = sys.argv[1:]
-if len(args) >= 5 and args[:3] == ['-I', '-S', '-c'] and 'os.fsync(' in args[3]:
- mode = os.environ['RCH_TEST_FLUSH_MODE']
- if any((mode == 'registry' and path.endswith('/registry')) or (mode == 'pending' and os.path.basename(path).startswith('.record-write.')) for path in args[4:]):
-  sys.exit(86)
-os.execv({python:?}, [{python:?}] + args)
-"#
-            )).unwrap();
-            for name in ["sync", "python3"] {
+            std::fs::write(
+                bin.join("rch-wkr"),
+                r#"#!/bin/sh
+if [ "$1" = file-sync ] && [ "$2" = sync ]; then
+    for path do
+        case "$RCH_TEST_FLUSH_MODE:$path" in
+            registry:*/registry|pending:*/.record-write.*) exit 86;;
+        esac
+    done
+fi
+exec "$RCH_TEST_REAL_WKR" "$@"
+"#,
+            )
+            .unwrap();
+            for name in ["sync", "rch-wkr"] {
                 std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
                     .unwrap();
             }
@@ -2858,6 +5594,11 @@ os.execv({python:?}, [{python:?}] + args)
                 Command::new("sh")
                     .args(["-c", &command])
                     .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                    .env("RCH_WKR_BIN", bin.join("rch-wkr"))
+                    .env(
+                        "RCH_TEST_REAL_WKR",
+                        crate::transfer::native_control_worker_for_test(),
+                    )
                     .env("RCH_TEST_FLUSH_MODE", mode)
                     .kill_on_drop(true)
                     .output(),
@@ -2896,6 +5637,13 @@ os.execv({python:?}, [{python:?}] + args)
             .prefix("rch-source-registry-portable-")
             .tempdir_in("/tmp")
             .unwrap();
+        // The registry refuses a group-writable parent; under the fleet's
+        // umask 002 this tempdir would be 0775 (bd-t19ig).
+        std::fs::set_permissions(
+            directory.path(),
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let registry = directory.path().join("registry");
         let root = directory.path().join("source");
         std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -3087,7 +5835,7 @@ os.execv({python:?}, [{python:?}] + args)
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn durable_source_cancellation_blocks_overlapping_writers_through_cleanup() {
+    async fn durable_source_cancellation_yields_locks_but_preserves_cleanup() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let directory = source_lock_test_dir();
         let registry = directory.join("registry");
@@ -3099,12 +5847,37 @@ os.execv({python:?}, [{python:?}] + args)
         let mut owner = claim_test_durable_source_closure(&registry, &roots, "ab11", "acquire")
             .await
             .unwrap();
-        drop(owner.stdin.take());
-        owner.child.as_mut().unwrap().wait().await.unwrap();
-        drop(owner);
+        let (contents, digest) = source_claim_roots(&roots).unwrap();
         let cancellation = test_source_intent(&registry, &roots, "ab11", "cancel").await;
         assert!(cancellation.status.success());
         assert_eq!(cancellation.stdout, b"owned");
+        // Keep stdin open: an SSH connection may stay half-open after the
+        // dispatcher has already cancelled this exact grant on another one.
+        // The old holder must yield only its kernel locks, without requiring
+        // EOF or acknowledging a release it never performed.
+        assert!(owner.stdin.is_some());
+        let status = timeout(
+            Duration::from_secs(10),
+            owner.child.as_mut().unwrap().wait(),
+        )
+        .await
+        .expect("cancelled holder kept its kernel locks")
+        .unwrap();
+        assert_eq!(status.code(), Some(75));
+        assert!(
+            join_lock_drain(owner.stdout_drain.as_mut())
+                .await
+                .unwrap()
+                .is_empty(),
+            "kernel-only cancellation handoff must not acknowledge release"
+        );
+        for extension in ["claim", "cancelling"] {
+            assert_eq!(
+                std::fs::read(registry.join(format!("ab11.{digest}.{extension}"))).unwrap(),
+                contents.as_bytes(),
+                "cancellation must retain the exact ownership evidence"
+            );
+        }
         assert!(
             claim_test_durable_source_closure(&registry, &competing, "ab12", "acquire")
                 .await
@@ -3600,7 +6373,7 @@ os.execv({python:?}, [{python:?}] + args)
     ) -> anyhow::Result<RemoteSourceAuthorityLock> {
         let token = uuid::Uuid::new_v4().to_string();
         let ready = format!("ready:{token}");
-        let release = format!("release:{token}");
+        let release = format!("RCH_SOURCE_PAIR_RELEASE:{token}");
         let script = clean_overlay_source_pair_lock_command(
             lock.to_str().unwrap(),
             root.to_str().unwrap(),
@@ -3615,6 +6388,7 @@ os.execv({python:?}, [{python:?}] + args)
             &ready,
             bootstrap.as_deref(),
             TEST_LOCK_ACQUIRE_BUDGET,
+            false,
         )
         .await?;
         guard.release_request = Some(release);
@@ -3627,12 +6401,12 @@ os.execv({python:?}, [{python:?}] + args)
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_pair_claim_does_not_mutate_source_before_full_grant() {
-        let directory = tempfile::tempdir().unwrap().keep();
+        let directory = source_lock_test_dir();
         let root = directory.join("not-yet-materialized");
         let lock = directory.join("pair.lock");
         let token = uuid::Uuid::new_v4().simple().to_string();
         let ready = format!("ready:{token}");
-        let release = format!("release:{token}");
+        let release = format!("RCH_SOURCE_PAIR_RELEASE:{token}");
         let script = clean_overlay_source_pair_lock_command(
             lock.to_str().unwrap(),
             root.to_str().unwrap(),
@@ -3647,6 +6421,7 @@ os.execv({python:?}, [{python:?}] + args)
             &ready,
             bootstrap.as_deref(),
             TEST_LOCK_ACQUIRE_BUDGET,
+            false,
         )
         .await
         .unwrap();
@@ -3665,7 +6440,7 @@ os.execv({python:?}, [{python:?}] + args)
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_pair_serializes_until_retirement_and_explicit_release() {
-        let dir = tempfile::tempdir().unwrap().keep();
+        let dir = source_lock_test_dir();
         let root = dir.join("source with ' quotes");
         let lock = dir.join("pair.lock");
         let first = claim_test_source_pair(&lock, &root).await.unwrap();
@@ -3715,7 +6490,7 @@ os.execv({python:?}, [{python:?}] + args)
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_pair_holder_loss_never_authorizes_another_writer() {
-        let dir = tempfile::tempdir().unwrap().keep();
+        let dir = source_lock_test_dir();
         let root = dir.join("source");
         let lock = dir.join("pair.lock");
         let first = claim_test_source_pair(&lock, &root).await.unwrap();
@@ -3741,7 +6516,7 @@ os.execv({python:?}, [{python:?}] + args)
     async fn source_pair_holder_loss_blocks_setup_capability_fallback() {
         use crate::transfer::{RemoteExecutionUnconfirmed, RemoteProcessSetupUnavailable};
 
-        let dir = tempfile::tempdir().unwrap().keep();
+        let dir = source_lock_test_dir();
         let root = dir.join("source");
         let lock = dir.join("pair.lock");
         let mut owner = claim_test_source_pair(&lock, &root).await.unwrap();
@@ -3823,7 +6598,7 @@ os.execv({python:?}, [{python:?}] + args)
         use tokio::io::AsyncWriteExt as _;
 
         for exit_code in [255, -1] {
-            let dir = tempfile::tempdir().unwrap().keep();
+            let dir = source_lock_test_dir();
             let root = dir.join("source");
             let lock = dir.join("pair.lock");
             let mut owner = claim_test_source_pair(&lock, &root).await.unwrap();
@@ -3859,16 +6634,60 @@ os.execv({python:?}, [{python:?}] + args)
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_pair_rejects_empty_or_malformed_ownership_state() {
-        let dir = tempfile::tempdir().unwrap().keep();
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = source_lock_test_dir();
         for (index, contents) in ["", "release", "released\noccupied", "unknown"]
             .iter()
             .enumerate()
         {
             let lock = dir.join(format!("pair-{index}.lock"));
             let root = dir.join(format!("source-{index}"));
-            std::fs::write(dir.join(format!("pair-{index}.lock.owner")), contents).unwrap();
-            assert!(claim_test_source_pair(&lock, &root).await.is_err());
+            let owner = dir.join(format!("pair-{index}.lock.owner"));
+            std::fs::write(&owner, contents).unwrap();
+            std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let error = match claim_test_source_pair(&lock, &root).await {
+                Ok(_) => panic!("malformed ownership must refuse source access"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("malformed release receipt"),
+                "{error:#}"
+            );
             assert!(!root.exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_pair_rejects_group_writable_parent_and_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for writable_parent in [true, false] {
+            let dir = source_lock_test_dir();
+            let root = dir.join("source");
+            let lock = dir.join("pair.lock");
+            let owner = dir.join("pair.lock.owner");
+            if writable_parent {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+            } else {
+                std::fs::write(&owner, b"released\n").unwrap();
+                std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o620)).unwrap();
+            }
+            let error = match claim_test_source_pair(&lock, &root).await {
+                Ok(_) => panic!("group-writable custody must refuse source access"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("unsafe source pair record"),
+                "{error:#}"
+            );
+            assert!(!root.exists());
+            if writable_parent {
+                assert!(!owner.exists());
+            } else {
+                assert_eq!(std::fs::read(&owner).unwrap(), b"released\n");
+            }
         }
     }
 
@@ -3986,6 +6805,85 @@ os.execv({python:?}, [{python:?}] + args)
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn source_lock_lifecycle_control_handoff_preserves_heartbeat_at_shell_buffer_boundaries()
+    {
+        let leaf = "sleep 0.05; printf '%s\\n' HANDOFF_TEST_READY; \
+            IFS= read -r release; [ \"$release\" = RCH_SOURCE_AUTHORITY_RELEASE:abc ]; \
+            printf '%s\\n' \"$release\"";
+        for block in [8192, 16384] {
+            for remainder in [block - 15, block - 1, 0, 1] {
+                let base = source_authority_live_session_command(
+                    &format!("#\n{leaf}"),
+                    SOURCE_LOCK_HEARTBEAT_TIMEOUT,
+                );
+                let (_, bootstrap) = source_authority_lock_transport(WorkerPlatform::Posix, &base);
+                let padding = (remainder + block - bootstrap.unwrap().len() % block) % block;
+                let script = source_authority_live_session_command(
+                    &format!("#{}\n{leaf}", "x".repeat(padding)),
+                    SOURCE_LOCK_HEARTBEAT_TIMEOUT,
+                );
+                let (child, bootstrap) =
+                    local_source_lock_transport(WorkerPlatform::Posix, &script);
+                assert_eq!(bootstrap.as_ref().unwrap().len() % block, remainder);
+                let mut guard = finish_source_authority_lock_acquisition(
+                    child,
+                    WorkerId::new("handoff-boundary-test"),
+                    "HANDOFF_TEST_READY",
+                    bootstrap.as_deref(),
+                    Duration::from_secs(10),
+                    true,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("block={block}, remainder={remainder}: {error:#}"));
+                guard.release_request = Some("RCH_SOURCE_AUTHORITY_RELEASE:abc".into());
+                guard.ensure_held().unwrap();
+                guard.release().await.unwrap();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_lock_lifecycle_control_handoff_never_substitutes_for_source_readiness() {
+        for (frames, reason) in [
+            (
+                "HANDOFF_TEST_READY\n",
+                "control handoff was not acknowledged",
+            ),
+            (
+                "RCH_SOURCE_LOCK_SESSION_READY\nWRONG_SOURCE_READY\n",
+                "invalid ready marker",
+            ),
+        ] {
+            let script = format!(
+                "printf '%s' {}; exec cat >/dev/null",
+                shell_escape::escape(frames.into())
+            );
+            let child = Command::new("sh")
+                .args(["-c", &script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let refused = finish_source_authority_lock_acquisition(
+                child,
+                WorkerId::new("handoff-refusal-test"),
+                "HANDOFF_TEST_READY",
+                None,
+                Duration::from_secs(1),
+                true,
+            )
+            .await
+            .err()
+            .expect("both control ownership and exact source readiness are required");
+            assert!(refused.to_string().contains(reason), "{refused:#}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn windows_source_lock_bootstrap_preserves_exclusion_eof_and_drop_release() {
         let _guard = test_guard!();
         let dir = tempfile::tempdir().unwrap();
@@ -4007,6 +6905,7 @@ os.execv({python:?}, [{python:?}] + args)
             marker,
             bootstrap.as_deref(),
             TEST_LOCK_ACQUIRE_BUDGET,
+            false,
         )
         .await
         .unwrap();
@@ -4019,6 +6918,7 @@ os.execv({python:?}, [{python:?}] + args)
             marker,
             bootstrap.as_deref(),
             TEST_LOCK_ACQUIRE_BUDGET,
+            false,
         ));
         assert!(
             timeout(Duration::from_millis(100), &mut competing)
@@ -4040,6 +6940,7 @@ os.execv({python:?}, [{python:?}] + args)
             marker,
             bootstrap.as_deref(),
             TEST_LOCK_ACQUIRE_BUDGET,
+            false,
         )
         .await
         .unwrap();
@@ -4069,6 +6970,7 @@ os.execv({python:?}, [{python:?}] + args)
                 "READY",
                 bootstrap.as_deref(),
                 Duration::from_secs(3),
+                false,
             )
             .await;
             let error = match result {
@@ -4115,6 +7017,7 @@ os.execv({python:?}, [{python:?}] + args)
             "READY",
             bootstrap.as_deref(),
             Duration::from_millis(250),
+            false,
         )
         .await;
         let error = match result {
@@ -4149,6 +7052,7 @@ os.execv({python:?}, [{python:?}] + args)
             "READY",
             Some(&bootstrap),
             Duration::from_millis(100),
+            false,
         )
         .await;
         let error = match result {
@@ -4173,6 +7077,7 @@ os.execv({python:?}, [{python:?}] + args)
             "READY",
             Some(&bootstrap),
             Duration::from_secs(60),
+            false,
         ));
         // Poll the real acquisition while its large write and readiness are
         // pending. Cancelling an unpolled future would miss the drain/guard
@@ -4352,6 +7257,22 @@ os.execv({python:?}, [{python:?}] + args)
         let output = run(mirror.join("outside/repo"), &tools);
         assert_eq!(output.status.code(), Some(49));
         assert!(String::from_utf8_lossy(&output.stderr).contains("MIRROR_ESCAPE"));
+        let worker = WorkerConfig {
+            user: "root".to_owned(),
+            ..WorkerConfig::default()
+        };
+        for destination in [mirror.join("escape/repo"), mirror.join("outside/repo")] {
+            let (script, _) =
+                worker_mirror_preflight_command(&worker, &policy, &[destination], None, true)
+                    .unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .env("PATH", &tools)
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(49), "{output:?}");
+            assert!(!root.join("alias").exists());
+        }
     }
 
     #[test]
@@ -4685,6 +7606,72 @@ os.execv({python:?}, [{python:?}] + args)
         let healthy = run(build_worker_projects_topology_cmd(&policy, false));
         assert!(healthy.status.success());
         assert_eq!(healthy.stdout, b"RCH_TOPOLOGY_OK\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn topology_preflight_links_an_absent_canonical_to_the_existing_alias_target() {
+        let _guard = test_guard!();
+        let raw = tempfile::tempdir().unwrap().keep();
+        let directory = std::fs::canonicalize(raw).unwrap();
+        let physical = directory.join("data/projects");
+        let alias = directory.join("dp");
+        std::fs::create_dir_all(&physical).unwrap();
+        std::fs::write(physical.join("input"), b"mirror\n").unwrap();
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
+        let canonical = directory.join("Users/test/projects");
+        let policy = PathTopologyPolicy::new(canonical.clone(), alias.clone());
+        let run = |policy: &PathTopologyPolicy, allow: bool| {
+            std::process::Command::new("sh")
+                .args(["-c", &build_worker_projects_topology_cmd(policy, allow)])
+                .output()
+                .unwrap()
+        };
+
+        let denied = run(&policy, false);
+        assert_eq!(denied.status.code(), Some(48));
+        assert!(!canonical.exists() && !canonical.is_symlink());
+
+        let initialized = run(&policy, true);
+        assert!(
+            initialized.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initialized.stderr)
+        );
+        assert_eq!(initialized.stdout, b"RCH_TOPOLOGY_OK\n");
+        assert_eq!(std::fs::read_link(&canonical).unwrap(), physical);
+        assert_eq!(std::fs::read_link(&alias).unwrap(), physical);
+        let healthy = run(&policy, false);
+        assert!(healthy.status.success());
+        assert_eq!(std::fs::read(canonical.join("input")).unwrap(), b"mirror\n");
+
+        // A real directory at the alias may hold other work: it is never a
+        // link target, and its contents stay untouched.
+        let real_alias = directory.join("real-alias");
+        std::fs::create_dir(&real_alias).unwrap();
+        std::fs::write(real_alias.join("keep"), b"unfinished\n").unwrap();
+        let elsewhere = directory.join("elsewhere/projects");
+        let policy = PathTopologyPolicy::new(elsewhere.clone(), real_alias.clone());
+        let refused = run(&policy, true);
+        assert_eq!(refused.status.code(), Some(42));
+        assert!(!elsewhere.is_symlink());
+        assert_eq!(
+            std::fs::read(real_alias.join("keep")).unwrap(),
+            b"unfinished\n"
+        );
+
+        // When the link cannot be made, refuse without minting a second tree:
+        // a real directory here would turn this into a permanent conflict.
+        let blocked = directory.join("blocked");
+        std::fs::write(&blocked, b"a file, not a directory").unwrap();
+        let policy = PathTopologyPolicy::new(blocked.join("projects"), alias.clone());
+        let refused = run(&policy, true);
+        assert_eq!(refused.status.code(), Some(43));
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains("RCH_TOPOLOGY_ERR_ALIAS_TARGET_CONFLICT")
+        );
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"a file, not a directory");
     }
 
     #[cfg(unix)]
@@ -5187,8 +8174,10 @@ exec /bin/ln \"$@\"\n",
                 stdin: None,
                 stdout_drain,
                 stderr_drain,
+                heartbeat: None,
                 release_request: None,
                 pair_root: None,
+                namespace: SourceAuthorityNamespace::Current,
             },
             writers,
             notices,
@@ -5202,6 +8191,148 @@ exec /bin/ln \"$@\"\n",
                 .await
                 .expect("release detached an output reader")
                 .expect("reader drop notification lost");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_path_source_release_rejects_completed_drains_after_deadline() {
+        let (guard, writers, notices) = source_lock_pending_release_fixture().await;
+        tokio::time::pause();
+        let budget = Duration::from_secs(15);
+        let mut release = Box::pin(guard.release_with_timeout(budget));
+        assert!(futures::poll!(release.as_mut()).is_pending());
+
+        // Make both collectors ready without polling their waiting owner.
+        // Tokio then polls a ready collect future before its expired timer.
+        drop(writers);
+        source_lock_assert_readers_dropped(notices).await;
+        tokio::time::advance(budget).await;
+        let error = release.await.unwrap_err();
+        assert!(error.to_string().contains("timed out releasing"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_path_source_release_caps_supplied_budget_and_drops_readers() {
+        let (guard, _writers, notices) = source_lock_pending_release_fixture().await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let error = guard.release_with_timeout(Duration::MAX).await.unwrap_err();
+        assert!(error.to_string().contains("timed out releasing"));
+        let cap = rch_common::timing::MAX_CONTROL_TIMEOUT;
+        assert!(started.elapsed() >= cap);
+        assert!(started.elapsed() < cap + Duration::from_secs(1));
+        // Writers remain alive: only aborting the owned readers can notify us.
+        source_lock_assert_readers_dropped(notices).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_path_source_release_scales_waiting_and_preserves_receipts() {
+        const SCALE_ENV: &str = "RCH_TEST_SOURCE_RELEASE_SCALE";
+        const FINISHED: &str = "RCH_TEST_SOURCE_RELEASE_SCALE_OK";
+        if let Ok(value) = std::env::var(SCALE_ENV) {
+            let scale: rch_common::timing::TimingScale = value.parse().unwrap();
+            rch_common::timing::install(scale);
+            let budget = scale.duration(Duration::from_secs(15));
+
+            let (guard, writers, notices) = source_lock_pending_release_fixture().await;
+            tokio::time::pause();
+            let close = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                drop(writers);
+            });
+            let started = tokio::time::Instant::now();
+            let result = guard.release().await;
+            let expected_success = value != "1";
+            assert_eq!(
+                result.is_ok(),
+                expected_success,
+                "scale={value}: {result:?}"
+            );
+            let expected_elapsed = if expected_success {
+                Duration::from_secs(20)
+            } else {
+                budget
+            };
+            assert!(started.elapsed() >= expected_elapsed);
+            assert!(started.elapsed() < expected_elapsed + Duration::from_secs(1));
+            close.abort();
+            let _ = close.await;
+            source_lock_assert_readers_dropped(notices).await;
+            tokio::time::resume();
+
+            // Extra time cannot substitute for the complete identity-bound
+            // acknowledgment, even when the holder exits successfully.
+            let child = Command::new("sh")
+                .args([
+                    "-c",
+                    "printf 'READY\n'; IFS= read -r request; printf '%s' \"$request\"",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut guard = finish_source_authority_lock_acquisition(
+                child,
+                WorkerId::new("scaled-release-ack"),
+                "READY",
+                None,
+                Duration::from_secs(2),
+                false,
+            )
+            .await
+            .unwrap();
+            guard.release_request = Some("RELEASE".to_owned());
+            let error = timeout(Duration::from_secs(5), guard.release())
+                .await
+                .expect("incomplete acknowledgment waited for the scaled deadline")
+                .unwrap_err();
+            assert!(error.to_string().contains("acknowledgment missing"));
+
+            let (guard, _writers, notices) = source_lock_pending_release_fixture().await;
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
+            let error = guard.release().await.unwrap_err();
+            assert!(error.to_string().contains("timed out releasing"));
+            assert!(started.elapsed() >= budget);
+            assert!(started.elapsed() < budget + Duration::from_secs(1));
+            source_lock_assert_readers_dropped(notices).await;
+            tokio::time::resume();
+            println!("{FINISHED}");
+            return;
+        }
+
+        // The installed policy is process-wide. Isolate each policy case from
+        // other tests instead of changing their concurrent remote budgets.
+        let _guard = test_guard!();
+        let test_name = concat!(
+            module_path!(),
+            "::slow_path_source_release_scales_waiting_and_preserves_receipts"
+        );
+        let test_name = test_name.split_once("::").unwrap().1;
+        for scale in ["1", "2.5", "10"] {
+            let output = timeout(
+                Duration::from_secs(30),
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test_name, "--nocapture"])
+                    .env(SCALE_ENV, scale)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("isolated source release regression timed out")
+            .expect("start isolated source release regression");
+            assert!(
+                output.status.success(),
+                "scale={scale}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(FINISHED));
         }
     }
 
@@ -5281,6 +8412,7 @@ exec /bin/ln \"$@\"\n",
                 "READY",
                 None,
                 Duration::from_secs(2),
+                false,
             )
             .await
             .unwrap();
@@ -5317,6 +8449,7 @@ exec /bin/ln \"$@\"\n",
                     "READY",
                     None,
                     Duration::from_secs(60),
+                    false,
                 ),
             )
             .await
@@ -5349,6 +8482,7 @@ exec /bin/ln \"$@\"\n",
             "READY",
             None,
             Duration::from_secs(2),
+            false,
         )
         .await
         .unwrap();
@@ -5358,6 +8492,165 @@ exec /bin/ln \"$@\"\n",
             .await
             .unwrap_err();
         assert!(error.to_string().contains("exceeded"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn source_lock_lifecycle_heartbeat_writer_serializes_release_and_eof() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "while IFS= read -r frame; do printf '%s\\n' \"$frame\"; done",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut writer =
+            SourceLockHeartbeat::start(child.stdin.take().unwrap(), Duration::from_millis(10));
+        let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        for _ in 0..3 {
+            let mut frame = String::new();
+            timeout(Duration::from_secs(2), output.read_line(&mut frame))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.as_bytes(), SOURCE_LOCK_HEARTBEAT_FRAME);
+        }
+        writer
+            .release(Some("RCH_SOURCE_AUTHORITY_RELEASE:abc".to_owned()))
+            .await
+            .unwrap();
+        let mut remaining = String::new();
+        timeout(
+            Duration::from_secs(2),
+            output.read_to_string(&mut remaining),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let mut frames: Vec<_> = remaining.lines().collect();
+        assert_eq!(frames.pop(), Some("RCH_SOURCE_AUTHORITY_RELEASE:abc"));
+        assert!(
+            frames
+                .iter()
+                .all(|frame| *frame == "RCH_SOURCE_LOCK_HEARTBEAT")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_lock_lifecycle_supervised_claim_release_and_caller_loss() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        for (release, padding_bytes) in [
+            (true, 0),
+            (false, 0),
+            (true, 128 * 1024),
+            (false, 128 * 1024),
+        ] {
+            let directory = tempfile::tempdir().unwrap().keep();
+            let registry = directory.join("registry");
+            let root = directory.join("source");
+            std::fs::create_dir(&root).unwrap();
+            let roots = vec![root.to_string_lossy().into_owned()];
+            let identity = uuid::Uuid::new_v4().simple().to_string();
+            let lock = directory.join("root.lock").to_string_lossy().into_owned();
+            let script = build_durable_source_authority_lock_cmd(
+                directory.to_str().unwrap(),
+                registry.to_str().unwrap(),
+                &exclusive_source_locks(std::slice::from_ref(&lock)),
+                &roots,
+                &identity,
+                "acquire",
+                "SUPERVISED_READY",
+            )
+            .unwrap();
+            let script = format!("{}{script}", "#\n".repeat(padding_bytes / 2));
+            let script = source_authority_live_session_command(&script, Duration::from_secs(90));
+            let (child, bootstrap) = local_source_lock_transport(WorkerPlatform::Posix, &script);
+            let mut guard = finish_source_authority_lock_acquisition(
+                child,
+                WorkerId::new("supervised-source-session"),
+                "SUPERVISED_READY",
+                bootstrap.as_deref(),
+                Duration::from_secs(10),
+                true,
+            )
+            .await
+            .unwrap();
+            guard.release_request = Some(format!("RCH_SOURCE_AUTHORITY_RELEASE:{identity}"));
+            guard.ensure_held().unwrap();
+            let sender = guard.heartbeat.as_ref().unwrap().task.abort_handle();
+            let (body, digest) = source_claim_roots(&roots).unwrap();
+            let active = registry.join(format!("{identity}.{digest}.claim"));
+            assert_eq!(std::fs::read(&active).unwrap(), body.as_bytes());
+            assert!(source_lock_scaling_is_held(&lock).await);
+            if release {
+                guard.release().await.unwrap();
+                assert!(!active.exists());
+                assert_eq!(
+                    std::fs::read(registry.join(format!("released/{identity}.{digest}.claim")))
+                        .unwrap(),
+                    body.as_bytes(),
+                );
+            } else {
+                // A build/rsync runs in a separate session and owns the
+                // activity mutex. Expiring its control holder may release
+                // hierarchy descriptors, but must neither kill this live
+                // activity nor admit another token to the same source.
+                let prefix =
+                    source_authority_activity_prefix_at(registry.to_str().unwrap(), &identity)
+                        .unwrap();
+                let command = format!(
+                    "exec {prefix} sh -c {}",
+                    shell_escape::escape(
+                        "printf 'ACTIVITY_READY\\n'; IFS= read -r done; [ \"$done\" = done ]"
+                            .into(),
+                    ),
+                );
+                let mut activity = Command::new("sh")
+                    .args(["-c", &command])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let mut output = tokio::io::BufReader::new(activity.stdout.take().unwrap());
+                let mut ready = String::new();
+                timeout(Duration::from_secs(5), output.read_line(&mut ready))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(ready, "ACTIVITY_READY\n");
+                drop(guard);
+                assert_eq!(std::fs::read(&active).unwrap(), body.as_bytes());
+                let fresh = uuid::Uuid::new_v4().simple().to_string();
+                let refused = test_source_intent(&registry, &roots, &fresh, "acquire").await;
+                assert_eq!(refused.status.code(), Some(73));
+                assert!(activity.try_wait().unwrap().is_none());
+                activity
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(b"done\n")
+                    .await
+                    .unwrap();
+                assert!(activity.wait().await.unwrap().success());
+            }
+            timeout(Duration::from_secs(5), async {
+                while !sender.is_finished() || source_lock_scaling_is_held(&lock).await {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("caller loss detached a heartbeat sender or retained its kernel lock");
+        }
     }
 
     #[test]
@@ -5447,6 +8740,7 @@ exec /bin/ln \"$@\"\n",
                 marker,
                 bootstrap.as_deref(),
                 Duration::from_secs(20),
+                false,
             )
             .await
             .unwrap();
@@ -5486,6 +8780,7 @@ exec /bin/ln \"$@\"\n",
                 "SECOND",
                 bootstrap.as_deref(),
                 Duration::from_secs(20),
+                false,
             ));
             assert!(
                 timeout(Duration::from_millis(100), &mut second)
@@ -5524,6 +8819,7 @@ exec /bin/ln \"$@\"\n",
             "READY",
             bootstrap.as_deref(),
             Duration::from_secs(5),
+            false,
         )
         .await;
         assert!(
@@ -5554,6 +8850,7 @@ exec /bin/ln \"$@\"\n",
             "FIRST",
             bootstrap.as_deref(),
             Duration::from_secs(5),
+            false,
         )
         .await
         .unwrap();
@@ -5570,6 +8867,7 @@ exec /bin/ln \"$@\"\n",
             "SECOND",
             bootstrap.as_deref(),
             Duration::from_secs(20),
+            false,
         ));
         timeout(Duration::from_secs(5), async {
             loop {
@@ -5578,7 +8876,9 @@ exec /bin/ln \"$@\"\n",
                         .await
                         .is_err()
                 );
-                if source_lock_scaling_is_held(&a).await {
+                // Native acquisition opens and validates the complete plan,
+                // then releases every prefix before waiting on contention.
+                if Path::new(&a).exists() && !source_lock_scaling_is_held(&a).await {
                     break;
                 }
             }

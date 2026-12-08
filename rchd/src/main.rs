@@ -4,6 +4,10 @@
 //! and provides the Unix socket API for the hook CLI.
 
 #![forbid(unsafe_code)]
+// Proving the spawned cancellation (cancellation.rs) and toolchain-probe
+// (selection.rs) tasks Send walks deeper than the default 128 query depth;
+// that depth follows type nesting, not future size. Compile-time bound only.
+#![recursion_limit = "256"]
 
 mod admission;
 mod alerts;
@@ -32,6 +36,7 @@ mod reclaim;
 mod reliability;
 mod reload;
 mod repo_convergence;
+mod restart_admission;
 mod selection;
 mod self_test;
 mod stale_target_reap;
@@ -171,6 +176,9 @@ fn daemon_worker_selector(
     let mut selector =
         WorkerSelector::with_config(config.selection.clone(), config.circuit.clone());
     selector.set_build_history(Arc::clone(&history));
+    selector.set_default_source_topology(rch_common::SourceTopology::from_policy(
+        &config.path_topology.to_policy(),
+    ));
     let headroom = Arc::new(headroom::HeadroomEstimator::new(
         history,
         headroom::HeadroomConfig {
@@ -188,6 +196,18 @@ fn daemon_worker_selector(
     selector.set_ssh_pool(ssh_pool);
     selector.set_remote_environment(config.environment.remote.clone());
     selector
+}
+
+/// An isolated journal root so test contexts never inspect operator state.
+#[cfg(test)]
+pub(crate) fn test_client_lease_directory() -> std::path::PathBuf {
+    tempfile::Builder::new()
+        .prefix("rch-test-client-leases-")
+        .disable_cleanup(true)
+        .tempdir()
+        .expect("create isolated client lease directory")
+        .path()
+        .to_owned()
 }
 
 /// A minimal `DaemonContext` for unit tests in other modules (the tailnet API
@@ -245,7 +265,11 @@ pub(crate) fn test_daemon_context(pool: workers::WorkerPool) -> DaemonContext {
         bypass_store: None,
         admin_disable_store: None,
         workers_config_path: None,
-        admission_barrier: Arc::new(tokio::sync::RwLock::new(false)),
+        client_lease_dir: test_client_lease_directory(),
+        client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+        admission_barrier: Arc::new(tokio::sync::RwLock::new(
+            restart_admission::RestartAdmissionState::default(),
+        )),
     }
 }
 
@@ -303,10 +327,14 @@ pub struct DaemonContext {
     /// silently ignored). `None` means "resolve the default", exactly as at
     /// startup.
     pub workers_config_path: Option<std::path::PathBuf>,
+    /// Client journal root resolved at daemon launch; clones retain this binding.
+    pub client_lease_dir: std::path::PathBuf,
+    /// One census per daemon; clones share the permit through scan completion.
+    pub client_lease_scans: Arc<tokio::sync::Semaphore>,
     /// Stops new worker selection while a restart remediator proves quiescence.
     /// This is shared with the socket API so check-and-close admission occurs
     /// in the daemon rather than in a racy CLI preflight.
-    pub admission_barrier: Arc<RwLock<bool>>,
+    pub(crate) admission_barrier: Arc<RwLock<restart_admission::RestartAdmissionState>>,
 }
 
 /// Result of one bind attempt — distinguishes "socket is held by another
@@ -316,14 +344,15 @@ enum BindAttempt {
     SocketHeld,
 }
 
-/// Load durable build history. An ownership snapshot that cannot be trusted,
-/// because it is contradictory (057bb508's validation), malformed or truncated,
-/// is moved aside and the daemon starts without it (bd-tqmak). Refusing to
-/// start turned one bad file into a systemd/launchd restart loop that refused
-/// every build on the dispatcher. Correctness does not rest on this snapshot
-/// alone: workers keep their own source-authority claims, which fence
-/// overlapping builds, and client leases are recovered separately (bd-nalyr).
-/// The rejected file is kept for diagnosis. Any other error still fails startup.
+/// Load durable build history, retaining independently valid topology refusals
+/// when contradictory ownership rows must be quarantined (bd-tqmak, #130).
+/// Workers' source claims and separate client leases still protect the dropped
+/// owners, but cannot reconstruct permanent dispatcher topology exclusions.
+/// Malformed/truncated JSON, or an invalid topology set, therefore cannot be
+/// replaced by an empty ledger: leave that evidence intact and fail startup.
+/// A readable legacy snapshot without active storage authority can still be
+/// recovered; discarding a disk reservation or warm condition would free bytes
+/// still owned by a build.
 fn load_history_quarantining_invalid_ownership(
     history_path: &Path,
     capacity: usize,
@@ -345,24 +374,154 @@ fn load_history_quarantining_invalid_ownership(
         return Err(error).with_context(context);
     }
     let snapshot = history_path.with_extension("ownership.json");
+    let original = std::fs::read(&snapshot).with_context(context)?;
+    // Decode these fields directly, ignoring unrelated ownership metadata.
+    // A Value round trip would collapse duplicate keys and could accidentally
+    // accept a later empty topology set or zero budget over earlier authority.
+    #[derive(serde::Deserialize)]
+    struct ActiveStorageAuthority {
+        #[serde(default)]
+        disk_headroom_gib: u32,
+        #[serde(default)]
+        disk_floor_gib: u64,
+        // Any non-null policy, even one too malformed to deserialize as a
+        // BuildDiskWarmPolicy, prevents destructive legacy recovery.
+        #[serde(default)]
+        disk_warm_policy: Option<serde::de::IgnoredAny>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecoverableTopology {
+        version: u32,
+        active: Vec<ActiveStorageAuthority>,
+        #[serde(rename = "completed")]
+        _completed: serde::de::IgnoredAny,
+        #[serde(default, rename = "cancelled_wrappers")]
+        _cancelled_wrappers: Option<serde::de::IgnoredAny>,
+        #[serde(default, rename = "next_queue_id")]
+        _next_queue_id: Option<serde::de::IgnoredAny>,
+        #[serde(default, rename = "queued")]
+        _queued: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        source_topology_fences: Vec<history::SourceTopologyFence>,
+    }
+    let retained: RecoverableTopology = serde_json::from_slice(&original).with_context(|| {
+        format!(
+            "{}; cannot establish the source-topology exclusions and active storage authority. \
+             Original snapshot retained at {}. Restore a valid ownership snapshot \
+             before restarting; do not discard it to retry an incompatible worker",
+            context(),
+            snapshot.display()
+        )
+    })?;
+    anyhow::ensure!(
+        matches!(retained.version, 1 | 2),
+        "{}; unsupported ownership version {}. Original snapshot retained at {}. \
+         Use a compatible daemon or restore a valid ownership snapshot before restarting",
+        context(),
+        retained.version,
+        snapshot.display()
+    );
+    anyhow::ensure!(
+        retained.active.iter().all(|state| {
+            state.disk_headroom_gib == 0
+                && state.disk_floor_gib == 0
+                && state.disk_warm_policy.is_none()
+        }),
+        "{}; active disk reservations or conditional policies cannot be discarded. \
+         Original snapshot retained at {}. Restore or reconcile its storage ownership \
+         before restarting",
+        context(),
+        snapshot.display()
+    );
+    history::validate_source_topology_fences(&retained.source_topology_fences).with_context(
+        || {
+            format!(
+                "{}; source-topology exclusions are invalid. Original snapshot retained at {}. \
+             Repair or restore its topology records before restarting; existing worker \
+             mappings must be revalidated before an exclusion is removed",
+                context(),
+                snapshot.display()
+            )
+        },
+    )?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
+        .as_nanos();
     let rejected = snapshot.with_extension(format!("json.rejected-{stamp}"));
-    std::fs::rename(&snapshot, &rejected)
-        .with_context(|| format!("{}; also could not set the snapshot aside", context()))?;
+    retain_topology_when_quarantining_ownership(
+        &snapshot,
+        &rejected,
+        &original,
+        &retained.source_topology_fences,
+    )
+    .with_context(|| format!("{}; could not safely retain topology exclusions", context()))?;
     error!(
         snapshot = %snapshot.display(),
         rejected = %rejected.display(),
         reason = %error,
+        retained_source_topologies = retained.source_topology_fences.len(),
         untracked_builds = %untracked_active_builds(&rejected),
-        "Durable ownership snapshot rejected and set aside; starting without it. \
+        "Durable ownership rows rejected; source-topology exclusions retained. \
          The builds it recorded as active are no longer tracked by this daemon \
          (worker-side source claims still fence them); recover or cancel them \
          from their clients. Inspect the rejected file."
     );
     BuildHistory::load_from_file(history_path, capacity).with_context(context)
+}
+
+/// Keep the original inode in place until a complete replacement is durable.
+/// Renaming it away first would leave a crash window where restart saw no
+/// snapshot and silently reopened every excluded worker/mapping pair.
+fn retain_topology_when_quarantining_ownership(
+    snapshot: &Path,
+    rejected: &Path,
+    original: &[u8],
+    fences: &[history::SourceTopologyFence],
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Ownership rows may include private command arguments. Copying
+            // a 0600 snapshot must not expose its archive under a loose umask.
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
+
+    let parent = snapshot
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut archived = create_private(rejected)?;
+    archived.write_all(original)?;
+    archived.sync_all()?;
+    std::fs::File::open(parent)?.sync_all()?;
+
+    // Version 1 represents no durable queue. The normal loader validates the
+    // exact fences, derives its ID high-water mark from them, and publishes the
+    // current version before serving requests. No rejected owner is replayed.
+    let recovered = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "active": [],
+        "completed": [],
+        "source_topology_fences": fences,
+    }))?;
+    let mut temporary_name = rejected.as_os_str().to_os_string();
+    temporary_name.push(".recovered.tmp");
+    let temporary = PathBuf::from(temporary_name);
+    let mut replacement = create_private(&temporary)?;
+    replacement.write_all(&recovered)?;
+    replacement.sync_all()?;
+    std::fs::rename(&temporary, snapshot)?;
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 /// Best-effort summary of the active builds in a rejected ownership snapshot
@@ -1005,8 +1164,40 @@ async fn drain_connections(connections: &mut tokio::task::JoinSet<()>, grace: Du
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// A committed shutdown can never reopen admission. Enforce process exit even
+/// if the runtime stalls before receiving its notification, cleanup hangs, or
+/// runtime teardown waits forever on blocking I/O. Normal process exit ends
+/// this detached thread; it must not be disarmed when the async body returns.
+pub(crate) fn arm_shutdown_watchdog() {
+    #[cfg(not(test))]
+    {
+        static ARMED: std::sync::Once = std::sync::Once::new();
+        ARMED.call_once(|| {
+            let _watchdog = std::thread::Builder::new()
+                .name("rchd-shutdown-deadline".into())
+                .spawn(|| {
+                    std::thread::sleep(Duration::from_secs(30));
+                    // Do not log here: stderr or a tracing sink can itself be
+                    // the blocked resource that this watchdog must escape.
+                    std::process::exit(1);
+                })
+                .unwrap_or_else(|_| std::process::exit(1));
+        });
+    }
+}
+
+fn main() -> Result<()> {
+    if let Some(code) = rch_common::ssh::run_ssh_master_guardian_if_requested() {
+        std::process::exit(code);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build the daemon runtime")?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches)?;
     let startup_started = Instant::now();
@@ -1028,22 +1219,23 @@ async fn main() -> Result<()> {
     // #69: resolve the endpoint before delegation or binding, not after the
     // listener is already live. Invalid configuration must not silently launch
     // a daemon on a different endpoint. Operator-owned files are not rewritten.
-    let mut rch_config = config::load_rch_config()
+    let (mut rch_config, disk_policy_path) = config::load_rch_config_with_source()
         .context("could not resolve RCH configuration before binding the daemon socket")?;
     rch_config.self_healing = rch_config.self_healing.with_env_overrides();
     // Before any worker is evaluated: placement, the monitor and the sweep
     // all read this one disk policy (bd-xxck3).
     let disk_policy = DiskPressurePolicyConfig::from_selection(&rch_config.selection);
-    if disk_policy.critical_free_ratio != DiskPressurePolicyConfig::default().critical_free_ratio
-        || disk_policy.critical_free_ratio_cap_gb.is_some()
-    {
-        info!(
-            critical_free_ratio = disk_policy.critical_free_ratio,
-            critical_free_ratio_cap_gb = ?disk_policy.critical_free_ratio_cap_gb,
-            "disk pressure policy overridden by [selection]"
-        );
-    }
-    DiskPressurePolicyConfig::install(disk_policy);
+    info!(
+        warning_free_ratio = disk_policy.warning_free_ratio,
+        warning_free_ratio_cap_gb = ?disk_policy.warning_free_ratio_cap_gb,
+        critical_free_ratio = disk_policy.critical_free_ratio,
+        critical_free_ratio_cap_gb = ?disk_policy.critical_free_ratio_cap_gb,
+        critical_free_gb = disk_policy.critical_free_gb,
+        min_free_gb = ?rch_config.selection.min_free_gb,
+        disk_gb_per_slot = rch_config.selection.disk_gb_per_slot,
+        "effective disk pressure policy (GiB); an uncapped ratio has no absolute cap"
+    );
+    DiskPressurePolicyConfig::install(disk_policy, disk_policy_path);
     let (socket, client_socket) =
         daemon_socket_for_startup(&matches, &rch_config.general.socket_path, |name| {
             std::env::var(name).ok()
@@ -1120,8 +1312,15 @@ async fn main() -> Result<()> {
     // inherit the same budget as workers present at startup.
     // Workers start with unknown disk; hold them at zero slots until their
     // first capacity probe (normally well under a minute), at most 2 min.
-    // Mock transport never reports disk, so it keeps the configured ceiling.
-    let worker_pool = workers::WorkerPool::with_selection_config(&rch_config.selection);
+    // Mock transport skips the startup hold and publishes synthetic disk capacity.
+    // A corrupt/unreadable disable store cannot safely be treated as empty:
+    // that would silently restore workers the operator explicitly took out.
+    let admin_disable_store = Arc::new(Mutex::new(AdminDisableStore::try_load(
+        default_admin_disable_path(),
+    )?));
+    let worker_pool = workers::WorkerPool::with_selection_config(&rch_config.selection)
+        .with_connection_monitoring()
+        .with_admin_disable_store(admin_disable_store.clone());
     let worker_pool = if rch_common::mock::is_mock_enabled() {
         worker_pool
     } else {
@@ -1178,6 +1377,28 @@ async fn main() -> Result<()> {
             config::DaemonConfig::default()
         }
     };
+    // Current and recovered endpoints must use the same effective health
+    // timeout. Apply the startup timing policy once; polling and circuit
+    // cooldowns keep the operator's original configuration.
+    let health_config = health::HealthConfig {
+        check_interval: Duration::from_secs(daemon_config.health_check_interval_secs.max(1)),
+        check_timeout: Duration::from_secs(daemon_config.worker_timeout_secs.max(1)),
+        circuit: rch_config.circuit.clone(),
+        ..health::HealthConfig::default()
+    }
+    .with_timing_scale(rch_config.timeouts.scale);
+    let worker_pool = worker_pool.with_recovery_transport_policy(
+        health_config.circuit.clone(),
+        health_config.check_interval,
+        health_config.check_timeout,
+    );
+    if !daemon_config.project_lanes.is_empty() {
+        info!(
+            "Project lanes (bd-sgvod): {:?}",
+            daemon_config.project_lanes
+        );
+    }
+    worker_pool.set_project_lanes(daemon_config.project_lanes.clone());
 
     // Shared SSH connection pool for the daemon's per-worker background
     // subsystems (health, telemetry, cache cleanup, stale-target reap, reclaim,
@@ -1189,13 +1410,30 @@ async fn main() -> Result<()> {
     // flag so it can be turned off if a site hits mux trouble; when `None` each
     // subsystem falls back to its legacy throwaway path.
     //
-    // The pool keeps a BOUNDED-idle master (ControlPersist=IdleFor(60)); the
+    // The pool keeps a bounded-idle master (60 seconds unless configured); the
     // openssh crate's Forever default is deliberately avoided (see
     // `control_persist_mode` — that default is exactly what leaked masters).
+    // Matching transfer settings also let one admitted foreground dispatch
+    // borrow this supervised connection without changing its transport policy.
     let ssh_pool: Option<Arc<rch_common::SshPool>> = if daemon_config.connection_pooling {
         let pool_options = rch_common::SshOptions {
+            connect_timeout: rch_common::timing::scale_duration(
+                rch_common::SshOptions::default().connect_timeout,
+            ),
             control_master: true,
-            control_persist_idle: Some(Duration::from_secs(60)),
+            control_persist_idle: Some(Duration::from_secs(
+                rch_config
+                    .transfer
+                    .ssh_control_persist_secs
+                    .filter(|seconds| *seconds > 0)
+                    .unwrap_or(60),
+            )),
+            server_alive_interval: Some(Duration::from_secs(
+                rch_config
+                    .transfer
+                    .ssh_server_alive_interval_secs
+                    .unwrap_or(15),
+            )),
             ..Default::default()
         };
         info!("SSH connection pooling enabled (warm ControlMaster reuse)");
@@ -1204,6 +1442,9 @@ async fn main() -> Result<()> {
         info!("SSH connection pooling disabled (per-call SSH sessions)");
         None
     };
+    if let Some(pool) = &ssh_pool {
+        worker_pool.attach_ssh_pool(pool.clone()).await;
+    }
 
     // Ownership is mandatory. An isolated socket gets isolated default storage.
     let history_path = cli
@@ -1403,29 +1644,6 @@ async fn main() -> Result<()> {
         default_bypass_record_path(),
     )));
 
-    // Durable admin disables (bd-8zxz7): re-apply persisted disables to the
-    // freshly-loaded pool BEFORE serving, so an operator disable or a
-    // cpu-capability-fault quarantine survives daemon restarts. A record for a
-    // worker no longer in workers.toml is inert (kept until an enable removes
-    // it, harmless meanwhile).
-    let admin_disable_store = Arc::new(Mutex::new(AdminDisableStore::load(
-        default_admin_disable_path(),
-    )));
-    {
-        let store = admin_disable_store.lock().await;
-        for record in store.all() {
-            let worker_id = rch_common::WorkerId::new(&record.worker_id);
-            if let Some(worker) = worker_pool.get(&worker_id).await {
-                worker.disable(record.reason.clone()).await;
-                info!(
-                    "Re-applied durable admin disable for worker {} (reason: {})",
-                    record.worker_id,
-                    record.reason.as_deref().unwrap_or("none recorded"),
-                );
-            }
-        }
-    }
-
     let context = DaemonContext {
         pool: worker_pool.clone(),
         worker_selector: worker_selector.clone(),
@@ -1446,7 +1664,11 @@ async fn main() -> Result<()> {
         bypass_store: Some(bypass_store.clone()),
         admin_disable_store: Some(admin_disable_store.clone()),
         workers_config_path: cli.workers_config.clone(),
-        admission_barrier: Arc::new(RwLock::new(false)),
+        client_lease_dir: rch_common::job_identity::default_job_lease_directory(),
+        client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+        admission_barrier: Arc::new(RwLock::new(
+            restart_admission::RestartAdmissionState::default(),
+        )),
     };
 
     // Replay disk-fault intents saved atomically with terminal ownership
@@ -1457,12 +1679,6 @@ async fn main() -> Result<()> {
     // Its typed handle must be joined before shutdown stops receiving heartbeats.
     let active_cleanup = cleanup::ActiveBuildCleanup::new(context.clone());
     let mut active_cleanup_handle = Some(active_cleanup.start());
-
-    // Finish dead client leases that still own worker source (bd-nalyr). An
-    // isolated test pool must not reconcile the operator's real leases.
-    if !isolated_worker_pool(&cli.socket, cli.workers_config.as_deref(), &shared_socket) {
-        let _lease_recovery = lease_recovery::start(context.events.clone(), cli.socket.clone());
-    }
 
     let worker_status_panel = Arc::new(Mutex::new(
         WorkerStatusPanel::new()
@@ -1482,6 +1698,11 @@ async fn main() -> Result<()> {
     // while still giving health checks warm-connection reuse.
     let health_ssh_pool: Option<Arc<rch_common::SshPool>> = if daemon_config.connection_pooling {
         let pool_options = rch_common::SshOptions {
+            // Capability probes share this pool; fast liveness retains its
+            // separate enclosing check_timeout.
+            connect_timeout: rch_common::timing::scale_duration(
+                rch_common::SshOptions::default().connect_timeout,
+            ),
             control_master: true,
             control_persist_idle: Some(Duration::from_secs(60)),
             ..Default::default()
@@ -1490,16 +1711,25 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    if let Some(pool) = &health_ssh_pool {
+        worker_pool.attach_ssh_pool(pool.clone()).await;
+    }
 
-    // Start health monitor with alert manager integration
-    // The health monitor and the telemetry poller both write the authoritative
-    // worker circuit; they must share the operator's `[circuit]` settings
-    // (previously the monitor silently used built-in defaults, so the
-    // configured thresholds only ever reached the selector's read side).
-    let health_config = health::HealthConfig {
-        circuit: rch_config.circuit.clone(),
-        ..health::HealthConfig::default()
-    };
+    // Reconcile durable capability/storage quarantine before health can
+    // restore transport and release background services or build admission.
+    let bypass_config = BypassRecoveryConfig::from_remediation(&rch_config.remediation);
+    let bypass_prober = SshRecoveryProber::new(telemetry_store.clone(), bypass_config.clone());
+    let bypass_recovery = BypassRecoveryService::new(
+        worker_pool.clone(),
+        bypass_store.clone(),
+        bypass_prober,
+        bypass_config,
+    )
+    .with_history(context.history.clone());
+    bypass_recovery.reconcile_on_start().await;
+
+    // Start health monitoring with the same startup timeout snapshot used for
+    // recovered transports and the operator's circuit settings used by telemetry.
     let health_monitor = health::HealthMonitor::new(worker_pool.clone(), health_config)
         .with_status_panel(worker_status_panel.clone())
         .with_alert_manager(alert_manager.clone())
@@ -1526,6 +1756,7 @@ async fn main() -> Result<()> {
         telemetry_store.clone(),
         DiskPressurePolicyConfig::configured(),
     )
+    .with_configured_policy()
     .with_build_history(context.history.clone());
     let _disk_pressure_handle = disk_pressure_monitor.start();
     info!("Disk pressure monitor started");
@@ -1540,24 +1771,8 @@ async fn main() -> Result<()> {
     let _convergence_loop_handle = convergence_loop.start();
     info!("Convergence loop started");
 
-    // Start the bypass recovery service (bd-session-history-remediation-ocv9i.1.3):
-    // quarantines plainly-unreachable workers into temporary bypass, then probes
-    // them (capabilities/disk/load/telemetry) and runs a canary before any
-    // auto-rejoin. The durable bypass records persist alongside incidents and are
-    // reconciled into live worker lifecycle on startup.
-    // bd-28xs5: source recovery knobs from the central remediation config
-    // (remediation.auto_rejoin + remediation.telemetry_freshness) rather than
-    // rchd-local defaults.
-    let bypass_config = BypassRecoveryConfig::from_remediation(&rch_config.remediation);
-    let bypass_prober = SshRecoveryProber::new(telemetry_store.clone(), bypass_config.clone());
-    let bypass_recovery = BypassRecoveryService::new(
-        worker_pool.clone(),
-        bypass_store.clone(),
-        bypass_prober,
-        bypass_config,
-    )
-    .with_history(context.history.clone());
-    bypass_recovery.reconcile_on_start().await;
+    // Nontransport quarantines retain their richer diagnostic/canary policy;
+    // ordinary offline transport is owned by the bounded health probe above.
     let _bypass_recovery_handle = bypass_recovery.start();
     info!("Bypass recovery service started");
 
@@ -1570,6 +1785,7 @@ async fn main() -> Result<()> {
         orphan_quarantine::SshOrphanProber,
         orphan_quarantine::ORPHAN_QUARANTINE_CHECK_INTERVAL,
     )
+    .with_history(context.history.clone())
     .start();
 
     let metrics_pool = worker_pool.clone();
@@ -1711,6 +1927,18 @@ async fn main() -> Result<()> {
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
     let mut connections = tokio::task::JoinSet::new();
 
+    // Recovery is independent of another CLI request arriving. Abrupt client
+    // death, lost responses, task cancellation and failed cleanup cannot leave
+    // a maintenance barrier closed beyond its monotonic lease deadline.
+    let maintenance_context = context.clone();
+    let maintenance_recovery_handle = tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(1));
+        loop {
+            ticker.tick().await;
+            api::recover_restart_admission(&maintenance_context).await;
+        }
+    });
+
     // A failed durable-ownership write latches admission closed for the life
     // of the process (bd-20zhr): after an ENOSPC blip the daemon refused every
     // build until someone restarted it. A restart reloads the last durable
@@ -1766,9 +1994,35 @@ async fn main() -> Result<()> {
         });
     }
 
+    // Finish dead client leases that still own worker source (bd-nalyr). Start
+    // only once startup is complete: the immediate scan must not race an IPC
+    // listener that is bound but not yet serving and back off for ten minutes.
+    // An isolated test pool must not reconcile the operator's real leases.
+    let lease_maintenance_handle =
+        if !isolated_worker_pool(&cli.socket, cli.workers_config.as_deref(), &shared_socket) {
+            let _lease_recovery = lease_recovery::start(
+                context.events.clone(),
+                cli.socket.clone(),
+                admin_disable_store.clone(),
+                context.pool.clone(),
+                context.history.clone(),
+            );
+            Some(api::start_client_lease_maintenance(context.clone()))
+        } else {
+            None
+        };
+
+    // The guardian prevents new orphaned SSH masters, but upgrading from an
+    // older daemon must also drain foreground connections whose owner died.
+    // This background scan never holds up admission or worker health probes.
+    #[cfg(unix)]
+    let ssh_orphan_recovery =
+        (!isolated_worker_pool(&cli.socket, cli.workers_config.as_deref(), &shared_socket))
+            .then(rch_common::ssh::start_ssh_orphan_recovery);
+
     // Main accept loop - platform-specific due to SIGHUP handling
     #[cfg(unix)]
-    {
+    let shutdown_reason = {
         loop {
             tokio::select! {
                 accept_result = listener.accept() => {
@@ -1794,17 +2048,14 @@ async fn main() -> Result<()> {
                     }
                 }
                 _ = shutdown_rx.recv() => {
-                    info!("Shutdown signal received");
-                    break;
+                    break "shutdown request";
                 }
                 _ = connections.join_next(), if !connections.is_empty() => {}
                 _ = sigint.recv() => {
-                    info!("SIGINT received, shutting down");
-                    break;
+                    break "SIGINT";
                 }
                 _ = sigterm.recv() => {
-                    info!("SIGTERM received, shutting down");
-                    break;
+                    break "SIGTERM";
                 }
                 _ = sighup.recv() => {
                     info!("SIGHUP received, triggering configuration reload");
@@ -1853,10 +2104,10 @@ async fn main() -> Result<()> {
                 }
             }
         }
-    }
+    };
 
     #[cfg(not(unix))]
-    {
+    let shutdown_reason = {
         loop {
             tokio::select! {
                 accept_result = listener.accept() => {
@@ -1882,13 +2133,11 @@ async fn main() -> Result<()> {
                     }
                 }
                 _ = shutdown_rx.recv() => {
-                    info!("Shutdown signal received");
-                    break;
+                    break "shutdown request";
                 }
                 _ = connections.join_next(), if !connections.is_empty() => {}
                 _ = tokio::signal::ctrl_c() => {
-                    info!("Ctrl-C received, shutting down");
-                    break;
+                    break "Ctrl-C";
                 }
                 // Monitor background tasks for unexpected termination (panics)
                 result = async { metrics_handle.as_mut().unwrap().await }, if metrics_handle.is_some() => {
@@ -1909,7 +2158,28 @@ async fn main() -> Result<()> {
                 }
             }
         }
+    };
+
+    arm_shutdown_watchdog();
+
+    // Selection requests already accepted by the daemon must not start work
+    // after a signal or internal shutdown has committed process exit.
+    context.admission_barrier.write().await.begin_shutdown();
+    maintenance_recovery_handle.abort();
+    if let Some(handle) = lease_maintenance_handle {
+        handle.abort();
+        let _ = handle.await;
     }
+    #[cfg(unix)]
+    if let Some(handle) = ssh_orphan_recovery {
+        handle.abort();
+        let _ = handle.await;
+    }
+    info!(
+        reason = shutdown_reason,
+        deadline_secs = 30,
+        "Daemon shutdown begun; failure to exit before the process deadline terminates with status 1"
+    );
 
     // The accept loop has stopped, so clients can no longer refresh heartbeats.
     // Stop cancellation before awaiting health probes: a slow probe must not
@@ -1932,14 +2202,21 @@ async fn main() -> Result<()> {
         handle.abort();
     }
 
-    // Close the shared SSH connection pool so warm ControlMasters are torn down
-    // cleanly on shutdown rather than lingering until their idle timeout.
-    if let Some(pool) = &ssh_pool {
-        info!("Closing SSH connection pool...");
-        if let Err(e) = pool.close_all().await {
-            warn!("Error closing SSH connection pool: {}", e);
+    // Fence both pools permanently before teardown. Background tasks and
+    // previously borrowed clients must not reconnect while the daemon drains,
+    // and the independent health pool owns ControlMasters of its own.
+    let shutdown_pool = |pool: Option<Arc<rch_common::SshPool>>, name: &'static str| async move {
+        if let Some(pool) = pool {
+            info!(pool = name, "Shutting down SSH connection pool...");
+            if let Err(error) = pool.shutdown().await {
+                warn!(pool = name, %error, "Error shutting down SSH connection pool");
+            }
         }
-    }
+    };
+    tokio::join!(
+        shutdown_pool(ssh_pool.clone(), "build/telemetry"),
+        shutdown_pool(health_ssh_pool.clone(), "health"),
+    );
 
     // Clean up socket
     if std::path::Path::new(&context.socket_path).exists() {
@@ -1993,10 +2270,9 @@ mod tests {
         }
     }
 
-    /// bd-tqmak: a contradictory ownership snapshot (the duplicate-wrapper case
-    /// 057bb508 rejects) must not stop the daemon from starting. It is set aside
-    /// byte-for-byte, the daemon loads without it, and the builds it recorded
-    /// are named for the operator.
+    /// bd-tqmak: a legacy, budget-free contradictory ownership snapshot (the
+    /// duplicate-wrapper case 057bb508 rejects) can be set aside byte-for-byte.
+    /// Current conditional storage ownership must never take this fallback.
     #[test]
     fn contradictory_ownership_snapshot_is_set_aside_and_startup_proceeds() {
         let root = tempfile::tempdir().unwrap();
@@ -2015,6 +2291,10 @@ mod tests {
         let snapshot_path = path.with_extension("ownership.json");
         let mut snapshot: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+        snapshot["version"] = serde_json::json!(2);
+        assert_eq!(snapshot["active"][0]["disk_headroom_gib"], 0);
+        assert_eq!(snapshot["active"][0]["disk_floor_gib"], 0);
+        assert!(snapshot["active"][0]["disk_warm_policy"].is_null());
         let mut duplicate = snapshot["active"][0].clone();
         duplicate["id"] = serde_json::json!(original.id + 1);
         duplicate["worker_id"] = serde_json::json!("worker-b");
@@ -2039,35 +2319,312 @@ mod tests {
         assert!(untracked.contains(&format!("{}@worker-b[owner-1]", original.id + 1)));
     }
 
-    /// Malformed or truncated snapshots are set aside too. Only a readable,
-    /// valid snapshot, or none at all, loads without quarantine.
+    fn assert_startup_retains_invalid_ownership(path: &Path, original: &[u8]) {
+        let snapshot = path.with_extension("ownership.json");
+        std::fs::write(&snapshot, original).unwrap();
+        assert!(BuildHistory::load_from_file(path, 10).is_err());
+        let error = load_history_quarantining_invalid_ownership(path, 10)
+            .err()
+            .expect("invalid storage ownership must stop startup");
+        assert!(
+            format!("{error:#}").contains("Original snapshot retained"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&snapshot).unwrap(), original);
+        assert!(
+            std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".rejected-")),
+            "storage authority must not be replaced with an empty ledger"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_current_warm_ownership_preserves_budget_and_rejects_corruption() {
+        use crate::disk_pressure::{
+            DiskCapacityObservation, DiskHeadroomAdmission, DiskHeadroomRejection,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let worker = workers::WorkerState::new(rch_common::WorkerConfig {
+            id: rch_common::WorkerId::new("storage-worker"),
+            host: "localhost".into(),
+            ..Default::default()
+        });
+        let mut pools = [None; 8];
+        pools[0] = Some(rch_common::BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: rch_common::BuildDiskBudget::GIB,
+        });
+        let warm = rch_common::BuildDiskWarmPolicy {
+            cold_growth_bytes: 4 * rch_common::BuildDiskBudget::GIB,
+            pools,
+        };
+        let owner = history
+            .try_start_active_build_with_waiter(
+                "warm-restart".into(),
+                "storage-worker".into(),
+                "cargo check".into(),
+                0,
+                Some("warm-restart-owner".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                DiskHeadroomAdmission {
+                    requested_gib: 3,
+                    floor_gib: 10,
+                    capacity: Some(DiskCapacityObservation::fixture(
+                        "storage-worker",
+                        30.0,
+                        Duration::ZERO,
+                    )),
+                    warm_policy: Some(warm),
+                },
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        drop(history);
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.with_extension("ownership.json")).unwrap())
+                .unwrap();
+        assert_eq!(original["version"], 3);
+
+        let restored = load_history_quarantining_invalid_ownership(&path, 10).unwrap();
+        let recovered = restored.active_build(owner.id).unwrap();
+        assert!(recovered.recovered);
+        assert_eq!(recovered.slots, 1);
+        assert_eq!(recovered.disk_headroom_gib, 3);
+        assert_eq!(recovered.disk_floor_gib, 10);
+        assert_eq!(recovered.disk_warm_policy, Some(warm));
+        assert_eq!(restored.reserved_disk_headroom_gib("storage-worker"), 3);
+        assert_eq!(
+            restored.check_disk_headroom(
+                "storage-worker",
+                &DiskHeadroomAdmission {
+                    requested_gib: 3,
+                    floor_gib: 0,
+                    capacity: Some(DiskCapacityObservation::fixture(
+                        "storage-worker",
+                        15.0,
+                        Duration::ZERO,
+                    )),
+                    warm_policy: None,
+                },
+            ),
+            Err(DiskHeadroomRejection::Insufficient {
+                free_gib: 15,
+                required_gib: 16,
+            }),
+            "a new request cannot discard the recovered owner's 10 GiB floor"
+        );
+        drop(restored);
+
+        let mut malformed = original.clone();
+        malformed["active"][0]["disk_warm_policy"]["cold_growth_bytes"] = serde_json::json!(0);
+        assert_startup_retains_invalid_ownership(&path, &serde_json::to_vec(&malformed).unwrap());
+        let mut contradictory = original.clone();
+        let mut duplicate = contradictory["active"][0].clone();
+        duplicate["id"] = serde_json::json!(owner.id + 1);
+        contradictory["active"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        assert_startup_retains_invalid_ownership(
+            &path,
+            &serde_json::to_vec(&contradictory).unwrap(),
+        );
+
+        // The normal loader rejects a warm condition in an older format. Its
+        // startup fallback must not turn that refusal into lost disk ownership.
+        for version in [1, 2] {
+            let mut downgraded = original.clone();
+            downgraded["version"] = serde_json::json!(version);
+            if version == 1 {
+                downgraded.as_object_mut().unwrap().remove("queued");
+                downgraded.as_object_mut().unwrap().remove("next_queue_id");
+            }
+            assert_startup_retains_invalid_ownership(
+                &path,
+                &serde_json::to_vec(&downgraded).unwrap(),
+            );
+        }
+    }
+
     #[test]
-    fn malformed_ownership_snapshot_is_set_aside() {
-        for body in [&b"{\"version\": 2, \"active\": ["[..], &b"not json"[..]] {
+    fn startup_legacy_quarantine_refuses_storage_authority_and_ambiguous_fields() {
+        // Even when unrelated ownership metadata is incomplete, neither an
+        // explicit budget nor ambiguous storage fields may be guessed away.
+        let active_rows = [
+            r#"{"disk_headroom_gib":3}"#,
+            r#"{"disk_floor_gib":10}"#,
+            r#"{"disk_warm_policy":{}}"#,
+            r#"{"disk_warm_policy":false}"#,
+            r#"{"disk_headroom_gib":"3"}"#,
+            r#"{"disk_headroom_gib":null}"#,
+            r#"{"disk_headroom_gib":-1}"#,
+            r#"{"disk_headroom_gib":1.5}"#,
+            r#"{"disk_headroom_gib":4294967296}"#,
+            r#"{"disk_floor_gib":"10"}"#,
+            r#"{"disk_floor_gib":null}"#,
+            r#"{"disk_floor_gib":18446744073709551616}"#,
+            r#"{"disk_headroom_gib":3,"disk_headroom_gib":0}"#,
+            r#"{"disk_floor_gib":10,"disk_floor_gib":0}"#,
+            r#"{"disk_warm_policy":{},"disk_warm_policy":null}"#,
+            r#"{"disk_warm_policy":null,"disk_warm_policy":null}"#,
+        ];
+        for version in [1, 2] {
+            for row in active_rows {
+                let root = tempfile::tempdir().unwrap();
+                let path = root.path().join("history.jsonl");
+                let original =
+                    format!(r#"{{"version":{version},"active":[{row}],"completed":[]}}"#);
+                assert_startup_retains_invalid_ownership(&path, original.as_bytes());
+            }
+        }
+    }
+
+    fn startup_source_topology_fence() -> history::SourceTopologyFence {
+        history::SourceTopologyFence {
+            endpoint: workers::WorkerEndpointIdentity {
+                id: rch_common::WorkerId::new("layout-worker"),
+                host: "layout-worker.example".into(),
+                user: "builder".into(),
+                identity_file: "/keys/build-worker".into(),
+                declared_os: Some("linux".into()),
+            },
+            mismatch: rch_common::SourceTopologyMismatch {
+                topology: rch_common::SourceTopology {
+                    canonical_root: "/Users/dispatcher/projects".into(),
+                    alias_root: "/dp".into(),
+                },
+                detail: "conflicting alias base: /dp -> /data/projects".into(),
+            },
+            // Above the clock-derived sequence, below the queue namespace.
+            build_id: (1 << 62) + 7,
+        }
+    }
+
+    #[test]
+    fn startup_quarantine_preserves_source_topology_fences_and_high_water() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.jsonl");
+        let snapshot_path = path.with_extension("ownership.json");
+        let fence = startup_source_topology_fence();
+        // This valid topology record is independent of the invalid v2 queue.
+        let original = serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "active": [],
+            "completed": [],
+            "queued": null,
+            "source_topology_fences": [&fence],
+        }))
+        .unwrap();
+        std::fs::write(&snapshot_path, &original).unwrap();
+        assert!(BuildHistory::load_from_file(&path, 10).is_err());
+
+        let history = load_history_quarantining_invalid_ownership(&path, 10).unwrap();
+        assert!(history.active_builds().is_empty());
+        assert_eq!(history.source_topology_fences(), vec![fence.clone()]);
+        assert!(history.next_id() > fence.build_id);
+        drop(history);
+
+        let restored = load_history_quarantining_invalid_ownership(&path, 10).unwrap();
+        assert_eq!(restored.source_topology_fences(), vec![fence]);
+        let rejected: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".ownership.json.rejected-"))
+            .collect();
+        assert_eq!(
+            rejected.len(),
+            1,
+            "a clean restart must not quarantine again"
+        );
+        assert_eq!(std::fs::read(&rejected[0]).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&rejected[0])
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+        }
+    }
+
+    /// A truncated legacy file and a truncated file carrying topology fences
+    /// cannot be distinguished. Empty-ledger recovery would erase a permanent
+    /// exclusion, so the original bytes must remain the authoritative evidence.
+    #[test]
+    fn ambiguous_or_invalid_source_topology_snapshot_is_retained() {
+        let fence = serde_json::to_value(startup_source_topology_fence()).unwrap();
+        let mut invalid_fence = fence.clone();
+        invalid_fence["mismatch"]["topology"]["alias_root"] = serde_json::json!("relative");
+        let bodies = [
+            r#"{"version": 2, "active": ["#.to_owned(),
+            "not json".to_owned(),
+            r#"{"version": 2, "source_topology_fences": ["#.to_owned(),
+            serde_json::json!({"version": 2, "active": [], "completed": [], "source_topology_fences": [invalid_fence]}).to_string(),
+            serde_json::json!({"version": 2, "active": [], "completed": [], "source_topology_fences": [&fence, &fence]}).to_string(),
+            serde_json::json!({"version": 2, "active": [], "completed": [], "source_topology_fences": null}).to_string(),
+            serde_json::json!({"version": 3, "active": [], "completed": [], "source_topology_fences": [&fence]}).to_string(),
+            serde_json::json!({"version": 2, "active": [], "completed": [], "source_topology_fences": [&fence], "unknown_authority": []}).to_string(),
+            format!(r#"{{"version":2,"active":[],"completed":[],"source_topology_fences":[{fence}],"source_topology_fences":[]}}"#),
+        ];
+        for body in bodies {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("history.jsonl");
-            std::fs::write(path.with_extension("ownership.json"), body).unwrap();
-            load_history_quarantining_invalid_ownership(&path, 10)
-                .expect("startup proceeds past a malformed snapshot");
-            assert!(!path.with_extension("ownership.json").exists());
-            let rejected = std::fs::read_dir(root.path())
-                .unwrap()
-                .filter(|entry| {
-                    entry
-                        .as_ref()
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .contains("rejected-")
-                })
-                .count();
-            assert_eq!(rejected, 1);
+            let snapshot = path.with_extension("ownership.json");
+            std::fs::write(&snapshot, &body).unwrap();
+            let error = load_history_quarantining_invalid_ownership(&path, 10)
+                .err()
+                .expect("ambiguous topology obligations must not be erased");
+            assert!(format!("{error:#}").contains("Original snapshot retained"));
+            assert_eq!(std::fs::read(&snapshot).unwrap(), body.as_bytes());
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
         }
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("history.jsonl");
         load_history_quarantining_invalid_ownership(&path, 10)
             .expect("no snapshot is a clean start");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn source_topology_quarantine_publication_failure_keeps_original_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshot = root.path().join("history.ownership.json");
+        let rejected = root.path().join("history.ownership.json.rejected-test");
+        let temporary = root
+            .path()
+            .join("history.ownership.json.rejected-test.recovered.tmp");
+        let fence = startup_source_topology_fence();
+        let original = serde_json::to_vec(&serde_json::json!({
+            "version": 2, "active": [], "completed": [], "queued": null,
+            "source_topology_fences": [&fence],
+        }))
+        .unwrap();
+        std::fs::write(&snapshot, &original).unwrap();
+        // Force failure after the original is archived, before replacement.
+        std::fs::write(&temporary, b"occupied temporary path").unwrap();
+        let error =
+            retain_topology_when_quarantining_ownership(&snapshot, &rejected, &original, &[fence])
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&snapshot).unwrap(), original);
+        assert_eq!(std::fs::read(&rejected).unwrap(), original);
+        assert!(BuildHistory::load_from_file(&root.path().join("history.jsonl"), 10).is_err());
     }
 
     #[test]
@@ -2462,7 +3019,11 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            admission_barrier: Arc::new(RwLock::new(false)),
+            client_lease_dir: test_client_lease_directory(),
+            client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            admission_barrier: Arc::new(RwLock::new(
+                restart_admission::RestartAdmissionState::default(),
+            )),
         };
 
         assert_eq!(context.socket_path, "/tmp/test.sock");
@@ -2488,6 +3049,7 @@ mod tests {
             priority: 100,
             tags: vec!["rust".to_string()],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(worker_config).await;
 
@@ -2517,7 +3079,11 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            admission_barrier: Arc::new(RwLock::new(false)),
+            client_lease_dir: test_client_lease_directory(),
+            client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            admission_barrier: Arc::new(RwLock::new(
+                restart_admission::RestartAdmissionState::default(),
+            )),
         };
 
         assert_eq!(context.pool.len(), 1);
@@ -2573,7 +3139,11 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            admission_barrier: Arc::new(RwLock::new(false)),
+            client_lease_dir: test_client_lease_directory(),
+            client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            admission_barrier: Arc::new(RwLock::new(
+                restart_admission::RestartAdmissionState::default(),
+            )),
         };
 
         assert_eq!(context.history.len(), 1);
@@ -2612,7 +3182,11 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            admission_barrier: Arc::new(RwLock::new(false)),
+            client_lease_dir: test_client_lease_directory(),
+            client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            admission_barrier: Arc::new(RwLock::new(
+                restart_admission::RestartAdmissionState::default(),
+            )),
         };
 
         // Clone the context
@@ -2633,6 +3207,7 @@ mod tests {
             priority: 50,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         context.pool.add_worker(worker_config).await;
 
@@ -2671,7 +3246,11 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            admission_barrier: Arc::new(RwLock::new(false)),
+            client_lease_dir: test_client_lease_directory(),
+            client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            admission_barrier: Arc::new(RwLock::new(
+                restart_admission::RestartAdmissionState::default(),
+            )),
         };
 
         // Wait a small amount
@@ -2699,6 +3278,7 @@ mod tests {
                 priority: 100 - i as u32,
                 tags: vec![format!("tag-{}", i)],
                 tools: Vec::new(),
+                remote_base: None,
             };
             pool.add_worker(worker_config).await;
         }
@@ -2728,7 +3308,11 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            admission_barrier: Arc::new(RwLock::new(false)),
+            client_lease_dir: test_client_lease_directory(),
+            client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            admission_barrier: Arc::new(RwLock::new(
+                restart_admission::RestartAdmissionState::default(),
+            )),
         };
 
         assert_eq!(context.pool.len(), 5);

@@ -201,6 +201,100 @@ Windows jobs and unsupported worker launch capabilities do not gain that
 guarantee. Do not remove the retained ownership record to make capacity appear
 free while execution remains uncertain.
 
+### Busy Linux worker: process observation unavailable (issue #129)
+
+`RCH_SCOPED_COMPLETION_UNCONFIRMED` / SSH exit 255 means the dispatcher cannot
+prove that the owned remote execution stopped. This can happen **before the
+payload starts**, during scope admission, as well as during final cleanup.
+Payload output, an SSH heartbeat, free slots, or a successful compiler exit do
+not replace the completion proof. The job retains its source ownership and
+reservation; automatic local execution or another remote attempt remains unsafe.
+
+Linux census cost now scales with process leaders and the threads of the target
+group. It reads one validated leader snapshot and skips the second `ps` call
+when every target process has one thread. Multithreaded targets, including a
+zombie leader with live sibling threads, still require a targeted LWP snapshot.
+It never enumerates unrelated threads. Invalid output, an inaccessible PID
+namespace, incomplete terminal thread counts, or a live-to-terminal race between
+snapshots remains unknown. Positive liveness does not require a stable thread
+count. Census output is bounded at 1 MiB, with byte validation before parsing.
+
+The observer uses the task count and one-minute load from `/proc/loadavg` as
+cheap scheduling hints. Its budget is
+`min(8, 3 + floor(tasks / 2048) + floor(load / 16))` seconds, or five seconds
+when those hints are unavailable or malformed. These hints affect waiting time
+only; they never establish process presence, absence, identity, or health.
+For the reported approximately 4,800 tasks and load 47 this gives seven seconds,
+providing headroom above the reported 0.7–1.2-second census and helper startup.
+There is no host-wide process enumeration merely to choose a timeout.
+
+The relevant deadline hierarchy is:
+
+| Operation | Budget and retry rule |
+| --- | --- |
+| Linux process identity before admission | Targeted `/proc/<pid>/stat` reads with namespace, boot and start-time fencing; no full census |
+| Census and scope manager snapshots | 3–8 seconds on Linux; five-second fallback; clipped to the enclosing monotonic deadline |
+| Priority enforcement before admission | Five seconds for `renice`, adaptive observation budget for priority verification; both consume the setup deadline |
+| Policy slice checks and scope creation | Five seconds per control exchange; scope creation is not automatically replayed |
+| Scope binding before receipt publication | At most three unavailable observations within 30 seconds and the overall setup deadline |
+| Supervisor admission | At most three unavailable scope observations within the same 60-second setup deadline; gate stays closed and child/receipt identity is rechecked |
+| Cancellation and completion verification | One 30-second monotonic observer budget shared by census, witnesses, scope operations and retries; stop after three consecutive unknown post-kill observations |
+| Fresh SSH cleanup | 45 seconds including connection and response draining |
+| Daemon cancellation | 60 seconds for all termination stages; default remote command allowance is 45 seconds |
+| Cancellation CLI response | 75 seconds; large bulk cancellations may continue in their daemon-owned task after client timeout |
+| Process-observation recovery | Dedicated supervised no-op: 60-second setup, five-second payload, shared cleanup budget, 120-second total SSH allowance |
+| Recovery capability inventory | At least 25 seconds each for connection and inventory when process-observation recovery is required; the enclosing recovery deadline includes both plus the 120-second lifecycle allowance |
+| Final recovery canary | At least 25 seconds each for connection and command, within a separate 50-second default allowance; telemetry freshness is checked after the lifecycle probe |
+| Diagnostic/deadline marker delivery | One second, best effort; delivery never grants completion authority |
+
+These are bounded control and transport budgets, not a promise that an
+unresponsive kernel schedules a shell at an exact instant. Expiry retains
+unknown state. Retrying an observation does not restart its enclosing deadline,
+relaunch the payload, or reissue a side-effecting scope-creation request.
+
+An unconfirmed Linux/macOS execution now reports a separate, owner-bound
+`process_observation` failure to the daemon. The daemon immediately excludes
+that endpoint from scheduling and persists temporary bypass, without changing
+administrator intent, marking the build complete, or releasing its slots.
+Reports for the same incident are deduplicated; new failures retain recovery
+backoff. A late report for a replaced worker endpoint is rejected.
+
+A verified refusal before payload admission also reports process-observation
+failure before releasing its proven unstarted job. That safe release does not
+clear the worker bypass. Failed standalone cancellation reports the same health
+condition when remote termination is unconfirmed; a local wrapper-cleanup error
+after authenticated remote termination does not misclassify the worker.
+
+Ordinary heartbeat, storage and telemetry success cannot clear this bypass.
+Recovery must run a real supervised no-op using the current receiver policy,
+pass admission and the full census/cleanup proof, and then satisfy the existing
+recovery/canary policy. The process-observation requirement survives daemon
+restart and later SSH or disk-failure classifications. Recovery of worker
+eligibility does **not** settle previously retained jobs: inspect and recover
+each original job identity separately. Failed recovery probes retain their
+private `rch-process-health.*` receipt directories for diagnosis.
+
+Regression commands (Linux, with procfs mounted in the active PID namespace):
+
+```bash
+python3 rch-common/tests/remote_scoped_launch.py -v
+python3 rch-common/tests/remote_process_platform.py -v
+python3 rch-common/tests/control_deadlines.py -v
+cargo test -p rch-common --test remote_process_threads --test remote_process_escalation
+cargo test -p rchd process_observation
+cargo test -p rchd census_quarantine
+```
+
+The platform suite includes deterministic large-census fixtures and injected
+timeout failures. Its opt-in native stress fixture creates 2,350 sleeping
+processes with approximately 4,800 threads; run it only where that process and
+memory headroom is available:
+
+```bash
+RCH_TEST_PROCESS_STRESS=1 RCH_TEST_STRESS_PROCESSES=2350 \
+  python3 rch-common/tests/remote_process_platform.py NativeProcessStress -v
+```
+
 **CPU overloaded:** drain the worker so it stops taking new work; it rejoins on
 `enable`. Do not kill processes blindly.
 ```bash
@@ -221,11 +315,13 @@ rch workers probe <worker-id> -v           # run a probe now
 rch status --fleet                         # confirm it returned to the live pool
 ```
 
-**Native Windows workers:** Git Bash reports `-` for the Unix inode count on
-NTFS. Recovery checks free disk bytes on Windows without imposing the Unix
-inode floor; Unix workers still require both. A `disk` recovery refusal on an
-older daemon despite sufficient free bytes can therefore require a daemon
-upgrade, rather than disk cleanup.
+**Filesystems without a fixed inode pool:** btrfs allocates inodes on demand,
+so `df -i` reports 0 total and 0 free inodes; Git Bash on NTFS reports `-`.
+Recovery checks only free disk bytes on such roots, and on every Windows
+worker. Roots with a fixed inode pool (ext4 and similar) must clear both the
+byte floor and the inode floor (`min_disk_inodes`). An older daemon refuses
+`disk` recovery on btrfs or Windows despite plenty of free bytes; the fix for
+that is a daemon upgrade, not disk cleanup.
 
 The recovery inventory also queries every installed Rust toolchain. A manual
 worker probe can succeed while the daemon's shorter recovery probe times out.
@@ -273,6 +369,56 @@ Wait for an active owned build to finish or use a targeted, reviewed cancellatio
 do not kill unrelated compiler processes. Retain the failed log and target cache.
 A retry can reuse completed dependencies, but the timed-out attempt is not a test
 pass and its absence from the dispatcher queue does not prove remote termination.
+
+### Abandoned GC claims on non-root Linux workers
+
+A worker can retire an abandoned claim only after checking every process's working directory, root, open descriptors and command line. `incomplete-handles` means the claim remains in place. On Linux, an ordinary login often cannot inspect descriptors held by other users, including root.
+
+For workers that need this census, an administrator can build the optional reader from the same revision as the worker:
+
+```sh
+cargo build --release -p rch-wkr --features gc-census-helper --bin rch-gc-proc-references
+```
+
+Install it under the fixed path below. Use a dedicated group containing only accounts authorized to see system-wide process pathnames. The example uses an existing group named `rch-census`. The binary and every directory above it must be administrator-owned and unwritable by the worker account or its groups. On the worker, as administrator, run:
+
+```sh
+install -d -o root -g root -m 0755 /usr/local/libexec/rch
+install -o root -g rch-census -m 0750 target/release/rch-gc-proc-references /usr/local/libexec/rch/gc-proc-references-v1
+setcap cap_sys_ptrace,cap_dac_read_search=ep /usr/local/libexec/rch/gc-proc-references-v1
+getcap /usr/local/libexec/rch/gc-proc-references-v1
+```
+
+Grant these capabilities only to this single-purpose reader. It accepts no arguments, reads procfs, and streams paths to the existing unprivileged snapshot writer. The ordinary worker controls claim retirement. Reapply and verify the file capabilities when replacing the reader. Filesystems that disable file capabilities, restricted procfs mounts, and security policies can still deny the census.
+
+As the worker login, run `/usr/local/libexec/rch/gc-proc-references-v1 >/dev/null` and check its exit status. Then use `rch gc --dry-run --workers <worker-id> --json` from the dispatcher to verify the claims report. An installed reader that fails, times out, or produces an empty snapshot leaves claims held.
+
+### Inspecting Windows build and Cargo caches
+
+For a worker declared as Windows, both commands inspect the tar transport's
+`C:/rch` build base and the worker's resolved temporary/cache base:
+
+```bash
+rch cache status --workers wsurf
+rch gc --dry-run --workers wsurf --json
+```
+
+Additional Windows roots can be configured through `gc_extra_roots` or passed
+to GC with, for example, `--root 'D:/build cache'`. The report lists rejected
+roots and missing build roots; a missing `C:/rch` does not hide Cargo caches
+in the worker's temporary directory. Directory sizes use apparent bytes,
+rounded up to KiB. An incomplete directory or metadata scan fails the worker
+report instead of reporting a complete inventory with missing entries.
+
+Windows inventory is read-only: native process/handle ownership cannot yet be
+established by the Git POSIX shell. Every directory class is kept, including
+old per-job trees, and neither age nor a byte cap authorizes deletion.
+`rch gc --apply` reports that Windows collection is unavailable and retains
+the inventory; it does not invoke POSIX claim cleanup or retained-source scans.
+A Windows-only `--apply` invocation exits unsuccessfully. Use the inventory
+to diagnose space usage, and establish native ownership before any manual
+cleanup. Local shell regression tests do not constitute native Windows
+qualification.
 
 ## Recovery procedures by scenario
 
@@ -336,10 +482,10 @@ If a node is genuinely gone for good, decommission it explicitly with
 ```
 
 ```toml
-# ~/.config/rch/config.toml — alert on degradation
-[alerts]
-enabled = true
-webhook_url = "https://hooks.slack.com/..."
+# ~/.config/rch/config.toml — alert on degradation (restart rchd to apply)
+[alerts.webhook]
+url = "https://hooks.example.com/rch"   # receives RCH's JSON, not a Slack message
+events = ["worker_offline", "worker_degraded", "all_workers_offline"]
 ```
 
 ```bash

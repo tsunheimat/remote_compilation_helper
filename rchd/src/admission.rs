@@ -1,4 +1,4 @@
-//! Scheduler admission gate for disk-pressure risk.
+//! Scheduler admission requirements and disk-pressure policy.
 //!
 //! Evaluates workers before selection using pressure state, headroom
 //! estimates, and hysteresis to produce admission verdicts.  Critical
@@ -6,7 +6,11 @@
 //! headroom result in scoring penalties or soft rejections.  Hysteresis
 //! prevents rapid oscillation when disk free space hovers near a threshold.
 //!
-//! # Fail-open guarantee
+//! Execution requirements are hard constraints shared by selection and slot
+//! reservation. They inspect current capability evidence without remote I/O;
+//! reservation holds that evidence stable until accounting commits.
+//!
+//! # Disk-policy fail-open guarantee
 //!
 //! The admission gate never blocks *all* workers silently.  Callers
 //! (the selection pipeline) track soft-rejected workers in a fallback
@@ -17,13 +21,401 @@
 use crate::disk_pressure::PressureState;
 use crate::headroom::HeadroomEstimator;
 use crate::workers::WorkerState;
-use rch_common::WorkerId;
+use rch_common::{
+    CompilationKind, RequiredRuntime, SelectionRequest, ToolchainInfo, WorkerCapabilities,
+    WorkerId, classify_command,
+};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::debug;
+
+/// Maximum reuse window for a definitive concrete-toolchain execution check.
+/// Capability refreshes and worker reloads revoke evidence earlier. Selection
+/// may reuse a refusal; reservation always requires a fresh successful check.
+pub(crate) const TOOLCHAIN_PREFLIGHT_TTL: Duration = Duration::from_secs(600);
+
+/// Rust standard libraries belong to one exact toolchain. In particular, a
+/// compound command's targets must never be checked against another part's pin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RustTargetRequirement {
+    pub(crate) toolchain: String,
+    pub(crate) targets: Vec<String>,
+}
+
+/// Immutable execution requirements for one selection/reservation attempt.
+///
+/// Borrow the request's tool list and version data; only command-derived keys
+/// are computed here. This keeps command classification outside worker locks
+/// and avoids cloning each worker's capability inventory at admission.
+pub(crate) struct ExecutionRequirements<'a> {
+    request: &'a SelectionRequest,
+    native_tool: Option<&'static str>,
+    component: Option<&'static str>,
+    component_toolchain: Option<String>,
+    preflight_toolchain: Option<String>,
+    preflight_targets: Vec<RustTargetRequirement>,
+    preflight_cache_key: Option<String>,
+    preflight_requirement_error: Option<String>,
+    native_environment_requires_probe: bool,
+    source_topology: Option<&'a rch_common::SourceTopology>,
+}
+
+impl<'a> ExecutionRequirements<'a> {
+    pub(crate) fn new(request: &'a SelectionRequest) -> Self {
+        let component = required_rustup_component(request);
+        let component_toolchain = component.and_then(|_| required_component_toolchain(request));
+        let (preflight_targets, mut preflight_requirement_error) =
+            match required_rust_targets(request) {
+                Ok(targets) => (targets, None),
+                Err(reason) => (Vec::new(), Some(reason)),
+            };
+        let preflight_toolchain = preflight_targets
+            .first()
+            .map(|requirement| requirement.toolchain.clone())
+            .or_else(|| {
+                request
+                    .toolchain
+                    .as_ref()
+                    .map(ToolchainInfo::rustup_toolchain)
+            });
+        if preflight_toolchain
+            .as_deref()
+            .is_some_and(|name| name.contains('\0'))
+        {
+            preflight_requirement_error = Some("toolchain_preflight_invalid_toolchain".into());
+        }
+        if request
+            .toolchain
+            .as_ref()
+            .is_some_and(|toolchain| toolchain.native_version().is_some())
+        {
+            match request.command.as_deref().map(toolchain_from_command_text) {
+                Some(Ok(Some(pin))) => {
+                    preflight_requirement_error =
+                        Some(format!("native_toolchain_conflicts_with_command_pin:{pin}"));
+                }
+                Some(Err(_)) => {
+                    preflight_requirement_error =
+                        Some("native_toolchain_command_pin_unresolved".into());
+                }
+                _ => {}
+            }
+        }
+        let preflight_cache_key = if preflight_targets.is_empty() {
+            // Preserve existing compiler-only cache entries. Targeted keys
+            // occupy a disjoint namespace and encode both ownership and set.
+            preflight_toolchain.clone()
+        } else {
+            Some(format!(
+                "\0rust-targets-v1:{}",
+                serde_json::to_string(&preflight_targets)
+                    .expect("Rust target requirements contain only strings")
+            ))
+        };
+        Self {
+            request,
+            native_tool: request
+                .command
+                .as_deref()
+                .and_then(rch_common::patterns::native_tool_for_command),
+            component,
+            component_toolchain,
+            preflight_toolchain,
+            preflight_targets,
+            preflight_cache_key,
+            preflight_requirement_error,
+            native_environment_requires_probe: false,
+            source_topology: None,
+        }
+    }
+
+    pub(crate) fn with_remote_environment(
+        mut self,
+        environment: &BTreeMap<String, String>,
+    ) -> Self {
+        self.native_environment_requires_probe = environment.contains_key("PATH")
+            && self
+                .request
+                .toolchain
+                .as_ref()
+                .is_some_and(|toolchain| toolchain.native_version().is_some());
+        self.preflight_cache_key = self
+            .preflight_cache_key
+            .map(|key| toolchain_environment_key(&key, environment));
+        self
+    }
+
+    /// Bind the exact candidate namespace at final reservation, rather than
+    /// the client fallback root that other workers may override differently.
+    pub(crate) fn with_source_topology(mut self, topology: &'a rch_common::SourceTopology) -> Self {
+        self.source_topology = Some(topology);
+        self
+    }
+
+    pub(crate) fn required_runtime(&self) -> RequiredRuntime {
+        self.request.required_runtime
+    }
+
+    pub(crate) fn preflight_toolchain(&self) -> Option<&str> {
+        self.preflight_toolchain.as_deref()
+    }
+
+    pub(crate) fn preflight_targets(&self) -> &[RustTargetRequirement] {
+        &self.preflight_targets
+    }
+
+    pub(crate) fn preflight_cache_key(&self) -> Option<&str> {
+        self.preflight_cache_key.as_deref()
+    }
+
+    pub(crate) fn preflight_requirement_error(&self) -> Option<&str> {
+        self.preflight_requirement_error.as_deref()
+    }
+
+    pub(crate) fn tool_mismatch(&self, capabilities: &WorkerCapabilities) -> Option<String> {
+        required_tool_capability_mismatch(self.request, capabilities).or_else(|| {
+            let tool = self.native_tool?;
+            capabilities
+                .native_tools
+                .missing_reason(tool)
+                .map(|reason| format!("capability_missing:native_tool:{tool}:{reason}"))
+        })
+    }
+
+    pub(crate) fn component_mismatch(&self, capabilities: &WorkerCapabilities) -> Option<String> {
+        if self
+            .request
+            .toolchain
+            .as_ref()
+            .is_some_and(|toolchain| toolchain.native_version().is_some())
+        {
+            if self.component == Some("rustfmt") {
+                return Some("native_toolchain_rustfmt_not_verified".into());
+            }
+            return match self
+                .request
+                .command
+                .as_deref()
+                .map(toolchain_from_command_text)
+            {
+                Some(Ok(Some(pin))) => {
+                    Some(format!("native_toolchain_conflicts_with_command_pin:{pin}"))
+                }
+                Some(Err(_)) => Some("native_toolchain_command_pin_unresolved".into()),
+                _ => None,
+            };
+        }
+        let component = self.component?;
+        let Some(toolchain) = self.component_toolchain.as_deref() else {
+            return Some(format!(
+                "capability_missing:rustup_component:<unknown>:{component}"
+            ));
+        };
+        (!capabilities.has_rustup_component(toolchain, component))
+            .then(|| format!("capability_missing:rustup_component:{toolchain}:{component}"))
+    }
+
+    /// Runtime inventory proves Rust is available, not which compiler a named
+    /// rustup toolchain runs. Selection and final reservation separately require
+    /// a fresh successful preflight for the exact requested toolchain; the
+    /// worker's default rustc version cannot reject an installed alternative.
+    pub(crate) fn capabilities_satisfied(&self, capabilities: &WorkerCapabilities) -> bool {
+        (capabilities.has_runtime(self.required_runtime())
+            || (self.required_runtime() == RequiredRuntime::Rust
+                && self.native_environment_requires_probe))
+            && self.preflight_requirement_error.is_none()
+            && self.tool_mismatch(capabilities).is_none()
+            && self.component_mismatch(capabilities).is_none()
+            && self.source_topology.is_none_or(|topology| {
+                capabilities.is_topology_healthy_for(Some(topology)) != Some(false)
+            })
+    }
+}
+
+pub(crate) fn toolchain_environment_key(
+    toolchain: &str,
+    environment: &BTreeMap<String, String>,
+) -> String {
+    if environment.is_empty() {
+        return toolchain.to_owned();
+    }
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for (key, value) in environment {
+        digest.update((key.len() as u64).to_le_bytes());
+        digest.update(key.as_bytes());
+        digest.update((value.len() as u64).to_le_bytes());
+        digest.update(value.as_bytes());
+    }
+    let hash: String = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{toolchain}:env:{hash}")
+}
+
+/// Reuse the shared literal-target parser separately for every shell command.
+/// Its policy deliberately excludes custom JSON targets, opaque expansion,
+/// non-Rust options and program arguments after Cargo's `--`.
+fn required_rust_targets(request: &SelectionRequest) -> Result<Vec<RustTargetRequirement>, String> {
+    let Some(command) = request.command.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let parts: Vec<_> = rch_common::split_shell_commands(command)
+        .into_iter()
+        .map(|part| {
+            (
+                part,
+                rch_common::admit_preflight::preflight(part, false).required,
+            )
+        })
+        .collect();
+    if !parts
+        .iter()
+        .any(|(_, required)| !required.needs_targets.is_empty())
+    {
+        return Ok(Vec::new());
+    }
+    let mut requirements = BTreeMap::<String, Vec<String>>::new();
+    let mut inherited_toolchain_known = true;
+    for (part, required) in parts {
+        if !required.needs_cargo {
+            // A shell prefix can change cwd, export/unset RUSTUP_TOOLCHAIN,
+            // or source arbitrary state. A later explicit pin is still
+            // authoritative; the original project's inherited pin is not.
+            inherited_toolchain_known = false;
+            continue;
+        }
+        let targets = required.needs_targets;
+        let toolchain = match toolchain_from_command_text(part) {
+            Ok(command_toolchain) => required.needs_toolchains.first().cloned()
+                .or(command_toolchain)
+                .or_else(|| inherited_toolchain_known.then(|| request
+                    .toolchain
+                    .as_ref()
+                    .filter(|toolchain| {
+                        toolchain.is_valid_rustup_argument() || toolchain.native_version().is_some()
+                    })
+                    .map(ToolchainInfo::rustup_toolchain)).flatten()),
+            Err(_) => None,
+        }
+        .ok_or_else(|| {
+            format!(
+                "capability_missing:rustup_target:unknown_toolchain:{}:specify a literal +toolchain or project toolchain",
+                targets.join(",")
+            )
+        })?;
+        requirements.entry(toolchain).or_default().extend(targets);
+    }
+    Ok(requirements
+        .into_iter()
+        .map(|(toolchain, mut targets)| {
+            targets.sort();
+            targets.dedup();
+            RustTargetRequirement { toolchain, targets }
+        })
+        .collect())
+}
+
+pub(crate) fn required_rustup_component(request: &SelectionRequest) -> Option<&'static str> {
+    let command = request.command.as_deref()?;
+    let classification = classify_command(command);
+    if matches!(classification.kind, Some(CompilationKind::CargoClippy)) {
+        return Some("clippy");
+    }
+
+    // Ordinary `cargo fmt` stays local. The remotely admitted form is the
+    // exact clean-overlay `cargo fmt --check` lane tagged by the hook.
+    if request.project.contains("::clean-overlay::") && direct_cargo_fmt_check(command) {
+        return Some("rustfmt");
+    }
+    None
+}
+
+fn direct_cargo_fmt_check(command: &str) -> bool {
+    let tokens = command
+        .split_whitespace()
+        .map(|token| token.trim_matches(['\'', '"']))
+        .collect::<Vec<_>>();
+    let Some(cargo_index) = tokens.iter().position(|token| {
+        *token == "cargo"
+            || token
+                .rsplit_once('/')
+                .is_some_and(|(_, name)| name == "cargo")
+    }) else {
+        return false;
+    };
+    let mut subcommand_index = cargo_index + 1;
+    if tokens
+        .get(subcommand_index)
+        .is_some_and(|token| token.starts_with('+'))
+    {
+        subcommand_index += 1;
+    }
+    tokens.get(subcommand_index) == Some(&"fmt")
+        && tokens[subcommand_index + 1..].contains(&"--check")
+}
+
+/// Preserve the command-pin precedence used by component admission (issue #63).
+pub(crate) fn toolchain_from_command_text(
+    command: &str,
+) -> Result<Option<String>, rch_common::UnresolvedCommandToolchain> {
+    rch_common::rustup_toolchain_from_command(command)
+}
+
+/// A command's own pin governs its component requirements before the project
+/// toolchain, including job requests that do not carry project toolchain data.
+pub(crate) fn required_component_toolchain(request: &SelectionRequest) -> Option<String> {
+    match request.command.as_deref().map(toolchain_from_command_text) {
+        Some(Ok(Some(name))) => Some(name),
+        Some(Err(_)) => None,
+        _ => request
+            .toolchain
+            .as_ref()
+            .map(ToolchainInfo::rustup_toolchain),
+    }
+}
+
+/// The first unverified named tool or exact runtime version. Preserve the
+/// distinction between a pending probe, a failed probe, and an undeclared tool.
+pub(crate) fn required_tool_capability_mismatch(
+    request: &SelectionRequest,
+    capabilities: &WorkerCapabilities,
+) -> Option<String> {
+    request.required_tools.iter().find_map(|tool| {
+        if let Some(check) = rch_common::tool_requirement::check_exact_runtime(
+            tool,
+            capabilities.node_version.as_deref(),
+            capabilities.bun_version.as_deref(),
+        ) {
+            return check.err();
+        }
+        // Incomplete or contradictory observations cannot authorize a job.
+        // Pending takes precedence over both stale positive and negative facts.
+        let reason = if capabilities.tools_pending.contains(tool) {
+            Some("probe_pending")
+        } else if capabilities.tools_absent.contains(tool) {
+            Some("probe_failed")
+        } else if capabilities.tools_present.contains(tool) {
+            None
+        } else {
+            Some("not_declared")
+        };
+        reason.map(|reason| format!("capability_missing:tool:{tool}:{reason}"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn rustup_component_capability_mismatch(
+    request: &SelectionRequest,
+    capabilities: &WorkerCapabilities,
+) -> Option<String> {
+    ExecutionRequirements::new(request).component_mismatch(capabilities)
+}
 
 // =========================================================================
 // Configuration
@@ -411,6 +803,568 @@ mod tests {
     use crate::history::BuildHistory;
     use rch_common::{BuildLocation, BuildRecord, WorkerConfig, test_guard};
 
+    fn target_request(command: &str, toolchain: Option<&str>) -> SelectionRequest {
+        serde_json::from_value(serde_json::json!({
+            "project": "rust-target-admission",
+            "estimated_cores": 1,
+            "command": command,
+            "toolchain": toolchain.map(|name| ToolchainInfo::new(name, None, "")),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn rust_target_admission_binds_each_target_to_its_effective_toolchain() {
+        let request = target_request(
+            "RUSTUP_TOOLCHAIN=beta cargo +stable build --target wasm32-wasip1 && cargo +nightly check --target thumbv7em-none-eabi",
+            Some("project-pin"),
+        );
+        let requirements = ExecutionRequirements::new(&request);
+        assert_eq!(
+            requirements.preflight_targets(),
+            &[
+                RustTargetRequirement {
+                    toolchain: "nightly".into(),
+                    targets: vec!["thumbv7em-none-eabi".into()],
+                },
+                RustTargetRequirement {
+                    toolchain: "stable".into(),
+                    targets: vec!["wasm32-wasip1".into()],
+                },
+            ]
+        );
+        assert!(requirements.preflight_requirement_error().is_none());
+        assert!(
+            !requirements
+                .preflight_cache_key()
+                .unwrap()
+                .contains("project-pin")
+        );
+
+        let request = target_request(
+            "cargo +stable build && env RUSTUP_TOOLCHAIN=nightly cargo build --target wasm32-wasip1",
+            None,
+        );
+        let requirements = ExecutionRequirements::new(&request);
+        assert_eq!(requirements.preflight_targets().len(), 2);
+        assert_eq!(requirements.preflight_targets()[1].toolchain, "stable");
+        assert!(requirements.preflight_targets()[1].targets.is_empty());
+
+        let request = target_request(
+            "cargo +stable build --target wasm32-wasip1 && cargo build",
+            Some("nightly"),
+        );
+        let requirements = ExecutionRequirements::new(&request);
+        assert_eq!(requirements.preflight_targets().len(), 2);
+        assert_eq!(requirements.preflight_targets()[0].toolchain, "nightly");
+        assert!(requirements.preflight_targets()[0].targets.is_empty());
+    }
+
+    #[test]
+    fn native_targets_keep_environment_identity_and_refuse_rustup_pins() {
+        let mut request = target_request("cargo build --target aarch64-unknown-linux-gnu", None);
+        request.toolchain = ToolchainInfo::native("1.93.1");
+        let baseline = ExecutionRequirements::new(&request);
+        assert!(baseline.preflight_requirement_error().is_none());
+        assert_eq!(
+            baseline.preflight_targets(),
+            &[RustTargetRequirement {
+                toolchain: "native:1.93.1".into(),
+                targets: vec!["aarch64-unknown-linux-gnu".into()],
+            }]
+        );
+        let environment = BTreeMap::from([("PATH".into(), "/native/bin".into())]);
+        let configured = ExecutionRequirements::new(&request).with_remote_environment(&environment);
+        assert_eq!(configured.preflight_targets(), baseline.preflight_targets());
+        assert_ne!(
+            configured.preflight_cache_key(),
+            baseline.preflight_cache_key()
+        );
+
+        request.command = Some("cargo +nightly build --target aarch64-unknown-linux-gnu".into());
+        assert_eq!(
+            ExecutionRequirements::new(&request).preflight_requirement_error(),
+            Some("native_toolchain_conflicts_with_command_pin:nightly")
+        );
+    }
+
+    #[test]
+    fn rust_target_preflight_cache_keys_preserve_ownership_and_normalize_sets() {
+        let key = |command: &str| {
+            let request = target_request(command, Some("stable"));
+            ExecutionRequirements::new(&request)
+                .preflight_cache_key()
+                .unwrap()
+                .to_owned()
+        };
+        let canonical = key("cargo build --target wasm32-wasip1 --target thumbv7em-none-eabi");
+        assert_eq!(
+            canonical,
+            key(
+                "cargo build --target thumbv7em-none-eabi --target wasm32-wasip1 --target wasm32-wasip1"
+            )
+        );
+        assert_eq!(key("cargo build"), "stable");
+        for other in [
+            "cargo build",
+            "cargo build --target wasm32-wasip1",
+            "cargo +nightly build --target wasm32-wasip1 --target thumbv7em-none-eabi",
+        ] {
+            assert_ne!(canonical, key(other), "{other}");
+        }
+        assert_ne!(
+            key(
+                "cargo +stable build --target wasm32-wasip1 && cargo +nightly build --target thumbv7em-none-eabi"
+            ),
+            key(
+                "cargo +nightly build --target wasm32-wasip1 && cargo +stable build --target thumbv7em-none-eabi"
+            )
+        );
+        assert_ne!(
+            key("cargo +nightly build --target wasm32-wasip1 && cargo build"),
+            key("cargo +nightly build --target wasm32-wasip1")
+        );
+    }
+
+    #[test]
+    fn rust_target_admission_refuses_unknown_owner_with_explicit_pin_remedy() {
+        for (command, project) in [
+            ("cargo build --target wasm32-wasip1", None),
+            (
+                "env -u RUSTUP_TOOLCHAIN cargo build --target wasm32-wasip1",
+                Some("stable"),
+            ),
+            (
+                "RUSTUP_TOOLCHAIN=$CHANNEL cargo build --target wasm32-wasip1",
+                Some("stable"),
+            ),
+        ] {
+            let request = target_request(command, project);
+            let requirements = ExecutionRequirements::new(&request);
+            assert!(
+                requirements
+                    .preflight_requirement_error()
+                    .unwrap()
+                    .contains("specify a literal +toolchain or project toolchain"),
+                "{command}"
+            );
+            assert!(!requirements.capabilities_satisfied(&WorkerCapabilities::mock_with_rust()));
+        }
+        let request = target_request("cargo +stable build --target wasm32-wasip1", None);
+        let requirements = ExecutionRequirements::new(&request);
+        assert!(requirements.preflight_requirement_error().is_none());
+        assert_eq!(requirements.preflight_targets()[0].toolchain, "stable");
+    }
+
+    #[test]
+    fn rust_target_admission_preserves_non_inventory_target_policies() {
+        for command in [
+            "cargo build --target ./custom.json",
+            "cargo build --target $TARGET",
+            "cargo test -- --target wasm32-wasip1",
+            "cmake --build out --target wasm32-wasip1",
+            "clang --target=wasm32-wasip1 source.c",
+            "cargo +nightly build -Zbuild-std --target wasm32-wasip1",
+        ] {
+            let request = target_request(command, Some("stable"));
+            let requirements = ExecutionRequirements::new(&request);
+            assert!(requirements.preflight_targets().is_empty(), "{command}");
+            assert_eq!(
+                requirements.preflight_cache_key(),
+                Some("stable"),
+                "{command}"
+            );
+            assert!(
+                requirements.preflight_requirement_error().is_none(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_target_admission_requires_explicit_owner_after_shell_state_changes() {
+        for prefix in [
+            "export RUSTUP_TOOLCHAIN=beta",
+            "unset RUSTUP_TOOLCHAIN",
+            "source env.sh",
+            ". env.sh",
+            "cd nested-project",
+        ] {
+            let request = target_request(
+                &format!("{prefix}; cargo build --target wasm32-wasip1"),
+                Some("stable"),
+            );
+            assert!(
+                ExecutionRequirements::new(&request)
+                    .preflight_requirement_error()
+                    .is_some()
+            );
+            let request = target_request(
+                &format!("{prefix}; cargo +nightly build --target wasm32-wasip1"),
+                Some("stable"),
+            );
+            let requirements = ExecutionRequirements::new(&request);
+            assert!(
+                requirements.preflight_requirement_error().is_none(),
+                "{prefix}"
+            );
+            assert_eq!(requirements.preflight_targets()[0].toolchain, "nightly");
+        }
+    }
+
+    #[test]
+    fn rust_target_admission_preserves_standalone_zigbuild_pin_and_aliases() {
+        let request = target_request(
+            "RUSTUP_TOOLCHAIN=stable cargo-zigbuild +nightly build --target universal2-apple-darwin --target aarch64-unknown-linux-gnu.2.17",
+            Some("beta"),
+        );
+        let requirements = ExecutionRequirements::new(&request);
+        assert!(requirements.preflight_requirement_error().is_none());
+        assert_eq!(
+            requirements.preflight_targets(),
+            &[RustTargetRequirement {
+                toolchain: "nightly".into(),
+                targets: vec![
+                    "aarch64-apple-darwin".into(),
+                    "aarch64-unknown-linux-gnu".into(),
+                    "x86_64-apple-darwin".into(),
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn rust_target_admission_refuses_opaque_standalone_plugin_owners_in_compounds() {
+        for selector in ["+$CHANNEL", "+\"$CHANNEL\"", "+--help"] {
+            let request = target_request(
+                &format!(
+                    "RUSTUP_TOOLCHAIN=stable cargo-zigbuild {selector} build && cargo +nightly build --target wasm32-wasip1"
+                ),
+                Some("stable"),
+            );
+            assert!(
+                ExecutionRequirements::new(&request)
+                    .preflight_requirement_error()
+                    .is_some(),
+                "{selector}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_target_admission_binds_command_environment_targets_to_exact_owners() {
+        let request = target_request(
+            "CARGO_BUILD_TARGET=wasm32-wasip1 RUSTUP_TOOLCHAIN=beta cargo +nightly build && env CARGO_BUILD_TARGET=thumbv7em-none-eabi cargo +stable check",
+            Some("project-pin"),
+        );
+        let requirements = ExecutionRequirements::new(&request);
+        assert!(requirements.preflight_requirement_error().is_none());
+        assert_eq!(
+            requirements.preflight_targets(),
+            &[
+                RustTargetRequirement {
+                    toolchain: "nightly".into(),
+                    targets: vec!["wasm32-wasip1".into()]
+                },
+                RustTargetRequirement {
+                    toolchain: "stable".into(),
+                    targets: vec!["thumbv7em-none-eabi".into()]
+                },
+            ]
+        );
+
+        let explicit = target_request(
+            "cargo +nightly build --target wasm32-wasip1 && cargo +stable check --target thumbv7em-none-eabi",
+            None,
+        );
+        assert_eq!(
+            requirements.preflight_cache_key(),
+            ExecutionRequirements::new(&explicit).preflight_cache_key()
+        );
+        let overridden = target_request(
+            "CARGO_BUILD_TARGET=wasm32-wasip1 cargo build --target ./custom.json",
+            Some("stable"),
+        );
+        assert!(
+            ExecutionRequirements::new(&overridden)
+                .preflight_targets()
+                .is_empty()
+        );
+        let unknown = target_request("CARGO_BUILD_TARGET=wasm32-wasip1 cargo build", None);
+        assert!(
+            ExecutionRequirements::new(&unknown)
+                .preflight_requirement_error()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn named_tool_admission_distinguishes_pending_and_rejects_conflicting_facts() {
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "named-probe-admission",
+            "estimated_cores": 1,
+            "required_runtime": RequiredRuntime::None,
+            "required_tools": ["clang"],
+        }))
+        .unwrap();
+        let requirements = ExecutionRequirements::new(&request);
+        for (present, absent, pending, reason) in [
+            (false, false, false, Some("not_declared")),
+            (true, false, false, None),
+            (false, true, false, Some("probe_failed")),
+            (true, true, false, Some("probe_failed")),
+            (false, false, true, Some("probe_pending")),
+            (true, false, true, Some("probe_pending")),
+            (false, true, true, Some("probe_pending")),
+            (true, true, true, Some("probe_pending")),
+        ] {
+            let names = |included| {
+                if included {
+                    vec!["clang".to_string()]
+                } else {
+                    Vec::new()
+                }
+            };
+            let mut capabilities = WorkerCapabilities {
+                tools_present: names(present),
+                tools_absent: names(absent),
+                tools_pending: names(pending),
+                ..Default::default()
+            };
+            // Another tool's unfinished probe must not reject verified clang.
+            capabilities.tools_pending.push("clang-format".into());
+            let expected = reason.map(|reason| format!("capability_missing:tool:clang:{reason}"));
+            assert_eq!(
+                requirements.tool_mismatch(&capabilities),
+                expected,
+                "present={present}, absent={absent}, pending={pending}"
+            );
+            assert_eq!(
+                requirements.capabilities_satisfied(&capabilities),
+                expected.is_none(),
+                "present={present}, absent={absent}, pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_build_commands_require_driver_evidence_without_explicit_tools() {
+        for command in [
+            "gcc -c source.c",
+            "g++ -c source.cpp",
+            "cc -c source.c",
+            "c++ -c source.cpp",
+            "clang -c source.c",
+            "clang++ -c source.cpp",
+            "make -j2",
+            "cmake --build build",
+            "ninja -C build",
+            "meson compile -C build",
+        ] {
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "native-admission",
+                "command": command,
+                "estimated_cores": 1,
+                "required_runtime": RequiredRuntime::None,
+            }))
+            .unwrap();
+            assert!(request.required_tools.is_empty());
+            assert!(
+                !ExecutionRequirements::new(&request)
+                    .capabilities_satisfied(&WorkerCapabilities::mock_with_rust()),
+                "{command}: a Rust-only worker cannot run this native build"
+            );
+        }
+    }
+
+    #[test]
+    fn native_admission_uses_exact_driver_evidence_and_preserves_explicit_requirements() {
+        let mut request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "native-admission",
+            "command": "cc -c source.c",
+            "estimated_cores": 1,
+            "required_runtime": RequiredRuntime::None,
+            "job_mode": true,
+        }))
+        .unwrap();
+        let mut capabilities = WorkerCapabilities {
+            tools_present: vec!["cc".into()],
+            native_tools: rch_common::types::NativeToolCapabilities {
+                present: vec!["gcc".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            ExecutionRequirements::new(&request)
+                .tool_mismatch(&capabilities)
+                .as_deref(),
+            Some("capability_missing:native_tool:cc:unprobed"),
+            "an operator alias or a different compiler is not evidence for cc"
+        );
+
+        capabilities.native_tools.present.push("cc".into());
+        assert!(ExecutionRequirements::new(&request).capabilities_satisfied(&capabilities));
+        capabilities.native_tools.absent.push("cc".into());
+        assert_eq!(
+            ExecutionRequirements::new(&request)
+                .tool_mismatch(&capabilities)
+                .as_deref(),
+            Some("capability_missing:native_tool:cc:probe_failed")
+        );
+        capabilities.native_tools.pending.push("cc".into());
+        assert_eq!(
+            ExecutionRequirements::new(&request)
+                .tool_mismatch(&capabilities)
+                .as_deref(),
+            Some("capability_missing:native_tool:cc:probe_pending")
+        );
+
+        capabilities.native_tools.absent.clear();
+        capabilities.native_tools.pending.clear();
+        request.required_tools.push("approved-sdk".into());
+        assert_eq!(
+            ExecutionRequirements::new(&request)
+                .tool_mismatch(&capabilities)
+                .as_deref(),
+            Some("capability_missing:tool:approved-sdk:not_declared")
+        );
+        capabilities.tools_present.push("approved-sdk".into());
+        assert!(ExecutionRequirements::new(&request).capabilities_satisfied(&capabilities));
+
+        request.command =
+            Some("CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cc -c source.c".into());
+        capabilities.native_tools.present.clear();
+        assert_eq!(
+            ExecutionRequirements::new(&request)
+                .tool_mismatch(&capabilities)
+                .as_deref(),
+            Some("capability_missing:native_tool:cc:unprobed"),
+            "the hook's managed Cargo settings must not hide the native executable"
+        );
+    }
+
+    #[test]
+    fn native_admission_does_not_attest_custom_paths_or_opaque_wrappers() {
+        for command in [
+            "/opt/toolchain/clang -c source.c",
+            "env PATH=/opt/toolchain/bin clang -c source.c",
+            "sudo -u builder clang -c source.c",
+            "ccache clang -c source.c",
+            "sh -c 'clang -c source.c'",
+            "./run.sh",
+        ] {
+            let mut request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "opaque-native-admission",
+                "command": command,
+                "estimated_cores": 1,
+                "required_runtime": RequiredRuntime::None,
+                "job_mode": true,
+                "required_tools": ["approved-toolchain"],
+            }))
+            .unwrap();
+            assert_eq!(
+                ExecutionRequirements::new(&request)
+                    .tool_mismatch(&WorkerCapabilities::default())
+                    .as_deref(),
+                Some("capability_missing:tool:approved-toolchain:not_declared"),
+                "{command}"
+            );
+            let capabilities = WorkerCapabilities {
+                tools_present: vec!["approved-toolchain".into()],
+                ..Default::default()
+            };
+            assert!(
+                ExecutionRequirements::new(&request).capabilities_satisfied(&capabilities),
+                "{command}: PATH probes do not attest an opaque executable"
+            );
+
+            request.required_tools.clear();
+            assert!(
+                ExecutionRequirements::new(&request)
+                    .capabilities_satisfied(&WorkerCapabilities::default()),
+                "{command}: the existing opaque-command contract remains unchanged"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn named_tool_pending_refresh_replaces_stale_verified_snapshot() {
+        let _guard = test_guard!();
+        let worker = make_worker(
+            "named-probe-refresh",
+            make_assessment(PressureState::Healthy, Some(50.0)),
+        )
+        .await;
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "named-probe-refresh",
+            "estimated_cores": 1,
+            "required_runtime": RequiredRuntime::None,
+            "required_tools": ["clang"],
+        }))
+        .unwrap();
+        let requirements = ExecutionRequirements::new(&request);
+        let verified = WorkerCapabilities {
+            tools_present: vec!["clang".into()],
+            ..Default::default()
+        };
+        worker.set_capabilities(verified.clone()).await;
+        assert!(requirements.capabilities_satisfied(&worker.capabilities().await));
+
+        worker
+            .set_capabilities(WorkerCapabilities {
+                tools_pending: vec!["clang".into()],
+                ..Default::default()
+            })
+            .await;
+        let pending = worker.capabilities().await;
+        assert!(pending.tools_present.is_empty());
+        assert!(pending.tools_absent.is_empty());
+        assert!(!requirements.capabilities_satisfied(&pending));
+        assert_eq!(
+            requirements.tool_mismatch(&pending).as_deref(),
+            Some("capability_missing:tool:clang:probe_pending")
+        );
+
+        worker.set_capabilities(verified).await;
+        let refreshed = worker.capabilities().await;
+        assert!(refreshed.tools_pending.is_empty());
+        assert!(requirements.capabilities_satisfied(&refreshed));
+    }
+
+    #[test]
+    fn component_admission_distinguishes_absent_and_unresolved_command_pins() {
+        for (command, expected) in [
+            (
+                "RUSTUP_TOOLCHAIN=stable cargo +nightly clippy",
+                Some("nightly"),
+            ),
+            ("env 'RUSTUP_TOOLCHAIN=beta' cargo clippy", Some("beta")),
+            (
+                "cargo clippy -- RUSTUP_TOOLCHAIN=payload",
+                Some("project-pin"),
+            ),
+            ("cargo +--help clippy", None),
+            ("env RUSTUP_TOOLCHAIN=--help cargo clippy", None),
+            ("env -u RUSTUP_TOOLCHAIN cargo clippy", None),
+            ("env env RUSTUP_TOOLCHAIN=nightly cargo clippy", None),
+            ("timeout 10 cargo +nightly clippy", None),
+        ] {
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "command-pin-test",
+                "estimated_cores": 1,
+                "command": command,
+                "toolchain": ToolchainInfo::new("project-pin", None, ""),
+            }))
+            .unwrap();
+            assert_eq!(
+                required_component_toolchain(&request),
+                expected.map(str::to_owned),
+                "{command}"
+            );
+        }
+    }
+
     fn make_assessment(state: PressureState, disk_free_gb: Option<f64>) -> PressureAssessment {
         PressureAssessment {
             state,
@@ -426,6 +1380,7 @@ mod tests {
             memory_pressure: None,
             telemetry_age_secs: Some(5),
             telemetry_fresh: true,
+            telemetry_received_at_unix_ms: None,
             evaluated_at_unix_ms: 1000,
         }
     }

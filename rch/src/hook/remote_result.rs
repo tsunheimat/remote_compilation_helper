@@ -47,15 +47,40 @@ pub(super) struct RemoteExecutionResult {
     pub(super) result_dirs: Vec<ExecResultDirStat>,
     /// Actual source/output filesystems that must recover after a disk fault.
     pub(super) disk_roots: Vec<String>,
+    /// Total allocated output high water from a confirmed worker receipt.
+    pub(super) disk_peak_output_bytes: Option<u64>,
+    pub(super) disk_observation: Option<rch_common::BuildDiskObservation>,
     /// Opt-in Cargo stdout, released only after daemon acknowledgment. A
     /// delivery failure supplies no caller-local success records.
     pub(super) cargo_stdout: Option<Vec<u8>>,
+    /// Completed source preparation. No command ran when this is present.
+    pub(super) source_sync: Option<SourceSyncReport>,
+}
+
+/// One admitted source root uploaded by a source-only invocation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SourceSyncRoot {
+    pub(super) local_root: PathBuf,
+    pub(super) remote_root: String,
+    /// `full` or `workspace_metadata`, matching the admitted closure plan.
+    pub(super) mode: String,
+}
+
+/// Complete upload checkpoint, also retained for interrupted release recovery.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SourceSyncReport {
+    pub(super) roots: Vec<SourceSyncRoot>,
 }
 
 /// Collection outcome of one declared job result directory (bd-uoh4x).
 #[derive(Debug, Clone, serde::Serialize)]
 pub(super) struct ExecResultDirStat {
     pub path: String,
+    /// Exact worker source and caller destination for this collection.
+    pub remote_source: String,
+    pub local_destination: String,
     pub files: u64,
     pub bytes: u64,
     /// "ok" or a short failure classification ("missing", "transfer_failed").
@@ -123,6 +148,15 @@ pub(super) struct ExecOutputSink {
     execution_details: std::cell::RefCell<Option<serde_json::Value>>,
 }
 
+/// Source-only success extends the usual envelope without inventing a command
+/// exit code or artifact collection results for work that was never executed.
+#[derive(Debug, serde::Serialize)]
+struct SourceSyncResultEnvelope<'a> {
+    #[serde(flatten)]
+    execution: &'a ExecResultEnvelope<'a>,
+    source_sync: &'a SourceSyncReport,
+}
+
 impl ExecOutputSink {
     #[cfg(test)]
     pub(super) fn new(machine: bool, path: Option<PathBuf>) -> Self {
@@ -183,6 +217,20 @@ pub(super) fn record_exec_details(result: &impl serde::Serialize) -> anyhow::Res
 /// Failure to publish a requested result file is a control failure, never an
 /// invitation to replay the command whose result was already observed.
 pub(super) fn emit_exec_envelope(env: &ExecResultEnvelope<'_>) {
+    emit_serialized_envelope(env);
+}
+
+pub(super) fn emit_source_sync_envelope(
+    env: &ExecResultEnvelope<'_>,
+    source_sync: &SourceSyncReport,
+) {
+    emit_serialized_envelope(&SourceSyncResultEnvelope {
+        execution: env,
+        source_sync,
+    });
+}
+
+fn emit_serialized_envelope(env: &impl serde::Serialize) {
     let result = EXEC_OUTPUT.try_with(|sink| {
         sink.emitted.set(true);
         let mut envelope = serde_json::to_value(env)?;
@@ -380,9 +428,7 @@ pub(super) fn signal_name(signal: i32) -> &'static str {
         1 => "SIGHUP",
         2 => "SIGINT",
         3 => "SIGQUIT",
-        // 4/7: CPU-capability faults (bd-68hon) — an Ivy-Bridge-class
-        // worker executing x86-64-v3 codegen dies by SIGILL; logging
-        // it as UNKNOWN hid the real cause behind "exit 132".
+        // Name these signals without inferring their cause from the exit code.
         4 => "SIGILL",
         6 => "SIGABRT",
         7 => "SIGBUS",
@@ -395,43 +441,56 @@ pub(super) fn signal_name(signal: i32) -> &'static str {
     }
 }
 
-/// Whether a signal indicates a WORKER CPU-CAPABILITY fault rather than
-/// resource exhaustion (bd-68hon): SIGILL means the worker's CPU cannot
-/// execute the build's codegen (e.g. AVX2 on a pre-v3 microarch). The
-/// build is fine; the WORKER is incompatible — quarantine it and retry
-/// on any other worker, instead of the OOM heuristic of "retry bigger".
-pub(super) const fn is_cpu_capability_signal(signal: i32) -> bool {
+/// Whether an observed signal requires runtime health recovery. SIGILL can be
+/// caused by the application, toolchain, execution environment or CPU features;
+/// it cannot diagnose missing AVX2 or justify permanent administrative disable.
+pub(super) const fn is_runtime_fault_signal(signal: i32) -> bool {
     signal == 4
 }
 
-/// Detect a build-tool-WRAPPED CPU-capability signal death.
+/// Detect a Cargo-wrapped SIGILL without asserting a CPU-capability diagnosis.
 ///
 /// Live verification against ovh-b (2026-08-09) showed the incident-class
 /// fault never reaches the exit-code arm: when a build script or proc-macro
 /// dies by SIGILL, cargo does NOT propagate 128+N — it prints
 /// `process didn't exit successfully: `…` (signal: 4, SIGILL: illegal
-/// instruction)` and exits 101, so the CPU-capability fault masquerades as
-/// an ordinary build failure and the worker is never quarantined.
+/// instruction)` and exits 101, hiding the signal behind a build failure.
 ///
 /// Sniff cargo's diagnostic line instead. Both markers must appear on the
 /// SAME line so incidental strings in test output cannot spoof a quarantine,
-/// and a zero exit never classifies.
-pub(super) fn wrapped_cpu_capability_signal(exit_code: i32, output: &str) -> Option<i32> {
-    if exit_code == 0 {
+/// and only Cargo's failure exit 101 classifies.
+///
+/// Only SIGILL enters this recovery class, exactly as for the exit-code arm
+/// ([`is_runtime_fault_signal`]). SIGBUS means a bad memory access: almost
+/// always a truncated mmap, a full tmpfs or an I/O error, sometimes a bug in
+/// the project under test. Counting it here quarantined ts1 (which has AVX2)
+/// on 2026-11-08, when a frankensqlite `fsqlite-vfs` lib test died with
+/// SIGBUS and the hook recorded a fixed "build-script SIGILL" reason.
+pub(super) fn wrapped_runtime_fault_signal(exit_code: i32, output: &str) -> Option<i32> {
+    if exit_code != EXIT_TEST_FAILURES {
         return None;
     }
-    for line in output.lines() {
-        if !line.contains("didn't exit successfully") {
-            continue;
-        }
-        if line.contains("(signal: 4, SIGILL") {
-            return Some(4);
-        }
-        if line.contains("(signal: 7, SIGBUS") {
-            return Some(7);
-        }
-    }
-    None
+    output
+        .lines()
+        .any(|line| {
+            line.contains("didn't exit successfully") && line.contains("(signal: 4, SIGILL")
+        })
+        .then_some(4)
+}
+
+/// Decide health reporting before release, while admission ownership is live.
+/// A deadline-enforced result cannot turn an earlier diagnostic into a new
+/// runtime incident. Successful fixtures and ordinary failed tests never do so.
+pub(super) fn remote_result_requires_runtime_recovery(
+    result: &RemoteExecutionResult,
+    kind: Option<CompilationKind>,
+) -> bool {
+    // A job's program owns its exit status. Even SIGILL-shaped output from
+    // an arbitrary job cannot establish that the worker's compiler failed.
+    kind != Some(CompilationKind::Job)
+        && !result.deadline_triggered
+        && (is_signal_killed(result.exit_code).is_some_and(is_runtime_fault_signal)
+            || wrapped_runtime_fault_signal(result.exit_code, &result.stderr).is_some())
 }
 
 /// Whether a completed non-zero remote result blames the WORKER rather than
@@ -455,8 +514,8 @@ pub(super) fn remote_failure_is_worker_fault(stderr: &str, exit_code: i32) -> bo
     }
     is_toolchain_failure(stderr, exit_code)
         || detect_worker_system_dependency_failure(stderr, exit_code).is_some()
-        || is_signal_killed(exit_code).is_some_and(is_cpu_capability_signal)
-        || wrapped_cpu_capability_signal(exit_code, stderr).is_some()
+        || is_signal_killed(exit_code).is_some_and(is_runtime_fault_signal)
+        || wrapped_runtime_fault_signal(exit_code, stderr).is_some()
         || remote_failure_is_disk_full(stderr, exit_code)
 }
 
@@ -528,28 +587,163 @@ fn extract_workspace_package_field(line: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod source_sync_output_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn source_sync_and_execution_results_keep_their_own_output_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_path = directory.path().join("source.json");
+        let execution_path = directory.path().join("execution.json");
+        let report = SourceSyncReport {
+            roots: vec![SourceSyncRoot {
+                local_root: PathBuf::from("/work/app"),
+                remote_root: "/data/projects/app".into(),
+                mode: "full".into(),
+            }],
+        };
+        let envelope = ExecResultEnvelope {
+            api_version: "1.0",
+            command: "cargo build",
+            outcome: "synced",
+            location: "remote",
+            fallback_reason: None,
+            worker_id: Some("worker-a"),
+            remote_exit_code: None,
+            duration_ms: Some(1),
+            timing: None,
+            result_dirs: None,
+            error_code: None,
+            admission: None,
+        };
+        let source = EXEC_OUTPUT.scope(
+            ExecOutputSink::new(false, Some(source_path.clone())),
+            async {
+                record_exec_details(&serde_json::json!({"owner": "source"})).unwrap();
+                tokio::task::yield_now().await;
+                emit_source_sync_envelope(&envelope, &report);
+                assert!(exec_envelope_emitted());
+            },
+        );
+        let execution = EXEC_OUTPUT.scope(
+            ExecOutputSink::new(false, Some(execution_path.clone())),
+            async {
+                tokio::task::yield_now().await;
+                emit_exec_envelope(&envelope);
+                assert!(exec_envelope_emitted());
+            },
+        );
+        tokio::join!(source, execution);
+        let source: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(source_path).unwrap()).unwrap();
+        let execution: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(execution_path).unwrap()).unwrap();
+        assert_eq!(
+            source["source_sync"]["roots"][0]["remote_root"],
+            "/data/projects/app"
+        );
+        assert_eq!(source["execution_details"]["owner"], "source");
+        assert!(execution.get("source_sync").is_none());
+        assert!(execution.get("execution_details").is_none());
+        assert!(!exec_envelope_emitted());
+    }
+
+    #[test]
+    fn source_sync_output_reports_each_root_without_claiming_command_execution() {
+        let report = SourceSyncReport {
+            roots: vec![
+                SourceSyncRoot {
+                    local_root: PathBuf::from("/work/app"),
+                    remote_root: "/data/projects/app".into(),
+                    mode: "full".into(),
+                },
+                SourceSyncRoot {
+                    local_root: PathBuf::from("/work/workspace"),
+                    remote_root: "/data/projects/workspace".into(),
+                    mode: "workspace_metadata".into(),
+                },
+            ],
+        };
+        let envelope = ExecResultEnvelope {
+            api_version: "1.0",
+            command: "cargo build --release",
+            outcome: "synced",
+            location: "remote",
+            fallback_reason: None,
+            worker_id: Some("worker-a"),
+            remote_exit_code: None,
+            duration_ms: Some(125),
+            timing: None,
+            result_dirs: None,
+            error_code: None,
+            admission: None,
+        };
+        let output = serde_json::to_value(SourceSyncResultEnvelope {
+            execution: &envelope,
+            source_sync: &report,
+        })
+        .unwrap();
+        assert_eq!(output["outcome"], "synced");
+        assert_eq!(output["command"], "cargo build --release");
+        assert_eq!(output["worker_id"], "worker-a");
+        assert!(output.get("remote_exit_code").is_none());
+        assert!(output.get("result_dirs").is_none());
+        assert_eq!(
+            serde_json::from_value::<SourceSyncReport>(output["source_sync"].clone()).unwrap(),
+            report
+        );
+        assert!(
+            serde_json::to_value(&envelope)
+                .unwrap()
+                .get("source_sync")
+                .is_none(),
+            "ordinary envelopes retain their existing shape"
+        );
+    }
+}
+
+#[cfg(test)]
 mod wrapped_signal_tests {
-    use super::wrapped_cpu_capability_signal;
+    use super::wrapped_runtime_fault_signal;
 
     const CARGO_SIGILL_LINE: &str = "  process didn't exit successfully: `/data/projects/avx2probe/.rch-target-ovh-b-pool-75509f/debug/build/avx2probe/b03d/out/build_script_build` (signal: 4, SIGILL: illegal instruction)";
 
     #[test]
     fn detects_cargo_wrapped_build_script_sigill_at_exit_101() {
         assert_eq!(
-            wrapped_cpu_capability_signal(101, CARGO_SIGILL_LINE),
+            wrapped_runtime_fault_signal(101, CARGO_SIGILL_LINE),
             Some(4)
         );
     }
 
+    /// The 2026-11-08 ts1 incident: a lib test died with SIGBUS on a worker
+    /// with AVX2. That is not a CPU-capability fault and must not quarantine.
     #[test]
-    fn detects_cargo_wrapped_sigbus() {
-        let line = "process didn't exit successfully: `rustc …` (signal: 7, SIGBUS: access to undefined memory)";
-        assert_eq!(wrapped_cpu_capability_signal(101, line), Some(7));
+    fn cargo_wrapped_sigbus_is_not_a_cpu_capability_fault() {
+        let test_binary = "process didn't exit successfully: `/data/projects/frankensqlite/.rch-target-ts1-pool-1f2e/debug/deps/fsqlite_vfs-0c1d2e3f4a5b6c7d` (signal: 7, SIGBUS: access to undefined memory)";
+        assert_eq!(wrapped_runtime_fault_signal(101, test_binary), None);
+        let build_script = "  process didn't exit successfully: `/data/projects/p/target/debug/build/p-1a2b/build-script-build` (signal: 7, SIGBUS: access to undefined memory)";
+        assert_eq!(wrapped_runtime_fault_signal(101, build_script), None);
+        assert!(
+            !super::remote_failure_is_worker_fault(test_binary, 101),
+            "SIGBUS alone is not a CPU-capability worker fault"
+        );
+    }
+
+    #[test]
+    fn sigill_still_classifies_when_a_sigbus_line_precedes_it() {
+        let output = format!(
+            "process didn't exit successfully: `t` (signal: 7, SIGBUS: access to undefined memory)\n{CARGO_SIGILL_LINE}"
+        );
+        assert_eq!(wrapped_runtime_fault_signal(101, &output), Some(4));
+        assert!(super::remote_failure_is_worker_fault(&output, 101));
     }
 
     #[test]
     fn zero_exit_never_classifies_even_with_marker() {
-        assert_eq!(wrapped_cpu_capability_signal(0, CARGO_SIGILL_LINE), None);
+        assert_eq!(wrapped_runtime_fault_signal(0, CARGO_SIGILL_LINE), None);
+        assert_eq!(wrapped_runtime_fault_signal(137, CARGO_SIGILL_LINE), None);
+        assert_eq!(wrapped_runtime_fault_signal(1, CARGO_SIGILL_LINE), None);
     }
 
     #[test]
@@ -558,19 +752,19 @@ mod wrapped_signal_tests {
         // mentions the signal marker without cargo's process-death prefix.
         let output =
             "left: `didn't exit successfully`\nright: `(signal: 4, SIGILL: illegal instruction)`";
-        assert_eq!(wrapped_cpu_capability_signal(101, output), None);
+        assert_eq!(wrapped_runtime_fault_signal(101, output), None);
     }
 
     #[test]
     fn other_signals_in_marker_do_not_classify() {
         // SIGKILL (OOM) stays with the resource-exhaustion handling.
         let line = "process didn't exit successfully: `rustc …` (signal: 9, SIGKILL: kill)";
-        assert_eq!(wrapped_cpu_capability_signal(101, line), None);
+        assert_eq!(wrapped_runtime_fault_signal(101, line), None);
     }
 
     #[test]
     fn ordinary_build_error_output_does_not_classify() {
         let output = "error[E0308]: mismatched types\n --> src/main.rs:1:1";
-        assert_eq!(wrapped_cpu_capability_signal(101, output), None);
+        assert_eq!(wrapped_runtime_fault_signal(101, output), None);
     }
 }

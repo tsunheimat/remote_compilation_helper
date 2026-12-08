@@ -15,6 +15,8 @@
 //! failure classes operators kept conflating.
 
 use crate::incident::IncidentReasonCode;
+use crate::patterns::NATIVE_BUILD_TOOLS;
+use crate::types::NativeToolCapabilities;
 use crate::worker_facts::{
     DiskRootFacts, RuntimeFacts, RustFacts, WorkerBinaryFacts, derive_target_triple,
 };
@@ -51,9 +53,10 @@ pub enum ToolProbeError {
 /// a capability-probe hat. Declaring the argv in operator config keeps the set
 /// of commands a worker will run for a probe finite and reviewable.
 ///
-/// Verification is by EXIT STATUS: zero means present, anything else — missing
-/// binary, error exit, signal — means absent. Output is discarded so a chatty
-/// tool cannot corrupt the fact stream.
+/// Verification is by EXIT STATUS: a completed zero exit means present; a
+/// missing binary, error exit, or signal means absent. A deadline or an
+/// inconclusive wait supplies neither fact and remains pending. Output is
+/// discarded so a chatty tool cannot corrupt the fact stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedToolProbe {
     /// The name selection and `--require-tool` refer to.
@@ -126,12 +129,18 @@ impl TryFrom<&crate::types::WorkerToolProbe> for NamedToolProbe {
 pub struct ProbeSpec {
     /// SSH login user the probe runs as.
     pub remote_user: String,
-    /// Exact path to the `rch-wkr` binary RCH will invoke.
-    pub rch_wkr_path: String,
+    /// Fixed locations of the deployed `rch-wkr`, in the order the probe tries
+    /// them (never PATH-resolved). The first regular executable file is probed
+    /// and reported as the `rch_wkr_path` fact. A leading `~/` expands to the
+    /// remote user's `$HOME` on the worker; nothing guesses the home locally.
+    pub rch_wkr_paths: Vec<String>,
     /// Exact path to `cargo`, if known (else the probe tries `command -v`).
     pub cargo_path: Option<String>,
     /// Exact path to `rustup`, if known.
     pub rustup_path: Option<String>,
+    /// Collect per-toolchain installed components for component admission.
+    /// Consumers that do not assess components can omit this inventory.
+    pub rust_components: bool,
     /// Disk roots whose capacity to report (temp root, build roots, cargo home).
     pub disk_roots: Vec<String>,
     /// Operator-declared named tool probes for this worker.
@@ -139,15 +148,29 @@ pub struct ProbeSpec {
 }
 
 impl ProbeSpec {
+    /// A spec that probes `rch-wkr` at exactly one path.
     #[must_use]
     pub fn new(remote_user: impl Into<String>, rch_wkr_path: impl Into<String>) -> Self {
         Self {
             remote_user: remote_user.into(),
-            rch_wkr_path: rch_wkr_path.into(),
+            rch_wkr_paths: vec![rch_wkr_path.into()],
             cargo_path: None,
             rustup_path: None,
+            rust_components: true,
             disk_roots: Vec::new(),
             tools: Vec::new(),
+        }
+    }
+
+    /// A spec for a configured worker: probes the locations RCH deploys
+    /// `rch-wkr` to on a host of `declared_os` (see
+    /// [`remote_worker_binary_paths`]). Single source of truth for the daemon's
+    /// bypass-recovery prober and the `rch self-test --smoke` scenarios.
+    #[must_use]
+    pub fn for_worker(remote_user: &str, declared_os: Option<&str>) -> Self {
+        Self {
+            rch_wkr_paths: remote_worker_binary_paths(remote_user, declared_os),
+            ..Self::new(remote_user, String::new())
         }
     }
 
@@ -164,27 +187,78 @@ fn shq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The canonical ABSOLUTE path to the deployed `rch-wkr` binary for a remote
-/// user and host OS. Unix workers use `/root` or `/home/<user>`; Windows workers
-/// run under Git Bash and use `/c/Users/<user>` plus the native `.exe` suffix.
-/// The probe script shell-quotes this path, so it MUST be absolute: a literal
-/// `~/.local/bin/...` would be single-quoted and never expand, making `[ -x ... ]`
-/// fail and every worker look like it has a missing binary. Single source of
-/// truth for both the daemon bypass-recovery prober and the
-/// `rch self-test --smoke` capability scenario.
-#[must_use]
-pub fn remote_worker_binary_path(user: &str, declared_os: Option<&str>) -> String {
-    if declared_os.is_some_and(|os| os.eq_ignore_ascii_case("windows")) {
-        return format!("/c/Users/{user}/.local/bin/rch-wkr.exe");
+/// Shell-quote a probe path, expanding a leading `~/` to the remote `$HOME`.
+///
+/// A fully single-quoted `~/...` would never expand, so `[ -x ... ]` would fail
+/// and every worker would look like it has a missing binary. The home part is
+/// emitted as `"${HOME:-}"` (one word whatever the home contains, and safe under
+/// the script's `set -u`); the rest stays single-quoted and literal.
+fn shq_path(path: &str) -> String {
+    match path.strip_prefix("~/") {
+        Some(rest) => format!("\"${{HOME:-}}\"{}", shq(&format!("/{rest}"))),
+        None => shq(path),
     }
-
-    let home = if user == "root" {
-        "/root".to_string()
-    } else {
-        format!("/home/{user}")
-    };
-    format!("{home}/.local/bin/rch-wkr")
 }
+
+/// Validate rustup's one selected executable path before invoking it. Native
+/// Windows rustup prints drive/UNC paths and CRLF even under Git Bash/MSYS;
+/// normalize those separators without changing backslashes in POSIX paths.
+/// The function runs in a command substitution so its variables stay private.
+const CARGO_PROBE_PATH_HELPER: &str = r#"
+rch_cargo_probe_path() {
+    p=$1
+    cr=$(printf '\r')
+    p=${p%"$cr"}
+    case "$p" in
+        ''|*"$cr"*|*'
+'*) return 1 ;;
+        [a-zA-Z]:[\\/]*|'\\'*) printf '%s' "$p" | tr '\\' '/' ;;
+        /*) printf '%s' "$p" ;;
+        *) return 1 ;;
+    esac
+}
+"#;
+
+/// Where RCH deploys `rch-wkr` on a worker, in the order the capability probe
+/// tries them.
+///
+/// Unix: `/usr/local/bin/rch-wkr`, then `~/.local/bin/rch-wkr`. That is the
+/// order `rch workers setup` installs in (`/usr/local/bin` when the SSH user can
+/// write there), and `~/.local/bin` is where `rch fleet deploy` installs and
+/// where the daemon falls back to. The home is resolved on the worker: guessing
+/// `/home/<user>` (or `/root`) locally was wrong on macOS (`/Users/<user>`,
+/// root's `/var/root`) and for any Linux account whose home lives elsewhere, so
+/// the binary looked missing there and bypass recovery never readmitted the
+/// worker (#116). Windows workers run under Git Bash and use `/c/Users/<user>`
+/// plus the native `.exe` suffix.
+#[must_use]
+pub fn remote_worker_binary_paths(user: &str, declared_os: Option<&str>) -> Vec<String> {
+    if declared_os.is_some_and(|os| os.eq_ignore_ascii_case("windows")) {
+        return vec![format!("/c/Users/{user}/.local/bin/rch-wkr.exe")];
+    }
+    vec![
+        "/usr/local/bin/rch-wkr".to_string(),
+        "~/.local/bin/rch-wkr".to_string(),
+    ]
+}
+
+/// Awk statements that set `s`, how far a `df -P` data line's count columns
+/// sit to the right of where a one-word filesystem name puts them.
+///
+/// The counts start at the first field after the name that begins three count
+/// fields followed by a capacity field: three numbers (the available figure
+/// may be negative) and `N%` or `-`, or, where df has no figures at all, four
+/// `-`. Taking merely the first number misreads a name with a numeric word,
+/// such as a CIFS share `//nas/Backup 2024`, whose `2024` became the size. The
+/// counts are all numbers or all `-`, never a mix: otherwise Git Bash's
+/// figureless `df -Pi` line for a numbered name (`D:/Backup 2024 - - - - /d`)
+/// matched at the name's `2024`, which became the inode pool. A line without
+/// either shape falls back to the first number or `-`, and then to no shift.
+const DF_COUNT_SHIFT: &str = "s=-1; n=\"^-?[0-9]+$\"; \
+    for(c=2;c+3<=NF;c++) if(($c~n&&$(c+1)~n&&$(c+2)~n&&$(c+3)~/^([0-9]+%|-)$/) \
+    ||($c==\"-\"&&$(c+1)==\"-\"&&$(c+2)==\"-\"&&$(c+3)==\"-\")){s=c-2; break}; \
+    if(s<0) for(c=2;c<=NF;c++) if($c~/^([0-9]+|-)$/){s=c-2; break}; \
+    if(s<0) s=0;";
 
 /// Build the capability-probe shell script. It is intentionally fail-soft:
 /// every probe that errors simply omits its fact line, so a missing rustup or a
@@ -192,7 +266,12 @@ pub fn remote_worker_binary_path(user: &str, declared_os: Option<&str>) -> Strin
 /// crash (reachability).
 #[must_use]
 pub fn build_capability_probe_script(spec: &ProbeSpec) -> String {
-    let wkr = shq(&spec.rch_wkr_path);
+    let wkr_candidates = spec
+        .rch_wkr_paths
+        .iter()
+        .map(|path| shq_path(path))
+        .collect::<Vec<_>>()
+        .join(" ");
     let cargo = spec
         .cargo_path
         .as_deref()
@@ -204,19 +283,47 @@ pub fn build_capability_probe_script(spec: &ProbeSpec) -> String {
 
     let mut s = String::new();
     s.push_str("set -u; P='RCH_FACT '; ");
+    // A dual-role worker may have both PATH and toolchain Cargo shims. Probe
+    // their managed execution environment, not a caller-supplied bare bypass.
+    s.push_str(&crate::exec_policy::managed_cargo_shell_exports());
     // Host facts.
     s.push_str("printf '%sos=%s\\n' \"$P\" \"$(uname -s | tr 'A-Z' 'a-z')\"; ");
     s.push_str("printf '%sarch=%s\\n' \"$P\" \"$(uname -m)\"; ");
     s.push_str("printf '%suser=%s\\n' \"$P\" \"$(id -un 2>/dev/null)\"; ");
-    // Worker binary at the EXACT path (version + protocol). Absent => broken.
-    s.push_str(&format!("printf '%srch_wkr_path=%s\\n' \"$P\" {wkr}; "));
+    // Worker binary at the first EXACT deployed location that holds an
+    // executable file (version + protocol). The fact names the binary probed,
+    // or every location tried when none exists. Absent version => broken.
+    s.push_str("w=''; ws=''; ");
+    if !wkr_candidates.is_empty() {
+        s.push_str(&format!(
+            "for c in {wkr_candidates}; do ws=\"${{ws:+$ws or }}$c\"; \
+             if [ -z \"$w\" ] && [ -f \"$c\" ] && [ -x \"$c\" ]; then w=$c; fi; done; "
+        ));
+    }
+    s.push_str("printf '%srch_wkr_path=%s\\n' \"$P\" \"${w:-$ws}\"; ");
+    s.push_str(
+        "if [ -n \"$w\" ]; then v=$(\"$w\" --version 2>/dev/null) && printf '%sworker_version=%s\\n' \"$P\" \"$v\"; \
+         pr=$(\"$w\" --protocol-version 2>/dev/null) && printf '%sworker_protocol=%s\\n' \"$P\" \"$pr\"; fi; ",
+    );
+    // The PATH shim can resolve cargo-rch-real without touching the direct
+    // toolchain wrapper. Require both execution paths when rustup is present;
+    // otherwise a broken direct Cargo could pass smoke/recovery admission.
+    // Discover rustup separately from running it: a discovered but broken
+    // resolver must not be mistaken for a standalone Cargo installation.
+    // All commands remain inside the caller's existing whole-probe deadline.
+    s.push_str(CARGO_PROBE_PATH_HELPER);
     s.push_str(&format!(
-        "if [ -x {wkr} ]; then v=$({wkr} --version 2>/dev/null) && printf '%sworker_version=%s\\n' \"$P\" \"$v\"; \
-         pr=$({wkr} --protocol-version 2>/dev/null) && printf '%sworker_protocol=%s\\n' \"$P\" \"$pr\"; fi; "
-    ));
-    // Cargo / rust.
-    s.push_str(&format!(
-        "cv=$({cargo} --version 2>/dev/null) && printf '%scargo_version=%s\\n' \"$P\" \"$cv\"; "
+        r#"if cv=$({cargo} --version 2>/dev/null); then
+    cargo_ok=1
+    if command -v {rustup} >/dev/null 2>&1; then
+        if ! selected_cargo=$({rustup} which cargo 2>/dev/null) ||
+           ! selected_cargo=$(rch_cargo_probe_path "$selected_cargo") ||
+           ! "$selected_cargo" --version >/dev/null 2>&1; then
+            cargo_ok=0
+        fi
+    fi
+    if [ "$cargo_ok" = 1 ]; then printf '%scargo_version=%s\n' "$P" "$cv"; fi
+fi; "#
     ));
     // Toolchains + installed targets via rustup (each on its own fact line).
     s.push_str(&format!(
@@ -240,14 +347,16 @@ pub fn build_capability_probe_script(spec: &ProbeSpec) -> String {
     // best-effort: a toolchain that cannot be queried simply contributes no
     // component facts, which reads downstream as "not known to have it" rather
     // than as "known to lack it".
-    s.push_str(&format!(
-        "for tc in $({rustup} toolchain list 2>/dev/null | awk '{{print $1}}'); do \
+    if spec.rust_components {
+        s.push_str(&format!(
+            "for tc in $({rustup} toolchain list 2>/dev/null | awk '{{print $1}}'); do \
            rh=$({rustup} run \"$tc\" rustc -vV 2>/dev/null | awk '$1 == \"host:\" {{print $2; exit}}'); \
            {rustup} component list --installed --toolchain \"$tc\" 2>/dev/null \
              | awk -v p=\"$P\" -v t=\"$tc\" -v h=\"$rh\" \
                  '{{n=$1; if (h != \"\") sub(\"-\" h \"$\", \"\", n); print p\"component=\"t\":\"n}}'; \
          done; "
-    ));
+        ));
+    }
     // JS runtimes (PATH-resolved is acceptable for these advisory facts).
     s.push_str("bv=$(bun --version 2>/dev/null) && printf '%sbun_version=%s\\n' \"$P\" \"$bv\"; ");
     s.push_str(
@@ -272,6 +381,15 @@ pub fn build_capability_probe_script(spec: &ProbeSpec) -> String {
            nixv=$(nix --version 2>/dev/null) && printf '%snix_version=%s\\n' \"$P\" \"$nixv\"; \
          fi; ",
     );
+    // Fixed native tools have their own fact namespace. A named operator probe
+    // at a custom path cannot attest the executable a bare compiler invokes.
+    for tool in NATIVE_BUILD_TOOLS {
+        let name = shq(tool);
+        s.push_str(&format!(
+            "if {name} '--version' >/dev/null 2>&1; then printf '%snative_tool=%s\\n' \"$P\" {name}; \
+             else printf '%snative_tool_absent=%s\\n' \"$P\" {name}; fi; "
+        ));
+    }
     // Operator-declared named tools. Each is the exact argv from worker config,
     // run as this (already configured) user with output discarded — verification
     // is the EXIT STATUS, and a chatty tool must not be able to inject fact
@@ -293,10 +411,29 @@ pub fn build_capability_probe_script(spec: &ProbeSpec) -> String {
              else printf '%stool_absent=%s\\n' \"$P\" {name}; fi; "
         ));
     }
-    // Disk roots: path;total_kb;avail_kb;avail_inodes (df -Pk and df -Pi).
+    // Disk roots: path;total_kb;avail_kb;avail_inodes;total_inodes (df -Pk
+    // and df -Pi). The inode total tells a filesystem without a fixed inode
+    // pool (btrfs reports 0, Git Bash reports `-`) apart from one whose pool
+    // is exhausted; both report zero free inodes. A failed `df -Pk` emits no
+    // line, and a failed `df -Pi` leaves both inode fields empty, so the field
+    // count never shifts.
+    // GNU and BusyBox `df -Pi` print only inode columns (`Filesystem Inodes
+    // IUsed IFree IUse% Mounted on`, headers possibly localized), so free
+    // inodes are column 4 and the pool size column 2. macOS/BSD `df -Pi`
+    // keeps the 512-byte block columns and appends `iused ifree %iused`, where
+    // columns 4 and 2 are free and total blocks; that layout is recognized by
+    // its `iused`/`ifree` headers without an `Inodes` header, and its pool size
+    // is `iused + ifree` (statvfs `f_files`).
+    // Column numbers count from the first count column, not from the line
+    // start: a filesystem name can contain spaces (macOS `map auto_home`, Git
+    // Bash `C:/Program Files/Git`, a Windows temp dir under a user name with
+    // a space), which shifts every column to the right. See `DF_COUNT_SHIFT`
+    // for how the first count column is found. A mount point with spaces is
+    // the last column and shifts nothing.
     // A configured future build directory may not exist yet. Measure its
     // closest existing ancestor, preserving the requested root in the fact,
     // so disk recovery can require evidence for every configured location.
+    let shift = DF_COUNT_SHIFT;
     for root in &spec.disk_roots {
         let q = shq(root);
         s.push_str(&format!(
@@ -306,9 +443,16 @@ pub fn build_capability_probe_script(spec: &ProbeSpec) -> String {
                [ \"$parent\" != \"$rp\" ] || break; rp=$parent; \
              done; \
              if [ -d \"$rp\" ]; then \
-               b=$(df -Pk \"$rp\" 2>/dev/null | awk 'NR==2{{print $2\";\"$4}}'); \
-               i=$(df -Pi \"$rp\" 2>/dev/null | awk 'NR==2{{print $4}}'); \
-               printf '%sdisk=%s;%s;%s\\n' \"$P\" {q} \"$b\" \"$i\"; \
+               b=$(df -Pk \"$rp\" 2>/dev/null | awk 'NR==2{{{shift} \
+                 print $(2+s)\";\"$(4+s)}}'); \
+               i=$(df -Pi \"$rp\" 2>/dev/null | awk 'NR==1{{for(c=1;c<=NF;c++){{h=tolower($c); \
+                 if(h==\"iused\")u=c; else if(h==\"ifree\")f=c; else if(h==\"inodes\")t=c}}}} \
+                 NR==2{{{shift} \
+                 if(u&&f&&!t)printf \"%s;%.0f\\n\",$(f+s),$(u+s)+$(f+s); \
+                 else print $(4+s)\";\"$(2+s)}}'); \
+               if [ -n \"$b\" ]; then \
+                 printf '%sdisk=%s;%s;%s\\n' \"$P\" {q} \"$b\" \"${{i:-;}}\"; \
+               fi; \
              fi; "
         ));
     }
@@ -332,6 +476,8 @@ pub struct ProbedFacts {
     pub tools_present: Vec<String>,
     /// Operator-declared tools whose probe ran and did NOT exit zero.
     pub tools_absent: Vec<String>,
+    /// Fixed native build-tool evidence, independent of operator probe names.
+    pub native_tools: NativeToolCapabilities,
     /// Raw worker_version line (kept even if protocol was missing).
     worker_version: Option<String>,
     worker_protocol: Option<u32>,
@@ -385,6 +531,18 @@ pub fn normalize_probed_os(raw: &str) -> String {
     lower
 }
 
+/// Parse the `df -Pi` `Inodes` column into [`DiskRootFacts::total_inodes`].
+/// GNU `df` prints `-` when a filesystem reports no inode information, which
+/// like btrfs's literal `0` means there is no fixed pool to exhaust. An empty
+/// or otherwise unparseable field (a failed `df -Pi`) is unmeasured, so the
+/// free count keeps its historical meaning.
+fn parse_total_inodes(raw: &str) -> Option<u64> {
+    match raw.trim() {
+        "-" => Some(0),
+        number => number.parse().ok(),
+    }
+}
+
 /// Parse `RCH_FACT k=v` probe output into [`ProbedFacts`]. Lines without the
 /// prefix are ignored, so incidental stdout never corrupts the parse.
 #[must_use]
@@ -432,6 +590,18 @@ pub fn parse_capability_probe(stdout: &str) -> ProbedFacts {
                     f.tools_absent.push(value.to_string());
                 }
             }
+            "native_tool" | "native_tool_absent" | "native_tool_pending"
+                if NATIVE_BUILD_TOOLS.contains(&value) =>
+            {
+                let names = match key {
+                    "native_tool" => &mut f.native_tools.present,
+                    "native_tool_absent" => &mut f.native_tools.absent,
+                    _ => &mut f.native_tools.pending,
+                };
+                if !names.iter().any(|name| name == value) {
+                    names.push(value.to_owned());
+                }
+            }
             "bun_version" => f.runtimes.bun_version = Some(value.to_string()),
             "node_version" => f.runtimes.node_version = Some(value.to_string()),
             "npm_version" => f.runtimes.npm_version = Some(value.to_string()),
@@ -440,15 +610,17 @@ pub fn parse_capability_probe(stdout: &str) -> ProbedFacts {
             "zig_version" => f.runtimes.zig_version = Some(value.to_string()),
             "cargo_zigbuild_version" => f.runtimes.cargo_zigbuild_version = Some(value.to_string()),
             "disk" => {
-                // path;total_kb;avail_kb;avail_inodes
+                // path;total_kb;avail_kb;avail_inodes[;total_inodes]. The
+                // four-field form predates the inode total.
                 let parts: Vec<&str> = value.split(';').collect();
-                if parts.len() == 4 {
+                if parts.len() == 4 || parts.len() == 5 {
                     let kb = |s: &str| s.parse::<u64>().unwrap_or(0).saturating_mul(1024);
                     f.disk_roots.push(DiskRootFacts {
                         path: parts[0].to_string(),
                         total_bytes: kb(parts[1]),
                         available_bytes: kb(parts[2]),
                         available_inodes: parts[3].parse::<u64>().unwrap_or(0),
+                        total_inodes: parts.get(4).and_then(|raw| parse_total_inodes(raw)),
                     });
                 }
             }
@@ -518,6 +690,9 @@ pub struct CapabilityRequirement {
     /// because the caller asked for the gate precisely because the job cannot
     /// run without the tool.
     pub needs_tools: Vec<String>,
+    /// Fixed native PATH executables inferred from directly invoked build tools.
+    /// Operator-declared probes do not satisfy these requirements.
+    pub needs_native_tools: Vec<String>,
 }
 
 impl CapabilityRequirement {
@@ -706,6 +881,14 @@ pub fn assess_admissibility(facts: &ProbedFacts, req: &CapabilityRequirement) ->
             return CapabilityVerdict::Rejected {
                 reason: IncidentReasonCode::MissingRuntimeToolchainTarget,
                 detail: format!("missing rustup component {component} for toolchain {toolchain}"),
+            };
+        }
+    }
+    for needed in &req.needs_native_tools {
+        if let Some(reason) = facts.native_tools.missing_reason(needed) {
+            return CapabilityVerdict::Rejected {
+                reason: IncidentReasonCode::MissingRuntimeToolchainTarget,
+                detail: format!("capability_missing:native_tool:{needed}:{reason}"),
             };
         }
     }
@@ -917,6 +1100,331 @@ mod tests {
         s
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cargo_capability_probe_uses_the_managed_worker_environment() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let cargo = root.path().join("cargo with spaces");
+        std::fs::write(
+            &cargo,
+            "#!/bin/sh\n[ \"$RCH_CARGO_WRAPPER_BYPASS\" = 1 ] && \
+[ \"$RCH_CARGO_WRAPPER_ORIGIN\" = rch ] || exit 1\nprintf 'cargo fixture\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut spec = ProbeSpec::new("fixture", "/absent/rch-wkr");
+        spec.cargo_path = Some(cargo.to_str().unwrap().to_owned());
+        spec.rustup_path = Some("/absent/rustup".to_owned());
+        spec.rust_components = false;
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &build_capability_probe_script(&spec)])
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_CARGO_WRAPPER_BYPASS", "0")
+            .env("RCH_CARGO_WRAPPER_ORIGIN", "caller")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let facts = parse_capability_probe(std::str::from_utf8(&output.stdout).unwrap());
+        assert_eq!(facts.rust.rustc_version.as_deref(), Some("cargo fixture"));
+    }
+
+    #[cfg(unix)]
+    struct CargoProbeFixture {
+        root: tempfile::TempDir,
+        bin: std::path::PathBuf,
+        direct_cargo: std::path::PathBuf,
+        log: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl CargoProbeFixture {
+        fn new(with_rustup: bool) -> Self {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let root = tempfile::tempdir().unwrap();
+            let bin = root.path().join("bin with spaces");
+            let toolchain = root.path().join("toolchain 'quoted' $(not-expanded)");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::create_dir(&toolchain).unwrap();
+            let direct_cargo = toolchain.join("cargo");
+            let log = root.path().join("invocations");
+            let executable = |path: &std::path::Path, body: &str| {
+                std::fs::write(path, body).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            // Only the probe's basic utilities can reach the host. Runtime and
+            // rustup discovery stay inside this fixture, including absence.
+            for utility in ["uname", "tr", "id", "awk"] {
+                let path = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                    .map(|dir| dir.join(utility))
+                    .find(|path| path.is_file())
+                    .unwrap_or_else(|| panic!("missing test utility {utility}"));
+                symlink(std::fs::canonicalize(path).unwrap(), bin.join(utility)).unwrap();
+            }
+            for (path, label, status_var) in [
+                (bin.join("cargo"), "PATH", "RCH_TEST_PATH_CARGO_EXIT"),
+                (direct_cargo.clone(), "DIRECT", "RCH_TEST_DIRECT_CARGO_EXIT"),
+            ] {
+                executable(
+                    &path,
+                    &format!(
+                        r#"#!/bin/sh
+printf '{label}|%s|%s|%s\n' "$RCH_CARGO_WRAPPER_BYPASS" "$RCH_CARGO_WRAPPER_ORIGIN" "$*" >> "$RCH_TEST_LOG"
+[ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] && [ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ] || exit 96
+[ "$#" = 1 ] && [ "$1" = --version ] || exit 97
+printf 'cargo {label}\n'
+exit "${status_var}"
+"#
+                    ),
+                );
+            }
+            if with_rustup {
+                executable(
+                    &bin.join("rustup"),
+                    r#"#!/bin/sh
+printf 'RUSTUP|%s|%s|%s\n' "$RCH_CARGO_WRAPPER_BYPASS" "$RCH_CARGO_WRAPPER_ORIGIN" "$*" >> "$RCH_TEST_LOG"
+[ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] && [ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ] || exit 96
+case "$*" in
+    'which cargo') printf '%s' "$RCH_TEST_RUSTUP_OUTPUT"; exit "$RCH_TEST_RUSTUP_EXIT" ;;
+    'toolchain list') printf 'stable (default)\n' ;;
+    'target list --installed') printf 'x86_64-unknown-linux-gnu\n' ;;
+    *) exit 97 ;;
+esac
+"#,
+                );
+            }
+            executable(
+                &bin.join("rch-wkr"),
+                "#!/bin/sh\ncase \"$1\" in --version) echo 'rch-wkr fixture' ;; --protocol-version) echo 7 ;; *) exit 97 ;; esac\n",
+            );
+            executable(&bin.join("bun"), "#!/bin/sh\nprintf '1.3.0\\n'\n");
+            executable(&bin.join("node"), "#!/bin/sh\nprintf 'v22.0.0\\n'\n");
+            Self {
+                root,
+                bin,
+                direct_cargo,
+                log,
+            }
+        }
+
+        fn spec(&self, exact_paths: bool) -> ProbeSpec {
+            let mut spec = ProbeSpec::new("fixture", self.bin.join("rch-wkr").to_str().unwrap());
+            spec.rust_components = false;
+            if exact_paths {
+                spec.cargo_path = Some(self.bin.join("cargo").to_str().unwrap().to_owned());
+                spec.rustup_path = Some(self.bin.join("rustup").to_str().unwrap().to_owned());
+            }
+            spec
+        }
+
+        fn run(&self, exact_paths: bool, env: &[(&str, &str)]) -> (ProbedFacts, Vec<String>) {
+            std::fs::write(&self.log, "").unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &build_capability_probe_script(&self.spec(exact_paths)),
+                ])
+                .env_clear()
+                .env("HOME", self.root.path())
+                .env("PATH", &self.bin)
+                .env("RCH_CARGO_WRAPPER_BYPASS", "0")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "caller")
+                .env("RCH_REQUIRE_REMOTE", "1")
+                .env("RCH_TEST_LOG", &self.log)
+                .env("RCH_TEST_PATH_CARGO_EXIT", "0")
+                .env("RCH_TEST_DIRECT_CARGO_EXIT", "0")
+                .env("RCH_TEST_RUSTUP_EXIT", "0")
+                .env(
+                    "RCH_TEST_RUSTUP_OUTPUT",
+                    format!("{}\n", self.direct_cargo.display()),
+                )
+                .envs(env.iter().copied())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let facts = parse_capability_probe(std::str::from_utf8(&output.stdout).unwrap());
+            let log = std::fs::read_to_string(&self.log)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            (facts, log)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_capability_requires_path_and_direct_execution_with_managed_markers() {
+        let fixture = CargoProbeFixture::new(true);
+        for exact_paths in [false, true] {
+            let (facts, log) = fixture.run(exact_paths, &[]);
+            assert_eq!(facts.rust.rustc_version.as_deref(), Some("cargo PATH"));
+            assert_eq!(
+                log,
+                [
+                    "PATH|1|rch|--version",
+                    "RUSTUP|1|rch|which cargo",
+                    "DIRECT|1|rch|--version",
+                    "RUSTUP|1|rch|toolchain list",
+                    "RUSTUP|1|rch|target list --installed",
+                ],
+                "exact_paths={exact_paths}"
+            );
+            assert_eq!(
+                assess_admissibility(&facts, &CapabilityRequirement::rust(7)),
+                CapabilityVerdict::Admissible
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_capability_failure_is_not_replaced_by_other_paths_or_inventory() {
+        let fixture = CargoProbeFixture::new(true);
+        for exact_paths in [false, true] {
+            for failed in ["RCH_TEST_PATH_CARGO_EXIT", "RCH_TEST_DIRECT_CARGO_EXIT"] {
+                let (facts, log) = fixture.run(exact_paths, &[(failed, "73")]);
+                assert!(facts.rust.rustc_version.is_none(), "{facts:?}");
+                assert_eq!(facts.rust.toolchains, ["stable"]);
+                assert_eq!(facts.runtimes.bun_version.as_deref(), Some("1.3.0"));
+                assert_eq!(facts.runtimes.node_version.as_deref(), Some("v22.0.0"));
+                assert!(matches!(
+                    assess_admissibility(&facts, &CapabilityRequirement::rust(7)),
+                    CapabilityVerdict::Rejected {
+                        reason: IncidentReasonCode::MissingRuntimeToolchainTarget,
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    log.iter().any(|line| line == "DIRECT|1|rch|--version"),
+                    failed == "RCH_TEST_DIRECT_CARGO_EXIT",
+                    "a failed requested Cargo must not try another Cargo: {log:?}"
+                );
+                if failed == "RCH_TEST_PATH_CARGO_EXIT" {
+                    assert!(!log.iter().any(|line| line.ends_with("which cargo")));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_capability_rejects_failed_or_invalid_rustup_resolution() {
+        let fixture = CargoProbeFixture::new(true);
+        for exact_paths in [false, true] {
+            let (facts, log) = fixture.run(exact_paths, &[("RCH_TEST_RUSTUP_EXIT", "71")]);
+            assert!(facts.rust.rustc_version.is_none(), "{facts:?}");
+            assert!(log.iter().any(|line| line.ends_with("which cargo")));
+            assert!(!log.iter().any(|line| line.starts_with("DIRECT|")));
+
+            for answer in [
+                String::new(),
+                "cargo".to_owned(),
+                "../cargo".to_owned(),
+                "C:cargo.exe".to_owned(),
+                format!("{}\n/another/cargo\n", fixture.direct_cargo.display()),
+                format!("{}\rbroken\n", fixture.direct_cargo.display()),
+                fixture
+                    .root
+                    .path()
+                    .join("missing-cargo")
+                    .display()
+                    .to_string(),
+            ] {
+                let (facts, log) = fixture.run(exact_paths, &[("RCH_TEST_RUSTUP_OUTPUT", &answer)]);
+                assert!(facts.rust.rustc_version.is_none(), "answer={answer:?}");
+                assert!(!log.iter().any(|line| line.starts_with("DIRECT|")));
+                assert_eq!(facts.runtimes.node_version.as_deref(), Some("v22.0.0"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_capability_accepts_standalone_cargo_without_rustup() {
+        let fixture = CargoProbeFixture::new(false);
+        for exact_paths in [false, true] {
+            let (facts, log) = fixture.run(exact_paths, &[]);
+            assert_eq!(facts.rust.rustc_version.as_deref(), Some("cargo PATH"));
+            assert_eq!(log, ["PATH|1|rch|--version"]);
+            assert_eq!(
+                assess_admissibility(&facts, &CapabilityRequirement::rust(7)),
+                CapabilityVerdict::Admissible
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_capability_accepts_native_rustup_line_endings() {
+        let fixture = CargoProbeFixture::new(true);
+        let answer = format!("{}\r\n", fixture.direct_cargo.display());
+        let (facts, log) = fixture.run(false, &[("RCH_TEST_RUSTUP_OUTPUT", &answer)]);
+        assert_eq!(facts.rust.rustc_version.as_deref(), Some("cargo PATH"));
+        assert!(log.iter().any(|line| line == "DIRECT|1|rch|--version"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_probe_path_helper_handles_native_and_posix_paths_literally() {
+        // This exercises the production shell path validation on Unix. It is
+        // not a claim that Windows process execution ran on this test host.
+        for (input, expected) in [
+            ("/opt/rust/bin/cargo", Some("/opt/rust/bin/cargo")),
+            (
+                "/c/Users/worker/cargo.exe",
+                Some("/c/Users/worker/cargo.exe"),
+            ),
+            (r"/opt/back\slash/cargo", Some(r"/opt/back\slash/cargo")),
+            (
+                "/opt/'$(not-expanded)'/cargo",
+                Some("/opt/'$(not-expanded)'/cargo"),
+            ),
+            (
+                "C:/Program Files/Rust/cargo.exe",
+                Some("C:/Program Files/Rust/cargo.exe"),
+            ),
+            (
+                "C:\\Program Files\\Rust\\cargo.exe\r",
+                Some("C:/Program Files/Rust/cargo.exe"),
+            ),
+            (
+                r"\\server\share\cargo.exe",
+                Some("//server/share/cargo.exe"),
+            ),
+            ("", None),
+            ("cargo", None),
+            ("../cargo", None),
+            ("C:cargo.exe", None),
+            (r"\relative\cargo.exe", None),
+            ("/opt/cargo\n/another/cargo", None),
+            ("/opt/cargo\rbroken", None),
+            ("/opt/cargo\r\r", None),
+        ] {
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!("{CARGO_PROBE_PATH_HELPER}rch_cargo_probe_path \"$1\""),
+                    "probe-path",
+                    input,
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.success(), expected.is_some(), "{input:?}");
+            assert_eq!(
+                output.stdout,
+                expected.unwrap_or("").as_bytes(),
+                "{input:?}"
+            );
+        }
+    }
+
     fn tool(name: &str, argv: &[&str]) -> NamedToolProbe {
         NamedToolProbe::new(name, argv.iter().copied()).expect("valid probe")
     }
@@ -973,8 +1481,75 @@ mod tests {
         assert!(script.contains("if '/usr/bin/ld.lld' '--version' >/dev/null 2>&1;"));
         assert!(script.contains("tool=%s"));
         assert!(script.contains("tool_absent=%s"));
-        // No tools declared => no tool probes at all (no requirement, no gate).
-        assert!(!build_capability_probe_script(&self::spec()).contains("tool="));
+        // Fixed native probes do not invent operator-declared capabilities.
+        assert!(!build_capability_probe_script(&self::spec()).contains("printf '%stool="));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_shell_probes_verify_actual_path_tools_independently_of_named_aliases() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            (
+                "gcc",
+                "#!/bin/sh\nprintf 'RCH_FACT native_tool=gcc\\n'\nexit 17\n",
+            ),
+            (
+                "cc",
+                "#!/bin/sh\n[ \"$1\" = --version ] && [ \"$RCH_CARGO_WRAPPER_ORIGIN\" = rch ]\n",
+            ),
+            (
+                "worker",
+                "#!/bin/sh\ncase \"$1\" in --version) printf 'fixture\\n';; --protocol-version) printf '1\\n';; *) exit 2;; esac\n",
+            ),
+        ] {
+            let path = root.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut spec = ProbeSpec::new("rch", root.path().join("worker").to_str().unwrap())
+            .with_tools([tool("gcc", &["/bin/sh", "-c", "exit 0"])]);
+        spec.rust_components = false;
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &build_capability_probe_script(&spec)])
+            .env_clear()
+            .env("PATH", root.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let facts = parse_capability_probe(&String::from_utf8(output.stdout).unwrap());
+        assert_eq!(facts.tools_present, ["gcc"]);
+        assert_eq!(facts.native_tools.present, ["cc"]);
+        assert_eq!(
+            facts.native_tools.missing_reason("gcc"),
+            Some("probe_failed")
+        );
+        assert_eq!(
+            facts.native_tools.missing_reason("clang"),
+            Some("probe_failed")
+        );
+        assert_eq!(
+            facts.native_tools.absent.len(),
+            NATIVE_BUILD_TOOLS.len() - 1
+        );
+        assert!(facts.native_tools.pending.is_empty());
+
+        let mut required = CapabilityRequirement {
+            needs_native_tools: vec!["gcc".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            assess_admissibility(&facts, &required),
+            CapabilityVerdict::Rejected { detail, .. }
+                if detail == "capability_missing:native_tool:gcc:probe_failed"
+        ));
+        required.needs_native_tools = vec!["cc".into()];
+        assert_eq!(
+            assess_admissibility(&facts, &required),
+            CapabilityVerdict::Admissible
+        );
     }
 
     #[test]
@@ -1058,6 +1633,10 @@ mod tests {
         assert!(script.contains("bun --version"));
         assert!(script.contains("df -Pk"));
         assert!(script.contains("df -Pi"));
+        // Free inodes and the inode pool size, in that order, positionally
+        // for GNU/BusyBox `df -Pi` (column layouts are covered by
+        // `live_disk_probe_records_the_inode_pool_size_from_df`).
+        assert!(script.contains("print $(4+s)\";\"$(2+s)"));
         // Quoted disk root.
         assert!(script.contains("'/data/tmp'"));
     }
@@ -1096,11 +1675,218 @@ mod tests {
             facts.disk_roots[0].total_bytes,
             facts.disk_roots[1].total_bytes
         );
+        // A working `df -Pi` prints a numeric second column (0 on btrfs), so
+        // the live line carries the fifth field.
+        assert!(
+            facts.disk_roots[0].total_inodes.is_some(),
+            "{:?}",
+            facts.disk_roots
+        );
         assert!(
             !future.exists(),
             "a read-only disk probe must not create build directories"
         );
         assert_eq!(std::fs::read(&not_directory).unwrap(), b"not a build root");
+    }
+
+    /// Run the real probe script against a stand-in `df` that prints the
+    /// columns a given filesystem reports.
+    #[cfg(unix)]
+    #[test]
+    fn live_disk_probe_records_the_inode_pool_size_from_df() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let df = bin.path().join("df");
+        std::fs::write(
+            &df,
+            r#"#!/bin/sh
+case "$FAKE_DF:$1" in
+  nodf:*) exit 1 ;;
+  macos-autofs:-Pk) printf 'Filesystem    1024-blocks Used Available Capacity  Mounted on\nmap auto_home           0    0         0   100%%    /System/Volumes/Data/home\n' ;;
+  macos-autofs:-Pi) printf 'Filesystem    512-blocks Used Available Capacity iused ifree %%iused  Mounted on\nmap auto_home          0    0         0   100%%       0     0     -   /System/Volumes/Data/home\n' ;;
+  macos-spaced-name:-Pk) printf 'Filesystem 1024-blocks Used Available Capacity  Mounted on\ndevices -- file:///Data/ 1073741824 0 1073741824 0%%    /Users/someone/DeviceFS\n' ;;
+  macos-spaced-name:-Pi) printf 'Filesystem 512-blocks Used Available Capacity iused ifree %%iused  Mounted on\ndevices -- file:///Data/ 2147483648 0 2147483648 0%% 600000 1400000 30%%   /Users/someone/DeviceFS\n' ;;
+  gitbash-spaced-name:-Pk) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nC:/Program Files/Git 498443260 290000000 208443260 59%% /\n' ;;
+  gitbash-spaced-name:-Pi) printf 'Filesystem Inodes IUsed IFree IUse%% Mounted on\nC:/Program Files/Git - - - - /\n' ;;
+  numbered-name:-Pk) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n//nas/Backup 2024 1000000 400000 600000 40%% /mnt/backup\n' ;;
+  numbered-name:-Pi) printf 'Filesystem Inodes IUsed IFree IUse%% Mounted on\n//nas/Backup 2024 655360 100 655260 1%% /mnt/backup\n' ;;
+  gitbash-numbered-name:-Pk) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nD:/Backup 2024 498443260 290000000 208443260 59%% /d\n' ;;
+  gitbash-numbered-name:-Pi) printf 'Filesystem Inodes IUsed IFree IUse%% Mounted on\nD:/Backup 2024 - - - - /d\n' ;;
+  spaced-mount:-Pk) printf 'Filesystem     1024-blocks       Used Available Capacity  Mounted on\n/dev/disk9s1     17160192   16666636    449384    98%%   /Volumes/My Build Disk\n' ;;
+  spaced-mount:-Pi) printf 'Filesystem     512-blocks       Used Available Capacity iused      ifree %%iused  Mounted on\n/dev/disk9s1     34320384   33333272    898768    98%%  604947    4493840   12%%   /Volumes/My Build Disk\n' ;;
+  *:-Pk) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/mapper/root 2000000 400000 1600000 20%% /data\n' ;;
+  btrfs:-Pi) printf 'Filesystem Inodes IUsed IFree IUse%% Mounted on\n/dev/mapper/root 0 0 0 - /data\n' ;;
+  ext4:-Pi) printf 'Filesystem Inodes IUsed IFree IUse%% Mounted on\n/dev/sda1 6553600 6553588 12 100%% /data\n' ;;
+  localized:-Pi) printf 'Dateisystem Inodes IBenutzt IFrei IBenutzt%% Eingehaengt auf\n/dev/mapper/root 0 0 0 - /data\n' ;;
+  busybox:-Pi) printf 'Filesystem Inodes Used Available Use%% Mounted on\n/dev/root 6553600 6553588 12 100%% /data\n' ;;
+  macos:-Pi) printf 'Filesystem 512-blocks Used Available Capacity iused ifree %%iused Mounted on\n/dev/disk3s5 7805228320 7389863304 359512896 96%% 48157628 1797564480 3%% /data\n' ;;
+  macos-full:-Pi) printf 'Filesystem 512-blocks Used Available Capacity iused ifree %%iused Mounted on\n/dev/disk4s1 2000000 1999000 1000 100%% 999990 10 100%% /data\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&df, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut spec = ProbeSpec::new("probe", "/not-installed/rch-wkr");
+        spec.disk_roots = vec![root.path().to_str().unwrap().to_owned()];
+        let script = build_capability_probe_script(&spec);
+        let path = format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let probe = |mode: &str| {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .env("PATH", &path)
+                .env("FAKE_DF", mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            parse_capability_probe(std::str::from_utf8(&output.stdout).unwrap()).disk_roots
+        };
+
+        let btrfs = probe("btrfs");
+        assert_eq!(btrfs.len(), 1, "{btrfs:?}");
+        assert_eq!(btrfs[0].available_bytes, 1_600_000 * 1024);
+        assert_eq!(
+            (btrfs[0].available_inodes, btrfs[0].total_inodes),
+            (0, Some(0))
+        );
+        assert!(btrfs[0].meets_inode_floor(10_000));
+
+        let ext4 = probe("ext4");
+        assert_eq!(
+            (ext4[0].available_inodes, ext4[0].total_inodes),
+            (12, Some(6_553_600))
+        );
+        assert!(!ext4[0].meets_inode_floor(10_000));
+
+        // GNU `df` translates its headers; the GNU layout is still read
+        // positionally.
+        let localized = probe("localized");
+        assert_eq!(
+            (localized[0].available_inodes, localized[0].total_inodes),
+            (0, Some(0))
+        );
+        let busybox = probe("busybox");
+        assert_eq!(
+            (busybox[0].available_inodes, busybox[0].total_inodes),
+            (12, Some(6_553_600))
+        );
+
+        // macOS/BSD `df -Pi` keeps the 512-byte block columns ahead of
+        // `iused ifree`: free blocks must not be read as free inodes, nor
+        // total blocks as the pool size.
+        let macos = probe("macos");
+        assert_eq!(macos[0].available_bytes, 1_600_000 * 1024);
+        assert_eq!(
+            (macos[0].available_inodes, macos[0].total_inodes),
+            (1_797_564_480, Some(48_157_628 + 1_797_564_480))
+        );
+        assert!(macos[0].meets_inode_floor(10_000));
+        let macos_full = probe("macos-full");
+        assert_eq!(
+            (macos_full[0].available_inodes, macos_full[0].total_inodes),
+            (10, Some(1_000_000))
+        );
+        assert!(!macos_full[0].meets_inode_floor(10_000));
+
+        // A filesystem name with spaces shifts every column right. Read from
+        // the first count column, the macOS autofs map reports no blocks and
+        // no inode pool instead of the word `auto_home` as its size and a
+        // made-up exhausted pool of 100 (its `100%` capacity) ...
+        let autofs = probe("macos-autofs");
+        assert_eq!(autofs.len(), 1, "{autofs:?}");
+        assert_eq!((autofs[0].total_bytes, autofs[0].available_bytes), (0, 0));
+        assert_eq!(
+            (autofs[0].available_inodes, autofs[0].total_inodes),
+            (0, Some(0))
+        );
+        // ... a three-word name still yields its real figures ...
+        let spaced = probe("macos-spaced-name");
+        assert_eq!(
+            (spaced[0].total_bytes, spaced[0].available_bytes),
+            (1_073_741_824 * 1024, 1_073_741_824 * 1024)
+        );
+        assert_eq!(
+            (spaced[0].available_inodes, spaced[0].total_inodes),
+            (1_400_000, Some(2_000_000))
+        );
+        // ... and Git Bash's `C:/Program Files/Git`, which has no inode
+        // figures, is a filesystem without a pool rather than an unmeasured
+        // one that fails the floor.
+        let gitbash = probe("gitbash-spaced-name");
+        assert_eq!(
+            (gitbash[0].total_bytes, gitbash[0].available_bytes),
+            (498_443_260 * 1024, 208_443_260 * 1024)
+        );
+        assert_eq!(gitbash[0].total_inodes, Some(0));
+        assert!(gitbash[0].meets_inode_floor(10_000));
+        // A numeric word in the name is not the first count: the counts are
+        // the three figures before the capacity column.
+        let numbered = probe("numbered-name");
+        assert_eq!(
+            (numbered[0].total_bytes, numbered[0].available_bytes),
+            (1_000_000 * 1024, 600_000 * 1024)
+        );
+        assert_eq!(
+            (numbered[0].available_inodes, numbered[0].total_inodes),
+            (655_260, Some(655_360))
+        );
+        // The same numeric word before Git Bash's figureless inode columns is
+        // not a count either: a number followed by `-` is not a count group,
+        // so the root still reads as having no inode pool rather than a
+        // 2024-inode pool with none free, which looks exhausted.
+        let gitbash_numbered = probe("gitbash-numbered-name");
+        assert_eq!(
+            (
+                gitbash_numbered[0].total_bytes,
+                gitbash_numbered[0].available_bytes
+            ),
+            (498_443_260 * 1024, 208_443_260 * 1024)
+        );
+        assert_eq!(
+            (
+                gitbash_numbered[0].available_inodes,
+                gitbash_numbered[0].total_inodes
+            ),
+            (0, Some(0))
+        );
+        assert_eq!(gitbash_numbered[0].free_inodes(), None);
+        // A mount point with spaces is the last column and shifts nothing.
+        let spaced_mount = probe("spaced-mount");
+        assert_eq!(
+            (spaced_mount[0].total_bytes, spaced_mount[0].available_bytes),
+            (17_160_192 * 1024, 449_384 * 1024)
+        );
+        assert_eq!(
+            (
+                spaced_mount[0].available_inodes,
+                spaced_mount[0].total_inodes
+            ),
+            (4_493_840, Some(604_947 + 4_493_840))
+        );
+
+        // A failed `df -Pi` leaves the inode fields empty without shifting the
+        // byte fields, and the unmeasured zero still fails the floor.
+        let no_inodes = probe("noinodes");
+        assert_eq!(no_inodes.len(), 1, "{no_inodes:?}");
+        assert_eq!(no_inodes[0].available_bytes, 1_600_000 * 1024);
+        assert_eq!(
+            (no_inodes[0].available_inodes, no_inodes[0].total_inodes),
+            (0, None)
+        );
+        assert!(!no_inodes[0].meets_inode_floor(10_000));
+
+        // Without byte figures the root is not reported at all.
+        assert!(probe("nodf").is_empty());
     }
 
     fn good_output() -> &'static str {
@@ -1153,10 +1939,46 @@ mod tests {
         assert_eq!(f.disk_roots[0].path, "/data/tmp");
         assert_eq!(f.disk_roots[0].available_bytes, 524288 * 1024);
         assert_eq!(f.disk_roots[0].available_inodes, 900000);
+        assert_eq!(f.disk_roots[0].total_inodes, None);
         assert_eq!(
             f.target_triple().as_deref(),
             Some("x86_64-unknown-linux-gnu")
         );
+    }
+
+    #[test]
+    fn parses_disk_inode_pool_size() {
+        let f = parse_capability_probe(
+            "RCH_FACT disk=/ext4;1048576;524288;5000;6553600\n\
+             RCH_FACT disk=/btrfs;1048576;524288;0;0\n\
+             RCH_FACT disk=/ntfs;1048576;524288;-;-\n\
+             RCH_FACT disk=/df-i-failed;1048576;524288;;\n\
+             RCH_FACT disk=/legacy;1048576;524288;900000\n\
+             RCH_FACT disk=/too-many;1048576;524288;1;2;3\n\
+             RCH_FACT disk=/too-few;1048576;524288\n",
+        );
+        let roots: Vec<(&str, u64, Option<u64>)> = f
+            .disk_roots
+            .iter()
+            .map(|r| (r.path.as_str(), r.available_inodes, r.total_inodes))
+            .collect();
+        assert_eq!(
+            roots,
+            vec![
+                ("/ext4", 5000, Some(6_553_600)),
+                ("/btrfs", 0, Some(0)),
+                ("/ntfs", 0, Some(0)),
+                ("/df-i-failed", 0, None),
+                ("/legacy", 900_000, None),
+            ]
+        );
+        // Only an exhausted fixed pool or an unmeasured zero fails the floor.
+        let floor: Vec<bool> = f
+            .disk_roots
+            .iter()
+            .map(|r| r.meets_inode_floor(10_000))
+            .collect();
+        assert_eq!(floor, vec![false, true, true, false, true]);
     }
 
     fn req_wasm() -> CapabilityRequirement {
@@ -1471,40 +2293,120 @@ mod tests {
         assert_eq!(v_after, EligibilityVerdict::Eligible);
     }
 
+    /// #116: no Unix home is guessed locally. The deployed locations are tried
+    /// in `rch workers setup` order, and the home-relative one is expanded by the
+    /// worker's shell, so macOS (`/Users/<user>`, root's `/var/root`) and Linux
+    /// accounts homed outside `/home` are found.
     #[test]
-    fn remote_worker_binary_path_is_absolute_per_user() {
-        assert_eq!(
-            remote_worker_binary_path("root", None),
-            "/root/.local/bin/rch-wkr"
-        );
-        assert_eq!(
-            remote_worker_binary_path("ubuntu", Some("linux")),
-            "/home/ubuntu/.local/bin/rch-wkr"
-        );
-        // The path must be absolute: the probe script single-quotes it, so a
-        // literal `~` would never expand and `[ -x ... ]` would always fail.
-        for user in ["root", "rch", "ubuntu"] {
-            let path = remote_worker_binary_path(user, None);
-            assert!(!path.contains('~'), "{path} must not contain a tilde");
-            assert!(path.starts_with('/'), "{path} must be absolute");
-            let spec = ProbeSpec::new(user, path);
-            let script = build_capability_probe_script(&spec);
-            // The shell-quoted binary path embedded in the script is absolute,
-            // so `[ -x ... ]` resolves on the real worker.
-            assert!(script.contains("/.local/bin/rch-wkr'"));
-            assert!(!script.contains("'~/.local/bin/rch-wkr'"));
+    fn remote_worker_binary_paths_resolve_the_home_on_the_worker() {
+        for (user, os) in [
+            ("root", None),
+            ("ubuntu", Some("linux")),
+            ("alice", Some("darwin")),
+            ("alice", Some("macos")),
+        ] {
+            assert_eq!(
+                remote_worker_binary_paths(user, os),
+                ["/usr/local/bin/rch-wkr", "~/.local/bin/rch-wkr"],
+                "{user} {os:?}"
+            );
+            let script = build_capability_probe_script(&ProbeSpec::for_worker(user, os));
+            // `~/` becomes an expanding `$HOME`, never a single-quoted tilde
+            // that `[ -x ... ]` could not resolve, and never a guessed home.
+            assert!(script.contains(
+                "for c in '/usr/local/bin/rch-wkr' \"${HOME:-}\"'/.local/bin/rch-wkr'; do"
+            ));
+            assert!(!script.contains("'~/"));
+            assert!(!script.contains("/home/"));
+            assert!(!script.contains("/root/"));
         }
     }
 
     #[test]
-    fn remote_worker_binary_path_uses_git_bash_home_for_windows() {
+    fn remote_worker_binary_paths_use_git_bash_home_for_windows() {
+        for os in ["windows", "WINDOWS"] {
+            assert_eq!(
+                remote_worker_binary_paths("jeffr", Some(os)),
+                ["/c/Users/jeffr/.local/bin/rch-wkr.exe"]
+            );
+        }
+        let script =
+            build_capability_probe_script(&ProbeSpec::for_worker("jeffr", Some("windows")));
+        assert!(script.contains("for c in '/c/Users/jeffr/.local/bin/rch-wkr.exe'; do"));
+    }
+
+    /// #116, run for real: the probe expands the remote `$HOME` (here with a
+    /// space and a quote in it), skips a candidate that is not a regular file,
+    /// probes the first executable it finds and reports that path; on a miss it
+    /// reports every location it tried, so the rejection names them.
+    #[cfg(unix)]
+    #[test]
+    fn live_probe_finds_rch_wkr_under_the_remote_home_and_names_misses() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("it's a home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A fake rch-wkr written by a child process, so this multithreaded
+        // test binary never holds a write descriptor that a sibling test's
+        // fork could inherit (exec would then fail with ETXTBSY). A symlink to
+        // a system binary is no substitute: a multicall coreutils (uutils,
+        // busybox) dispatches on the link's name and does not act as `echo`.
+        let fake = bin.join("rch-wkr");
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&fake)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(
+            &mut writer.stdin.take().unwrap(),
+            b"#!/bin/sh\ncase \"$1\" in\n  --version) echo 'rch-wkr 9.9.9-probe' ;;\n  --protocol-version) echo 7 ;;\n  *) exit 2 ;;\nesac\n",
+        )
+        .unwrap();
+        assert!(writer.wait().unwrap().success(), "{}", fake.display());
+        let not_a_binary = root.path().join("dir/rch-wkr");
+        std::fs::create_dir_all(&not_a_binary).unwrap();
+        let mut spec = ProbeSpec::new("probe", not_a_binary.to_str().unwrap());
+        spec.rch_wkr_paths.push("~/.local/bin/rch-wkr".to_string());
+        let run = |home: &std::path::Path| {
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(build_capability_probe_script(&spec))
+                .env("HOME", home)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            parse_capability_probe(std::str::from_utf8(&output.stdout).unwrap())
+        };
+
+        let found = run(&home);
+        let expected = bin.join("rch-wkr");
+        assert_eq!(found.rch_wkr_path.as_deref(), expected.to_str());
+        let worker = found.worker.expect("the binary under $HOME ran");
+        assert_eq!(worker.rch_wkr_path, expected.to_str().unwrap());
+        assert_eq!(worker.version, "rch-wkr 9.9.9-probe");
+        assert_eq!(worker.protocol_version, 7);
+
+        let empty_home = root.path().join("empty home");
+        std::fs::create_dir(&empty_home).unwrap();
+        let missed = run(&empty_home);
+        assert!(missed.worker.is_none());
         assert_eq!(
-            remote_worker_binary_path("jeffr", Some("windows")),
-            "/c/Users/jeffr/.local/bin/rch-wkr.exe"
+            missed.rch_wkr_path,
+            Some(format!(
+                "{} or {}/.local/bin/rch-wkr",
+                not_a_binary.display(),
+                empty_home.display()
+            ))
         );
-        assert_eq!(
-            remote_worker_binary_path("jeffr", Some("WINDOWS")),
-            "/c/Users/jeffr/.local/bin/rch-wkr.exe"
-        );
+        assert!(matches!(
+            assess_admissibility(&missed, &CapabilityRequirement::rust(0)),
+            CapabilityVerdict::Rejected { reason: IncidentReasonCode::WrongUserPathWorkerBinary, ref detail }
+                if detail.contains(" or ")
+        ));
     }
 }

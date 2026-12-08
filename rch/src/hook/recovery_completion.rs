@@ -1,7 +1,10 @@
 //! Finish detached recovery's daemon reservation before acknowledging the client.
 //! Output retirement is not slot release. The original wrapper may have died
 //! before its release request, or that request's reply may have been lost.
-use super::{DurableJobLease, DurableLeaseWriter, RecoveryRecipe, load_recipe};
+use super::{
+    DurableJobLease, DurableLeaseWriter, RecoveryRecipe, decode_recipe_value, load_recipe,
+    recovery_owner::RecoveryOwnership,
+};
 use crate::hook::artifact_patterns::kind_produces_transferable_artifacts;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -76,10 +79,18 @@ fn completed(reply: &Value, build_id: u64, worker: &str, wrapper: &str) -> Resul
 /// contract to catch an incomplete phase at this final handoff (#107).
 /// Validate retained evidence only: another build may legitimately have
 /// replaced a shared output path since this invocation published it.
-fn validate_successful_delivery(recipe: &RecoveryRecipe) -> Result<()> {
+pub(super) fn validate_successful_delivery(recipe: &RecoveryRecipe) -> Result<()> {
+    recipe.validate_operation()?;
     if recipe.returned != Some(0) {
         // A truthful failed delivery may have incomplete phases. It must still
         // reconcile its reservation, retaining the original compiler outcome.
+        return Ok(());
+    }
+    if recipe.source_sync.is_some() {
+        anyhow::ensure!(
+            recipe.source_sync_complete() && recipe.sources_released,
+            "successful source-only recovery requires complete uploads and exact source release"
+        );
         return Ok(());
     }
     anyhow::ensure!(
@@ -106,10 +117,10 @@ fn validate_successful_delivery(recipe: &RecoveryRecipe) -> Result<()> {
                 phase.complete
                     && phase.missing_result.is_none()
                     && (!captured_output
-                        || phase
-                            .cargo_outputs
-                            .as_ref()
-                            .is_some_and(|contract| !contract.required_files.is_empty())),
+                        || phase.cargo_outputs.as_ref().is_some_and(|contract| {
+                            !contract.required_files.is_empty()
+                                || !contract.required_directories.is_empty()
+                        })),
                 "successful recovery has incomplete required delivery in {}; ownership retained",
                 phase.name
             );
@@ -130,6 +141,20 @@ fn validate_successful_delivery(recipe: &RecoveryRecipe) -> Result<()> {
                     relative.display()
                 );
             }
+            for directory in phase
+                .cargo_outputs
+                .iter()
+                .flat_map(|contract| &contract.required_directories)
+            {
+                anyhow::ensure!(
+                    phase
+                        .published
+                        .keys()
+                        .any(|path| path != directory && path.starts_with(directory)),
+                    "successful recovery lacks published contents for required Cargo bundle {}; ownership retained",
+                    directory.display()
+                );
+            }
         }
     }
     Ok(())
@@ -141,18 +166,22 @@ fn validate_successful_delivery(recipe: &RecoveryRecipe) -> Result<()> {
 /// Pending collection and truthful failures retain their existing semantics.
 /// Do not compare the outer exit here: recovery can deliver successfully
 /// while the wrapper still records its original retrieval failure (102).
-pub(super) fn validate_recorded_delivery(lease: &DurableJobLease) -> Result<()> {
+pub(super) fn validate_recorded_delivery(
+    lease: &DurableJobLease,
+    ownership: Option<&RecoveryOwnership>,
+) -> Result<()> {
     let Some(value) = lease.recovery.as_ref() else {
         return Ok(());
     };
     if value.get("returned").and_then(Value::as_i64) != Some(0) {
         return Ok(());
     }
-    let recipe: RecoveryRecipe = serde_json::from_value(value.clone())
+    // The live publisher holds its lease mutex. Decode the prospective value
+    // through the held directory without taking another writer snapshot.
+    let recipe = decode_recipe_value(value.clone(), ownership)
         .context("successful recovery has an invalid retained delivery recipe")?;
     anyhow::ensure!(
-        recipe.version == 2
-            && recipe.wrapper_id == lease.identity.local_wrapper_id
+        recipe.wrapper_id == lease.identity.local_wrapper_id
             && recipe.build_id > 0
             && Some(recipe.build_id) == lease.identity.remote_build_id
             && lease.worker_id.as_deref() == Some(recipe.worker.id.as_str()),
@@ -162,16 +191,19 @@ pub(super) fn validate_recorded_delivery(lease: &DurableJobLease) -> Result<()> 
 }
 
 /// Matches rchd's stuck-build hard cap (`should_remediate`).
-const DAEMON_ABSENCE_MIN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+pub(crate) const DAEMON_ABSENCE_MIN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 
-fn unix_ms_now() -> u64 {
+pub(crate) fn unix_ms_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
-fn daemon_absence_is_conclusive(lease: &crate::hook::DurableJobLease, now_unix_ms: u64) -> bool {
+pub(crate) fn daemon_absence_is_conclusive(
+    lease: &crate::hook::DurableJobLease,
+    now_unix_ms: u64,
+) -> bool {
     lease.heartbeat_unix_ms > 0
         && now_unix_ms.saturating_sub(lease.heartbeat_unix_ms) >= DAEMON_ABSENCE_MIN_AGE_MS
 }
@@ -183,11 +215,12 @@ pub(super) async fn finish(
     mut send: impl AsyncFnMut(&str) -> Result<String>,
 ) -> Result<()> {
     let lease = writer.snapshot();
-    let mut recipe = load_recipe(writer)?;
+    let recipe = load_recipe(writer)?;
     let exit = recipe
         .returned
         .context("recovery delivery is not settled")?;
     validate_successful_delivery(&recipe)?;
+    super::ensure_local_retirement_complete(&lease, writer.recovery_ownership.as_deref())?;
     anyhow::ensure!(
         recipe.retired
             && recipe.build_id > 0
@@ -195,7 +228,11 @@ pub(super) async fn finish(
             && lease.exit_code == Some(exit)
             && (recipe.retire_root.is_none() || recipe.tree_retired)
             && (recipe.pair.is_none() || recipe.pair_released)
-            && (recipe.source_roots.is_empty() || recipe.sources_released),
+            && (recipe.source_roots.is_empty() || recipe.sources_released)
+            && recipe.source_cancellation_settled != Some(false)
+            && (!recipe.preparation_cancelled
+                || recipe.source_roots.is_empty()
+                || recipe.source_cancellation_settled == Some(true)),
         "recovery cannot release a reservation before exact delivery and source retirement"
     );
     let wrapper = recipe.wrapper_id.as_str();
@@ -248,8 +285,14 @@ pub(super) async fn finish(
             writer.snapshot() == lease,
             "recovery journal changed during daemon reconciliation; acknowledgement refused"
         );
-        recipe.daemon_record_absent = true;
-        writer.set_recovery(serde_json::to_value(recipe)?)?;
+        let mut recovery = lease
+            .recovery
+            .context("recovery recipe disappeared before daemon acknowledgement")?;
+        recovery
+            .as_object_mut()
+            .context("recovery recipe is not an object")?
+            .insert("daemon_record_absent".into(), Value::Bool(true));
+        writer.set_recovery(recovery)?;
         return writer.acknowledge_terminal();
     }
     let daemon_exit = completed(&reply, build_id, worker, wrapper)?;
@@ -273,8 +316,17 @@ pub(super) async fn finish(
     }
     // Persist the daemon fact first. A crash between this write and local ack
     // resumes via readback, without another artifact write or workload launch.
-    recipe.daemon_exit_code = Some(daemon_exit);
-    writer.set_recovery(serde_json::to_value(recipe)?)?;
+    // Retain the original recipe bytes' meaning, including unknown custody
+    // fields, omitted legacy defaults and historical root spellings. Loading
+    // a typed recipe for validation does not authorize rewriting that evidence.
+    let mut recovery = lease
+        .recovery
+        .context("recovery recipe disappeared before daemon acknowledgement")?;
+    recovery
+        .as_object_mut()
+        .context("recovery recipe is not an object")?
+        .insert("daemon_exit_code".into(), Value::from(daemon_exit));
+    writer.set_recovery(recovery)?;
     writer.acknowledge_terminal()
 }
 
@@ -299,6 +351,7 @@ mod tests {
             priority: 100,
             tags: Vec::new(),
             tools: Vec::new(),
+            remote_base: None,
         };
         let writer = DurableLeaseWriter {
             path: directory.path().join("lease.json"),
@@ -361,6 +414,53 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn daemon_reconciliation_preserves_original_recovery_custody() {
+        for absent in [false, true] {
+            let (_directory, writer) = fixture(137);
+            let mut original = writer.snapshot().recovery.unwrap();
+            original["source_roots"] = serde_json::json!(["/owned/project/"]);
+            original["source_cancellation_settled"] = serde_json::json!(true);
+            original["future_custody"] = serde_json::json!({
+                "original_path": "/original//evidence/", "proof": ["keep", 9]
+            });
+            for field in ["pair_released", "tree_retired"] {
+                original.as_object_mut().unwrap().remove(field);
+            }
+            writer.set_recovery(original.clone()).unwrap();
+            if absent {
+                writer.lease.lock().unwrap().heartbeat_unix_ms = 1;
+                writer.persist().unwrap();
+            }
+            let reply = if absent {
+                response(serde_json::json!({"status": "not_found"}))
+            } else {
+                // Daemon cancellation and recovered delivery are distinct
+                // outcomes; adding one must not rewrite the other's custody.
+                response(terminal(&writer, 130))
+            };
+            finish(&writer, async |request: &str| {
+                assert!(request.starts_with("GET /builds/41?"));
+                Ok(reply.clone())
+            })
+            .await
+            .unwrap();
+            let mut expected = original;
+            if absent {
+                expected["daemon_record_absent"] = serde_json::json!(true);
+            } else {
+                expected["daemon_exit_code"] = serde_json::json!(130);
+            }
+            let after = writer.snapshot();
+            assert!(after.terminal_acknowledged);
+            assert_eq!(after.exit_code, Some(137));
+            assert_eq!(after.recovery, Some(expected));
+            let stored: DurableJobLease =
+                serde_json::from_slice(&std::fs::read(&writer.path).unwrap()).unwrap();
+            assert_eq!(stored, after);
+        }
+    }
+
     fn output_phase(
         recipe: &RecoveryRecipe,
         result: bool,
@@ -380,11 +480,110 @@ mod tests {
             output_gate: false,
             cargo_outputs: None,
             native_outputs: None,
+            publication_journal: None,
             baseline: Default::default(),
             published: Default::default(),
             pending: None,
             complete,
             missing_result: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_publication_evidence_controls_the_live_success_boundary() {
+        use super::super::{PublicationPoint, RecoverySession};
+        use crate::hook::artifact_patterns::direct_compiler::NativeOutputContract;
+
+        for interrupted in [false, true] {
+            let (directory, mut writer) = fixture(0);
+            let mut recipe = load_recipe(&writer).unwrap();
+            recipe.project_root = directory.path().join("caller");
+            std::fs::create_dir(&recipe.project_root).unwrap();
+            recipe.transfer.retrieval_staging_dir = Some(directory.path().join("stage"));
+            recipe.kind = Some(rch_common::CompilationKind::Gcc);
+            recipe.returned = None;
+            recipe.retired = false;
+            recipe.sources_released = false;
+            let relative = std::path::PathBuf::from("build/app");
+            let contract = NativeOutputContract {
+                required_files: [relative.clone()].into(),
+            };
+            let mut phase = output_phase(&recipe, false, false);
+            phase.patterns = contract.patterns().unwrap();
+            phase.native_outputs = Some(contract);
+            recipe.phases = vec![phase];
+            writer
+                .set_recovery(recipe.storage_value().unwrap())
+                .unwrap();
+            // This fixture owns its synthetic wrapper from construction; only
+            // journal/publication boundaries are exercised, with no worker RPC.
+            writer.recovery_ownership = Some(Arc::new(
+                super::super::recovery_owner::acquire_gate(&writer.path).unwrap(),
+            ));
+            let mut session = RecoverySession {
+                recipe: load_recipe(&writer).unwrap(),
+                writer: writer.clone(),
+            };
+            session.prepare_staging(0).unwrap();
+            let staged = session.stage(0).join(&relative);
+            std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            std::fs::write(&staged, b"this invocation's returned output").unwrap();
+            let published = session
+                .publish_with_observer("project", move |point, _| {
+                    if interrupted && point == PublicationPoint::PendingDurable {
+                        anyhow::bail!("stop after durable pending evidence");
+                    }
+                    Ok(())
+                })
+                .await;
+            let compact = writer.snapshot().recovery.unwrap();
+            assert!(compact["phases"][0].get("publication_journal").is_some());
+            for runtime in ["baseline", "published", "pending"] {
+                assert!(compact["phases"][0].get(runtime).is_none());
+            }
+            if interrupted {
+                assert!(published.is_err());
+                assert!(session.recipe.phases[0].pending.is_some());
+                let before = std::fs::read(&writer.path).unwrap();
+                let lease = writer.snapshot();
+                let count = std::fs::read_dir(writer.path.parent().unwrap())
+                    .unwrap()
+                    .count();
+                let mut premature = compact;
+                premature["returned"] = serde_json::json!(0);
+                premature["phases"][0]["complete"] = serde_json::json!(true);
+                assert!(writer.set_recovery(premature).is_err());
+                assert_eq!(writer.snapshot(), lease);
+                assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+                assert_eq!(
+                    std::fs::read_dir(writer.path.parent().unwrap())
+                        .unwrap()
+                        .count(),
+                    count
+                );
+                assert!(!session.recipe.project_root.join(&relative).exists());
+            } else {
+                published.unwrap();
+                session.returned(0).unwrap();
+                let lease = writer.snapshot();
+                validate_recorded_delivery(&lease, writer.recovery_ownership.as_deref()).unwrap();
+                assert!(validate_recorded_delivery(&lease, None).is_err());
+                // Success validates the original journal receipts, not bytes a
+                // later build may legitimately have placed at the same name.
+                std::fs::write(
+                    session.recipe.project_root.join(&relative),
+                    b"a later invocation's output",
+                )
+                .unwrap();
+                validate_recorded_delivery(&lease, writer.recovery_ownership.as_deref()).unwrap();
+                let mut foreign = lease;
+                foreign.recovery.as_mut().unwrap()["phases"][0]["local"] =
+                    serde_json::to_value(directory.path().join("foreign-caller")).unwrap();
+                assert!(
+                    validate_recorded_delivery(&foreign, writer.recovery_ownership.as_deref())
+                        .is_err()
+                );
+            }
         }
     }
 
@@ -500,6 +699,7 @@ mod tests {
                 phase.output_gate = true;
                 phase.cargo_outputs = Some(CargoOutputContract {
                     required_files: [relative.clone()].into(),
+                    ..Default::default()
                 });
             } else {
                 recipe.kind = Some(rch_common::CompilationKind::Gcc);
@@ -530,6 +730,7 @@ mod tests {
                     None,
                     Some(CargoOutputContract {
                         required_files: Default::default(),
+                        ..Default::default()
                     }),
                 ] {
                     recipe.phases[0].cargo_outputs = invalid;
@@ -576,6 +777,40 @@ mod tests {
                 b"a later build owns these bytes"
             );
         }
+    }
+
+    #[test]
+    fn captured_bundle_completion_requires_published_descendants() {
+        use crate::hook::cargo_output_contract::{CargoOutputCapture, CargoOutputContract};
+        let (_directory, writer) = fixture(0);
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.kind = Some(rch_common::CompilationKind::CargoBuild);
+        recipe.prepared = true;
+        recipe.execution_started = true;
+        recipe.exit_code = Some(0);
+        recipe.returned = Some(0);
+        recipe.cargo_output_capture =
+            CargoOutputCapture::for_command(recipe.kind, "cargo build --bin app");
+        let mut phase = output_phase(&recipe, false, true);
+        phase.output_gate = true;
+        phase.complete = true;
+        let bundle = std::path::PathBuf::from("target/debug/app.dSYM");
+        phase.cargo_outputs = Some(CargoOutputContract {
+            required_directories: [bundle.clone()].into(),
+            ..Default::default()
+        });
+        phase.published.clear();
+        recipe.phases = vec![phase];
+        assert!(validate_successful_delivery(&recipe).is_err());
+        recipe.phases[0]
+            .published
+            .insert(bundle.clone(), "root-is-not-contents".into());
+        assert!(validate_successful_delivery(&recipe).is_err());
+        recipe.phases[0].published.insert(
+            bundle.join("Contents/Resources/symbols"),
+            "published-content-fingerprint".into(),
+        );
+        validate_successful_delivery(&recipe).unwrap();
     }
 
     #[tokio::test]
@@ -892,7 +1127,16 @@ mod tests {
     #[tokio::test]
     async fn retired_recovery_resumes_at_daemon_handoff_without_contacting_worker() {
         let (_directory, writer) = fixture(102);
-        writer.lease.lock().unwrap().wrapper_pid = 2_147_483_646;
+        let mut owner = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let owner_pid = owner.id();
+        assert!(owner.wait().unwrap().success());
+        writer.lease.lock().unwrap().wrapper_pid = owner_pid;
+        // This fixture starts after worker cancellation has settled. A failed
+        // legacy delivery without that receipt must still discover its worker
+        // obligations; retirement flags alone cannot make it local-only.
+        let mut recovery = writer.snapshot().recovery.unwrap();
+        recovery["source_cancellation_settled"] = serde_json::json!(true);
+        writer.set_recovery(recovery).unwrap();
         writer.persist().unwrap();
         let mut queries = 0;
         // Boxed: the debug-build recovery future overflowed the test thread's

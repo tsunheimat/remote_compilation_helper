@@ -87,7 +87,7 @@ pub struct NormalizedRustcInvocation {
     pub features: Vec<String>,
     /// Lint flags in original order (order decides precedence).
     pub lints: Vec<LintFlag>,
-    /// `--cap-lints`.
+    /// The first `--cap-lints` value, matching rustc's repeatable option.
     pub cap_lints: Option<String>,
     /// `--extern name[=path]` in original order.
     pub externs: Vec<(String, Option<String>)>,
@@ -99,9 +99,22 @@ pub struct NormalizedRustcInvocation {
     pub out_dir: Option<String>,
     /// Everything unrecognized, in original order (sound-by-inclusion).
     pub passthrough: Vec<String>,
-    /// Known-volatile presentation flags that were dropped (`--color`,
-    /// `--diagnostic-width`) — diagnostic record of the exclusion.
+    /// Known-volatile presentation flags excluded from semantic bytes
+    /// (`--color`, `--diagnostic-width`), with their complete values and order
+    /// retained for exact transcript variants. Separate operands normalize to
+    /// `--flag=value`, just like attached operands.
     pub excluded_presentation: Vec<String>,
+}
+
+/// A passthrough option with its operand kept separate from the next option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassthroughOption<'a> {
+    /// The original option token, retained for refusal diagnostics.
+    pub argument: &'a str,
+    /// Option name without an attached `=value`.
+    pub name: &'a str,
+    /// The attached operand, or the separate operand of a known option.
+    pub value: Option<&'a str>,
 }
 
 /// Parse failure.
@@ -115,6 +128,10 @@ pub enum ParseError {
     StdinWithoutDigest,
     /// Two positional source arguments.
     MultipleSources(String, String),
+    /// A recognized option is missing its required operand.
+    MissingValue(&'static str),
+    /// A rustc singleton option appeared more than once.
+    DuplicateOption(&'static str),
 }
 
 /// Whether a path names a plausible rustc binary (chain decode only —
@@ -161,6 +178,28 @@ fn name_value(s: &str) -> (String, Option<String>) {
     }
 }
 
+/// These options remain in the conservative passthrough key, but their
+/// operands must be consumed before any compiler-flag or source parsing.
+fn passthrough_takes_value(name: &str) -> bool {
+    matches!(
+        name,
+        "--error-format" | "--json" | "--check-cfg" | "--remap-path-prefix" | "--sysroot"
+    )
+}
+
+/// Set an option that rustc rejects when repeated, including equal values.
+fn set_singleton(
+    slot: &mut Option<String>,
+    option: &'static str,
+    value: String,
+) -> Result<(), ParseError> {
+    if slot.is_some() {
+        return Err(ParseError::DuplicateOption(option));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
 /// Parse a raw wrapper-chain argv into the normalized model.
 ///
 /// `stdin_digest` must be `Some` when (and only matters when) the
@@ -200,35 +239,58 @@ pub fn parse(
     let mut rest = argv[compiler_pos + 1..].iter().cloned().peekable();
     while let Some(arg) = rest.next() {
         let a = arg.as_str();
-        // Known-volatile presentation flags: the ONLY dropped surface.
-        if a == "--color" || a.starts_with("--color=") {
-            if a == "--color" {
-                rest.next();
+        if passthrough_takes_value(a) {
+            // Preserve the raw pair atomically. A remap operand can look like
+            // --color=never, --out-dir=other or a .rs source; interpreting it
+            // first would change the meaning of every following option.
+            inv.passthrough.push(arg);
+            if let Some(value) = rest.next() {
+                inv.passthrough.push(value);
             }
-            inv.excluded_presentation.push(arg);
+            // A missing operand remains visible to the output validator.
             continue;
         }
-        if a == "--diagnostic-width" || a.starts_with("--diagnostic-width=") {
-            if a == "--diagnostic-width" {
-                rest.next();
-            }
-            inv.excluded_presentation.push(arg);
+        // Presentation is excluded only from semantic artifact identity.
+        // Live serving also binds this record to the exact transcript: losing
+        // a separate operand would alias different diagnostic widths/colors.
+        if a == "--color"
+            || a.starts_with("--color=")
+            || a == "--diagnostic-width"
+            || a.starts_with("--diagnostic-width=")
+        {
+            let recorded = if matches!(a, "--color" | "--diagnostic-width") {
+                let flag = if a == "--color" {
+                    "--color"
+                } else {
+                    "--diagnostic-width"
+                };
+                // Older keys retained only the option name. A malformed
+                // request must never reach those historical successful entries.
+                let value = rest.next().ok_or(ParseError::MissingValue(flag))?;
+                format!("{flag}={value}")
+            } else {
+                arg
+            };
+            inv.excluded_presentation.push(recorded);
             continue;
         }
         if let Some(v) = take_value(a, "--crate-name", &mut rest) {
-            inv.crate_name = Some(v);
+            set_singleton(&mut inv.crate_name, "--crate-name", v)?;
         } else if let Some(v) = take_value(a, "--crate-type", &mut rest) {
             inv.crate_types.extend(v.split(',').map(str::to_owned));
         } else if let Some(v) = take_value(a, "--edition", &mut rest) {
-            inv.edition = Some(v);
+            set_singleton(&mut inv.edition, "--edition", v)?;
         } else if let Some(v) = take_value(a, "--target", &mut rest) {
-            inv.target = Some(v);
+            set_singleton(&mut inv.target, "--target", v)?;
         } else if let Some(v) = take_value(a, "--emit", &mut rest) {
             inv.emit.extend(v.split(',').map(str::to_owned));
         } else if let Some(v) = take_value(a, "--out-dir", &mut rest) {
-            inv.out_dir = Some(v);
+            set_singleton(&mut inv.out_dir, "--out-dir", v)?;
         } else if let Some(v) = take_value(a, "--cap-lints", &mut rest) {
-            inv.cap_lints = Some(v);
+            // rustc reads the FIRST cap, even when a later value is invalid.
+            if inv.cap_lints.is_none() {
+                inv.cap_lints = Some(v);
+            }
         } else if let Some(v) = take_value(a, "--cfg", &mut rest) {
             // `feature="name"` cfgs are the feature set; others are cfgs.
             if let Some(f) = v
@@ -310,6 +372,36 @@ pub fn parse(
 }
 
 impl NormalizedRustcInvocation {
+    /// Decode the output adapter's known passthrough options without changing
+    /// the original tokens. Separate operands can begin with `--` and must
+    /// not be mistaken for options themselves. Valueless
+    /// flags such as `--test` must not consume the following option.
+    ///
+    /// Unknown and missing-value options remain visible to output validation;
+    /// this iterator alone does not admit an invocation.
+    pub fn passthrough_options(&self) -> impl Iterator<Item = PassthroughOption<'_>> {
+        let mut arguments = self.passthrough.iter().map(String::as_str);
+        std::iter::from_fn(move || {
+            let argument = arguments.next()?;
+            let (name, value) = argument.split_once('=').map_or_else(
+                || {
+                    let value = if passthrough_takes_value(argument) {
+                        arguments.next()
+                    } else {
+                        None
+                    };
+                    (argument, value)
+                },
+                |(name, value)| (name, Some(value)),
+            );
+            Some(PassthroughOption {
+                argument,
+                name,
+                value,
+            })
+        })
+    }
+
     /// Canonical bytes for keying (F012). Wrapper diagnostics,
     /// `compiler_argv0`, and the excluded presentation flags do NOT
     /// participate; every semantic group does, in preserved order.
@@ -343,12 +435,34 @@ impl NormalizedRustcInvocation {
         for l in &self.lints {
             enc.str(l.level).str(&l.name);
         }
-        enc.opt_str(self.cap_lints.as_deref())
-            .pair_seq(&self.externs)
+        // Tag 1 belonged to the old last-value normalization. Its successful
+        // entries can contain diagnostics from a different effective lint cap.
+        // Tag 2 fences those entries in every cache lane using this encoding;
+        // absent caps keep their existing representation.
+        match self.cap_lints.as_deref() {
+            Some(level) => {
+                enc.u64(2).str(level);
+            }
+            None => {
+                enc.u64(0);
+            }
+        }
+        enc.pair_seq(&self.externs)
             .str_seq(&self.lib_search)
             .str_seq(&self.native_libs)
-            .opt_str(self.out_dir.as_deref())
-            .str_seq(&self.passthrough);
+            .opt_str(self.out_dir.as_deref());
+        if self
+            .passthrough_options()
+            .any(|option| option.argument == option.name && passthrough_takes_value(option.name))
+        {
+            // Old parsing could strip a flag-shaped operand into another
+            // field, aliasing a different command with the remaining tokens.
+            // Fence every split passthrough shape in all key lanes. This
+            // sentinel cannot be a legacy Vec<String> length; common all-
+            // attached invocations retain their existing encoding.
+            enc.u64(u64::MAX).u64(2);
+        }
+        enc.str_seq(&self.passthrough);
         enc.finish()
     }
 }
@@ -470,9 +584,119 @@ mod tests {
         // Presentation flags dropped AND recorded.
         assert_eq!(
             inv.excluded_presentation,
-            ["--color", "--diagnostic-width=142"]
+            ["--color=always", "--diagnostic-width=142"]
         );
         assert!(inv.passthrough.is_empty(), "{:?}", inv.passthrough);
+    }
+
+    #[test]
+    fn passthrough_operands_do_not_become_flags_or_sources() {
+        for option in [
+            "--error-format",
+            "--json",
+            "--check-cfg",
+            "--remap-path-prefix",
+            "--sysroot",
+        ] {
+            for operand in [
+                "--color=never",
+                "--out-dir=/other",
+                "-Copt-level=0",
+                "source=mapped.rs",
+            ] {
+                let inv = parse(
+                    &args(&[
+                        "rustc",
+                        "--out-dir=/target",
+                        "src/lib.rs",
+                        option,
+                        operand,
+                        "--sysroot=/toolchain",
+                        "--color=always",
+                    ]),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(inv.out_dir.as_deref(), Some("/target"));
+                assert_eq!(inv.source, Some(SourceInput::Path("src/lib.rs".into())));
+                assert!(inv.codegen.is_empty());
+                assert_eq!(inv.excluded_presentation, ["--color=always"]);
+                assert_eq!(inv.passthrough, [option, operand, "--sysroot=/toolchain"]);
+                let decoded = inv
+                    .passthrough_options()
+                    .map(|value| (value.name, value.value))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    decoded,
+                    [(option, Some(operand)), ("--sysroot", Some("/toolchain"))]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_passthrough_keys_cannot_reuse_the_legacy_operand_encoding() {
+        // Before atomic operand parsing, the first command became the second
+        // command's normalized shape, including its presentation record.
+        let old_command = parse(
+            &args(&[
+                "rustc",
+                "src/lib.rs",
+                "--remap-path-prefix",
+                "--color=never",
+                "--sysroot=/toolchain",
+            ]),
+            None,
+        )
+        .unwrap();
+        let formerly_aliased = parse(
+            &args(&[
+                "rustc",
+                "src/lib.rs",
+                "--color=never",
+                "--remap-path-prefix",
+                "--sysroot=/toolchain",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            old_command.canonical_bytes(),
+            formerly_aliased.canonical_bytes()
+        );
+
+        // Reconstruct the exact historical terminal vector encoding using
+        // the unchanged prefix of an empty-passthrough invocation. The old
+        // representation had no version sentinel before this vector.
+        let legacy_bytes = |invocation: &NormalizedRustcInvocation| {
+            let mut prefix = invocation.clone();
+            prefix.passthrough.clear();
+            let mut bytes = prefix.canonical_bytes();
+            assert!(bytes.ends_with(&0_u64.to_le_bytes()));
+            bytes.truncate(bytes.len() - 8);
+            let mut legacy = CanonicalEncoder::new();
+            legacy.str_seq(&invocation.passthrough);
+            bytes.extend(legacy.finish());
+            bytes
+        };
+        assert_ne!(
+            formerly_aliased.canonical_bytes(),
+            legacy_bytes(&formerly_aliased),
+            "the legitimate command must not hit a historically misparsed result"
+        );
+        for option in [
+            "--error-format",
+            "--json",
+            "--check-cfg",
+            "--remap-path-prefix",
+            "--sysroot",
+        ] {
+            let split = parse(&args(&["rustc", "src/lib.rs", option, "value"]), None).unwrap();
+            assert_ne!(split.canonical_bytes(), legacy_bytes(&split), "{option}");
+            let attached = format!("{option}=value");
+            let inline = parse(&args(&["rustc", "src/lib.rs", &attached]), None).unwrap();
+            assert_eq!(inline.canonical_bytes(), legacy_bytes(&inline), "{option}");
+        }
     }
 
     #[test]
@@ -569,6 +793,78 @@ mod tests {
     }
 
     #[test]
+    fn presentation_record_preserves_separate_values_and_repeated_option_order() {
+        let separate = parse(
+            &args(&[
+                "rustc",
+                "--color",
+                "always",
+                "--diagnostic-width",
+                "80",
+                "--color",
+                "never",
+                "--diagnostic-width",
+                "140",
+                "m.rs",
+            ]),
+            None,
+        )
+        .unwrap();
+        let attached = parse(
+            &args(&[
+                "rustc",
+                "--color=always",
+                "--diagnostic-width=80",
+                "--color=never",
+                "--diagnostic-width=140",
+                "m.rs",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            separate.excluded_presentation,
+            [
+                "--color=always",
+                "--diagnostic-width=80",
+                "--color=never",
+                "--diagnostic-width=140",
+            ]
+        );
+        assert_eq!(separate, attached);
+        let reversed = parse(
+            &args(&[
+                "rustc",
+                "--color=never",
+                "--diagnostic-width=140",
+                "--color=always",
+                "--diagnostic-width=80",
+                "m.rs",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            separate.excluded_presentation,
+            reversed.excluded_presentation
+        );
+        assert_eq!(separate.canonical_bytes(), reversed.canonical_bytes());
+        assert_eq!(separate.source, Some(SourceInput::Path("m.rs".into())));
+    }
+
+    #[test]
+    fn missing_presentation_operands_cannot_reach_legacy_replay_keys() {
+        for flag in ["--color", "--diagnostic-width"] {
+            assert_eq!(
+                parse(&args(&["rustc", "m.rs", flag]), None),
+                Err(ParseError::MissingValue(flag))
+            );
+            let empty = parse(&args(&["rustc", "m.rs", flag, ""]), None).unwrap();
+            assert_eq!(empty.excluded_presentation, [format!("{flag}=")]);
+        }
+    }
+
+    #[test]
     fn separate_and_attached_value_forms_normalize_identically() {
         // beta/stable channels emit both spellings; they are one meaning.
         let a = parse(
@@ -582,6 +878,107 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a.canonical_bytes(), b.canonical_bytes());
+    }
+
+    #[test]
+    fn duplicate_singletons_cannot_collapse_into_successful_invocations() {
+        for (flag, first, other) in [
+            ("--crate-name", "first", "last"),
+            ("--edition", "2018", "2021"),
+            (
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu",
+            ),
+            ("--out-dir", "/first", "/last"),
+        ] {
+            for last in [first, other] {
+                for first_attached in [false, true] {
+                    for last_attached in [false, true] {
+                        let mut argv = args(&["rustc", "m.rs"]);
+                        for (value, attached) in [(first, first_attached), (last, last_attached)] {
+                            if attached {
+                                argv.push(format!("{flag}={value}"));
+                            } else {
+                                argv.extend([flag.to_owned(), value.to_owned()]);
+                            }
+                        }
+                        assert_eq!(parse(&argv, None), Err(ParseError::DuplicateOption(flag)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeatable_caps_use_rustcs_first_value_without_rejecting_later_values() {
+        for (first, last) in [
+            ("invalid", "allow"),
+            ("allow", "invalid"),
+            ("warn", "allow"),
+            ("allow", "warn"),
+            ("deny", "allow"),
+            ("allow", "deny"),
+        ] {
+            let repeated = parse(
+                &args(&[
+                    "rustc",
+                    "m.rs",
+                    "--cap-lints",
+                    first,
+                    &format!("--cap-lints={last}"),
+                ]),
+                None,
+            )
+            .unwrap();
+            let single = parse(&args(&["rustc", "m.rs", "--cap-lints", first]), None).unwrap();
+            assert_eq!(repeated.cap_lints.as_deref(), Some(first));
+            assert_eq!(repeated.canonical_bytes(), single.canonical_bytes());
+        }
+    }
+
+    #[test]
+    fn lint_cap_identity_cannot_reuse_legacy_last_value_entries() {
+        let invocation = NormalizedRustcInvocation {
+            cap_lints: Some("allow".into()),
+            ..NormalizedRustcInvocation::default()
+        };
+        // The pre-fix encoding of this exact otherwise-empty invocation:
+        // eleven empty fields, the old optional-string cap, five empty fields.
+        let mut legacy = CanonicalEncoder::new();
+        for _ in 0..11 {
+            legacy.u64(0);
+        }
+        legacy.u64(1).str("allow");
+        for _ in 0..5 {
+            legacy.u64(0);
+        }
+        assert_ne!(invocation.canonical_bytes(), legacy.finish());
+        assert_eq!(
+            NormalizedRustcInvocation::default().canonical_bytes(),
+            vec![0; 17 * 8],
+            "invocations without lint caps retain their encoding"
+        );
+    }
+
+    #[test]
+    fn legal_repeatable_crate_types_and_emit_options_stay_ordered() {
+        let invocation = parse(
+            &args(&[
+                "rustc",
+                "m.rs",
+                "--crate-type=lib",
+                "--crate-type",
+                "rlib",
+                "--emit=metadata",
+                "--emit",
+                "dep-info",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(invocation.crate_types, ["lib", "rlib"]);
+        assert_eq!(invocation.emit, ["metadata", "dep-info"]);
     }
 
     #[test]

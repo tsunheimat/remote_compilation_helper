@@ -29,11 +29,14 @@ doctest = false
 asupersync = { version = "=0.5.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "78b64636e99fea4ea2d868096576021dd3b8e519", default-features = false, features = ["proc-macros", "tls"] }
 rabs-action = { path = "../rabs-action" }
 rabs-protocol = { path = "../rabs-protocol" }
+# Select the ring provider used by the pinned Asupersync TLS acceptor.
 rustls.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 # Safe in-process group signals: cancellation must not spawn kill(1), whose
 # exec can block on shared executable storage before escalation can run.
 # Already locked transitively; introduces no new resolved package.
-rustix = { version = "=1.1.5", features = ["process"] }
+rustix = { version = "=1.1.5", features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile = "3.25.0"
@@ -41,6 +44,8 @@ parking_lot = "0.12"
 # Parse the runtime ownership gate as Rust, including cfg(test) module boundaries.
 proc-macro2 = "=1.0.107"
 syn = { version = "=2.0.119", features = ["full", "visit"] }
+# Reproduce the real combined RCH/RABS workspace provider union in adapter tests.
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 
 [lints.rust]
 unsafe_code = "forbid"

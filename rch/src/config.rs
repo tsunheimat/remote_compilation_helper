@@ -142,19 +142,26 @@ fn config_dir_from_env_value(value: Option<&OsStr>) -> Option<PathBuf> {
 //
 // Invalidation:
 //   - Source-file metadata mismatch (config.toml / .rch/config.toml).
-//   - CACHE_SCHEMA_VERSION bump (any change to RchConfig shape).
+//   - CACHE_SCHEMA_VERSION bump (any change to RchConfig shape or defaults).
 //   - `RCH_DISABLE_CONFIG_CACHE=1` env var (testing / debugging).
 //   - Cache file unparseable / corrupt (fall through to TOML, rewrite cache).
 //
 // Runtime env and CLI overrides are intentionally applied after cache read.
 // They are not represented in the cache key and must never be memoized.
 //
+// Keep separate source contexts in a bounded set of slots. One global file
+// made agents working in different projects evict each other's unchanged
+// configurations on every invocation (#161). Each lookup still reads and
+// deserializes only one config, without an index, directory scan or global
+// read/modify/write lock. A slot collision is only a cache miss: the complete
+// source fingerprints, not the slot number, decide whether a hit is valid.
+//
 // Environment-derived defaults are not memoized either. The built-in
 // `general.socket_path` depends on the process environment
 // (`XDG_RUNTIME_DIR`, then the user cache dir), so the cache records whether
 // that value came from the default and a reader recomputes it (#69).
 
-/// Bumped manually whenever RchConfig (or any nested type) changes shape.
+/// Bumped manually whenever RchConfig (or any nested type) changes shape or defaults.
 /// Bumping invalidates every operator's cache on next run — they pay one
 /// TOML parse, then the cache repopulates. Cheap insurance against silent
 /// deserialization drift.
@@ -162,7 +169,15 @@ fn config_dir_from_env_value(value: Option<&OsStr>) -> Option<PathBuf> {
 // restored; those entries can contain an unnormalized or rejected path.
 // v6 additionally records default-socket provenance without reverting the
 // fork's source-root/shared-workspace configuration or path validation.
-const CACHE_SCHEMA_VERSION: u32 = 6;
+// Version 10 adds Cargo retrieval directory exclusions. Older binaries ignore
+// that key in TOML and cache a config without it, so unchanged source metadata
+// must not let an upgraded reader silently lose the configured policy.
+// Version 11 combines those defaults with source-root, shared-workspace,
+// managed storage and worker environment configuration.
+const CACHE_SCHEMA_VERSION: u32 = 11;
+
+/// Bound persistent cache growth even when agents visit many temporary trees.
+const CONFIG_CACHE_SLOTS: u8 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SourceFingerprint {
@@ -224,8 +239,22 @@ fn cache_dir() -> Option<PathBuf> {
     ProjectDirs::from("com", "rch", "rch").map(|dirs| dirs.cache_dir().to_path_buf())
 }
 
-fn cache_file_path() -> Option<PathBuf> {
-    cache_dir().map(|d| d.join("config.cache.json"))
+fn cache_file_path_in<'a>(
+    directory: &Path,
+    sources: impl IntoIterator<Item = &'a Path>,
+) -> PathBuf {
+    let mut context = blake3::Hasher::new();
+    context.update(b"rch-config-source-context-v1\0");
+    for source in sources {
+        let bytes = source.as_os_str().as_encoded_bytes();
+        // Length framing distinguishes path boundaries and source order.
+        // Metadata belongs in the hit check, so an edited source replaces
+        // its old entry rather than consuming another cache slot.
+        context.update(&(bytes.len() as u64).to_le_bytes());
+        context.update(bytes);
+    }
+    let slot = context.finalize().as_bytes()[0] % CONFIG_CACHE_SLOTS;
+    directory.join(format!("config.cache.{slot:02x}.json"))
 }
 
 fn source_fingerprint(path: PathBuf) -> SourceFingerprint {
@@ -328,8 +357,18 @@ fn stable_source_fingerprints(
 }
 
 fn try_read_cache() -> Option<RchConfig> {
-    let path = cache_file_path()?;
-    let bytes = std::fs::read(&path).ok()?;
+    let sources = resolved_source_paths();
+    let path = cache_file_path_in(&cache_dir()?, sources.iter().map(PathBuf::as_path));
+    try_read_cache_at(&path, || {
+        sources.into_iter().map(source_fingerprint).collect()
+    })
+}
+
+fn try_read_cache_at(
+    path: &Path,
+    fingerprints: impl FnOnce() -> Vec<SourceFingerprint>,
+) -> Option<RchConfig> {
+    let bytes = std::fs::read(path).ok()?;
     let cached: CachedConfig = match serde_json::from_slice(&bytes) {
         Ok(c) => c,
         Err(e) => {
@@ -351,12 +390,26 @@ fn try_read_cache() -> Option<RchConfig> {
         );
         return None;
     }
-    let current = current_source_fingerprints();
+    let current = fingerprints();
     if cached.source_fingerprints != current {
-        tracing::debug!(
-            target: "rch::hook::config_cache",
-            "config.cache.miss_source_changed",
-        );
+        let same_context = cached
+            .source_fingerprints
+            .iter()
+            .map(|source| &source.path)
+            .eq(current.iter().map(|source| &source.path));
+        if same_context {
+            tracing::debug!(
+                target: "rch::hook::config_cache",
+                path = %path.display(),
+                "config.cache.miss_source_changed",
+            );
+        } else {
+            tracing::debug!(
+                target: "rch::hook::config_cache",
+                path = %path.display(),
+                "config.cache.miss_context_changed",
+            );
+        }
         return None;
     }
     tracing::debug!(
@@ -376,9 +429,24 @@ fn try_write_cache(
     source_fingerprints: Vec<SourceFingerprint>,
     socket_path_from_default: bool,
 ) {
-    let Some(path) = cache_file_path() else {
+    let Some(directory) = cache_dir() else {
         return;
     };
+    let path = cache_file_path_in(
+        &directory,
+        source_fingerprints
+            .iter()
+            .map(|source| source.path.as_path()),
+    );
+    try_write_cache_at(&path, config, source_fingerprints, socket_path_from_default);
+}
+
+fn try_write_cache_at(
+    path: &Path,
+    config: &RchConfig,
+    source_fingerprints: Vec<SourceFingerprint>,
+    socket_path_from_default: bool,
+) {
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
@@ -422,7 +490,7 @@ fn try_write_cache(
         tracing::warn!(target: "rch::hook::config_cache", error = %e, "config.cache.write_failed");
         return;
     }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
+    if let Err(e) = std::fs::rename(&tmp, path) {
         // Clean up the temp file if rename failed.
         let _ = std::fs::remove_file(&tmp);
         tracing::warn!(target: "rch::hook::config_cache", error = %e, "config.cache.write_failed");
@@ -475,6 +543,11 @@ fn load_config_uncached_from_paths(
         config = load_config_overlay(config, config_path)?;
     }
 
+    rch_common::job_rules::validate(&config.jobs).map_err(anyhow::Error::msg)?;
+    config
+        .transfer
+        .validate_cargo_retrieval_exclude_dirs()
+        .map_err(anyhow::Error::msg)?;
     Ok(config)
 }
 
@@ -489,10 +562,10 @@ pub(crate) fn configured_incident_ledger() -> rch_common::IncidentLedger {
 
 /// Load configuration from all sources.
 ///
-/// Performance (t15): a source-fingerprint+schema-keyed binary cache lives at
-/// `~/.cache/rch/config.cache.json`. Cache hit on a typical config takes
-/// roughly 10x less than re-parsing TOML — important for the hook's
-/// <5ms hot-path budget.
+/// Performance (t15): source-context slots under `~/.cache/rch/` cache the
+/// parsed on-disk merge. Each hit checks the complete source fingerprints and
+/// schema while reading one config; alternating projects can retain their
+/// unchanged entries without reparsing TOML on each invocation.
 ///
 /// CLI overrides (`self_healing_overrides`) are applied AFTER the cache
 /// load because they reflect runtime CLI flags, not on-disk state. The
@@ -505,6 +578,12 @@ pub fn load_config() -> Result<RchConfig> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
     {
+        rch_common::job_rules::validate(&config.jobs).map_err(anyhow::Error::msg)?;
+        config
+            .transfer
+            .validate_cargo_retrieval_exclude_dirs()
+            .map_err(anyhow::Error::msg)?;
+        rch_common::timing::install(config.timeouts.scale);
         return Ok(config);
     }
 
@@ -531,6 +610,12 @@ pub fn load_config() -> Result<RchConfig> {
     };
 
     let mut config = apply_env_overrides(config);
+    apply_timing_env_overrides(&mut config, None, None)?;
+    rch_common::job_rules::validate(&config.jobs).map_err(anyhow::Error::msg)?;
+    config
+        .transfer
+        .validate_cargo_retrieval_exclude_dirs()
+        .map_err(anyhow::Error::msg)?;
 
     // br-4zf3p: CLI overrides for self-healing have highest priority
     // (CLI > env > config > defaults). Recorded by main.rs at startup.
@@ -545,6 +630,7 @@ pub fn load_config() -> Result<RchConfig> {
             .into_owned();
     }
 
+    rch_common::timing::install(config.timeouts.scale);
     Ok(config)
 }
 
@@ -767,7 +853,11 @@ struct PartialRchConfig {
     #[serde(default)]
     general: PartialGeneralConfig,
     #[serde(default)]
+    timeouts: PartialTimeoutsConfig,
+    #[serde(default)]
     compilation: PartialCompilationConfig,
+    #[serde(default)]
+    jobs: PartialJobsConfig,
     #[serde(default)]
     selection: PartialSelectionConfig,
     #[serde(default)]
@@ -797,8 +887,6 @@ struct PartialRchConfig {
     // same trap issue #10 documented for path_topology.
     #[serde(default)]
     layer0: PartialLayer0Config,
-    #[serde(default)]
-    jobs: PartialJobsConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -807,6 +895,13 @@ struct PartialJobsConfig {
     shared_workspaces: Option<Vec<rch_common::invocation::SharedWorkspaceMapping>>,
     local_guard_root: Option<PathBuf>,
     rtk_tee_root: Option<PathBuf>,
+    intercept_enabled: Option<bool>,
+    rules: Option<Vec<rch_common::job_rules::JobRule>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PartialTimeoutsConfig {
+    scale: Option<rch_common::timing::TimingScale>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -836,6 +931,12 @@ struct PartialGeneralConfig {
 #[derive(Debug, Default, Deserialize)]
 struct PartialSelectionConfig {
     disk_gb_per_slot: Option<f64>,
+    disk_warning_free_ratio: Option<f64>,
+    disk_critical_free_ratio: Option<f64>,
+    // Only presence is needed for attribution. Full config loading validates
+    // and decodes both the numeric cap and the explicit "uncapped" spelling.
+    disk_warning_ratio_cap_gb: Option<toml::Value>,
+    disk_critical_ratio_cap_gb: Option<toml::Value>,
     #[serde(default)]
     weights: PartialSelectionWeights,
 }
@@ -870,6 +971,8 @@ struct PartialTransferConfig {
     retrieval_min_free_bytes: Option<u64>,
     compression_level: Option<u32>,
     exclude_patterns: Option<Vec<String>>,
+    cargo_retrieval_exclude_dirs: Option<Vec<String>>,
+    exclude_defaults_acknowledged: Option<Vec<String>>,
     remote_base: Option<String>,
     sync_timeout_ms: Option<u64>,
     source_sync_silence_timeout_secs: Option<u64>,
@@ -895,6 +998,7 @@ struct PartialTransferConfig {
 struct PartialEnvironmentConfig {
     allowlist: Option<Vec<String>>,
     remote: Option<std::collections::BTreeMap<String, String>>,
+    forward_cargo_profile_settings: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -905,12 +1009,16 @@ struct PartialExecutionConfig {
 
 #[derive(Debug, Default, Deserialize)]
 struct PartialCircuitConfig {
+    #[serde(alias = "down_after_failures")]
     failure_threshold: Option<u32>,
     success_threshold: Option<u32>,
     error_rate_threshold: Option<f64>,
     window_secs: Option<u64>,
     open_cooldown_secs: Option<u64>,
     half_open_max_probes: Option<u32>,
+    command_failure_threshold: Option<u32>,
+    open_cooldown_max_secs: Option<u64>,
+    recovery_probe_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -954,7 +1062,9 @@ pub fn load_config_with_sources() -> Result<LoadedConfig> {
         None
     };
 
-    load_config_with_sources_from_paths(user_path, project_path, None)
+    let loaded = load_config_with_sources_from_paths(user_path, project_path, None)?;
+    rch_common::timing::install(loaded.config.timeouts.scale);
+    Ok(loaded)
 }
 
 fn load_config_with_sources_from_paths(
@@ -997,6 +1107,7 @@ fn load_config_with_sources_from_paths(
     }
 
     apply_env_overrides_inner(&mut config, Some(&mut sources), env_overrides);
+    apply_timing_env_overrides(&mut config, Some(&mut sources), env_overrides)?;
 
     // br-4zf3p: CLI flags are highest priority and apply to every code path
     // that loads a config. Mirror the apply_to call from `load_config()`.
@@ -1010,7 +1121,8 @@ fn load_partial_config(path: &Path) -> Result<PartialRchConfig> {
         std::fs::read_to_string(path).with_context(|| format!("Failed to read {:?}", path))?;
     let mut value: toml::Value =
         toml::from_str(&content).with_context(|| format!("Failed to parse {:?}", path))?;
-    canonicalize_config_aliases(&mut value);
+    canonicalize_config_aliases(&mut value)
+        .with_context(|| format!("Invalid configuration aliases in {:?}", path))?;
     let parsed: PartialRchConfig = value
         .try_into()
         .with_context(|| format!("Failed to decode partial config for {:?}", path))?;
@@ -1022,8 +1134,9 @@ fn load_config_overlay(base: RchConfig, path: &Path) -> Result<RchConfig> {
         std::fs::read_to_string(path).with_context(|| format!("Failed to read {:?}", path))?;
     let mut overlay: toml::Value =
         toml::from_str(&content).with_context(|| format!("Failed to parse {:?}", path))?;
-    canonicalize_config_aliases(&mut overlay);
     let previous_remote_base = base.transfer.remote_base.clone();
+    canonicalize_config_aliases(&mut overlay)
+        .with_context(|| format!("Invalid configuration aliases in {:?}", path))?;
     let mut merged =
         toml::Value::try_from(base).context("Failed to encode base RCH config as TOML")?;
     merge_toml_overlay(&mut merged, overlay);
@@ -1043,12 +1156,25 @@ fn load_config_overlay(base: RchConfig, path: &Path) -> Result<RchConfig> {
     Ok(config)
 }
 
-fn canonicalize_config_aliases(value: &mut toml::Value) {
+fn canonicalize_config_aliases(value: &mut toml::Value) -> Result<()> {
     let toml::Value::Table(root) = value else {
-        return;
+        return Ok(());
     };
+    if let Some(toml::Value::Table(circuit)) = root.get_mut("circuit") {
+        // The base/default layer already contains failure_threshold. Rename
+        // the alias before merging so it overrides that field instead of
+        // making Serde see two names for it. Two names in this same raw layer
+        // remain an error, including when their values happen to be equal.
+        anyhow::ensure!(
+            !(circuit.contains_key("failure_threshold")
+                && circuit.contains_key("down_after_failures")),
+            "duplicate field `circuit.failure_threshold`: \
+             `failure_threshold` and its alias `down_after_failures` are both set"
+        );
+        canonicalize_table_key(circuit, "down_after_failures", "failure_threshold");
+    }
     let Some(toml::Value::Table(self_healing)) = root.get_mut("self_healing") else {
-        return;
+        return Ok(());
     };
 
     canonicalize_table_key(
@@ -1066,6 +1192,7 @@ fn canonicalize_config_aliases(value: &mut toml::Value) {
         "auto_start_timeout",
         "auto_start_timeout_secs",
     );
+    Ok(())
 }
 
 fn canonicalize_table_key(table: &mut toml::Table, alias: &str, canonical: &str) {
@@ -1097,6 +1224,30 @@ fn merge_toml_overlay(base: &mut toml::Value, overlay: toml::Value) {
     }
 }
 
+/// Shared validation for the file validator and `rch config set`. Reject
+/// accidental zero-delay recovery loops before writing operator settings.
+pub(crate) fn circuit_validation_errors(circuit: &rch_common::CircuitBreakerConfig) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (key, value) in [
+        ("failure_threshold", u64::from(circuit.failure_threshold)),
+        (
+            "recovery_probe_interval_secs",
+            circuit.recovery_probe_interval_secs,
+        ),
+    ] {
+        if value == 0 {
+            errors.push(format!("circuit.{key} must be greater than 0"));
+        }
+    }
+    if !circuit.error_rate_threshold.is_finite()
+        || !(0.0..=1.0).contains(&circuit.error_rate_threshold)
+    {
+        errors
+            .push("circuit.error_rate_threshold must be finite and within [0.0, 1.0]".to_string());
+    }
+    errors
+}
+
 /// Validate a standard RCH config file (config.toml or .rch/config.toml).
 pub fn validate_rch_config_file(path: &Path) -> FileValidation {
     let mut validation = FileValidation::new(path);
@@ -1115,6 +1266,13 @@ pub fn validate_rch_config_file(path: &Path) -> FileValidation {
             return validation;
         }
     };
+
+    for error in circuit_validation_errors(&config.circuit) {
+        validation.error(error);
+    }
+    if let Err(error) = rch_common::job_rules::validate(&config.jobs) {
+        validation.error(error);
+    }
 
     if config.compilation.confidence_threshold < 0.0
         || config.compilation.confidence_threshold > 1.0
@@ -1279,6 +1437,9 @@ pub fn validate_rch_config_file(path: &Path) -> FileValidation {
     for (idx, pattern) in config.transfer.exclude_patterns.iter().enumerate() {
         validation.validate_rsync_pattern(&format!("transfer.exclude_patterns[{}]", idx), pattern);
     }
+    if let Err(error) = config.transfer.validate_cargo_retrieval_exclude_dirs() {
+        validation.error(error);
+    }
 
     // Validate remediation knobs (bd-...remediation-ocv9i.17.1). Errors are
     // genuine misconfigurations; warnings flag operator paths outside the
@@ -1385,6 +1546,35 @@ pub fn validate_workers_config_file(path: &Path) -> FileValidation {
             validation.error(format!("workers[{}].host is required", index));
         } else if host.is_empty() && host_value.is_some_and(toml::Value::is_str) {
             validation.error(format!("workers[{}].host cannot be empty", index));
+        }
+
+        if let Some(base) = table.get("remote_base") {
+            match base.as_str() {
+                Some(base) => {
+                    let tags: Vec<String> = table
+                        .get("tags")
+                        .and_then(toml::Value::as_array)
+                        .map(|tags| {
+                            tags.iter()
+                                .filter_map(toml::Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let tagged_os = rch_common::declared_os(&tags);
+                    let os = tagged_os.as_deref().or_else(|| {
+                        table
+                            .get("os")
+                            .and_then(toml::Value::as_str)
+                            .map(str::trim)
+                            .filter(|os| !os.is_empty())
+                    });
+                    if let Err(error) = rch_common::types::validate_worker_remote_base(base, os) {
+                        validation.error(format!("workers[{index}].remote_base: {error}"));
+                    }
+                }
+                None => validation.error(format!("workers[{index}].remote_base must be a string")),
+            }
         }
 
         let user_value = table.get("user");
@@ -1526,6 +1716,7 @@ fn default_sources_map() -> ConfigSourceMap {
         "general.force_remote",
         "general.log_level",
         "general.socket_path",
+        "timeouts.scale",
         "compilation.confidence_threshold",
         "compilation.min_local_time_ms",
         "compilation.remote_speedup_threshold",
@@ -1540,15 +1731,23 @@ fn default_sources_map() -> ConfigSourceMap {
         "compilation.external_timeout_enabled",
         "compilation.allow_local_fallback",
         "compilation.remote_build_jobs",
+        "jobs.required_tools",
+        "jobs.intercept_enabled",
+        "jobs.rules",
         "selection.disk_gb_per_slot",
+        "selection.disk_warning_free_ratio",
+        "selection.disk_warning_ratio_cap_gb",
+        "selection.disk_critical_free_ratio",
+        "selection.disk_critical_ratio_cap_gb",
         "selection.weights.disk",
         "transfer.compression_level",
         "transfer.exclude_patterns",
+        "transfer.cargo_retrieval_exclude_dirs",
+        "transfer.exclude_defaults_acknowledged",
         "transfer.sync_timeout_ms",
         "transfer.source_sync_silence_timeout_secs",
         "transfer.rsync_bin",
         "environment.allowlist",
-        "jobs.required_tools",
         "jobs.shared_workspaces",
         "jobs.local_guard_root",
         "jobs.rtk_tee_root",
@@ -1558,12 +1757,16 @@ fn default_sources_map() -> ConfigSourceMap {
         "execution.storage.home_root",
         "execution.storage.tmp_mode",
         "execution.storage.tmp_retention_hours",
+        "environment.forward_cargo_profile_settings",
         "circuit.failure_threshold",
         "circuit.success_threshold",
         "circuit.error_rate_threshold",
         "circuit.window_secs",
         "circuit.open_cooldown_secs",
         "circuit.half_open_max_probes",
+        "circuit.command_failure_threshold",
+        "circuit.open_cooldown_max_secs",
+        "circuit.recovery_probe_interval_secs",
         "output.visibility",
         "output.first_run_complete",
         "self_healing.hook_starts_daemon",
@@ -1591,6 +1794,22 @@ fn apply_layer(
     source: &ConfigValueSource,
     _defaults: &RchConfig,
 ) {
+    if let Some(required_tools) = layer.jobs.required_tools.as_ref() {
+        config.jobs.required_tools = required_tools.clone();
+        set_source(sources, "jobs.required_tools", source.clone());
+    }
+    if let Some(enabled) = layer.jobs.intercept_enabled {
+        config.jobs.intercept_enabled = enabled;
+        set_source(sources, "jobs.intercept_enabled", source.clone());
+    }
+    if let Some(rules) = layer.jobs.rules.as_ref() {
+        config.jobs.rules = rules.clone();
+        set_source(sources, "jobs.rules", source.clone());
+    }
+    if let Some(scale) = layer.timeouts.scale {
+        config.timeouts.scale = scale;
+        set_source(sources, "timeouts.scale", source.clone());
+    }
     if let Some(role) = layer.general.role {
         config.general.role = role;
         set_source(sources, "general.role", source.clone());
@@ -1689,6 +1908,32 @@ fn apply_layer(
         config.selection.disk_gb_per_slot = disk_gb_per_slot;
         set_source(sources, "selection.disk_gb_per_slot", source.clone());
     }
+    if let Some(ratio) = layer.selection.disk_warning_free_ratio {
+        config.selection.disk_warning_free_ratio = ratio;
+        set_source(sources, "selection.disk_warning_free_ratio", source.clone());
+    }
+    if layer.selection.disk_warning_ratio_cap_gb.is_some() {
+        set_source(
+            sources,
+            "selection.disk_warning_ratio_cap_gb",
+            source.clone(),
+        );
+    }
+    if let Some(ratio) = layer.selection.disk_critical_free_ratio {
+        config.selection.disk_critical_free_ratio = ratio;
+        set_source(
+            sources,
+            "selection.disk_critical_free_ratio",
+            source.clone(),
+        );
+    }
+    if layer.selection.disk_critical_ratio_cap_gb.is_some() {
+        set_source(
+            sources,
+            "selection.disk_critical_ratio_cap_gb",
+            source.clone(),
+        );
+    }
     if let Some(disk) = layer.selection.weights.disk {
         config.selection.weights.disk = disk;
         set_source(sources, "selection.weights.disk", source.clone());
@@ -1701,6 +1946,25 @@ fn apply_layer(
     if let Some(patterns) = layer.transfer.exclude_patterns.as_ref() {
         config.transfer.exclude_patterns = patterns.clone();
         set_source(sources, "transfer.exclude_patterns", source.clone());
+    }
+    if let Some(directories) = layer.transfer.cargo_retrieval_exclude_dirs.as_ref() {
+        config
+            .transfer
+            .cargo_retrieval_exclude_dirs
+            .clone_from(directories);
+        set_source(
+            sources,
+            "transfer.cargo_retrieval_exclude_dirs",
+            source.clone(),
+        );
+    }
+    if let Some(acknowledged) = layer.transfer.exclude_defaults_acknowledged.as_ref() {
+        config.transfer.exclude_defaults_acknowledged = acknowledged.clone();
+        set_source(
+            sources,
+            "transfer.exclude_defaults_acknowledged",
+            source.clone(),
+        );
     }
     if let Some(remote_base) = layer.transfer.remote_base.as_ref() {
         // Validate and normalize the remote_base path
@@ -1823,6 +2087,14 @@ fn apply_layer(
     for key in layer.execution.storage.keys() {
         set_source(sources, &format!("execution.storage.{key}"), source.clone());
     }
+    if let Some(enabled) = layer.environment.forward_cargo_profile_settings {
+        config.environment.forward_cargo_profile_settings = enabled;
+        set_source(
+            sources,
+            "environment.forward_cargo_profile_settings",
+            source.clone(),
+        );
+    }
 
     if let Some(failure_threshold) = layer.circuit.failure_threshold {
         config.circuit.failure_threshold = failure_threshold;
@@ -1847,6 +2119,22 @@ fn apply_layer(
     if let Some(half_open_max_probes) = layer.circuit.half_open_max_probes {
         config.circuit.half_open_max_probes = half_open_max_probes;
         set_source(sources, "circuit.half_open_max_probes", source.clone());
+    }
+    if let Some(threshold) = layer.circuit.command_failure_threshold {
+        config.circuit.command_failure_threshold = threshold;
+        set_source(sources, "circuit.command_failure_threshold", source.clone());
+    }
+    if let Some(cooldown) = layer.circuit.open_cooldown_max_secs {
+        config.circuit.open_cooldown_max_secs = cooldown;
+        set_source(sources, "circuit.open_cooldown_max_secs", source.clone());
+    }
+    if let Some(interval) = layer.circuit.recovery_probe_interval_secs {
+        config.circuit.recovery_probe_interval_secs = interval;
+        set_source(
+            sources,
+            "circuit.recovery_probe_interval_secs",
+            source.clone(),
+        );
     }
 
     if let Some(visibility) = layer.output.visibility {
@@ -1947,10 +2235,6 @@ fn apply_layer(
         set_source(sources, "path_topology.alias_root", source.clone());
     }
 
-    if let Some(tools) = &layer.jobs.required_tools {
-        config.jobs.required_tools = tools.clone();
-        set_source(sources, "jobs.required_tools", source.clone());
-    }
     if let Some(mappings) = &layer.jobs.shared_workspaces {
         config.jobs.shared_workspaces = mappings.clone();
         set_source(sources, "jobs.shared_workspaces", source.clone());
@@ -1999,6 +2283,9 @@ fn merge_config(mut base: RchConfig, overlay: RchConfig) -> RchConfig {
 
     // Merge general section
     merge_general(&mut base.general, &overlay.general, &default.general);
+    if overlay.timeouts != default.timeouts {
+        base.timeouts = overlay.timeouts;
+    }
 
     // Merge compilation section
     merge_compilation(
@@ -2192,6 +2479,10 @@ fn merge_transfer(
     if overlay.exclude_patterns != default.exclude_patterns {
         base.exclude_patterns.clone_from(&overlay.exclude_patterns);
     }
+    if overlay.cargo_retrieval_exclude_dirs != default.cargo_retrieval_exclude_dirs {
+        base.cargo_retrieval_exclude_dirs
+            .clone_from(&overlay.cargo_retrieval_exclude_dirs);
+    }
     if overlay.ssh_server_alive_interval_secs != default.ssh_server_alive_interval_secs {
         base.ssh_server_alive_interval_secs = overlay.ssh_server_alive_interval_secs;
     }
@@ -2298,6 +2589,15 @@ fn merge_circuit(
     }
     if overlay.half_open_max_probes != default.half_open_max_probes {
         base.half_open_max_probes = overlay.half_open_max_probes;
+    }
+    if overlay.command_failure_threshold != default.command_failure_threshold {
+        base.command_failure_threshold = overlay.command_failure_threshold;
+    }
+    if overlay.open_cooldown_max_secs != default.open_cooldown_max_secs {
+        base.open_cooldown_max_secs = overlay.open_cooldown_max_secs;
+    }
+    if overlay.recovery_probe_interval_secs != default.recovery_probe_interval_secs {
+        base.recovery_probe_interval_secs = overlay.recovery_probe_interval_secs;
     }
 }
 
@@ -2416,6 +2716,38 @@ fn derived_scratch_alias_root(
         return None;
     }
     Some(format!("{canonical}.rch-alias"))
+}
+
+/// Timing overrides are fallible: malformed values must never silently change
+/// a remote safety deadline. This runs after each cache read, not when writing it.
+fn apply_timing_env_overrides(
+    config: &mut RchConfig,
+    sources: Option<&mut ConfigSourceMap>,
+    env_overrides: Option<&HashMap<String, String>>,
+) -> Result<()> {
+    let name = rch_common::timing::TIMING_SCALE_ENV;
+    let value = if let Some(map) = env_overrides {
+        map.get(name).cloned()
+    } else {
+        match std::env::var(name) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(rch_common::timing::TimingScaleError.into());
+            }
+        }
+    };
+    if let Some(value) = value {
+        config.timeouts = config.timeouts.with_override(Some(&value))?;
+        if let Some(sources) = sources {
+            set_source(
+                sources,
+                "timeouts.scale",
+                ConfigValueSource::EnvVar(name.to_string()),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn apply_env_overrides_inner(
@@ -2749,6 +3081,19 @@ fn apply_env_overrides_inner(
         }
     }
 
+    if let Some(val) = get_env("RCH_FORWARD_CARGO_PROFILE_SETTINGS")
+        && let Some(enabled) = parse_bool(&val)
+    {
+        config.environment.forward_cargo_profile_settings = enabled;
+        if let Some(ref mut sources) = sources {
+            set_source(
+                sources,
+                "environment.forward_cargo_profile_settings",
+                ConfigValueSource::EnvVar("RCH_FORWARD_CARGO_PROFILE_SETTINGS".to_string()),
+            );
+        }
+    }
+
     let mut visibility_override: Option<(OutputVisibility, String)> = None;
 
     if let Some(val) = get_env("RCH_QUIET")
@@ -2860,7 +3205,7 @@ fn apply_env_overrides_inner(
     }
 
     // Path topology overrides
-    if let Some(val) = get_env("RCH_SOURCE_PROJECT_ROOT") {
+    if let Some(val) = get_env("RCH_SOURCE_PROJECT_ROOT").filter(|value| !value.is_empty()) {
         config.path_topology.source_root = Some(val);
         if let Some(ref mut sources) = sources {
             set_source(
@@ -2870,12 +3215,23 @@ fn apply_env_overrides_inner(
             );
         }
     }
+    // Empty launcher-forwarded values are unset, just like empty TOML roots.
+    // They must neither replace configured roots nor suppress scratch aliases.
     let canonical_before_env = config
         .path_topology
         .to_policy()
         .canonical_root()
         .to_path_buf();
-    if let Some(val) = get_env("RCH_CANONICAL_PROJECT_ROOT") {
+    let derived_scratch_alias = derived_scratch_alias_root(
+        get_env("RCH_CANONICAL_PROJECT_ROOT").as_deref(),
+        &canonical_before_env,
+    );
+    if derived_scratch_alias.is_some() {
+        config.path_topology.off_root = true;
+    }
+    if let Some(val) = get_env("RCH_CANONICAL_PROJECT_ROOT")
+        && !val.is_empty()
+    {
         config.path_topology.canonical_root = Some(val);
         if let Some(ref mut sources) = sources {
             set_source(
@@ -2885,7 +3241,9 @@ fn apply_env_overrides_inner(
             );
         }
     }
-    if let Some(val) = get_env("RCH_ALIAS_PROJECT_ROOT") {
+    if let Some(val) = get_env("RCH_ALIAS_PROJECT_ROOT")
+        && !val.is_empty()
+    {
         config.path_topology.alias_root = Some(val);
         if let Some(ref mut sources) = sources {
             set_source(
@@ -2894,10 +3252,7 @@ fn apply_env_overrides_inner(
                 ConfigValueSource::EnvVar("RCH_ALIAS_PROJECT_ROOT".to_string()),
             );
         }
-    } else if let Some(alias) = derived_scratch_alias_root(
-        get_env("RCH_CANONICAL_PROJECT_ROOT").as_deref(),
-        &canonical_before_env,
-    ) {
+    } else if let Some(alias) = derived_scratch_alias {
         // bd-xz7at: worker topology setup makes the alias point at the
         // canonical root. Keeping `/dp` (already -> /data/projects on workers)
         // for a scratch canonical root claimed `/dp`, i.e. all of
@@ -3037,6 +3392,10 @@ pub struct WorkerEntry {
     /// Optional tags for filtering.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Operator-declared tool probes, preserving their exact argument vectors
+    /// when CLI commands load or rewrite the worker configuration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<rch_common::types::WorkerToolProbe>,
     /// Operator-declared host OS (`linux`, `darwin`, `windows`), gating which
     /// commands may run here — see `rch_common::declared_os`.
     ///
@@ -3046,6 +3405,13 @@ pub struct WorkerEntry {
     /// un-fences the worker on the next write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
+    /// Worker-local staging base for isolated/off-root source namespaces.
+    #[serde(
+        default,
+        deserialize_with = "rch_common::types::deserialize_worker_remote_base",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remote_base: Option<String>,
     /// Whether this worker is enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -3108,6 +3474,24 @@ pub fn load_workers_config(path: Option<&Path>) -> Result<WorkersConfig> {
 
     let config: WorkersConfig = toml::from_str(&contents)
         .with_context(|| format!("Failed to parse workers config from {:?}", config_path))?;
+
+    for worker in &config.workers {
+        if let Some(base) = &worker.remote_base {
+            let tagged_os = rch_common::declared_os(&worker.tags);
+            rch_common::types::validate_worker_remote_base(
+                base,
+                tagged_os.as_deref().or_else(|| {
+                    worker
+                        .os
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|os| !os.is_empty())
+                }),
+            )
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("Invalid remote_base for worker {:?}", worker.id))?;
+        }
+    }
 
     debug!("Loaded {} worker definitions", config.workers.len());
     Ok(config)
@@ -3414,6 +3798,113 @@ tags = ["rust"]
             !rewritten.contains("os ="),
             "unexpected os key added on rewrite:\n{rewritten}"
         );
+    }
+
+    #[test]
+    fn test_workers_toml_roundtrip_preserves_named_tools_and_declared_os() {
+        let _guard = test_guard!();
+        let original = r#"
+[[workers]]
+id = "mac-builder"
+host = "builder.example"
+os = "darwin"
+remote_base = "/Volumes/Build Disk/rch"
+tools = [
+    { name = "xcode", command = ["/Applications/Xcode Beta.app/Contents/Developer/usr/bin/xcodebuild", "-version"] },
+    { name = "custom", command = ["/opt/tool's bin/probe", 'a\b', '"quoted"'] },
+]
+"#;
+        let parsed: WorkersConfig = toml::from_str(original).unwrap();
+        let expected = vec![
+            rch_common::types::WorkerToolProbe {
+                name: "xcode".into(),
+                command: vec![
+                    "/Applications/Xcode Beta.app/Contents/Developer/usr/bin/xcodebuild".into(),
+                    "-version".into(),
+                ],
+            },
+            rch_common::types::WorkerToolProbe {
+                name: "custom".into(),
+                command: vec![
+                    "/opt/tool's bin/probe".into(),
+                    r"a\b".into(),
+                    "\"quoted\"".into(),
+                ],
+            },
+        ];
+        assert_eq!(parsed.workers[0].tools, expected);
+        assert_eq!(parsed.workers[0].os.as_deref(), Some("darwin"));
+        assert_eq!(
+            parsed.workers[0].remote_base.as_deref(),
+            Some("/Volumes/Build Disk/rch")
+        );
+        let rewritten = toml::to_string_pretty(&parsed).unwrap();
+        let reparsed: WorkersConfig = toml::from_str(&rewritten).unwrap();
+        assert_eq!(reparsed.workers[0].tools, expected);
+        assert_eq!(reparsed.workers[0].os.as_deref(), Some("darwin"));
+        assert_eq!(
+            reparsed.workers[0].remote_base,
+            parsed.workers[0].remote_base
+        );
+    }
+
+    #[test]
+    fn test_workers_toml_defaults_and_empty_tools_remain_empty() {
+        let _guard = test_guard!();
+        for declaration in ["", "tools = []\n"] {
+            let original = format!(
+                "[[workers]]\nid = \"ordinary\"\nhost = \"builder.example\"\n{declaration}"
+            );
+            let parsed: WorkersConfig = toml::from_str(&original).unwrap();
+            assert!(parsed.workers[0].tools.is_empty());
+            assert!(parsed.workers[0].os.is_none());
+            assert!(parsed.workers[0].remote_base.is_none());
+            let rewritten = toml::to_string_pretty(&parsed).unwrap();
+            let raw: toml::Value = toml::from_str(&rewritten).unwrap();
+            assert!(raw["workers"][0].get("tools").is_none());
+            assert!(raw["workers"][0].get("remote_base").is_none());
+            let reparsed: WorkersConfig = toml::from_str(&rewritten).unwrap();
+            assert!(reparsed.workers[0].tools.is_empty());
+            assert!(reparsed.workers[0].os.is_none());
+        }
+    }
+
+    #[test]
+    fn workers_remote_base_load_preserves_storage_and_rejects_ambiguous_paths() {
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workers.toml");
+        std::fs::write(&path, "[[workers]]\nid='mac'\nhost='mac.example'\nos='darwin'\nremote_base='/Users/builder/rch-staging/'\n").unwrap();
+        let config = load_workers_config(Some(&path)).unwrap();
+        assert_eq!(
+            config.workers[0].remote_base.as_deref(),
+            Some("/Users/builder/rch-staging")
+        );
+        for declaration in [
+            "remote_base='~/rch'",
+            "remote_base='/data//rch'",
+            "remote_base='/data/../rch'",
+            "remote_base=4",
+            "os='windows'\nremote_base='/data/rch'",
+            "tags=['os:windows']\nremote_base='/data/rch'",
+            "os=''\ntags=['os:', 'os:WINDOWS']\nremote_base='/data/rch'",
+            "os='darwin'\ntags=['os:windows']\nremote_base='/data/rch'",
+        ] {
+            std::fs::write(
+                &path,
+                format!("[[workers]]\nid='worker'\nhost='worker.example'\n{declaration}\n"),
+            )
+            .unwrap();
+            assert!(load_workers_config(Some(&path)).is_err(), "{declaration}");
+            let validation = validate_workers_config_file(&path);
+            assert!(
+                validation
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("remote_base")),
+                "{declaration}"
+            );
+        }
     }
 
     #[test]
@@ -4012,6 +4503,125 @@ identity_file = "/tmp/id_ed25519"
     }
 
     #[test]
+    fn cargo_retrieval_configuration_layers_independently_of_upload_exclusions() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap();
+        let user = directory.path().join("user.toml");
+        let project = directory.path().join("project.toml");
+        std::fs::write(&user, "[transfer]\nexclude_patterns=['target/','debug/']\ncargo_retrieval_exclude_dirs=['debug/.global-cache']\n").unwrap();
+        std::fs::write(&project, "[transfer]\ncargo_retrieval_exclude_dirs=['debug/.wrapper-shims','release/.wrapper-shims']\n").unwrap();
+        let environment = HashMap::new();
+        let loaded =
+            load_config_with_sources_from_paths(Some(&user), Some(&project), Some(&environment))
+                .unwrap();
+        assert_eq!(
+            loaded.config.transfer.exclude_patterns,
+            ["target/", "debug/"]
+        );
+        assert_eq!(
+            loaded.config.transfer.cargo_retrieval_exclude_dirs,
+            ["debug/.wrapper-shims", "release/.wrapper-shims"]
+        );
+        assert_eq!(
+            loaded.sources["transfer.cargo_retrieval_exclude_dirs"],
+            ConfigValueSource::ProjectConfig(project.clone())
+        );
+        std::fs::write(&project, "[transfer]\ncargo_retrieval_exclude_dirs=[]\n").unwrap();
+        assert!(
+            load_config_uncached_from_paths(Some(&user), Some(&project))
+                .unwrap()
+                .transfer
+                .cargo_retrieval_exclude_dirs
+                .is_empty()
+        );
+
+        // An unrelated config set rewrites the typed config. Keep [] in that
+        // serialization so the user-level exclusions cannot reappear later.
+        crate::commands::apply_config_set(&project, "transfer.compression_level", "7").unwrap();
+        assert!(
+            std::fs::read_to_string(&project)
+                .unwrap()
+                .contains("cargo_retrieval_exclude_dirs = []")
+        );
+        let rewritten =
+            load_config_with_sources_from_paths(Some(&user), Some(&project), Some(&environment))
+                .unwrap();
+        assert!(
+            rewritten
+                .config
+                .transfer
+                .cargo_retrieval_exclude_dirs
+                .is_empty()
+        );
+        assert_eq!(rewritten.config.transfer.compression_level, 7);
+        assert_eq!(
+            rewritten.sources["transfer.cargo_retrieval_exclude_dirs"],
+            ConfigValueSource::ProjectConfig(project)
+        );
+    }
+
+    #[test]
+    fn cargo_retrieval_configuration_rejects_unsafe_policy_on_load_and_validation() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project.toml");
+        std::fs::write(
+            &project,
+            "[transfer]\ncargo_retrieval_exclude_dirs=['debug/../deps']\n",
+        )
+        .unwrap();
+        let error = load_config_uncached_from_paths(None, Some(&project)).unwrap_err();
+        assert!(error.to_string().contains("cargo_retrieval_exclude_dirs"));
+        assert!(
+            validate_rch_config_file(&project)
+                .errors
+                .iter()
+                .any(|error| error.contains("cargo_retrieval_exclude_dirs"))
+        );
+    }
+
+    /// bd-rqjaj: a user layer's acknowledged omissions survive a project layer
+    /// that replaces only the exclude list, and are attributed to the user file.
+    #[test]
+    fn exclude_defaults_acknowledged_layers_independently_of_the_exclude_list() {
+        let _guard = test_guard!();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let user_path = dir.path().join("user.toml");
+        let project_path = dir.path().join("project.toml");
+        std::fs::write(
+            &user_path,
+            "[transfer]\nexclude_patterns = [\"target/\"]\n\
+             exclude_defaults_acknowledged = [\"*.pem\", \"*.key\"]\n",
+        )
+        .expect("write user config");
+        std::fs::write(
+            &project_path,
+            "[transfer]\nexclude_patterns = [\"target/\", \".env\"]\n",
+        )
+        .expect("write project config");
+        let env_overrides: HashMap<String, String> = HashMap::new();
+
+        let loaded = load_config_with_sources_from_paths(
+            Some(&user_path),
+            Some(&project_path),
+            Some(&env_overrides),
+        )
+        .expect("layered config loads");
+
+        let transfer = &loaded.config.transfer;
+        assert_eq!(transfer.exclude_patterns, ["target/", ".env"]);
+        assert_eq!(transfer.exclude_defaults_acknowledged, ["*.pem", "*.key"]);
+        let omitted = transfer.unacknowledged_omitted_default_excludes();
+        assert!(omitted.iter().any(|pattern| pattern == ".ntm/"));
+        assert!(!omitted.iter().any(|pattern| pattern == ".env"));
+        assert!(!omitted.iter().any(|pattern| pattern == "*.pem"));
+        assert_eq!(
+            loaded.sources.get("transfer.exclude_defaults_acknowledged"),
+            Some(&ConfigValueSource::UserConfig(user_path.clone()))
+        );
+    }
+
+    #[test]
     fn test_source_tracking_user_file() {
         let _guard = test_guard!();
         info!("TEST: test_source_tracking_user_file");
@@ -4046,6 +4656,103 @@ identity_file = "/tmp/id_ed25519"
             .expect("general.log_level source present");
         assert_eq!(source, &ConfigValueSource::UserConfig(user_path));
         info!("PASS: User config source detected for general.log_level");
+    }
+
+    #[test]
+    fn timing_scale_tracks_default_user_project_and_environment_sources() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_path = dir.path().join("user.toml");
+        let project_path = dir.path().join("project.toml");
+        let no_env = HashMap::new();
+        let defaults = load_config_with_sources_from_paths(None, None, Some(&no_env)).unwrap();
+        assert_eq!(defaults.config.timeouts.scale.env_value(), "1");
+        assert_eq!(
+            defaults.sources.get("timeouts.scale"),
+            Some(&ConfigValueSource::Default)
+        );
+
+        std::fs::write(&user_path, "[timeouts]\nscale = 4\n").unwrap();
+        let user =
+            load_config_with_sources_from_paths(Some(&user_path), None, Some(&no_env)).unwrap();
+        assert_eq!(user.config.timeouts.scale.env_value(), "4");
+        assert_eq!(
+            user.sources.get("timeouts.scale"),
+            Some(&ConfigValueSource::UserConfig(user_path.clone()))
+        );
+
+        for value in ["2.5", "1"] {
+            std::fs::write(&project_path, format!("[timeouts]\nscale = {value}\n")).unwrap();
+            let project = load_config_with_sources_from_paths(
+                Some(&user_path),
+                Some(&project_path),
+                Some(&no_env),
+            )
+            .unwrap();
+            assert_eq!(project.config.timeouts.scale.env_value(), value);
+            assert_eq!(
+                project.sources.get("timeouts.scale"),
+                Some(&ConfigValueSource::ProjectConfig(project_path.clone()))
+            );
+        }
+
+        let env = HashMap::from([("RCH_TIMING_SCALE".to_string(), "3.5".to_string())]);
+        let overridden =
+            load_config_with_sources_from_paths(Some(&user_path), Some(&project_path), Some(&env))
+                .unwrap();
+        assert_eq!(overridden.config.timeouts.scale.env_value(), "3.5");
+        assert_eq!(
+            overridden.sources.get("timeouts.scale"),
+            Some(&ConfigValueSource::EnvVar("RCH_TIMING_SCALE".to_string()))
+        );
+        let env_only = load_config_with_sources_from_paths(None, None, Some(&env)).unwrap();
+        assert_eq!(env_only.config.timeouts.scale.env_value(), "3.5");
+    }
+
+    #[test]
+    fn timing_scale_rejects_invalid_file_and_environment_values() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let no_env = HashMap::new();
+        for value in ["nan", "inf", "-inf", "0", "-1", "0.5", "11"] {
+            std::fs::write(&path, format!("[timeouts]\nscale = {value}\n")).unwrap();
+            assert!(
+                load_config_with_sources_from_paths(Some(&path), None, Some(&no_env)).is_err(),
+                "accepted invalid file scale {value}"
+            );
+            let env = HashMap::from([("RCH_TIMING_SCALE".to_string(), value.to_string())]);
+            assert!(
+                load_config_with_sources_from_paths(None, None, Some(&env)).is_err(),
+                "accepted invalid environment scale {value}"
+            );
+        }
+        let env = HashMap::from([("RCH_TIMING_SCALE".to_string(), String::new())]);
+        assert!(load_config_with_sources_from_paths(None, None, Some(&env)).is_err());
+    }
+
+    #[test]
+    fn cached_timing_policy_reapplies_environment_without_memoizing_it() {
+        let _guard = test_guard!();
+        let on_disk: RchConfig = toml::from_str("[timeouts]\nscale = 2\n").unwrap();
+        let cached = serde_json::to_vec(&on_disk).unwrap();
+        for (value, expected) in [(Some("4"), "4"), (Some("1"), "1"), (None, "2")] {
+            let mut loaded: RchConfig = serde_json::from_slice(&cached).unwrap();
+            let mut env = HashMap::new();
+            if let Some(value) = value {
+                env.insert("RCH_TIMING_SCALE".to_string(), value.to_string());
+            }
+            apply_timing_env_overrides(&mut loaded, None, Some(&env)).unwrap();
+            assert_eq!(loaded.timeouts.scale.env_value(), expected);
+        }
+        assert_eq!(
+            serde_json::from_slice::<RchConfig>(&cached)
+                .unwrap()
+                .timeouts
+                .scale
+                .env_value(),
+            "2"
+        );
     }
 
     #[test]
@@ -4102,6 +4809,112 @@ identity_file = "/tmp/id_ed25519"
                 "invalid disk requirement was ignored: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn job_interception_rules_follow_user_project_and_cache_configuration() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.toml");
+        let project = dir.path().join("project.toml");
+        std::fs::write(
+            &user,
+            r#"
+[jobs]
+required_tools = ["cargo-mutants"]
+intercept_enabled = true
+
+[[jobs.rules]]
+name = "mutation"
+argv_prefix = ["cargo", "mutants"]
+result_dirs = ["mutants.out"]
+require_tools = ["rustc"]
+output_flag = "--output"
+"#,
+        )
+        .unwrap();
+        let no_env = HashMap::new();
+        let loaded = load_config_with_sources_from_paths(Some(&user), None, Some(&no_env)).unwrap();
+        assert!(loaded.config.jobs.intercept_enabled);
+        assert_eq!(loaded.config.jobs.required_tools, ["cargo-mutants"]);
+        assert_eq!(loaded.config.jobs.rules[0].name, "mutation");
+        assert_eq!(
+            loaded.sources.get("jobs.rules"),
+            Some(&ConfigValueSource::UserConfig(user.clone()))
+        );
+        let matched = rch_common::job_rules::match_command(
+            &loaded.config.jobs,
+            "cargo mutants --output 'reports/current run'",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(matched.result_dirs, [PathBuf::from("reports/current run")]);
+        let cached = CachedConfig {
+            schema_version: CACHE_SCHEMA_VERSION,
+            socket_path_from_default: false,
+            source_fingerprints: vec![],
+            config: loaded.config,
+        };
+        let cached: CachedConfig =
+            serde_json::from_slice(&serde_json::to_vec(&cached).unwrap()).unwrap();
+        let roundtrip = cached.into_config();
+        assert!(
+            rch_common::job_rules::match_command(&roundtrip.jobs, "cargo mutants")
+                .unwrap()
+                .is_some()
+        );
+
+        // An explicit false disables inherited rules without discarding them.
+        std::fs::write(&project, "[jobs]\nintercept_enabled = false\n").unwrap();
+        let disabled =
+            load_config_with_sources_from_paths(Some(&user), Some(&project), Some(&no_env))
+                .unwrap();
+        assert!(!disabled.config.jobs.intercept_enabled);
+        assert_eq!(disabled.config.jobs.rules.len(), 1);
+        assert_eq!(
+            disabled.sources.get("jobs.intercept_enabled"),
+            Some(&ConfigValueSource::ProjectConfig(project.clone()))
+        );
+        assert!(
+            rch_common::job_rules::match_command(&disabled.config.jobs, "cargo mutants")
+                .unwrap()
+                .is_none()
+        );
+
+        // Arrays replace; an empty project rule list is not an absent override.
+        std::fs::write(&project, "[jobs]\nrules = []\nrequired_tools = []\n").unwrap();
+        let cleared = load_config_uncached_from_paths(Some(&user), Some(&project)).unwrap();
+        assert!(cleared.jobs.intercept_enabled);
+        assert!(cleared.jobs.rules.is_empty());
+        assert!(cleared.jobs.required_tools.is_empty());
+    }
+
+    #[test]
+    fn invalid_job_rules_fail_both_configuration_loaders_and_file_validation() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let no_env = HashMap::new();
+        std::fs::write(
+            &path,
+            r#"
+[jobs]
+intercept_enabled = true
+
+[[jobs.rules]]
+name = "unsafe-output"
+argv_prefix = ["cargo", "mutants"]
+result_dirs = ["../outside"]
+"#,
+        )
+        .unwrap();
+        assert!(load_config_uncached_from_paths(Some(&path), None).is_err());
+        assert!(load_config_with_sources_from_paths(Some(&path), None, Some(&no_env)).is_err());
+        let validation = validate_rch_config_file(&path);
+        assert!(
+            validation.errors.iter().any(|error| error.contains("jobs")),
+            "{validation:?}"
+        );
     }
 
     #[test]
@@ -4214,6 +5027,61 @@ GOPROXY = "direct"
     }
 
     #[test]
+    fn offline_worker_circuit_settings_load_from_each_source_layer() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_path = dir.path().join("user.toml");
+        let project_path = dir.path().join("project.toml");
+        std::fs::write(
+            &user_path,
+            "[circuit]\ndown_after_failures = 7\nopen_cooldown_secs = 900\n\
+             command_failure_threshold = 5\nopen_cooldown_max_secs = 1800\n\
+             recovery_probe_interval_secs = 600\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &project_path,
+            "[circuit]\nfailure_threshold = 3\nrecovery_probe_interval_secs = 300\n",
+        )
+        .unwrap();
+        let no_env = HashMap::new();
+        let user =
+            load_config_with_sources_from_paths(Some(&user_path), None, Some(&no_env)).unwrap();
+        assert_eq!(user.config.circuit.failure_threshold, 7);
+        assert_eq!(user.config.circuit.command_failure_threshold, 5);
+        assert_eq!(user.config.circuit.open_cooldown_max_secs, 1800);
+        assert_eq!(user.config.circuit.recovery_probe_interval_secs, 600);
+        assert_eq!(user.config.circuit.recovery_probe_interval().as_secs(), 900);
+        for key in [
+            "failure_threshold",
+            "command_failure_threshold",
+            "open_cooldown_secs",
+            "open_cooldown_max_secs",
+            "recovery_probe_interval_secs",
+        ] {
+            assert_eq!(
+                user.sources.get(&format!("circuit.{key}")),
+                Some(&ConfigValueSource::UserConfig(user_path.clone()))
+            );
+        }
+
+        let layered = load_config_with_sources_from_paths(
+            Some(&user_path),
+            Some(&project_path),
+            Some(&no_env),
+        )
+        .unwrap();
+        assert_eq!(layered.config.circuit.failure_threshold, 3);
+        assert_eq!(layered.config.circuit.recovery_probe_interval_secs, 300);
+        assert_eq!(layered.config.circuit.open_cooldown_secs, 900);
+        assert_eq!(layered.config.circuit.command_failure_threshold, 5);
+        assert_eq!(
+            layered.sources.get("circuit.recovery_probe_interval_secs"),
+            Some(&ConfigValueSource::ProjectConfig(project_path))
+        );
+    }
+
+    #[test]
     fn managed_execution_config_rejects_unsafe_values() {
         let _guard = test_guard!();
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -4228,6 +5096,128 @@ GOPROXY = "direct"
                 !validate_rch_config_file(file.path()).errors.is_empty(),
                 "{config}"
             );
+        }
+    }
+
+    #[test]
+    fn offline_worker_failure_alias_precedence_and_cache_roundtrip() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_path = dir.path().join("project.toml");
+        let no_env = HashMap::new();
+        for (user_key, project_key) in [
+            ("down_after_failures", "failure_threshold"),
+            ("failure_threshold", "down_after_failures"),
+        ] {
+            std::fs::write(
+                &user_path,
+                format!("[circuit]\n{user_key} = 9\nopen_cooldown_secs = 900\n"),
+            )
+            .unwrap();
+            let project_threshold = RchConfig::default().circuit.failure_threshold;
+            std::fs::write(
+                &project_path,
+                format!("[circuit]\n{project_key} = {project_threshold}\n"),
+            )
+            .unwrap();
+            let user = load_config_uncached_from_paths(Some(&user_path), None).unwrap();
+            assert_eq!(user.circuit.failure_threshold, 9);
+            assert_eq!(
+                load_partial_config(&user_path)
+                    .unwrap()
+                    .circuit
+                    .failure_threshold,
+                Some(9)
+            );
+            let uncached =
+                load_config_uncached_from_paths(Some(&user_path), Some(&project_path)).unwrap();
+            let tracked = load_config_with_sources_from_paths(
+                Some(&user_path),
+                Some(&project_path),
+                Some(&no_env),
+            )
+            .unwrap();
+            assert_eq!(uncached.circuit.failure_threshold, project_threshold);
+            assert_eq!(tracked.config.circuit.failure_threshold, project_threshold);
+            assert_eq!(tracked.config.circuit.open_cooldown_secs, 900);
+            assert_eq!(
+                tracked.sources.get("circuit.failure_threshold"),
+                Some(&ConfigValueSource::ProjectConfig(project_path.clone()))
+            );
+            assert_eq!(
+                tracked.sources.get("circuit.open_cooldown_secs"),
+                Some(&ConfigValueSource::UserConfig(user_path.clone()))
+            );
+            assert!(!tracked.sources.contains_key("circuit.down_after_failures"));
+
+            // The real cache payload stores this merged config, then the hit
+            // path calls into_config. Unit tests intentionally cannot access
+            // the operator's process-global cache directory.
+            let payload = CachedConfig {
+                schema_version: CACHE_SCHEMA_VERSION,
+                source_fingerprints: vec![
+                    source_fingerprint(user_path.clone()),
+                    source_fingerprint(project_path.clone()),
+                ],
+                socket_path_from_default: true,
+                config: uncached,
+            };
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            let cached: CachedConfig = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(cached.source_fingerprints, payload.source_fingerprints);
+            let restored = cached.into_config();
+            assert_eq!(restored.circuit.failure_threshold, project_threshold);
+            assert_eq!(restored.circuit.open_cooldown_secs, 900);
+            let canonical: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                canonical["config"]["circuit"]
+                    .get("down_after_failures")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn offline_worker_failure_alias_conflicts_are_rejected_per_layer() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_path = dir.path().join("project.toml");
+        let no_env = HashMap::new();
+        for fields in [
+            "failure_threshold = 7\ndown_after_failures = 8\n",
+            "down_after_failures = 8\nfailure_threshold = 7\n",
+            "failure_threshold = 7\ndown_after_failures = 7\n",
+        ] {
+            for conflict_in_project in [false, true] {
+                let (conflicting, valid) = if conflict_in_project {
+                    (&project_path, &user_path)
+                } else {
+                    (&user_path, &project_path)
+                };
+                std::fs::write(conflicting, format!("[circuit]\n{fields}")).unwrap();
+                std::fs::write(valid, "[circuit]\nfailure_threshold = 3\n").unwrap();
+                let error = load_config_uncached_from_paths(Some(&user_path), Some(&project_path))
+                    .unwrap_err();
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("duplicate field `circuit.failure_threshold`"),
+                    "{message}"
+                );
+                assert!(message.contains("down_after_failures"), "{message}");
+                assert!(message.contains(conflicting.to_str().unwrap()), "{message}");
+                assert!(load_partial_config(conflicting).is_err());
+                assert!(
+                    load_config_with_sources_from_paths(
+                        Some(&user_path),
+                        Some(&project_path),
+                        Some(&no_env),
+                    )
+                    .is_err()
+                );
+                assert!(!validate_rch_config_file(conflicting).errors.is_empty());
+            }
         }
     }
 
@@ -4374,6 +5364,119 @@ max_concurrent_workers = 3
             project.sources.get(key),
             Some(&ConfigValueSource::ProjectConfig(project_path))
         );
+    }
+
+    #[test]
+    fn disk_ratio_policy_sources_preserve_explicit_overrides_and_unrelated_layers() {
+        let _guard = test_guard!();
+        let warning_ratio_key = "selection.disk_warning_free_ratio";
+        let warning_cap_key = "selection.disk_warning_ratio_cap_gb";
+        let ratio_key = "selection.disk_critical_free_ratio";
+        let cap_key = "selection.disk_critical_ratio_cap_gb";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_path = dir.path().join("user.toml");
+        let project_path = dir.path().join("project.toml");
+
+        let defaults = load_config_with_sources_from_paths(Some(&user_path), None, None)
+            .expect("missing config uses defaults");
+        assert_eq!(defaults.config.selection.disk_warning_ratio_cap_gb, None);
+        assert_eq!(defaults.config.selection.disk_warning_free_ratio, 0.12);
+        assert_eq!(
+            defaults.config.selection.disk_critical_ratio_cap_gb,
+            Some(25.0)
+        );
+        assert_eq!(defaults.sources[cap_key], ConfigValueSource::Default);
+        assert_eq!(defaults.sources[ratio_key], ConfigValueSource::Default);
+        assert_eq!(
+            defaults.sources[warning_cap_key],
+            ConfigValueSource::Default
+        );
+        assert_eq!(
+            defaults.sources[warning_ratio_key],
+            ConfigValueSource::Default
+        );
+
+        for (value, expected_cap, warning_value, expected_warning_cap) in [
+            ("15.0", Some(15.0), "25.0", Some(25.0)),
+            ("30.0", Some(30.0), "100.0", Some(100.0)),
+            ("\"uncapped\"", None, "\"uncapped\"", None),
+        ] {
+            std::fs::write(
+                &user_path,
+                format!(
+                    "[selection]\ndisk_critical_free_ratio = 0.03\ndisk_critical_ratio_cap_gb = {value}\ndisk_warning_free_ratio = 0.2\ndisk_warning_ratio_cap_gb = {warning_value}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(&project_path, "[compilation]\nmin_local_time_ms = 2001\n").unwrap();
+            let layered =
+                load_config_with_sources_from_paths(Some(&user_path), Some(&project_path), None)
+                    .unwrap();
+            assert_eq!(
+                layered.config.selection.disk_critical_ratio_cap_gb,
+                expected_cap
+            );
+            assert_eq!(layered.config.selection.disk_critical_free_ratio, 0.03);
+            assert_eq!(
+                layered.config.selection.disk_warning_ratio_cap_gb,
+                expected_warning_cap
+            );
+            assert_eq!(layered.config.selection.disk_warning_free_ratio, 0.2);
+            assert_eq!(
+                layered.sources[cap_key],
+                ConfigValueSource::UserConfig(user_path.clone())
+            );
+            assert_eq!(
+                layered.sources[ratio_key],
+                ConfigValueSource::UserConfig(user_path.clone())
+            );
+            for key in [warning_cap_key, warning_ratio_key] {
+                assert_eq!(
+                    layered.sources[key],
+                    ConfigValueSource::UserConfig(user_path.clone())
+                );
+            }
+            let cached: RchConfig =
+                serde_json::from_slice(&serde_json::to_vec(&layered.config).unwrap()).unwrap();
+            assert_eq!(cached.selection.disk_critical_ratio_cap_gb, expected_cap);
+            assert_eq!(
+                cached.selection.disk_warning_ratio_cap_gb,
+                expected_warning_cap
+            );
+            assert_eq!(cached.selection.disk_warning_free_ratio, 0.2);
+
+            // Explicit defaults must override the user policy, including an
+            // unconditional ratio, and name the project as their source.
+            std::fs::write(
+                &project_path,
+                "[selection]\ndisk_critical_free_ratio = 0.05\ndisk_critical_ratio_cap_gb = 25.0\ndisk_warning_free_ratio = 0.12\ndisk_warning_ratio_cap_gb = \"uncapped\"\n",
+            )
+            .unwrap();
+            let project =
+                load_config_with_sources_from_paths(Some(&user_path), Some(&project_path), None)
+                    .unwrap();
+            assert_eq!(
+                project.config.selection.disk_critical_ratio_cap_gb,
+                Some(25.0)
+            );
+            assert_eq!(project.config.selection.disk_critical_free_ratio, 0.05);
+            assert_eq!(project.config.selection.disk_warning_ratio_cap_gb, None);
+            assert_eq!(project.config.selection.disk_warning_free_ratio, 0.12);
+            assert_eq!(
+                project.sources[cap_key],
+                ConfigValueSource::ProjectConfig(project_path.clone())
+            );
+            assert_eq!(
+                project.sources[ratio_key],
+                ConfigValueSource::ProjectConfig(project_path.clone())
+            );
+            for key in [warning_cap_key, warning_ratio_key] {
+                assert_eq!(
+                    project.sources[key],
+                    ConfigValueSource::ProjectConfig(project_path.clone())
+                );
+            }
+        }
     }
 
     #[test]
@@ -4940,6 +6043,74 @@ canonical_root = "/from/toml"
     }
 
     #[test]
+    fn empty_path_topology_env_preserves_roots_and_configuration_sources() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user = dir.path().join("user.toml");
+        let project = dir.path().join("project.toml");
+        std::fs::write(
+            &user,
+            "[path_topology]\ncanonical_root = '/home/alex/projects'\nalias_root = '/home/alex/p'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &project,
+            "[path_topology]\ncanonical_root = '/srv/projects'\nalias_root = '/srv/p'\n",
+        )
+        .unwrap();
+
+        for keys in [
+            vec!["RCH_CANONICAL_PROJECT_ROOT"],
+            vec!["RCH_ALIAS_PROJECT_ROOT"],
+            vec!["RCH_CANONICAL_PROJECT_ROOT", "RCH_ALIAS_PROJECT_ROOT"],
+        ] {
+            let env = keys
+                .into_iter()
+                .map(|key| (key.to_string(), String::new()))
+                .collect();
+            for (user_path, project_path) in [
+                (None, None),
+                (Some(user.as_path()), None),
+                (Some(user.as_path()), Some(project.as_path())),
+            ] {
+                let baseline = load_config_with_sources_from_paths(
+                    user_path,
+                    project_path,
+                    Some(&HashMap::new()),
+                )
+                .unwrap();
+                let loaded =
+                    load_config_with_sources_from_paths(user_path, project_path, Some(&env))
+                        .unwrap();
+                assert_eq!(
+                    loaded.config.path_topology.canonical_root,
+                    baseline.config.path_topology.canonical_root
+                );
+                assert_eq!(
+                    loaded.config.path_topology.alias_root,
+                    baseline.config.path_topology.alias_root
+                );
+                assert_eq!(
+                    loaded.config.path_topology.to_policy(),
+                    baseline.config.path_topology.to_policy()
+                );
+                for key in ["path_topology.canonical_root", "path_topology.alias_root"] {
+                    assert_eq!(loaded.sources.get(key), baseline.sources.get(key));
+                }
+
+                // Cached loads reapply the same overrides without a source map.
+                let cached_bytes = serde_json::to_vec(&baseline.config).unwrap();
+                let mut cached: RchConfig = serde_json::from_slice(&cached_bytes).unwrap();
+                apply_env_overrides_inner(&mut cached, None, Some(&env));
+                assert_eq!(
+                    cached.path_topology.to_policy(),
+                    loaded.config.path_topology.to_policy()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn scratch_canonical_root_gets_its_own_alias_unless_one_is_given() {
         // bd-xz7at: keeping `/dp` for a scratch canonical root claimed all of
         // /data/projects on workers and was refused as an overlapping owner.
@@ -4968,6 +6139,35 @@ canonical_root = "/from/toml"
             Some(&ConfigValueSource::EnvVar(
                 "RCH_CANONICAL_PROJECT_ROOT".to_string()
             ))
+        );
+        let empty_alias = load(&[
+            ("RCH_CANONICAL_PROJECT_ROOT", "/data/tmp/je-flc-test/"),
+            ("RCH_ALIAS_PROJECT_ROOT", ""),
+        ]);
+        assert_eq!(
+            empty_alias.config.path_topology.to_policy(),
+            scratch.config.path_topology.to_policy()
+        );
+        assert_eq!(
+            empty_alias.sources.get("path_topology.alias_root"),
+            scratch.sources.get("path_topology.alias_root")
+        );
+        let alias_only = load(&[
+            ("RCH_CANONICAL_PROJECT_ROOT", ""),
+            ("RCH_ALIAS_PROJECT_ROOT", "/data/tmp/explicit-alias"),
+        ]);
+        assert_eq!(
+            alias_only.config.path_topology.canonical_root.as_deref(),
+            Some("/data/projects")
+        );
+        assert_eq!(
+            alias_only.config.path_topology.alias_root.as_deref(),
+            Some("/data/tmp/explicit-alias")
+        );
+        assert!(!alias_only.config.path_topology.off_root);
+        assert_eq!(
+            alias_only.sources.get("path_topology.alias_root"),
+            Some(&ConfigValueSource::EnvVar("RCH_ALIAS_PROJECT_ROOT".into()))
         );
         let explicit = load(&[
             ("RCH_CANONICAL_PROJECT_ROOT", "/data/tmp/je-flc-test"),
@@ -5292,6 +6492,75 @@ check_interval_secs = 70
             &ConfigValueSource::EnvVar("RCH_ENV_ALLOWLIST".to_string())
         );
         info!("PASS: RCH_ENV_ALLOWLIST override applied with source tracking");
+    }
+
+    #[test]
+    fn cargo_profile_forwarding_config_defaults_layers_and_environment_precedence() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir").keep();
+        let user = dir.join("user.toml");
+        let project = dir.join("project.toml");
+        let key = "environment.forward_cargo_profile_settings";
+        let mut environment = HashMap::new();
+        std::fs::write(
+            &user,
+            "[environment]\nallowlist = ['TMPDIR', 'CARGO_TARGET_DIR', 'RUSTUP_TOOLCHAIN']\n",
+        )
+        .unwrap();
+        let original =
+            load_config_with_sources_from_paths(Some(&user), None, Some(&environment)).unwrap();
+        assert!(original.config.environment.forward_cargo_profile_settings);
+        assert_eq!(original.sources.get(key), Some(&ConfigValueSource::Default));
+        std::fs::write(
+            &user,
+            "[environment]\nforward_cargo_profile_settings = false\n",
+        )
+        .unwrap();
+        std::fs::write(&project, "[environment]\nallowlist = ['TMPDIR']\n").unwrap();
+        let layered =
+            load_config_with_sources_from_paths(Some(&user), Some(&project), Some(&environment))
+                .unwrap();
+        assert!(!layered.config.environment.forward_cargo_profile_settings);
+        assert_eq!(layered.config.environment.allowlist, vec!["TMPDIR"]);
+        std::fs::write(
+            &project,
+            "[environment]\nforward_cargo_profile_settings = true\nallowlist = ['TMPDIR']\n",
+        )
+        .unwrap();
+        let project_enabled =
+            load_config_with_sources_from_paths(Some(&user), Some(&project), Some(&environment))
+                .unwrap();
+        assert!(
+            project_enabled
+                .config
+                .environment
+                .forward_cargo_profile_settings
+        );
+        environment.insert(
+            "RCH_FORWARD_CARGO_PROFILE_SETTINGS".to_owned(),
+            "false".to_owned(),
+        );
+        let disabled =
+            load_config_with_sources_from_paths(Some(&user), Some(&project), Some(&environment))
+                .unwrap();
+        assert!(!disabled.config.environment.forward_cargo_profile_settings);
+        assert_eq!(
+            disabled.sources.get(key),
+            Some(&ConfigValueSource::EnvVar(
+                "RCH_FORWARD_CARGO_PROFILE_SETTINGS".to_owned()
+            ))
+        );
+        environment.insert(
+            "RCH_FORWARD_CARGO_PROFILE_SETTINGS".to_owned(),
+            "maybe".to_owned(),
+        );
+        let invalid =
+            load_config_with_sources_from_paths(Some(&user), Some(&project), Some(&environment))
+                .unwrap();
+        assert!(invalid.config.environment.forward_cargo_profile_settings);
+        let roundtrip: RchConfig =
+            toml::from_str(&toml::to_string(&disabled.config).unwrap()).unwrap();
+        assert!(!roundtrip.environment.forward_cargo_profile_settings);
     }
 
     #[test]
@@ -6257,11 +7526,26 @@ total_slots = 0
                 .warnings
                 .iter()
                 .any(|w| w.contains("circuit") || w.contains("threshold"));
-        // Note: May pass if validation doesn't check these specific values
+        assert!(has_circuit_issue, "zero thresholds must be rejected");
         info!(
             "PASS: Circuit breaker thresholds checked (has_issue={})",
             has_circuit_issue
         );
+    }
+
+    #[test]
+    fn offline_worker_config_rejects_zero_probe_interval() {
+        let _guard = test_guard!();
+        let mut file = NamedTempFile::new().expect("create temp file");
+        std::io::Write::write_all(
+            file.as_file_mut(),
+            b"[circuit]\nrecovery_probe_interval_secs = 0\n",
+        )
+        .unwrap();
+        let validation = validate_rch_config_file(file.path());
+        assert!(validation.errors.iter().any(|error| {
+            error.contains("circuit.recovery_probe_interval_secs must be greater than 0")
+        }));
     }
 
     #[test]
@@ -6627,6 +7911,202 @@ confidence_threshold = 0.80
     }
 
     #[test]
+    fn config_cache_keeps_unchanged_alternating_project_contexts() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_dir = directory.path().join("cache");
+        let user_path = directory.path().join("user.toml");
+        std::fs::write(
+            &user_path,
+            "[general]\nlog_level = \"debug\"\nsocket_path = \"/configured/rch.sock\"\n",
+        )
+        .unwrap();
+        let first = vec![
+            user_path.clone(),
+            directory.path().join("project-a/.rch/config.toml"),
+        ];
+        let first_cache = super::cache_file_path_in(&cache_dir, first.iter().map(PathBuf::as_path));
+        // Exercise independent slots regardless of the temporary root spelling.
+        // The separate collision test covers contexts that share a slot.
+        let second = (0..1024)
+            .map(|index| {
+                vec![
+                    user_path.clone(),
+                    directory
+                        .path()
+                        .join(format!("project-b-{index}/.rch/config.toml")),
+                ]
+            })
+            .find(|sources| {
+                super::cache_file_path_in(&cache_dir, sources.iter().map(PathBuf::as_path))
+                    != first_cache
+            })
+            .expect("two distinct cache slots");
+
+        for (sources, level) in [(&first, "warn"), (&second, "error")] {
+            let project_config = &sources[1];
+            let project = project_config.parent().unwrap().parent().unwrap();
+            let nested = project.join("crates/example/src");
+            std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(project.join(".git")).unwrap();
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(
+                project_config,
+                format!("[general]\nlog_level = \"{level}\"\n"),
+            )
+            .unwrap();
+            // A change of CWD within the same project resolves the same source
+            // context; an invocation in another project retains its own merge.
+            assert_eq!(
+                super::find_project_config_from(&nested).as_ref(),
+                Some(project_config)
+            );
+            let parsed =
+                load_config_uncached_from_paths(Some(&user_path), Some(project_config)).unwrap();
+            let cache_path =
+                super::cache_file_path_in(&cache_dir, sources.iter().map(PathBuf::as_path));
+            super::try_write_cache_at(
+                &cache_path,
+                &parsed,
+                sources
+                    .iter()
+                    .cloned()
+                    .map(super::source_fingerprint)
+                    .collect(),
+                false,
+            );
+        }
+
+        let mut hits = 0;
+        for (sources, level) in [(&first, "warn"), (&second, "error")]
+            .into_iter()
+            .cycle()
+            .take(12)
+        {
+            let path = super::cache_file_path_in(&cache_dir, sources.iter().map(PathBuf::as_path));
+            let restored = super::try_read_cache_at(&path, || {
+                sources
+                    .iter()
+                    .cloned()
+                    .map(super::source_fingerprint)
+                    .collect()
+            })
+            .expect("unchanged project context should still be cached");
+            assert_eq!(restored.general.log_level, level);
+            assert_eq!(restored.general.socket_path, "/configured/rch.sock");
+            hits += 1;
+        }
+        assert_eq!(hits, 12, "alternation must not force another TOML parse");
+        assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn config_cache_context_retains_source_creation_and_edit_invalidation() {
+        let directory = tempfile::tempdir().unwrap();
+        let user_path = directory.path().join("user.toml");
+        let project_path = directory.path().join("project.toml");
+        let sources = [user_path.clone(), project_path.clone()];
+        let path = super::cache_file_path_in(
+            &directory.path().join("cache"),
+            sources.iter().map(PathBuf::as_path),
+        );
+        let fingerprints = || {
+            sources
+                .iter()
+                .cloned()
+                .map(super::source_fingerprint)
+                .collect()
+        };
+        std::fs::write(&user_path, "[general]\nlog_level = \"info\"\n").unwrap();
+        let initial = load_config_uncached_from_paths(Some(&user_path), None).unwrap();
+        super::try_write_cache_at(&path, &initial, fingerprints(), true);
+        assert_eq!(
+            super::try_read_cache_at(&path, fingerprints)
+                .unwrap()
+                .general
+                .log_level,
+            "info"
+        );
+
+        std::fs::write(&project_path, "[general]\nlog_level = \"error\"\n").unwrap();
+        assert!(super::try_read_cache_at(&path, fingerprints).is_none());
+        let parsed =
+            load_config_uncached_from_paths(Some(&user_path), Some(&project_path)).unwrap();
+        super::try_write_cache_at(&path, &parsed, fingerprints(), true);
+        assert_eq!(
+            super::try_read_cache_at(&path, fingerprints)
+                .unwrap()
+                .general
+                .log_level,
+            "error"
+        );
+
+        std::fs::write(&user_path, "[general]\nlog_level = \"trace\"\n").unwrap();
+        assert!(super::try_read_cache_at(&path, fingerprints).is_none());
+        let parsed =
+            load_config_uncached_from_paths(Some(&user_path), Some(&project_path)).unwrap();
+        super::try_write_cache_at(&path, &parsed, fingerprints(), true);
+        std::fs::write(&project_path, "[general]\nlog_level = \"warn\"\n").unwrap();
+        assert!(super::try_read_cache_at(&path, fingerprints).is_none());
+        assert_eq!(
+            path,
+            super::cache_file_path_in(
+                &directory.path().join("cache"),
+                sources.iter().map(PathBuf::as_path)
+            ),
+            "metadata edits reuse the slot but invalidate its payload"
+        );
+    }
+
+    #[test]
+    fn config_cache_slot_collisions_never_return_another_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut slots = HashMap::new();
+        // More contexts than slots guarantees a collision without relying on
+        // a particular hash implementation or fixture directory spelling.
+        let (path, first, second) = (0..=super::CONFIG_CACHE_SLOTS)
+            .find_map(|index| {
+                let source = directory.path().join(format!("project-{index}.toml"));
+                let path = super::cache_file_path_in(directory.path(), [source.as_path()]);
+                slots
+                    .insert(path.clone(), source.clone())
+                    .map(|previous| (path, previous, source))
+            })
+            .expect("persistent cache slot count must be bounded");
+        assert_ne!(first, second);
+        let mut first_config = RchConfig::default();
+        first_config.general.log_level = "warn".into();
+        super::try_write_cache_at(
+            &path,
+            &first_config,
+            vec![super::source_fingerprint(first.clone())],
+            true,
+        );
+        assert!(
+            super::try_read_cache_at(&path, || vec![super::source_fingerprint(second.clone())])
+                .is_none()
+        );
+        let mut second_config = RchConfig::default();
+        second_config.general.log_level = "error".into();
+        super::try_write_cache_at(
+            &path,
+            &second_config,
+            vec![super::source_fingerprint(second.clone())],
+            true,
+        );
+        assert_eq!(
+            super::try_read_cache_at(&path, || vec![super::source_fingerprint(second)])
+                .unwrap()
+                .general
+                .log_level,
+            "error"
+        );
+        assert!(
+            super::try_read_cache_at(&path, || vec![super::source_fingerprint(first)]).is_none()
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn test_cached_config_roundtrip() {
         // Encode + decode a synthetic CachedConfig — pins the on-disk
         // wire format. A future RchConfig shape change that breaks
@@ -6692,6 +8172,62 @@ confidence_threshold = 0.80
         assert!(
             result.is_err(),
             "corrupt bytes must fail deserialization (caller treats as cache miss)"
+        );
+    }
+
+    #[test]
+    fn cargo_retrieval_exclude_dirs_rejects_legacy_cache_with_unchanged_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let project_path = directory.path().join("project.toml");
+        let cache_path = directory.path().join("config.cache.json");
+        std::fs::write(
+            &project_path,
+            "[transfer]\ncargo_retrieval_exclude_dirs = [\"debug/.wrapper-shims\"]\n",
+        )
+        .unwrap();
+        let fingerprints = || vec![super::source_fingerprint(project_path.clone())];
+
+        // The previous schema ignored the TOML key, but its cache still
+        // matches this source's metadata. A missing JSON field deserializes
+        // as [], so schema invalidation is what forces the necessary reparse.
+        let mut legacy = serde_json::to_value(CachedConfig {
+            schema_version: 9,
+            source_fingerprints: fingerprints(),
+            socket_path_from_default: false,
+            config: RchConfig::default(),
+        })
+        .unwrap();
+        legacy["config"]["transfer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cargo_retrieval_exclude_dirs");
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        let legacy_config: CachedConfig = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert!(
+            legacy_config
+                .config
+                .transfer
+                .cargo_retrieval_exclude_dirs
+                .is_empty()
+        );
+        assert_eq!(legacy_config.source_fingerprints, fingerprints());
+        std::fs::write(&cache_path, legacy_bytes).unwrap();
+        assert!(super::try_read_cache_at(&cache_path, fingerprints).is_none());
+
+        let parsed = load_config_uncached_from_paths(None, Some(&project_path)).unwrap();
+        write_synthetic_cache(
+            &cache_path,
+            &CachedConfig {
+                schema_version: CACHE_SCHEMA_VERSION,
+                source_fingerprints: fingerprints(),
+                socket_path_from_default: false,
+                config: parsed,
+            },
+        );
+        let restored = super::try_read_cache_at(&cache_path, fingerprints).unwrap();
+        assert_eq!(
+            restored.transfer.cargo_retrieval_exclude_dirs,
+            ["debug/.wrapper-shims"]
         );
     }
 

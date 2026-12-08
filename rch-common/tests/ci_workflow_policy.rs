@@ -126,6 +126,52 @@ fn e2e_and_shipping_have_one_reusable_pr_owner() {
 }
 
 #[test]
+fn workspace_compiler_checks_have_one_owner_for_both_feature_selections() {
+    let root = repo_root();
+    let ci = document(&root.join(".github/workflows/ci.yml"));
+    let runs: Vec<&str> = ci["jobs"]["check"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|step| step["run"].as_str())
+        .collect();
+    assert!(runs.contains(&"cargo fmt --all -- --check"));
+    let compiler_runs: Vec<&str> = runs
+        .iter()
+        .copied()
+        .filter(|run| run.starts_with("cargo clippy "))
+        .collect();
+    assert_eq!(compiler_runs.len(), 2);
+    for all_features in [false, true] {
+        let matching: Vec<_> = compiler_runs
+            .iter()
+            .filter(|run| run.contains("--all-features") == all_features)
+            .collect();
+        assert_eq!(matching.len(), 1, "all-features={all_features}");
+        let words: Vec<_> = matching[0].split_whitespace().collect();
+        for flag in ["--locked", "--workspace", "--all-targets", "--keep-going"] {
+            assert!(words.contains(&flag), "missing {flag}");
+        }
+        assert!(words.ends_with(&["--", "-D", "warnings"]));
+    }
+
+    let rabs = document(&root.join(".github/workflows/rabs-binaries.yml"));
+    for step in rabs["jobs"]["build"]["steps"].as_sequence().unwrap() {
+        for line in step["run"].as_str().unwrap_or("").lines() {
+            let line = line.trim();
+            assert!(!line.starts_with("cargo fmt "));
+            if line.starts_with("cargo check ") || line.starts_with("cargo clippy ") {
+                assert!(
+                    !line.contains("--workspace")
+                        || line.contains("--release")
+                        || line.contains("--profile")
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn dependency_update_proposals_remain_without_automatic_merging() {
     let root = repo_root();
     assert!(

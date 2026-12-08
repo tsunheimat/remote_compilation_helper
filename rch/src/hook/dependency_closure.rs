@@ -139,6 +139,7 @@ pub(super) const DEPENDENCY_PREFLIGHT_REMEDIATION_UNKNOWN: &str =
 pub(super) const DEPENDENCY_PREFLIGHT_REMEDIATION_POLICY: &str = "Path dependency topology policy failed; move dependencies under the canonical project root (path_topology.canonical_root, default /data/projects, alias /dp) and retry.";
 pub(super) const DEPENDENCY_PREFLIGHT_REMEDIATION_TIMEOUT: &str = "Dependency planner timed out; rerun after system load decreases or investigate cargo metadata latency.";
 pub(super) const DEPENDENCY_PREFLIGHT_REMEDIATION_MATERIALIZATION: &str = "Cargo path materialization is incomplete; repair the reported repository manifest/path dependency before retrying remote Cargo execution.";
+const DEPENDENCY_PREFLIGHT_REMEDIATION_SELECTION: &str = "Restore the reported local Cargo input or include it in the transfer by adjusting .rchignore or [transfer].exclude_patterns. If the target is intentionally omitted, remove its declaration or disable its Cargo auto-discovery in Cargo.toml. rch sync --force respects transfer filters and cannot restore excluded inputs.";
 const DEPENDENCY_PREFLIGHT_PATHS_PER_TIMEOUT_WINDOW: usize = 128;
 const WORKSPACE_METADATA_SYNC_PATTERNS: &[&str] = &[
     "Cargo.toml",
@@ -657,6 +658,95 @@ pub(super) fn synced_dependency_preflight_checks(
         .collect()
 }
 
+/// Prove that the actual transfer can supply its required Cargo inputs before
+/// uploading or probing the worker. A retained, excluded worker file must not
+/// make an impossible source closure appear healthy (#135).
+///
+/// `authorities` are package roots projected onto this transfer; a repository
+/// basis may have no Cargo.toml of its own. Reuse rsync's real selection instead
+/// of interpreting its patterns again, including tracked-input exceptions and
+/// the covering root's .rchignore.
+pub(super) async fn verify_selected_dependency_inputs(
+    worker: &WorkerConfig,
+    transfer: &SyncClosurePlanEntry,
+    authorities: &[&SyncClosurePlanEntry],
+    pipeline: &TransferPipeline,
+    captured_selection: Option<Vec<PathBuf>>,
+) -> anyhow::Result<()> {
+    if authorities.is_empty() {
+        return Ok(());
+    }
+    let selected: std::collections::BTreeSet<_> = match captured_selection {
+        Some(paths) => paths,
+        None if WorkerPlatform::from_worker(worker).is_windows() => {
+            pipeline.enumerate_source_upload_files().await?
+        }
+        None => pipeline.enumerate_source_content_selection().await?.0,
+    }
+    .into_iter()
+    .collect();
+    let mut checks: Vec<_> = authorities
+        .iter()
+        .flat_map(|entry| dependency_preflight_checks_for_entry(entry))
+        .collect();
+    checks.sort_by(|left, right| {
+        (&left.required_path, left.required_kind).cmp(&(&right.required_path, right.required_kind))
+    });
+    checks.dedup_by(|left, right| {
+        left.required_path == right.required_path && left.required_kind == right.required_kind
+    });
+    let mut evidence = Vec::new();
+    for check in checks {
+        let relative = Path::new(&check.required_path)
+            .strip_prefix(&transfer.remote_root)
+            .context("Cargo preflight input is outside its covering source transfer")?;
+        if selected.contains(relative) {
+            continue;
+        }
+        let local = transfer.local_root.join(relative);
+        let detail = if local.is_file() {
+            format!(
+                "required Cargo {} {} is excluded from the source transfer rooted at {}; check {} and [transfer].exclude_patterns; a stale worker copy cannot satisfy this input",
+                check.required_kind,
+                local.display(),
+                transfer.local_root.display(),
+                transfer.local_root.join(".rchignore").display(),
+            )
+        } else {
+            format!(
+                "required Cargo {} {} is missing from the local source transfer rooted at {}; restore the input or correct its Cargo.toml declaration",
+                check.required_kind,
+                local.display(),
+                transfer.local_root.display(),
+            )
+        };
+        evidence.push(DependencyPreflightEvidence {
+            root: check.root,
+            manifest: check.manifest,
+            required_path: check.required_path,
+            required_kind: check.required_kind,
+            status: DependencyPreflightStatus::MaterializationUnavailable,
+            reason_code: DEPENDENCY_PREFLIGHT_CODE_MATERIALIZATION,
+            detail,
+            is_primary: check.is_primary,
+        });
+    }
+    if evidence.is_empty() {
+        return Ok(());
+    }
+    Err(
+        DependencyPreflightFailure::from_report(DependencyPreflightReport {
+            schema_version: DEPENDENCY_PREFLIGHT_SCHEMA_VERSION,
+            worker: worker.id.as_str().to_owned(),
+            verified: false,
+            reason_code: Some(DEPENDENCY_PREFLIGHT_CODE_MATERIALIZATION),
+            remediation: Some(DEPENDENCY_PREFLIGHT_REMEDIATION_SELECTION),
+            evidence,
+        })
+        .into(),
+    )
+}
+
 pub(super) fn build_dependency_preflight_report(
     worker: &WorkerConfig,
     root_outcomes: &[(SyncClosurePlanEntry, SyncRootOutcome)],
@@ -814,31 +904,103 @@ pub(super) fn canonicalize_sync_root_for_plan(root: &Path, policy: &PathTopology
         .unwrap_or_else(|| root.to_path_buf())
 }
 
-fn manifest_declares_workspace(manifest_path: &Path) -> bool {
-    let Ok(contents) = std::fs::read_to_string(manifest_path) else {
-        return false;
-    };
-    let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
-        return false;
-    };
-    table.contains_key("workspace")
+/// Native build graphs and relative includes may read siblings of the invocation
+/// directory. The nearest repository is their source boundary, while execution
+/// and artifact paths remain relative to the original cwd. Never climb outside
+/// the configured topology or through a nested repository/worktree boundary.
+/// Other command families retain their own source-selection rules.
+pub(super) fn native_repository_source_root(
+    invocation: &Path,
+    kind: Option<CompilationKind>,
+    policy: &PathTopologyPolicy,
+) -> anyhow::Result<Option<PathBuf>> {
+    if !matches!(
+        kind,
+        Some(
+            CompilationKind::Gcc
+                | CompilationKind::Gpp
+                | CompilationKind::Clang
+                | CompilationKind::Clangpp
+                | CompilationKind::Make
+                | CompilationKind::Ninja
+                | CompilationKind::Meson
+                | CompilationKind::CmakeBuild
+        )
+    ) {
+        return Ok(None);
+    }
+    let normalized = normalize_project_path_with_policy(invocation, policy)
+        .context("native invocation is outside the configured source topology")?;
+    anyhow::ensure!(
+        normalized.canonical_path() == invocation && invocation.is_dir(),
+        "native invocation changed during source planning"
+    );
+    for (depth, ancestor) in invocation
+        .ancestors()
+        .take_while(|ancestor| ancestor.starts_with(normalized.canonical_root()))
+        .enumerate()
+    {
+        anyhow::ensure!(
+            depth < 64,
+            "native repository ancestry exceeds its depth limit"
+        );
+        match std::fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(metadata) => {
+                anyhow::ensure!(
+                    !metadata.file_type().is_symlink() && (metadata.is_dir() || metadata.is_file()),
+                    "native repository boundary is not an ordinary Git directory or worktree file"
+                );
+                let root = normalize_project_path_with_policy(ancestor, policy)
+                    .context("native repository is outside the configured source topology")?;
+                anyhow::ensure!(
+                    root.canonical_path() == ancestor && invocation.starts_with(ancestor),
+                    "native repository changed during source planning"
+                );
+                return Ok(Some(ancestor.to_owned()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect native repository boundary"),
+        }
+    }
+    // Without a repository boundary, preserve the existing cwd-based planner,
+    // including workspace metadata used by native wrappers around Cargo.
+    Ok(None)
+}
+
+/// A native source selection is already complete within its repository. Do not
+/// interpret an incidental Cargo.toml or add an enclosing Cargo workspace.
+pub(super) fn build_native_sync_closure_plan(
+    source_root: &Path,
+    project_hash: &str,
+    policy: &PathTopologyPolicy,
+) -> anyhow::Result<Vec<SyncClosurePlanEntry>> {
+    let normalized = normalize_project_path_with_policy(source_root, policy)
+        .context("native source root is outside the configured source topology")?;
+    anyhow::ensure!(
+        normalized.canonical_path() == source_root && source_root.is_dir(),
+        "native source root changed before synchronization"
+    );
+    Ok(vec![SyncClosurePlanEntry {
+        local_root: source_root.to_owned(),
+        remote_root: map_sync_root_to_remote_root(source_root, policy),
+        project_id: project_id_from_path(source_root),
+        root_hash: project_hash.to_owned(),
+        is_primary: true,
+        mode: SyncClosureMode::Full,
+    }])
 }
 
 fn enclosing_workspace_root_for_sync_root(
     root: &Path,
     policy: &PathTopologyPolicy,
 ) -> Option<PathBuf> {
-    for candidate in root.ancestors() {
-        if !is_within_sync_topology(candidate, policy) {
-            break;
-        }
-        let manifest_path = candidate.join("Cargo.toml");
-        if manifest_path.is_file() && manifest_declares_workspace(&manifest_path) {
-            return (candidate != root).then(|| candidate.to_path_buf());
-        }
-    }
-
-    None
+    // Inheritance and transfer must agree on the owner, including an explicit
+    // package.workspace outside the member's ancestor chain. Otherwise the
+    // paths can resolve locally while the worker lacks Cargo.toml/Cargo.lock.
+    rch_common::cargo_path_deps::resolve_cargo_workspace_root_with_policy(root, policy)
+        .ok()
+        .flatten()
+        .filter(|workspace| workspace != root)
 }
 
 pub(super) fn workspace_metadata_sync_patterns() -> Vec<String> {
@@ -897,6 +1059,43 @@ fn map_sync_root_to_remote_root(path: &Path, policy: &PathTopologyPolicy) -> Str
     path.to_string_lossy().to_string()
 }
 
+/// Relocate an off-root (`RCH_CANONICAL_PROJECT_ROOT`) local closure root under
+/// `<remote_base>/offroot/<16-hex-hash>/<relative_or_project_id>` so worker
+/// mirrors never land in `/private/tmp/...` or unowned scratch roots (bd-5edh1).
+pub(super) fn map_offroot_sync_root_to_remote_root(
+    local_root: &Path,
+    project_id: &str,
+    policy: &PathTopologyPolicy,
+    remote_base: &str,
+) -> anyhow::Result<String> {
+    let offroot_base = policy
+        .offroot_worker_canonical_root(remote_base)
+        .map_err(|error| anyhow::anyhow!("invalid off-root staging base: {error}"))?;
+    for root in effective_sync_topology_roots(policy) {
+        if let Ok(relative) = local_root.strip_prefix(&root) {
+            if relative.as_os_str().is_empty() {
+                let leaf = if project_id.trim().is_empty() {
+                    local_root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("project")
+                } else {
+                    project_id
+                };
+                return Ok(offroot_base.join(leaf).to_string_lossy().to_string());
+            }
+            return Ok(offroot_base.join(relative).to_string_lossy().to_string());
+        }
+    }
+    let leaf = if project_id.trim().is_empty() {
+        "project"
+    } else {
+        project_id
+    };
+    Ok(offroot_base.join(leaf).to_string_lossy().to_string())
+}
+
 pub(super) fn build_sync_closure_plan(
     sync_roots: &[PathBuf],
     normalized_project_root: &Path,
@@ -920,23 +1119,21 @@ pub(super) fn build_sync_closure_plan(
             );
             continue;
         }
-        // Intra-workspace collapse (rch#33, restoring #8's behavior scoped so the
-        // #29d0d63 foreign-workspace metadata path is untouched): a member root
-        // physically inside the primary `Full` root is transferred as part of the
-        // primary tree, so its own `Full` entry — and the enclosing-workspace
-        // metadata entry, which is the primary itself — are pure redundancy that
-        // costs one SSH+rsync round-trip per member. Foreign-workspace path deps
-        // (outside the primary root) keep today's member-`Full` + workspace-
-        // metadata handling below.
-        if canonicalized != primary_root && canonicalized.starts_with(&primary_root) {
-            continue;
-        }
-        ordered_entries.insert((canonicalized.clone(), SyncClosureMode::Full));
+        // Discover ownership before collapsing a member's source into the
+        // primary tree: its explicit workspace may live outside that tree.
+        // Keep metadata entries until the existing source-fidelity coalescing
+        // checks prove coverage under the actual transfer filters.
         if let Some(workspace_root) =
             enclosing_workspace_root_for_sync_root(&canonicalized, topology_policy)
         {
             ordered_entries.insert((workspace_root, SyncClosureMode::WorkspaceMetadata));
         }
+        // Intra-workspace collapse (rch#33): a member physically inside the
+        // primary Full root is already transferred as part of that tree.
+        if canonicalized != primary_root && canonicalized.starts_with(&primary_root) {
+            continue;
+        }
+        ordered_entries.insert((canonicalized.clone(), SyncClosureMode::Full));
     }
 
     ordered_entries.insert((primary_root.clone(), SyncClosureMode::Full));
@@ -966,6 +1163,30 @@ pub(super) fn build_sync_closure_plan(
                 mode,
                 local_root: root,
             }
+        })
+        .collect()
+}
+
+/// Potential redundant roots, subject to exact transfer-selection verification.
+/// An ancestor Full root is only a candidate owner: its root-relative filters
+/// may select different files. Never absorb the primary execution directory.
+pub(super) fn source_content_coalescing_candidates(
+    plan: &[SyncClosurePlanEntry],
+) -> Vec<(usize, usize)> {
+    plan.iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.is_primary)
+        .filter_map(|(child, entry)| {
+            plan.iter()
+                .enumerate()
+                .filter(|(parent, owner)| {
+                    *parent != child
+                        && owner.mode == SyncClosureMode::Full
+                        && entry.local_root != owner.local_root
+                        && entry.local_root.starts_with(&owner.local_root)
+                })
+                .min_by_key(|(_, owner)| (owner.local_root.components().count(), &owner.local_root))
+                .map(|(parent, _)| (parent, child))
         })
         .collect()
 }
@@ -1188,20 +1409,20 @@ pub(super) async fn verify_remote_dependency_manifests(
     let mut probe_failure: Option<String> = None;
 
     if let Some(verify_cmd) = build_remote_dependency_preflight_command(&synced_checks) {
-        let remote_command = source_identity
-            .map(|identity| super::ssh::wrap_remote_source_activity("sh -s", identity))
-            .transpose()?
-            .unwrap_or_else(|| "sh -s".to_owned());
+        let timeout = dependency_preflight_timeout(synced_checks.len());
+        let verify_cmd = match source_identity {
+            Some(identity) => crate::transfer::source_activity_bounded_script(
+                &super::ssh::source_authority_activity_prefix(identity)?,
+                &verify_cmd,
+                timeout,
+            ),
+            None => verify_cmd,
+        };
         // Stdin transport has no argv-size limit. Probe the entire closure in
         // one SSH session instead of paying a handshake and login-shell startup
         // for every 128 paths. Retain the former batches' total timeout budget.
-        match run_offload_ssh_command_with_stdin(
-            worker,
-            &remote_command,
-            verify_cmd.as_bytes(),
-            dependency_preflight_timeout(synced_checks.len()),
-        )
-        .await
+        match run_offload_ssh_command_with_stdin(worker, "sh -s", verify_cmd.as_bytes(), timeout)
+            .await
         {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1294,6 +1515,394 @@ pub(super) fn dependency_preflight_timeout(check_count: usize) -> Duration {
         .div_ceil(DEPENDENCY_PREFLIGHT_PATHS_PER_TIMEOUT_WINDOW)
         .max(1);
     Duration::from_secs(20).saturating_mul(u32::try_from(windows).unwrap_or(u32::MAX))
+}
+
+#[cfg(test)]
+mod native_source_tests {
+    use super::*;
+
+    fn fixture() -> (PathBuf, PathBuf, PathBuf, PathTopologyPolicy) {
+        let storage = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let repository = storage.join("native repository");
+        let invocation = repository.join("components/app[1]");
+        std::fs::create_dir_all(&invocation).unwrap();
+        std::fs::create_dir(repository.join(".git")).unwrap();
+        let policy = PathTopologyPolicy::new(storage.clone(), storage.join("alias"));
+        (storage, repository, invocation, policy)
+    }
+
+    #[test]
+    fn native_repository_source_selection_is_bounded_and_skips_cargo_planning() {
+        let (storage, repository, invocation, policy) = fixture();
+        // An incidental, even invalid Cargo manifest must not prevent a native
+        // build or admit sources belonging to a different dependency graph.
+        std::fs::write(
+            storage.join("Cargo.toml"),
+            "[workspace]\nmembers=['missing']\n",
+        )
+        .unwrap();
+        std::fs::write(repository.join("Cargo.toml"), "not a Cargo manifest\n").unwrap();
+        for kind in [
+            CompilationKind::Gcc,
+            CompilationKind::Gpp,
+            CompilationKind::Clang,
+            CompilationKind::Clangpp,
+            CompilationKind::Make,
+            CompilationKind::Ninja,
+            CompilationKind::Meson,
+            CompilationKind::CmakeBuild,
+        ] {
+            let selected = native_repository_source_root(&invocation, Some(kind), &policy)
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected, repository, "{kind:?}");
+            let plan = build_native_sync_closure_plan(&selected, "native-hash", &policy).unwrap();
+            assert_eq!(plan.len(), 1);
+            assert_eq!(plan[0].local_root, repository);
+            assert_eq!(Path::new(&plan[0].remote_root), repository);
+            assert_eq!(plan[0].project_id, project_id_from_path(&repository));
+            assert_eq!(plan[0].root_hash, "native-hash");
+            assert!(plan[0].is_primary);
+            assert_eq!(plan[0].mode, SyncClosureMode::Full);
+        }
+        for kind in [
+            None,
+            Some(CompilationKind::Rustc),
+            Some(CompilationKind::CargoBuild),
+            Some(CompilationKind::CargoTest),
+            Some(CompilationKind::CargoDoc),
+            Some(CompilationKind::GoBuild),
+            Some(CompilationKind::GoTest),
+            Some(CompilationKind::Tsc),
+            Some(CompilationKind::BunTest),
+            Some(CompilationKind::BunTypecheck),
+            Some(CompilationKind::NixBuild),
+            Some(CompilationKind::Job),
+        ] {
+            assert!(
+                native_repository_source_root(&invocation, kind, &policy)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // The outer Git root is outside this deliberately narrower policy.
+        let ceiling = repository.join("components");
+        let limited = PathTopologyPolicy::new(ceiling.clone(), storage.join("limited-alias"));
+        assert_eq!(
+            native_repository_source_root(&invocation, Some(CompilationKind::Make), &limited)
+                .unwrap(),
+            None
+        );
+        let standalone = storage.join("standalone/src");
+        std::fs::create_dir_all(&standalone).unwrap();
+        assert_eq!(
+            native_repository_source_root(&standalone, Some(CompilationKind::Gcc), &policy)
+                .unwrap(),
+            None
+        );
+        assert!(build_native_sync_closure_plan(&storage, "native-hash", &limited).is_err());
+    }
+
+    #[test]
+    fn native_repository_no_marker_preserves_cargo_workspace_metadata_for_wrappers() {
+        let storage = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let workspace = storage.join("workspace");
+        let invocation = workspace.join("member");
+        std::fs::create_dir_all(invocation.join("src")).unwrap();
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers=['member']\nresolver='2'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            invocation.join("Cargo.toml"),
+            "[package]\nname='native-wrapper-member'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(invocation.join("src/lib.rs"), "pub fn value() {}\n").unwrap();
+        let policy = PathTopologyPolicy::new(storage.clone(), storage.join("alias"));
+        for kind in [CompilationKind::Make, CompilationKind::CmakeBuild] {
+            assert!(
+                native_repository_source_root(&invocation, Some(kind), &policy)
+                    .unwrap()
+                    .is_none()
+            );
+            let selected =
+                super::super::node_workspace::source_root(&invocation, Some(kind), &policy)
+                    .unwrap();
+            assert_eq!(selected, invocation);
+            let runtime = build_dependency_runtime_plan(
+                &selected,
+                Some(kind),
+                &HookReporter::new(OutputVisibility::None),
+                &policy,
+            );
+            assert!(runtime.fail_open_decision.is_none());
+            let plan =
+                build_sync_closure_plan(&runtime.sync_roots, &selected, "native-hash", &policy);
+            assert_eq!(plan.len(), 2);
+            assert!(plan.iter().any(|entry| entry.local_root == workspace
+                && entry.mode == SyncClosureMode::WorkspaceMetadata
+                && !entry.is_primary));
+            assert!(plan.iter().any(|entry| entry.local_root == invocation
+                && entry.mode == SyncClosureMode::Full
+                && entry.is_primary));
+        }
+    }
+
+    #[test]
+    fn native_repository_source_selection_stops_at_nested_repositories_and_worktrees() {
+        let (storage, repository, invocation, policy) = fixture();
+        let nested = repository.join("components");
+        std::fs::create_dir(nested.join(".git")).unwrap();
+        assert_eq!(
+            native_repository_source_root(&invocation, Some(CompilationKind::Ninja), &policy)
+                .unwrap(),
+            Some(nested)
+        );
+        let worktree = storage.join("linked worktree");
+        let worktree_cwd = worktree.join("src/tool");
+        std::fs::create_dir_all(&worktree_cwd).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            "gitdir: ../native repository/.git/worktrees/linked\n",
+        )
+        .unwrap();
+        assert_eq!(
+            native_repository_source_root(&worktree_cwd, Some(CompilationKind::Clang), &policy)
+                .unwrap(),
+            Some(worktree)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_repository_source_selection_refuses_ambiguous_boundaries_and_path_drift() {
+        let (storage, repository, invocation, policy) = fixture();
+        std::os::unix::fs::symlink(repository.join(".git"), invocation.join(".git")).unwrap();
+        let error =
+            native_repository_source_root(&invocation, Some(CompilationKind::Make), &policy)
+                .unwrap_err();
+        assert!(error.to_string().contains("repository boundary"));
+        let alias = storage.join("unexpected-alias");
+        std::os::unix::fs::symlink(&repository, &alias).unwrap();
+        assert!(
+            native_repository_source_root(&alias, Some(CompilationKind::Gcc), &policy).is_err()
+        );
+        assert!(build_native_sync_closure_plan(&alias, "native-hash", &policy).is_err());
+        assert!(
+            native_repository_source_root(
+                &storage.join("absent"),
+                Some(CompilationKind::Gcc),
+                &policy
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod source_selection_tests {
+    use super::*;
+    use rch_common::test_guard;
+    use std::fs;
+
+    fn fixture(extra: &str) -> (tempfile::TempDir, SyncClosurePlanEntry, WorkerConfig) {
+        let storage = tempfile::tempdir().unwrap();
+        let root = storage.path().join("package with ' quote");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"selection-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra}"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+        fs::write(root.join("tests/ignored.rs"), "#[test] fn fixture() {}\n").unwrap();
+        let remote_root = storage.path().join("worker/source");
+        let entry = SyncClosurePlanEntry {
+            local_root: root,
+            remote_root: remote_root.to_str().unwrap().to_owned(),
+            project_id: "selection-fixture".into(),
+            root_hash: "fixture".into(),
+            is_primary: true,
+            mode: SyncClosureMode::Full,
+        };
+        let worker = WorkerConfig {
+            id: WorkerId::new("selection-fixture"),
+            host: "selection-fixture.invalid".into(),
+            ..WorkerConfig::default()
+        };
+        (storage, entry, worker)
+    }
+
+    fn pipeline(entry: &SyncClosurePlanEntry, settings: TransferConfig) -> TransferPipeline {
+        TransferPipeline::new(
+            entry.local_root.clone(),
+            entry.project_id.clone(),
+            entry.root_hash.clone(),
+            settings,
+        )
+        .with_remote_path_override(entry.remote_root.clone())
+    }
+
+    #[tokio::test]
+    async fn dependency_selection_rejects_ignored_entrypoint_despite_stale_worker_copy() {
+        let _guard = test_guard!();
+        let (_storage, entry, worker) = fixture("");
+        fs::write(entry.local_root.join(".rchignore"), "/tests/ignored.rs\n").unwrap();
+        for relative in ["Cargo.toml", "src/lib.rs", "tests/ignored.rs"] {
+            let remote = Path::new(&entry.remote_root).join(relative);
+            fs::create_dir_all(remote.parent().unwrap()).unwrap();
+            fs::copy(entry.local_root.join(relative), &remote).unwrap();
+        }
+        let checks = dependency_preflight_checks_for_entry(&entry);
+        let command = build_remote_dependency_preflight_command(&checks).unwrap();
+        let old_probe = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .output()
+            .unwrap();
+        assert!(old_probe.status.success(), "{old_probe:?}");
+
+        let pipeline = pipeline(&entry, TransferConfig::default());
+        let failure =
+            verify_selected_dependency_inputs(&worker, &entry, &[&entry], &pipeline, None)
+                .await
+                .expect_err("a retained worker file cannot repair an excluded Cargo input")
+                .downcast::<DependencyPreflightFailure>()
+                .unwrap();
+        assert_eq!(
+            failure.reason_code,
+            DEPENDENCY_PREFLIGHT_CODE_MATERIALIZATION
+        );
+        assert_eq!(failure.report.evidence.len(), 1);
+        let evidence = &failure.report.evidence[0];
+        assert_eq!(evidence.required_kind, "source_entrypoint");
+        assert_eq!(
+            Path::new(&evidence.required_path),
+            Path::new(&entry.remote_root).join("tests/ignored.rs")
+        );
+        assert!(
+            evidence
+                .detail
+                .contains("excluded from the source transfer")
+        );
+        assert!(
+            evidence
+                .detail
+                .contains(entry.local_root.join("tests/ignored.rs").to_str().unwrap())
+        );
+        assert!(
+            evidence
+                .detail
+                .contains(entry.local_root.join(".rchignore").to_str().unwrap())
+        );
+        assert!(
+            failure
+                .remediation
+                .contains("cannot restore excluded inputs")
+        );
+        assert!(!failure.remediation.contains("rch sync --worker"));
+
+        let prepared = super::super::source_fidelity::prepare_source_content_root(
+            0,
+            &entry,
+            &pipeline.clone().with_sync_checksum(true),
+        )
+        .await
+        .unwrap();
+        fs::write(
+            entry.local_root.join(".rchignore"),
+            "# input is now selected\n",
+        )
+        .unwrap();
+        let captured_failure = verify_selected_dependency_inputs(
+            &worker,
+            &entry,
+            &[&entry],
+            &pipeline,
+            Some(prepared.selected_file_paths()),
+        )
+        .await
+        .expect_err("receipt preflight must reuse its captured selection, not enumerate again")
+        .downcast::<DependencyPreflightFailure>()
+        .unwrap();
+        assert_eq!(captured_failure.report, failure.report);
+        verify_selected_dependency_inputs(&worker, &entry, &[&entry], &pipeline, None)
+            .await
+            .expect("including the required input must repair the source-policy conflict");
+    }
+
+    #[tokio::test]
+    async fn dependency_selection_preserves_manifest_auto_discovery_and_explicit_targets() {
+        let _guard = test_guard!();
+        let (_storage, entry, worker) = fixture("autotests = false\n");
+        fs::write(
+            entry.local_root.join(".rchignore"),
+            "/tests/\n/unrelated/\n",
+        )
+        .unwrap();
+        fs::create_dir_all(entry.local_root.join("unrelated")).unwrap();
+        fs::write(
+            entry.local_root.join("unrelated/note.txt"),
+            "not a Cargo input\n",
+        )
+        .unwrap();
+        let pipeline = pipeline(&entry, TransferConfig::default());
+        verify_selected_dependency_inputs(&worker, &entry, &[&entry], &pipeline, None)
+            .await
+            .expect("disabled targets and unrelated excluded files are not required inputs");
+
+        let manifest = fs::read_to_string(entry.local_root.join("Cargo.toml")).unwrap();
+        fs::write(
+            entry.local_root.join("Cargo.toml"),
+            format!("{manifest}\n[[test]]\nname = \"explicit\"\npath = \"tests/ignored.rs\"\n"),
+        )
+        .unwrap();
+        let failure =
+            verify_selected_dependency_inputs(&worker, &entry, &[&entry], &pipeline, None)
+                .await
+                .expect_err("an explicit test remains required when auto-discovery is disabled")
+                .downcast::<DependencyPreflightFailure>()
+                .unwrap();
+        assert_eq!(failure.report.evidence.len(), 1);
+        assert!(failure.evidence_summary().contains("tests/ignored.rs"));
+    }
+
+    #[tokio::test]
+    async fn dependency_selection_checks_config_filters_for_posix_and_windows_uploads() {
+        let _guard = test_guard!();
+        let (_storage, entry, mut worker) = fixture("");
+        let settings = TransferConfig {
+            exclude_patterns: vec!["/tests/ignored.rs".into()],
+            ..TransferConfig::default()
+        };
+        for windows in [false, true] {
+            worker.tags = if windows {
+                vec!["os:windows".into()]
+            } else {
+                Vec::new()
+            };
+            let pipeline = pipeline(&entry, settings.clone())
+                .with_worker_platform(WorkerPlatform::from_worker(&worker));
+            let failure =
+                verify_selected_dependency_inputs(&worker, &entry, &[&entry], &pipeline, None)
+                    .await
+                    .expect_err("the exact source filter must also apply to Windows tar selection")
+                    .downcast::<DependencyPreflightFailure>()
+                    .unwrap();
+            assert_eq!(failure.report.evidence.len(), 1);
+            assert!(failure.evidence_summary().contains("tests/ignored.rs"));
+            assert!(
+                failure
+                    .evidence_summary()
+                    .contains("[transfer].exclude_patterns")
+            );
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1830,6 +2439,78 @@ exec /bin/sh -c "$remote"
         assert!(
             dir.path().join("finished").is_file(),
             "child test did not run"
+        );
+    }
+
+    #[test]
+    fn offroot_topology_relocates_worker_mirror_under_remote_base_and_validates_preflight() {
+        let scratch = PathBuf::from(
+            "/private/tmp/claude-501/-Users-jemanuel-projects-0a/ef8812cb/scratchpad",
+        );
+        let policy = PathTopologyPolicy::new(
+            scratch.clone(),
+            PathBuf::from(format!("{}.rch-alias", scratch.display())),
+        )
+        .with_off_root(true);
+        assert!(policy.is_off_root());
+
+        let mapped = map_offroot_sync_root_to_remote_root(
+            &scratch.join("fmd-check-split"),
+            "fmd-check-split",
+            &policy,
+            "/data/tmp/rch",
+        )
+        .expect("offroot mapping");
+        let expected_base = policy
+            .offroot_worker_canonical_root("/data/tmp/rch")
+            .expect("offroot base");
+        assert!(mapped.starts_with("/data/tmp/rch/offroot/"), "{mapped}");
+        assert_eq!(
+            PathBuf::from(&mapped),
+            expected_base.join("fmd-check-split")
+        );
+
+        let root_itself = map_offroot_sync_root_to_remote_root(
+            &scratch,
+            "scratchpad-proj",
+            &policy,
+            "/data/tmp/rch",
+        )
+        .expect("root-level offroot mapping");
+        assert_eq!(
+            PathBuf::from(&root_itself),
+            expected_base.join("scratchpad-proj")
+        );
+
+        let remote_policy = super::super::ssh::remote_preflight_topology_policy(
+            &policy,
+            false,
+            false,
+            "/data/tmp/rch",
+            &[PathBuf::from(&mapped)],
+        )
+        .expect("remote preflight policy");
+        assert_eq!(
+            remote_policy,
+            PathTopologyPolicy::new(
+                PathBuf::from("/data/tmp/rch"),
+                PathBuf::from("/data/tmp/rch")
+            )
+        );
+
+        let refused = super::super::ssh::remote_preflight_topology_policy(
+            &policy,
+            false,
+            false,
+            "/data/tmp/rch",
+            &[scratch.join("fmd-check-split")],
+        )
+        .expect_err("unrelocated /private/tmp destination must be refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("is not a strict descendant of staging base"),
+            "{refused}"
         );
     }
 }

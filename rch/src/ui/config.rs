@@ -86,6 +86,16 @@ impl<'a> ConfigDisplay<'a> {
             "general.socket_path",
         );
 
+        // Slow-path timing policy
+        lines.push(format!("{} [timeouts]", Icons::tree_branch(self.context)));
+        self.push_config_line(
+            &mut lines,
+            "  ",
+            "scale",
+            &self.config.timeouts.scale.to_string(),
+            "timeouts.scale",
+        );
+
         // Compilation section
         lines.push(format!(
             "{} [compilation]",
@@ -130,12 +140,31 @@ impl<'a> ConfigDisplay<'a> {
             &patterns,
             "transfer.exclude_patterns",
         );
+        let directories = format!("{:?}", self.config.transfer.cargo_retrieval_exclude_dirs);
+        self.push_config_line(
+            &mut lines,
+            "  ",
+            "cargo_retrieval_exclude_dirs",
+            &directories,
+            "transfer.cargo_retrieval_exclude_dirs",
+        );
 
         // Environment section
         lines.push(format!(
             "{} [environment]",
             Icons::tree_branch(self.context)
         ));
+        self.push_config_line(
+            &mut lines,
+            "  ",
+            "forward_cargo_profile_settings",
+            &self
+                .config
+                .environment
+                .forward_cargo_profile_settings
+                .to_string(),
+            "environment.forward_cargo_profile_settings",
+        );
         let allowlist = format!("{:?}", self.config.environment.allowlist);
         self.push_config_line(
             &mut lines,
@@ -189,6 +218,22 @@ impl<'a> ConfigDisplay<'a> {
             &self.config.circuit.half_open_max_probes.to_string(),
             "circuit.half_open_max_probes",
         );
+        for (key, value) in [
+            (
+                "command_failure_threshold",
+                self.config.circuit.command_failure_threshold.to_string(),
+            ),
+            (
+                "open_cooldown_max_secs",
+                self.config.circuit.open_cooldown_max_secs.to_string(),
+            ),
+            (
+                "recovery_probe_interval_secs",
+                self.config.circuit.recovery_probe_interval_secs.to_string(),
+            ),
+        ] {
+            self.push_config_line(&mut lines, "  ", key, &value, &format!("circuit.{key}"));
+        }
 
         // Output section
         lines.push(format!("{} [output]", Icons::tree_end(self.context)));
@@ -299,6 +344,15 @@ impl<'a> ConfigDisplay<'a> {
             "general.socket_path",
         );
 
+        console.print_plain("");
+        console.print_plain("[timeouts]");
+        self.print_plain_value(
+            console,
+            "scale",
+            &self.config.timeouts.scale.to_string(),
+            "timeouts.scale",
+        );
+
         // Compilation section
         console.print_plain("");
         console.print_plain("[compilation]");
@@ -337,10 +391,27 @@ impl<'a> ConfigDisplay<'a> {
             &patterns,
             "transfer.exclude_patterns",
         );
+        let directories = format!("{:?}", self.config.transfer.cargo_retrieval_exclude_dirs);
+        self.print_plain_value(
+            console,
+            "cargo_retrieval_exclude_dirs",
+            &directories,
+            "transfer.cargo_retrieval_exclude_dirs",
+        );
 
         // Environment section
         console.print_plain("");
         console.print_plain("[environment]");
+        self.print_plain_value(
+            console,
+            "forward_cargo_profile_settings",
+            &self
+                .config
+                .environment
+                .forward_cargo_profile_settings
+                .to_string(),
+            "environment.forward_cargo_profile_settings",
+        );
         let allowlist = format!("{:?}", self.config.environment.allowlist);
         self.print_plain_value(console, "allowlist", &allowlist, "environment.allowlist");
 
@@ -383,6 +454,22 @@ impl<'a> ConfigDisplay<'a> {
             &self.config.circuit.half_open_max_probes.to_string(),
             "circuit.half_open_max_probes",
         );
+        for (key, value) in [
+            (
+                "command_failure_threshold",
+                self.config.circuit.command_failure_threshold.to_string(),
+            ),
+            (
+                "open_cooldown_max_secs",
+                self.config.circuit.open_cooldown_max_secs.to_string(),
+            ),
+            (
+                "recovery_probe_interval_secs",
+                self.config.circuit.recovery_probe_interval_secs.to_string(),
+            ),
+        ] {
+            self.print_plain_value(console, key, &value, &format!("circuit.{key}"));
+        }
 
         // Output section
         console.print_plain("");
@@ -431,8 +518,8 @@ mod tests {
     use super::*;
     use crate::commands::{
         ConfigCircuitSection, ConfigCompilationSection, ConfigEnvironmentSection,
-        ConfigGeneralSection, ConfigOutputSection, ConfigSelfHealingSection, ConfigTransferSection,
-        ConfigValueSourceInfo,
+        ConfigGeneralSection, ConfigOutputSection, ConfigSelfHealingSection, ConfigTimeoutsSection,
+        ConfigTransferSection, ConfigValueSourceInfo,
     };
     use rch_common::OutputVisibility;
 
@@ -446,6 +533,7 @@ mod tests {
                 log_level: "info".to_string(),
                 socket_path: "/tmp/rch.sock".to_string(),
             },
+            timeouts: ConfigTimeoutsSection { scale: 1.0 },
             compilation: ConfigCompilationSection {
                 confidence_threshold: 0.8,
                 min_local_time_ms: 1000,
@@ -466,6 +554,7 @@ mod tests {
                 retrieval_min_free_bytes: 0,
                 compression_level: 6,
                 exclude_patterns: vec!["target".to_string(), "node_modules".to_string()],
+                cargo_retrieval_exclude_dirs: vec!["debug/.wrapper-shims".to_string()],
                 remote_base: "/tmp/rch".to_string(),
                 max_transfer_mb: None,
                 max_transfer_time_ms: None,
@@ -482,6 +571,7 @@ mod tests {
             environment: ConfigEnvironmentSection {
                 remote_keys: Vec::new(),
                 allowlist: vec!["RUSTFLAGS".to_string()],
+                forward_cargo_profile_settings: true,
             },
             circuit: ConfigCircuitSection {
                 failure_threshold: 3,
@@ -490,6 +580,9 @@ mod tests {
                 window_secs: 60,
                 open_cooldown_secs: 30,
                 half_open_max_probes: 3,
+                command_failure_threshold: 2,
+                open_cooldown_max_secs: 480,
+                recovery_probe_interval_secs: 300,
             },
             output: ConfigOutputSection {
                 visibility: OutputVisibility::Verbose,

@@ -13,11 +13,15 @@
 //! plain-MIT metadata (risk R72).
 //!
 //! Scope note (honest boundary): these are DIRECT-dependency budgets from
-//! textual manifest scans. The transitive-cone inventory (cargo-tree based,
+//! parsed manifests, including all target-specific declarations. The union
+//! counts a dependency name once across platforms, but distinct renamed
+//! packages remain separate edges. Dev/build dependencies do not count.
+//! The transitive-cone inventory (cargo-tree based,
 //! per critical binary) needs CI plumbing and lands when the rabs CI job is
 //! wired; until then the A002 direction gate + these budgets bound what a
 //! direct edge can pull in.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -39,15 +43,27 @@ const BUDGETS: &[(&str, usize, &str)] = &[
          workspace-reviewed, structurally excluded from TypedDigest) + \
          rabs-key (H039: publication admission reuses F035's one \
          bundle-root implementation; pure sibling, protocol-only deps) + \
-         filetime (K004: preserve stock Cargo mtime semantics on \
-         materialized outputs so downstream fingerprints match stock)",
+         rustix (H017: safe FICLONE, anonymous probes, and atomic no-clobber \
+         output publication on Linux/macOS without unsafe code; K004 mtime \
+         preservation uses std::fs::File::set_modified with no filetime crate; \
+         fsqlite is optional behind feature = \"fsqlite\")",
     ),
-    ("rabs-sandbox", 4, "protocol + reviewed namespace/fs crates"),
+    (
+        "rabs-sandbox",
+        8,
+        "protocol + memchr (bounded output/path scanning) + object (bounded \
+         native archive/ELF payload validation) + serde/serde_json (canonical \
+         sandbox and request-profile serialization) + sha2 (snapshot and input \
+         digests) + tempfile (sandbox staging scratch) + rustix (Unix \
+         descriptor-relative ownership and EUID checks without unsafe code)",
+    ),
     (
         "rabs-wrap",
         3,
-        "protocol + tempfile (wrapper-local staging scratch) + serde_json \
-         (wrapper control-plane frames)",
+        "protocol + nix (Unix peer credentials, effective-user executable \
+         checks, and PGID-0-safe process-group observation) + signal-hook \
+         (restore terminal signal defaults including SIGPIPE without unsafe \
+         code); no serde or async runtime",
     ),
     (
         "rabs-replay",
@@ -57,34 +73,42 @@ const BUDGETS: &[(&str, usize, &str)] = &[
          its purpose)",
     ),
     (
+        "rabs-cli",
+        9,
+        "protocol build identity + serde/serde_json for bounded recovery records \
+         + sha2 for exact saved-request identity + rustix for retained descriptors \
+         and sealed native handoff + rabs-sandbox for the canonical Cargo command, \
+         selection and stdin contract + tempfile for private retained operation \
+         profiles + optional flate2/tar for the native installer feature's \
+         bounded flat release archives (absent from default launcher builds); \
+         no daemon or async runtime dependency",
+    ),
+    (
         "rabs-asupersync",
         5,
-        "asupersync + protocol + rabs-action (delivery exposure frontiers) + \
-         rustls (initialize the pinned Asupersync mutual-TLS verifier's \
-         process provider) + rustix (safe direct process-group signals: \
-         spawning kill(1) can block cancellation before escalation on shared \
-         executable storage). Both reuse locked dependencies; no new resolved \
-         packages. The fifth edge is explicitly counted, not hidden in a target table.",
+        "asupersync + rabs-protocol + rabs-action (adapter over action state \
+         machines) + rustls (explicit ring/std crypto provider selection for \
+         mTLS when workspace features unify aws-lc-rs) + rustix (Unix process \
+         signaling/identity without unsafe code)",
     ),
     (
         "rabsd",
-        13,
-        "composes the domain crates (rabs-action/rabs-key/rabs-cas/\
-         rabs-sandbox/rabs-scheduler) + the asupersync runtime adapter \
-         (rabs-asupersync + asupersync) + configuration surfaces (serde, \
-         serde_json, toml) + tempfile (daemon-owned staging scratch) + \
-         sha2 (the coordinator's wire-level SHA-256 digests over delivery \
-         archives, recovery, acks and prepared requests, which are protocol \
-         values rather than rabs-key cache keys; used in 21 modules since \
-         1c57edb3, bd-csbxg)",
+        17,
+        "composes the domain crates (rabs-protocol, rabs-action, rabs-key, \
+         rabs-cas, rabs-sandbox, rabs-scheduler) + the asupersync runtime \
+         adapter (rabs-asupersync + asupersync) + configuration/wire surfaces \
+         (serde, serde_json, toml, sha2) + source/artifact delivery archives \
+         (flate2, tar, tempfile) + Unix signal/descriptor handling \
+         (signal-hook, rustix)",
     ),
     (
         "rabs-wkr",
-        9,
-        "composes execution-relevant domain crates + tempfile (anonymous, \
-         session-owned diagnostic and transfer snapshots in source_transfer, \
-         execution, session and request_journal; added by 860c872e without \
-         the budget change)",
+        12,
+        "composes execution-relevant domain crates (rabs-protocol, rabs-key, \
+         rabs-cas, rabs-sandbox) + runtime (rabs-asupersync + asupersync) + \
+         wire/config/staging (sha2, serde_json, toml, tempfile) + Linux \
+         Cargo-root helper process/cgroup/signal control (rustix, signal-hook); \
+         unused rabs-action removed",
     ),
 ];
 
@@ -100,35 +124,87 @@ fn manifest_of(krate: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-fn runtime_dep_count(manifest: &str) -> usize {
-    let mut n = 0;
-    let mut in_deps = false;
-    for raw in manifest.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') {
-            in_deps = line == "[dependencies]";
-            continue;
-        }
-        if in_deps && !line.is_empty() && !line.starts_with('#') {
-            n += 1;
+fn runtime_dep_count(manifest: &str, workspace: &toml::Value) -> usize {
+    let manifest: toml::Value = toml::from_str(manifest).expect("valid Cargo manifest");
+    let mut edges = BTreeSet::new();
+    let mut tables = vec![&manifest];
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        tables.extend(targets.values());
+    }
+    for table in tables {
+        if let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) {
+            for (name, specification) in deps {
+                let specification = if specification
+                    .get("workspace")
+                    .and_then(toml::Value::as_bool)
+                    == Some(true)
+                {
+                    workspace
+                        .get("workspace")
+                        .and_then(|workspace| workspace.get("dependencies"))
+                        .and_then(|deps| deps.get(name))
+                        .expect("inherited dependency must exist in the workspace")
+                } else {
+                    specification
+                };
+                let package = specification
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(name);
+                edges.insert((name.clone(), package.to_owned()));
+            }
         }
     }
-    n
+    edges.len()
 }
 
 #[test]
 fn direct_dependency_budgets_hold() {
+    let workspace: toml::Value = toml::from_str(
+        &fs::read_to_string(workspace_root().join("Cargo.toml")).expect("read workspace manifest"),
+    )
+    .expect("valid workspace manifest");
+    let mut violations = Vec::new();
     for (krate, budget, rationale) in BUDGETS {
-        let count = runtime_dep_count(&manifest_of(krate));
-        assert!(
-            count <= *budget,
-            "dependency budget exceeded for `{krate}`: {count} direct \
-             runtime deps > budget {budget} ({rationale}). If the new \
-             dependency is genuinely required, review it and raise the \
-             budget in rabs-protocol/tests/dependency_budget.rs in the \
-             SAME change, stating why (bead A012)"
-        );
+        let count = runtime_dep_count(&manifest_of(krate), &workspace);
+        if count > *budget {
+            violations.push(format!(
+                "`{krate}`: {count} direct runtime deps > budget {budget} ({rationale})"
+            ));
+        }
     }
+    assert!(
+        violations.is_empty(),
+        "dependency budgets exceeded (A012; changes require review):\n{}",
+        violations.join("\n"),
+    );
+}
+
+#[test]
+fn budgets_include_platform_edges_without_counting_development_or_multiline_fields() {
+    let sample = r#"
+[dependencies]
+shared = { version = "1", features = [
+    "one",
+    "two",
+] }
+[target.'cfg(unix)'.dependencies]
+shared = { workspace = true }
+[target.'cfg(windows)'.dependencies.hidden]
+package = "platform-runtime"
+version = "1"
+[target.'cfg(unix)'.dependencies.hidden]
+package = "other-runtime"
+version = "1"
+[dev-dependencies]
+test-only = "1"
+[build-dependencies]
+build-only = "1"
+[target.'cfg(unix)'.dev-dependencies]
+platform-test-only = "1"
+"#;
+    let workspace = toml::from_str("[workspace.dependencies]\nshared = '1'").unwrap();
+    assert_eq!(runtime_dep_count(sample, &workspace), 3);
 }
 
 #[test]

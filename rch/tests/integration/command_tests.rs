@@ -2,6 +2,1051 @@ use std::process::Command;
 
 use super::common::{assert_contains, init_test_logging};
 
+/// Exercise the real CLI and Unix-socket requests against a refusing protocol
+/// fixture. No worker is admitted and the compiler sentinel never builds.
+#[cfg(unix)]
+#[test]
+fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct Server {
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
+
+    // Keep the socket short even under a managed worker's long TMPDIR.
+    let root = tempfile::Builder::new()
+        .prefix("rch-pin-")
+        .disable_cleanup(true)
+        .tempdir_in("/tmp")
+        .unwrap();
+    let base = root.path().canonicalize().unwrap();
+    for path in ["home", "bin", "config", "state", "projects/app/src"] {
+        std::fs::create_dir_all(base.join(path)).unwrap();
+    }
+    let project = base.join("projects/app");
+    symlink(base.join("projects"), base.join("alias")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"pinprobe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "").unwrap();
+    std::fs::write(
+        project.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.85.0\"\n",
+    )
+    .unwrap();
+    let socket = base.join("d.sock");
+    std::fs::write(
+        base.join("config/config.toml"),
+        format!(
+            "[general]\nsocket_path = {:?}\nforce_remote = true\n\
+             [self_healing]\nhook_starts_daemon = false\n\
+             [compilation]\nallow_local_fallback = false\nlocal_slots = 0\n\
+             [path_topology]\ncanonical_root = {:?}\nalias_root = {:?}\n",
+            socket.to_str().unwrap(),
+            base.join("projects").to_str().unwrap(),
+            base.join("alias").to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(base.join("config/workers.toml"), "workers = []\n").unwrap();
+    for (name, script) in [
+        (
+            "cargo",
+            "#!/bin/sh\ncase \"${1-}\" in --version|-V) echo 'cargo 1.85.0'; exit 0;; metadata) exit 101;; esac\nprintf 'unexpected build\\n' > \"$HOME/build-ran\"\nexit 99\n",
+        ),
+        (
+            "rustup",
+            "#!/bin/sh\nif [ \"$*\" = show ]; then printf 'active toolchain\\n----------------\\nname: 1.85.0-x86_64-unknown-linux-gnu\\nactive because: overridden by rust-toolchain.toml\\n'; exit 0; fi\nexit 1\n",
+        ),
+        (
+            "rustc",
+            "#!/bin/sh\nprintf 'rustc 1.85.0 (fixture 2025-02-20)\\n'\n",
+        ),
+    ] {
+        let path = base.join("bin").join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let observed = Arc::clone(&requests);
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _server = Server {
+        stop,
+        thread: Some(thread::spawn(move || {
+            while !server_stop.load(Ordering::Acquire) {
+                let (stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept fixture connection: {error}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.is_empty() {
+                    continue;
+                }
+                let route = line.trim_end();
+                if let Some((path, query)) = route.split_once('?') {
+                    let parameters: BTreeMap<_, _> = query
+                        .split('&')
+                        .map(|pair| {
+                            let (key, value) = pair.split_once('=').unwrap();
+                            (key, urlencoding::decode(value).unwrap().into_owned())
+                        })
+                        .collect();
+                    let request = if path == "GET /admission-preview" {
+                        serde_json::from_str::<Value>(&parameters["request"]).unwrap()
+                    } else if path == "GET /select-toolchain-environment" {
+                        assert!(parameters.contains_key("toolchain_environment"));
+                        json!({
+                            "toolchain": parameters.get("toolchain").map(|value| serde_json::from_str::<Value>(value).unwrap()),
+                        })
+                    } else {
+                        Value::Null
+                    };
+                    if !request.is_null() {
+                        observed
+                            .lock()
+                            .unwrap()
+                            .push((path.into(), request["toolchain"].clone()));
+                    }
+                }
+                let (status, body) = if route == "GET /health" {
+                    (
+                        "200 OK",
+                        "{\"status\":\"healthy\",\"version\":\"fixture\",\"uptime_seconds\":1}",
+                    )
+                } else {
+                    (
+                        "503 Unavailable",
+                        "{\"error\":\"fixture refuses every admission\"}",
+                    )
+                };
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        })),
+    };
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["cargo", "+1.80.0", "check"], "1.80.0"),
+        (
+            &[
+                "env",
+                "RUSTUP_TOOLCHAIN=beta",
+                "cargo",
+                "+nightly-2026-08-25",
+                "clippy",
+            ],
+            "nightly-2026-08-25",
+        ),
+        (
+            &[
+                "env",
+                "LABEL=two words",
+                "RUSTUP_TOOLCHAIN=1.81.0",
+                "cargo",
+                "check",
+            ],
+            "1.81.0",
+        ),
+        (&["cargo", "check"], "1.85.0"),
+    ];
+    for (case, (arguments, expected)) in cases.iter().enumerate() {
+        for (mode, subcommand) in [
+            &["exec"][..],
+            &["diagnose"],
+            &["admit"],
+            &["exec", "--job"],
+            &["admit", "--job"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            requests.lock().unwrap().clear();
+            let stdout = base.join(format!("{case}-{mode}.stdout"));
+            let stderr = base.join(format!("{case}-{mode}.stderr"));
+            let mut child = Command::new(env!("CARGO_BIN_EXE_rch"))
+                .env_clear()
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", base.join("bin").display()),
+                )
+                .env("HOME", base.join("home"))
+                .env("RCH_CONFIG_DIR", base.join("config"))
+                .env("RCH_STATE_HOME", base.join("state"))
+                .env("XDG_STATE_HOME", base.join("state"))
+                .env("XDG_CACHE_HOME", base.join("state"))
+                .env("RCH_SOCKET_PATH", &socket)
+                .env("RCH_REQUIRE_REMOTE", "1")
+                .env("RCH_NO_UPDATE_CHECK", "1")
+                .env("RCH_NO_SELF_HEALING", "1")
+                .current_dir(&project)
+                .args(["--no-self-healing", "--json", "--format=json"])
+                .args(subcommand)
+                .arg("--")
+                .args(*arguments)
+                .stdout(std::fs::File::create_new(&stdout).unwrap())
+                .stderr(std::fs::File::create_new(&stderr).unwrap())
+                .spawn()
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if Instant::now() >= until {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("CLI request timed out: {subcommand:?} {arguments:?}");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let observed = requests.lock().unwrap();
+            assert!(
+                !observed.is_empty(),
+                "no admission request for {subcommand:?} {arguments:?}: stdout={} stderr={}",
+                std::fs::read_to_string(&stdout).unwrap(),
+                std::fs::read_to_string(&stderr).unwrap(),
+            );
+            for (route, toolchain) in observed.iter() {
+                assert_eq!(
+                    route,
+                    if subcommand[0] == "admit" {
+                        "GET /admission-preview"
+                    } else {
+                        "GET /select-toolchain-environment"
+                    },
+                );
+                let toolchain: rch_common::ToolchainInfo =
+                    serde_json::from_value(toolchain.clone()).unwrap();
+                assert_eq!(
+                    toolchain.rustup_toolchain(),
+                    *expected,
+                    "{subcommand:?} {arguments:?}",
+                );
+            }
+            assert!(
+                !base.join("home/build-ran").exists(),
+                "local compiler executed"
+            );
+        }
+    }
+}
+
+/// Actual CLI exits and IPC, with explicitly local SSH transport fixtures.
+/// Each worker has real, separate paths and executes the compiled namespace
+/// registry, path validator and admission retry script. This is not a live SSH
+/// fleet or controller-lifecycle qualification (source_namespace_control owns
+/// that suite). The compatible worker deliberately stops at source admission;
+/// no synthetic compiler success is asserted.
+#[cfg(target_os = "linux")]
+mod source_topology_cli {
+    use rch_common::{SourceTopology, SourceTopologyMismatch};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::process::{Command, Output};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Layout {
+        Conflict,
+        Busy,
+        Alternate,
+        AlternateBusy,
+    }
+
+    #[derive(Clone, Default)]
+    struct PeerState {
+        requests: Vec<String>,
+        selections: Vec<String>,
+        releases: Vec<Value>,
+        cached: Option<SourceTopologyMismatch>,
+        builds: BTreeMap<u64, (String, String)>,
+    }
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        project: PathBuf,
+        topology: SourceTopology,
+        state: Arc<Mutex<PeerState>>,
+        stop: Arc<AtomicBool>,
+        server: Option<JoinHandle<()>>,
+    }
+
+    impl Fixture {
+        fn new(layout: Layout) -> Self {
+            // Offloaded tests set TMPDIR inside the synced Git checkout. This
+            // fixture executes the real live-checkout guard, so its worker
+            // paths must live outside that checkout rather than inherit it.
+            // An OS temp directory may itself be Git-marked on a shared host.
+            let temporary_parent = ["/tmp", "/var/tmp"]
+                .into_iter()
+                .filter_map(|path| std::fs::canonicalize(path).ok())
+                .find(|parent| {
+                    parent.ancestors().all(|ancestor| {
+                        matches!(
+                            std::fs::symlink_metadata(ancestor.join(".git")),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                        )
+                    })
+                })
+                .expect("source topology CLI fixture needs an OS temp directory outside Git");
+            let root = tempfile::Builder::new()
+                .prefix("rch-source-topology-")
+                .tempdir_in(temporary_parent)
+                .expect("create source topology CLI fixture outside the synced checkout");
+            let base = root.path().canonicalize().unwrap();
+            for ancestor in base.ancestors() {
+                match std::fs::symlink_metadata(ancestor.join(".git")) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => panic!(
+                        "source topology CLI fixture has Git checkout ancestor {}; \
+                         the real live-checkout guard must remain enabled",
+                        ancestor.display()
+                    ),
+                    Err(error) => panic!(
+                        "cannot verify source topology CLI fixture ancestor {}: {error}",
+                        ancestor.display()
+                    ),
+                }
+            }
+            let project = base.join("projects/app");
+            for directory in ["home", "config", "state", "bin", "projects/app/src"] {
+                std::fs::create_dir_all(base.join(directory)).unwrap();
+            }
+            std::fs::write(
+                project.join("Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            std::fs::write(project.join("src/lib.rs"), "").unwrap();
+            symlink(base.join("projects"), base.join("alias")).unwrap();
+            let topology = SourceTopology {
+                canonical_root: base.join("projects").to_string_lossy().into_owned(),
+                alias_root: base.join("alias").to_string_lossy().into_owned(),
+            };
+            let socket = base.join("daemon.sock");
+            std::fs::write(
+                base.join("config/config.toml"),
+                format!(
+                    "[general]\nsocket_path = {:?}\nforce_remote = true\n\
+                 [self_healing]\nhook_starts_daemon = false\n\
+                 [compilation]\nallow_local_fallback = true\nlocal_slots = 0\n\
+                 [transfer]\nssh_control_persist_secs = 0\n\
+                 [path_topology]\ncanonical_root = {:?}\nalias_root = {:?}\n\
+                 [output]\nvisibility = \"none\"\n",
+                    socket.to_str().unwrap(),
+                    topology.canonical_root,
+                    topology.alias_root,
+                ),
+            )
+            .unwrap();
+            std::fs::write(base.join("config/workers.toml"), "workers = []\n").unwrap();
+            let local_command = base.join("bin/cargo");
+            std::fs::write(
+                &local_command,
+                // The real planner first tries read-only locked metadata,
+                // then parses these dependency-free manifests when Cargo
+                // refuses a missing lock. Only workload execution is forbidden.
+                "#!/bin/sh\n\
+                 if [ \"${1-}\" = metadata ] && [ \"${2-}\" = --locked ]; then exit 101; fi\n\
+                 printf 'local command ran\\n' > \"$RCH_TOPOLOGY_FIXTURE/local-ran\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&local_command, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let ssh = base.join("bin/ssh");
+            std::fs::write(&ssh, SSH_FIXTURE).unwrap();
+            std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(
+                base.join("paths.sh"),
+                rch_common::source_namespace_paths::shell_script(include_str!(
+                    "../../src/hook/source_namespace_paths.sh"
+                )),
+            )
+            .unwrap();
+            std::fs::write(
+                base.join("admission.sh"),
+                format!(
+                    "{}\n{}",
+                    rch_common::wkr_locate::WKR_LOCATE_SHELL,
+                    include_str!("../../src/hook/source_claim_admission.sh"),
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                base.join("registry.sh"),
+                format!(
+                    "{}\n{}\n{}",
+                    rch_common::wkr_locate::WKR_LOCATE_SHELL,
+                    rch_common::stale_target_reap::SOURCE_CLAIM_RECORD_HELPERS,
+                    include_str!("../../src/hook/source_claim_registry.sh")
+                ),
+            )
+            .unwrap();
+            for worker in ["bad", "good"] {
+                let directory = base.join(worker);
+                std::fs::create_dir_all(directory.join("canonical")).unwrap();
+                std::fs::write(directory.join("live-checkouts"), "").unwrap();
+                if worker == "bad" && layout != Layout::Busy {
+                    std::fs::create_dir_all(directory.join("physical")).unwrap();
+                    symlink(directory.join("physical"), directory.join("alias")).unwrap();
+                    std::fs::write(
+                        directory.join("physical/keep"),
+                        b"private worker source contents",
+                    )
+                    .unwrap();
+                } else if worker == "good" {
+                    symlink(directory.join("canonical"), directory.join("alias")).unwrap();
+                }
+            }
+            if layout == Layout::Busy {
+                std::fs::write(base.join("bad/hold-source"), "").unwrap();
+            }
+            let state = Arc::new(Mutex::new(PeerState::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let server_state = state.clone();
+            let server_stop = stop.clone();
+            let server_topology = topology.clone();
+            let server = thread::spawn(move || {
+                while !server_stop.load(Ordering::Acquire) {
+                    let (stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("accept fixture connection: {error}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let route = line.trim_end().to_owned();
+                    let mut state = server_state.lock().unwrap();
+                    state.requests.push(route.clone());
+                    let reply = if route == "GET /restart-admission" {
+                        json!({"admission_closed": false})
+                    } else if route.starts_with("GET /select-toolchain-environment?") {
+                        let query = parameters(&route);
+                        assert!(query.contains_key("toolchain_environment"));
+                        let requested: SourceTopology =
+                            serde_json::from_str(&query["source_topology"]).unwrap();
+                        assert_eq!(requested, server_topology);
+                        let worker = query.get("worker").cloned().unwrap_or_else(|| {
+                            if state.cached.is_some()
+                                && matches!(layout, Layout::Alternate | Layout::AlternateBusy)
+                            {
+                                "good".into()
+                            } else {
+                                "bad".into()
+                            }
+                        });
+                        state.selections.push(worker.clone());
+                        if worker == "good" && layout == Layout::AlternateBusy {
+                            json!({"worker": null, "reason": "all_workers_busy"})
+                        } else if let Some(mismatch) =
+                            state.cached.as_ref().filter(|_| worker == "bad")
+                        {
+                            cached_refusal(mismatch)
+                        } else {
+                            let build = 40 + state.selections.len() as u64;
+                            state
+                                .builds
+                                .insert(build, (worker.clone(), query["local_wrapper_id"].clone()));
+                            json!({"worker": {
+                                "id": worker, "host": format!("fixture-{worker}.invalid"),
+                                "user": "fixture", "identity_file": "/fixture-key",
+                                // A current daemon commits the slots it charges; the
+                                // hook refuses a disk-budgeted build without that grant.
+                                "slots_available": 4, "reserved_slots": 1, "speed_score": 80.0,
+                            }, "reason": "success", "build_id": build})
+                        }
+                    } else if route.starts_with("POST /release-worker?") {
+                        let query = parameters(&route);
+                        if let Some(encoded) = query.get("worker_source_topology_mismatch") {
+                            let mismatch: SourceTopologyMismatch =
+                                serde_json::from_str(encoded).unwrap();
+                            mismatch.validate().unwrap();
+                            assert_eq!(mismatch.topology, server_topology);
+                            state.cached = Some(mismatch);
+                        }
+                        state.releases.push(serde_json::to_value(query).unwrap());
+                        json!({"status": "ok"})
+                    } else if let Some(build_route) = route.strip_prefix("GET /builds/") {
+                        let id = build_route
+                            .split('?')
+                            .next()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap();
+                        let (worker, wrapper) = &state.builds[&id];
+                        json!({"status": "completed", "local_wrapper_id": wrapper,
+                            "record": {"id": id, "worker_id": worker, "exit_code": 1}})
+                    } else if route == "POST /build-heartbeat" {
+                        let mut body = String::new();
+                        reader.read_line(&mut body).unwrap();
+                        let heartbeat: Value = serde_json::from_str(&body).unwrap();
+                        json!({"status": "ok", "build_id": heartbeat["build_id"],
+                            "worker_id": heartbeat["worker_id"], "phase": heartbeat["phase"]})
+                    } else if route == "GET /status" {
+                        status_reply(layout, state.cached.as_ref())
+                    } else if route == "GET /workers/capabilities?refresh=false" {
+                        // Only the cached read: a refresh would contact the worker again.
+                        json!({"workers": [{"id": "bad", "host": "fixture-bad.invalid",
+                            "user": "fixture", "capabilities": {},
+                            "source_topology_mismatches": state.cached.iter().collect::<Vec<_>>()
+                        }]})
+                    } else if route.starts_with("POST /workers/")
+                        && route.contains("process-observation")
+                    {
+                        json!({"status": "ok"})
+                    } else {
+                        panic!("unexpected fixture request {route}");
+                    };
+                    drop(state);
+                    write!(
+                        reader.get_mut(),
+                        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{reply}\n"
+                    )
+                    .unwrap();
+                }
+            });
+            Self {
+                root,
+                project,
+                topology,
+                state,
+                stop,
+                server: Some(server),
+            }
+        }
+
+        fn command(&self) -> Command {
+            let base = self.root.path();
+            let path = std::env::join_paths([
+                base.join("bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ])
+            .unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
+            command
+                .env_clear()
+                .env("PATH", path)
+                .env("HOME", base.join("home"))
+                .env("RCH_CONFIG_DIR", base.join("config"))
+                .env("RCH_STATE_HOME", base.join("state"))
+                .env("XDG_CACHE_HOME", base.join("cache"))
+                .env("RCH_TOPOLOGY_FIXTURE", base)
+                .env(
+                    "RCH_WKR_BIN",
+                    std::env::var_os("RCH_WKR_BIN")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| {
+                            PathBuf::from(env!("CARGO_BIN_EXE_rch")).with_file_name("rch-wkr")
+                        }),
+                )
+                .env("RCH_DISABLE_CONFIG_CACHE", "1")
+                .env("RCH_NO_UPDATE_CHECK", "1")
+                .env("RCH_QUEUE_WHEN_BUSY", "0")
+                .env("RCH_RESTART_ADMISSION_WAIT_SECS", "0")
+                .env("RUSTUP_TOOLCHAIN", "stable")
+                .env("NO_COLOR", "1")
+                .current_dir(&self.project)
+                .args(["--no-self-healing", "--json", "--format=json"]);
+            command
+        }
+
+        fn run(&self, pinned: bool, require_remote: bool) -> Output {
+            let mut command = self.command();
+            command
+                .env("RCH_REQUIRE_REMOTE", if require_remote { "1" } else { "0" })
+                .arg("exec");
+            if pinned {
+                command.args(["--worker", "bad"]);
+            }
+            command.args(["--", "cargo", "check"]).output().unwrap()
+        }
+
+        fn events(&self) -> Vec<Value> {
+            std::fs::read_to_string(self.root.path().join("ssh-events.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn assert_no_local(&self) {
+            assert!(
+                !self.root.path().join("local-ran").exists(),
+                "workload ran locally"
+            );
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(server) = self.server.take() {
+                let result = server.join();
+                if !std::thread::panicking() {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    fn parameters(route: &str) -> BTreeMap<String, String> {
+        route
+            .split_once('?')
+            .unwrap()
+            .1
+            .split('&')
+            .map(|part| {
+                let (key, value) = part.split_once('=').unwrap();
+                (
+                    key.to_owned(),
+                    urlencoding::decode(value).unwrap().into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn cached_refusal(mismatch: &SourceTopologyMismatch) -> Value {
+        json!({"worker": null, "reason": "source_topology_incompatible", "diagnostics": {
+            "required_runtime": "rust", "estimated_cores": 1, "min_success_rate": 0.0,
+            "fallback_min_success_rate": 0.0, "active_project_exclusion_count": 0,
+            "workers": [{"worker_id": "bad", "status": "healthy", "circuit_state": "closed",
+                "pressure_state": "healthy", "pressure_reason_code": "ok", "success_rate": 1.0,
+                "min_success_rate": 0.0, "fallback_min_success_rate": 0.0,
+                "required_runtime": "rust", "runtime_available": true, "available_slots": 4,
+                "total_slots": 4, "estimated_cores": 1, "active_project_excluded": false,
+                "final_decision": "deny", "final_reason": format!("{mismatch:?}"),
+                "reason_codes": ["topology.source_incompatible"]}]
+        }})
+    }
+
+    fn status_reply(layout: Layout, mismatch: Option<&SourceTopologyMismatch>) -> Value {
+        let ids = if matches!(layout, Layout::Alternate | Layout::AlternateBusy) {
+            vec!["bad", "good"]
+        } else {
+            vec!["bad"]
+        };
+        json!({"daemon": {"pid": 1, "uptime_secs": 1, "version": "fixture",
+            "socket_path": "fixture", "started_at": "fixture", "workers_total": ids.len(),
+            "workers_healthy": ids.len(), "slots_total": 8, "slots_available": 8},
+            "workers": ids.iter().map(|id| json!({"id": id, "host": format!("fixture-{id}.invalid"),
+                "user": "fixture", "status": "healthy", "circuit_state": "closed",
+                "used_slots": 0, "total_slots": 4, "speed_score": 80.0, "last_error": null,
+                "source_topology_mismatches": mismatch.filter(|_| *id == "bad").into_iter().collect::<Vec<_>>()
+            })).collect::<Vec<_>>(),
+            "active_builds": [], "recent_builds": [], "issues": [],
+            "stats": {"total_builds": 0, "success_count": 0, "failure_count": 0,
+                "remote_count": 0, "local_count": 0, "avg_duration_ms": 0}})
+    }
+
+    fn envelope(output: &Output) -> Value {
+        let text = String::from_utf8_lossy(&output.stdout);
+        serde_json::from_str(
+            text.lines()
+                .rev()
+                .find(|line| !line.is_empty())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing CLI result: stderr={}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn source_topology_cli_conflict_is_permanent_even_when_local_fallback_is_allowed() {
+        for (pinned, required) in [(true, true), (false, true), (false, false)] {
+            let fixture = Fixture::new(Layout::Conflict);
+            let output = fixture.run(pinned, required);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            let result = envelope(&output);
+            assert_eq!(result["outcome"], "refused", "{result}");
+            assert_eq!(result["worker_id"], "bad");
+            assert_eq!(result["error_code"], "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE");
+            assert!(
+                stderr.contains("bad") && stderr.contains(&fixture.topology.alias_root),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("physical") && stderr.contains("compatible"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("retryable"), "{stderr}");
+            assert!(
+                !stderr.contains("private worker source contents"),
+                "{stderr}"
+            );
+            fixture.assert_no_local();
+            let events = fixture.events();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["phase"] == "namespace")
+                    .count(),
+                1,
+                "{events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .find(|event| event["phase"] == "namespace")
+                    .unwrap()["status"],
+                73
+            );
+            assert_eq!(
+                std::fs::read_to_string(fixture.root.path().join("bad/attempts"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+            let state = fixture.state.lock().unwrap();
+            assert_eq!(state.selections, ["bad"]);
+            assert_eq!(state.releases.len(), 1);
+            assert!(state.releases[0]["worker_source_topology_mismatch"].is_string());
+            assert!(state.releases[0].get("worker_source_busy").is_none());
+        }
+    }
+
+    #[test]
+    fn source_topology_cli_cached_refusal_does_not_contact_incompatible_worker_again() {
+        let fixture = Fixture::new(Layout::Conflict);
+        let first = fixture.run(true, true);
+        assert_eq!(
+            first.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert_eq!(
+            envelope(&first)["error_code"],
+            "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE"
+        );
+        let events = fixture.events();
+        let second = fixture.run(true, true);
+        assert_eq!(
+            second.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(envelope(&second)["outcome"], "refused");
+        assert_eq!(
+            envelope(&second)["error_code"],
+            "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE"
+        );
+        let diagnostic = String::from_utf8_lossy(&second.stderr);
+        assert!(diagnostic.contains("bad"), "{diagnostic}");
+        assert!(
+            diagnostic.contains(&fixture.topology.canonical_root),
+            "{diagnostic}"
+        );
+        assert_eq!(fixture.events(), events);
+        fixture.assert_no_local();
+        assert_eq!(fixture.state.lock().unwrap().selections, ["bad", "bad"]);
+
+        // Exercise the actual operator-facing CLI serialization of the same
+        // saved refusal. Durable daemon storage is covered by daemon tests.
+        let capabilities = fixture
+            .command()
+            .args(["workers", "capabilities"])
+            .output()
+            .unwrap();
+        assert!(
+            capabilities.status.success(),
+            "{}",
+            String::from_utf8_lossy(&capabilities.stderr)
+        );
+        let report: Value = serde_json::from_slice(&capabilities.stdout).unwrap();
+        assert_eq!(report["success"], true, "{report}");
+        let worker = &report["data"]["workers"][0];
+        assert_eq!(worker["id"], "bad", "{report}");
+        let saved = fixture.state.lock().unwrap().cached.clone().unwrap();
+        let reported: SourceTopologyMismatch =
+            serde_json::from_value(worker["source_topology_mismatches"][0].clone()).unwrap();
+        assert_eq!(reported, saved);
+        assert_eq!(reported.topology, fixture.topology);
+        assert!(reported.detail.contains("canonical_physical="));
+        assert!(reported.detail.contains("alias_physical="));
+        assert!(reported.detail.contains("/physical"));
+        assert!(
+            !report
+                .to_string()
+                .contains("private worker source contents")
+        );
+        assert_eq!(fixture.events(), events);
+        fixture.assert_no_local();
+    }
+
+    #[test]
+    fn source_topology_cli_temporary_ownership_keeps_retryable_exit_103() {
+        let fixture = Fixture::new(Layout::Busy);
+        let output = fixture.run(true, true);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(103), "{stderr}");
+        assert_eq!(envelope(&output)["outcome"], "refused");
+        assert!(stderr.contains("retryable"), "{stderr}");
+        let events = fixture.events();
+        assert_eq!(
+            events
+                .iter()
+                .find(|event| event["phase"] == "namespace")
+                .unwrap()["status"],
+            75
+        );
+        let attempts = std::fs::read_to_string(fixture.root.path().join("bad/attempts")).unwrap();
+        // An elapsed window permits a variable number of registry transactions.
+        assert!(attempts.lines().count() >= 1, "{attempts}");
+        let state = fixture.state.lock().unwrap();
+        assert!(state.cached.is_none());
+        assert_eq!(state.releases[0]["worker_source_busy"], "1");
+        assert!(
+            state.releases[0]
+                .get("worker_source_topology_mismatch")
+                .is_none()
+        );
+        fixture.assert_no_local();
+    }
+
+    #[test]
+    fn source_topology_cli_failover_accepts_different_compatible_worker_layout() {
+        let fixture = Fixture::new(Layout::Alternate);
+        let output = fixture.run(false, true);
+        assert!(
+            !output.status.success(),
+            "fixture intentionally stops before source admission"
+        );
+        let events = fixture.events();
+        let namespaces = events
+            .iter()
+            .filter(|event| event["phase"] == "namespace")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            namespaces.len(),
+            2,
+            "stderr={} events={events:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(namespaces[0]["worker"], "bad");
+        assert_eq!(namespaces[0]["status"], 73);
+        assert_eq!(namespaces[1]["worker"], "good");
+        assert_eq!(namespaces[1]["status"], 0);
+        assert!(events.iter().any(
+            |event| event["worker"] == "good" && event["phase"] == "source_admission_boundary"
+        ));
+        assert_eq!(fixture.state.lock().unwrap().selections, ["bad", "good"]);
+        assert_eq!(
+            std::fs::canonicalize(fixture.root.path().join("good/alias")).unwrap(),
+            fixture.root.path().join("good/canonical")
+        );
+        fixture.assert_no_local();
+    }
+
+    #[test]
+    fn source_topology_cli_busy_alternative_retries_without_repeating_incompatible_worker() {
+        let fixture = Fixture::new(Layout::AlternateBusy);
+        for _ in 0..2 {
+            let output = fixture.run(false, true);
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(103), "{diagnostic}");
+            assert_eq!(envelope(&output)["outcome"], "refused");
+            fixture.assert_no_local();
+        }
+        let events = fixture.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["phase"] == "namespace")
+                .count(),
+            1,
+            "{events:?}"
+        );
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(state.selections, ["bad", "good", "good"]);
+        assert!(state.cached.is_some());
+        assert_eq!(state.releases.len(), 1);
+        drop(state);
+
+        // A relocation attempt follows the same no-local rule even when the
+        // original invocation allowed ordinary local fallbacks.
+        let fixture = Fixture::new(Layout::AlternateBusy);
+        let output = fixture.run(false, false);
+        assert_eq!(
+            output.status.code(),
+            Some(103),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fixture.assert_no_local();
+    }
+
+    const SSH_FIXTURE: &str = r#"#!/usr/bin/env python3
+import hashlib, json, os, pathlib, shlex, subprocess, sys
+base = pathlib.Path(os.environ['RCH_TOPOLOGY_FIXTURE'])
+destination = next((arg for arg in sys.argv[1:] if arg.startswith('fixture@fixture-')), None)
+if destination not in ('fixture@fixture-bad.invalid', 'fixture@fixture-good.invalid'):
+    sys.exit('unexpected fixture SSH destination')
+worker = 'bad' if destination.endswith('-bad.invalid') else 'good'
+root = base / worker
+canonical, alias = root / 'canonical', root / 'alias'
+def event(phase, status):
+    with (base / 'ssh-events.jsonl').open('a') as stream:
+        stream.write(json.dumps(dict(worker=worker, phase=phase, status=status)) + '\n')
+first = sys.stdin.buffer.readline()
+timing_prefix = b''
+if first.startswith(b'export RCH_TIMING_SCALE='):
+    assert first.endswith(b';\n'), 'invalid transported timing header'
+    value = first[len(b'export RCH_TIMING_SCALE='):-2].decode('ascii')
+    assert 1.0 <= float(value) <= 10.0, 'invalid transported timing scale'
+    os.environ['RCH_TIMING_SCALE'] = value
+    timing_prefix = first
+    first = sys.stdin.buffer.readline()
+if first == b'{\n':
+    second = sys.stdin.buffer.readline()
+    if second != b'(\n':
+        # A source holder keeps stdin open for heartbeat/release frames. Identify
+        # its actual transport header without waiting for EOF or issuing a grant.
+        header = (second, sys.stdin.buffer.readline())
+        assert header == (b'set -eu\n', b"exec 3<<'RCH_SOURCE_LOCK_SESSION_PROGRAM'\n"), header
+        event('source_admission_boundary', 73)
+        print('RCH fixture stopped after namespace: source admission intentionally unavailable', file=sys.stderr)
+        sys.exit(73)
+    # The namespace RPC batches its live-checkout guard into one compound.
+    first += second
+payload = timing_prefix.decode() + first.decode() + sys.stdin.buffer.read().decode()
+batched = first == b'{\n(\n'
+if batched:
+    assert payload.count('RCH_SYNC_LIVE_CHECKOUT_REFUSED:') == 1, 'namespace RPC lost its guard'
+if payload.startswith('(set -eu\nrch_destination='):
+    # Execute the production read-only guard against the worker's mapped
+    # fixture root and host marker, rather than accepting every control RPC.
+    assert 'RCH_SYNC_LIVE_CHECKOUT_REFUSED:' in payload
+    assert payload.count('/etc/rch/live-checkouts') == 1
+    lines = payload.splitlines(keepends=True)
+    destination = pathlib.Path(shlex.split(lines[1].split('=', 1)[1])[0])
+    relative = destination.relative_to(base / 'projects')
+    lines[1] = 'rch_destination=' + shlex.quote(str(canonical / relative)) + '\n'
+    guard = ''.join(lines).replace('/etc/rch/live-checkouts', shlex.quote(str(root / 'live-checkouts')))
+    result = subprocess.run(['sh', '-s'], input=guard.encode(), capture_output=True, timeout=5)
+    event('live_checkout_guard', result.returncode)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stderr.buffer.write(result.stderr)
+    sys.exit(result.returncode)
+if 'RCH_TOPOLOGY_INITIALIZATION_REQUIRED' in payload:
+    present = all(os.path.lexists(path) for path in (canonical, alias))
+    print('RCH_TOPOLOGY_PATHS_PRESENT' if present else 'RCH_TOPOLOGY_INITIALIZATION_REQUIRED',
+          file=sys.stderr if batched else sys.stdout)
+    event('probe', 0)
+    # Batched, the observation is a diagnostic: the initializer still runs.
+    if not batched:
+        sys.exit(0)
+if 'RCH_NAMESPACE_SCOPE' not in payload:
+    event('unexpected_control_command', 73)
+    sys.exit('unexpected fixture SSH control command')
+paths = (base / 'paths.sh').read_text()
+assert 'source-namespace-paths probe' in payload, 'missing native namespace capability check'
+registry = root / 'registry'
+for name in ('', 'released', 'cancelled', 'quarantine'):
+    (registry / name).mkdir(parents=True, exist_ok=True)
+lock = registry / 'metadata.lock'
+lock.touch(exist_ok=True)
+roots = ('\n'.join(sorted(set(map(str, (canonical, alias))))) + '\n').encode()
+digest = hashlib.sha256(roots).hexdigest()
+program = (base / 'registry.sh').read_text()
+def command(operation, identity, *extra):
+    return ['flock', '-x', str(lock), 'sh', '-c', program, 'rch-fixture-registry',
+            str(registry), identity, digest, operation, *extra]
+if (root / 'hold-source').exists() and not (root / 'seeded').exists():
+    seeded = subprocess.run(command('acquire', 'a1'), input=roots, capture_output=True, timeout=5)
+    if seeded.returncode:
+        sys.stderr.buffer.write(seeded.stderr)
+        sys.exit(seeded.returncode)
+    (root / 'seeded').touch()
+arguments = ' '.join(shlex.quote(str(path)) for path in (canonical, alias))
+check = 'set -- check ' + arguments + '\n' + paths
+create = 'set -- create ' + arguments + '\n' + paths
+attempt = command('topology', 'b1', check, create)
+script = ('rch_source_attempt() { (\nset -eu\nprintf "attempt\\n" >> '
+          + shlex.quote(str(root / 'attempts')) + '\nexec ' + shlex.join(attempt)
+          + " <<'RCH_FIXTURE_ROOTS'\n" + roots.decode() + 'RCH_FIXTURE_ROOTS\n); }\n'
+          + 'rch_admission_retry_seconds=5\n' + (base / 'admission.sh').read_text())
+result = subprocess.run(['sh', '-c', script], capture_output=True, timeout=10)
+event('namespace', result.returncode)
+sys.stdout.buffer.write(result.stdout)
+# The adapter maps one logical remote pathname namespace onto each local
+# worker directory. Translate only the validated logical labels in its real
+# path diagnostic; preserve the actual observed physical roots and verdict.
+for line in result.stderr.decode().splitlines():
+    if line.startswith('RCH_SOURCE_TOPOLOGY_PATHS '):
+        mapping = json.loads(line.removeprefix('RCH_SOURCE_TOPOLOGY_PATHS '))
+        assert mapping['canonical'] == str(canonical) and mapping['alias'] == str(alias)
+        mapping['canonical'] = str(base / 'projects')
+        mapping['alias'] = str(base / 'alias')
+        line = 'RCH_SOURCE_TOPOLOGY_PATHS ' + json.dumps(mapping, ensure_ascii=True)
+    print(line, file=sys.stderr)
+sys.exit(result.returncode)
+"#;
+}
+
 #[cfg(unix)]
 #[test]
 fn shim_status_reports_actual_path_interception_and_absolute_toolchain_gap() {
@@ -179,9 +1224,13 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
         if managed {
-            command.env("RCH_CARGO_WRAPPER_BYPASS", "1");
+            command
+                .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "rch");
         } else {
-            command.env_remove("RCH_CARGO_WRAPPER_BYPASS");
+            command
+                .env_remove("RCH_CARGO_WRAPPER_BYPASS")
+                .env_remove("RCH_CARGO_WRAPPER_ORIGIN");
         }
         let mut child = HeldChild(command.spawn().expect("spawn real cargo login"));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -422,12 +1471,16 @@ fn gc_timeout_streams_progress_reaps_ssh_and_emits_one_machine_response() {
     std::fs::write(
         &ssh,
         "#!/bin/sh\n\
+         payload=$*\n\
+         case \"$payload\" in *' sh -s') payload=$(cat);; esac\n\
+         case \"$payload\" in *RCH_SOURCE_CLAIM_ROOTS_UNAVAILABLE*) printf '%s\\n' '{\"schema_version\":1,\"roots\":[]}' ; exit 0;; esac\n\
          for arg do\n\
            case \"$arg\" in\n\
              *fixture-slow*)\n\
                if [ \"$RCH_GC_FIXTURE_APPLY\" = 1 ]; then\n\
-                 case \"$*\" in\n\
-                   *RCH_TARGET_ENTRY*)\n\
+                 case \"$payload\" in *'recovery-reserve gc '*) ;; *) exit 98;; esac\n\
+                 if [ ! -e \"$RCH_GC_FIXTURE_BATCH.enumerated\" ]; then\n\
+                     printf 'enumerated\\n' > \"$RCH_GC_FIXTURE_BATCH.enumerated\"\n\
                      printf 'RCH_GC_ROOT resolved /tmp\\nRCH_GC_ROOT tmp /tmp\\nRCH_GC_GATES handles=1 handles_source=proc procs=1\\n'\n\
                      i=0\n\
                      while [ \"$i\" -le 100 ]; do\n\
@@ -435,8 +1488,7 @@ fn gc_timeout_streams_progress_reaps_ssh_and_emits_one_machine_response() {
                        i=$((i + 1))\n\
                      done\n\
                      exit 0\n\
-                     ;;\n\
-                 esac\n\
+                 fi\n\
                  if [ ! -e \"$RCH_GC_FIXTURE_BATCH\" ]; then\n\
                    printf 'completed\\n' > \"$RCH_GC_FIXTURE_BATCH\"\n\
                    i=0\n\
@@ -601,7 +1653,7 @@ fn gc_timeout_streams_progress_reaps_ssh_and_emits_one_machine_response() {
         let slow = workers.iter().find(|row| row["id"] == "slow").unwrap();
         let fast = workers.iter().find(|row| row["id"] == "fast").unwrap();
         assert_eq!(slow["timed_out"], true);
-        assert_eq!(slow["apply_outcome_unknown"], apply);
+        assert_eq!(slow["apply_outcome_unknown"], apply, "{slow}");
         assert_eq!(slow["phase"], if apply { "collect" } else { "enumerate" });
         if apply {
             // These are confirmed replies from batch one. Batch two must not
@@ -885,7 +1937,7 @@ fn test_doctor_reliability_json_outputs_real_binary_response() {
         parsed
             .pointer("/data/schema_version")
             .and_then(|value| value.as_str()),
-        Some("1.0.0")
+        Some("1.1.0")
     );
     assert_eq!(
         parsed
@@ -1369,7 +2421,12 @@ fn test_daemon_reload_status_matches_response() {
     use std::time::{Duration, Instant};
 
     for (case, reply, expected_exit, message) in [
-        ("missing", None, 1, "Daemon is not running"),
+        (
+            "missing",
+            None,
+            1,
+            "No daemon socket exists at the configured path",
+        ),
         ("refused", None, 1, "Failed to communicate with daemon"),
         (
             "rejected",
@@ -1454,17 +2511,18 @@ fn test_daemon_reload_status_matches_response() {
                     assert_eq!(response["data"]["added"], usize::from(case == "changed"));
                     assert!(response["error"].is_null());
                 } else {
-                    let code = if case == "missing" {
-                        "RCH-E502"
-                    } else {
-                        "RCH-E504"
+                    let code = match case {
+                        "missing" => "RCH-E502",
+                        "refused" => "RCH-E500",
+                        _ => "RCH-E504",
                     };
                     assert_eq!(response["error"]["code"], code);
                     assert!(
                         response["error"]["details"]
                             .as_str()
                             .unwrap()
-                            .contains(message)
+                            .contains(message),
+                        "{case}: {response}"
                     );
                 }
             } else if expected_exit != 0 {
@@ -2054,7 +3112,7 @@ fn test_robot_triage_json_outputs_quick_ref() {
     crate::test_log!("TEST PASS: test_robot_triage_json_outputs_quick_ref");
 }
 
-/// What one isolated `rch --json exec -- cargo check` run did (#114).
+/// What one isolated `rch --json exec` run did (#114).
 #[cfg(unix)]
 struct FallbackGateRun {
     status: std::process::ExitStatus,
@@ -2062,6 +3120,223 @@ struct FallbackGateRun {
     stderr: String,
     local_cargo_ran: bool,
     incidents: Vec<serde_json::Value>,
+    job_leases: Vec<rch_common::job_identity::DurableJobLease>,
+    lease_at_local_start: Option<rch_common::job_identity::DurableJobLease>,
+    daemon_requests: Vec<String>,
+    ssh_ran: bool,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum FallbackDaemonFixture {
+    Missing,
+    NotSocket,
+    Stale,
+    RestartDisappears,
+    UnconfirmedSelection,
+    TransferSkipped {
+        completion_exit: Option<i32>,
+    },
+    MockCompletedJob {
+        exit_code: i32,
+        stderr: &'static str,
+    },
+}
+
+#[cfg(unix)]
+struct FallbackDaemonServer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl FallbackDaemonServer {
+    fn start(socket: &std::path::Path, fixture: FallbackDaemonFixture) -> Option<Self> {
+        use serde_json::json;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        if matches!(fixture, FallbackDaemonFixture::Missing) {
+            return None;
+        }
+        if matches!(fixture, FallbackDaemonFixture::NotSocket) {
+            std::fs::write(socket, "not a daemon socket").unwrap();
+            return None;
+        }
+        let listener = UnixListener::bind(socket).unwrap();
+        if matches!(fixture, FallbackDaemonFixture::Stale) {
+            // Leave the socket inode behind to exercise the connect failure.
+            drop(listener);
+            return None;
+        }
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        Some(Self {
+            stop,
+            thread: Some(std::thread::spawn(move || {
+                let mut listener = Some(listener);
+                let mut requests = Vec::new();
+                while !server_stop.load(Ordering::Acquire) {
+                    let Some(active) = listener.as_ref() else {
+                        break;
+                    };
+                    let (stream, _) = match active.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("accept fallback fixture connection: {error}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut request = String::new();
+                    reader.read_line(&mut request).unwrap();
+                    if request.is_empty() {
+                        continue;
+                    }
+                    requests.push(request.trim_end().to_owned());
+                    let route = request.trim_end();
+                    let body = if route == "GET /restart-admission" {
+                        if matches!(fixture, FallbackDaemonFixture::RestartDisappears)
+                            && requests.len() == 3
+                        {
+                            // Stop accepting before replying that the barrier
+                            // is open, so the subsequent selection cannot race
+                            // this fixture's shutdown.
+                            drop(listener.take());
+                        }
+                        json!({"admission_closed": false})
+                    } else if route.starts_with("GET /select-worker?")
+                        || route.starts_with("GET /select-toolchain-environment?")
+                    {
+                        match fixture {
+                            FallbackDaemonFixture::RestartDisappears => json!({
+                                "worker": null,
+                                "reason": {"selection_error": "restart_admission_barrier_active"},
+                            }),
+                            FallbackDaemonFixture::UnconfirmedSelection => json!({}),
+                            FallbackDaemonFixture::TransferSkipped { .. } => json!({
+                                "worker": {
+                                    "id": "preflight-worker",
+                                    "host": "not-contacted.invalid",
+                                    "user": "fixture",
+                                    "identity_file": "/unused/identity",
+                                    "slots_available": 4,
+                                    "speed_score": 90.0,
+                                },
+                                "reason": "success",
+                                "build_id": 42,
+                            }),
+                            FallbackDaemonFixture::MockCompletedJob { .. } => json!({
+                                "worker": {
+                                    "id": "mock-job-worker",
+                                    "host": "mock://job-worker",
+                                    "user": "fixture",
+                                    "identity_file": "/unused/identity",
+                                    "slots_available": 4,
+                                    "speed_score": 90.0,
+                                },
+                                "reason": "success",
+                                "build_id": 42,
+                            }),
+                            _ => panic!("unexpected live fixture {fixture:?}"),
+                        }
+                    } else if route.starts_with("POST /release-worker?") {
+                        json!({"status": "ok"})
+                    } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
+                        && route == "POST /build-heartbeat"
+                    {
+                        let mut heartbeat = String::new();
+                        reader.read_line(&mut heartbeat).unwrap();
+                        let heartbeat: serde_json::Value =
+                            serde_json::from_str(&heartbeat).unwrap();
+                        json!({
+                            "status": "ok",
+                            "build_id": heartbeat["build_id"],
+                            "worker_id": heartbeat["worker_id"],
+                            "phase": heartbeat["phase"],
+                        })
+                    } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
+                        && (route == "GET /status" || route.starts_with("POST /workers/"))
+                    {
+                        // Let old retry/quarantine code finish so the regression
+                        // reports the unwanted requests instead of hanging.
+                        json!({})
+                    } else if let Some(query) = route.strip_prefix("GET /builds/42?") {
+                        let wrapper = query.strip_prefix("local_wrapper_id=").unwrap();
+                        let wrapper = urlencoding::decode(wrapper).unwrap();
+                        let completion_exit = match fixture {
+                            FallbackDaemonFixture::TransferSkipped { completion_exit } => {
+                                completion_exit
+                            }
+                            FallbackDaemonFixture::MockCompletedJob { exit_code, .. } => {
+                                Some(exit_code)
+                            }
+                            _ => panic!("unexpected completion query for {fixture:?}"),
+                        };
+                        match completion_exit {
+                            Some(exit_code) => json!({
+                                "status": "completed",
+                                "local_wrapper_id": wrapper,
+                                "record": {
+                                    "id": 42,
+                                    "worker_id": "preflight-worker",
+                                    "exit_code": exit_code,
+                                    "cancellation": (exit_code == 130).then(|| json!({
+                                        "operation_id": "cancel-42",
+                                        "origin": "user",
+                                        "reason_code": "user_cancelled",
+                                        "escalation_stage": "term",
+                                        "escalation_count": 0,
+                                        "remote_kill_attempted": false,
+                                        "cleanup_ok": true,
+                                        "history_cancelled": true,
+                                        "final_state": "completed",
+                                    })),
+                                },
+                            }),
+                            None => json!({"status": "running", "local_wrapper_id": wrapper}),
+                        }
+                    } else {
+                        panic!("unexpected fallback fixture request: {route}");
+                    };
+                    let body = body.to_string();
+                    write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+                requests
+            })),
+        })
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FallbackDaemonServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -2088,8 +3363,8 @@ impl FallbackGateRun {
 /// Isolation: the environment is cleared, and config, config cache, state,
 /// incident ledger, HOME and the daemon socket all live in a temp dir. The
 /// socket does not exist and hook autostart is off, so the run can never
-/// reach the operator's config or daemon. PATH holds only `sh` and a fake
-/// `cargo` that records that it ran on this machine.
+/// reach the operator's config or daemon. PATH holds `sh` and fake `cargo`,
+/// `make`, and `ssh` executables that record attempted local or remote work.
 ///
 /// With `resolved_toolchain` the client resolves a Rust toolchain, so the
 /// run reaches the daemon socket and takes the daemon-unavailable exit.
@@ -2121,9 +3396,32 @@ fn run_isolated_exec(
     require_remote: bool,
     exec_args: &[&str],
 ) -> FallbackGateRun {
+    run_isolated_exec_with_socket(
+        general_extra,
+        allow_local_fallback,
+        resolved_toolchain,
+        require_remote,
+        exec_args,
+        FallbackDaemonFixture::Missing,
+    )
+}
+
+#[cfg(unix)]
+fn run_isolated_exec_with_socket(
+    general_extra: &str,
+    allow_local_fallback: bool,
+    resolved_toolchain: bool,
+    require_remote: bool,
+    exec_args: &[&str],
+    daemon_fixture: FallbackDaemonFixture,
+) -> FallbackGateRun {
     use std::os::unix::fs::PermissionsExt;
 
-    let temp = tempfile::tempdir().unwrap();
+    // Unix socket paths must stay short even when TMPDIR is a synced checkout.
+    let temp = tempfile::Builder::new()
+        .prefix("rch-fallback-")
+        .tempdir_in("/tmp")
+        .unwrap();
     // The configured root must match the cwd rch observes, including when the
     // temp dir sits behind a symlink (macOS /var -> /private/var).
     let root = std::fs::canonicalize(temp.path()).unwrap();
@@ -2153,17 +3451,36 @@ fn run_isolated_exec(
         .unwrap();
     }
     let sentinel = root.join("local-cargo-ran");
+    let local_lease = root.join("lease-at-local-start.json");
     let cargo = bin.join("cargo");
     std::fs::write(
         &cargo,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
-            sentinel.display()
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n\
+             for lease in \"$RCH_STATE_HOME\"/job-leases/*.json; do\n\
+                 [ -f \"$lease\" ] || continue\n\
+                 while IFS= read -r line || [ -n \"$line\" ]; do\n\
+                     printf '%s\\n' \"$line\"\n\
+                 done < \"$lease\"\n\
+             done > '{}'\n",
+            sentinel.display(),
+            local_lease.display(),
         ),
     )
     .unwrap();
     std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&cargo, bin.join("make")).unwrap();
     std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
+    let ssh_sentinel = root.join("ssh-ran");
+    let ssh = bin.join("ssh");
+    std::fs::write(
+        &ssh,
+        format!("#!/bin/sh\n: > '{}'\nexit 99\n", ssh_sentinel.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let socket = root.join("absent-daemon.sock");
+    let daemon = FallbackDaemonServer::start(&socket, daemon_fixture);
     std::fs::write(
         config_dir.join("config.toml"),
         format!(
@@ -2171,7 +3488,7 @@ fn run_isolated_exec(
              [self_healing]\nhook_starts_daemon = false\n\n\
              [compilation]\nallow_local_fallback = {allow_local_fallback}\n\n\
              [path_topology]\ncanonical_root = \"{projects}\"\nalias_root = \"{alias}\"\n",
-            socket = root.join("absent-daemon.sock").display(),
+            socket = socket.display(),
             projects = projects.display(),
             alias = root.join("alias").display(),
         ),
@@ -2198,18 +3515,248 @@ fn run_isolated_exec(
     if require_remote {
         command.env("RCH_REQUIRE_REMOTE", "1");
     }
+    if let FallbackDaemonFixture::MockCompletedJob { exit_code, stderr } = daemon_fixture {
+        command
+            .env("RCH_MOCK_SSH", "1")
+            .env("RCH_MOCK_SSH_EXIT_CODE", exit_code.to_string())
+            .env("RCH_MOCK_SSH_STDERR", stderr)
+            // Mock retrieval reports half the upload file count and twice its bytes.
+            .env("RCH_MOCK_RSYNC_FILES", "6")
+            .env("RCH_MOCK_RSYNC_BYTES", "64");
+    }
     let output = command.output().expect("run rch exec");
+    let daemon_requests = daemon.map(FallbackDaemonServer::finish).unwrap_or_default();
     let incidents = std::fs::read_to_string(state_dir.join("incidents.jsonl"))
         .unwrap_or_default()
         .lines()
         .map(|line| serde_json::from_str(line).expect("incident ledger line is JSON"))
         .collect();
+    let job_leases = match std::fs::read_dir(state_dir.join("job-leases")) {
+        Ok(entries) => entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .map(|path| {
+                serde_json::from_slice(&std::fs::read(path).unwrap())
+                    .expect("durable job lease is valid")
+            })
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read job leases: {error}"),
+    };
+    let lease_at_local_start = std::fs::read_to_string(local_lease)
+        .ok()
+        .filter(|contents| !contents.trim().is_empty())
+        .map(|contents| serde_json::from_str(&contents).expect("local-start lease is valid"));
     FallbackGateRun {
         status: output.status,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         local_cargo_ran: sentinel.exists(),
         incidents,
+        job_leases,
+        lease_at_local_start,
+        daemon_requests,
+        ssh_ran: ssh_sentinel.exists(),
+    }
+}
+
+#[cfg(unix)]
+fn assert_unavailable_daemon_retires_unadmitted_lease(fixture: FallbackDaemonFixture) {
+    use rch_common::job_identity::JobLifecycleState;
+
+    init_test_logging();
+    for (allow_local_fallback, require_remote, expected_exit) in [
+        (true, false, 0),
+        (false, false, 1),
+        (true, true, 103),
+        (false, true, 103),
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            allow_local_fallback,
+            true,
+            require_remote,
+            &["--", "cargo", "check"],
+            fixture,
+        );
+        let context = format!(
+            "fixture={fixture:?}, allow_local_fallback={allow_local_fallback}, \
+                 require_remote={require_remote}: stderr={}",
+            run.stderr
+        );
+        assert_eq!(run.status.code(), Some(expected_exit), "{context}");
+        assert_eq!(run.local_cargo_ran, expected_exit == 0, "{context}");
+        assert_eq!(run.job_leases.len(), 1, "{context}");
+        let lease = &run.job_leases[0];
+        assert_eq!(
+            lease.state,
+            JobLifecycleState::FailedBeforeAdmission,
+            "{context}"
+        );
+        assert!(lease.terminal_acknowledged, "{context}");
+        assert_eq!(lease.phase, "failed_before_admission", "{context}");
+        assert!(lease.identity.remote_build_id.is_none(), "{context}");
+        assert!(
+            lease.worker_id.is_none() && lease.recovery.is_none(),
+            "{context}"
+        );
+        assert!(
+            lease.exit_code.is_none(),
+            "no remote command ran; {context}"
+        );
+        if expected_exit == 0 {
+            assert_eq!(
+                run.lease_at_local_start.as_ref(),
+                Some(lease),
+                "the lease must retire before local execution starts; {context}"
+            );
+        } else {
+            assert!(run.lease_at_local_start.is_none(), "{context}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_missing_daemon_retires_unadmitted_lease() {
+    assert_unavailable_daemon_retires_unadmitted_lease(FallbackDaemonFixture::Missing);
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_non_socket_daemon_path_retires_unadmitted_lease() {
+    assert_unavailable_daemon_retires_unadmitted_lease(FallbackDaemonFixture::NotSocket);
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_stale_daemon_retires_unadmitted_lease() {
+    assert_unavailable_daemon_retires_unadmitted_lease(FallbackDaemonFixture::Stale);
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_restart_requery_failure_retires_unadmitted_lease() {
+    let run = run_isolated_exec_with_socket(
+        "",
+        true,
+        true,
+        false,
+        &["--", "cargo", "check"],
+        FallbackDaemonFixture::RestartDisappears,
+    );
+    assert!(!run.status.success(), "{}", run.stderr);
+    assert!(!run.local_cargo_ran && !run.ssh_ran, "{}", run.stderr);
+    assert_eq!(run.daemon_requests.len(), 3, "{:?}", run.daemon_requests);
+    assert_eq!(run.job_leases.len(), 1, "{}", run.stderr);
+    let lease = &run.job_leases[0];
+    assert!(lease.terminal_acknowledged, "{lease:?}");
+    assert_eq!(lease.phase, "failed_before_admission");
+    assert!(lease.identity.remote_build_id.is_none() && lease.exit_code.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_uncertain_selection_retains_lease_without_local_execution() {
+    for require_remote in [false, true] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            true,
+            true,
+            require_remote,
+            &["--", "cargo", "check"],
+            FallbackDaemonFixture::UnconfirmedSelection,
+        );
+        assert!(!run.status.success(), "{}", run.stderr);
+        assert!(!run.local_cargo_ran && !run.ssh_ran, "{}", run.stderr);
+        assert_eq!(run.daemon_requests.len(), 2, "{:?}", run.daemon_requests);
+        assert_eq!(run.job_leases.len(), 1, "{}", run.stderr);
+        let lease = &run.job_leases[0];
+        assert!(!lease.terminal_acknowledged, "{lease:?}");
+        assert_eq!(lease.phase, "selection_unconfirmed");
+        assert!(lease.identity.remote_build_id.is_none() && lease.exit_code.is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_transfer_skip_confirms_release_before_local_fallback() {
+    for (allow_local_fallback, require_remote, expected_exit) in [
+        (true, false, 0),
+        (false, false, 1),
+        (true, true, 103),
+        (false, true, 103),
+    ] {
+        // An older daemon can select a worker without supplying the committed
+        // slot count. The native scheduler guard refuses before SSH or source
+        // preparation; the reservation's terminal refusal must then be durable
+        // before the original command can run locally.
+        let run = run_isolated_exec_with_socket(
+            "",
+            allow_local_fallback,
+            true,
+            require_remote,
+            &["--", "make"],
+            FallbackDaemonFixture::TransferSkipped {
+                completion_exit: Some(1),
+            },
+        );
+        assert_eq!(run.status.code(), Some(expected_exit), "{}", run.stderr);
+        assert_eq!(run.local_cargo_ran, expected_exit == 0, "{}", run.stderr);
+        assert!(
+            !run.ssh_ran,
+            "prelaunch refusal contacted SSH: {}",
+            run.stderr
+        );
+        assert_eq!(run.daemon_requests.len(), 4, "{:?}", run.daemon_requests);
+        assert!(run.daemon_requests[2].starts_with("POST /release-worker?"));
+        assert!(run.daemon_requests[3].starts_with("GET /builds/42?"));
+        assert_eq!(run.job_leases.len(), 1, "{}", run.stderr);
+        let lease = &run.job_leases[0];
+        assert!(lease.terminal_acknowledged, "{lease:?}");
+        assert_eq!(lease.phase, "finished");
+        assert_eq!(lease.identity.remote_build_id, Some(42));
+        assert_eq!(lease.worker_id.as_deref(), Some("preflight-worker"));
+        assert_eq!(lease.exit_code, Some(1), "the daemon's prelaunch refusal");
+        if expected_exit == 0 {
+            assert_eq!(run.lease_at_local_start.as_ref(), Some(lease));
+            assert_eq!(run.envelope()["location"], "local");
+            assert_eq!(run.envelope()["remote_exit_code"], expected_exit);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_transfer_skip_preserves_cancellation_and_unconfirmed_completion() {
+    for completion_exit in [Some(130), None] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            true,
+            true,
+            false,
+            &["--", "make"],
+            FallbackDaemonFixture::TransferSkipped { completion_exit },
+        );
+        assert!(!run.status.success(), "{}", run.stderr);
+        assert!(!run.local_cargo_ran && !run.ssh_ran, "{}", run.stderr);
+        assert_eq!(run.daemon_requests.len(), 4, "{:?}", run.daemon_requests);
+        assert_eq!(run.job_leases.len(), 1, "{}", run.stderr);
+        let lease = &run.job_leases[0];
+        assert_eq!(lease.identity.remote_build_id, Some(42));
+        assert_eq!(lease.worker_id.as_deref(), Some("preflight-worker"));
+        if let Some(exit_code) = completion_exit {
+            assert_eq!(run.status.code(), Some(exit_code), "{}", run.stderr);
+            assert!(lease.terminal_acknowledged, "{lease:?}");
+            assert_eq!(lease.exit_code, Some(exit_code));
+            assert_eq!(run.envelope()["remote_exit_code"], exit_code);
+        } else {
+            assert!(!lease.terminal_acknowledged, "{lease:?}");
+            assert!(lease.exit_code.is_none(), "{lease:?}");
+        }
     }
 }
 
@@ -2302,6 +3849,45 @@ fn exec_require_remote_refusal_outranks_allow_local_fallback() {
 
 #[cfg(unix)]
 #[test]
+fn exec_honors_command_local_remote_requirement_before_fallback() {
+    for (ambient, prefix, refused) in [
+        (false, vec!["OTHER=unchanged", "RCH_REQUIRE_REMOTE=1"], true),
+        (
+            false,
+            vec!["/usr/bin/env", "--", "RCH_REQUIRE_REMOTE=YES"],
+            true,
+        ),
+        (
+            false,
+            vec![
+                "/usr/bin/env",
+                "RCH_REQUIRE_REMOTE=1",
+                "RCH_REQUIRE_REMOTE=0",
+            ],
+            false,
+        ),
+        (true, vec!["/usr/bin/env", "RCH_REQUIRE_REMOTE=0"], true),
+    ] {
+        let mut args = vec!["--"];
+        args.extend(prefix);
+        args.extend(["cargo", "build", "--artifact-dir", "dist"]);
+        let run = run_isolated_exec("", true, true, ambient, &args);
+        assert_eq!(run.local_cargo_ran, !refused, "{args:?}: {}", run.stderr);
+        assert_eq!(
+            run.envelope()["outcome"],
+            if refused { "refused" } else { "completed" }
+        );
+        assert_eq!(
+            run.status.code(),
+            Some(i32::from(refused)),
+            "{args:?}: {}",
+            run.stderr
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn exec_require_remote_flag_refuses_a_non_compilation_command() {
     init_test_logging();
     // #123: `--require-remote` is RCH_REQUIRE_REMOTE=1 for one call. The
@@ -2352,6 +3938,317 @@ fn exec_require_remote_flag_refuses_a_non_compilation_command() {
 
 #[cfg(unix)]
 #[test]
+fn exec_cargo_single_file_packages_never_reserve_a_worker() {
+    for cargo_args in [
+        vec!["cargo", "-Zscript", "check", "--manifest-path", "script.rs"],
+        vec![
+            "cargo",
+            "+nightly",
+            "test",
+            "-Z",
+            "script",
+            "--manifest-path",
+            "script.rs",
+        ],
+        vec!["cargo", "check", "--manifest-path=scripts/a file.rs"],
+        vec!["cargo", "-Zscript", "check", "-m", "script.rs"],
+        vec!["cargo", "+nightly", "-Z", "script", "test", "-mscript.rs"],
+        vec!["cargo", "check", "-m=scripts/a file.rs"],
+        vec!["cargo", "check", "-qm", "script.rs"],
+        vec!["cargo", "check", "-vvmscript.rs"],
+    ] {
+        for (environment_remote, flag_remote) in [(false, false), (true, false), (false, true)] {
+            let mut args = Vec::new();
+            if flag_remote {
+                args.push("--require-remote");
+            }
+            args.push("--");
+            args.extend_from_slice(&cargo_args);
+            // The listening daemon records any request, and Cargo/SSH are
+            // explicit boundary sentinels. Script eligibility must be decided
+            // before admission, source planning, or a durable build lease.
+            let run = run_isolated_exec_with_socket(
+                "",
+                true,
+                true,
+                environment_remote,
+                &args,
+                FallbackDaemonFixture::UnconfirmedSelection,
+            );
+            let context = format!("{args:?}, remote_env={environment_remote}: {}", run.stderr);
+            let remote_required = environment_remote || flag_remote;
+            assert_eq!(
+                run.status.code(),
+                Some(i32::from(remote_required)),
+                "{context}"
+            );
+            assert_eq!(run.local_cargo_ran, !remote_required, "{context}");
+            assert!(
+                run.daemon_requests.is_empty(),
+                "{context}: {:?}",
+                run.daemon_requests
+            );
+            assert!(run.job_leases.is_empty(), "{context}");
+            assert!(!run.ssh_ran, "{context}");
+            assert!(run.incident("RCH-I011").is_none(), "{context}");
+            let envelope = run.envelope();
+            assert_eq!(
+                envelope["outcome"],
+                if remote_required {
+                    "refused"
+                } else {
+                    "completed"
+                },
+                "{context}"
+            );
+            if remote_required {
+                assert_contains(&run.stderr, "[RCH-E301]");
+                assert!(!run.stderr.contains("retryable"), "{context}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_result_destination_refuses_unusable_roots_before_admission() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::Builder::new()
+        .prefix("rch-result-dest-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let file = root.path().join("regular-file");
+    std::fs::write(&file, b"not a directory").unwrap();
+    let writable_by_others = root.path().join("shared");
+    std::fs::create_dir(&writable_by_others).unwrap();
+    std::fs::set_permissions(&writable_by_others, std::fs::Permissions::from_mode(0o777)).unwrap();
+    for destination in [
+        std::path::PathBuf::from("relative-output"),
+        root.path().join("missing"),
+        root.path().join("../escape"),
+        file,
+        writable_by_others,
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            true,
+            true,
+            false,
+            &[
+                "--job",
+                "--result-dir",
+                "reports",
+                "--result-dest",
+                destination.to_str().unwrap(),
+                "--",
+                "make",
+            ],
+            FallbackDaemonFixture::UnconfirmedSelection,
+        );
+        let context = format!("{}: {}", destination.display(), run.stderr);
+        assert_eq!(run.status.code(), Some(2), "{context}");
+        assert_eq!(run.envelope()["error_code"], "RCH-E001", "{context}");
+        assert!(run.daemon_requests.is_empty(), "{context}");
+        assert!(run.job_leases.is_empty(), "{context}");
+        assert!(!run.local_cargo_ran && !run.ssh_ran, "{context}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_result_destination_protects_explicit_cargo_workspace_metadata_before_admission() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let directory = tempfile::Builder::new()
+        .prefix("rch-result-source-")
+        .disable_cleanup(true)
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let config_dir = root.join("config");
+    let state_dir = root.join("state");
+    let bin = root.join("bin");
+    let projects = root.join("projects");
+    let project = projects.join("app");
+    let workspace = projects.join("owner");
+    let external = root.join("outputs");
+    for path in [
+        &home,
+        &config_dir,
+        &state_dir,
+        &bin,
+        &project.join("src"),
+        &workspace.join(".cargo"),
+        &external,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nworkspace = \"../owner\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "").unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"../app\"]\n",
+    )
+    .unwrap();
+    // The source planner sends this sibling owner's metadata even for --job.
+    // Mapping .cargo results back into the owner would replace source inputs.
+    let protected = workspace.join(".cargo/config.toml");
+    let original = b"[build]\njobs = 2\n";
+    std::fs::write(&protected, original).unwrap();
+    let alias = root.join("workspace-alias");
+    symlink(&workspace, &alias).unwrap();
+
+    let sentinel = root.join("workload-ran");
+    for executable in ["make", "ssh"] {
+        let path = bin.join(executable);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n: > '{}'\nexit 99\n", sentinel.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    symlink("/bin/sh", bin.join("sh")).unwrap();
+    let socket = root.join("daemon.sock");
+    let daemon =
+        FallbackDaemonServer::start(&socket, FallbackDaemonFixture::UnconfirmedSelection).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "[general]\nsocket_path = \"{socket}\"\n\n\
+             [self_healing]\nhook_starts_daemon = false\n\n\
+             [compilation]\nallow_local_fallback = false\n\n\
+             [path_topology]\ncanonical_root = \"{projects}\"\nalias_root = \"{alias}\"\n",
+            socket = socket.display(),
+            projects = projects.display(),
+            alias = root.join("alias").display(),
+        ),
+    )
+    .unwrap();
+
+    let run = |destination: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("PATH", &bin)
+            .env("HOME", &home)
+            .env("RCH_CONFIG_DIR", &config_dir)
+            .env("RCH_STATE_HOME", &state_dir)
+            .env("RCH_DISABLE_CONFIG_CACHE", "1")
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env("RCH_RESTART_ADMISSION_WAIT_SECS", "0")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .args([
+                "--json",
+                "exec",
+                "--job",
+                "--result-dir",
+                ".cargo",
+                "--result-dest",
+            ])
+            .arg(destination)
+            .args(["--", "make"])
+            .output()
+            .expect("run mapped job from explicit workspace member")
+    };
+    for destination in [&workspace, &alias] {
+        let output = run(destination);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let context = format!("{}: {stderr}; stdout={stdout}", destination.display());
+        assert_eq!(output.status.code(), Some(2), "{context}");
+        assert_contains(&stderr, "--result-dest overlaps source");
+        let envelope: serde_json::Value = serde_json::from_str(
+            stdout
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(envelope["outcome"], "collection_error", "{context}");
+        assert_eq!(envelope["error_code"], "RCH-E001", "{context}");
+        assert!(!sentinel.exists(), "{context}");
+        assert_eq!(std::fs::read(&protected).unwrap(), original, "{context}");
+        let leases = std::fs::read_dir(state_dir.join("job-leases"))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "json")
+                    })
+                    .count()
+            })
+            .unwrap_or_else(|error| {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                0
+            });
+        assert_eq!(leases, 0, "{context}");
+    }
+    // A disjoint result root must still reach ordinary worker admission.
+    let output = run(&external);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "fixture never confirms a worker");
+    assert!(!stderr.contains("[RCH-E001]"), "{stderr}");
+    let requests = daemon.finish();
+    assert_eq!(
+        requests.len(),
+        2,
+        "invalid roots reached admission: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.starts_with("GET /select-worker?")),
+        "disjoint result root did not reach worker admission: {stderr}"
+    );
+    assert!(!sentinel.exists(), "{stderr}");
+    assert_eq!(std::fs::read(&protected).unwrap(), original);
+    assert!(std::fs::read_dir(&external).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_result_destination_never_falls_back_to_an_unmapped_local_job() {
+    let destination = tempfile::Builder::new()
+        .prefix("rch-result-dest-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    for policy in ["force_local = true\n", "enabled = false\n", ""] {
+        let run = run_isolated_exec(
+            policy,
+            true,
+            true,
+            false,
+            &[
+                "--job",
+                "--result-dir",
+                "reports",
+                "--result-dest",
+                destination.path().to_str().unwrap(),
+                "--",
+                "make",
+            ],
+        );
+        let context = format!("{policy:?}: {}", run.stderr);
+        assert!(!run.status.success(), "{context}");
+        assert!(!run.local_cargo_ran && !run.ssh_ran, "{context}");
+        assert_eq!(run.envelope()["outcome"], "refused", "{context}");
+        assert!(!destination.path().join("reports").exists(), "{context}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn exec_require_remote_flag_outranks_force_local_config() {
     init_test_logging();
     // #123: RCH_REQUIRE_REMOTE=1 yields to an explicit `force_local = true`
@@ -2387,4 +4284,88 @@ fn exec_require_remote_flag_outranks_force_local_config() {
         "remote required; refusing local fallback (force_local)",
     );
     assert_eq!(run.envelope()["outcome"], "refused", "{context}");
+}
+
+#[cfg(unix)]
+#[test]
+fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
+    init_test_logging();
+    // Drive the real CLI, run_exec, pipeline and durable lease through an
+    // isolated socket peer and the existing mock SSH/rsync transports. The
+    // result statistics below prove collection wiring and terminal reporting;
+    // mock rsync does not copy files or prove live worker result durability.
+    let wrapped_sigill = concat!(
+        "process didn't exit successfully: build-script ",
+        "(signal: 4, SIGILL: illegal instruction)"
+    );
+    for (exit_code, stderr) in [
+        (132, "fixture job exit 132"),
+        (137, "fixture job exit 137"),
+        (143, "fixture job exit 143"),
+        (101, wrapped_sigill),
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            false,
+            false,
+            true,
+            &[
+                "--job",
+                "--result-dir=reports",
+                "--",
+                "gate-fixture",
+                "--mutation",
+            ],
+            FallbackDaemonFixture::MockCompletedJob { exit_code, stderr },
+        );
+        let context = format!("job exit {exit_code}: stderr={}", run.stderr);
+        assert_eq!(run.status.code(), Some(exit_code), "{context}");
+        assert!(!run.local_cargo_ran && !run.ssh_ran, "{context}");
+        let envelope = run.envelope();
+        assert_eq!(envelope["outcome"], "completed", "{context}");
+        assert_eq!(envelope["location"], "remote", "{context}");
+        assert_eq!(envelope["remote_exit_code"], exit_code, "{context}");
+        assert_eq!(envelope["worker_id"], "mock-job-worker", "{context}");
+        assert_eq!(
+            envelope["result_dirs"].as_array().unwrap().len(),
+            1,
+            "{context}"
+        );
+        let result = &envelope["result_dirs"][0];
+        assert_eq!(result["path"], "reports", "{context}");
+        assert_eq!(result["status"], "ok", "{context}");
+        assert_eq!(result["files"], 3, "{context}");
+        assert_eq!(result["bytes"], 128, "{context}");
+        assert_eq!(
+            run.daemon_requests
+                .iter()
+                .filter(|request| request.starts_with("GET /select-worker?"))
+                .count(),
+            1,
+            "a completed arbitrary job must not be admitted again: {context}"
+        );
+        assert_eq!(
+            run.daemon_requests
+                .iter()
+                .filter(|request| request.starts_with("POST /release-worker?"))
+                .count(),
+            1,
+            "{context}"
+        );
+        assert!(
+            !run.daemon_requests.iter().any(|request| {
+                request == "GET /status" || request.starts_with("POST /workers/")
+            }),
+            "job completion must not seek a retry or quarantine its worker: {:?}; {context}",
+            run.daemon_requests
+        );
+        assert_eq!(run.job_leases.len(), 1, "{context}");
+        let lease = &run.job_leases[0];
+        assert!(lease.terminal_acknowledged, "{lease:?}; {context}");
+        assert_eq!(lease.phase, "finished", "{lease:?}; {context}");
+        assert_eq!(
+            envelope["admission"]["terminal_acknowledged"], true,
+            "{context}"
+        );
+    }
 }

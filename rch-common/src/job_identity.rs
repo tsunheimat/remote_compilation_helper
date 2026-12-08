@@ -34,6 +34,11 @@ pub type RemoteBuildId = u64;
 /// Prefix of every local wrapper id, so logs and cleanup can recognise them.
 pub const LOCAL_WRAPPER_ID_PREFIX: &str = "rchw-";
 
+/// Maximum size of one journal document read for observation or reclamation.
+/// Payload receipts have their own independent bound. Oversized documents
+/// remain evidence; rejecting them must not imply an absent or terminal job.
+pub const MAX_JOB_LEASE_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Resolve the durable client-lease directory using RCH's shared state-home
 /// policy.  Both the hook and restart remediator use this function so they
 /// cannot accidentally inspect different state roots.
@@ -52,6 +57,2462 @@ pub fn default_job_lease_directory() -> PathBuf {
         })
         .unwrap_or_else(|| PathBuf::from("/tmp/rch"));
     state_dir.join("job-leases")
+}
+
+/// Descriptor-bound journal ownership shared by live writers, recovery and
+/// the daemon's history reaper. The persistent lock inode is never unlinked.
+#[cfg(unix)]
+pub mod journal {
+    use super::{
+        DurableJobLease, JobLeasePayload, LOCAL_WRAPPER_ID_PREFIX, MAX_JOB_LEASE_JOURNAL_BYTES,
+    };
+    use anyhow::{Context, Result, ensure};
+    use rustix::fs::{Mode, OFlags};
+    use serde::Serialize;
+    use std::ffi::{CStr, CString, OsStr, OsString};
+    use std::fs::{File, Metadata};
+    use std::io::{Read, Write};
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    const READ_FLAGS: OFlags = OFlags::RDONLY
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::NONBLOCK)
+        .union(OFlags::NOCTTY);
+
+    fn open_directory(parent: &Path) -> Result<File> {
+        Ok(File::from(
+            rustix::fs::open(
+                parent,
+                OFlags::RDONLY
+                    | OFlags::DIRECTORY
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        ))
+    }
+
+    fn verify_directory(directory: &File, parent: &Path) -> Result<()> {
+        let held = directory.metadata()?;
+        let named = std::fs::symlink_metadata(parent)?;
+        ensure!(
+            named.is_dir() && held.dev() == named.dev() && held.ino() == named.ino(),
+            "recovery journal directory changed; retry the retained same wrapper"
+        );
+        Ok(())
+    }
+
+    fn read_regular_at(directory: BorrowedFd<'_>, name: &CStr) -> Result<(File, Vec<u8>)> {
+        let mut file = File::from(
+            rustix::fs::openat(directory, name, READ_FLAGS, Mode::empty())
+                .map_err(std::io::Error::from)?,
+        );
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "journal is not a regular file");
+        let bytes =
+            read_bounded_journal_bytes(&mut file, metadata.len(), MAX_JOB_LEASE_JOURNAL_BYTES)?;
+        Ok((file, bytes))
+    }
+
+    fn read_bounded_journal_bytes(
+        file: &mut File,
+        observed_len: u64,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        // Reject sparse or corrupt large files before allocating their bytes.
+        // The same opened inode can grow after metadata, so that observation
+        // must never replace the independent streaming bound below.
+        ensure!(
+            observed_len <= limit,
+            "job lease journal is {observed_len} bytes, exceeding the {limit}-byte limit; evidence retained"
+        );
+        let read_limit = limit
+            .checked_add(1)
+            .context("journal size limit overflow")?;
+        let mut bytes = Vec::new();
+        file.take(read_limit)
+            .read_to_end(&mut bytes)
+            .context("journal read failed")?;
+        ensure!(
+            u64::try_from(bytes.len()).is_ok_and(|length| length <= limit),
+            "job lease journal grew beyond the {limit}-byte limit while reading; evidence retained"
+        );
+        Ok(bytes)
+    }
+
+    /// Observe a journal without taking ownership. Reject symlinks and special
+    /// files without waiting for a FIFO writer, and retain the directory binding.
+    pub fn read_lease_bytes(path: &Path) -> Result<Vec<u8>> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = CString::new(path.file_name().context("journal has no name")?.as_bytes())?;
+        let directory = open_directory(parent)?;
+        let (_, bytes) = read_regular_at(directory.as_fd(), &name)?;
+        verify_directory(&directory, parent)?;
+        Ok(bytes)
+    }
+
+    /// A single directory binding for a complete lease census. Opening the
+    /// same parent for every historical journal makes restart admission spend
+    /// its deadline on redundant filesystem work. Reads here stay relative to
+    /// one held descriptor; callers must `verify` before trusting the census.
+    pub struct JobLeaseDirectory {
+        directory: File,
+        parent: PathBuf,
+    }
+
+    impl JobLeaseDirectory {
+        pub fn open(parent: &Path) -> Result<Self> {
+            Self::from_directory(open_directory(parent)?, parent)
+        }
+
+        /// Absence is conclusive only at the initial open. Once a directory
+        /// has been held, its disappearance is a namespace failure, never an
+        /// empty census (even when verification fails with `NotFound`).
+        pub fn open_if_exists(parent: &Path) -> Result<Option<Self>> {
+            let directory = match open_directory(parent) {
+                Ok(directory) => directory,
+                Err(error) if journal_not_found(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            Self::from_directory(directory, parent).map(Some)
+        }
+
+        fn from_directory(directory: File, parent: &Path) -> Result<Self> {
+            let directory = Self {
+                directory,
+                parent: parent.to_owned(),
+            };
+            directory.verify()?;
+            Ok(directory)
+        }
+
+        /// Only direct child names are accepted. Symlinks and special files
+        /// are rejected by the same nonblocking reader as single-lease reads.
+        pub fn read_lease_bytes(&self, name: &OsStr) -> Result<Vec<u8>> {
+            ensure!(
+                Path::new(name).file_name() == Some(name),
+                "lease census requires a direct child name"
+            );
+            let name = CString::new(name.as_bytes())?;
+            read_regular_at(self.directory.as_fd(), &name).map(|(_, bytes)| bytes)
+        }
+
+        /// Enumerate the same directory descriptor used to read journals. A
+        /// separate path-based `read_dir` could race directory replacement and
+        /// enumerate one inode while inspecting another, missing live leases.
+        pub fn entries(&self) -> Result<impl Iterator<Item = std::io::Result<OsString>>> {
+            let mut entries =
+                rustix::fs::Dir::read_from(&self.directory).map_err(std::io::Error::from)?;
+            Ok(std::iter::from_fn(move || {
+                loop {
+                    match entries.read()? {
+                        Ok(entry) => {
+                            let name = entry.file_name().to_bytes();
+                            if name != b"." && name != b".." {
+                                return Some(Ok(OsStr::from_bytes(name).to_owned()));
+                            }
+                        }
+                        Err(error) => return Some(Err(std::io::Error::from(error))),
+                    }
+                }
+            }))
+        }
+
+        pub fn verify(&self) -> Result<()> {
+            verify_directory(&self.directory, &self.parent)
+        }
+
+        /// A candidate read from this census cannot authorize a mutation in a
+        /// replacement directory opened by a later gate acquisition.
+        pub fn verify_gate(&self, gate: &JobJournalGate) -> Result<()> {
+            self.verify()?;
+            gate.verify()?;
+            let observed = self.directory.metadata()?;
+            let owned = gate.directory().metadata()?;
+            ensure!(
+                observed.dev() == owned.dev() && observed.ino() == owned.ino(),
+                "job journal gate does not own the inspected lease directory"
+            );
+            Ok(())
+        }
+    }
+
+    /// Scheduling release does not release recovery evidence. Only terminal,
+    /// acknowledged history without a recipe, or with an exact final custody
+    /// release, can be reclaimed. Dead/unacknowledged wrappers remain inputs to
+    /// settlement even when they no longer block a restart.
+    pub fn lease_reap_candidate(
+        path: &Path,
+        lease: &DurableJobLease,
+        now_unix_ms: u64,
+        retention_ms: u64,
+    ) -> bool {
+        let wrapper = &lease.identity.local_wrapper_id;
+        lease.schema_version == 1
+            && canonical_wrapper(wrapper)
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            && path.file_stem().and_then(|stem| stem.to_str()) == Some(wrapper.as_str())
+            && lease.state.is_terminal()
+            && lease.terminal_acknowledged
+            && match (&lease.recovery, &lease.custody_release) {
+                (None, None) => true,
+                (Some(_), Some(release)) => release.validate_for(lease).is_ok(),
+                _ => false,
+            }
+            && now_unix_ms
+                .checked_sub(lease.heartbeat_unix_ms)
+                .is_some_and(|age| age >= retention_ms)
+    }
+
+    /// Serde's forward-compatible reader ignores unknown fields. That is useful
+    /// for observation, but cannot authorize throwing away unmodeled custody,
+    /// including on a journal that appears to have no recovery recipe.
+    pub fn lease_bytes_fully_modeled(bytes: &[u8], lease: &DurableJobLease) -> bool {
+        match (
+            serde_json::from_slice::<serde_json::Value>(bytes),
+            serde_json::to_value(lease),
+        ) {
+            (Ok(original), Ok(modeled)) => original == modeled,
+            _ => false,
+        }
+    }
+
+    #[derive(Debug, Default, Serialize)]
+    pub struct JobLeasePruneReport {
+        pub entries_scanned: usize,
+        pub leases_scanned: usize,
+        /// Candidates observed before taking a gate; apply always revalidates.
+        pub candidates: Vec<String>,
+        pub reclaimed: Vec<String>,
+        /// Ineligible, busy, changed, or unreadable journals left in place.
+        pub retained: usize,
+        pub busy: usize,
+        pub changed: usize,
+        pub errors: Vec<JobLeasePruneError>,
+    }
+
+    #[derive(Debug, Serialize)]
+    pub struct JobLeasePruneError {
+        pub path: String,
+        /// Preserve the exact name when a lossy display path is insufficient.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub path_bytes: Option<Vec<u8>>,
+        pub error: String,
+    }
+
+    /// Preview or reclaim disposable job history without contacting a daemon.
+    /// Preview is strictly read-only, including when no recovery gate exists.
+    /// Apply owns the persistent gate and rereads each candidate before using
+    /// exact payload receipts and inode/byte checks. Lock files, predecessors,
+    /// unreleased sidecars and worker/caller paths are never age-pruned.
+    pub fn prune_job_leases(
+        lease_dir: &Path,
+        older_than: Duration,
+        apply: bool,
+    ) -> Result<JobLeasePruneReport> {
+        prune_job_leases_with(lease_dir, older_than, apply, |_| Ok(()))
+    }
+
+    fn prune_job_leases_with(
+        lease_dir: &Path,
+        older_than: Duration,
+        apply: bool,
+        mut before_apply: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<JobLeasePruneReport> {
+        let retention_ms = u64::try_from(older_than.as_millis())
+            .context("lease retention duration is too large")?;
+        ensure!(
+            retention_ms > 0,
+            "lease retention must be at least one millisecond"
+        );
+        let directory = match JobLeaseDirectory::open_if_exists(lease_dir) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => {
+                return Ok(JobLeasePruneReport::default());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot inspect {}", lease_dir.display()));
+            }
+        };
+        let mut report = JobLeasePruneReport::default();
+        let mut journals = Vec::new();
+        // Finish enumeration before mutation: removing entries while walking
+        // the directory can otherwise skip history on some filesystems.
+        for name in directory.entries()? {
+            let name = name.with_context(|| format!("cannot enumerate {}", lease_dir.display()))?;
+            report.entries_scanned += 1;
+            if Path::new(&name)
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                journals.push(name);
+            }
+        }
+        directory.verify()?;
+        let now_unix_ms = u64::try_from(chrono::Utc::now().timestamp_millis())
+            .context("system time is before the Unix epoch")?;
+        for name in journals {
+            let path = lease_dir.join(&name);
+            report.leases_scanned += 1;
+            let outcome = (|| -> Result<()> {
+                let bytes = match directory.read_lease_bytes(&name) {
+                    Ok(bytes) => bytes,
+                    Err(error) if journal_not_found(&error) => {
+                        directory.verify()?;
+                        report.changed += 1;
+                        report.retained += 1;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let lease: DurableJobLease = serde_json::from_slice(&bytes)?;
+                if !lease_reap_candidate(&path, &lease, now_unix_ms, retention_ms)
+                    || !lease_bytes_fully_modeled(&bytes, &lease)
+                {
+                    report.retained += 1;
+                    return Ok(());
+                }
+                report
+                    .candidates
+                    .push(lease.identity.local_wrapper_id.clone());
+                if !apply {
+                    return Ok(());
+                }
+                before_apply(&path)?;
+                directory.verify()?;
+                let Some(gate) = JobJournalGate::try_acquire(&path)? else {
+                    report.busy += 1;
+                    report.retained += 1;
+                    return Ok(());
+                };
+                directory.verify_gate(&gate)?;
+                let (snapshot, current_bytes) = match gate.read_snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(error) if journal_not_found(&error) => {
+                        gate.verify()?;
+                        report.changed += 1;
+                        report.retained += 1;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let current: DurableJobLease = serde_json::from_slice(&current_bytes)?;
+                if current_bytes != bytes
+                    || !lease_reap_candidate(&path, &current, now_unix_ms, retention_ms)
+                    || !lease_bytes_fully_modeled(&current_bytes, &current)
+                {
+                    report.changed += 1;
+                    report.retained += 1;
+                    return Ok(());
+                }
+                if current.custody_release.is_some() {
+                    ensure!(
+                        gate.remove_released_payloads_if_unchanged(&snapshot, &current_bytes)?,
+                        "released payload cleanup is incomplete; journal retained"
+                    );
+                }
+                ensure!(
+                    gate.remove_journal_if_unchanged(&snapshot, &current_bytes)?,
+                    "journal removal failed; retry reclamation"
+                );
+                report.reclaimed.push(current.identity.local_wrapper_id);
+                Ok(())
+            })();
+            if let Err(error) = outcome {
+                report.retained += 1;
+                report.errors.push(JobLeasePruneError {
+                    path: path.to_string_lossy().into_owned(),
+                    path_bytes: path
+                        .to_str()
+                        .is_none()
+                        .then(|| path.as_os_str().as_bytes().to_vec()),
+                    error: format!("{error:#}"),
+                });
+            }
+        }
+        directory.verify()?;
+        report.candidates.sort();
+        report.reclaimed.sort();
+        report
+            .errors
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(report)
+    }
+
+    fn journal_not_found(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// A retained journal is evidence of an earlier observation, never the
+    /// current attempt's scheduling, cancellation or publication authority.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RetainedSnapshotKind {
+        Recovery,
+        LegacyArtifactPolicy,
+    }
+
+    impl RetainedSnapshotKind {
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Recovery => "recovery",
+                Self::LegacyArtifactPolicy => "legacy_artifact_policy",
+            }
+        }
+    }
+
+    /// Select candidate filename families before reading them. A malformed
+    /// name in a known family is still evidence to report as unreadable, not
+    /// an unrelated file to silently omit from a supposedly complete census.
+    pub fn retained_snapshot_kind(name: &CStr) -> Option<RetainedSnapshotKind> {
+        let bytes = name.to_bytes();
+        if !bytes.ends_with(b".before") {
+            return None;
+        }
+        if bytes.starts_with(b"artifact-policy-") {
+            Some(RetainedSnapshotKind::LegacyArtifactPolicy)
+        } else if bytes.starts_with(LOCAL_WRAPPER_ID_PREFIX.as_bytes())
+            && bytes
+                .windows(b".recovery-".len())
+                .any(|part| part == b".recovery-")
+        {
+            Some(RetainedSnapshotKind::Recovery)
+        } else {
+            None
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct RetainedJournalSnapshot {
+        pub lease: DurableJobLease,
+        /// BLAKE3 of the observed exact bytes. Recovery names bind this digest;
+        /// legacy names do not contain a stored digest to verify against.
+        pub digest: String,
+        pub kind: RetainedSnapshotKind,
+    }
+
+    fn canonical_wrapper(wrapper: &str) -> bool {
+        wrapper
+            .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
+            .is_some_and(|suffix| {
+                uuid::Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix)
+            })
+    }
+
+    fn owned_regular(metadata: &Metadata) -> bool {
+        metadata.is_file()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.nlink() == 1
+    }
+
+    fn private_regular(metadata: &Metadata) -> bool {
+        owned_regular(metadata) && metadata.mode() & 0o077 == 0
+    }
+
+    #[derive(Clone, Copy)]
+    enum JournalFileRole {
+        Current,
+        Retained,
+    }
+
+    impl JournalFileRole {
+        fn accepts(self, metadata: &Metadata) -> bool {
+            match self {
+                // Earlier and fallback journal writers use the process umask.
+                // Reading an owned journal does not permit another user to
+                // change its recovery evidence; foreign write access does.
+                Self::Current => owned_regular(metadata) && metadata.mode() & 0o022 == 0,
+                Self::Retained => private_regular(metadata),
+            }
+        }
+    }
+
+    fn read_released_payload_at(
+        directory: BorrowedFd<'_>,
+        name: &CStr,
+        expected: &JobLeasePayload,
+    ) -> Result<Option<File>> {
+        let mut file = match rustix::fs::openat(directory, name, READ_FLAGS, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let before = file.metadata()?;
+        ensure!(
+            JournalFileRole::Current.accepts(&before) && before.len() == expected.bytes,
+            "released payload is unsafe or has changed length"
+        );
+        // The receipt bounds both total storage and each read. A file that is
+        // extended while observed cannot turn reclamation into an unbounded
+        // allocation or scan. Keep its inode until the final named check.
+        let mut bounded = (&mut file).take(expected.bytes.saturating_add(1));
+        let mut hasher = blake3::Hasher::new();
+        let mut observed = 0_u64;
+        let mut buffer = [0_u8; 16 * 1024];
+        loop {
+            let count = match bounded.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            observed += count as u64;
+            hasher.update(&buffer[..count]);
+        }
+        let after = file.metadata()?;
+        ensure!(
+            observed == expected.bytes
+                && hasher.finalize().to_hex().as_str() == expected.blake3
+                && JournalFileRole::Current.accepts(&after)
+                && before.len() == after.len()
+                && before.mtime() == after.mtime()
+                && before.mtime_nsec() == after.mtime_nsec()
+                && before.ctime() == after.ctime()
+                && before.ctime_nsec() == after.ctime_nsec(),
+            "released payload changed or failed its exact byte binding"
+        );
+        Ok(Some(file))
+    }
+
+    fn require_released_payload_at(
+        directory: BorrowedFd<'_>,
+        name: &CStr,
+        held: Option<&File>,
+        expected: &JobLeasePayload,
+    ) -> Result<()> {
+        let named = read_released_payload_at(directory, name, expected)?;
+        match (held, named) {
+            (None, None) => Ok(()),
+            (Some(held), Some(named)) => {
+                let held = held.metadata()?;
+                let named = named.metadata()?;
+                ensure!(
+                    JournalFileRole::Current.accepts(&held)
+                        && held.dev() == named.dev()
+                        && held.ino() == named.ino()
+                        && held.len() == expected.bytes,
+                    "released payload name or held inode changed"
+                );
+                Ok(())
+            }
+            _ => anyhow::bail!("released payload presence changed during reclamation"),
+        }
+    }
+
+    fn require_named_bytes(
+        directory: BorrowedFd<'_>,
+        name: &CStr,
+        held: &File,
+        expected: &[u8],
+        role: JournalFileRole,
+    ) -> Result<()> {
+        let (named, bytes) = read_regular_at(directory, name)?;
+        let held = held.metadata()?;
+        let named = named.metadata()?;
+        ensure!(
+            role.accepts(&held)
+                && role.accepts(&named)
+                && held.dev() == named.dev()
+                && held.ino() == named.ino()
+                && bytes == expected,
+            "retained journal file identity, permissions or exact bytes changed"
+        );
+        Ok(())
+    }
+
+    fn read_retained_file_at(
+        directory: BorrowedFd<'_>,
+        name: &CStr,
+    ) -> Result<(File, Vec<u8>, RetainedJournalSnapshot)> {
+        let kind = retained_snapshot_kind(name).context("unrecognized retained journal name")?;
+        let spelling = name
+            .to_str()
+            .context("retained journal name is not UTF-8")?;
+        if kind == RetainedSnapshotKind::LegacyArtifactPolicy {
+            let token = spelling
+                .strip_prefix("artifact-policy-")
+                .and_then(|name| name.strip_suffix(".before"))
+                .context("invalid legacy journal name")?;
+            ensure!(
+                uuid::Uuid::parse_str(token).is_ok_and(|id| id.simple().to_string() == token),
+                "invalid legacy journal name"
+            );
+        }
+        let (file, bytes) = read_regular_at(directory, name)?;
+        ensure!(
+            private_regular(&file.metadata()?),
+            "unsafe retained journal file"
+        );
+        let lease: DurableJobLease =
+            serde_json::from_slice(&bytes).context("invalid retained journal")?;
+        ensure!(
+            lease.schema_version == 1 && canonical_wrapper(&lease.identity.local_wrapper_id),
+            "retained journal identity or schema is unsupported"
+        );
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        if kind == RetainedSnapshotKind::Recovery {
+            ensure!(
+                spelling
+                    == format!(
+                        "{}.recovery-{digest}.before",
+                        lease.identity.local_wrapper_id
+                    ),
+                "retained journal filename does not bind its exact bytes and wrapper"
+            );
+        }
+        require_named_bytes(directory, name, &file, &bytes, JournalFileRole::Retained)?;
+        Ok((
+            file,
+            bytes,
+            RetainedJournalSnapshot {
+                lease,
+                digest,
+                kind,
+            },
+        ))
+    }
+
+    /// Read immutable evidence through an already held directory, without
+    /// adopting it as the wrapper's current journal. No path is followed to
+    /// sources, staging, caller artifacts or a remote worker.
+    pub fn read_retained_snapshot_at(
+        directory: BorrowedFd<'_>,
+        name: &CStr,
+    ) -> Result<RetainedJournalSnapshot> {
+        read_retained_file_at(directory, name).map(|(_, _, snapshot)| snapshot)
+    }
+
+    /// One exclusive journal owner. Dropping it releases the lock, not its inode.
+    pub struct JobJournalGate {
+        gate: File,
+        directory: File,
+        parent: PathBuf,
+        gate_name: CString,
+        journal_name: CString,
+    }
+
+    impl Drop for JobJournalGate {
+        fn drop(&mut self) {
+            // A forked process can inherit this open file description. Release
+            // the transaction lock when its owner ends, even if that child
+            // retains the descriptor until exec or exit.
+            let _ = self.gate.unlock();
+        }
+    }
+
+    impl JobJournalGate {
+        /// `None` means another handle owns this journal. Callers must not wait
+        /// inside admission scans or continue a destructive operation unlocked.
+        pub fn try_acquire(lease_path: &Path) -> Result<Option<Self>> {
+            let path = lease_path.with_extension("recovery.lock");
+            let parent = path.parent().context("recovery lock has no parent")?;
+            let name = CString::new(
+                path.file_name()
+                    .context("recovery lock has no name")?
+                    .as_bytes(),
+            )?;
+            let directory = open_directory(parent)?;
+            let uid = rustix::process::geteuid().as_raw();
+            let safe = |metadata: &Metadata| {
+                metadata.file_type().is_file()
+                    && metadata.uid() == uid
+                    && metadata.nlink() == 1
+                    && metadata.mode() & 0o077 == 0
+            };
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => ensure!(safe(&metadata), "unsafe recovery lock file"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+            let gate = File::from(rustix::fs::openat(
+                directory.as_fd(),
+                name.as_c_str(),
+                OFlags::RDWR | OFlags::CREATE | flags,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            ensure!(safe(&gate.metadata()?), "unsafe recovery lock file");
+            let named_gate = File::from(rustix::fs::openat(
+                directory.as_fd(),
+                name.as_c_str(),
+                READ_FLAGS,
+                Mode::empty(),
+            )?);
+            let held = gate.metadata()?;
+            let named = named_gate.metadata()?;
+            let held_directory = directory.metadata()?;
+            let named_directory = std::fs::symlink_metadata(parent)?;
+            ensure!(
+                safe(&held)
+                    && safe(&named)
+                    && held.dev() == named.dev()
+                    && held.ino() == named.ino()
+                    && named_directory.is_dir()
+                    && held_directory.dev() == named_directory.dev()
+                    && held_directory.ino() == named_directory.ino(),
+                "recovery lock path changed during acquisition"
+            );
+            match gate.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(error).context("cannot inspect exclusive job journal ownership");
+                }
+            }
+            let ownership = Self {
+                gate,
+                directory,
+                parent: parent.to_owned(),
+                gate_name: name,
+                journal_name: CString::new(
+                    lease_path
+                        .file_name()
+                        .context("journal has no name")?
+                        .as_bytes(),
+                )?,
+            };
+            ownership.verify()?;
+            Ok(Some(ownership))
+        }
+
+        /// Names must still refer to the held directory and persistent lock.
+        pub fn verify(&self) -> Result<()> {
+            verify_directory(&self.directory, &self.parent)?;
+            let named_gate = File::from(rustix::fs::openat(
+                self.directory.as_fd(),
+                self.gate_name.as_c_str(),
+                READ_FLAGS,
+                Mode::empty(),
+            )?);
+            let held = self.gate.metadata()?;
+            let named = named_gate.metadata()?;
+            ensure!(
+                named.is_file()
+                    && held.is_file()
+                    && named.dev() == held.dev()
+                    && named.ino() == held.ino()
+                    && named.uid() == held.uid()
+                    && named.nlink() == 1
+                    && held.nlink() == 1
+                    && named.mode() & 0o077 == 0,
+                "recovery lock changed; no journal mutation acknowledged"
+            );
+            Ok(())
+        }
+
+        pub fn directory(&self) -> &File {
+            &self.directory
+        }
+
+        pub fn parent(&self) -> &Path {
+            &self.parent
+        }
+
+        pub fn journal_name(&self) -> &CStr {
+            &self.journal_name
+        }
+
+        pub fn lock_metadata(&self) -> std::io::Result<Metadata> {
+            self.gate.metadata()
+        }
+
+        /// Keep the opened inode with the bytes used for a reap decision.
+        pub fn read_snapshot(&self) -> Result<(File, Vec<u8>)> {
+            self.verify()?;
+            let snapshot = read_regular_at(self.directory.as_fd(), &self.journal_name)?;
+            self.verify()?;
+            Ok(snapshot)
+        }
+
+        /// Durably preserve the exact current journal before its recovery
+        /// recipe is superseded. The content-bound name makes repeating an
+        /// interrupted or refused retry idempotent. Snapshots are not active
+        /// leases and are never removed by the ordinary history reaper.
+        pub fn retain_snapshot(&self, expected: &DurableJobLease) -> Result<PathBuf> {
+            self.retain_snapshot_with(expected, |_| Ok(()))
+        }
+
+        fn retain_snapshot_with(
+            &self,
+            expected: &DurableJobLease,
+            before_publication: impl FnOnce(&Path) -> Result<()>,
+        ) -> Result<PathBuf> {
+            ensure!(
+                expected.custody_release.is_none(),
+                "released recovery custody cannot become a retained snapshot"
+            );
+            ensure!(
+                expected.schema_version == 1
+                    && canonical_wrapper(&expected.identity.local_wrapper_id),
+                "cannot retain an unsupported journal identity or schema"
+            );
+            let (original, bytes) = self.read_snapshot()?;
+            let observed: DurableJobLease = serde_json::from_slice(&bytes)?;
+            ensure!(
+                observed == *expected,
+                "current journal changed before preserving recovery custody"
+            );
+            require_named_bytes(
+                self.directory.as_fd(),
+                &self.journal_name,
+                &original,
+                &bytes,
+                JournalFileRole::Current,
+            )?;
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            let name = CString::new(format!(
+                "{}.recovery-{digest}.before",
+                expected.identity.local_wrapper_id
+            ))?;
+            let retained = match read_retained_file_at(self.directory.as_fd(), &name) {
+                Ok((file, retained_bytes, snapshot)) => {
+                    ensure!(
+                        retained_bytes == bytes && snapshot.lease == *expected,
+                        "existing retained journal contradicts the current exact bytes"
+                    );
+                    file
+                }
+                Err(error) if journal_not_found(&error) => {
+                    // A failed write must not occupy the stable content-bound
+                    // name. Keep its partial temporary and the current journal
+                    // so a later retry can publish a new complete snapshot.
+                    let temporary = CString::new(format!(
+                        ".recovery-snapshot-{}.tmp",
+                        uuid::Uuid::new_v4().simple()
+                    ))?;
+                    let mut file = File::from(rustix::fs::openat(
+                        self.directory.as_fd(),
+                        temporary.as_c_str(),
+                        OFlags::RDWR
+                            | OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::CLOEXEC
+                            | OFlags::NOFOLLOW
+                            | OFlags::NONBLOCK
+                            | OFlags::NOCTTY,
+                        Mode::RUSR | Mode::WUSR,
+                    )?);
+                    file.write_all(&bytes)?;
+                    file.sync_all()?;
+                    before_publication(&self.parent.join(temporary.to_str()?))?;
+                    self.verify()?;
+                    require_named_bytes(
+                        self.directory.as_fd(),
+                        &temporary,
+                        &file,
+                        &bytes,
+                        JournalFileRole::Retained,
+                    )?;
+                    match publish_snapshot_name(self.directory.as_fd(), &temporary, &name) {
+                        Ok(()) => file,
+                        Err(error)
+                            if error.downcast_ref::<rustix::io::Errno>()
+                                == Some(&rustix::io::Errno::EXIST) =>
+                        {
+                            // A competing name can only be accepted as the
+                            // identical private snapshot. Never overwrite it
+                            // or remove the prepared temporary on this path.
+                            let (existing, retained_bytes, snapshot) =
+                                read_retained_file_at(self.directory.as_fd(), &name)?;
+                            ensure!(
+                                retained_bytes == bytes && snapshot.lease == *expected,
+                                "retained journal name collision"
+                            );
+                            existing
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            // Reusing a matching name also has to establish durability: an
+            // earlier process may have stopped between rename and directory
+            // sync. Keep the active journal until both names are verified.
+            retained.sync_all()?;
+            self.directory.sync_all()?;
+            self.verify()?;
+            require_named_bytes(
+                self.directory.as_fd(),
+                &name,
+                &retained,
+                &bytes,
+                JournalFileRole::Retained,
+            )?;
+            require_named_bytes(
+                self.directory.as_fd(),
+                &self.journal_name,
+                &original,
+                &bytes,
+                JournalFileRole::Current,
+            )?;
+            self.verify()?;
+            Ok(self.parent.join(name.to_str()?))
+        }
+
+        /// Remove only the final release's exact payloads, retaining the recipe
+        /// index until all unlinks are durable. The caller owns age/retention
+        /// policy and must remove the unchanged journal only after `true`.
+        /// Missing files support an interrupted cleanup retry; a replacement,
+        /// alias, changed file or unknown receipt retains the journal instead.
+        pub fn remove_released_payloads_if_unchanged(
+            &self,
+            snapshot: &File,
+            expected: &[u8],
+        ) -> Result<bool> {
+            self.remove_released_payloads_with(snapshot, expected, || Ok(()))
+        }
+
+        fn remove_released_payloads_with(
+            &self,
+            snapshot: &File,
+            expected: &[u8],
+            before_mutation: impl FnOnce() -> Result<()>,
+        ) -> Result<bool> {
+            self.verify()?;
+            require_named_bytes(
+                self.directory.as_fd(),
+                &self.journal_name,
+                snapshot,
+                expected,
+                JournalFileRole::Current,
+            )?;
+            let lease: DurableJobLease = serde_json::from_slice(expected)?;
+            ensure!(
+                serde_json::from_slice::<serde_json::Value>(expected)?
+                    == serde_json::to_value(&lease)?,
+                "unmodeled job journal fields retain evidence custody"
+            );
+            ensure!(
+                self.journal_name.to_str()? == format!("{}.json", lease.identity.local_wrapper_id),
+                "custody release is not under its canonical wrapper journal"
+            );
+            let release = lease
+                .custody_release
+                .as_ref()
+                .context("job journal has no explicit custody release")?;
+            release.validate_for(&lease)?;
+            let mut payloads = Vec::with_capacity(release.payloads.len());
+            for payload in &release.payloads {
+                let name = CString::new(payload.name.as_str())?;
+                let held = read_released_payload_at(self.directory.as_fd(), &name, payload)?;
+                payloads.push((name, held, payload));
+            }
+            before_mutation()?;
+            self.verify()?;
+            require_named_bytes(
+                self.directory.as_fd(),
+                &self.journal_name,
+                snapshot,
+                expected,
+                JournalFileRole::Current,
+            )?;
+            // Validate the complete set before the first unlink, including
+            // names already absent on entry. Never remove a good first payload
+            // after discovering that another one was replaced or corrupted.
+            for (name, held, payload) in &payloads {
+                require_released_payload_at(self.directory.as_fd(), name, held.as_ref(), payload)?;
+            }
+            for (name, held, payload) in &payloads {
+                self.verify()?;
+                require_named_bytes(
+                    self.directory.as_fd(),
+                    &self.journal_name,
+                    snapshot,
+                    expected,
+                    JournalFileRole::Current,
+                )?;
+                require_released_payload_at(self.directory.as_fd(), name, held.as_ref(), payload)?;
+                if held.is_some()
+                    && rustix::fs::unlinkat(
+                        self.directory.as_fd(),
+                        name.as_c_str(),
+                        rustix::fs::AtFlags::empty(),
+                    )
+                    .is_err()
+                {
+                    let _ = self.directory.sync_all();
+                    return Ok(false);
+                }
+            }
+            if self.directory.sync_all().is_err() {
+                return Ok(false);
+            }
+            self.verify()?;
+            require_named_bytes(
+                self.directory.as_fd(),
+                &self.journal_name,
+                snapshot,
+                expected,
+                JournalFileRole::Current,
+            )?;
+            Ok(true)
+        }
+
+        /// The caller supplies its history-retention policy. This operation
+        /// only removes the exact unchanged journal inspected under this gate;
+        /// it never removes staging, sidecars, source trees or the gate itself.
+        /// An ordinary unlink failure is best effort (`false`), while changed
+        /// evidence or an unsafe namespace is an error and must be retained.
+        pub fn remove_journal_if_unchanged(
+            &self,
+            snapshot: &File,
+            expected: &[u8],
+        ) -> Result<bool> {
+            self.verify()?;
+            let (named_file, bytes) = read_regular_at(self.directory.as_fd(), &self.journal_name)?;
+            let held = snapshot.metadata()?;
+            let named = named_file.metadata()?;
+            ensure!(
+                held.is_file()
+                    && named.is_file()
+                    && held.dev() == named.dev()
+                    && held.ino() == named.ino()
+                    && held.uid() == rustix::process::geteuid().as_raw()
+                    && named.uid() == held.uid()
+                    && held.nlink() == 1
+                    && named.nlink() == 1
+                    && named.mode() & 0o022 == 0
+                    && bytes == expected,
+                "job journal changed before history reaping"
+            );
+            self.verify()?;
+            if rustix::fs::unlinkat(
+                self.directory.as_fd(),
+                self.journal_name.as_c_str(),
+                rustix::fs::AtFlags::empty(),
+            )
+            .is_err()
+            {
+                return Ok(false);
+            }
+            // Reappearing disposable history after a failed directory sync is
+            // harmless; a later scan can repeat the same policy and checks.
+            let _ = self.directory.sync_all();
+            Ok(true)
+        }
+    }
+
+    fn publish_snapshot_name(
+        directory: BorrowedFd<'_>,
+        temporary: &CStr,
+        name: &CStr,
+    ) -> Result<()> {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "redox"
+        ))]
+        {
+            rustix::fs::renameat_with(
+                directory,
+                temporary,
+                directory,
+                name,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?;
+            Ok(())
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "redox"
+        )))]
+        {
+            let _ = (directory, temporary, name);
+            anyhow::bail!(
+                "atomic no-replace journal snapshots are unsupported on this platform; current recovery evidence retained"
+            )
+        }
+    }
+
+    #[cfg(all(
+        test,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "redox"
+        )
+    ))]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        fn write_private(path: &Path, bytes: &[u8]) {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+            file.sync_all().unwrap();
+        }
+
+        #[test]
+        fn journal_gate_releases_transaction_with_duplicated_descriptor() {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = directory.path().join("lease.json");
+            write_private(&path, b"original journal");
+            let first = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+            let inherited = first.gate.try_clone().unwrap();
+            assert!(JobJournalGate::try_acquire(&path).unwrap().is_none());
+            drop(first);
+            let next = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+            next.verify().unwrap();
+            assert_eq!(
+                inherited.metadata().unwrap().ino(),
+                next.lock_metadata().unwrap().ino()
+            );
+        }
+
+        struct Fixture {
+            root: tempfile::TempDir,
+            path: PathBuf,
+            lease: DurableJobLease,
+            bytes: Vec<u8>,
+            gate: JobJournalGate,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let root = tempfile::Builder::new()
+                    .disable_cleanup(true)
+                    .tempdir()
+                    .unwrap();
+                let directory = root.path().join("jobs");
+                std::fs::create_dir(&directory).unwrap();
+                let path = directory.join("lease.json");
+                let mut lease = DurableJobLease::new(
+                    super::super::JobIdentity::new_local(),
+                    12345,
+                    None,
+                    None,
+                    1,
+                    true,
+                    false,
+                    "blake3:fixture".into(),
+                );
+                lease.admit(41, "first-worker".into(), 2);
+                lease.exit_code = Some(137);
+                lease.recovery = Some(serde_json::json!({
+                    "retired": true,
+                    "retained_root": "/worker/retained-source",
+                    "returned": 102,
+                    "phases": [{"complete": false, "pending": ["report", "original-hash"]}],
+                }));
+                let mut value = serde_json::to_value(&lease).unwrap();
+                // The current typed reader does not understand this field.
+                // Re-serializing the lease would silently lose these bytes.
+                value["future_custody"] = serde_json::json!({
+                    "staging": "/custom/retrieval/old-attempt",
+                    "opaque": [1, "preserve exactly", {"version": 9}],
+                });
+                let bytes = serde_json::to_vec_pretty(&value).unwrap();
+                write_private(&path, &bytes);
+                let gate = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+                Self {
+                    root,
+                    path,
+                    lease,
+                    bytes,
+                    gate,
+                }
+            }
+
+            fn snapshot_path(&self) -> PathBuf {
+                self.path.parent().unwrap().join(format!(
+                    "{}.recovery-{}.before",
+                    self.lease.identity.local_wrapper_id,
+                    blake3::hash(&self.bytes).to_hex()
+                ))
+            }
+
+            fn temporary_paths(&self) -> Vec<PathBuf> {
+                std::fs::read_dir(self.path.parent().unwrap())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .as_bytes()
+                            .starts_with(b".recovery-snapshot-")
+                    })
+                    .collect()
+            }
+
+            fn released() -> Self {
+                use super::super::{JobIdentity, JobLeaseCustodyRelease};
+
+                let root = tempfile::Builder::new()
+                    .disable_cleanup(true)
+                    .tempdir()
+                    .unwrap();
+                let directory = root.path().join("jobs");
+                std::fs::create_dir(&directory).unwrap();
+                let mut lease = DurableJobLease::new(
+                    JobIdentity::new_local(),
+                    12345,
+                    None,
+                    None,
+                    1,
+                    true,
+                    false,
+                    "blake3:released-fixture".into(),
+                );
+                lease.admit(41, "first-worker".into(), 2);
+                lease.exit_code = Some(0);
+                lease.acknowledge_terminal(3);
+                // The common layer binds these bytes without interpreting
+                // delivery flags or acquiring any resource named inside them.
+                lease.recovery = Some(serde_json::json!({
+                    "version": 2, "returned": 0, "retired": true,
+                    "opaque_hook_evidence": {"preserve": [1, "exactly"]},
+                }));
+                let mut payloads = Vec::new();
+                for label in [
+                    "cargo-stdout",
+                    "cargo-stderr",
+                    "cargo-delivery",
+                    "publication",
+                ] {
+                    let name = if label == "publication" {
+                        format!(".rch-publication-{}.journal", uuid::Uuid::new_v4().simple())
+                    } else {
+                        format!(
+                            "{}.{label}-{}",
+                            lease.identity.local_wrapper_id,
+                            uuid::Uuid::new_v4()
+                        )
+                    };
+                    let bytes = format!("exact completed {label} bytes").into_bytes();
+                    write_private(&directory.join(&name), &bytes);
+                    payloads.push(JobLeasePayload {
+                        name,
+                        bytes: bytes.len() as u64,
+                        blake3: blake3::hash(&bytes).to_hex().to_string(),
+                    });
+                }
+                lease.custody_release = Some(JobLeaseCustodyRelease {
+                    version: 1,
+                    recovery_blake3: blake3::hash(
+                        &serde_json::to_vec(lease.recovery.as_ref().unwrap()).unwrap(),
+                    )
+                    .to_hex()
+                    .to_string(),
+                    payloads,
+                });
+                let path = directory.join(format!("{}.json", lease.identity.local_wrapper_id));
+                let bytes = serde_json::to_vec_pretty(&lease).unwrap();
+                write_private(&path, &bytes);
+                let gate = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+                Self {
+                    root,
+                    path,
+                    lease,
+                    bytes,
+                    gate,
+                }
+            }
+
+            fn payload_paths(&self) -> Vec<PathBuf> {
+                self.lease
+                    .custody_release
+                    .as_ref()
+                    .unwrap()
+                    .payloads
+                    .iter()
+                    .map(|payload| self.path.parent().unwrap().join(&payload.name))
+                    .collect()
+            }
+        }
+
+        fn prunable_history(directory: &Path) -> (DurableJobLease, PathBuf) {
+            let mut lease = DurableJobLease::new(
+                super::super::JobIdentity::new_local(),
+                std::process::id(),
+                None,
+                None,
+                1,
+                true,
+                false,
+                "blake3:disposable-history".into(),
+            );
+            lease.acknowledge_terminal(1);
+            let path = directory.join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private(&path, &serde_json::to_vec(&lease).unwrap());
+            (lease, path)
+        }
+
+        #[test]
+        fn journal_reads_reject_oversized_files_without_discarding_evidence() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (lease, path) = prunable_history(root.path());
+            let original = serde_json::to_vec(&lease).unwrap();
+            let expanded = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            // A sparse file exercises the production 64 MiB bound without
+            // constructing a large fixture allocation in the test itself.
+            expanded.set_len(MAX_JOB_LEASE_JOURNAL_BYTES + 1).unwrap();
+            let metadata = expanded.metadata().unwrap();
+            let directory = JobLeaseDirectory::open(root.path()).unwrap();
+            let gate = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+
+            for error in [
+                read_lease_bytes(&path).unwrap_err(),
+                directory
+                    .read_lease_bytes(path.file_name().unwrap())
+                    .unwrap_err(),
+                gate.read_snapshot().unwrap_err(),
+            ] {
+                assert!(error.to_string().contains("exceeding"), "{error:#}");
+                assert!(error.to_string().contains("evidence retained"), "{error:#}");
+            }
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!(after.ino(), metadata.ino());
+            assert_eq!(after.len(), MAX_JOB_LEASE_JOURNAL_BYTES + 1);
+            let mut prefix = vec![0; original.len()];
+            File::open(&path).unwrap().read_exact(&mut prefix).unwrap();
+            assert_eq!(prefix, original);
+            assert!(path.with_extension("recovery.lock").is_file());
+        }
+
+        #[test]
+        fn journal_byte_limit_accepts_boundary_and_rejects_growth_after_metadata() {
+            use std::io::Seek;
+
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = root.path().join("bounded.json");
+            let original = b"{\"retained\":true}";
+            write_private(&path, original);
+            let limit = u64::try_from(original.len()).unwrap();
+            let mut boundary = File::open(&path).unwrap();
+            let observed_len = boundary.metadata().unwrap().len();
+            assert_eq!(
+                read_bounded_journal_bytes(&mut boundary, observed_len, limit).unwrap(),
+                original
+            );
+
+            let mut growing = File::open(&path).unwrap();
+            let observed_len = growing.metadata().unwrap().len();
+            let suffix = b" additional retained evidence";
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(suffix)
+                .unwrap();
+            // This is an actual growth between metadata and read on the same
+            // opened inode. The reader must inspect at most one overflow byte.
+            let error = read_bounded_journal_bytes(&mut growing, observed_len, limit).unwrap_err();
+            assert!(error.to_string().contains("grew beyond"), "{error:#}");
+            assert_eq!(growing.stream_position().unwrap(), limit + 1);
+
+            let mut oversized = File::open(&path).unwrap();
+            let observed_len = oversized.metadata().unwrap().len();
+            assert!(read_bounded_journal_bytes(&mut oversized, observed_len, limit).is_err());
+            assert_eq!(oversized.stream_position().unwrap(), 0);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                [original.as_slice(), suffix.as_slice()].concat()
+            );
+        }
+
+        #[test]
+        fn prune_retains_oversized_journal_and_reclaims_eligible_neighbor() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (_, oversized_path) = prunable_history(root.path());
+            let oversized_file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&oversized_path)
+                .unwrap();
+            oversized_file
+                .set_len(MAX_JOB_LEASE_JOURNAL_BYTES + 1)
+                .unwrap();
+            let oversized_inode = oversized_file.metadata().unwrap().ino();
+            let (eligible, eligible_path) = prunable_history(root.path());
+
+            let preview = prune_job_leases(root.path(), Duration::from_secs(3600), false).unwrap();
+            assert_eq!(preview.entries_scanned, 2);
+            assert_eq!(preview.leases_scanned, 2);
+            assert_eq!(
+                preview.candidates.as_slice(),
+                std::slice::from_ref(&eligible.identity.local_wrapper_id)
+            );
+            assert!(preview.reclaimed.is_empty());
+            assert_eq!(preview.retained, 1);
+            assert_eq!(preview.errors.len(), 1);
+            assert!(preview.errors[0].error.contains("exceeding"));
+            assert!(eligible_path.is_file());
+            assert!(!oversized_path.with_extension("recovery.lock").exists());
+            assert!(!eligible_path.with_extension("recovery.lock").exists());
+
+            let applied = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert_eq!(applied.reclaimed, [eligible.identity.local_wrapper_id]);
+            assert_eq!(applied.retained, 1);
+            assert_eq!(applied.errors.len(), 1);
+            assert!(!eligible_path.exists());
+            let after = std::fs::metadata(&oversized_path).unwrap();
+            assert_eq!(after.ino(), oversized_inode);
+            assert_eq!(after.len(), MAX_JOB_LEASE_JOURNAL_BYTES + 1);
+            assert!(!oversized_path.with_extension("recovery.lock").exists());
+        }
+
+        #[test]
+        fn prune_preview_never_creates_gates_or_discards_unknown_custody() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (eligible, eligible_path) = prunable_history(root.path());
+            let (retained, retained_path) = prunable_history(root.path());
+            let mut value = serde_json::to_value(retained).unwrap();
+            value["future_custody"] = serde_json::json!({"pending_delivery": true});
+            let retained_bytes = serde_json::to_vec(&value).unwrap();
+            std::fs::write(&retained_path, &retained_bytes).unwrap();
+
+            let report = prune_job_leases(root.path(), Duration::from_secs(3600), false).unwrap();
+            assert_eq!(report.entries_scanned, 2);
+            assert_eq!(report.leases_scanned, 2);
+            assert_eq!(
+                report.candidates.as_slice(),
+                std::slice::from_ref(&eligible.identity.local_wrapper_id)
+            );
+            assert!(report.reclaimed.is_empty());
+            assert_eq!(report.retained, 1);
+            assert!(report.errors.is_empty());
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+            assert_eq!(
+                std::fs::read(&eligible_path).unwrap(),
+                serde_json::to_vec(&eligible).unwrap()
+            );
+            assert_eq!(std::fs::read(&retained_path).unwrap(), retained_bytes);
+
+            let applied = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert_eq!(applied.reclaimed, [eligible.identity.local_wrapper_id]);
+            assert_eq!(std::fs::read(&retained_path).unwrap(), retained_bytes);
+            assert!(!retained_path.with_extension("recovery.lock").exists());
+        }
+
+        #[test]
+        fn prune_revalidates_refreshed_unknown_and_missing_candidates() {
+            for change in ["heartbeat", "unknown-fields", "missing"] {
+                let root = tempfile::Builder::new()
+                    .disable_cleanup(true)
+                    .tempdir()
+                    .unwrap();
+                let (mut lease, path) = prunable_history(root.path());
+                let saved = root.path().join("retained-before-prune");
+                let report = prune_job_leases_with(
+                    root.path(),
+                    Duration::from_secs(3600),
+                    true,
+                    |candidate| {
+                        assert_eq!(candidate, path);
+                        match change {
+                            "heartbeat" => {
+                                lease.state = super::super::JobLifecycleState::Running;
+                                lease.terminal_acknowledged = false;
+                                lease.heartbeat_unix_ms = u64::MAX;
+                                std::fs::write(candidate, serde_json::to_vec(&lease)?)?;
+                            }
+                            "unknown-fields" => {
+                                let mut value = serde_json::to_value(&lease)?;
+                                value["future_custody"] = serde_json::json!({"pending": true});
+                                std::fs::write(candidate, serde_json::to_vec(&value)?)?;
+                            }
+                            "missing" => std::fs::rename(candidate, &saved)?,
+                            _ => unreachable!(),
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(report.candidates.len(), 1, "{change}");
+                assert!(report.reclaimed.is_empty(), "{change}");
+                assert_eq!(report.changed, 1, "{change}");
+                assert_eq!(report.retained, 1, "{change}");
+                assert!(report.errors.is_empty(), "{change}: {:?}", report.errors);
+                assert!(if change == "missing" {
+                    saved.is_file()
+                } else {
+                    path.is_file()
+                });
+            }
+        }
+
+        #[test]
+        fn prune_defers_busy_ownership_and_keeps_the_same_gate_inode() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (lease, path) = prunable_history(root.path());
+            let gate = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+            let gate_path = path.with_extension("recovery.lock");
+            let inode = gate.lock_metadata().unwrap().ino();
+            let busy = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert_eq!(busy.busy, 1);
+            assert!(busy.reclaimed.is_empty());
+            assert!(busy.errors.is_empty());
+            assert!(path.is_file());
+            drop(gate);
+
+            let complete = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert_eq!(complete.reclaimed, [lease.identity.local_wrapper_id]);
+            assert!(!path.exists());
+            assert_eq!(std::fs::metadata(&gate_path).unwrap().ino(), inode);
+            let retry = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert!(retry.candidates.is_empty());
+            assert!(retry.errors.is_empty());
+            assert_eq!(std::fs::metadata(&gate_path).unwrap().ino(), inode);
+        }
+
+        #[test]
+        fn prune_verifies_released_payloads_before_removing_the_index() {
+            for changed_payload in [false, true] {
+                let fixture = Fixture::released();
+                let payloads = fixture.payload_paths();
+                let predecessor = fixture.path.with_extension("recovery-preserved.before");
+                write_private(&predecessor, b"independent retained evidence");
+                if changed_payload {
+                    std::fs::write(&payloads[1], b"changed delivery evidence").unwrap();
+                }
+                drop(fixture.gate);
+                let report = prune_job_leases(
+                    fixture.path.parent().unwrap(),
+                    Duration::from_secs(3600),
+                    true,
+                )
+                .unwrap();
+                assert_eq!(report.candidates, [fixture.lease.identity.local_wrapper_id]);
+                if changed_payload {
+                    assert!(report.reclaimed.is_empty());
+                    assert_eq!(report.errors.len(), 1);
+                    assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+                    assert!(payloads.iter().all(|path| path.is_file()));
+                } else {
+                    assert_eq!(report.reclaimed.len(), 1);
+                    assert!(report.errors.is_empty());
+                    assert!(!fixture.path.exists());
+                    assert!(payloads.iter().all(|path| !path.exists()));
+                }
+                assert_eq!(
+                    std::fs::read(predecessor).unwrap(),
+                    b"independent retained evidence"
+                );
+                assert!(fixture.path.with_extension("recovery.lock").is_file());
+            }
+        }
+
+        #[test]
+        fn prune_reports_non_utf8_journal_names_without_losing_the_exact_path() {
+            use std::os::unix::ffi::OsStringExt;
+
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = root
+                .path()
+                .join(std::ffi::OsString::from_vec(b"unknown-\xff.json".to_vec()));
+            write_private(&path, b"unreadable retained journal");
+            let report = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert_eq!(report.errors.len(), 1);
+            assert_eq!(
+                report.errors[0].path_bytes.as_deref(),
+                Some(path.as_os_str().as_bytes())
+            );
+            let encoded = serde_json::to_value(&report).unwrap();
+            assert!(encoded["errors"][0]["path"].is_string());
+            assert!(encoded["errors"][0]["path_bytes"].is_array());
+            assert_eq!(std::fs::read(path).unwrap(), b"unreadable retained journal");
+        }
+
+        #[test]
+        fn lease_directory_census_reuses_and_verifies_its_original_parent() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let parent = root.path().join("journals");
+            std::fs::create_dir(&parent).unwrap();
+            write_private(&parent.join("first.json"), b"first journal");
+            write_private(&parent.join("second.json"), b"second journal");
+            let directory = JobLeaseDirectory::open(&parent).unwrap();
+            let gate = JobJournalGate::try_acquire(&parent.join("first.json"))
+                .unwrap()
+                .unwrap();
+            directory.verify_gate(&gate).unwrap();
+            let other = root.path().join("other-journals");
+            std::fs::create_dir(&other).unwrap();
+            let foreign_gate = JobJournalGate::try_acquire(&other.join("first.json"))
+                .unwrap()
+                .unwrap();
+            assert!(directory.verify_gate(&foreign_gate).is_err());
+            assert_eq!(
+                directory
+                    .read_lease_bytes(OsStr::new("first.json"))
+                    .unwrap(),
+                b"first journal"
+            );
+            assert_eq!(
+                directory
+                    .read_lease_bytes(OsStr::new("second.json"))
+                    .unwrap(),
+                b"second journal"
+            );
+            assert!(
+                directory
+                    .read_lease_bytes(OsStr::new("../journals/first.json"))
+                    .is_err()
+            );
+            std::os::unix::fs::symlink(parent.join("first.json"), parent.join("alias.json"))
+                .unwrap();
+            assert!(
+                directory
+                    .read_lease_bytes(OsStr::new("alias.json"))
+                    .is_err()
+            );
+            directory.verify().unwrap();
+
+            let saved = root.path().join("original-journals");
+            std::fs::rename(&parent, &saved).unwrap();
+            std::fs::create_dir(&parent).unwrap();
+            write_private(&parent.join("first.json"), b"replacement journal");
+            let names = directory
+                .entries()
+                .unwrap()
+                .collect::<std::io::Result<Vec<_>>>()
+                .unwrap();
+            assert!(names.iter().any(|name| name == "second.json"));
+            assert!(names.iter().any(|name| name == "alias.json"));
+            assert_eq!(
+                directory
+                    .read_lease_bytes(OsStr::new("first.json"))
+                    .unwrap(),
+                b"first journal"
+            );
+            assert!(directory.verify().is_err());
+            assert!(directory.verify_gate(&gate).is_err());
+            assert_eq!(
+                std::fs::read(parent.join("first.json")).unwrap(),
+                b"replacement journal"
+            );
+            assert_eq!(
+                std::fs::read(saved.join("first.json")).unwrap(),
+                b"first journal"
+            );
+        }
+
+        #[test]
+        fn custody_release_reclaims_exact_payloads_before_the_journal_and_can_resume() {
+            for interrupted in [false, true] {
+                let fixture = Fixture::released();
+                let paths = fixture.payload_paths();
+                let unrelated = fixture.path.parent().unwrap().join(format!(
+                    ".rch-publication-{}.journal",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let cancel = fixture.path.with_extension("cancel");
+                let predecessor = fixture.root.path().join("artifact-policy-preserved.before");
+                let caller_output = fixture.root.path().join("caller-output");
+                for path in [&unrelated, &cancel, &predecessor, &caller_output] {
+                    write_private(path, b"preserve unrelated custody");
+                }
+                let removed_before_restart = fixture.root.path().join("already-unlinked-payload");
+                if interrupted {
+                    // Simulate a crash after one exact name was unlinked, while
+                    // preserving its bytes outside the helper's namespace.
+                    std::fs::rename(&paths[0], &removed_before_restart).unwrap();
+                }
+                let (snapshot, bytes) = fixture.gate.read_snapshot().unwrap();
+                assert!(
+                    fixture
+                        .gate
+                        .remove_released_payloads_if_unchanged(&snapshot, &bytes)
+                        .unwrap()
+                );
+                assert!(paths.iter().all(|path| !path.exists()));
+                assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+                // A crash after the last unlink but before removing the index
+                // also resumes safely from the same persisted release.
+                assert!(
+                    fixture
+                        .gate
+                        .remove_released_payloads_if_unchanged(&snapshot, &bytes)
+                        .unwrap()
+                );
+                assert!(
+                    fixture
+                        .gate
+                        .remove_journal_if_unchanged(&snapshot, &bytes)
+                        .unwrap()
+                );
+                assert!(!fixture.path.exists());
+                assert!(fixture.path.with_extension("recovery.lock").is_file());
+                for path in [&unrelated, &cancel, &predecessor, &caller_output] {
+                    assert_eq!(std::fs::read(path).unwrap(), b"preserve unrelated custody");
+                }
+                if interrupted {
+                    assert!(removed_before_restart.is_file());
+                }
+            }
+        }
+
+        #[test]
+        fn custody_release_refuses_hostile_or_changed_payloads_before_any_unlink() {
+            for change in [
+                "symlink",
+                "hardlink",
+                "fifo",
+                "directory",
+                "writable",
+                "length",
+                "digest",
+            ] {
+                let fixture = Fixture::released();
+                let paths = fixture.payload_paths();
+                let target = paths.last().unwrap();
+                let original = std::fs::read(target).unwrap();
+                let preserved = fixture.root.path().join("preserved-payload");
+                let unrelated = fixture.root.path().join("source-file");
+                write_private(&unrelated, b"caller source must remain");
+                match change {
+                    "symlink" | "fifo" | "directory" => {
+                        std::fs::rename(target, &preserved).unwrap();
+                        match change {
+                            "symlink" => std::os::unix::fs::symlink(&unrelated, target).unwrap(),
+                            "fifo" => assert!(
+                                std::process::Command::new("mkfifo")
+                                    .arg(target)
+                                    .status()
+                                    .unwrap()
+                                    .success()
+                            ),
+                            "directory" => std::fs::create_dir(target).unwrap(),
+                            _ => unreachable!(),
+                        }
+                    }
+                    "hardlink" => std::fs::hard_link(target, &preserved).unwrap(),
+                    "writable" => {
+                        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o666))
+                            .unwrap()
+                    }
+                    "length" => std::fs::write(target, b"changed length").unwrap(),
+                    "digest" => {
+                        let mut changed = original.clone();
+                        changed[0] ^= 1;
+                        std::fs::write(target, changed).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                let inode = std::fs::symlink_metadata(target).unwrap().ino();
+                let (snapshot, bytes) = fixture.gate.read_snapshot().unwrap();
+                assert!(
+                    fixture
+                        .gate
+                        .remove_released_payloads_if_unchanged(&snapshot, &bytes)
+                        .is_err(),
+                    "{change}"
+                );
+                assert!(paths[..3].iter().all(|path| path.is_file()), "{change}");
+                assert_eq!(std::fs::symlink_metadata(target).unwrap().ino(), inode);
+                assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+                assert_eq!(
+                    std::fs::read(&unrelated).unwrap(),
+                    b"caller source must remain"
+                );
+            }
+        }
+
+        #[test]
+        fn custody_release_revalidates_the_whole_set_and_held_namespace_before_unlink() {
+            for change in [
+                "parent",
+                "gate",
+                "journal",
+                "journal_inode",
+                "payload_inode",
+                "payload_bytes",
+                "missing_appears",
+            ] {
+                let fixture = Fixture::released();
+                let paths = fixture.payload_paths();
+                let target = paths.last().unwrap();
+                let payload_bytes = std::fs::read(target).unwrap();
+                let preserved = fixture.root.path().join("preserved");
+                if change == "missing_appears" {
+                    std::fs::rename(target, &preserved).unwrap();
+                }
+                let (snapshot, bytes) = fixture.gate.read_snapshot().unwrap();
+                let result = fixture
+                    .gate
+                    .remove_released_payloads_with(&snapshot, &bytes, || {
+                        match change {
+                            "parent" => {
+                                std::fs::rename(fixture.path.parent().unwrap(), &preserved)?;
+                                std::fs::create_dir(fixture.path.parent().unwrap())?;
+                            }
+                            "gate" => {
+                                std::fs::rename(
+                                    fixture.path.with_extension("recovery.lock"),
+                                    &preserved,
+                                )?;
+                                write_private(
+                                    &fixture.path.with_extension("recovery.lock"),
+                                    b"replacement gate",
+                                );
+                            }
+                            "journal" => std::fs::write(&fixture.path, b"replacement journal")?,
+                            "journal_inode" => {
+                                std::fs::rename(&fixture.path, &preserved)?;
+                                write_private(&fixture.path, &fixture.bytes);
+                            }
+                            "payload_inode" => {
+                                std::fs::rename(target, &preserved)?;
+                                write_private(target, &payload_bytes);
+                            }
+                            "payload_bytes" => {
+                                let mut changed = payload_bytes.clone();
+                                changed[0] ^= 1;
+                                std::fs::write(target, changed)?;
+                            }
+                            "missing_appears" => write_private(target, &payload_bytes),
+                            _ => unreachable!(),
+                        }
+                        Ok(())
+                    });
+                assert!(result.is_err(), "accepted {change}");
+                let parent = if change == "parent" {
+                    preserved.as_path()
+                } else {
+                    fixture.path.parent().unwrap()
+                };
+                for path in &paths {
+                    assert!(
+                        parent.join(path.file_name().unwrap()).exists(),
+                        "{change}: {}",
+                        path.display()
+                    );
+                }
+                assert!(parent.join(fixture.path.file_name().unwrap()).exists());
+            }
+        }
+
+        #[test]
+        fn custody_release_refuses_unknown_lease_fields_and_subsequent_snapshots() {
+            let fixture = Fixture::released();
+            assert!(fixture.gate.retain_snapshot(&fixture.lease).is_err());
+            assert!(!fixture.snapshot_path().exists());
+            assert!(fixture.temporary_paths().is_empty());
+            let mut value = serde_json::to_value(&fixture.lease).unwrap();
+            value["future_custody"] = serde_json::json!({"retained": "/unknown/source"});
+            std::fs::write(&fixture.path, serde_json::to_vec(&value).unwrap()).unwrap();
+            let (snapshot, bytes) = fixture.gate.read_snapshot().unwrap();
+            assert!(
+                fixture
+                    .gate
+                    .remove_released_payloads_if_unchanged(&snapshot, &bytes)
+                    .is_err()
+            );
+            assert!(fixture.payload_paths().iter().all(|path| path.is_file()));
+        }
+
+        #[test]
+        fn custody_release_envelope_rejects_unbound_or_excessive_authority() {
+            use super::super::{JOB_CUSTODY_RELEASE_MAX_BYTES, JOB_CUSTODY_RELEASE_MAX_PAYLOADS};
+
+            let fixture = Fixture::released();
+            let original = fixture.lease.custody_release.as_ref().unwrap();
+            original.validate_for(&fixture.lease).unwrap();
+            for change in [
+                "version",
+                "schema",
+                "wrapper",
+                "state",
+                "ack",
+                "exit",
+                "no_recipe",
+                "recipe",
+                "recipe_digest",
+                "payload_digest",
+                "duplicate",
+                "duplicate_role",
+                "absolute",
+                "traversal",
+                "foreign_wrapper",
+                "cancel",
+                "snapshot",
+                "cargo_uuid",
+                "publication_uuid",
+                "too_many",
+                "too_large",
+                "overflow",
+            ] {
+                let mut lease = fixture.lease.clone();
+                let mut release = original.clone();
+                match change {
+                    "version" => release.version = 2,
+                    "schema" => lease.schema_version = 2,
+                    "wrapper" => lease.identity.local_wrapper_id = "rchw-not-canonical".into(),
+                    "state" => lease.state = super::super::JobLifecycleState::Running,
+                    "ack" => lease.terminal_acknowledged = false,
+                    "exit" => lease.exit_code = Some(101),
+                    "no_recipe" => lease.recovery = None,
+                    "recipe" => {
+                        lease.recovery.as_mut().unwrap()["opaque_hook_evidence"] = false.into()
+                    }
+                    "recipe_digest" => release.recovery_blake3 = "0".repeat(64),
+                    "payload_digest" => release.payloads[0].blake3 = "A".repeat(64),
+                    "duplicate" => release.payloads.push(release.payloads[0].clone()),
+                    "duplicate_role" => {
+                        let mut extra = release.payloads[0].clone();
+                        extra.name = format!(
+                            "{}.cargo-stdout-{}",
+                            lease.identity.local_wrapper_id,
+                            uuid::Uuid::new_v4()
+                        );
+                        release.payloads.push(extra);
+                    }
+                    "absolute" => {
+                        release.payloads[0].name = format!("/tmp/{}", release.payloads[0].name)
+                    }
+                    "traversal" => {
+                        release.payloads[0].name = format!("../{}", release.payloads[0].name)
+                    }
+                    "foreign_wrapper" => {
+                        release.payloads[0].name = format!(
+                            "rchw-{}.cargo-stdout-{}",
+                            uuid::Uuid::new_v4(),
+                            uuid::Uuid::new_v4()
+                        )
+                    }
+                    "cancel" => {
+                        release.payloads[0].name =
+                            format!("{}.cancel", lease.identity.local_wrapper_id)
+                    }
+                    "snapshot" => {
+                        release.payloads[0].name = format!(
+                            "{}.recovery-{}.before",
+                            lease.identity.local_wrapper_id,
+                            "0".repeat(64)
+                        )
+                    }
+                    "cargo_uuid" => {
+                        release.payloads[0].name = format!(
+                            "{}.cargo-stdout-{}",
+                            lease.identity.local_wrapper_id,
+                            uuid::Uuid::new_v4().simple()
+                        )
+                    }
+                    "publication_uuid" => {
+                        release.payloads[3].name =
+                            format!(".rch-publication-{}.journal", uuid::Uuid::new_v4())
+                    }
+                    "too_many" => {
+                        release.payloads = (0..=JOB_CUSTODY_RELEASE_MAX_PAYLOADS)
+                            .map(|_| JobLeasePayload {
+                                name: format!(
+                                    ".rch-publication-{}.journal",
+                                    uuid::Uuid::new_v4().simple()
+                                ),
+                                bytes: 0,
+                                blake3: blake3::hash(b"").to_hex().to_string(),
+                            })
+                            .collect();
+                    }
+                    "too_large" => release.payloads[0].bytes = JOB_CUSTODY_RELEASE_MAX_BYTES,
+                    "overflow" => release.payloads[1].bytes = u64::MAX,
+                    _ => unreachable!(),
+                }
+                assert!(release.validate_for(&lease).is_err(), "accepted {change}");
+            }
+            // The limits admit a full exact boundary, and jobs with no retained
+            // local payloads can still release their final recipe index.
+            let mut release = original.clone();
+            release.payloads.clear();
+            release.validate_for(&fixture.lease).unwrap();
+            release.payloads = (0..JOB_CUSTODY_RELEASE_MAX_PAYLOADS)
+                .map(|_| JobLeasePayload {
+                    name: format!(".rch-publication-{}.journal", uuid::Uuid::new_v4().simple()),
+                    bytes: JOB_CUSTODY_RELEASE_MAX_BYTES / JOB_CUSTODY_RELEASE_MAX_PAYLOADS as u64,
+                    blake3: blake3::hash(b"metadata boundary").to_hex().to_string(),
+                })
+                .collect();
+            release.validate_for(&fixture.lease).unwrap();
+            assert!(fixture.payload_paths().iter().all(|path| path.is_file()));
+        }
+
+        #[test]
+        fn successful_legacy_journal_without_explicit_release_keeps_all_payloads() {
+            let fixture = Fixture::released();
+            let mut lease = fixture.lease.clone();
+            lease.custody_release = None;
+            let bytes = serde_json::to_vec(&lease).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("custody_release"));
+            let legacy: DurableJobLease = serde_json::from_slice(&bytes).unwrap();
+            assert!(legacy.custody_release.is_none());
+            std::fs::write(&fixture.path, &bytes).unwrap();
+            let (snapshot, bytes) = fixture.gate.read_snapshot().unwrap();
+            assert!(
+                fixture
+                    .gate
+                    .remove_released_payloads_if_unchanged(&snapshot, &bytes)
+                    .is_err()
+            );
+            assert!(fixture.payload_paths().iter().all(|path| path.is_file()));
+            assert!(fixture.path.is_file());
+        }
+
+        #[test]
+        fn retained_snapshot_is_exact_private_and_idempotent() {
+            let fixture = Fixture::new();
+            let snapshot = fixture.gate.retain_snapshot(&fixture.lease).unwrap();
+            assert_eq!(snapshot, fixture.snapshot_path());
+            assert_eq!(std::fs::read(&snapshot).unwrap(), fixture.bytes);
+            let inode = std::fs::metadata(&snapshot).unwrap().ino();
+            assert!(private_regular(&std::fs::metadata(&snapshot).unwrap()));
+            let name = CString::new(snapshot.file_name().unwrap().as_bytes()).unwrap();
+            let observed =
+                read_retained_snapshot_at(fixture.gate.directory().as_fd(), &name).unwrap();
+            assert_eq!(observed.kind, RetainedSnapshotKind::Recovery);
+            assert_eq!(observed.lease, fixture.lease);
+            assert_eq!(
+                observed.digest,
+                blake3::hash(&fixture.bytes).to_hex().as_str()
+            );
+            assert_eq!(
+                fixture.gate.retain_snapshot(&fixture.lease).unwrap(),
+                snapshot
+            );
+            assert_eq!(std::fs::metadata(snapshot).unwrap().ino(), inode);
+            assert!(fixture.temporary_paths().is_empty());
+            assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+            assert!(!observed.lease.terminal_acknowledged);
+            assert_eq!(
+                observed.lease.recovery.unwrap()["phases"][0]["complete"],
+                false
+            );
+        }
+
+        #[test]
+        fn snapshot_preserves_readable_originals_as_private_idempotent_evidence() {
+            for mode in [0o640, 0o644] {
+                let fixture = Fixture::new();
+                std::fs::set_permissions(&fixture.path, std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+                let original = std::fs::metadata(&fixture.path).unwrap();
+                let snapshot = fixture.gate.retain_snapshot(&fixture.lease).unwrap();
+                assert_eq!(snapshot, fixture.snapshot_path());
+                let retained = std::fs::metadata(&snapshot).unwrap();
+                assert!(private_regular(&retained));
+                assert_eq!(retained.mode() & 0o777, 0o600);
+                assert_eq!(std::fs::read(&snapshot).unwrap(), fixture.bytes);
+                let name = CString::new(snapshot.file_name().unwrap().as_bytes()).unwrap();
+                let observed =
+                    read_retained_snapshot_at(fixture.gate.directory().as_fd(), &name).unwrap();
+                assert_eq!(observed.lease, fixture.lease);
+                assert_eq!(
+                    fixture.gate.retain_snapshot(&fixture.lease).unwrap(),
+                    snapshot
+                );
+                assert_eq!(std::fs::metadata(&snapshot).unwrap().ino(), retained.ino());
+                let current = std::fs::metadata(&fixture.path).unwrap();
+                assert_eq!(current.dev(), original.dev());
+                assert_eq!(current.ino(), original.ino());
+                assert_eq!(current.uid(), original.uid());
+                assert_eq!(current.nlink(), original.nlink());
+                assert_eq!(current.mode(), original.mode());
+                assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+                assert!(fixture.temporary_paths().is_empty());
+            }
+        }
+
+        #[test]
+        fn snapshot_refuses_writable_or_hardlinked_originals_without_mutation() {
+            for change in ["group_writable", "other_writable", "hardlink"] {
+                let fixture = Fixture::new();
+                let alias = fixture.root.path().join("original-alias");
+                let mode = match change {
+                    "group_writable" => 0o664,
+                    "other_writable" => 0o606,
+                    "hardlink" => 0o644,
+                    _ => unreachable!(),
+                };
+                std::fs::set_permissions(&fixture.path, std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+                if change == "hardlink" {
+                    std::fs::hard_link(&fixture.path, &alias).unwrap();
+                }
+                let original = std::fs::metadata(&fixture.path).unwrap();
+                assert!(
+                    fixture.gate.retain_snapshot(&fixture.lease).is_err(),
+                    "accepted {change}"
+                );
+                let current = std::fs::metadata(&fixture.path).unwrap();
+                assert_eq!(current.dev(), original.dev());
+                assert_eq!(current.ino(), original.ino());
+                assert_eq!(current.mode(), original.mode());
+                assert_eq!(current.nlink(), original.nlink());
+                assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+                assert!(!fixture.snapshot_path().exists());
+                assert!(fixture.temporary_paths().is_empty());
+                if change == "hardlink" {
+                    assert_eq!(std::fs::read(alias).unwrap(), fixture.bytes);
+                }
+            }
+        }
+
+        #[test]
+        fn readable_original_changes_refuse_success_and_preserve_both_records() {
+            for change in ["bytes", "inode", "permissions", "hardlink"] {
+                let fixture = Fixture::new();
+                std::fs::set_permissions(&fixture.path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                let preserved = fixture.root.path().join("original-before-change");
+                let result = fixture.gate.retain_snapshot_with(&fixture.lease, |_| {
+                    match change {
+                        "bytes" => std::fs::write(&fixture.path, b"changed readable journal")?,
+                        "inode" => {
+                            std::fs::rename(&fixture.path, &preserved)?;
+                            write_private(&fixture.path, &fixture.bytes);
+                        }
+                        "permissions" => std::fs::set_permissions(
+                            &fixture.path,
+                            std::fs::Permissions::from_mode(0o664),
+                        )?,
+                        "hardlink" => std::fs::hard_link(&fixture.path, &preserved)?,
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                });
+                assert!(result.is_err(), "accepted changed original: {change}");
+                let snapshot = fixture.snapshot_path();
+                assert_eq!(std::fs::read(&snapshot).unwrap(), fixture.bytes);
+                assert!(private_regular(&std::fs::metadata(&snapshot).unwrap()));
+                if change == "bytes" {
+                    assert_eq!(
+                        std::fs::read(&fixture.path).unwrap(),
+                        b"changed readable journal"
+                    );
+                } else {
+                    assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+                }
+                if matches!(change, "inode" | "hardlink") {
+                    assert_eq!(std::fs::read(&preserved).unwrap(), fixture.bytes);
+                }
+                if change == "permissions" {
+                    assert_eq!(
+                        std::fs::metadata(&fixture.path).unwrap().mode() & 0o777,
+                        0o664
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn snapshot_refuses_a_stale_expected_epoch_without_creating_evidence() {
+            let fixture = Fixture::new();
+            let mut stale = fixture.lease.clone();
+            stale.heartbeat_unix_ms += 1;
+            assert!(fixture.gate.retain_snapshot(&stale).is_err());
+            assert!(!fixture.snapshot_path().exists());
+            assert!(fixture.temporary_paths().is_empty());
+            assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+        }
+
+        #[test]
+        fn incomplete_snapshot_write_keeps_current_and_allows_a_fresh_retry() {
+            let fixture = Fixture::new();
+            let result = fixture
+                .gate
+                .retain_snapshot_with(&fixture.lease, |temporary| {
+                    std::fs::write(temporary, &fixture.bytes[..17])?;
+                    anyhow::bail!("simulated interrupted snapshot publication")
+                });
+            assert!(result.is_err());
+            assert!(!fixture.snapshot_path().exists());
+            assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+            let temporary = fixture.temporary_paths();
+            assert_eq!(temporary.len(), 1);
+            assert_eq!(std::fs::read(&temporary[0]).unwrap(), fixture.bytes[..17]);
+            let snapshot = fixture.gate.retain_snapshot(&fixture.lease).unwrap();
+            assert_eq!(std::fs::read(snapshot).unwrap(), fixture.bytes);
+            assert_eq!(std::fs::read(&temporary[0]).unwrap(), fixture.bytes[..17]);
+            assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+        }
+
+        #[test]
+        fn snapshot_refuses_corrupt_or_unsafe_existing_names_without_overwriting() {
+            for change in [
+                "corrupt",
+                "hardlink",
+                "writable",
+                "readable",
+                "symlink",
+                "fifo",
+                "directory",
+            ] {
+                let fixture = Fixture::new();
+                let snapshot = fixture.snapshot_path();
+                let unrelated = fixture.root.path().join("unrelated-source.c");
+                write_private(&unrelated, b"unrelated source bytes");
+                match change {
+                    "corrupt" => write_private(&snapshot, b"corrupt retained journal"),
+                    "hardlink" => {
+                        write_private(&snapshot, &fixture.bytes);
+                        std::fs::hard_link(&snapshot, fixture.root.path().join("alias")).unwrap();
+                    }
+                    "writable" | "readable" => {
+                        write_private(&snapshot, &fixture.bytes);
+                        let mode = if change == "readable" { 0o644 } else { 0o666 };
+                        std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(mode))
+                            .unwrap();
+                    }
+                    "symlink" => std::os::unix::fs::symlink(&unrelated, &snapshot).unwrap(),
+                    "fifo" => assert!(
+                        std::process::Command::new("mkfifo")
+                            .arg(&snapshot)
+                            .status()
+                            .unwrap()
+                            .success()
+                    ),
+                    "directory" => std::fs::create_dir(&snapshot).unwrap(),
+                    _ => unreachable!(),
+                }
+                let inode = std::fs::symlink_metadata(&snapshot).unwrap().ino();
+                assert!(
+                    fixture.gate.retain_snapshot(&fixture.lease).is_err(),
+                    "{change}"
+                );
+                assert_eq!(std::fs::symlink_metadata(&snapshot).unwrap().ino(), inode);
+                if change == "corrupt" {
+                    assert_eq!(
+                        std::fs::read(&snapshot).unwrap(),
+                        b"corrupt retained journal"
+                    );
+                }
+                assert!(fixture.temporary_paths().is_empty());
+                assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+                assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated source bytes");
+            }
+        }
+
+        #[test]
+        fn snapshot_detects_namespace_and_current_epoch_changes_before_success() {
+            for change in [
+                "parent",
+                "gate",
+                "temporary",
+                "temporary_hardlink",
+                "current",
+                "current_inode",
+                "collision",
+            ] {
+                let fixture = Fixture::new();
+                let original_parent = fixture.path.parent().unwrap();
+                let preserved = fixture.root.path().join("preserved");
+                let result = fixture
+                    .gate
+                    .retain_snapshot_with(&fixture.lease, |temporary| {
+                        match change {
+                            "parent" => {
+                                std::fs::rename(original_parent, &preserved)?;
+                                std::fs::create_dir(original_parent)?;
+                                write_private(&fixture.path, b"replacement current journal");
+                            }
+                            "gate" => {
+                                std::fs::rename(
+                                    fixture.path.with_extension("recovery.lock"),
+                                    &preserved,
+                                )?;
+                                write_private(
+                                    &fixture.path.with_extension("recovery.lock"),
+                                    b"replacement gate",
+                                );
+                            }
+                            "temporary" => {
+                                std::fs::rename(temporary, &preserved)?;
+                                write_private(temporary, &fixture.bytes);
+                            }
+                            "temporary_hardlink" => std::fs::hard_link(temporary, &preserved)?,
+                            "current" => std::fs::write(&fixture.path, b"changed current journal")?,
+                            "current_inode" => {
+                                std::fs::rename(&fixture.path, &preserved)?;
+                                write_private(&fixture.path, &fixture.bytes);
+                            }
+                            "collision" => {
+                                write_private(&fixture.snapshot_path(), b"competing snapshot bytes")
+                            }
+                            _ => unreachable!(),
+                        }
+                        Ok(())
+                    });
+                assert!(result.is_err(), "accepted {change}");
+                match change {
+                    "parent" => {
+                        assert_eq!(
+                            std::fs::read(preserved.join("lease.json")).unwrap(),
+                            fixture.bytes
+                        );
+                        assert_eq!(
+                            std::fs::read(&fixture.path).unwrap(),
+                            b"replacement current journal"
+                        );
+                    }
+                    "current" => assert_eq!(
+                        std::fs::read(&fixture.path).unwrap(),
+                        b"changed current journal"
+                    ),
+                    _ => assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes),
+                }
+                if matches!(change, "temporary" | "temporary_hardlink" | "current_inode") {
+                    assert_eq!(std::fs::read(&preserved).unwrap(), fixture.bytes);
+                }
+                if change == "collision" {
+                    assert_eq!(
+                        std::fs::read(fixture.snapshot_path()).unwrap(),
+                        b"competing snapshot bytes"
+                    );
+                }
+                if matches!(change, "current" | "current_inode") {
+                    assert_eq!(
+                        std::fs::read(fixture.snapshot_path()).unwrap(),
+                        fixture.bytes
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn snapshot_reader_distinguishes_bound_and_legacy_evidence() {
+            let fixture = Fixture::new();
+            let legacy = CString::new(format!(
+                "artifact-policy-{}.before",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .unwrap();
+            write_private(
+                &fixture
+                    .path
+                    .parent()
+                    .unwrap()
+                    .join(legacy.to_str().unwrap()),
+                &fixture.bytes,
+            );
+            let observed =
+                read_retained_snapshot_at(fixture.gate.directory().as_fd(), &legacy).unwrap();
+            assert_eq!(observed.kind, RetainedSnapshotKind::LegacyArtifactPolicy);
+            assert_eq!(observed.lease, fixture.lease);
+            assert_eq!(
+                observed.digest,
+                blake3::hash(&fixture.bytes).to_hex().as_str()
+            );
+            for name in [
+                c"artifact-policy-not-a-uuid.before",
+                c"rchw-invalid.recovery-not-a-digest.before",
+            ] {
+                assert!(retained_snapshot_kind(name).is_some());
+                write_private(
+                    &fixture.path.parent().unwrap().join(name.to_str().unwrap()),
+                    &fixture.bytes,
+                );
+                assert!(read_retained_snapshot_at(fixture.gate.directory().as_fd(), name).is_err());
+            }
+            assert!(retained_snapshot_kind(c"operator-note.before").is_none());
+            assert!(retained_snapshot_kind(c"lease.json").is_none());
+            assert!(retained_snapshot_kind(c".recovery-snapshot-leftover.tmp").is_none());
+        }
+
+        #[test]
+        fn snapshot_reader_refuses_wrong_binding_schema_and_noncanonical_legacy_names() {
+            for change in [
+                "digest",
+                "digest_case",
+                "wrapper",
+                "schema",
+                "inner_identity",
+                "legacy_spelling",
+                "legacy_case",
+            ] {
+                let fixture = Fixture::new();
+                let mut value: serde_json::Value = serde_json::from_slice(&fixture.bytes).unwrap();
+                match change {
+                    "wrapper" => {
+                        value["identity"]["local_wrapper_id"] = serde_json::Value::String(
+                            super::super::JobIdentity::new_local().local_wrapper_id,
+                        )
+                    }
+                    "schema" => value["schema_version"] = 2.into(),
+                    "inner_identity" => {
+                        value["identity"]["local_wrapper_id"] = "rchw-not-a-uuid".into()
+                    }
+                    _ => {}
+                }
+                let bytes = serde_json::to_vec_pretty(&value).unwrap();
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                let name = match change {
+                    "inner_identity" => {
+                        format!("artifact-policy-{}.before", uuid::Uuid::new_v4().simple())
+                    }
+                    "legacy_spelling" => format!("artifact-policy-{}.before", uuid::Uuid::new_v4()),
+                    "legacy_case" => {
+                        "artifact-policy-AAAAAAAAAAAA4AAA8AAAAAAAAAAAAAAA.before".into()
+                    }
+                    _ => format!(
+                        "{}.recovery-{}.before",
+                        fixture.lease.identity.local_wrapper_id,
+                        match change {
+                            "digest" => "0".repeat(64),
+                            "digest_case" => format!("A{}", &digest[1..]),
+                            _ => digest,
+                        }
+                    ),
+                };
+                let path = fixture.path.parent().unwrap().join(&name);
+                write_private(&path, &bytes);
+                let inode = std::fs::metadata(&path).unwrap().ino();
+                let name = CString::new(name).unwrap();
+                assert!(retained_snapshot_kind(&name).is_some(), "{change}");
+                assert!(
+                    read_retained_snapshot_at(fixture.gate.directory().as_fd(), &name).is_err(),
+                    "accepted {change}"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                assert_eq!(std::fs::metadata(path).unwrap().ino(), inode);
+                assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+            }
+        }
+    }
 }
 
 /// Mint a fresh, unique local wrapper id.
@@ -190,6 +2651,126 @@ pub struct JobRecord {
     pub exit_code: Option<i32>,
 }
 
+/// Bound automatic reclamation to a small, explicitly released payload set.
+pub const JOB_CUSTODY_RELEASE_MAX_PAYLOADS: usize = 64;
+pub const JOB_CUSTODY_RELEASE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// One exact file in the held job-lease directory. This is never a path to a
+/// source tree, retrieval stage, caller output or retained predecessor journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobLeasePayload {
+    pub name: String,
+    pub bytes: u64,
+    pub blake3: String,
+}
+
+/// Final release of one successful recipe's evidence custody. Only a freshly
+/// initialized live hook owner that has never attempted to retain a predecessor
+/// may issue this receipt. Resumed and legacy jobs keep their original custody.
+/// A released recipe cannot subsequently become a retained snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobLeaseCustodyRelease {
+    pub version: u32,
+    /// BLAKE3 of `serde_json::to_vec` of the exact stored recovery value.
+    pub recovery_blake3: String,
+    pub payloads: Vec<JobLeasePayload>,
+}
+
+impl JobLeaseCustodyRelease {
+    /// Validate the receipt envelope, not the hook's typed delivery proof.
+    /// The issuer must separately prove complete delivery and retirement and
+    /// enumerate every sealed publication journal and retained Cargo stream.
+    pub fn validate_for(&self, lease: &DurableJobLease) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+
+        let wrapper = &lease.identity.local_wrapper_id;
+        let canonical_wrapper = wrapper
+            .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
+            .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix));
+        ensure!(
+            self.version == 1
+                && lease.schema_version == 1
+                && canonical_wrapper
+                && lease.state == JobLifecycleState::Finished
+                && lease.terminal_acknowledged
+                && lease.exit_code == Some(0),
+            "custody release requires an acknowledged successful canonical job"
+        );
+        let recovery = lease
+            .recovery
+            .as_ref()
+            .context("custody release has no current recovery recipe")?;
+        ensure!(
+            self.recovery_blake3
+                == blake3::hash(&serde_json::to_vec(recovery)?)
+                    .to_hex()
+                    .to_string(),
+            "custody release does not bind the current recovery recipe"
+        );
+        ensure!(
+            self.payloads.len() <= JOB_CUSTODY_RELEASE_MAX_PAYLOADS,
+            "custody release has too many payloads"
+        );
+        let mut names = std::collections::HashSet::new();
+        let mut cargo_roles = [false; 3];
+        let mut total_bytes = 0_u64;
+        for payload in &self.payloads {
+            ensure!(
+                names.insert(&payload.name),
+                "duplicate custody payload name"
+            );
+            ensure!(
+                payload.blake3.len() == 64
+                    && payload
+                        .blake3
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "custody payload has a noncanonical digest"
+            );
+            total_bytes = total_bytes
+                .checked_add(payload.bytes)
+                .context("custody payload size overflow")?;
+            ensure!(
+                total_bytes <= JOB_CUSTODY_RELEASE_MAX_BYTES,
+                "custody release exceeds its byte budget"
+            );
+            if let Some(token) = payload
+                .name
+                .strip_prefix(".rch-publication-")
+                .and_then(|name| name.strip_suffix(".journal"))
+            {
+                ensure!(
+                    Uuid::parse_str(token).is_ok_and(|id| id.simple().to_string() == token),
+                    "custody payload has an invalid publication journal name"
+                );
+            } else {
+                let mut role = None;
+                for (index, label) in ["cargo-stdout", "cargo-stderr", "cargo-delivery"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if let Some(token) = payload.name.strip_prefix(&format!("{wrapper}.{label}-")) {
+                        ensure!(
+                            Uuid::parse_str(token).is_ok_and(|id| id.to_string() == token),
+                            "custody payload has an invalid Cargo stream name"
+                        );
+                        role = Some(index);
+                        break;
+                    }
+                }
+                let role =
+                    role.context("custody payload is outside the owned filename families")?;
+                ensure!(
+                    !cargo_roles[role],
+                    "custody release repeats a Cargo stream role"
+                );
+                cargo_roles[role] = true;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Atomically persisted local evidence for one `rch exec` wrapper.
 ///
 /// The client creates this record before contacting the daemon and rewrites the
@@ -235,6 +2816,9 @@ pub struct DurableJobLease {
     /// Validated retrieval-only recipe. Never contains command argv or environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<serde_json::Value>,
+    /// Explicit final evidence release, independent of source/slot retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_release: Option<JobLeaseCustodyRelease>,
     /// Observed command result, independent of artifact delivery and release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
@@ -271,6 +2855,7 @@ impl DurableJobLease {
             command_fingerprint,
             terminal_acknowledged: false,
             recovery: None,
+            custody_release: None,
             exit_code: None,
         }
     }
@@ -315,6 +2900,379 @@ impl DurableJobLease {
     }
 }
 
+/// Check retirement of the resources declared by a source-recovery recipe.
+///
+/// Older recipes may omit retirement flags for a pair or tree they never
+/// owned. Treat those absent resources as requiring no release proof, without
+/// changing the original JSON. A declared resource still requires an exact
+/// boolean acknowledgement; malformed fields never establish its absence.
+/// This checks resource structure and applicability only. Callers must also
+/// validate the recipe identity, failed result, journal ownership and exact
+/// worker cancellation evidence before acknowledging settlement.
+#[must_use]
+pub fn source_recovery_resources_retired(recipe: &serde_json::Value) -> bool {
+    use serde_json::Value;
+
+    let Some(object) = recipe.as_object() else {
+        return false;
+    };
+    // Keep this independent of the dispatcher's native path syntax. Worker
+    // paths and tokens are checked semantically by their existing protocols.
+    let valid_text = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
+    };
+    let Some(roots) = object.get("source_roots").and_then(Value::as_array) else {
+        return false;
+    };
+    if !roots.iter().all(valid_text) {
+        return false;
+    }
+    let has_pair = match object.get("pair") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(pair)) if pair.len() == 2 && pair.iter().all(valid_text) => true,
+        _ => return false,
+    };
+    let has_tree = match object.get("retire_root") {
+        None | Some(Value::Null) => false,
+        Some(root) if valid_text(root) => true,
+        _ => return false,
+    };
+    let acknowledged = |name: &str, required: bool| match object.get(name) {
+        Some(Value::Bool(retired)) => !required || *retired,
+        None => !required,
+        _ => false,
+    };
+    acknowledged("sources_released", !roots.is_empty())
+        && acknowledged("pair_released", has_pair)
+        && acknowledged("tree_retired", has_tree)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceSyncRecoveryState {
+    report: SourceSyncRecoveryReport,
+    uploads_complete: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceSyncRecoveryReport {
+    roots: Vec<SourceSyncRecoveryRoot>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceSyncRecoveryRoot {
+    local_root: PathBuf,
+    remote_root: String,
+    mode: String,
+}
+
+/// Validate the distinct version 3 source-only operation without interpreting
+/// its wrapper success as compiler completion. This is shared admission and
+/// settlement evidence; the client still reloads the complete typed recipe
+/// under its journal owner before any worker operation.
+#[must_use]
+pub fn source_sync_recovery_is_valid(recipe: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+
+    let Some(object) = recipe.as_object() else {
+        return false;
+    };
+    let Some(sync) = object
+        .get("source_sync")
+        .and_then(|value| serde_json::from_value::<SourceSyncRecoveryState>(value.clone()).ok())
+    else {
+        return false;
+    };
+    let Ok(worker) = serde_json::from_value::<crate::WorkerConfig>(recipe["worker"].clone()) else {
+        return false;
+    };
+    let flag = |name: &str| object.get(name).and_then(Value::as_bool);
+    let absent = |name: &str| object.get(name).is_none_or(Value::is_null);
+    if recipe["version"].as_u64() != Some(3)
+        || recipe["source_authority_namespace"].as_str() != Some("current")
+        || crate::declared_os(&worker.tags).as_deref() == Some("windows")
+        || [
+            "prepared",
+            "execution_started",
+            "allow_foreign",
+            "package_archive",
+        ]
+        .iter()
+        .any(|name| flag(name) != Some(false))
+        || !matches!(
+            object.get("staging_released"),
+            None | Some(Value::Bool(false))
+        )
+        || recipe["expected_triple"].as_str() != Some("")
+        || !recipe["phases"].as_array().is_some_and(Vec::is_empty)
+        || [
+            "exit_code",
+            "kind",
+            "pinned_triple",
+            "pair",
+            "retire_root",
+            "retained_root",
+            "retained_materialized",
+            "staging_ownership",
+            "result_destination",
+            "fresh_job_results",
+            "cargo_output_capture",
+            "build_system_output_capture",
+            "go_coverage_capture",
+            "go_compilation_only",
+            "prepared_dependencies",
+            "cargo_stdout",
+            "cargo_stderr",
+            "caller_json_policy",
+            "caller_json_local_source_root",
+            "caller_delivery",
+        ]
+        .iter()
+        .any(|name| !absent(name))
+    {
+        return false;
+    }
+    let identity_valid = recipe["identity"].as_str().is_some_and(|identity| {
+        !identity.is_empty()
+            && identity.len() <= 128
+            && identity
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) || byte == b'-')
+    });
+    // Source-only work currently uses Unix grants. Require their original
+    // spelling; do not normalize an ambiguous path into broader authority.
+    let valid_path = |path: &str| {
+        path.starts_with('/')
+            && !path.chars().any(char::is_control)
+            && (path == "/"
+                || path
+                    .split('/')
+                    .skip(1)
+                    .all(|part| !part.is_empty() && part != "." && part != ".."))
+    };
+    let Some(project) = recipe["project_root"]
+        .as_str()
+        .filter(|path| valid_path(path))
+    else {
+        return false;
+    };
+    let Some(granted) = recipe["source_roots"].as_array() else {
+        return false;
+    };
+    let mut grant_roots = BTreeSet::new();
+    for root in granted {
+        let Some(root) = root.as_str().filter(|root| valid_path(root)) else {
+            return false;
+        };
+        if !grant_roots.insert(root.to_owned()) {
+            return false;
+        }
+    }
+    let mut local_roots = BTreeSet::new();
+    let mut remote_roots = BTreeSet::new();
+    let mut invocation_covered = false;
+    for root in &sync.report.roots {
+        if !root.local_root.to_str().is_some_and(valid_path)
+            || !valid_path(&root.remote_root)
+            || !matches!(root.mode.as_str(), "full" | "workspace_metadata")
+            || !local_roots.insert(root.local_root.clone())
+            || !remote_roots.insert(root.remote_root.clone())
+        {
+            return false;
+        }
+        invocation_covered |=
+            root.mode == "full" && std::path::Path::new(project).starts_with(&root.local_root);
+    }
+    if !identity_valid || !invocation_covered || remote_roots != grant_roots {
+        return false;
+    }
+    let returned = match object.get("returned") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64().and_then(|exit| i32::try_from(exit).ok()) {
+            Some(exit) => Some(exit),
+            None => return false,
+        },
+    };
+    let cancellation = match object.get("source_cancellation_settled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(settled)) => Some(*settled),
+        _ => return false,
+    };
+    let (Some(cancelled), Some(released), Some(tree_retired), Some(pair_released), Some(retired)) = (
+        flag("preparation_cancelled"),
+        flag("sources_released"),
+        flag("tree_retired"),
+        flag("pair_released"),
+        flag("retired"),
+    ) else {
+        return false;
+    };
+    if cancellation == Some(true) && !(released && returned.is_some_and(|exit| exit != 0)) {
+        return false;
+    }
+    if sync.uploads_complete {
+        !cancelled
+            && cancellation.is_none()
+            && !tree_retired
+            && !pair_released
+            && returned.is_none_or(|exit| exit == 0)
+            && (returned.is_none() || released)
+            && (!retired || (released && returned == Some(0)))
+    } else {
+        returned.is_none_or(|exit| exit != 0)
+            && (cancelled
+                || (returned.is_none()
+                    && cancellation.is_none()
+                    && !released
+                    && !tree_retired
+                    && !pair_released
+                    && !retired))
+            && (!retired
+                || (released
+                    && returned.is_some_and(|exit| exit != 0)
+                    && cancellation == Some(true)))
+    }
+}
+
+/// Minimum age for settling a journal whose wrapper disappeared before admission.
+/// This matches the daemon's maximum lifetime for an unconfirmed admission.
+pub const PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Select an abandoned pre-admission journal for local terminal settlement.
+///
+/// Age and shape only select an attempt. The caller must prove the recorded
+/// owner absent, acquire the original journal gate, and reload the exact fully
+/// modeled journal before publishing `FailedBeforeAdmission` without an exit
+/// code. No worker, execution, recovery or custody evidence may be discarded.
+#[must_use]
+pub fn pre_admission_settlement_candidate(lease: &DurableJobLease, now_unix_ms: u64) -> bool {
+    let canonical_wrapper = lease
+        .identity
+        .local_wrapper_id
+        .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
+        .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix));
+    lease.schema_version == 1
+        && canonical_wrapper
+        && lease.state == JobLifecycleState::Queued
+        && matches!(
+            lease.phase.as_str(),
+            "admission"
+                | "queued"
+                | "selection_pending"
+                | "selection_unconfirmed"
+                | "restart_admission_wait"
+        )
+        && lease.identity.remote_build_id.is_none()
+        && lease.worker_id.is_none()
+        && lease.recovery.is_none()
+        && lease.custody_release.is_none()
+        && lease.exit_code.is_none()
+        && !lease.terminal_acknowledged
+        && lease.heartbeat_unix_ms > 0
+        && now_unix_ms.saturating_sub(lease.heartbeat_unix_ms)
+            >= PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS
+}
+
+/// Select a retired delivery whose remaining settlement can use local daemon IPC.
+///
+/// This is a structural admission check, not permission to run general recovery.
+/// The client must claim and reload the original journal, recheck this predicate,
+/// validate the complete recipe and retained delivery evidence, then use only
+/// local settlement operations. In particular, a failed legacy delivery without
+/// an exact cancellation acknowledgement still needs worker discovery and must
+/// remain subject to worker network admission.
+#[must_use]
+pub fn local_terminal_settlement_candidate(lease: &DurableJobLease) -> bool {
+    use serde_json::Value;
+
+    let canonical_wrapper = lease
+        .identity
+        .local_wrapper_id
+        .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
+        .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix));
+    let Some(build_id) = lease.identity.remote_build_id.filter(|id| *id > 0) else {
+        return false;
+    };
+    let Some(worker_id) = lease.worker_id.as_deref().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    let Some(recipe) = lease.recovery.as_ref() else {
+        return false;
+    };
+    if lease.schema_version != 1
+        || !canonical_wrapper
+        || !matches!(
+            lease.state,
+            JobLifecycleState::Running | JobLifecycleState::Finished | JobLifecycleState::Abandoned
+        )
+        || recipe["wrapper_id"].as_str() != Some(lease.identity.local_wrapper_id.as_str())
+        || recipe["build_id"].as_u64() != Some(build_id)
+        || recipe["worker"]["id"].as_str() != Some(worker_id)
+        || recipe["retired"].as_bool() != Some(true)
+        || !source_recovery_resources_retired(recipe)
+    {
+        return false;
+    }
+    let Some(returned) = recipe["returned"]
+        .as_i64()
+        .and_then(|exit| i32::try_from(exit).ok())
+    else {
+        return false;
+    };
+    if lease.terminal_acknowledged
+        && (lease.state != JobLifecycleState::Finished || lease.exit_code != Some(returned))
+    {
+        return false;
+    }
+    match recipe["version"].as_u64() {
+        Some(3) => return source_sync_recovery_is_valid(recipe),
+        Some(2) if recipe.get("source_sync").is_none_or(Value::is_null) => {}
+        _ => return false,
+    }
+    let optional_flag = |name: &str| match recipe.get(name) {
+        None => Some(false),
+        Some(Value::Bool(value)) => Some(*value),
+        _ => None,
+    };
+    let Some(prepared) = optional_flag("prepared") else {
+        return false;
+    };
+    let Some(execution_started) = optional_flag("execution_started") else {
+        return false;
+    };
+    let Some(preparation_cancelled) = optional_flag("preparation_cancelled") else {
+        return false;
+    };
+    let cancellation_settled = match recipe.get("source_cancellation_settled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        _ => return false,
+    };
+    let source_namespace = match recipe.get("source_authority_namespace") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(namespace)) if matches!(namespace.as_str(), "current" | "legacy") => {
+            Some(namespace)
+        }
+        _ => return false,
+    };
+    if returned == 0 {
+        prepared
+            && execution_started
+            && recipe["exit_code"].as_i64() == Some(0)
+            && !preparation_cancelled
+            && cancellation_settled.is_none()
+    } else {
+        cancellation_settled == Some(true)
+            && (recipe["source_roots"].as_array().is_some_and(Vec::is_empty)
+                || source_namespace.is_some())
+    }
+}
+
 impl JobRecord {
     /// Build a record, deriving the lifecycle state from the identity +
     /// signals. `admitted` is taken from the identity so callers cannot pass a
@@ -345,6 +3303,712 @@ impl JobRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_admission_settlement_requires_the_full_absence_window() {
+        let heartbeat = 1_000_000;
+        let mut lease = DurableJobLease::new(
+            JobIdentity::new_local(),
+            4242,
+            None,
+            None,
+            heartbeat,
+            true,
+            false,
+            "blake3:original-command".into(),
+        );
+        let mature = heartbeat + PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS;
+        for phase in [
+            "admission",
+            "queued",
+            "selection_pending",
+            "selection_unconfirmed",
+            "restart_admission_wait",
+        ] {
+            lease.phase = phase.into();
+            for now in [0, heartbeat - 1, heartbeat, mature - 1] {
+                assert!(
+                    !pre_admission_settlement_candidate(&lease, now),
+                    "{phase}: {now}"
+                );
+            }
+            assert!(
+                pre_admission_settlement_candidate(&lease, mature),
+                "{phase}"
+            );
+            assert!(
+                pre_admission_settlement_candidate(&lease, u64::MAX),
+                "{phase}"
+            );
+        }
+        lease.heartbeat_unix_ms = 0;
+        assert!(!pre_admission_settlement_candidate(&lease, u64::MAX));
+        lease.heartbeat_unix_ms = u64::MAX;
+        assert!(!pre_admission_settlement_candidate(&lease, u64::MAX));
+    }
+
+    #[test]
+    fn pre_admission_settlement_preserves_every_admission_or_custody_obligation() {
+        let original = DurableJobLease::new(
+            JobIdentity::new_local(),
+            4242,
+            None,
+            None,
+            1,
+            true,
+            false,
+            "blake3:original-command".into(),
+        );
+        let now = 1 + PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS;
+        assert!(pre_admission_settlement_candidate(&original, now));
+        for change in [
+            "schema",
+            "wrapper",
+            "noncanonical_wrapper",
+            "zero_build",
+            "build",
+            "empty_worker",
+            "worker",
+            "recipe",
+            "custody",
+            "exit",
+            "acknowledged",
+            "running",
+            "finished",
+            "abandoned",
+            "failed_before_admission",
+            "execution_phase",
+            "unknown_phase",
+        ] {
+            let mut lease = original.clone();
+            match change {
+                "schema" => lease.schema_version = 2,
+                "wrapper" => lease.identity.local_wrapper_id = "../other-job".into(),
+                "noncanonical_wrapper" => {
+                    lease.identity.local_wrapper_id =
+                        "rchw-AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA".into();
+                }
+                "zero_build" => lease.identity.remote_build_id = Some(0),
+                "build" => lease.identity.remote_build_id = Some(7),
+                "empty_worker" => lease.worker_id = Some(String::new()),
+                "worker" => lease.worker_id = Some("worker".into()),
+                "recipe" => lease.recovery = Some(serde_json::json!({"version": 3})),
+                "custody" => {
+                    lease.custody_release = Some(JobLeaseCustodyRelease {
+                        version: 1,
+                        recovery_blake3: "0".repeat(64),
+                        payloads: Vec::new(),
+                    });
+                }
+                "exit" => lease.exit_code = Some(0),
+                "acknowledged" => lease.terminal_acknowledged = true,
+                "running" => lease.state = JobLifecycleState::Running,
+                "finished" => lease.state = JobLifecycleState::Finished,
+                "abandoned" => lease.state = JobLifecycleState::Abandoned,
+                "failed_before_admission" => lease.state = JobLifecycleState::FailedBeforeAdmission,
+                "execution_phase" => lease.phase = "execute".into(),
+                "unknown_phase" => lease.phase = "future_admission".into(),
+                _ => unreachable!(),
+            }
+            assert!(!pre_admission_settlement_candidate(&lease, now), "{change}");
+        }
+    }
+
+    fn local_settlement_lease(exit: i32) -> DurableJobLease {
+        let mut lease = DurableJobLease::new(
+            JobIdentity::new_local(),
+            4242,
+            None,
+            None,
+            1,
+            false,
+            true,
+            "blake3:original-command".into(),
+        );
+        lease.admit(7, "worker".into(), 1);
+        lease.recovery = Some(serde_json::json!({
+            "version": 2,
+            "wrapper_id": lease.identity.local_wrapper_id,
+            "build_id": 7,
+            "worker": {"id": "worker"},
+            "prepared": true,
+            "execution_started": true,
+            "preparation_cancelled": false,
+            "exit_code": exit,
+            "source_roots": ["/source"],
+            "pair": ["/source", "original-claim"],
+            "retire_root": "/source",
+            "sources_released": true,
+            "pair_released": true,
+            "tree_retired": true,
+            "retired": true,
+            "returned": exit,
+            "source_authority_namespace": "current",
+            "source_cancellation_settled": if exit == 0 { None } else { Some(true) },
+            "future_custody": {"original": true}
+        }));
+        lease
+    }
+
+    fn source_sync_settlement_lease() -> DurableJobLease {
+        let mut lease = local_settlement_lease(0);
+        lease.recovery = Some(serde_json::json!({
+            "version": 3, "wrapper_id": lease.identity.local_wrapper_id,
+            "build_id": 7,
+            "worker": {"id": "worker", "host": "worker.invalid", "user": "builder",
+                "identity_file": "/unused/key", "total_slots": 1, "priority": 100, "tags": []},
+            "identity": "abc123", "completion": "/worker/recovery-7-abc123.done",
+            "source_authority_namespace": "current", "source_roots": ["/worker/source", "/worker/workspace"],
+            "project_root": "/caller/source/subdirectory", "expected_triple": "",
+            "prepared": false, "execution_started": false, "preparation_cancelled": false,
+            "allow_foreign": false, "package_archive": false, "exit_code": null,
+            "returned": 0, "retired": true, "sources_released": true,
+            "tree_retired": false, "pair_released": false, "phases": [],
+            "source_sync": {"uploads_complete": true, "report": {"roots": [
+                {"local_root": "/caller/source", "remote_root": "/worker/source", "mode": "full"},
+                {"local_root": "/caller/workspace", "remote_root": "/worker/workspace", "mode": "workspace_metadata"}
+            ]}}
+        }));
+        lease
+    }
+
+    #[test]
+    fn source_sync_settlement_requires_release_but_never_compiler_completion() {
+        let settled = source_sync_settlement_lease();
+        assert!(source_sync_recovery_is_valid(
+            settled.recovery.as_ref().unwrap()
+        ));
+        assert!(local_terminal_settlement_candidate(&settled));
+        let mut pending = settled.clone();
+        let recipe = pending.recovery.as_mut().unwrap();
+        recipe["sources_released"] = serde_json::json!(false);
+        recipe["returned"] = serde_json::Value::Null;
+        recipe["retired"] = serde_json::json!(false);
+        assert!(source_sync_recovery_is_valid(recipe));
+        assert!(!local_terminal_settlement_candidate(&pending));
+        pending.recovery.as_mut().unwrap()["sources_released"] = serde_json::json!(true);
+        assert!(!local_terminal_settlement_candidate(&pending));
+        let mut acknowledged = settled;
+        acknowledged.exit_code = Some(0);
+        acknowledged.acknowledge_terminal(2);
+        assert!(local_terminal_settlement_candidate(&acknowledged));
+        acknowledged.exit_code = Some(137);
+        assert!(!local_terminal_settlement_candidate(&acknowledged));
+    }
+
+    #[test]
+    fn source_sync_settlement_preserves_normalized_filesystem_root_spelling() {
+        let mut lease = source_sync_settlement_lease();
+        let recipe = lease.recovery.as_mut().unwrap();
+        recipe["project_root"] = serde_json::json!("/");
+        recipe["source_roots"] = serde_json::json!(["/", "/worker/workspace"]);
+        recipe["source_sync"]["report"]["roots"][0]["local_root"] = serde_json::json!("/");
+        recipe["source_sync"]["report"]["roots"][0]["remote_root"] = serde_json::json!("/");
+        assert!(source_sync_recovery_is_valid(recipe));
+        assert!(local_terminal_settlement_candidate(&lease));
+    }
+
+    #[test]
+    fn source_sync_settlement_refuses_malformed_or_unrelated_authority() {
+        for (field, value) in [
+            ("version", serde_json::json!(2)),
+            ("source_sync", serde_json::Value::Null),
+            ("source_roots", serde_json::json!(["/worker/source"])),
+            (
+                "source_roots",
+                serde_json::json!(["/worker/source", "/worker/workspace", "/worker/target"]),
+            ),
+            ("project_root", serde_json::json!("/outside/invocation")),
+            ("prepared", serde_json::json!(true)),
+            ("execution_started", serde_json::json!(true)),
+            ("preparation_cancelled", serde_json::json!(true)),
+            ("exit_code", serde_json::json!(0)),
+            ("tree_retired", serde_json::json!(true)),
+            ("pair_released", serde_json::json!(true)),
+            ("pair", serde_json::json!(["/worker/source", "abc123"])),
+            ("retire_root", serde_json::json!("/worker/source")),
+            ("go_compilation_only", serde_json::json!({})),
+            ("cargo_stdout", serde_json::json!({})),
+            ("source_cancellation_settled", serde_json::json!(true)),
+            ("source_authority_namespace", serde_json::json!("legacy")),
+        ] {
+            let mut lease = source_sync_settlement_lease();
+            lease.recovery.as_mut().unwrap()[field] = value;
+            assert!(
+                !source_sync_recovery_is_valid(lease.recovery.as_ref().unwrap()),
+                "{field}"
+            );
+            assert!(!local_terminal_settlement_candidate(&lease), "{field}");
+        }
+        for field in [
+            "prepared",
+            "execution_started",
+            "sources_released",
+            "tree_retired",
+            "pair_released",
+            "retired",
+        ] {
+            for value in [serde_json::Value::Null, serde_json::json!("false")] {
+                let mut lease = source_sync_settlement_lease();
+                lease.recovery.as_mut().unwrap()[field] = value;
+                assert!(
+                    !source_sync_recovery_is_valid(lease.recovery.as_ref().unwrap()),
+                    "{field}"
+                );
+            }
+        }
+        for (field, value) in [
+            ("local_root", serde_json::json!("/outside/source")),
+            ("remote_root", serde_json::json!("/worker/unadmitted")),
+            ("mode", serde_json::json!("workspace_metadata")),
+            ("mode", serde_json::json!("unknown")),
+            ("mode", serde_json::Value::Null),
+            ("future_authority", serde_json::json!(true)),
+        ] {
+            let mut lease = source_sync_settlement_lease();
+            lease.recovery.as_mut().unwrap()["source_sync"]["report"]["roots"][0][field] = value;
+            assert!(
+                !source_sync_recovery_is_valid(lease.recovery.as_ref().unwrap()),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_source_sync_settlement_requires_failed_drained_cancellation() {
+        let mut lease = source_sync_settlement_lease();
+        let recipe = lease.recovery.as_mut().unwrap();
+        recipe["source_sync"]["uploads_complete"] = serde_json::json!(false);
+        assert!(!source_sync_recovery_is_valid(recipe));
+        recipe["preparation_cancelled"] = serde_json::json!(true);
+        recipe["returned"] = serde_json::json!(101);
+        recipe["tree_retired"] = serde_json::json!(true);
+        recipe["pair_released"] = serde_json::json!(true);
+        recipe["source_cancellation_settled"] = serde_json::json!(false);
+        assert!(!source_sync_recovery_is_valid(recipe));
+        recipe["source_cancellation_settled"] = serde_json::json!(true);
+        assert!(source_sync_recovery_is_valid(recipe));
+        assert!(local_terminal_settlement_candidate(&lease));
+        lease.recovery.as_mut().unwrap()["returned"] = serde_json::json!(0);
+        assert!(!local_terminal_settlement_candidate(&lease));
+    }
+
+    #[test]
+    fn local_terminal_settlement_requires_exact_delivery_and_all_retirements() {
+        for exit in [0, 101] {
+            let mut lease = local_settlement_lease(exit);
+            // A previous retrieval error does not overwrite the later durable
+            // delivery. The local completion operation records that delivery.
+            lease.exit_code = Some(102);
+            let original = lease.clone();
+            assert!(local_terminal_settlement_candidate(&lease));
+            assert_eq!(lease, original);
+            for field in [
+                "retired",
+                "sources_released",
+                "pair_released",
+                "tree_retired",
+            ] {
+                let mut pending = lease.clone();
+                pending.recovery.as_mut().unwrap()[field] = serde_json::json!(false);
+                assert!(!local_terminal_settlement_candidate(&pending), "{field}");
+            }
+            lease.acknowledge_terminal(2);
+            assert!(!local_terminal_settlement_candidate(&lease));
+            lease.exit_code = Some(exit);
+            assert!(local_terminal_settlement_candidate(&lease));
+            lease.state = JobLifecycleState::Running;
+            assert!(!local_terminal_settlement_candidate(&lease));
+        }
+    }
+
+    #[test]
+    fn local_terminal_settlement_never_admits_uncertain_cancellation() {
+        for exit in [0, 101] {
+            for evidence in [
+                serde_json::Value::Null,
+                serde_json::json!(false),
+                serde_json::json!(true),
+                serde_json::json!("true"),
+            ] {
+                let mut lease = local_settlement_lease(exit);
+                lease.recovery.as_mut().unwrap()["source_cancellation_settled"] = evidence.clone();
+                assert_eq!(
+                    local_terminal_settlement_candidate(&lease),
+                    if exit == 0 {
+                        evidence.is_null()
+                    } else {
+                        evidence == serde_json::json!(true)
+                    },
+                    "exit={exit}, evidence={evidence}"
+                );
+            }
+            let mut lease = local_settlement_lease(exit);
+            lease
+                .recovery
+                .as_mut()
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("source_cancellation_settled");
+            assert_eq!(local_terminal_settlement_candidate(&lease), exit == 0);
+        }
+        let mut failed = local_settlement_lease(101);
+        failed.recovery.as_mut().unwrap()["source_authority_namespace"] = serde_json::Value::Null;
+        assert!(!local_terminal_settlement_candidate(&failed));
+        failed.recovery.as_mut().unwrap()["source_roots"] = serde_json::json!([]);
+        assert!(local_terminal_settlement_candidate(&failed));
+        failed.recovery.as_mut().unwrap()["preparation_cancelled"] = serde_json::json!(true);
+        failed.recovery.as_mut().unwrap()["prepared"] = serde_json::json!(false);
+        failed.recovery.as_mut().unwrap()["execution_started"] = serde_json::json!(false);
+        assert!(local_terminal_settlement_candidate(&failed));
+    }
+
+    #[test]
+    fn local_terminal_settlement_rejects_malformed_or_contradictory_evidence() {
+        for (field, value) in [
+            ("version", serde_json::json!(1)),
+            ("wrapper_id", serde_json::json!("unrelated")),
+            ("build_id", serde_json::json!(8)),
+            ("worker", serde_json::json!({"id": "other-worker"})),
+            ("returned", serde_json::json!(i64::MAX)),
+            ("returned", serde_json::json!("0")),
+            ("prepared", serde_json::json!(false)),
+            ("execution_started", serde_json::json!(false)),
+            ("preparation_cancelled", serde_json::json!(true)),
+            ("exit_code", serde_json::json!(137)),
+            ("source_authority_namespace", serde_json::json!("unknown")),
+        ] {
+            let mut lease = local_settlement_lease(0);
+            lease.recovery.as_mut().unwrap()[field] = value;
+            assert!(!local_terminal_settlement_candidate(&lease), "{field}");
+        }
+        for exit in [0, 101] {
+            for field in ["prepared", "execution_started", "preparation_cancelled"] {
+                let mut lease = local_settlement_lease(exit);
+                lease.recovery.as_mut().unwrap()[field] = serde_json::Value::Null;
+                assert!(!local_terminal_settlement_candidate(&lease), "{field}");
+            }
+        }
+        for change in ["schema", "wrapper", "build", "worker", "recipe", "state"] {
+            let mut lease = local_settlement_lease(0);
+            match change {
+                "schema" => lease.schema_version = 2,
+                "wrapper" => lease.identity.local_wrapper_id = "rchw-not-canonical".into(),
+                "build" => lease.identity.remote_build_id = None,
+                "worker" => lease.worker_id = None,
+                "recipe" => lease.recovery = None,
+                "state" => lease.state = JobLifecycleState::FailedBeforeAdmission,
+                _ => unreachable!(),
+            }
+            assert!(!local_terminal_settlement_candidate(&lease), "{change}");
+        }
+    }
+
+    #[test]
+    fn source_recovery_resources_retired_accepts_legacy_absent_resources() {
+        for recipe in [
+            serde_json::json!({"source_roots": []}),
+            serde_json::json!({
+                "source_roots": [], "pair": null, "retire_root": null,
+                "sources_released": false, "pair_released": false, "tree_retired": false
+            }),
+            serde_json::json!({"source_roots": ["/project"], "sources_released": true}),
+            serde_json::json!({
+                "source_roots": ["/project"], "sources_released": true,
+                "pair": null, "retire_root": null,
+                "pair_released": false, "tree_retired": false
+            }),
+        ] {
+            assert!(source_recovery_resources_retired(&recipe), "{recipe}");
+        }
+    }
+
+    #[test]
+    fn source_recovery_resources_retired_requires_proof_for_each_owned_resource() {
+        let recipe = serde_json::json!({
+            "source_roots": ["/project"], "pair": ["/project", "aa"],
+            "retire_root": "/project", "sources_released": true,
+            "pair_released": true, "tree_retired": true
+        });
+        assert!(source_recovery_resources_retired(&recipe));
+        for field in ["sources_released", "pair_released", "tree_retired"] {
+            let mut missing = recipe.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(!source_recovery_resources_retired(&missing), "{field}");
+            for value in [
+                serde_json::json!(false),
+                serde_json::Value::Null,
+                serde_json::json!("true"),
+                serde_json::json!(1),
+            ] {
+                let mut unconfirmed = recipe.clone();
+                unconfirmed[field] = value;
+                assert!(!source_recovery_resources_retired(&unconfirmed), "{field}");
+            }
+        }
+    }
+
+    #[test]
+    fn source_recovery_resources_retired_rejects_malformed_absence() {
+        for recipe in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({"source_roots": null}),
+            serde_json::json!({"source_roots": "/project", "sources_released": true}),
+            serde_json::json!({"source_roots": [null], "sources_released": true}),
+            serde_json::json!({"source_roots": [""], "sources_released": true}),
+            serde_json::json!({"source_roots": ["/project\n"], "sources_released": true}),
+            serde_json::json!({"source_roots": [], "pair": false, "pair_released": true}),
+            serde_json::json!({"source_roots": [], "pair": [], "pair_released": true}),
+            serde_json::json!({"source_roots": [], "pair": ["/pair"], "pair_released": true}),
+            serde_json::json!({"source_roots": [], "pair": ["/pair", "aa", "extra"], "pair_released": true}),
+            serde_json::json!({"source_roots": [], "pair": ["/pair", ""], "pair_released": true}),
+            serde_json::json!({"source_roots": [], "pair": ["/pair", 1], "pair_released": true}),
+            serde_json::json!({"source_roots": [], "retire_root": false, "tree_retired": true}),
+            serde_json::json!({"source_roots": [], "retire_root": "", "tree_retired": true}),
+            serde_json::json!({"source_roots": [], "retire_root": "/tree\u{0000}", "tree_retired": true}),
+        ] {
+            assert!(!source_recovery_resources_retired(&recipe), "{recipe}");
+        }
+        for field in ["sources_released", "pair_released", "tree_retired"] {
+            for invalid in [
+                serde_json::Value::Null,
+                serde_json::json!("false"),
+                serde_json::json!(0),
+            ] {
+                let mut absent = serde_json::json!({"source_roots": []});
+                absent[field] = invalid;
+                assert!(!source_recovery_resources_retired(&absent), "{absent}");
+            }
+        }
+    }
+
+    #[test]
+    fn source_recovery_resources_retired_keeps_worker_path_syntax_literal() {
+        for root in [
+            "/project with spaces/資料/",
+            r"C:\projects\source",
+            "/'$(literal)'",
+        ] {
+            let recipe = serde_json::json!({
+                "source_roots": [root], "pair": [root, "aa"], "retire_root": root,
+                "sources_released": true, "pair_released": true, "tree_retired": true
+            });
+            assert!(source_recovery_resources_retired(&recipe), "{recipe}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn private_journal(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_gate_preserves_its_inode_across_exclusive_owners() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let path = directory.path().join("lease.json");
+        private_journal(&path, b"original journal");
+        let first = journal::JobJournalGate::try_acquire(&path)
+            .unwrap()
+            .unwrap();
+        let inode = first.lock_metadata().unwrap().ino();
+        assert!(
+            journal::JobJournalGate::try_acquire(&path)
+                .unwrap()
+                .is_none()
+        );
+        drop(first);
+        let next = journal::JobJournalGate::try_acquire(&path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.lock_metadata().unwrap().ino(), inode);
+        next.verify().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"original journal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_reap_requires_the_exact_unchanged_regular_snapshot() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        for change in [
+            "unchanged",
+            "rewrite",
+            "replace",
+            "hardlink",
+            "writable",
+            "symlink",
+            "fifo",
+        ] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = directory.path().join("lease.json");
+            let preserved = directory.path().join("preserved-journal");
+            let unrelated = directory.path().join("unrelated-source.c");
+            private_journal(&path, b"original journal");
+            private_journal(&unrelated, b"unrelated retained source");
+            let gate = journal::JobJournalGate::try_acquire(&path)
+                .unwrap()
+                .unwrap();
+            let (snapshot, bytes) = gate.read_snapshot().unwrap();
+            match change {
+                "unchanged" => {}
+                "rewrite" => std::fs::write(&path, b"updated journal").unwrap(),
+                "replace" => {
+                    std::fs::rename(&path, &preserved).unwrap();
+                    private_journal(&path, &bytes);
+                }
+                "hardlink" => std::fs::hard_link(&path, &preserved).unwrap(),
+                "writable" => {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap()
+                }
+                "symlink" => {
+                    std::fs::rename(&path, &preserved).unwrap();
+                    std::os::unix::fs::symlink(&unrelated, &path).unwrap();
+                }
+                "fifo" => {
+                    std::fs::rename(&path, &preserved).unwrap();
+                    assert!(
+                        std::process::Command::new("mkfifo")
+                            .arg(&path)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let result = gate.remove_journal_if_unchanged(&snapshot, &bytes);
+            if change == "unchanged" {
+                assert!(result.unwrap());
+                assert!(!path.exists());
+            } else {
+                assert!(result.is_err(), "accepted changed journal: {change}");
+                match change {
+                    "rewrite" => assert_eq!(std::fs::read(&path).unwrap(), b"updated journal"),
+                    "symlink" => assert!(
+                        std::fs::symlink_metadata(&path)
+                            .unwrap()
+                            .file_type()
+                            .is_symlink()
+                    ),
+                    "fifo" => assert!(
+                        std::fs::symlink_metadata(&path)
+                            .unwrap()
+                            .file_type()
+                            .is_fifo()
+                    ),
+                    _ => assert_eq!(std::fs::read(&path).unwrap(), bytes),
+                }
+            }
+            if matches!(change, "replace" | "hardlink" | "symlink" | "fifo") {
+                assert_eq!(std::fs::read(preserved).unwrap(), bytes);
+            }
+            assert!(path.with_extension("recovery.lock").is_file());
+            assert_eq!(
+                std::fs::read(unrelated).unwrap(),
+                b"unrelated retained source"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_reap_rejects_replaced_parent_and_gate_namespaces() {
+        use std::os::unix::fs::MetadataExt;
+        for change in ["parent", "gate"] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let jobs = directory.path().join("jobs");
+            std::fs::create_dir(&jobs).unwrap();
+            let path = jobs.join("lease.json");
+            private_journal(&path, b"original journal");
+            let gate = journal::JobJournalGate::try_acquire(&path)
+                .unwrap()
+                .unwrap();
+            let gate_inode = gate.lock_metadata().unwrap().ino();
+            let (snapshot, bytes) = gate.read_snapshot().unwrap();
+            let preserved = directory.path().join("preserved");
+            if change == "parent" {
+                std::fs::rename(&jobs, &preserved).unwrap();
+                std::fs::create_dir(&jobs).unwrap();
+                private_journal(&path, b"replacement journal");
+                private_journal(&path.with_extension("recovery.lock"), b"replacement gate");
+            } else {
+                std::fs::rename(path.with_extension("recovery.lock"), &preserved).unwrap();
+                private_journal(&path.with_extension("recovery.lock"), b"replacement gate");
+            }
+            assert!(gate.remove_journal_if_unchanged(&snapshot, &bytes).is_err());
+            if change == "parent" {
+                assert_eq!(std::fs::read(preserved.join("lease.json")).unwrap(), bytes);
+                assert_eq!(std::fs::read(&path).unwrap(), b"replacement journal");
+                assert_eq!(
+                    std::fs::metadata(preserved.join("lease.recovery.lock"))
+                        .unwrap()
+                        .ino(),
+                    gate_inode
+                );
+            } else {
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                assert_eq!(std::fs::metadata(&preserved).unwrap().ino(), gate_inode);
+            }
+            assert_eq!(
+                std::fs::read(path.with_extension("recovery.lock")).unwrap(),
+                b"replacement gate"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_observation_refuses_symlink_fifo_and_redirected_parent() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let path = real.join("lease.json");
+        private_journal(&path, b"original journal");
+        let link = directory.path().join("linked.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(journal::read_lease_bytes(&link).is_err());
+        let fifo = directory.path().join("fifo.json");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(journal::read_lease_bytes(&fifo).is_err());
+        let redirected = directory.path().join("redirected");
+        std::os::unix::fs::symlink(&real, &redirected).unwrap();
+        assert!(journal::read_lease_bytes(&redirected.join("lease.json")).is_err());
+        assert_eq!(
+            journal::read_lease_bytes(&path).unwrap(),
+            b"original journal"
+        );
+    }
 
     #[test]
     fn local_wrapper_ids_are_prefixed_and_unique() {

@@ -10,6 +10,10 @@
 //! - `--check-config` — parse + validate config, print resolved values
 //! - `--run-for-ms N` — auto-shutdown after N ms (acceptance harness)
 //! - `--worker-prepare` — capture an explicit source projection into a saved bundle
+//! - `--canonical-compile-local` — canonical local Cargo commands with dependency caching
+//! - `--canonical-compile-service` — one persistent coordinator for concurrent canonical builds
+//! - `--canonical-compile-remote-service` — pinned-mTLS canonical coordinator for remote clients
+//! - `--canonical-compile-remote` — upload captured inputs and receive a canonical build result
 //! - `--worker-exec-loopback` — receive one explicit worker execution and its files
 //! - `--worker-exec-tls` — receive one pinned worker execution over mutual TLS/ATP
 //! - `--worker-build-tls` — execute a prepared bundle and install verified outputs
@@ -17,10 +21,13 @@
 //!
 //! Config: `[rabs]` table in the RCH config file (`$RABS_CONFIG` file
 //! override first, else `~/.config/rch/config.toml`), env overrides
-//! `RABS_SOCKET_PATH`/`RABS_LOG_LEVEL`. UNKNOWN `[rabs]` keys are a
+//! `RABS_SOCKET_PATH`/`RABS_LOG_LEVEL`/`RABS_PREPARED_CONCURRENCY`. UNKNOWN `[rabs]` keys are a
 //! typed refusal, not a silent ignore (config drift must be loud).
 
-use rabs_asupersync::daemon_runtime::{DaemonRunOptions, run_daemon};
+use rabs_asupersync::daemon_runtime::{
+    DaemonRunOptions, LiveObligationTracker, SubsystemWork, run_daemon,
+};
+use rabsd::coord::prepared_operation::PreparedConcurrency;
 use std::time::{Duration, Instant};
 
 mod prepared_jobs;
@@ -32,11 +39,18 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct RabsConfig {
     socket_path: String,
     log_level: String,
+    /// Bounded, daemon-owned execution and recovery slots for prepared jobs.
+    prepared_concurrency: PreparedConcurrency,
     /// Opt-in live registry/Git dependency lane (bd-k52xe): exact keys,
     /// admitted local executions, evidence-gated serving. Off keeps every
     /// wrapper request in shadow mode (plan §154 rollout: observation →
     /// shadow → opt-in sampled serving).
     live_dependency: bool,
+    /// Running build identity consulted against durable release verdicts (`bd-dockb`).
+    build_identity: String,
+    /// Release authorization mode (`advisory` by default; `required` refuses
+    /// unproven builds).
+    release_authorization: rabs_protocol::release_authorization::ReleaseAuthorizationMode,
 }
 
 impl Default for RabsConfig {
@@ -44,13 +58,54 @@ impl Default for RabsConfig {
         Self {
             socket_path: default_under_home(".cache/rch/rabsd.sock"),
             log_level: "info".to_string(),
+            prepared_concurrency: PreparedConcurrency::default(),
             live_dependency: false,
+            build_identity: rabs_protocol::release_authorization::default_build_identity(),
+            release_authorization:
+                rabs_protocol::release_authorization::ReleaseAuthorizationMode::default(),
         }
     }
 }
 
 fn default_under_home(rel: &str) -> String {
     std::env::var("HOME").map_or_else(|_| format!("/tmp/{rel}"), |h| format!("{h}/{rel}"))
+}
+
+/// Direct daemon and doctor startup must create the same private state root as
+/// cargo-rabs. Existing permissions remain evidence for the cache admission
+/// checks; creating a directory must never silently repair someone else's root.
+fn prepare_state_directory(path: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn parse_release_authorization_mode(
+    raw: &str,
+    source: &str,
+) -> Result<rabs_protocol::release_authorization::ReleaseAuthorizationMode, String> {
+    match raw {
+        "advisory" => Ok(rabs_protocol::release_authorization::ReleaseAuthorizationMode::Advisory),
+        "required" => Ok(rabs_protocol::release_authorization::ReleaseAuthorizationMode::Required),
+        other => Err(format!(
+            "{source}={other:?}: expected \"advisory\" or \"required\""
+        )),
+    }
+}
+
+fn parse_prepared_concurrency(raw: &str, source: &str) -> Result<PreparedConcurrency, String> {
+    let value = raw.parse::<usize>().map_err(|_| {
+        format!(
+            "{source} must be an integer between 1 and {}",
+            PreparedConcurrency::MAX
+        )
+    })?;
+    PreparedConcurrency::new(value).map_err(|error| format!("{source}: {error}"))
 }
 
 /// Parse the `[rabs]` table. Unknown keys refuse loudly.
@@ -75,15 +130,42 @@ fn parse_config(text: &str) -> Result<RabsConfig, String> {
                         .ok_or_else(|| "rabs.log_level must be a string".to_string())?
                         .to_string();
                 }
+                "prepared_concurrency" => {
+                    let value = entry.as_integer().ok_or_else(|| {
+                        "rabs.prepared_concurrency must be an integer".to_string()
+                    })?;
+                    config.prepared_concurrency = parse_prepared_concurrency(
+                        &value.to_string(),
+                        "rabs.prepared_concurrency",
+                    )?;
+                }
                 "live_dependency" => {
                     config.live_dependency = entry
                         .as_bool()
                         .ok_or_else(|| "rabs.live_dependency must be a boolean".to_string())?;
                 }
+                "build_identity" => {
+                    let id = entry
+                        .as_str()
+                        .ok_or_else(|| "rabs.build_identity must be a string".to_string())?
+                        .trim();
+                    if id.is_empty() {
+                        return Err("rabs.build_identity must not be empty".to_string());
+                    }
+                    config.build_identity = id.to_string();
+                }
+                "release_authorization" => {
+                    let raw = entry
+                        .as_str()
+                        .ok_or_else(|| "rabs.release_authorization must be a string".to_string())?;
+                    config.release_authorization =
+                        parse_release_authorization_mode(raw, "rabs.release_authorization")?;
+                }
                 unknown => {
                     return Err(format!(
                         "unknown [rabs] config key {unknown:?} — refusing (config drift \
-                         must be loud); known keys: socket_path, log_level, live_dependency"
+                         must be loud); known keys: socket_path, log_level, prepared_concurrency, live_dependency, \
+                         build_identity, release_authorization"
                     ));
                 }
             }
@@ -105,6 +187,16 @@ fn load_config() -> Result<RabsConfig, String> {
     if let Ok(level) = std::env::var("RABS_LOG_LEVEL") {
         config.log_level = level;
     }
+    match std::env::var("RABS_PREPARED_CONCURRENCY") {
+        Ok(value) => {
+            config.prepared_concurrency =
+                parse_prepared_concurrency(&value, "RABS_PREPARED_CONCURRENCY")?;
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("RABS_PREPARED_CONCURRENCY must be valid UTF-8".to_string());
+        }
+    }
     match std::env::var("RABS_LIVE_DEPENDENCY").as_deref() {
         Ok("1" | "true" | "on") => config.live_dependency = true,
         Ok("0" | "false" | "off") => config.live_dependency = false,
@@ -115,6 +207,17 @@ fn load_config() -> Result<RabsConfig, String> {
         }
         Err(_) => {}
     }
+    if let Ok(build_id) = std::env::var("RABS_BUILD_ID") {
+        let trimmed = build_id.trim();
+        if trimmed.is_empty() {
+            return Err("RABS_BUILD_ID must not be empty".to_string());
+        }
+        config.build_identity = trimmed.to_string();
+    }
+    if let Ok(mode) = std::env::var("RABS_RELEASE_AUTHORIZATION") {
+        config.release_authorization =
+            parse_release_authorization_mode(&mode, "RABS_RELEASE_AUTHORIZATION")?;
+    }
     Ok(config)
 }
 
@@ -124,7 +227,37 @@ fn log_line(kind: &str, fields: &[(&str, &str)]) {
         line.push_str(&format!(",\"{}\":\"{}\"", key, value.replace('"', "'")));
     }
     line.push('}');
-    eprintln!("{line}");
+    report_canonical_error(format_args!("{line}"));
+}
+
+fn report_canonical_error(message: std::fmt::Arguments<'_>) {
+    #[cfg(target_os = "linux")]
+    rabsd::coord::canonical_local::report_cli_error(message);
+    #[cfg(not(target_os = "linux"))]
+    eprintln!("{message}");
+}
+
+/// Deliver the final receipt without retaining an otherwise drained daemon
+/// behind a stopped output consumer. A delivery failure remains an error:
+/// clean ownership alone does not prove that the caller received its receipt.
+fn write_shutdown_receipt(line: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let frame = format!("{line}\n");
+    #[cfg(target_os = "linux")]
+    {
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let mut output = rabsd::ControlledOutput::new(
+            &std::io::stdout(),
+            &stopped,
+            Instant::now() + Duration::from_millis(100),
+        )?;
+        output.write_all(frame.as_bytes())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::io::stdout().lock().write_all(frame.as_bytes())
+    }
 }
 
 /// Gather installation facts and run the doctor. Exit code: 0 ok/warn
@@ -157,12 +290,7 @@ fn run_doctor() -> i32 {
 
     let state_dir = std::env::var("RABS_STATE_DIR")
         .unwrap_or_else(|_| default_under_home(".cache/rch/rabs-state"));
-    let state_dir_writable = {
-        let dir = std::path::Path::new(&state_dir);
-        std::fs::create_dir_all(dir).is_ok()
-            && std::fs::write(dir.join(".doctor-probe"), b"ok").is_ok()
-            && std::fs::remove_file(dir.join(".doctor-probe")).is_ok()
-    };
+    let state_dir_writable = probe_state_directory(std::path::Path::new(&state_dir)).is_ok();
 
     let support = rabs_sandbox::canonical_namespace::HostIsolationSupport::probe();
     let missing_facets: Vec<String> = support
@@ -186,29 +314,214 @@ fn run_doctor() -> i32 {
     i32::from(overall(&checks) == Severity::Fail)
 }
 
-/// Liveness probe: hello + status over the socket. True iff a daemon
-/// answered a status frame.
+/// Test the configured filesystem without ever opening a caller-owned name.
+fn probe_state_directory(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    prepare_state_directory(dir)?;
+    tempfile::tempfile_in(dir)?.write_all(b"ok")
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum DoctorReply {
+    HelloOk {
+        transport: u32,
+        application: u32,
+    },
+    CoordStatus {
+        v: u32,
+        // Both availability states prove that the daemon responded.
+        #[serde(rename = "available")]
+        _available: bool,
+    },
+}
+
+/// Bound both the complete exchange and each newline-delimited frame. A
+/// responsive peer may fragment its replies, but partial or incompatible
+/// replies cannot establish that the configured daemon responded.
 fn probe_daemon(socket_path: &str) -> bool {
-    use std::io::{BufRead, BufReader, Write};
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket_path) else {
-        return false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    doctor_handshake(socket_path, deadline).unwrap_or(false)
+}
+
+fn doctor_handshake(socket_path: &str, deadline: Instant) -> std::io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "doctor probe timed out"))
     };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-    let hello = "{\"kind\":\"hello\",\
-        \"transport\":{\"minimum_compatible\":1,\"current\":1},\
-        \"application\":{\"minimum_compatible\":1,\"current\":1}}";
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(clone) => clone,
-        Err(_) => return false,
-    });
-    let mut line = String::new();
-    let ok = stream.write_all(hello.as_bytes()).is_ok()
-        && stream.write_all(b"\n").is_ok()
-        && reader.read_line(&mut line).is_ok()
-        && line.contains("hello-ok")
-        && stream.write_all(b"{\"kind\":\"status\"}\n").is_ok();
-    line.clear();
-    ok && reader.read_line(&mut line).is_ok() && line.contains("coord-status")
+    let stream = UnixStream::from(rustix::net::socket(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        None,
+    )?);
+    stream.set_nonblocking(true)?;
+    match rustix::net::connect(&stream, &SocketAddrUnix::new(socket_path)?) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::INPROGRESS) => loop {
+            let left = remaining()?;
+            let timeout = Timespec {
+                tv_sec: left.as_secs() as i64,
+                tv_nsec: left.subsec_nanos().into(),
+            };
+            let mut fds = [PollFd::new(&stream, PollFlags::OUT)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                Ok(_) => {
+                    rustix::net::sockopt::socket_error(&stream)??;
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        },
+        Err(error) => return Err(error.into()),
+    }
+    stream.set_nonblocking(false)?;
+    let mut peer = BufReader::new(stream);
+    let mut exchange = |request: &[u8], maximum: usize| -> io::Result<DoctorReply> {
+        peer.get_ref().set_write_timeout(Some(remaining()?))?;
+        peer.get_mut().write_all(request)?;
+        let mut frame = Vec::new();
+        loop {
+            peer.get_ref().set_read_timeout(Some(remaining()?))?;
+            let bytes = peer.fill_buf()?;
+            if bytes.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete doctor reply",
+                ));
+            }
+            let newline = bytes.iter().position(|byte| *byte == b'\n');
+            let count = newline.unwrap_or(bytes.len());
+            if frame.len() + count >= maximum {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "doctor reply too large",
+                ));
+            }
+            frame.extend_from_slice(&bytes[..count]);
+            peer.consume(count + usize::from(newline.is_some()));
+            if newline.is_some() {
+                return serde_json::from_slice(&frame).map_err(io::Error::from);
+            }
+        }
+    };
+    let hello = b"{\"kind\":\"hello\",\"transport\":{\"minimum_compatible\":1,\"current\":1},\"application\":{\"minimum_compatible\":1,\"current\":1}}\n";
+    if !matches!(
+        exchange(hello, 64 * 1024)?,
+        DoctorReply::HelloOk {
+            transport: 1,
+            application: 1
+        }
+    ) {
+        return Ok(false);
+    }
+    Ok(matches!(
+        exchange(b"{\"kind\":\"status\"}\n", 128 * 1024)?,
+        DoctorReply::CoordStatus { v: 1, .. }
+    ))
+}
+
+fn read_bounded_cli_json(path: &std::path::Path) -> Result<serde_json::Value, String> {
+    use std::io::Read as _;
+    const LIMIT: u64 = 64 * 1024;
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("stat {}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(format!("{} exceeds 64 KiB frame limit", path.display()));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| format!("parse {}: {error}", path.display()))
+}
+
+fn daemon_json_exchange(socket_path: &str, request: &serde_json::Value) -> Result<String, String> {
+    use std::io::{BufReader, Write};
+    const MAX_REPLY_BYTES: usize = 256 * 1024;
+
+    let payload =
+        serde_json::to_string(request).map_err(|error| format!("encode request: {error}"))?;
+    if payload.len() >= rabsd::edge::server::MAX_FRAME_BYTES {
+        return Err("request exceeds daemon frame size limit".to_owned());
+    }
+    let stream = std::os::unix::net::UnixStream::connect(socket_path)
+        .map_err(|error| format!("no daemon at {socket_path}: {error}"))?;
+    let timeout = Some(Duration::from_secs(10));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|error| format!("clone daemon socket: {error}"))?,
+    );
+    let mut writer = stream;
+
+    let hello = "{\"kind\":\"hello\",\"transport\":{\"minimum_compatible\":1,\"current\":1},\"application\":{\"minimum_compatible\":1,\"current\":1}}\n";
+    writer
+        .write_all(hello.as_bytes())
+        .map_err(|error| format!("write hello: {error}"))?;
+    let hello_line = read_bounded_line(&mut reader, 64 * 1024)?;
+    let hello_reply: serde_json::Value = serde_json::from_str(&hello_line)
+        .map_err(|error| format!("invalid hello reply: {error}"))?;
+    if hello_reply.get("kind").and_then(serde_json::Value::as_str) != Some("hello-ok")
+        || hello_reply
+            .get("transport")
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+        || hello_reply
+            .get("application")
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+    {
+        return Err(format!("daemon rejected hello: {hello_line}"));
+    }
+
+    writer
+        .write_all(payload.as_bytes())
+        .and_then(|()| writer.write_all(b"\n"))
+        .map_err(|error| format!("write request: {error}"))?;
+    read_bounded_line(&mut reader, MAX_REPLY_BYTES)
+}
+
+fn read_bounded_line(
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+    limit: usize,
+) -> Result<String, String> {
+    use std::io::BufRead as _;
+    let mut frame = Vec::new();
+    loop {
+        let bytes = reader
+            .fill_buf()
+            .map_err(|error| format!("read daemon reply: {error}"))?;
+        if bytes.is_empty() {
+            return Err("incomplete daemon reply (unexpected EOF)".to_owned());
+        }
+        let newline = bytes.iter().position(|byte| *byte == b'\n');
+        let count = newline.unwrap_or(bytes.len());
+        if frame.len() + count >= limit {
+            return Err("daemon reply exceeds frame size bound".to_owned());
+        }
+        frame.extend_from_slice(&bytes[..count]);
+        reader.consume(count + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return String::from_utf8(frame)
+                .map_err(|error| format!("daemon reply is not valid UTF-8: {error}"));
+        }
+    }
 }
 
 const WORKER_PREPARE_USAGE: &str = "usage: rabsd --worker-prepare <absolute-source-root> <spec.json> <new-absolute-bundle-directory>";
@@ -217,7 +530,42 @@ const WORKER_PREPARE_USAGE: &str = "usage: rabsd --worker-prepare <absolute-sour
 /// executable request. Bound it before capture and let the shared preparation
 /// path validate its fields and construct the sole source-manifest identity.
 fn prepare_from_arguments(args: &[String]) -> std::io::Result<serde_json::Value> {
-    use rabsd::coord::source_delivery::prepare_source_bundle;
+    prepare_from_arguments_with(args, |_| Ok(()))
+}
+
+/// The combined TLS build may reserve an ID before the immutable request is
+/// constructed. Standalone preparation keeps exact caller-supplied identities.
+fn prepare_from_arguments_with(
+    args: &[String],
+    before_capture: impl FnOnce(&mut serde_json::Value) -> std::io::Result<()>,
+) -> std::io::Result<serde_json::Value> {
+    prepare_from_arguments_using(
+        args,
+        before_capture,
+        rabsd::coord::source_delivery::prepare_source_bundle,
+    )
+}
+
+fn prepare_template_from_arguments(
+    args: &[String],
+    before_capture: impl FnOnce(&mut serde_json::Value) -> std::io::Result<()>,
+) -> std::io::Result<serde_json::Value> {
+    prepare_from_arguments_using(
+        args,
+        before_capture,
+        rabsd::coord::source_delivery::prepare_source_template,
+    )
+}
+
+fn prepare_from_arguments_using(
+    args: &[String],
+    before_capture: impl FnOnce(&mut serde_json::Value) -> std::io::Result<()>,
+    prepare: impl FnOnce(
+        &std::path::Path,
+        &serde_json::Value,
+        &std::path::Path,
+    ) -> std::io::Result<serde_json::Value>,
+) -> std::io::Result<serde_json::Value> {
     use rabsd::coord::worker_delivery::MAX_FRAME_BYTES;
     use std::io::{self, Read};
     use std::path::Path;
@@ -261,8 +609,9 @@ fn prepare_from_arguments(args: &[String]) -> std::io::Result<serde_json::Value>
             "specification exceeds request bound",
         ));
     }
-    let specification = serde_json::from_slice(&bytes)?;
-    prepare_source_bundle(Path::new(source), &specification, Path::new(destination))
+    let mut specification = serde_json::from_slice(&bytes)?;
+    before_capture(&mut specification)?;
+    prepare(Path::new(source), &specification, Path::new(destination))
 }
 
 /// Preparation has no execution side effects, even on error. Return a single
@@ -296,7 +645,54 @@ fn run_prepare(args: &[String]) -> i32 {
     }
 }
 
+fn telemetry_work(
+    coord: std::sync::Arc<rabsd::coord::live::CoordLive>,
+    tracker: std::sync::Arc<LiveObligationTracker>,
+) -> SubsystemWork {
+    Box::new(move |_cx, mut shutdown| {
+        Box::pin(async move {
+            let live_obligations = tracker.outstanding_count().to_string();
+            log_line(
+                "rabsd-telemetry-ready",
+                &[
+                    ("subsystems", "4"),
+                    ("outstanding_obligations", &live_obligations),
+                ],
+            );
+            shutdown.wait().await;
+            let stats = coord.l1_stats();
+            let remaining_obligations = tracker.outstanding_count().to_string();
+            let l1_hits = stats.hits.to_string();
+            let l1_misses = stats.misses.to_string();
+            let l1_evictions = stats.evictions.to_string();
+            let authority = if coord.authority().is_some() {
+                "active"
+            } else {
+                "none"
+            };
+            log_line(
+                "rabsd-telemetry-drain",
+                &[
+                    ("authority", authority),
+                    ("l1_hits", &l1_hits),
+                    ("l1_misses", &l1_misses),
+                    ("l1_evictions", &l1_evictions),
+                    ("outstanding_obligations", &remaining_obligations),
+                ],
+            );
+            Ok(())
+        })
+    })
+}
+
 fn main() {
+    if let Some(info) = rabs_protocol::release_authorization::build_info_for_args(
+        "rabsd",
+        std::env::args_os().skip(1),
+    ) {
+        println!("{info}");
+        return;
+    }
     let boot_started_at = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -309,6 +705,43 @@ fn main() {
                 "rabsd {VERSION} — RABS edge+coordinator daemon\n\
                  \n\
                  USAGE: rabsd [--version|--help|--check-config|--run-for-ms N]\n\
+                 CANONICAL LOCAL: rabsd --canonical-compile-local <profile.json>\n\
+                 Captures source/toolchain, then runs selected cargo check/build/clippy/doc/test/run/bench --offline --locked at canonical paths.\n\
+                 profile version canonical-compile-local-v1 requires source_root, toolchain_root, state_root,\n\
+                 operation_root and wrapper absolute paths; state/operation roots must already be private (0700).\n\
+                 Optional manifest (Cargo.toml), vendor or cargo_home_source, jobs (1), timeout_seconds (1800).\n\
+                 command is check (default), build, clippy, doc, test, run or bench; selection chooses packages, features, targets and profiles.\n\
+                 A check without selection means --lib; build, test --no-run and bench --no-run retain their completed target directory.\n\
+                 Clippy requires captured cargo-clippy/clippy-driver, supports no_deps and lint_args, and never serves lint action-cache hits.\n\
+                 Doc requires captured rustdoc, supports no_deps/document_private_items, and retains generated documentation in target_dir.\n\
+                 Test selection accepts doc, no_run, no_fail_fast, test_filter and literal test_args after --.\n\
+                 Tests/doctests execute on every request; doctests use captured rustdoc and failures retain Cargo's status.\n\
+                 Run selects one binary/example with literal run_args; Bench supports no_run, no_fail_fast, test_filter and test_args.\n\
+                 Run/Bench bodies execute every time; select stdin=closed for EOF or stdin_file for a captured source-relative file.\n\
+                 Omitted stdin inherits nonterminal input in standalone mode: use a pipe, file or /dev/null.\n\
+                 Linux namespaces and nightly Cargo unit-graph planning are required.\n\
+                 Test, Clippy, Run, Bench and selected build-script/proc-macro graphs require isolated workers for dependency cache authority.\n\
+                 Without a worker those units compile normally; source/HOME are read-only and networking is isolated.\n\
+                 External metadata and isolated worker archives use the evidence-gated cache; workspace crates compile normally.\n\
+                 This mode honors the configured build identity and release authorization policy.\n\
+                 CANONICAL SERVICE: rabsd --canonical-compile-service <service.json>\n\
+                 service version canonical-compile-service-v1 requires state_root, socket, max_roots and jobs_per_root.\n\
+                 Set service_socket in a canonical local profile to attach to that running service.\n\
+                 Independent builds share one coordinator and worker pool, with private targets and scoped cancellation.\n\
+                 Busy or unavailable services fail without local fallback. Run/Bench require explicit closed or captured-file stdin.\n\
+                 REMOTE CANONICAL SERVICE: rabsd --canonical-compile-remote-service <service.json>\n\
+                 service version canonical-compile-remote-service-v1 requires listen, state_root, input_root, operation_root,\n\
+                 wrapper, tls (ca/certificate/private_key), allowed_edge_pins, max_roots and jobs_per_root.\n\
+                 REMOTE CANONICAL CLIENT: rabsd --canonical-compile-remote <profile.json>\n\
+                 client version canonical-compile-remote-v1 requires coordinator, server_name, coordinator_pin, tls,\n\
+                 source_root, toolchain_root, staging_root, output_destination and settings (command/selection/jobs/env).\n\
+                 Captures inputs on the client, runs Cargo at the shared coordinator, and returns verified ordinary-file outputs.\n\
+                 Dedicated pinned mutual TLS and matching build identities are required; release policy cannot be downgraded.\n\
+                 State/input/operation roots and the client output parent must be private; output_destination must be new.\n\
+                 Returned outputs are limited to 512 MiB and 4096 files. Unsupported trees refuse without partial installation.\n\
+                 Check is the default; Run/Bench accept settings.stdin=closed or settings.stdin_file, never inherited client input.\n\
+                 Accepted operations reconnect within fixed deadlines while the same client and service survive; execution is never retried.\n\
+                 See docs/rabs-canonical-cargo.md for complete profiles, dependency-worker setup and output semantics.\n\
                  PREPARE: rabsd --worker-prepare <absolute-source-root> <spec.json> <new-absolute-bundle-directory>\n\
                  spec.json uses canonical-exec fields plus source_files, source_roots or cargo_source,\n\
                  instead of source_manifest or workspace_backing. Preparation does not build.\n\
@@ -318,13 +751,30 @@ fn main() {
                  Execute with --source-root <bundle>/source and <bundle>/request.json, not the old checkout.\n\
                  OPERATOR: rabsd --worker-exec-loopback <127.0.0.1:port> <worker> <request.json> <new-absolute-directory>\n\
                  SECURE: rabsd --worker-exec-tls <IP:port> <worker> <worker-spki-sha256> <request.json> <new-absolute-directory>\n\
-                 BUILD: rabsd --worker-build-tls [--resume] <IP:port> <worker> <worker-spki-sha256> <bundle> <delivery> <outputs>\n\
-                 BUILD LOCAL: rabsd --worker-build-loopback [--resume] <127.0.0.1:port> <worker> <bundle> <delivery> <outputs>\n\
+                 BUILD: rabsd --worker-build-tls [--replay-diagnostics] [--resume] <IP:port> <worker> <worker-spki-sha256> <bundle> <delivery> <outputs>\n\
+                 BUILD LOCAL: rabsd --worker-build-loopback [--replay-diagnostics] [--resume] <127.0.0.1:port> <worker> <bundle> <delivery> <outputs>\n\
+                 ATP OBJECT SERVE: rabsd --atp-object-serve --bind <IP:port> --cas-dir <abs-dir> --allow-pin <64-hex> [--seed-file <abs-path>...] [--max-sessions <N>]\n\
+                 ATP OBJECT FETCH: rabsd --atp-object-fetch --connect <host:port> --server-pin <64-hex> --cas-dir <abs-dir> --digest <64-hex> --total-bytes <N> [--j027-probes <N>]\n\
+                 CROSS-EDGE COORD: rabsd --cross-edge-coord-serve --edge-bind <IP:port> --worker-bind <IP:port> --cas-dir <abs-dir> --cluster-id <name> --allow-edge-pin <64-hex>... --allow-worker-pin <64-hex>... [--run-for-ms <N>]\n\
                  Build paths are absolute. Successful builds install every verified artifact into a new output tree.\n\
+                 --replay-diagnostics prints verified stdout/stderr on success or failure, with the JSON report on stderr.\n\
                  Repeating a complete build verifies local delivery and outputs without a worker; --resume never executes.\n\
+                 Combined TLS --prepare-from accepts request_id: \"allocate\" in local specifications only.\n\
+                 It durably reserves a worker ID under RABS_STATE_DIR and holds admission through dispatch.\n\
+                 Direct build bundles and result recovery keep their original assigned numeric request IDs.\n\
                  DAEMON JOB: rabsd --job-submit <id32hex> <listen-IP:port> <worker> <pin> <bundle> <delivery> <outputs>\n\
+                 CAPTURE AND QUEUE: rabsd --job-build [--live-stderr] --prepare-from <source-root> <spec.json> <id32hex> <listen-IP:port> <worker> <pin> <bundle> <delivery> <outputs>\n\
+                 POOL: rabsd --job-build [--live-stderr] --prepare-from <source-root> <spec.json> <id32hex> --worker-pool <pool.json> <bundle> <delivery> <outputs>\n\
+                 pool.json is an ordered array of {{address, worker, worker_spki_sha256}} for 1..32 pinned workers.\n\
+                 The daemon selects the least queued/running load once; recovery stays with that worker.\n\
+                 --job-build requires request_id: \"allocate\", captures immutable inputs, queues once, then replays verified diagnostics.\n\
+                 Worker IDs are assigned only when the daemon claims each job. Client exit does not cancel it; use --job-cancel.\n\
+                 Retry admission of that SAME saved template/ID: --job-submit-allocated <id32hex> <listen-IP:port> <worker> <pin> <bundle> <delivery> <outputs>\n\
+                 Retry the SAME pool intent: --job-submit-pool <id32hex> <pool.json> <bundle> <delivery> <outputs>\n\
                  Inspect/cancel: --job-status <id32hex> | --job-cancel <id32hex>\n\
-                 Wait and replay diagnostics: --job-wait <id32hex> [timeout-seconds]\n\
+                 Wait and replay diagnostics: --job-wait [--live-stderr] <id32hex> [timeout-seconds]\n\
+                 --live-stderr shows a bounded whole-Cargo stderr prefix while running, then verifies it before replaying the exact suffix.\n\
+                 Cargo stdout and artifact readiness remain withheld until verified completion and installation. A gap defers stderr; a failed console write never retries.\n\
                  Follow live NDJSON previews: --job-follow <id32hex> [timeout-seconds]\n\
                  Recover: --job-resume <id32hex> <new-delivery> [old-prefix-directory]\n\
                  Confirm release: --job-acknowledge <id32hex> <owned-delivery>\n\
@@ -337,9 +787,157 @@ fn main() {
                  Runs until SIGTERM/SIGINT; prints the obligation-accounted\n\
                  shutdown receipt (JSON) as its final stdout line.\n\
                  Config: [rabs] table ($RABS_CONFIG or ~/.config/rch/config.toml);\n\
-                 env: RABS_SOCKET_PATH, RABS_LOG_LEVEL."
+                 prepared_concurrency = 4 controls 1..32 owned execution/recovery slots.\n\
+                 env: RABS_SOCKET_PATH, RABS_LOG_LEVEL, RABS_PREPARED_CONCURRENCY, RABS_CI_PREWARM_POLICY.\n\
+                 SPECULATION / PREWARM:\n\
+                   --speculation-status                Query live pressure, ROI panel, and default-on posture\n\
+                   --speculation-gate [request.json]   Record latency/pressure sample and evaluate default-on gate\n\
+                   --git-prewarm <event.json>          Trigger post-checkout/post-merge/CI-push critical-path prewarm\n\
+                   --ci-prewarm-promote <claim.json>   Submit a signed S011 CI canonical prewarm trust-tier claim"
             );
             return;
+        }
+        Some(
+            remote_mode @ ("--canonical-compile-remote-service" | "--canonical-compile-remote"),
+        ) => {
+            if args.len() != 2 {
+                report_canonical_error(format_args!("usage: rabsd {remote_mode} <profile.json>"));
+                std::process::exit(2);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let config = match load_config() {
+                    Ok(config) => config,
+                    Err(error) => {
+                        report_canonical_error(format_args!("rabsd: {error}"));
+                        std::process::exit(2);
+                    }
+                };
+                use rabs_protocol::subscriber_interest::ChildTermination;
+
+                let path = std::path::Path::new(&args[1]);
+                let result = if remote_mode == "--canonical-compile-remote-service" {
+                    rabsd::coord::canonical_local::remote_service::run_service_profile(
+                        path,
+                        config.release_authorization,
+                        config.build_identity,
+                    )
+                    .map(|()| ChildTermination::Exited(0))
+                } else {
+                    rabsd::coord::canonical_local::remote_service::run_client_profile(
+                        path,
+                        config.release_authorization,
+                        config.build_identity,
+                    )
+                };
+                let termination = match result {
+                    Ok(termination) => termination,
+                    Err(error) => {
+                        report_canonical_error(format_args!("rabsd {remote_mode}: {error}"));
+                        ChildTermination::Exited(
+                            if error.kind() == std::io::ErrorKind::InvalidInput {
+                                2
+                            } else {
+                                1
+                            },
+                        )
+                    }
+                };
+                rabsd::coord::canonical_local::exit_like(termination);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                report_canonical_error(format_args!("rabsd {remote_mode} requires Linux support"));
+                std::process::exit(2);
+            }
+        }
+        Some("--canonical-compile-service") => {
+            if args.len() != 2 {
+                report_canonical_error(format_args!(
+                    "usage: rabsd --canonical-compile-service <service.json>"
+                ));
+                std::process::exit(2);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let config = match load_config() {
+                    Ok(config) => config,
+                    Err(error) => {
+                        report_canonical_error(format_args!("rabsd: {error}"));
+                        std::process::exit(2);
+                    }
+                };
+                let result = rabsd::coord::canonical_local::service::run_service_profile(
+                    std::path::Path::new(&args[1]),
+                    config.release_authorization,
+                    config.build_identity,
+                );
+                let code = match result {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        report_canonical_error(format_args!("rabsd canonical service: {error}"));
+                        if error.kind() == std::io::ErrorKind::InvalidInput {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                };
+                std::process::exit(code);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                report_canonical_error(format_args!(
+                    "rabsd canonical service requires Linux namespace support"
+                ));
+                std::process::exit(2);
+            }
+        }
+        Some("--canonical-compile-local") => {
+            if args.len() != 2 {
+                report_canonical_error(format_args!(
+                    "usage: rabsd --canonical-compile-local <profile.json>"
+                ));
+                std::process::exit(2);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let config = match load_config() {
+                    Ok(config) => config,
+                    Err(error) => {
+                        report_canonical_error(format_args!("rabsd: {error}"));
+                        std::process::exit(2);
+                    }
+                };
+                let result = rabsd::coord::canonical_local::run_profile_with_release(
+                    std::path::Path::new(&args[1]),
+                    config.release_authorization,
+                    config.build_identity,
+                );
+                let termination = match result {
+                    Ok(termination) => termination,
+                    Err(error) => {
+                        report_canonical_error(format_args!(
+                            "rabsd canonical compilation: {error}"
+                        ));
+                        rabs_protocol::subscriber_interest::ChildTermination::Exited(
+                            if error.kind() == std::io::ErrorKind::InvalidInput {
+                                2
+                            } else {
+                                1
+                            },
+                        )
+                    }
+                };
+                rabsd::coord::canonical_local::exit_like(termination);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                report_canonical_error(format_args!(
+                    "rabsd canonical check requires Linux namespace support"
+                ));
+                std::process::exit(2);
+            }
         }
         Some("--worker-prepare") => {
             std::process::exit(run_prepare(&args[1..]));
@@ -356,8 +954,20 @@ fn main() {
         Some("--worker-build-tls") => {
             std::process::exit(worker_exec::run_build_tls(&args[1..]));
         }
+        Some("--atp-object-serve") => {
+            std::process::exit(worker_exec::run_atp_object_serve(&args[1..]));
+        }
+        Some("--atp-object-fetch") => {
+            std::process::exit(worker_exec::run_atp_object_fetch(&args[1..]));
+        }
+        Some("--cross-edge-coord-serve") => {
+            std::process::exit(worker_exec::run_cross_edge_coord_serve(&args[1..]));
+        }
         Some(
-            "--job-submit"
+            "--job-build"
+            | "--job-submit"
+            | "--job-submit-allocated"
+            | "--job-submit-pool"
             | "--job-status"
             | "--job-wait"
             | "--job-follow"
@@ -369,7 +979,9 @@ fn main() {
             let config = match load_config() {
                 Ok(config) => config,
                 Err(error) => {
-                    eprintln!("rabsd: config error: {error}");
+                    prepared_jobs::report_client_error(format_args!(
+                        "rabsd: config error: {error}"
+                    ));
                     std::process::exit(1);
                 }
             };
@@ -381,30 +993,156 @@ fn main() {
         }
         Some("--coord-status") => {
             // Live query over the real socket: connect, hello, status.
-            use std::io::{BufRead, BufReader, Write};
             let config = load_config().unwrap_or_default();
-            let stream = std::os::unix::net::UnixStream::connect(&config.socket_path);
-            let Ok(mut stream) = stream else {
-                eprintln!("rabsd: no daemon at {}", config.socket_path);
-                std::process::exit(1);
-            };
-            let hello = "{\"kind\":\"hello\",\
-                \"transport\":{\"minimum_compatible\":1,\"current\":1},\
-                \"application\":{\"minimum_compatible\":1,\"current\":1}}";
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut line = String::new();
-            let ok = stream.write_all(hello.as_bytes()).is_ok()
-                && stream.write_all(b"\n").is_ok()
-                && reader.read_line(&mut line).is_ok()
-                && line.contains("hello-ok")
-                && stream.write_all(b"{\"kind\":\"status\"}\n").is_ok();
-            line.clear();
-            if !ok || reader.read_line(&mut line).is_err() {
-                eprintln!("rabsd: status query failed");
-                std::process::exit(1);
+            match daemon_json_exchange(&config.socket_path, &serde_json::json!({"kind": "status"}))
+            {
+                Ok(reply) => {
+                    println!("{reply}");
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
+                    std::process::exit(1);
+                }
             }
-            print!("{line}");
-            return;
+        }
+        Some("--speculation-status") => {
+            if args.len() != 1 {
+                eprintln!("usage: rabsd --speculation-status");
+                std::process::exit(2);
+            }
+            let config = match load_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("rabsd: config error: {error}");
+                    std::process::exit(1);
+                }
+            };
+            match daemon_json_exchange(
+                &config.socket_path,
+                &serde_json::json!({"kind": "speculation-status"}),
+            ) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("kind")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|k| k == "refusal")
+                        })
+                        .unwrap_or(false);
+                    if refused {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("--speculation-gate") => {
+            if args.len() > 2 {
+                eprintln!("usage: rabsd --speculation-gate [request.json]");
+                std::process::exit(2);
+            }
+            let mut request = if let Some(path) = args.get(1) {
+                match read_bounded_cli_json(std::path::Path::new(path)) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        eprintln!("rabsd --speculation-gate: {error}");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                serde_json::json!({})
+            };
+            let Some(map) = request.as_object_mut() else {
+                eprintln!("rabsd --speculation-gate: request JSON must be an object");
+                std::process::exit(2);
+            };
+            map.insert("kind".to_owned(), serde_json::json!("speculation-gate"));
+            let config = match load_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("rabsd: config error: {error}");
+                    std::process::exit(1);
+                }
+            };
+            match daemon_json_exchange(&config.socket_path, &request) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("kind")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|k| k == "refusal")
+                        })
+                        .unwrap_or(false);
+                    if refused {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(trigger @ ("--git-prewarm" | "--ci-prewarm-promote")) => {
+            if args.len() != 2 {
+                eprintln!("usage: rabsd {trigger} <payload.json>");
+                std::process::exit(2);
+            }
+            let mut request = match read_bounded_cli_json(std::path::Path::new(&args[1])) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("rabsd {trigger}: {error}");
+                    std::process::exit(2);
+                }
+            };
+            let Some(map) = request.as_object_mut() else {
+                eprintln!("rabsd {trigger}: payload JSON must be an object");
+                std::process::exit(2);
+            };
+            let kind = if trigger == "--git-prewarm" {
+                "git-prewarm"
+            } else {
+                "ci-prewarm-promote"
+            };
+            map.insert("kind".to_owned(), serde_json::json!(kind));
+            let config = match load_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("rabsd: config error: {error}");
+                    std::process::exit(1);
+                }
+            };
+            match daemon_json_exchange(&config.socket_path, &request) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("kind")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|k| k == "refusal")
+                        })
+                        .unwrap_or(false);
+                    if refused {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
+                    std::process::exit(1);
+                }
+            }
         }
         Some("--shadow-report") => {
             let state_dir = std::env::var("RABS_STATE_DIR")
@@ -422,9 +1160,22 @@ fn main() {
         }
         Some("--check-config") => match load_config() {
             Ok(config) => {
+                let release_mode = match config.release_authorization {
+                    rabs_protocol::release_authorization::ReleaseAuthorizationMode::Advisory => {
+                        "advisory"
+                    }
+                    rabs_protocol::release_authorization::ReleaseAuthorizationMode::Required => {
+                        "required"
+                    }
+                };
                 println!(
-                    "{{\"v\":1,\"kind\":\"rabsd-config\",\"socket_path\":\"{}\",\"log_level\":\"{}\",\"live_dependency\":{}}}",
-                    config.socket_path, config.log_level, config.live_dependency
+                    "{{\"v\":1,\"kind\":\"rabsd-config\",\"socket_path\":\"{}\",\"log_level\":\"{}\",\"prepared_concurrency\":{},\"live_dependency\":{},\"build_identity\":\"{}\",\"release_authorization\":\"{}\"}}",
+                    config.socket_path,
+                    config.log_level,
+                    config.prepared_concurrency.get(),
+                    config.live_dependency,
+                    config.build_identity.replace('"', "'"),
+                    release_mode
                 );
                 return;
             }
@@ -454,7 +1205,7 @@ fn main() {
     let config = match load_config() {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("rabsd: config error: {error}");
+            report_canonical_error(format_args!("rabsd: config error: {error}"));
             std::process::exit(1);
         }
     };
@@ -462,8 +1213,13 @@ fn main() {
         "rabsd-boot",
         &[
             ("version", VERSION),
+            ("build_identity", &config.build_identity),
             ("socket_path", &config.socket_path),
             ("log_level", &config.log_level),
+            (
+                "prepared_concurrency",
+                &config.prepared_concurrency.get().to_string(),
+            ),
             (
                 "live_dependency",
                 if config.live_dependency { "on" } else { "off" },
@@ -484,18 +1240,24 @@ fn main() {
     // that may commit (I8/I9/I10) — publishes through it. A failed mount
     // is carried into the janitor region so it still lands in the
     // shutdown receipt as that region's abandoned obligation.
-    let mounted =
-        rabsd::janitor::store::mount_and_reconcile(&state_dir.join("cas")).map(std::sync::Arc::new);
+    let mounted = prepare_state_directory(&state_dir)
+        .map_err(|error| format!("state root {}: {error}", state_dir.display()))
+        .and_then(|()| rabsd::janitor::store::mount_and_reconcile(&state_dir.join("cas")))
+        .map(std::sync::Arc::new);
     // The live coordinator (S6): shared edge<->coord in-process, with
     // the structural authority split intact — the coord region owns its
     // availability; the edge only consults it.
-    let coord = std::sync::Arc::new(match &mounted {
-        Ok(cas) => rabsd::coord::live::CoordLive::with_cas(std::sync::Arc::clone(cas)),
-        Err(_) => rabsd::coord::live::CoordLive::new(),
-    });
+    let coord = std::sync::Arc::new(
+        match &mounted {
+            Ok(cas) => rabsd::coord::live::CoordLive::with_cas(std::sync::Arc::clone(cas)),
+            Err(_) => rabsd::coord::live::CoordLive::new(),
+        }
+        .with_release_authorization(&config.build_identity, config.release_authorization),
+    );
     let prepared_operations = if mounted.is_ok() {
-        match rabsd::coord::prepared_operation::PreparedOperationStore::open(
+        match rabsd::coord::prepared_operation::PreparedOperationStore::open_with_concurrency(
             &state_dir.join("prepared-operations"),
+            config.prepared_concurrency,
         ) {
             Ok(operations) => Some(operations),
             Err(error) => {
@@ -509,6 +1271,30 @@ fn main() {
     } else {
         None
     };
+    let ci_prewarm = match std::env::var("RABS_CI_PREWARM_POLICY") {
+        Ok(path) if !path.trim().is_empty() => {
+            match rabsd::edge::server::CiPrewarmAuthority::from_json_file(
+                std::sync::Arc::clone(&coord),
+                std::path::Path::new(path.trim()),
+            ) {
+                Ok(authority) => Some(std::sync::Arc::new(authority)),
+                Err(error) => {
+                    report_canonical_error(format_args!(
+                        "rabsd: invalid RABS_CI_PREWARM_POLICY: {error}"
+                    ));
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            report_canonical_error(format_args!(
+                "rabsd: RABS_CI_PREWARM_POLICY must be valid UTF-8"
+            ));
+            std::process::exit(1);
+        }
+    };
+    let obligation_tracker = std::sync::Arc::new(LiveObligationTracker::new());
     let coord_work =
         prepared_jobs::coord_work(std::sync::Arc::clone(&coord), prepared_operations.clone());
     let options = DaemonRunOptions {
@@ -526,9 +1312,14 @@ fn main() {
                         &coord,
                     ))
                 }),
+                ci_prewarm,
             },
         )),
         coord_work: Some(coord_work),
+        telemetry_work: Some(telemetry_work(
+            std::sync::Arc::clone(&coord),
+            std::sync::Arc::clone(&obligation_tracker),
+        )),
         // W1 (bd-hfhq2): the janitor region owns the mounted, fail-closed
         // reconciled store for the daemon lifetime — INCLUDING the GC
         // sweep + quota evidence (advisory; escalation belongs to the
@@ -539,6 +1330,7 @@ fn main() {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok()),
         )),
+        obligation_tracker: Some(obligation_tracker),
         ..DaemonRunOptions::default()
     };
     match run_daemon(options) {
@@ -549,12 +1341,106 @@ fn main() {
                     &[("prior_incarnation", "died-unclean (boot marker present)")],
                 );
             }
-            println!("{}", receipt.to_json_line());
-            std::process::exit(i32::from(!receipt.clean()));
+            let delivered = write_shutdown_receipt(&receipt.to_json_line());
+            if let Err(error) = &delivered {
+                report_canonical_error(format_args!(
+                    "rabsd: shutdown receipt delivery failed after ownership drained: {error}"
+                ));
+            }
+            std::process::exit(i32::from(!receipt.clean() || delivered.is_err()));
         }
         Err(error) => {
-            eprintln!("rabsd: {error}");
+            report_canonical_error(format_args!("rabsd: {error}"));
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod doctor_probe_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    #[test]
+    fn concurrent_probes_preserve_preexisting_file_and_symlink_target() {
+        let root = tempfile::tempdir().unwrap();
+        let old_probe = root.path().join(".doctor-probe");
+        let retained = root.path().join("retained");
+        std::fs::write(&retained, b"caller data").unwrap();
+        symlink(&retained, &old_probe).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    probe_state_directory(root.path()).unwrap();
+                });
+            }
+        });
+        assert_eq!(std::fs::read_link(&old_probe).unwrap(), retained);
+        assert_eq!(std::fs::read(retained).unwrap(), b"caller data");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    fn probe_replies(hello: &[u8], status: Option<&[u8]>) -> bool {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let path = root.path().join("sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut peer = BufReader::new(listener.accept().unwrap().0);
+                peer.get_ref()
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = String::new();
+                peer.read_line(&mut request).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&request).unwrap()["kind"],
+                    "hello"
+                );
+                peer.get_mut().write_all(hello).unwrap();
+                if let Some(status) = status {
+                    request.clear();
+                    peer.read_line(&mut request).unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&request).unwrap()["kind"],
+                        "status"
+                    );
+                    // An oversized reply may be refused before its final bytes.
+                    let _ = peer.get_mut().write_all(status);
+                }
+            });
+            probe_daemon(path.to_str().unwrap())
+        })
+    }
+
+    #[test]
+    fn doctor_requires_complete_compatible_hello_and_status_frames() {
+        let hello = b"{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n";
+        let status = b"{\"kind\":\"coord-status\",\"v\":1,\"available\":true}\n";
+        assert!(probe_replies(hello, Some(status)));
+        assert!(probe_replies(
+            hello,
+            Some(b"{\"kind\":\"coord-status\",\"v\":1,\"available\":false}\n")
+        ));
+        for invalid in [
+            b"error: hello-ok\n".as_slice(),
+            b"{\"kind\":\"error\",\"message\":\"hello-ok\"}\n",
+            b"{\"kind\":\"hello-ok\",\"transport\":2,\"application\":1}\n",
+        ] {
+            assert!(!probe_replies(invalid, None));
+        }
+        for invalid in [
+            b"error: coord-status\n".as_slice(),
+            b"{\"kind\":\"coord-status\"}\n",
+            b"{\"kind\":\"coord-status\",\"v\":1,\"available\":\"true\"}\n",
+            b"{\"kind\":\"coord-status\",\"v\":1,\"available\":true}",
+        ] {
+            assert!(!probe_replies(hello, Some(invalid)));
+        }
+        let mut oversized = vec![b' '; 128 * 1024];
+        oversized.extend_from_slice(status);
+        assert!(!probe_replies(hello, Some(&oversized)));
     }
 }

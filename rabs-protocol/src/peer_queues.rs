@@ -89,10 +89,37 @@ impl PeerQueue {
         }
     }
 
+    /// Configured queue limits.
+    #[must_use]
+    pub const fn limits(&self) -> PeerQueueLimits {
+        self.limits
+    }
+
+    /// Number of committed messages currently waiting in the queue.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// Whether no committed messages are waiting in the queue.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queued.is_empty()
+    }
+
+    /// Total reserved + committed messages currently attributed to `lane`.
+    #[must_use]
+    pub fn lane_count(&self, lane: Lane) -> usize {
+        self.queued.iter().filter(|q| q.lane == lane).count()
+            + self.reservations.iter().filter(|r| r.lane == lane).count()
+    }
+
     /// Total bytes in use (reserved + committed).
     #[must_use]
     pub fn in_use_bytes(&self) -> u64 {
-        self.reserved_bytes + self.queued.iter().map(|q| q.bytes).sum::<u64>()
+        self.queued
+            .iter()
+            .fold(self.reserved_bytes, |acc, q| acc.saturating_add(q.bytes))
     }
 
     /// Reserve capacity. Nonblocking: over-limit is a typed refusal
@@ -103,7 +130,7 @@ impl PeerQueue {
     /// [`RefusalReceipt`] naming the limit.
     pub fn reserve(&mut self, bytes: u64, lane: Lane) -> Result<Reservation, RefusalReceipt> {
         let in_use = self.in_use_bytes();
-        if in_use + bytes > self.limits.max_bytes {
+        if in_use.saturating_add(bytes) > self.limits.max_bytes {
             return Err(RefusalReceipt {
                 limit: "max_bytes",
                 requested_bytes: bytes,
@@ -123,7 +150,7 @@ impl PeerQueue {
             lane,
         };
         self.next_id += 1;
-        self.reserved_bytes += bytes;
+        self.reserved_bytes = self.reserved_bytes.saturating_add(bytes);
         self.reservations.push(reservation);
         Ok(reservation)
     }
@@ -135,11 +162,11 @@ impl PeerQueue {
             .iter()
             .position(|r| r.id == reservation.id)
         {
-            self.reservations.remove(pos);
-            self.reserved_bytes -= reservation.bytes;
+            let removed = self.reservations.remove(pos);
+            self.reserved_bytes = self.reserved_bytes.saturating_sub(removed.bytes);
             self.queued.push(Queued {
-                lane: reservation.lane,
-                bytes: reservation.bytes,
+                lane: removed.lane,
+                bytes: removed.bytes,
                 payload,
                 order: self.next_order,
             });
@@ -149,25 +176,41 @@ impl PeerQueue {
 
     /// Abort a reservation (producer failed): capacity returns.
     pub fn abort(&mut self, reservation: Reservation) {
-        if let Some(pos) = self
-            .reservations
-            .iter()
-            .position(|r| r.id == reservation.id)
-        {
-            self.reservations.remove(pos);
-            self.reserved_bytes -= reservation.bytes;
-        }
+        let _ = self.abort_checked(reservation);
     }
 
-    /// Dequeue the next message: highest lane first, FIFO within.
-    pub fn dequeue(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn abort_checked(&mut self, reservation: Reservation) -> Option<Reservation> {
+        let pos = self
+            .reservations
+            .iter()
+            .position(|r| r.id == reservation.id)?;
+        let removed = self.reservations.remove(pos);
+        self.reserved_bytes = self.reserved_bytes.saturating_sub(removed.bytes);
+        Some(removed)
+    }
+
+    /// Highest-priority lane among committed queued messages, if any.
+    #[must_use]
+    pub fn peek_lane(&self) -> Option<Lane> {
+        self.queued.iter().map(|q| q.lane).min()
+    }
+
+    /// Dequeue the next message along with its priority lane: highest lane
+    /// first, FIFO within a lane.
+    pub fn dequeue_with_lane(&mut self) -> Option<(Lane, Vec<u8>)> {
         let best = self
             .queued
             .iter()
             .enumerate()
             .min_by_key(|(_, q)| (q.lane, q.order))
             .map(|(i, _)| i)?;
-        Some(self.queued.remove(best).payload)
+        let item = self.queued.remove(best);
+        Some((item.lane, item.payload))
+    }
+
+    /// Dequeue the next message: highest lane first, FIFO within.
+    pub fn dequeue(&mut self) -> Option<Vec<u8>> {
+        self.dequeue_with_lane().map(|(_, payload)| payload)
     }
 }
 
@@ -254,5 +297,35 @@ mod tests {
             ],
             "control first, FIFO within each lane"
         );
+    }
+
+    #[test]
+    fn commit_and_abort_use_authoritative_reservation_record() {
+        let mut queue = PeerQueue::new(limits());
+        let bulk = queue.reserve(400, Lane::Bulk).unwrap();
+        let mutated_commit = Reservation {
+            id: bulk.id,
+            bytes: 1,
+            lane: Lane::Control,
+        };
+        queue.commit(mutated_commit, vec![0xAA; 400]);
+        // Authoritative 400-byte Bulk accounting is preserved despite mutated copy.
+        assert_eq!(queue.in_use_bytes(), 400);
+        assert_eq!(queue.lane_count(Lane::Bulk), 1);
+        assert_eq!(queue.lane_count(Lane::Control), 0);
+        assert_eq!(
+            queue.dequeue_with_lane(),
+            Some((Lane::Bulk, vec![0xAA; 400]))
+        );
+
+        let other = queue.reserve(300, Lane::Interactive).unwrap();
+        let mutated_abort = Reservation {
+            id: other.id,
+            bytes: 999,
+            lane: Lane::Bulk,
+        };
+        let removed = queue.abort_checked(mutated_abort).expect("id matched");
+        assert_eq!(removed, other);
+        assert_eq!(queue.in_use_bytes(), 0);
     }
 }

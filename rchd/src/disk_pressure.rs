@@ -7,10 +7,11 @@
 
 use crate::telemetry::TelemetryStore;
 use crate::workers::{WorkerPool, WorkerState};
-use chrono::Utc;
+use anyhow::Context;
 use rch_common::WorkerCapabilities;
 use rch_telemetry::protocol::ReceivedTelemetry;
 use serde::Serialize;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -80,8 +81,9 @@ pub struct PressureAssessment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_free_ratio: Option<f64>,
     /// Free GB on the filesystem holding build trees, when the worker reports
-    /// it separately from the tightest mount (GH #78). Sizes capacity only;
-    /// `state` is still classified from `disk_free_gb`.
+    /// it separately from the tightest mount (GH #78). It sizes capacity, and
+    /// when `/tmp` is the tightest mount it is also the disk the full pressure
+    /// rules judge, while `/tmp` gets a free-space floor (GH #117).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_disk_free_gb: Option<f64>,
     /// Total GB of the filesystem reported in `build_disk_free_gb`.
@@ -98,6 +100,10 @@ pub struct PressureAssessment {
     pub telemetry_age_secs: Option<u64>,
     /// Whether telemetry sample is fresh per policy threshold.
     pub telemetry_fresh: bool,
+    /// Retain the original sample time across disk-only reevaluations. Rounded
+    /// public ages must not accumulate error or renew old memory/I/O evidence.
+    #[serde(skip)]
+    pub(crate) telemetry_received_at_unix_ms: Option<i64>,
     /// Epoch milliseconds when this policy decision was evaluated.
     pub evaluated_at_unix_ms: i64,
 }
@@ -118,6 +124,7 @@ impl Default for PressureAssessment {
             memory_pressure: None,
             telemetry_age_secs: None,
             telemetry_fresh: false,
+            telemetry_received_at_unix_ms: None,
             evaluated_at_unix_ms: current_unix_ms(),
         }
     }
@@ -160,6 +167,10 @@ pub struct DiskCapacityObservation {
     observed_at: Instant,
     generation: u64,
     current_generation: Arc<AtomicU64>,
+    /// Transport failures can be reported by historical owners without going
+    /// through the current WorkerState. Bind that shared endpoint epoch too.
+    transport_generation: u64,
+    current_transport_generation: Arc<AtomicU64>,
 }
 
 impl DiskCapacityObservation {
@@ -168,20 +179,14 @@ impl DiskCapacityObservation {
         capabilities: &WorkerCapabilities,
         generation: u64,
         current_generation: Arc<AtomicU64>,
+        transport_generation: u64,
+        current_transport_generation: Arc<AtomicU64>,
         observed_at: Instant,
     ) -> Option<Self> {
         // Pressure may describe /tmp instead of build storage. Older workers
         // without an explicit complete build-root sample cannot prove this
-        // opt-in contract, even if their generic disk report looks healthy.
-        let (Some(free), Some(total)) = (
-            capabilities.build_disk_free_gb,
-            capabilities.build_disk_total_gb,
-        ) else {
-            return None;
-        };
-        if !free.is_finite() || !total.is_finite() || total <= 0.0 || free < 0.0 || free > total {
-            return None;
-        }
+        // build budget, even if their generic disk report looks healthy.
+        let (free, _) = capabilities.measured_build_disk_gb()?;
         Some(Self {
             worker_id,
             // Worker df probes divide KiB by 1024²: these legacy *_gb fields
@@ -190,7 +195,15 @@ impl DiskCapacityObservation {
             observed_at,
             generation,
             current_generation,
+            transport_generation,
+            current_transport_generation,
         })
+    }
+
+    fn generations_are_current(&self) -> bool {
+        self.current_generation.load(Ordering::Acquire) == self.generation
+            && self.current_transport_generation.load(Ordering::Acquire)
+                == self.transport_generation
     }
 
     /// Free build-disk GiB, only while this sample is the worker's current,
@@ -199,8 +212,8 @@ impl DiskCapacityObservation {
         (self.worker_id == worker_id
             && self.observed_at.elapsed()
                 <= DiskPressurePolicyConfig::default().telemetry_stale_after
-            && self.current_generation.load(Ordering::Acquire) == self.generation)
-            .then_some(self.free_gib)
+            && self.generations_are_current())
+        .then_some(self.free_gib)
     }
 
     pub(crate) fn observed_at(&self) -> Instant {
@@ -218,6 +231,8 @@ impl DiskCapacityObservation {
             },
             1,
             Arc::new(AtomicU64::new(1)),
+            1,
+            Arc::new(AtomicU64::new(1)),
             Instant::now(),
         )
         .unwrap();
@@ -226,13 +241,18 @@ impl DiskCapacityObservation {
     }
 }
 
-/// Explicit additional build space, including the operator's margin. Active
+/// Guarded additional build space and the worker's reserve floor. Active
 /// reservations remain whole even when observed free space has already fallen;
 /// that conservative double counting avoids treating consumed bytes as a release.
 #[derive(Debug, Clone, Default)]
 pub struct DiskHeadroomAdmission {
     pub requested_gib: u32,
+    /// Charge the largest active floor once for the worker, not once per job.
+    pub floor_gib: u64,
     pub capacity: Option<DiskCapacityObservation>,
+    /// The allowance may only be used after the worker matches a retained
+    /// pool. This condition follows the reservation into durable ownership.
+    pub warm_policy: Option<rch_common::BuildDiskWarmPolicy>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +260,32 @@ pub(crate) enum DiskHeadroomRejection {
     Unknown,
     Stale,
     Insufficient { free_gib: u64, required_gib: u64 },
+}
+
+/// Advisory waiting classification. Only `Available` can fund admission;
+/// hypothetical capacity after other owners retire never releases their budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskHeadroomAvailability {
+    Available,
+    Reserved(DiskHeadroomRejection),
+    AwaitingProbe(DiskHeadroomRejection),
+    Unavailable(DiskHeadroomRejection),
+}
+
+impl DiskHeadroomAvailability {
+    pub(crate) fn rejection(self) -> Option<DiskHeadroomRejection> {
+        match self {
+            Self::Available => None,
+            Self::Reserved(reason) | Self::AwaitingProbe(reason) | Self::Unavailable(reason) => {
+                Some(reason)
+            }
+        }
+    }
+
+    pub(crate) fn can_wait(self, existing_waiter: bool) -> bool {
+        matches!(self, Self::Reserved(_))
+            || (existing_waiter && matches!(self, Self::AwaitingProbe(_)))
+    }
 }
 
 impl DiskHeadroomRejection {
@@ -255,9 +301,9 @@ impl DiskHeadroomRejection {
 impl std::fmt::Display for DiskHeadroomRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unknown => f.write_str("declared disk headroom requires a valid live capacity sample and durable budget accounting"),
-            Self::Stale => f.write_str("declared disk headroom capacity sample expired, was superseded, or requires a probe after budget release"),
-            Self::Insufficient { free_gib, required_gib } => write!(f, "declared disk headroom requires {required_gib} GiB including active reservations; worker reported {free_gib} GiB free"),
+            Self::Unknown => f.write_str("build disk headroom requires a valid live capacity sample and durable budget accounting"),
+            Self::Stale => f.write_str("build disk headroom capacity sample expired, was superseded, or requires a probe after budget release"),
+            Self::Insufficient { free_gib, required_gib } => write!(f, "build disk headroom requires {required_gib} GiB including active reservations and the reserve floor; worker reported {free_gib} GiB free"),
         }
     }
 }
@@ -274,14 +320,20 @@ impl DiskHeadroomAdmission {
 
     /// Releasing a budget does not imply its bytes became free. A new probe
     /// must start strictly after completion before its capacity can fund
-    /// another declared build, including probes still in flight at completion.
+    /// another build, including probes still in flight at completion.
     pub(crate) fn check_after_completion(
         &self,
         worker_id: &str,
         reserved_gib: u64,
         capacity_after: Option<Instant>,
     ) -> Result<(), DiskHeadroomRejection> {
-        if self.requested_gib == 0 {
+        if self.warm_policy.is_some_and(|policy| {
+            !policy
+                .valid_for_budget(u64::from(self.requested_gib) * rch_common::BuildDiskBudget::GIB)
+        }) {
+            return Err(DiskHeadroomRejection::Unknown);
+        }
+        if self.requested_gib == 0 && self.floor_gib == 0 {
             return Ok(());
         }
         let capacity = self
@@ -291,12 +343,14 @@ impl DiskHeadroomAdmission {
             .ok_or(DiskHeadroomRejection::Unknown)?;
         if capacity.observed_at.elapsed()
             > DiskPressurePolicyConfig::default().telemetry_stale_after
-            || capacity.current_generation.load(Ordering::Acquire) != capacity.generation
+            || !capacity.generations_are_current()
             || capacity_after.is_some_and(|cutoff| capacity.observed_at <= cutoff)
         {
             return Err(DiskHeadroomRejection::Stale);
         }
-        let required_gib = reserved_gib.checked_add(u64::from(self.requested_gib));
+        let required_gib = reserved_gib
+            .checked_add(u64::from(self.requested_gib))
+            .and_then(|required| required.checked_add(self.floor_gib));
         if required_gib.is_none_or(|required| required > capacity.free_gib) {
             return Err(DiskHeadroomRejection::Insufficient {
                 free_gib: capacity.free_gib,
@@ -365,7 +419,7 @@ impl DiskSlotPolicy {
 }
 
 /// Policy thresholds for pressure classification.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiskPressurePolicyConfig {
     /// Poll cadence for monitor evaluations.
     pub poll_interval: Duration,
@@ -377,11 +431,20 @@ pub struct DiskPressurePolicyConfig {
     pub critical_free_gb: f64,
     /// Warning free-ratio threshold.
     pub warning_free_ratio: f64,
+    /// Optional absolute cap on the warning ratio rule. Independent absolute
+    /// floors, critical pressure and per-build admission remain enforced.
+    pub warning_free_ratio_cap_gb: Option<f64>,
     /// Critical free-ratio threshold.
     pub critical_free_ratio: f64,
     /// When set, the critical ratio rule applies only at or below this many
-    /// free GB (`[selection] disk_critical_ratio_cap_gb`, bd-xxck3).
+    /// free GiB (`[selection] disk_critical_ratio_cap_gb`). The default cap
+    /// avoids zeroing large disks with ample absolute capacity (bd-lnbuz).
+    /// `None` explicitly retains the unconditional ratio rule.
     pub critical_free_ratio_cap_gb: Option<f64>,
+    /// A `/tmp` that is the tightest mount but holds no build trees is
+    /// Critical only below this many free GB; its ratio rules give at most
+    /// Warning (GH #117).
+    pub tmp_critical_free_gb: f64,
     /// Warning disk I/O saturation threshold.
     pub warning_disk_io_util_pct: f64,
     /// Critical disk I/O saturation threshold.
@@ -394,14 +457,17 @@ pub struct DiskPressurePolicyConfig {
 
 impl Default for DiskPressurePolicyConfig {
     fn default() -> Self {
+        let selection = rch_common::SelectionConfig::default();
         Self {
             poll_interval: Duration::from_secs(30),
             telemetry_stale_after: Duration::from_secs(90),
             warning_free_gb: 25.0,
             critical_free_gb: 10.0,
-            warning_free_ratio: 0.12,
-            critical_free_ratio: 0.05,
-            critical_free_ratio_cap_gb: None,
+            warning_free_ratio: selection.disk_warning_free_ratio,
+            warning_free_ratio_cap_gb: selection.disk_warning_ratio_cap_gb,
+            critical_free_ratio: selection.disk_critical_free_ratio,
+            critical_free_ratio_cap_gb: selection.disk_critical_ratio_cap_gb,
+            tmp_critical_free_gb: 2.0,
             warning_disk_io_util_pct: 85.0,
             critical_disk_io_util_pct: 95.0,
             warning_memory_pressure: 80.0,
@@ -410,14 +476,116 @@ impl Default for DiskPressurePolicyConfig {
     }
 }
 
-static CONFIGURED_POLICY: std::sync::OnceLock<DiskPressurePolicyConfig> =
+static CONFIGURED_POLICY: std::sync::OnceLock<Arc<DiskPressurePolicyStore>> =
     std::sync::OnceLock::new();
+
+/// One reloadable policy shared by the monitor, capability publication and
+/// admission. The source path is frozen at startup, like workers.toml.
+struct DiskPressurePolicyStore {
+    policy: std::sync::RwLock<DiskPressurePolicyConfig>,
+    source_path: Option<PathBuf>,
+}
+
+impl DiskPressurePolicyStore {
+    fn new(policy: DiskPressurePolicyConfig, source_path: Option<PathBuf>) -> Self {
+        Self {
+            policy: std::sync::RwLock::new(policy),
+            source_path,
+        }
+    }
+
+    fn snapshot(&self) -> DiskPressurePolicyConfig {
+        self.policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn reload(&self) -> anyhow::Result<bool> {
+        let Some(path) = &self.source_path else {
+            return Ok(false);
+        };
+        // Serialize the read as well as publication so a slow old reload
+        // cannot overwrite a newer configuration snapshot.
+        let mut current = self
+            .policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let contents = match std::fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A config file is optional on first-run installations. Its
+                // removal during an editor's atomic replacement must not reset
+                // an already installed policy either.
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Could not reload disk pressure policy from {}",
+                        path.display()
+                    )
+                });
+            }
+        };
+        let config: rch_common::RchConfig = toml::from_str(&contents).with_context(|| {
+            format!("Invalid disk pressure configuration in {}", path.display())
+        })?;
+        DiskPressurePolicyConfig::validate_selection(&config.selection).with_context(|| {
+            format!("Retaining disk pressure policy; invalid {}", path.display())
+        })?;
+        let next = DiskPressurePolicyConfig::from_selection(&config.selection);
+        if *current == next {
+            return Ok(false);
+        }
+        info!(
+            warning_free_ratio = next.warning_free_ratio,
+            warning_free_ratio_cap_gb = ?next.warning_free_ratio_cap_gb,
+            critical_free_ratio = next.critical_free_ratio,
+            critical_free_ratio_cap_gb = ?next.critical_free_ratio_cap_gb,
+            "Reloaded disk pressure policy; existing observations will be re-evaluated"
+        );
+        *current = next;
+        Ok(true)
+    }
+}
 
 impl DiskPressurePolicyConfig {
     /// The default policy with the operator's `[selection]` disk overrides.
-    /// Out-of-range values keep the default and are logged.
+    /// An invalid ratio keeps the default. An invalid cap fails safe to the
+    /// stricter unconditional ratio rule, and both cases are logged.
     pub fn from_selection(selection: &rch_common::SelectionConfig) -> Self {
         let mut policy = Self::default();
+        let warning = selection.disk_warning_free_ratio;
+        let critical = selection.disk_critical_free_ratio;
+        // Validate the pair together: an invalid warning override must never
+        // silently make a previously valid critical override less protective.
+        if warning.is_finite()
+            && critical.is_finite()
+            && critical > 0.0
+            && warning > 0.0
+            && warning < 1.0
+            && warning > critical
+        {
+            policy.warning_free_ratio = warning;
+        } else {
+            tracing::warn!(
+                warning,
+                critical,
+                "ignoring selection.disk_warning_free_ratio outside (critical ratio, 1)"
+            );
+        }
+        policy.warning_free_ratio_cap_gb = match selection.disk_warning_ratio_cap_gb {
+            Some(cap) if cap.is_finite() && cap >= policy.warning_free_gb => Some(cap),
+            Some(cap) => {
+                tracing::warn!(
+                    cap,
+                    "invalid selection.disk_warning_ratio_cap_gb; using the stricter uncapped warning rule (cap must be finite and at least warning_free_gb)"
+                );
+                None
+            }
+            None => None,
+        };
         let ratio = selection.disk_critical_free_ratio;
         if ratio.is_finite() && ratio > 0.0 && ratio < policy.warning_free_ratio {
             policy.critical_free_ratio = ratio;
@@ -432,7 +600,7 @@ impl DiskPressurePolicyConfig {
             Some(cap) => {
                 tracing::warn!(
                     cap,
-                    "ignoring selection.disk_critical_ratio_cap_gb below critical_free_gb"
+                    "invalid selection.disk_critical_ratio_cap_gb; using the stricter uncapped ratio rule (cap must be finite and at least critical_free_gb)"
                 );
                 None
             }
@@ -441,14 +609,61 @@ impl DiskPressurePolicyConfig {
         policy
     }
 
-    /// Install the daemon's policy once at startup.
-    pub fn install(policy: Self) {
-        let _ = CONFIGURED_POLICY.set(policy);
+    fn validate_selection(selection: &rch_common::SelectionConfig) -> anyhow::Result<()> {
+        let warning = selection.disk_warning_free_ratio;
+        let critical = selection.disk_critical_free_ratio;
+        anyhow::ensure!(
+            warning.is_finite()
+                && critical.is_finite()
+                && critical > 0.0
+                && critical < warning
+                && warning < 1.0,
+            "selection disk ratios must satisfy 0 < disk_critical_free_ratio < disk_warning_free_ratio < 1"
+        );
+        for (name, cap, floor) in [
+            (
+                "disk_warning_ratio_cap_gb",
+                selection.disk_warning_ratio_cap_gb,
+                25.0,
+            ),
+            (
+                "disk_critical_ratio_cap_gb",
+                selection.disk_critical_ratio_cap_gb,
+                10.0,
+            ),
+        ] {
+            anyhow::ensure!(
+                cap.is_none_or(|cap| cap.is_finite() && cap >= floor),
+                "selection.{name} must be finite and at least {floor} GiB, or uncapped"
+            );
+        }
+        Ok(())
+    }
+
+    /// Install the daemon's policy and freeze its reload source at startup.
+    pub fn install(policy: Self, source_path: Option<PathBuf>) {
+        let _ = CONFIGURED_POLICY.set(Arc::new(DiskPressurePolicyStore::new(policy, source_path)));
     }
 
     /// The installed policy, or the default before startup installs one.
     pub fn configured() -> Self {
-        CONFIGURED_POLICY.get().cloned().unwrap_or_default()
+        CONFIGURED_POLICY
+            .get()
+            .map(|store| store.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn configured_path() -> Option<&'static Path> {
+        CONFIGURED_POLICY
+            .get()
+            .and_then(|store| store.source_path.as_deref())
+    }
+
+    /// A failed reload leaves the previously installed policy intact.
+    pub fn reload_configured() -> anyhow::Result<bool> {
+        CONFIGURED_POLICY
+            .get()
+            .map_or(Ok(false), |store| store.reload())
     }
 }
 
@@ -464,7 +679,7 @@ type LoggedVerdict = (PressureState, PressureConfidence, String, Instant);
 pub struct DiskPressureMonitor {
     pool: WorkerPool,
     telemetry: Arc<TelemetryStore>,
-    config: DiskPressurePolicyConfig,
+    policy: Arc<DiskPressurePolicyStore>,
     /// Receives build-disk probes for footprint learning (bd-wv746).
     history: Option<Arc<crate::history::BuildHistory>>,
     /// Each worker's last logged verdict. Compared here rather than with the
@@ -482,10 +697,20 @@ impl DiskPressureMonitor {
         Self {
             pool,
             telemetry,
-            config,
+            policy: Arc::new(DiskPressurePolicyStore::new(config, None)),
             history: None,
             last_logged: std::sync::Mutex::default(),
         }
+    }
+
+    /// Production monitors follow the same live policy as worker admission.
+    /// Explicit policies in isolated monitors and tests remain independent.
+    #[must_use]
+    pub fn with_configured_policy(mut self) -> Self {
+        if let Some(policy) = CONFIGURED_POLICY.get() {
+            self.policy = policy.clone();
+        }
+        self
     }
 
     /// Log a changed verdict now, and an unchanged non-healthy one once per
@@ -523,7 +748,7 @@ impl DiskPressureMonitor {
     /// Start periodic pressure evaluation.
     pub fn start(self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut ticker = interval(self.config.poll_interval);
+            let mut ticker = interval(self.policy.snapshot().poll_interval);
             loop {
                 ticker.tick().await;
                 if let Err(e) = self.evaluate_once().await {
@@ -557,7 +782,8 @@ impl DiskPressureMonitor {
         }
         let capabilities = worker.capabilities().await;
         let telemetry = self.telemetry.latest_for_endpoint(&endpoint);
-        let next = evaluate_pressure_policy(&capabilities, telemetry.as_ref(), &self.config);
+        let next =
+            evaluate_pressure_policy(&capabilities, telemetry.as_ref(), &self.policy.snapshot());
         worker.set_pressure_assessment(next.clone()).await;
 
         if self.decision_log_due(&worker_id, &next, Instant::now()) {
@@ -628,6 +854,73 @@ pub fn evaluate_pressure_policy(
     latest: Option<&ReceivedTelemetry>,
     config: &DiskPressurePolicyConfig,
 ) -> PressureAssessment {
+    let memory_pressure = latest.map(|entry| entry.telemetry.memory.admission_pressure());
+    let disk_io_util_pct = latest.and_then(|entry| {
+        entry
+            .telemetry
+            .disk
+            .as_ref()
+            .map(|disk| disk.max_io_utilization_pct)
+    });
+    evaluate_pressure_with_metrics(
+        capabilities,
+        latest.map(|entry| entry.received_at.timestamp_millis()),
+        true,
+        disk_io_util_pct,
+        memory_pressure,
+        config,
+    )
+}
+
+/// Reevaluate a new disk probe against the retained, still-fresh memory/I/O
+/// evidence. A disk recovery must retire the old disk verdict immediately,
+/// without erasing a memory/I/O refusal or renewing telemetry freshness.
+pub(crate) fn refresh_pressure_policy(
+    capabilities: &WorkerCapabilities,
+    previous: &PressureAssessment,
+    config: &DiskPressurePolicyConfig,
+) -> PressureAssessment {
+    let received_at = previous.telemetry_received_at_unix_ms.or_else(|| {
+        // Assessments created without an original timestamp still must not
+        // renew their evidence. Derive it once from the recorded age.
+        let age_ms = i64::try_from(previous.telemetry_age_secs?.checked_mul(1_000)?).ok()?;
+        previous.evaluated_at_unix_ms.checked_sub(age_ms)
+    });
+    let mut next = evaluate_pressure_with_metrics(
+        capabilities,
+        received_at,
+        previous.telemetry_fresh,
+        previous.disk_io_util_pct,
+        previous.memory_pressure,
+        config,
+    );
+    if next.telemetry_fresh
+        && next.reason_code == "disk_metrics_unavailable"
+        && previous.state == PressureState::Critical
+    {
+        // A failed disk probe is not evidence of recovery. In particular it
+        // must not erase a still-fresh I/O refusal that depended on headroom.
+        next.state = previous.state;
+        next.confidence = previous.confidence;
+        next.reason_code.clone_from(&previous.reason_code);
+        next.policy_rule.clone_from(&previous.policy_rule);
+    }
+    next
+}
+
+fn evaluate_pressure_with_metrics(
+    capabilities: &WorkerCapabilities,
+    telemetry_received_at_unix_ms: Option<i64>,
+    freshness_permitted: bool,
+    disk_io_util_pct: Option<f64>,
+    memory_pressure: Option<f64>,
+    config: &DiskPressurePolicyConfig,
+) -> PressureAssessment {
+    let evaluated_at_unix_ms = current_unix_ms();
+    let telemetry_age_secs = telemetry_received_at_unix_ms
+        .map(|received_at| evaluated_at_unix_ms.saturating_sub(received_at).max(0) as u64 / 1_000);
+    let telemetry_fresh = freshness_permitted
+        && telemetry_age_secs.is_some_and(|age| age <= config.telemetry_stale_after.as_secs());
     let disk_free_gb = capabilities.disk_free_gb;
     let disk_total_gb = capabilities.disk_total_gb;
     let disk_free_ratio = match (disk_free_gb, disk_total_gb) {
@@ -638,7 +931,7 @@ pub fn evaluate_pressure_policy(
     };
     // A zero-total or non-finite build sample is a failed probe; drop it so
     // capacity falls back to the tightest mount instead of trusting junk.
-    let (build_disk_free_gb, build_disk_total_gb) = match (
+    let (mut build_disk_free_gb, mut build_disk_total_gb) = match (
         capabilities.build_disk_free_gb,
         capabilities.build_disk_total_gb,
     ) {
@@ -647,52 +940,138 @@ pub fn evaluate_pressure_policy(
         }
         _ => (None, None),
     };
-
-    let now = Utc::now();
-    let telemetry_age_secs = latest.map(|entry| {
-        let age = now.signed_duration_since(entry.received_at).num_seconds();
-        if age <= 0 { 0 } else { age as u64 }
-    });
-    let telemetry_fresh = telemetry_age_secs
-        .map(|age| age <= config.telemetry_stale_after.as_secs())
-        .unwrap_or(false);
-
-    let memory_pressure = latest.map(|entry| entry.telemetry.memory.admission_pressure());
-    let disk_io_util_pct = latest.and_then(|entry| {
-        entry
-            .telemetry
-            .disk
-            .as_ref()
-            .map(|disk| disk.max_io_utilization_pct)
-    });
+    // Older workers only reported the lowest-ratio mount and the build
+    // mount. Different readings identify `/tmp` as the lowest-ratio mount.
+    // Keep that inference as a fallback for workers without a valid explicit
+    // `/tmp` reading, but do not rely on it: a 2 GB tmpfs with 1 GB free is
+    // below its absolute safety floor even when a roomy build disk has a
+    // lower free ratio. Both mounts need independent policy decisions.
+    let tmp_is_tightest = matches!(
+        (disk_free_gb, disk_total_gb, build_disk_free_gb, build_disk_total_gb),
+        (Some(free), Some(total), Some(build_free), Some(build_total))
+            if (free, total) != (build_free, build_total)
+    );
+    let (judged_free_gb, judged_total_gb, judged_free_ratio) = if tmp_is_tightest {
+        let ratio = build_disk_free_gb
+            .zip(build_disk_total_gb)
+            .map(|(free, total)| (free / total).clamp(0.0, 1.0));
+        (build_disk_free_gb, build_disk_total_gb, ratio)
+    } else {
+        (disk_free_gb, disk_total_gb, disk_free_ratio)
+    };
+    let tmp_sample = match (
+        capabilities.tmp_disk_free_gb,
+        capabilities.tmp_disk_total_gb,
+    ) {
+        (Some(free), Some(total)) if free.is_finite() && total.is_finite() && total > 0.0 => {
+            Some((free.max(0.0), (free / total).clamp(0.0, 1.0)))
+        }
+        _ if tmp_is_tightest => disk_free_gb.zip(disk_free_ratio),
+        _ => None,
+    };
 
     // A zero or non-finite reading is a failed probe, not a full disk: it
     // must not classify as critical via a defaulted 0.0 ratio.
-    let (state, confidence, reason_code, policy_rule) =
-        if disk_free_ratio.is_none() || disk_total_gb.is_some_and(|total| !total.is_finite()) {
+    let verdict = if judged_free_ratio.is_none()
+        || judged_total_gb.is_some_and(|total| !total.is_finite())
+    {
+        if telemetry_fresh
+            && memory_pressure.is_some_and(|pressure| pressure >= config.critical_memory_pressure)
+        {
+            // Missing disk data cannot make independent, fresh evidence
+            // of dangerous memory pressure disappear.
+            (
+                PressureState::Critical,
+                PressureConfidence::High,
+                "memory_pressure_critical".to_string(),
+                "memory_pressure>=critical_memory_pressure".to_string(),
+            )
+        } else {
             (
                 PressureState::TelemetryGap,
                 PressureConfidence::Low,
                 "disk_metrics_unavailable".to_string(),
                 "fail_open_missing_disk_metrics".to_string(),
             )
-        } else if telemetry_fresh {
-            classify_with_fresh_telemetry(
-                disk_free_gb.unwrap_or_default(),
-                disk_total_gb.unwrap_or_default(),
-                disk_free_ratio.unwrap_or_default(),
-                disk_io_util_pct,
-                memory_pressure,
-                config,
-            )
+        }
+    } else if telemetry_fresh {
+        classify_with_fresh_telemetry(
+            judged_free_gb.unwrap_or_default(),
+            judged_total_gb.unwrap_or_default(),
+            judged_free_ratio.unwrap_or_default(),
+            disk_io_util_pct,
+            memory_pressure,
+            config,
+        )
+    } else {
+        classify_without_fresh_telemetry(
+            judged_free_gb.unwrap_or_default(),
+            judged_total_gb.unwrap_or_default(),
+            judged_free_ratio.unwrap_or_default(),
+            config,
+        )
+    };
+    let verdict = match tmp_sample {
+        Some((tmp_free_gb, tmp_free_ratio)) => worse_verdict(
+            verdict,
+            classify_tmp_mount(tmp_free_gb, tmp_free_ratio, telemetry_fresh, config),
+        ),
+        _ => verdict,
+    };
+    // Staging can be a third filesystem. Its absolute and ratio thresholds
+    // must both be enforced, without reinterpreting a differing sample as
+    // `/tmp` or letting a low-ratio, roomy canonical volume hide it.
+    let (state, confidence, reason_code, mut policy_rule) =
+        if let Some(staging) = &capabilities.staging_disk {
+            let mut staging_verdict = match staging.measured_gb() {
+                Some(_) if capabilities.measured_build_disk_gb().is_none() => (
+                    PressureState::Critical,
+                    PressureConfidence::Low,
+                    "build_disk_unavailable".to_string(),
+                    "required_build_roots_unmeasured".to_string(),
+                ),
+                Some((free, total)) if telemetry_fresh => classify_with_fresh_telemetry(
+                    free,
+                    total,
+                    free / total,
+                    disk_io_util_pct,
+                    memory_pressure,
+                    config,
+                ),
+                Some((free, total)) => {
+                    classify_without_fresh_telemetry(free, total, free / total, config)
+                }
+                None => (
+                    PressureState::Critical,
+                    PressureConfidence::Low,
+                    "staging_disk_unavailable".to_string(),
+                    "required_staging_root_unmeasured".to_string(),
+                ),
+            };
+            staging_verdict.3 = format!("staging_root={:?}; {}", staging.root, staging_verdict.3);
+            worse_verdict(verdict, staging_verdict)
         } else {
-            classify_without_fresh_telemetry(
-                disk_free_gb.unwrap_or_default(),
-                disk_total_gb.unwrap_or_default(),
-                disk_free_ratio.unwrap_or_default(),
-                config,
-            )
+            verdict
         };
+
+    // Explain why a low percentage did not zero this worker. The existing
+    // status and capabilities surfaces already carry this rule, so operators
+    // can inspect the effective cap without inferring it from slot counts.
+    if state != PressureState::Critical
+        && judged_free_ratio.is_some_and(|ratio| ratio <= config.critical_free_ratio)
+        && let (Some(free), Some(cap)) = (judged_free_gb, config.critical_free_ratio_cap_gb)
+        && free > cap
+    {
+        policy_rule.push_str(&format!(
+            "; critical ratio capped: disk_free_gb={free} > selection.disk_critical_ratio_cap_gb={cap}"
+        ));
+    }
+
+    if capabilities.staging_disk.is_some() {
+        (build_disk_free_gb, build_disk_total_gb) = capabilities
+            .measured_build_disk_gb()
+            .map_or((None, None), |(free, total)| (Some(free), Some(total)));
+    }
 
     PressureAssessment {
         state,
@@ -708,7 +1087,8 @@ pub fn evaluate_pressure_policy(
         memory_pressure,
         telemetry_age_secs,
         telemetry_fresh,
-        evaluated_at_unix_ms: current_unix_ms(),
+        telemetry_received_at_unix_ms,
+        evaluated_at_unix_ms,
     }
 }
 
@@ -723,6 +1103,68 @@ fn absolute_gb_thresholds_apply(disk_total_gb: f64, config: &DiskPressurePolicyC
     disk_total_gb >= 2.0 * config.warning_free_gb
 }
 
+type Verdict = (PressureState, PressureConfidence, String, String);
+
+/// `/tmp` (GH #117) is Critical below an absolute safety floor, and its ratio
+/// rules give at most Warning. The reason codes and measured values name
+/// `/tmp` so every surface shows which mount drove the verdict, even when
+/// the legacy tightest sample describes the build disk.
+fn classify_tmp_mount(
+    tmp_free_gb: f64,
+    tmp_free_ratio: f64,
+    telemetry_fresh: bool,
+    config: &DiskPressurePolicyConfig,
+) -> Verdict {
+    let confidence = if telemetry_fresh {
+        PressureConfidence::High
+    } else {
+        PressureConfidence::Medium
+    };
+    if tmp_free_gb < config.tmp_critical_free_gb {
+        return (
+            PressureState::Critical,
+            confidence,
+            "tmp_free_below_floor".to_string(),
+            format!(
+                "tmp_free_gb<tmp_critical_free_gb; /tmp free_gb={tmp_free_gb} < floor_gb={}",
+                config.tmp_critical_free_gb
+            ),
+        );
+    }
+    if warning_ratio_breached(tmp_free_gb, tmp_free_ratio, config) {
+        return (
+            PressureState::Warning,
+            confidence,
+            "tmp_ratio_below_warning".to_string(),
+            format!(
+                "tmp_free_ratio<={}; warning_ratio_cap_gb={:?}; /tmp free_gb={tmp_free_gb}, free_ratio={tmp_free_ratio}",
+                config.warning_free_ratio, config.warning_free_ratio_cap_gb
+            ),
+        );
+    }
+    (
+        PressureState::Healthy,
+        PressureConfidence::High,
+        "pressure_healthy".to_string(),
+        "all_pressure_rules_within_threshold".to_string(),
+    )
+}
+
+/// The more severe of two verdicts; on a tie the first (build disk) is kept.
+fn worse_verdict(first: Verdict, second: Verdict) -> Verdict {
+    let rank = |state: &PressureState| match state {
+        PressureState::Healthy => 0,
+        PressureState::TelemetryGap => 1,
+        PressureState::Warning => 2,
+        PressureState::Critical => 3,
+    };
+    if rank(&second.0) > rank(&first.0) {
+        second
+    } else {
+        first
+    }
+}
+
 /// The critical ratio rule, bounded by the optional absolute cap.
 fn critical_ratio_breached(
     disk_free_gb: f64,
@@ -733,6 +1175,43 @@ fn critical_ratio_breached(
         && config
             .critical_free_ratio_cap_gb
             .is_none_or(|cap| disk_free_gb <= cap)
+}
+
+fn critical_ratio_rule(config: &DiskPressurePolicyConfig) -> String {
+    match config.critical_free_ratio_cap_gb {
+        Some(cap) => format!(
+            "disk_free_ratio<={} && disk_free_gb<={cap} (selection.disk_critical_ratio_cap_gb={cap})",
+            config.critical_free_ratio
+        ),
+        None => format!(
+            "disk_free_ratio<={} (selection.disk_critical_ratio_cap_gb=uncapped)",
+            config.critical_free_ratio
+        ),
+    }
+}
+
+fn warning_ratio_breached(
+    disk_free_gb: f64,
+    disk_free_ratio: f64,
+    config: &DiskPressurePolicyConfig,
+) -> bool {
+    disk_free_ratio <= config.warning_free_ratio
+        && config
+            .warning_free_ratio_cap_gb
+            .is_none_or(|cap| disk_free_gb <= cap)
+}
+
+fn warning_ratio_rule(config: &DiskPressurePolicyConfig) -> String {
+    match config.warning_free_ratio_cap_gb {
+        Some(cap) => format!(
+            "disk_free_ratio<={} && disk_free_gb<={cap} (selection.disk_warning_ratio_cap_gb={cap})",
+            config.warning_free_ratio
+        ),
+        None => format!(
+            "disk_free_ratio<={} (selection.disk_warning_ratio_cap_gb=uncapped)",
+            config.warning_free_ratio
+        ),
+    }
 }
 
 fn classify_with_fresh_telemetry(
@@ -757,7 +1236,7 @@ fn classify_with_fresh_telemetry(
             PressureState::Critical,
             PressureConfidence::High,
             "disk_ratio_below_critical".to_string(),
-            "disk_free_ratio<=critical_free_ratio".to_string(),
+            critical_ratio_rule(config),
         );
     }
     if disk_io_util_pct
@@ -794,12 +1273,12 @@ fn classify_with_fresh_telemetry(
             "disk_free_gb<=warning_free_gb".to_string(),
         );
     }
-    if disk_free_ratio <= config.warning_free_ratio {
+    if warning_ratio_breached(disk_free_gb, disk_free_ratio, config) {
         return (
             PressureState::Warning,
             PressureConfidence::High,
             "disk_ratio_below_warning".to_string(),
-            "disk_free_ratio<=warning_free_ratio".to_string(),
+            warning_ratio_rule(config),
         );
     }
     if disk_io_util_pct
@@ -840,18 +1319,24 @@ fn classify_without_fresh_telemetry(
     config: &DiskPressurePolicyConfig,
 ) -> (PressureState, PressureConfidence, String, String) {
     let absolute_gb = absolute_gb_thresholds_apply(disk_total_gb, config);
-    if (absolute_gb && disk_free_gb <= config.critical_free_gb)
-        || critical_ratio_breached(disk_free_gb, disk_free_ratio, config)
-    {
+    if absolute_gb && disk_free_gb <= config.critical_free_gb {
         return (
             PressureState::Critical,
             PressureConfidence::Medium,
             "disk_critical_without_fresh_telemetry".to_string(),
-            "disk_threshold_breach_without_telemetry".to_string(),
+            "disk_free_gb<=critical_free_gb; without_fresh_telemetry".to_string(),
+        );
+    }
+    if critical_ratio_breached(disk_free_gb, disk_free_ratio, config) {
+        return (
+            PressureState::Critical,
+            PressureConfidence::Medium,
+            "disk_critical_without_fresh_telemetry".to_string(),
+            format!("{}; without_fresh_telemetry", critical_ratio_rule(config)),
         );
     }
     if (absolute_gb && disk_free_gb <= config.warning_free_gb)
-        || disk_free_ratio <= config.warning_free_ratio
+        || warning_ratio_breached(disk_free_gb, disk_free_ratio, config)
     {
         return (
             PressureState::Warning,
@@ -879,10 +1364,10 @@ fn current_unix_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration as ChronoDuration;
+    use chrono::{Duration as ChronoDuration, Utc};
     use rch_telemetry::collect::cpu::{CpuTelemetry, LoadAverage};
     use rch_telemetry::collect::disk::{DiskMetrics, DiskTelemetry};
-    use rch_telemetry::collect::memory::{MemoryPressureStall, MemoryTelemetry};
+    use rch_telemetry::collect::memory::{MemoryInfo, MemoryPressureStall, MemoryTelemetry};
     use rch_telemetry::protocol::{TelemetrySource, WorkerTelemetry};
 
     #[test]
@@ -891,6 +1376,8 @@ mod tests {
         let observed_at = sample.observed_at;
         let disk = DiskHeadroomAdmission {
             requested_gib: 80,
+            floor_gib: 0,
+            warm_policy: None,
             capacity: Some(sample),
         };
         for cutoff in [observed_at, observed_at + Duration::from_nanos(1)] {
@@ -914,6 +1401,8 @@ mod tests {
     fn declared_disk_budget_requires_valid_recent_same_worker_capacity() {
         let admission = |free, age| DiskHeadroomAdmission {
             requested_gib: 64,
+            floor_gib: 0,
+            warm_policy: None,
             capacity: Some(DiskCapacityObservation::fixture("worker", free, age)),
         };
         assert!(matches!(
@@ -945,6 +1434,8 @@ mod tests {
         assert_eq!(
             DiskHeadroomAdmission {
                 requested_gib: 1,
+                floor_gib: 0,
+                warm_policy: None,
                 capacity: None
             }
             .check("worker", 0),
@@ -961,6 +1452,114 @@ mod tests {
             snapshot.check("worker", 0),
             Err(DiskHeadroomRejection::Stale)
         );
+    }
+
+    #[test]
+    fn declared_disk_budget_revocation_invalidates_already_cloned_capacity() {
+        for shared_transport in [false, true] {
+            let sample = DiskCapacityObservation::fixture("worker", 30.0, Duration::ZERO);
+            let cloned = sample.clone();
+            let admission = DiskHeadroomAdmission {
+                requested_gib: 20,
+                floor_gib: 10,
+                warm_policy: None,
+                capacity: Some(sample.clone()),
+            };
+            assert_eq!(cloned.current_free_gib("worker"), Some(30));
+            assert!(admission.check("worker", 0).is_ok());
+
+            // Either a worker-local disconnect or a historical owner's shared
+            // transport failure must invalidate every already-issued clone.
+            let generation = if shared_transport {
+                &sample.current_transport_generation
+            } else {
+                &sample.current_generation
+            };
+            generation.fetch_add(1, Ordering::AcqRel);
+            for revoked in [&sample, &cloned] {
+                assert_eq!(revoked.current_free_gib("worker"), None);
+            }
+            assert_eq!(
+                admission.check("worker", 0),
+                Err(DiskHeadroomRejection::Stale),
+                "shared_transport={shared_transport}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_disk_budget_needs_new_epoch_sample_after_recovery() {
+        let caps = WorkerCapabilities {
+            build_disk_free_gb: Some(30.0),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        for shared_transport in [false, true] {
+            let old = DiskCapacityObservation::fixture("worker", 30.0, Duration::ZERO);
+            let old_admission = DiskHeadroomAdmission {
+                requested_gib: 20,
+                floor_gib: 10,
+                warm_policy: None,
+                capacity: Some(old.clone()),
+            };
+            let generation = if shared_transport {
+                &old.current_transport_generation
+            } else {
+                &old.current_generation
+            };
+            generation.fetch_add(1, Ordering::AcqRel);
+
+            // Publication after revocation cannot refresh a probe's captured
+            // epoch, even if it constructs the observation at a later instant.
+            let delayed = DiskCapacityObservation::from_capabilities(
+                "worker".into(),
+                &caps,
+                old.generation,
+                Arc::clone(&old.current_generation),
+                old.transport_generation,
+                Arc::clone(&old.current_transport_generation),
+                Instant::now(),
+            )
+            .unwrap();
+            assert_eq!(delayed.current_free_gib("worker"), None);
+            assert_eq!(
+                DiskHeadroomAdmission {
+                    capacity: Some(delayed),
+                    ..old_admission.clone()
+                }
+                .check("worker", 0),
+                Err(DiskHeadroomRejection::Stale)
+            );
+
+            let fresh = DiskCapacityObservation::from_capabilities(
+                "worker".into(),
+                &caps,
+                old.current_generation.load(Ordering::Acquire),
+                Arc::clone(&old.current_generation),
+                old.current_transport_generation.load(Ordering::Acquire),
+                Arc::clone(&old.current_transport_generation),
+                Instant::now(),
+            )
+            .unwrap();
+            assert_eq!(fresh.current_free_gib("worker"), Some(30));
+            let recovered = DiskHeadroomAdmission {
+                capacity: Some(fresh),
+                ..old_admission.clone()
+            };
+            assert!(recovered.check("worker", 0).is_ok());
+            assert_eq!(
+                recovered.check("worker", 1),
+                Err(DiskHeadroomRejection::Insufficient {
+                    free_gib: 30,
+                    required_gib: 31,
+                })
+            );
+            assert_eq!(old.current_free_gib("worker"), None);
+            assert_eq!(
+                old_admission.check("worker", 0),
+                Err(DiskHeadroomRejection::Stale)
+            );
+        }
     }
 
     #[test]
@@ -988,12 +1587,44 @@ mod tests {
                     &caps,
                     1,
                     Arc::new(AtomicU64::new(1)),
+                    1,
+                    Arc::new(AtomicU64::new(1)),
                     Instant::now()
                 )
                 .is_none(),
                 "{caps:?}"
             );
         }
+    }
+
+    #[test]
+    fn build_disk_budget_preserves_floor_and_rejects_21_gib_incident() {
+        let mut admission = DiskHeadroomAdmission {
+            requested_gib: rch_common::BuildDiskBudget::growth_budget_gib(21.0),
+            floor_gib: 13,
+            warm_policy: None,
+            capacity: Some(DiskCapacityObservation::fixture(
+                "hz3",
+                33.0,
+                Duration::ZERO,
+            )),
+        };
+        assert_eq!(admission.requested_gib, 27);
+        assert_eq!(
+            admission.check("hz3", 0),
+            Err(DiskHeadroomRejection::Insufficient {
+                free_gib: 33,
+                required_gib: 40,
+            })
+        );
+        // The same worker can safely run a measured small build and concurrent
+        // reservations; the floor is kept even when the pool otherwise fits.
+        admission.requested_gib = rch_common::BuildDiskBudget::growth_budget_gib(2.0);
+        assert_eq!(admission.requested_gib, 4);
+        assert!(admission.check("hz3", 16).is_ok());
+        assert!(admission.check("hz3", 20).is_err());
+        admission.floor_gib = u64::MAX;
+        assert!(admission.check("hz3", 0).is_err());
     }
 
     #[test]
@@ -1056,6 +1687,78 @@ mod tests {
     }
 
     #[test]
+    fn staging_volume_capacity_and_pressure_are_independent_of_project_ratio() {
+        let config = DiskPressurePolicyConfig::default();
+        let slots = DiskSlotPolicy::from(&rch_common::SelectionConfig::default());
+        for (projects, staging, expected_free) in [
+            ((300.0, 1000.0), (20.0, 100.0), 20.0),
+            ((20.0, 100.0), (300.0, 1000.0), 20.0),
+        ] {
+            let mut caps = caps_with_build_disk(projects, Some(projects));
+            caps.tmp_disk_free_gb = Some(8.0);
+            caps.tmp_disk_total_gb = Some(16.0);
+            caps.staging_disk = Some(rch_common::types::StagingDiskProbe {
+                root: "/mnt/staging/rch".into(),
+                free_gb: Some(staging.0),
+                total_gb: Some(staging.1),
+            });
+            let pressure = evaluate_pressure_policy(&caps, None, &config);
+            assert_eq!(pressure.capacity_free_gb(), Some(expected_free));
+            assert_eq!(slots.effective_slots(16, &pressure), 1);
+            let observation = DiskCapacityObservation::from_capabilities(
+                "split-volumes".into(),
+                &caps,
+                1,
+                Arc::new(AtomicU64::new(1)),
+                1,
+                Arc::new(AtomicU64::new(1)),
+                Instant::now(),
+            )
+            .unwrap();
+            assert_eq!(observation.current_free_gib("split-volumes"), Some(20));
+
+            caps.staging_disk.as_mut().unwrap().free_gb = Some(0.5);
+            assert_eq!(
+                evaluate_pressure_policy(&caps, None, &config).state,
+                PressureState::Critical
+            );
+            caps.staging_disk.as_mut().unwrap().free_gb = Some(staging.0);
+            caps.build_disk_free_gb = Some(0.5);
+            caps.disk_free_gb = Some(0.5);
+            assert_eq!(
+                evaluate_pressure_policy(&caps, None, &config).state,
+                PressureState::Critical,
+                "roomy staging cannot conceal a full canonical build mount"
+            );
+        }
+    }
+
+    #[test]
+    fn requested_staging_volume_requires_complete_measurements_before_admission() {
+        let config = DiskPressurePolicyConfig::default();
+        let mut caps = caps_with_build_disk((300.0, 1000.0), Some((300.0, 1000.0)));
+        caps.staging_disk = Some(rch_common::types::StagingDiskProbe {
+            root: "/mnt/staging/rch".into(),
+            ..Default::default()
+        });
+        let pressure = evaluate_pressure_policy(&caps, None, &config);
+        assert_eq!(pressure.state, PressureState::Critical);
+        assert_eq!(pressure.reason_code, "staging_disk_unavailable");
+        assert_eq!(pressure.build_disk_free_gb, None);
+
+        let staging = caps.staging_disk.as_mut().unwrap();
+        staging.free_gb = Some(80.0);
+        staging.total_gb = Some(100.0);
+        caps.build_disk_free_gb = None;
+        caps.build_disk_total_gb = None;
+        caps.projects_root_ok = Some(false);
+        let pressure = evaluate_pressure_policy(&caps, None, &config);
+        assert_eq!(pressure.state, PressureState::Critical);
+        assert_eq!(pressure.reason_code, "build_disk_unavailable");
+        assert_eq!(pressure.build_disk_free_gb, None);
+    }
+
+    #[test]
     fn slot_capacity_is_sized_from_the_build_disk_not_a_small_tmpfs() {
         // GH #78 devbox: 16 GB tmpfs /tmp is the tightest mount (89.5% free)
         // while the 1.9 TB build disk has 1.7 TB free. Defaults: 10 GB floor,
@@ -1104,7 +1807,142 @@ mod tests {
         let caps = caps_with_build_disk((0.2, 15.5), Some((1700.0, 1900.0)));
         let pressure = evaluate_pressure_policy(&caps, None, &config);
         assert_eq!(pressure.state, PressureState::Critical);
+        assert_eq!(pressure.reason_code, "tmp_free_below_floor");
         assert_eq!(pressure.capacity_free_gb(), Some(1700.0));
+    }
+
+    #[test]
+    fn explicit_tmp_floor_is_enforced_when_build_disk_has_the_lower_free_ratio() {
+        let config = DiskPressurePolicyConfig::default();
+        let mut caps = caps_with_build_disk((136.0, 387.0), Some((136.0, 387.0)));
+        caps.tmp_disk_free_gb = Some(1.0);
+        caps.tmp_disk_total_gb = Some(2.0);
+        let telemetry = test_received_telemetry(30.0, 40.0, 5);
+
+        for received in [Some(&telemetry), None] {
+            let pressure = evaluate_pressure_policy(&caps, received, &config);
+            assert_eq!(pressure.state, PressureState::Critical);
+            assert_eq!(pressure.reason_code, "tmp_free_below_floor");
+            assert_eq!(pressure.capacity_free_gb(), Some(136.0));
+            assert_eq!(pressure.disk_free_gb, Some(136.0));
+            assert!(pressure.policy_rule.contains("/tmp free_gb=1 < floor_gb=2"));
+        }
+
+        // Reaching the absolute floor is sufficient when the ratio is also
+        // healthy; the independent probe must not permanently exclude tmpfs.
+        caps.tmp_disk_free_gb = Some(2.0);
+        caps.tmp_disk_total_gb = Some(3.0);
+        let pressure = evaluate_pressure_policy(&caps, Some(&telemetry), &config);
+        assert_eq!(pressure.state, PressureState::Healthy);
+    }
+
+    #[test]
+    fn explicit_tmp_reading_preserves_build_critical_pressure() {
+        let mut caps = caps_with_build_disk((9.0, 387.0), Some((9.0, 387.0)));
+        caps.tmp_disk_free_gb = Some(1.0);
+        caps.tmp_disk_total_gb = Some(2.0);
+        let telemetry = test_received_telemetry(30.0, 40.0, 5);
+        let pressure = evaluate_pressure_policy(
+            &caps,
+            Some(&telemetry),
+            &DiskPressurePolicyConfig::default(),
+        );
+        assert_eq!(pressure.state, PressureState::Critical);
+        assert_eq!(pressure.reason_code, "disk_free_below_critical_gb");
+        assert_eq!(pressure.capacity_free_gb(), Some(9.0));
+    }
+
+    #[test]
+    fn invalid_explicit_tmp_samples_do_not_invent_pressure_or_hide_legacy_pressure() {
+        let config = DiskPressurePolicyConfig::default();
+        for (free, total) in [
+            (None, Some(2.0)),
+            (Some(1.0), None),
+            (Some(1.0), Some(0.0)),
+            (Some(1.0), Some(-2.0)),
+            (Some(f64::NAN), Some(2.0)),
+            (Some(f64::INFINITY), Some(2.0)),
+            (Some(1.0), Some(f64::NAN)),
+            (Some(1.0), Some(f64::INFINITY)),
+        ] {
+            let mut caps = caps_with_build_disk((136.0, 387.0), Some((136.0, 387.0)));
+            caps.tmp_disk_free_gb = free;
+            caps.tmp_disk_total_gb = total;
+            let pressure = evaluate_pressure_policy(&caps, None, &config);
+            assert_eq!(
+                pressure.state,
+                PressureState::TelemetryGap,
+                "{free:?}/{total:?}"
+            );
+
+            // Older tightest/build evidence still proves a full /tmp, even
+            // if an incomplete or failed explicit probe was also received.
+            caps.disk_free_gb = Some(0.2);
+            caps.disk_total_gb = Some(15.5);
+            let pressure = evaluate_pressure_policy(&caps, None, &config);
+            assert_eq!(
+                pressure.state,
+                PressureState::Critical,
+                "{free:?}/{total:?}"
+            );
+            assert_eq!(pressure.reason_code, "tmp_free_below_floor");
+        }
+    }
+
+    /// GH #117 reproduction: a 46 GiB tmpfs /tmp at 4.5% free (2.05 GiB) no
+    /// longer excludes a worker whose 387 GiB build disk has 136 GiB free; it
+    /// is a Warning that names /tmp, with or without the ratio cap.
+    #[test]
+    fn tmpfs_tmp_with_gigabytes_free_does_not_exclude_a_worker_with_a_roomy_build_disk() {
+        let caps = caps_with_build_disk((2.05, 46.04), Some((136.0, 387.0)));
+        let telemetry = test_received_telemetry(30.0, 40.0, 5);
+
+        let default = DiskPressurePolicyConfig::default();
+        let fresh = evaluate_pressure_policy(&caps, Some(&telemetry), &default);
+        assert_eq!(fresh.capacity_free_gb(), Some(136.0));
+        assert_eq!(fresh.state, PressureState::Warning, "{}", fresh.reason_code);
+        assert_eq!(fresh.reason_code, "tmp_ratio_below_warning");
+        assert_eq!(
+            fresh.disk_free_gb,
+            Some(2.05),
+            "the /tmp sample is still reported"
+        );
+
+        let capped = DiskPressurePolicyConfig {
+            critical_free_ratio_cap_gb: Some(10.0),
+            ..DiskPressurePolicyConfig::default()
+        };
+        let fresh = evaluate_pressure_policy(&caps, Some(&telemetry), &capped);
+        assert_ne!(
+            fresh.state,
+            PressureState::Critical,
+            "{}",
+            fresh.reason_code
+        );
+
+        let stale = evaluate_pressure_policy(&caps, None, &default);
+        assert_eq!(stale.state, PressureState::Warning, "{}", stale.reason_code);
+    }
+
+    /// When /tmp is the tightest mount, the build disk still gets every rule:
+    /// 9 GB free on a 387 GB build disk is Critical by the absolute floor even
+    /// though /tmp (3 GB of 200 GB) alone would only be a Warning.
+    #[test]
+    fn build_disk_rules_still_apply_when_tmp_is_the_tightest_mount() {
+        let caps = caps_with_build_disk((3.0, 200.0), Some((9.0, 387.0)));
+        let telemetry = test_received_telemetry(30.0, 40.0, 5);
+        let config = DiskPressurePolicyConfig::default();
+        let fresh = evaluate_pressure_policy(&caps, Some(&telemetry), &config);
+        assert_eq!(fresh.state, PressureState::Critical);
+        assert_eq!(fresh.reason_code, "disk_free_below_critical_gb");
+
+        // When the tightest sample IS the build disk, nothing changes.
+        let caps = caps_with_build_disk((9.0, 387.0), Some((9.0, 387.0)));
+        let fresh = evaluate_pressure_policy(&caps, Some(&telemetry), &config);
+        assert_eq!(fresh.reason_code, "disk_free_below_critical_gb");
+        let small = caps_with_build_disk((0.15, 3.8), Some((0.15, 3.8)));
+        let fresh = evaluate_pressure_policy(&small, Some(&telemetry), &config);
+        assert_eq!(fresh.reason_code, "disk_ratio_below_critical");
     }
 
     fn test_capabilities(free_gb: f64, total_gb: f64) -> WorkerCapabilities {
@@ -1218,6 +2056,7 @@ mod tests {
             priority: 100,
             tags: Vec::new(),
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(config.clone()).await;
         let worker = pool.get(&config.id).await.unwrap();
@@ -1260,41 +2099,388 @@ mod tests {
         );
     }
 
-    /// A nearly-empty small filesystem (a half-of-RAM tmpfs /tmp reported as
-    /// the worst mount) must not trip the absolute free-GB thresholds it can
-    /// never satisfy — ratio rules govern small mounts.
+    /// bd-lnbuz: the same large worker must be usable by an unconfigured
+    /// dispatcher, while an operator can still request the stricter policy.
     #[test]
     fn ratio_cap_judges_large_disks_by_absolute_headroom() {
-        // 30 GB free of 900 GB is 3.3%: below the 5% ratio, well above 25 GB.
-        let caps = test_capabilities(30.0, 900.0);
         let telemetry = test_received_telemetry(30.0, 40.0, 5);
+        let stale = test_received_telemetry(30.0, 40.0, 600);
         let default = DiskPressurePolicyConfig::default();
-        let assessment = evaluate_pressure_policy(&caps, Some(&telemetry), &default);
-        assert_eq!(assessment.state, PressureState::Critical);
-        assert_eq!(assessment.reason_code, "disk_ratio_below_critical");
-
-        let capped = DiskPressurePolicyConfig {
-            critical_free_ratio_cap_gb: Some(25.0),
-            ..DiskPressurePolicyConfig::default()
+        let uncapped = DiskPressurePolicyConfig {
+            critical_free_ratio_cap_gb: None,
+            ..default.clone()
         };
-        let assessment = evaluate_pressure_policy(&caps, Some(&telemetry), &capped);
-        assert_ne!(assessment.state, PressureState::Critical);
-        let assessment = evaluate_pressure_policy(&caps, None, &capped);
-        assert_ne!(assessment.state, PressureState::Critical);
-        // At or below the cap the ratio rule still applies.
-        let low = test_capabilities(20.0, 900.0);
-        let assessment = evaluate_pressure_policy(&low, Some(&telemetry), &capped);
-        assert_eq!(assessment.state, PressureState::Critical);
-        assert_eq!(assessment.reason_code, "disk_ratio_below_critical");
+        assert_eq!(default.critical_free_ratio_cap_gb, Some(25.0));
+        for total in [774.0, 900.0, 1900.0] {
+            let caps = test_capabilities(30.0, total);
+            for (latest, fresh) in [
+                (Some(&telemetry), true),
+                (Some(&stale), false),
+                (None, false),
+            ] {
+                let assessment = evaluate_pressure_policy(&caps, latest, &default);
+                assert_eq!(assessment.state, PressureState::Warning, "{total}");
+                assert!(
+                    assessment
+                        .policy_rule
+                        .contains("selection.disk_critical_ratio_cap_gb=25"),
+                    "{}",
+                    assessment.policy_rule
+                );
+                assert_eq!(assessment.telemetry_fresh, fresh);
+
+                let strict = evaluate_pressure_policy(&caps, latest, &uncapped);
+                assert_eq!(strict.state, PressureState::Critical, "{total}");
+                assert!(strict.policy_rule.contains("uncapped"));
+            }
+        }
     }
 
     #[test]
-    fn selection_overrides_feed_the_policy_and_bad_values_keep_defaults() {
+    fn capped_ratio_keeps_exhaustion_boundaries_and_operator_overrides() {
+        let telemetry = test_received_telemetry(30.0, 40.0, 5);
+        for (cap, free, expected) in [
+            (Some(25.0), 8.0, PressureState::Critical),
+            (Some(25.0), 10.0, PressureState::Critical),
+            (Some(25.0), 25.0, PressureState::Critical),
+            (Some(25.0), 25.01, PressureState::Warning),
+            (Some(15.0), 15.0, PressureState::Critical),
+            (Some(15.0), 15.01, PressureState::Warning),
+            (Some(15.0), 30.0, PressureState::Warning),
+            (Some(30.0), 30.0, PressureState::Critical),
+            (None, 30.0, PressureState::Critical),
+            (None, 45.0, PressureState::Critical),
+            (None, 45.01, PressureState::Warning),
+        ] {
+            let policy = DiskPressurePolicyConfig::from_selection(&rch_common::SelectionConfig {
+                disk_critical_ratio_cap_gb: cap,
+                ..Default::default()
+            });
+            for latest in [Some(&telemetry), None] {
+                let result =
+                    evaluate_pressure_policy(&test_capabilities(free, 900.0), latest, &policy);
+                assert_eq!(result.state, expected, "cap={cap:?}, free={free}");
+            }
+        }
+
+        // Changing the ratio still changes admission independently of the cap.
+        let policy = DiskPressurePolicyConfig::from_selection(&rch_common::SelectionConfig {
+            disk_critical_free_ratio: 0.03,
+            ..Default::default()
+        });
+        for (free, expected) in [
+            (15.0, PressureState::Critical),
+            (20.0, PressureState::Warning),
+        ] {
+            let result = evaluate_pressure_policy(
+                &test_capabilities(free, 500.0),
+                Some(&telemetry),
+                &policy,
+            );
+            assert_eq!(result.state, expected);
+        }
+    }
+
+    #[test]
+    fn cap_does_not_bypass_tmp_memory_or_io_critical_pressure() {
+        let policy = DiskPressurePolicyConfig::default();
+        let caps = caps_with_build_disk((0.5, 16.0), Some((30.0, 900.0)));
+        assert_eq!(
+            evaluate_pressure_policy(&caps, None, &policy).reason_code,
+            "tmp_free_below_floor"
+        );
+
+        let caps = test_capabilities(30.0, 900.0);
+        let telemetry = test_received_telemetry(30.0, 95.0, 5);
+        let memory = evaluate_pressure_policy(&caps, Some(&telemetry), &policy);
+        assert_eq!(memory.state, PressureState::Critical);
+        assert_eq!(memory.reason_code, "memory_pressure_critical");
+
+        // An operator's smaller cap must not disable the independent I/O gate.
+        let policy = DiskPressurePolicyConfig::from_selection(&rch_common::SelectionConfig {
+            disk_critical_ratio_cap_gb: Some(15.0),
+            ..Default::default()
+        });
+        let telemetry = test_received_telemetry(97.0, 40.0, 5);
+        let io =
+            evaluate_pressure_policy(&test_capabilities(20.0, 900.0), Some(&telemetry), &policy);
+        assert_eq!(io.state, PressureState::Critical);
+        assert_eq!(io.reason_code, "disk_io_saturated_with_low_headroom");
+    }
+
+    #[test]
+    fn warning_ratio_and_cap_relieve_large_disks_without_disabling_other_guards() {
+        let telemetry = test_received_telemetry(30.0, 40.0, 0);
+        let caps = test_capabilities(171.0, 1900.0);
+        assert_eq!(
+            evaluate_pressure_policy(
+                &caps,
+                Some(&telemetry),
+                &DiskPressurePolicyConfig::default()
+            )
+            .state,
+            PressureState::Warning
+        );
+
+        for selection in [
+            rch_common::SelectionConfig {
+                disk_warning_free_ratio: 0.07,
+                ..Default::default()
+            },
+            rch_common::SelectionConfig {
+                disk_warning_ratio_cap_gb: Some(50.0),
+                ..Default::default()
+            },
+        ] {
+            let policy = DiskPressurePolicyConfig::from_selection(&selection);
+            assert_eq!(
+                evaluate_pressure_policy(&caps, Some(&telemetry), &policy).state,
+                PressureState::Healthy
+            );
+            assert_eq!(
+                evaluate_pressure_policy(&caps, None, &policy).state,
+                PressureState::TelemetryGap
+            );
+            let memory = test_received_telemetry(30.0, 95.0, 0);
+            assert_eq!(
+                evaluate_pressure_policy(&caps, Some(&memory), &policy).reason_code,
+                "memory_pressure_critical"
+            );
+            let io = test_received_telemetry(90.0, 40.0, 0);
+            assert_eq!(
+                evaluate_pressure_policy(&caps, Some(&io), &policy).reason_code,
+                "disk_io_high"
+            );
+            let tmp = caps_with_build_disk((1.0, 16.0), Some((171.0, 1900.0)));
+            assert_eq!(
+                evaluate_pressure_policy(&tmp, Some(&telemetry), &policy).reason_code,
+                "tmp_free_below_floor"
+            );
+            assert_eq!(
+                evaluate_pressure_policy(
+                    &test_capabilities(9.0, 1900.0),
+                    Some(&telemetry),
+                    &policy
+                )
+                .state,
+                PressureState::Critical
+            );
+            assert_eq!(
+                evaluate_pressure_policy(
+                    &test_capabilities(24.0, 300.0),
+                    Some(&telemetry),
+                    &policy
+                )
+                .reason_code,
+                "disk_free_below_warning_gb"
+            );
+        }
+
+        let capped = DiskPressurePolicyConfig::from_selection(&rch_common::SelectionConfig {
+            disk_warning_ratio_cap_gb: Some(50.0),
+            ..Default::default()
+        });
+        for latest in [Some(&telemetry), None] {
+            assert_eq!(
+                evaluate_pressure_policy(&test_capabilities(50.0, 1900.0), latest, &capped).state,
+                PressureState::Warning
+            );
+            assert_ne!(
+                evaluate_pressure_policy(&test_capabilities(50.01, 1900.0), latest, &capped).state,
+                PressureState::Warning
+            );
+            assert_eq!(
+                evaluate_pressure_policy(&test_capabilities(25.0, 1900.0), latest, &capped).state,
+                PressureState::Critical
+            );
+        }
+        let warning =
+            evaluate_pressure_policy(&test_capabilities(50.0, 1900.0), Some(&telemetry), &capped);
+        assert!(warning.policy_rule.contains("disk_warning_ratio_cap_gb=50"));
+    }
+
+    #[test]
+    fn invalid_warning_settings_keep_ordered_fallback_thresholds() {
+        for (warning, critical) in [
+            (0.03, -0.1),
+            (0.03, 0.05),
+            (0.03, f64::NEG_INFINITY),
+            (f64::NAN, 0.05),
+            (1.0, 0.05),
+            (0.0, 0.05),
+        ] {
+            let selection = rch_common::SelectionConfig {
+                disk_warning_free_ratio: warning,
+                disk_critical_free_ratio: critical,
+                disk_warning_ratio_cap_gb: Some(24.0),
+                ..Default::default()
+            };
+            assert!(DiskPressurePolicyConfig::validate_selection(&selection).is_err());
+            let policy = DiskPressurePolicyConfig::from_selection(&selection);
+            assert!(
+                policy.critical_free_ratio < policy.warning_free_ratio,
+                "{warning}, {critical}"
+            );
+            assert_eq!(policy.warning_free_ratio_cap_gb, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_policy_reload_updates_running_monitor_and_retains_last_good_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let policy = Arc::new(DiskPressurePolicyStore::new(
+            DiskPressurePolicyConfig::default(),
+            Some(path.clone()),
+        ));
+        assert!(
+            !policy.reload().unwrap(),
+            "first-run config file is optional"
+        );
+        let pool = WorkerPool::new();
+        let config = rch_common::WorkerConfig {
+            id: rch_common::WorkerId::new("worker-1"),
+            host: "worker".to_string(),
+            user: "builder".to_string(),
+            identity_file: "/test/key".to_string(),
+            total_slots: 8,
+            priority: 100,
+            tags: Vec::new(),
+            tools: Vec::new(),
+            remote_base: None,
+        };
+        pool.add_worker(config.clone()).await;
+        let worker = pool.get(&config.id).await.unwrap();
+        worker
+            .set_capabilities(test_capabilities(171.0, 1900.0))
+            .await;
+        let telemetry = Arc::new(TelemetryStore::new(Duration::from_secs(300), None));
+        telemetry.ingest_for_endpoint(
+            test_received_telemetry(30.0, 40.0, 0).telemetry,
+            TelemetrySource::SshPoll,
+            &worker.endpoint_snapshot().await,
+        );
+        let mut monitor = DiskPressureMonitor::new(pool, telemetry, policy.snapshot());
+        monitor.policy = policy.clone();
+        monitor.evaluate_once().await.unwrap();
+        assert_eq!(
+            worker.pressure_assessment().await.state,
+            PressureState::Warning
+        );
+
+        std::fs::write(&path, "[selection]\ndisk_warning_free_ratio = 0.07\ndisk_warning_ratio_cap_gb = 50\ndisk_critical_free_ratio = 0.04\n").unwrap();
+        assert!(policy.reload().unwrap());
+        assert!(
+            !policy.reload().unwrap(),
+            "unchanged policy is not reported as changed"
+        );
+        monitor.evaluate_once().await.unwrap();
+        assert_eq!(
+            worker.pressure_assessment().await.state,
+            PressureState::Healthy
+        );
+        assert_eq!(policy.snapshot().critical_free_ratio, 0.04);
+        let accepted = policy.snapshot();
+
+        for invalid in [
+            "[selection",
+            "[selection]\ndisk_warning_free_ratio = 0.03\n",
+            "[selection]\ndisk_warning_ratio_cap_gb = 24\n",
+            "[selection]\ndisk_critical_ratio_cap_gb = 9\n",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(policy.reload().is_err(), "{invalid}");
+            assert_eq!(policy.snapshot(), accepted);
+        }
+        std::fs::rename(&path, dir.path().join("config.pending")).unwrap();
+        assert!(!policy.reload().unwrap());
+        assert_eq!(
+            policy.snapshot(),
+            accepted,
+            "a missing file must not reset a tuned policy"
+        );
+
+        std::fs::write(
+            &path,
+            "[selection]\ndisk_warning_free_ratio = 0.12\ndisk_warning_ratio_cap_gb = 'uncapped'\n",
+        )
+        .unwrap();
+        assert!(policy.reload().unwrap());
+        monitor.evaluate_once().await.unwrap();
+        assert_eq!(
+            worker.pressure_assessment().await.state,
+            PressureState::Warning
+        );
+    }
+
+    #[test]
+    fn invalid_disk_refresh_cannot_clear_fresh_critical_evidence() {
+        let policy = DiskPressurePolicyConfig::default();
+        let missing = WorkerCapabilities::default();
+        let memory = test_received_telemetry(30.0, 95.0, 5);
+        let result = evaluate_pressure_policy(&missing, Some(&memory), &policy);
+        assert_eq!(result.state, PressureState::Critical);
+        assert_eq!(result.reason_code, "memory_pressure_critical");
+
+        let io = test_received_telemetry(97.0, 40.0, 5);
+        let previous =
+            evaluate_pressure_policy(&test_capabilities(20.0, 300.0), Some(&io), &policy);
+        assert_eq!(previous.reason_code, "disk_io_saturated_with_low_headroom");
+        let refreshed = refresh_pressure_policy(&missing, &previous, &policy);
+        assert_eq!(refreshed.state, PressureState::Critical);
+        assert_eq!(refreshed.reason_code, previous.reason_code);
+        assert_eq!(refreshed.disk_free_gb, None);
+
+        // A valid recovery sample can retire the old low-headroom I/O rule.
+        let recovered =
+            refresh_pressure_policy(&test_capabilities(30.0, 900.0), &refreshed, &policy);
+        assert_eq!(recovered.state, PressureState::Warning);
+    }
+
+    #[test]
+    fn repeated_pressure_refreshes_age_telemetry_instead_of_renewing_it() {
+        let policy = DiskPressurePolicyConfig::default();
+        let caps = test_capabilities(60.0, 900.0);
+        let telemetry = test_received_telemetry(30.0, 95.0, 0);
+        let mut assessment = evaluate_pressure_policy(&caps, Some(&telemetry), &policy);
+        assert_eq!(assessment.state, PressureState::Critical);
+        let received_at = current_unix_ms() - 89_000;
+        assessment.telemetry_received_at_unix_ms = Some(received_at);
+        assessment.telemetry_age_secs = Some(89);
+        for _ in 0..5 {
+            assessment.evaluated_at_unix_ms = current_unix_ms() - 1;
+            assessment = refresh_pressure_policy(&caps, &assessment, &policy);
+            assert!(assessment.telemetry_fresh);
+            assert_eq!(assessment.state, PressureState::Critical);
+            assert_eq!(assessment.telemetry_received_at_unix_ms, Some(received_at));
+        }
+
+        // Actual elapsed time, not the number of refreshes, expires evidence.
+        assessment.telemetry_received_at_unix_ms = Some(current_unix_ms() - 91_000);
+        assessment = refresh_pressure_policy(&caps, &assessment, &policy);
+        assert!(!assessment.telemetry_fresh);
+        assert!(assessment.telemetry_age_secs.unwrap() >= 91);
+        assert_eq!(assessment.state, PressureState::Warning);
+        assert_eq!(
+            assessment.reason_code,
+            "disk_warning_without_fresh_telemetry"
+        );
+
+        // Even a wall-clock discontinuity cannot promote explicitly stale
+        // evidence back to fresh during a later capability publication.
+        assessment.telemetry_age_secs = Some(0);
+        assessment.telemetry_received_at_unix_ms = Some(current_unix_ms() + 1_000);
+        assessment.evaluated_at_unix_ms = current_unix_ms() + 1_000;
+        assert!(!refresh_pressure_policy(&caps, &assessment, &policy).telemetry_fresh);
+    }
+
+    #[test]
+    fn selection_overrides_feed_the_policy_and_bad_values_fail_safe() {
         let default = DiskPressurePolicyConfig::default();
         let unset =
             DiskPressurePolicyConfig::from_selection(&rch_common::SelectionConfig::default());
         assert_eq!(unset.critical_free_ratio, default.critical_free_ratio);
-        assert_eq!(unset.critical_free_ratio_cap_gb, None);
+        assert_eq!(unset.critical_free_ratio_cap_gb, Some(25.0));
 
         let tuned = DiskPressurePolicyConfig::from_selection(&rch_common::SelectionConfig {
             disk_critical_free_ratio: 0.03,
@@ -1308,6 +2494,7 @@ mod tests {
             (0.0, Some(5.0)),
             (0.2, Some(f64::NAN)),
             (f64::NAN, Some(-1.0)),
+            (f64::INFINITY, Some(f64::INFINITY)),
         ] {
             let bad = DiskPressurePolicyConfig::from_selection(&rch_common::SelectionConfig {
                 disk_critical_free_ratio: ratio,
@@ -1319,6 +2506,11 @@ mod tests {
                 "{ratio}"
             );
             assert_eq!(bad.critical_free_ratio_cap_gb, None, "{cap:?}");
+            assert_eq!(
+                evaluate_pressure_policy(&test_capabilities(30.0, 900.0), None, &bad).state,
+                PressureState::Critical,
+                "invalid cap must never relax the ratio gate"
+            );
         }
 
         let parsed: rch_common::RchConfig = toml::from_str(
@@ -1485,6 +2677,119 @@ mod tests {
         let result = evaluate_pressure_policy(&caps, Some(&telemetry), &cfg);
         assert_eq!(result.state, PressureState::Warning);
         assert_eq!(result.reason_code, "memory_pressure_warning");
+    }
+
+    fn swap_resident_telemetry(age_secs: i64) -> ReceivedTelemetry {
+        let mut received = test_received_telemetry(20.0, 0.0, age_secs);
+        // bd-g7r56: ts1's lower observed headroom (215 GiB RAM, 36 GiB
+        // available, 33/71 GiB swap) crossed 92 without any memory stalls.
+        received.telemetry.memory = MemoryTelemetry::from_info(
+            &MemoryInfo {
+                total_kb: 215 * 1_048_576,
+                free_kb: 36 * 1_048_576,
+                available_kb: 36 * 1_048_576,
+                buffers_kb: 0,
+                cached_kb: 0,
+                swap_total_kb: 71 * 1_048_576,
+                swap_free_kb: 38 * 1_048_576,
+                dirty_kb: 0,
+                writeback_kb: 0,
+            },
+            MemoryPressureStall::parse(
+                "some avg10=0 avg60=0 avg300=0 total=12345\nfull avg10=0 avg60=0 avg300=0 total=5678",
+            ),
+        );
+        received
+    }
+
+    #[tokio::test]
+    async fn idle_swap_headroom_restores_reservations_without_admitting_active_pressure() {
+        let caps = test_capabilities(80.0, 200.0);
+        let policy = DiskPressurePolicyConfig::default();
+        let worker = WorkerState::new(rch_common::WorkerConfig {
+            id: rch_common::WorkerId::new("swap-residue"),
+            host: "worker".to_string(),
+            user: "builder".to_string(),
+            identity_file: "/test/key".to_string(),
+            total_slots: 8,
+            priority: 100,
+            tags: Vec::new(),
+            tools: Vec::new(),
+            remote_base: None,
+        });
+        worker.set_status(rch_common::WorkerStatus::Healthy).await;
+        let recovered = swap_resident_telemetry(5);
+        assert!(recovered.telemetry.memory.pressure_score >= 92.0);
+
+        let mut unknown = recovered.clone();
+        unknown.telemetry.memory.psi = None;
+        let assessment = evaluate_pressure_policy(&caps, Some(&unknown), &policy);
+        assert_eq!(assessment.state, PressureState::Critical);
+        worker.set_pressure_assessment(assessment).await;
+        assert!(
+            !worker.reserve_slots(1).await,
+            "missing PSI is not recovery"
+        );
+        assert_eq!(worker.used_slots(), 0);
+
+        let assessment = evaluate_pressure_policy(&caps, Some(&recovered), &policy);
+        assert_eq!(assessment.state, PressureState::Warning);
+        assert_eq!(assessment.reason_code, "memory_pressure_warning");
+        assert!(assessment.telemetry_fresh);
+        worker.set_pressure_assessment(assessment).await;
+        assert!(
+            worker.reserve_slots(1).await,
+            "recovered capacity is usable"
+        );
+        worker.release_slots(1).await;
+
+        let mut stalled = recovered.clone();
+        stalled.telemetry.memory.psi.as_mut().unwrap().some_avg10 = 0.01;
+        let mut dirty = recovered.clone();
+        dirty.telemetry.memory.dirty_mb = 2048.0;
+        dirty.telemetry.memory.pressure_score = 100.0;
+        let mut low_ram = recovered.clone();
+        low_ram.telemetry.memory.available_gb = 8.0;
+        low_ram.telemetry.memory.used_percent = 96.0;
+        low_ram.telemetry.memory.pressure_score = 100.0;
+        for (reason, sample) in [
+            ("new stalls", stalled),
+            ("dirty RAM", dirty),
+            ("low RAM", low_ram),
+        ] {
+            let assessment = evaluate_pressure_policy(&caps, Some(&sample), &policy);
+            assert_eq!(assessment.state, PressureState::Critical, "{reason}");
+            worker.set_pressure_assessment(assessment).await;
+            assert!(!worker.reserve_slots(1).await, "{reason}");
+            assert_eq!(worker.used_slots(), 0, "{reason}");
+        }
+    }
+
+    #[test]
+    fn idle_swap_headroom_does_not_refresh_old_memory_evidence_or_bypass_disk_pressure() {
+        let caps = test_capabilities(80.0, 200.0);
+        let policy = DiskPressurePolicyConfig::default();
+        let stale = swap_resident_telemetry(600);
+        let assessment = evaluate_pressure_policy(&caps, Some(&stale), &policy);
+        assert!(!assessment.telemetry_fresh);
+        assert_eq!(assessment.state, PressureState::TelemetryGap);
+        assert_eq!(assessment.reason_code, "telemetry_unavailable");
+
+        let fresh = swap_resident_telemetry(0);
+        let mut assessment = evaluate_pressure_policy(&caps, Some(&fresh), &policy);
+        let received_at = current_unix_ms() - 600_000;
+        assessment.telemetry_received_at_unix_ms = Some(received_at);
+        let refreshed = refresh_pressure_policy(&caps, &assessment, &policy);
+        assert!(!refreshed.telemetry_fresh);
+        assert_eq!(refreshed.state, PressureState::TelemetryGap);
+        assert_eq!(refreshed.telemetry_received_at_unix_ms, Some(received_at));
+
+        for sample in [&fresh, &stale] {
+            let disk_full =
+                evaluate_pressure_policy(&test_capabilities(4.0, 200.0), Some(sample), &policy);
+            assert_eq!(disk_full.state, PressureState::Critical);
+            assert!(disk_full.reason_code.starts_with("disk_"));
+        }
     }
 
     /// A worker thrashing on swap with RAM that still looks "available" must be

@@ -17,7 +17,29 @@ pub enum JobsAction {
         timeout_secs: u64,
     },
     /// Cancel the exact daemon build and cooperatively stop its wrapper
-    Cancel { wrapper_id: String },
+    Cancel {
+        wrapper_id: String,
+        /// Override the wait budget; by default allow the daemon's scaled cleanup window
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+    },
+    /// Retire a phantom build whose wrapper is gone and whose worker cannot
+    /// confirm a cancellation. Refused for a live wrapper; without a worker
+    /// answer the build must have been silent for 24h. Releases its slots
+    /// and keeps a terminal record (exit 130, reason phantom_build_forgotten)
+    Forget {
+        /// Daemon build id, as listed by `rch --json queue`
+        build_id: u64,
+    },
+    /// Preview reclaimable terminal job history; pass --apply to remove it
+    Prune {
+        /// Minimum heartbeat age, as a positive integer with s, m, h or d
+        #[arg(long, default_value = "24h", value_parser = parse_prune_age)]
+        older_than: std::time::Duration,
+        /// Remove only acknowledged terminal journals whose evidence is released
+        #[arg(long)]
+        apply: bool,
+    },
     /// Reconcile completion and retrieve outstanding outputs; never replay
     Recover {
         wrapper_id: String,
@@ -26,12 +48,60 @@ pub enum JobsAction {
         /// Emit the original opt-in invocation's retained Cargo JSON on stdout
         #[arg(long)]
         cargo_json: bool,
+        /// Internal daemon admission: stdin lifetime and SSH foreground support.
+        #[arg(long, hide = true, action = clap::ArgAction::Set)]
+        daemon_managed: Option<bool>,
+        /// Internal settlement of completed jobs using only local daemon IPC.
+        #[arg(
+            long,
+            hide = true,
+            requires = "daemon_managed",
+            conflicts_with = "cargo_json"
+        )]
+        daemon_local_only: bool,
+        /// Internal retirement of an old dead wrapper that was never admitted.
+        #[arg(long, hide = true, requires = "daemon_local_only")]
+        daemon_pre_admission: bool,
     },
+}
+
+fn parse_prune_age(value: &str) -> std::result::Result<std::time::Duration, String> {
+    let invalid =
+        || "expected a positive integer duration with s, m, h or d (for example 24h)".to_owned();
+    let (number, seconds_per_unit) = if let Some(number) = value.strip_suffix('s') {
+        (number, 1)
+    } else if let Some(number) = value.strip_suffix('m') {
+        (number, 60)
+    } else if let Some(number) = value.strip_suffix('h') {
+        (number, 60 * 60)
+    } else if let Some(number) = value.strip_suffix('d') {
+        (number, 24 * 60 * 60)
+    } else {
+        return Err(invalid());
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let seconds = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|amount| amount.checked_mul(seconds_per_unit))
+        .filter(|seconds| *seconds > 0 && seconds.checked_mul(1000).is_some())
+        .ok_or_else(invalid)?;
+    Ok(std::time::Duration::from_secs(seconds))
 }
 
 pub async fn run(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> {
     #[cfg(unix)]
     {
+        if let Some(JobsAction::Recover {
+            daemon_managed: Some(can_disable_background),
+            ..
+        }) = &action
+        {
+            return run_daemon_managed_recovery(*can_disable_background, run_unix(action, ctx))
+                .await;
+        }
         run_unix(action, ctx).await
     }
     #[cfg(not(unix))]
@@ -39,6 +109,151 @@ pub async fn run(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> 
         let _ = (action, ctx);
         anyhow::bail!("durable jobs require Unix daemon IPC")
     }
+}
+
+/// Marked only after a daemon-owned recovery attempt has unwound. Typed
+/// observations from an ordinary manual command remain explicit errors.
+#[derive(Debug, thiserror::Error)]
+#[error("automatic recovery is waiting for worker settlement; ownership retained")]
+struct AutomaticRecoveryPending;
+
+#[derive(Debug, thiserror::Error)]
+#[error("automatic recovery is waiting for the job journal owner; ownership retained")]
+struct AutomaticRecoveryDeferred;
+
+#[cfg(unix)]
+fn automatic_recovery_result(result: Result<()>) -> Result<()> {
+    result.map_err(|error| {
+        if error.is::<rch_common::job_recovery::WorkerSettlementPending>() {
+            error.context(AutomaticRecoveryPending)
+        } else if error.is::<crate::hook::JobJournalBusy>() {
+            // Only the journal gate's exact contention result is deferred.
+            // Namespace, permissions, identity and other I/O failures must
+            // remain failures, even if their diagnostics mention a busy lock.
+            error.context(AutomaticRecoveryDeferred)
+        } else {
+            error
+        }
+    })
+}
+
+/// Used only by the outer CLI exit boundary, after owned recovery futures and
+/// their journal/transport guards have been dropped. Never infer a retryable
+/// observation from diagnostic text or a remote workload's exit code.
+pub(crate) fn automatic_recovery_exit_code(error: &anyhow::Error) -> Option<i32> {
+    if error.is::<AutomaticRecoveryPending>() {
+        Some(rch_common::job_recovery::AUTOMATIC_RECOVERY_PENDING_EXIT_CODE)
+    } else if error.is::<AutomaticRecoveryDeferred>() {
+        Some(rch_common::job_recovery::AUTOMATIC_RECOVERY_DEFERRED_EXIT_CODE)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+async fn run_daemon_managed_recovery(
+    can_disable_background: bool,
+    operation: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    // The daemon owns this exact process group. Never signal a shell's group
+    // if the internal option was invoked outside that contract.
+    let group = rustix::process::getpid();
+    anyhow::ensure!(
+        rustix::process::getpgrp() == group,
+        "daemon-managed recovery must own its process group"
+    );
+    let parent =
+        rustix::io::dup(std::io::stdin()).context("duplicate daemon recovery lifetime pipe")?;
+    match run_automatic_recovery(
+        can_disable_background,
+        automatic_recovery_parent_closed(parent),
+        operation,
+    )
+    .await
+    {
+        Some(result) => automatic_recovery_result(result),
+        None => {
+            // EOF also covers daemon death/restart. Every automatic transport
+            // remains in this group; its live leader pins identity, so no stale
+            // PID or remote build is signalled. Dropping operation first closes
+            // heartbeat writers without retiring their durable source claims.
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            anyhow::bail!("daemon recovery permission ended; journal retained")
+        }
+    }
+}
+
+#[cfg(unix)]
+tokio::task_local! {
+    /// Set only around the daemon's recover command. Manual recovery keeps
+    /// its existing SSH configuration and retry behavior.
+    static AUTOMATIC_RECOVERY_SSH: bool;
+}
+
+#[cfg(unix)]
+pub(crate) async fn run_automatic_recovery<F, C>(
+    can_disable_background: bool,
+    parent_closed: C,
+    operation: F,
+) -> Option<F::Output>
+where
+    F: std::future::Future,
+    C: std::future::Future,
+{
+    AUTOMATIC_RECOVERY_SSH
+        .scope(can_disable_background, async {
+            tokio::select! {
+                biased;
+                _ = parent_closed => None,
+                result = operation => Some(result),
+            }
+        })
+        .await
+}
+
+/// Read the private parent pipe without a blocking stdin thread, which would
+/// otherwise keep the CLI runtime alive after successful recovery. Any data,
+/// EOF, or read error closes the admission; the daemon sends no input frames.
+#[cfg(unix)]
+async fn automatic_recovery_parent_closed(parent: std::os::fd::OwnedFd) -> std::io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(&parent)?;
+    rustix::fs::fcntl_setfl(&parent, flags | rustix::fs::OFlags::NONBLOCK)?;
+    let mut byte = [0u8];
+    // Check before the first yield so a closed parent cannot admit recovery
+    // work. Keeping this descriptor owned by the future also makes cancellation
+    // close it immediately, without a reader thread retaining the CLI runtime.
+    loop {
+        match rustix::io::read(&parent, &mut byte) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::AGAIN) => {}
+            Err(error) => return Err(error.into()),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Apply before the destination so command-line policy takes precedence over
+/// the user's SSH config. These builders are polled in the recovery task;
+/// their spawned helper tasks only drain pipes or write existing heartbeats.
+#[cfg(unix)]
+pub(crate) fn configure_automatic_recovery_ssh(command: &mut tokio::process::Command) {
+    if let Ok(can_disable_background) = AUTOMATIC_RECOVERY_SSH.try_with(|value| *value) {
+        rch_common::ssh::configure_oneshot_ssh(command, can_disable_background);
+    }
+}
+
+/// Fixed, shell-safe options for rsync's nested SSH. Keep them before later
+/// options so automatic recovery cannot reuse or fork a user control master.
+#[cfg(unix)]
+pub(crate) fn automatic_recovery_ssh_options() -> String {
+    let mut command = tokio::process::Command::new("ssh");
+    configure_automatic_recovery_ssh(&mut command);
+    command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn owner_presence(lease: &DurableJobLease) -> OwnerPresence {
@@ -148,6 +363,65 @@ fn validate_admitted_cancellation(
     lease: &DurableJobLease,
     reply: &Value,
 ) -> Result<AdmittedCancellation> {
+    validate_admitted_cancellation_receipt(lease, reply)
+        .map_err(|error| cancellation_unconfirmed_error(lease, error))
+}
+
+fn cancellation_unconfirmed_error(
+    lease: &DurableJobLease,
+    error: impl Into<anyhow::Error>,
+) -> anyhow::Error {
+    // A failed response leaves this exact job's custody unresolved. Include
+    // recovery in details too: plaintext output does not render remediation.
+    let error = error.into();
+    let recovery = format!(
+        "After the original wrapper stops, run `rch jobs recover {}` to reconcile the same job without replay",
+        lease.identity.local_wrapper_id
+    );
+    let forget = lease.identity.remote_build_id.map(|id| {
+        format!(
+            "If the wrapper is gone and the worker can never answer, `rch jobs forget {id}` retires the build (after 24h of silence without a worker answer)"
+        )
+    });
+    let mut api = rch_common::ApiError::from_code(rch_common::ErrorCode::CancelCleanupFailed)
+        .with_details(match &forget {
+            Some(forget) => format!("{error:#}\n{recovery}\n{forget}"),
+            None => format!("{error:#}\n{recovery}"),
+        });
+    api.message = "Cancellation outcome is unconfirmed".to_string();
+    api.remediation = vec![
+        format!(
+            "Observe the original job with `rch jobs attach {}`; its outcome is still uncertain",
+            lease.identity.local_wrapper_id
+        ),
+        recovery,
+        "Keep its journal and reservations until terminal acknowledgement".to_string(),
+    ];
+    api.remediation.extend(forget);
+    anyhow::Error::new(api)
+}
+
+fn parse_cancellation_response(lease: &DurableJobLease, response: &str) -> Result<Value> {
+    let parsed = (|| {
+        let (header, body) = response
+            .split_once("\r\n\r\n")
+            .or_else(|| response.split_once("\n\n"))
+            .with_context(|| format!("missing cancellation response body: {response:?}"))?;
+        let mut status = header.lines().next().unwrap_or_default().split_whitespace();
+        anyhow::ensure!(
+            matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) && status.next() == Some("200"),
+            "daemon refused cancellation; response: {response:?}"
+        );
+        serde_json::from_str(body)
+            .with_context(|| format!("invalid cancellation response JSON: {response:?}"))
+    })();
+    parsed.map_err(|error| cancellation_unconfirmed_error(lease, error))
+}
+
+fn validate_admitted_cancellation_receipt(
+    lease: &DurableJobLease,
+    reply: &Value,
+) -> Result<AdmittedCancellation> {
     if reply["status"] == "completed" {
         return validate_completion(lease, reply).map(AdmittedCancellation::AlreadyCompleted);
     }
@@ -195,6 +469,49 @@ fn same_unfinished_owner_without_recovery(
         && observed.process_birth == latest.process_birth
         && latest.recovery.is_none()
         && !latest.terminal_acknowledged
+}
+
+/// Recovery may ask the daemon to settle an unlaunched Unix preparation,
+/// but must not turn observation of a dead client into cancellation of work
+/// that could be running remotely. The daemon rechecks its original endpoint
+/// and journal before releasing anything; keep that journal unclaimed here.
+#[cfg(unix)]
+fn abandoned_preparation_can_be_cancelled(lease: &DurableJobLease, status: &Value) -> bool {
+    use rch_common::job_identity::JobLifecycleState;
+    use rch_common::process_identity::ProcessIdentity;
+
+    if status["status"] != "active"
+        || lease.schema_version != 1
+        || lease.state != JobLifecycleState::Running
+        || lease.phase != "sync_up"
+        || lease.terminal_acknowledged
+        || lease.exit_code.is_some()
+        || lease.recovery.is_some()
+        || lease.wrapper_pid <= 1
+    {
+        return false;
+    }
+    let Some(identity) = lease.owner_identity() else {
+        return false;
+    };
+    let active = &status["active"];
+    let Ok(endpoint) = serde_json::from_value::<rch_common::WorkerConfig>(
+        active["worker_endpoint"]["config"].clone(),
+    ) else {
+        return false;
+    };
+    validate_identity(lease, active).is_ok()
+        && active["location"] == "remote"
+        && active["heartbeat_phase"] == "sync_up"
+        && active["hook_pid"].as_u64() == Some(u64::from(lease.wrapper_pid))
+        && active["hook_process_identity"]
+            .as_str()
+            .and_then(ProcessIdentity::from_record)
+            .as_ref()
+            == Some(&identity)
+        && lease.worker_id.as_deref() == Some(endpoint.id.as_str())
+        && rch_common::declared_os(&endpoint.tags).as_deref() != Some("windows")
+        && owner_presence(lease) == OwnerPresence::Absent
 }
 
 fn completed_cancellation_report(lease: &DurableJobLease, code: i32) -> Value {
@@ -269,6 +586,24 @@ fn waiting_for_admission(lease: &DurableJobLease, owner_alive: bool) -> Result<b
     Ok(true)
 }
 
+/// A spent `--timeout-secs` budget is a timeout, not corrupted internal state
+/// (#112). The journal and every recorded publication are kept and nothing
+/// was replayed, so the remedy is a larger budget, not the generic RCH-E504
+/// advice to restart the daemon and clear lock files.
+#[cfg(unix)]
+fn job_deadline_error(detail: String) -> anyhow::Error {
+    let mut error =
+        rch_common::ApiError::from_code(rch_common::ErrorCode::BuildTimeout).with_details(detail);
+    error.remediation = vec![
+        "Nothing was replayed and the job journal is retained; progress already recorded is kept"
+            .to_owned(),
+        "Rerun the same `rch jobs recover <wrapper-id>`, `rch jobs attach <wrapper-id>`, or `rch jobs cancel <wrapper-id>` with a larger --timeout-secs; remote cleanup and large artifact sets can take minutes"
+            .to_owned(),
+        "Run `rch jobs` to see the job's current phase".to_owned(),
+    ];
+    error.into()
+}
+
 /// Bound the whole observation/recovery operation, not each IPC request
 /// independently. An expired deadline must not even poll a mutating future.
 #[cfg(unix)]
@@ -277,25 +612,27 @@ async fn within_job_deadline<T>(
     operation: &str,
     future: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    anyhow::ensure!(
-        Instant::now() < deadline,
-        "same-id job deadline elapsed before {operation}; journal retained; no command replayed"
-    );
-    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), future)
-        .await
-        .with_context(|| {
-            format!(
-                "same-id job deadline elapsed during {operation}; journal retained; no command replayed"
-            )
-        })?
+    if Instant::now() >= deadline {
+        return Err(job_deadline_error(format!(
+            "same-id job deadline elapsed before {operation}; journal retained; no command replayed"
+        )));
+    }
+    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), future).await {
+        Ok(result) => result,
+        Err(_elapsed) => Err(job_deadline_error(format!(
+            "same-id job deadline elapsed during {operation}; journal retained; no command replayed"
+        ))),
+    }
 }
 
 #[cfg(unix)]
 async fn wait_for_job_poll(deadline: Instant) -> Result<()> {
-    anyhow::ensure!(
-        Instant::now() < deadline,
-        "same-id job is still pending; no command replayed (use jobs cancel or recover)"
-    );
+    if Instant::now() >= deadline {
+        return Err(job_deadline_error(
+            "same-id job is still pending; no command replayed (use jobs cancel or recover)"
+                .to_owned(),
+        ));
+    }
     // Never oversleep a short remaining budget. The next iteration can still
     // observe an already-persisted terminal acknowledgement at the boundary.
     let wake = (Instant::now() + Duration::from_secs(1)).min(deadline);
@@ -327,10 +664,12 @@ fn job_journal_error(path: &std::path::Path, error: String) -> Value {
 
 #[cfg(unix)]
 fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
+    use rch_common::job_identity::journal::{read_retained_snapshot_at, retained_snapshot_kind};
     use rustix::fs::{Dir, Mode, OFlags};
     use std::os::unix::ffi::OsStrExt;
 
     let mut jobs = Vec::new();
+    let mut retained_evidence = Vec::new();
     let mut journal_errors = Vec::new();
     let descriptor = match rustix::fs::open(
         directory,
@@ -355,6 +694,30 @@ fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
             };
             let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
             let path = directory.join(name);
+            if retained_snapshot_kind(entry.file_name()).is_some() {
+                let observed = (|| read_retained_snapshot_at(entries.fd()?, entry.file_name()))();
+                match observed {
+                    Ok(snapshot) => {
+                        // A predecessor is inspection evidence, never the
+                        // wrapper's current attempt or replay authority. Its
+                        // old state/PID must not become a live job observation.
+                        let mut report = json!({
+                            "path": path.to_string_lossy(),
+                            "kind": snapshot.kind.as_str(),
+                            "digest": snapshot.digest,
+                            "lease": snapshot.lease,
+                        });
+                        if path.to_str().is_none() {
+                            report["path_bytes"] = json!(path.as_os_str().as_bytes());
+                        }
+                        retained_evidence.push(report);
+                    }
+                    Err(error) => {
+                        journal_errors.push(job_journal_error(&path, format!("{error:#}")));
+                    }
+                }
+                continue;
+            }
             if path.extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
@@ -383,9 +746,83 @@ fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
     }
     Ok(json!({
         "jobs": jobs,
+        "retained_evidence": retained_evidence,
         "complete": journal_errors.is_empty(),
         "journal_errors": journal_errors,
     }))
+}
+
+/// The daemon decides; this only reports. Exit 1 unless the build was forgotten.
+#[cfg(unix)]
+async fn forget_build(build_id: u64, ctx: &OutputContext) -> Result<()> {
+    let response = super::send_daemon_command(&format!("POST /builds/{build_id}/forget\n")).await?;
+    let payload = parse_forget_response(&response)?;
+    emit(ctx, &payload)?;
+    if payload["status"] != "forgotten" {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[RCH] build {build_id} was not forgotten: {}",
+            payload["message"].as_str().unwrap_or("no reason given")
+        );
+        // The structured reply was already emitted; avoid a second envelope.
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn parse_forget_response(response: &str) -> Result<Value> {
+    let (header, body) = response
+        .split_once("\r\n\r\n")
+        .or_else(|| response.split_once("\n\n"))
+        .context("daemon response has no body")?;
+    let mut status = header.lines().next().unwrap_or_default().split_whitespace();
+    anyhow::ensure!(
+        matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) && status.next() == Some("200"),
+        "daemon refused the forget request (an older daemon has no forget endpoint; \
+         update and restart it); nothing was forgotten"
+    );
+    let payload: Value = serde_json::from_str(body.trim()).context("invalid forget reply")?;
+    anyhow::ensure!(
+        payload["status"].is_string(),
+        "forget reply has no status; nothing is known to be forgotten"
+    );
+    Ok(payload)
+}
+
+#[cfg(unix)]
+async fn prune_jobs(older_than: Duration, apply: bool, ctx: &OutputContext) -> Result<()> {
+    let report = tokio::task::spawn_blocking(move || {
+        rch_common::job_identity::journal::prune_job_leases(
+            &default_job_lease_directory(),
+            older_than,
+            apply,
+        )
+    })
+    .await
+    .context("job history prune task failed")??;
+    let complete = report.errors.is_empty();
+    let report = serde_json::to_value(report).context("encode job history prune report")?;
+    emit(
+        ctx,
+        &json!({
+            "apply": apply,
+            "older_than_secs": older_than.as_secs(),
+            "complete": complete,
+            "report": report,
+        }),
+    )?;
+    if !complete {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[RCH] job history prune is incomplete; entries with errors were retained; inspect report.errors"
+        );
+        // The report is already delivered; do not append another JSON document.
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -408,19 +845,92 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
         }
         return Ok(());
     };
-    let (wrapper_id, recover, cancel, timeout_secs, cargo_json) = match action {
+    let (wrapper_id, recover, cancel, timeout, cargo_json, local_only, pre_admission) = match action
+    {
+        JobsAction::Forget { build_id } => return forget_build(build_id, ctx).await,
+        JobsAction::Prune { older_than, apply } => return prune_jobs(older_than, apply, ctx).await,
         JobsAction::Attach {
             wrapper_id,
             timeout_secs,
-        } => (wrapper_id, false, false, timeout_secs, false),
+        } => (
+            wrapper_id,
+            false,
+            false,
+            Duration::from_secs(timeout_secs.min(86400)),
+            false,
+            false,
+            false,
+        ),
         JobsAction::Recover {
             wrapper_id,
             timeout_secs,
             cargo_json,
-        } => (wrapper_id, true, false, timeout_secs, cargo_json),
-        JobsAction::Cancel { wrapper_id } => (wrapper_id, false, true, 30, false),
+            daemon_managed: _,
+            daemon_local_only,
+            daemon_pre_admission,
+        } => (
+            wrapper_id,
+            true,
+            false,
+            Duration::from_secs(timeout_secs.min(86400)),
+            cargo_json,
+            daemon_local_only,
+            daemon_pre_admission,
+        ),
+        JobsAction::Cancel {
+            wrapper_id,
+            timeout_secs,
+        } => {
+            // Resolve configuration before choosing the outer deadline; the
+            // first daemon request would otherwise install the timing scale
+            // only after a shorter, unscaled budget had already been fixed.
+            let scale = crate::config::load_config()?.timeouts.scale;
+            let timeout = timeout_secs.map_or_else(
+                || super::helpers::daemon_job_cancellation_timeout(scale),
+                |secs| Duration::from_secs(secs.min(86400)),
+            );
+            (wrapper_id, false, true, timeout, false, false, false)
+        }
     };
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.min(86400));
+    let deadline = Instant::now() + timeout;
+    if pre_admission {
+        // This launch was authorized for one unadmitted wrapper only. A
+        // changed journal must never fall through into admitted recovery,
+        // daemon accounting, cancellation or worker communication.
+        let writer = DurableLeaseWriter::load(&wrapper_id)?;
+        let settled = settle_pre_admission_locally(&writer, deadline).await?;
+        emit(
+            ctx,
+            &json!({
+                "status": "failed_before_admission",
+                "identity": settled.identity,
+                "exit_code": null,
+                "terminal_acknowledged": true,
+                "admission": null,
+            }),
+        )?;
+        return Ok(());
+    }
+    if local_only {
+        let writer = DurableLeaseWriter::load(&wrapper_id)?;
+        if writer.snapshot().recovery.is_some() {
+            let (code, recovered_writer) = within_job_deadline(
+                deadline,
+                "local recovery settlement (retry the same journal)",
+                crate::hook::recover_job_locally(&writer),
+            )
+            .await?;
+            emit(
+                ctx,
+                &recovered_writer.terminal_job_report(&wrapper_id, "recovered", Some(code))?,
+            )?;
+            return Ok(());
+        }
+        // A completed no-recipe job needs only the same exact daemon receipt
+        // that attach already uses (#146). Continue through that common
+        // journal-claim path, with explicit guards against remote recovery,
+        // cancellation and age-based absence settlement below.
+    }
     if cargo_json {
         anyhow::ensure!(
             !ctx.is_json(),
@@ -458,19 +968,39 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
         }
         std::process::exit(code);
     }
+    let mut preparation_cancel_requested = false;
     loop {
         let writer = DurableLeaseWriter::load(&wrapper_id)?;
         let lease = writer.snapshot();
+        if local_only {
+            anyhow::ensure!(
+                lease.recovery.is_none()
+                    && lease.identity.remote_build_id.is_some_and(|id| id > 0)
+                    && lease
+                        .worker_id
+                        .as_deref()
+                        .is_some_and(|worker| !worker.is_empty())
+                    && owner_presence(&lease) == OwnerPresence::Absent,
+                "local terminal recovery requires an admitted job with an absent wrapper and no recovery recipe; journal retained"
+            );
+        }
         if lease.terminal_acknowledged {
-            // Slot release can precede delivery of retained RTK logs. Recovery
-            // may collect them, but must never execute the workload again.
             if recover && lease.recovery.is_some() && !process_matches(&lease) {
-                within_job_deadline(
+                // A local terminal acknowledgement does not prove that the
+                // worker published the matching cancellation settlement.
+                // Re-enter identity-bound recovery under its journal gate;
+                // ordinary completed deliveries remain local and read-only.
+                let (code, recovered_writer) = within_job_deadline(
                     deadline,
-                    "retained output recovery",
+                    "terminal source cancellation reconciliation (retry the same journal)",
                     crate::hook::recover_job(&writer),
                 )
                 .await?;
+                emit(
+                    ctx,
+                    &recovered_writer.terminal_job_report(&wrapper_id, "recovered", Some(code))?,
+                )?;
+                return Ok(());
             }
             // The daemon refused before admission: no remote command ran, so
             // there is no remote exit to report or recover.
@@ -490,6 +1020,40 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             emit(ctx, &report)?;
             return Ok(());
         }
+        if !cancel
+            && recover
+            && lease.identity.remote_build_id.is_none()
+            && lease.worker_id.is_none()
+            && lease.recovery.is_none()
+            && owner_presence(&lease) == OwnerPresence::Absent
+        {
+            anyhow::ensure!(
+                crate::hook::daemon_absence_is_conclusive(&lease, crate::hook::unix_ms_now()),
+                "original wrapper is absent before daemon admission; acknowledgement waits until the lease is 24h old"
+            );
+            let latest_writer = within_job_deadline(
+                deadline,
+                "terminal journal ownership",
+                writer.claim_terminal_recovery(),
+            )
+            .await?;
+            if !settle_absent_pre_admission(&lease, &latest_writer, crate::hook::unix_ms_now())? {
+                wait_for_job_poll(deadline).await?;
+                continue;
+            }
+            let settled = latest_writer.snapshot();
+            emit(
+                ctx,
+                &json!({
+                    "status": "failed_before_admission",
+                    "identity": settled.identity,
+                    "exit_code": null,
+                    "terminal_acknowledged": true,
+                    "admission": null,
+                }),
+            )?;
+            return Ok(());
+        }
         if !cancel && waiting_for_admission(&lease, process_matches(&lease))? {
             wait_for_job_poll(deadline).await?;
             continue;
@@ -497,25 +1061,28 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
         if cancel && lease.identity.remote_build_id.is_none() {
             // Admission may win after this snapshot. The daemon serializes the
             // decision with registration and cancels that exact active build.
-            let response = within_job_deadline(
-                deadline,
-                "queued cancellation",
-                super::send_daemon_command(&format!("POST /jobs/{wrapper_id}/cancel\n")),
-            )
+            let response = within_job_deadline(deadline, "queued cancellation", async {
+                super::helpers::send_daemon_cancellation(
+                    &format!("POST /jobs/{wrapper_id}/cancel\n"),
+                    deadline,
+                )
+                .await
+                .map_err(|error| cancellation_unconfirmed_error(&lease, error))
+            })
             .await?;
-            let body = response
-                .split_once("\r\n\r\n")
-                .or_else(|| response.split_once("\n\n"))
-                .map(|(_, body)| body)
-                .context("missing queued cancellation response")?;
-            let mut reply: Value = serde_json::from_str(body)?;
-            validate_queued_cancellation(&wrapper_id, &reply)?;
+            let mut reply = parse_cancellation_response(&lease, &response)?;
+            validate_queued_cancellation(&wrapper_id, &reply)
+                .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
             if reply["status"] == "cancelled_before_start" {
                 // Daemon cancellation already succeeded. A live wrapper owns
                 // its journal and acknowledges the selection response itself.
                 // Report deferred acknowledgment without overwriting that
                 // owner or misreporting its cancellation as a daemon failure.
-                reply["journal_acknowledged"] = json!(writer.confirm_selection_cancelled()?);
+                reply["journal_acknowledged"] = json!(
+                    writer
+                        .confirm_selection_cancelled()
+                        .map_err(|error| cancellation_unconfirmed_error(&lease, error))?
+                );
             } else if reply["status"] == "cancelled" {
                 let mut identity = lease.identity.clone();
                 identity.admit(
@@ -524,42 +1091,60 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                         .context("missing cancelled build id")?,
                 );
                 let path = default_job_lease_directory().join(format!("{wrapper_id}.cancel"));
-                crate::state::primitives::atomic_write(&path, &serde_json::to_vec(&identity)?)?;
+                crate::state::primitives::atomic_write(&path, &serde_json::to_vec(&identity)?)
+                    .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
             }
             emit(ctx, &reply)?;
             return Ok(());
         }
-        let status = within_job_deadline(deadline, "job status", query(&lease)).await?;
+        let mut status = within_job_deadline(deadline, "job status", async {
+            query(&lease).await.map_err(|error| {
+                if cancel {
+                    cancellation_unconfirmed_error(&lease, error)
+                } else {
+                    error
+                }
+            })
+        })
+        .await?;
+        if local_only && status["status"] != "completed" {
+            // The scan's receipt was only a hint. It may have expired or the
+            // daemon may have restarted before this read. Keep all ownership
+            // and retry the next scan; never cancel an active job or turn
+            // missing history into a synthetic terminal result here.
+            return Err(rch_common::job_recovery::WorkerSettlementPending.into());
+        }
         if cancel {
             if status["status"] == "completed" {
-                let code = validate_completion(&lease, &status)?;
+                let code = validate_completion(&lease, &status)
+                    .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
                 emit(ctx, &completed_cancellation_report(&lease, code))?;
                 return Ok(());
             }
             let id = lease
                 .identity
                 .remote_build_id
-                .context("job has no admitted build")?;
-            anyhow::ensure!(
-                status["status"] == "active",
-                "daemon has no identity evidence for cancellation (status: {}); no process was signalled",
-                status["status"]
-            );
-            let response = within_job_deadline(
-                deadline,
-                "admitted cancellation",
-                super::send_daemon_command(&format!(
-                    "POST /builds/{id}/cancel?local_wrapper_id={}\n",
-                    wrapper_id
-                )),
-            )
+                .context("job has no admitted build")
+                .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
+            if status["status"] != "active" {
+                return Err(cancellation_unconfirmed_error(
+                    &lease,
+                    anyhow::anyhow!(
+                        "daemon has no identity evidence for cancellation (status: {}); no process was signalled",
+                        status["status"]
+                    ),
+                ));
+            }
+            let response = within_job_deadline(deadline, "admitted cancellation", async {
+                super::helpers::send_daemon_cancellation(
+                    &format!("POST /builds/{id}/cancel?local_wrapper_id={wrapper_id}\n"),
+                    deadline,
+                )
+                .await
+                .map_err(|error| cancellation_unconfirmed_error(&lease, error))
+            })
             .await?;
-            let body = response
-                .split_once("\r\n\r\n")
-                .or_else(|| response.split_once("\n\n"))
-                .map(|(_, b)| b)
-                .context("missing cancellation response")?;
-            let reply: Value = serde_json::from_str(body)?;
+            let reply = parse_cancellation_response(&lease, &response)?;
             if let AdmittedCancellation::AlreadyCompleted(code) =
                 validate_admitted_cancellation(&lease, &reply)?
             {
@@ -569,12 +1154,57 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             // The original wrapper consumes this exact-identity receipt itself.
             // Never signal a PID obtained from a persisted lease.
             let path = default_job_lease_directory().join(format!("{wrapper_id}.cancel"));
-            crate::state::primitives::atomic_write(&path, &serde_json::to_vec(&lease.identity)?)?;
+            crate::state::primitives::atomic_write(&path, &serde_json::to_vec(&lease.identity)?)
+                .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
             emit(
                 ctx,
                 &json!({"status":"cancelled", "identity":lease.identity, "wrapper_stop_requested":true}),
             )?;
             return Ok(());
+        }
+        if recover && abandoned_preparation_can_be_cancelled(&lease, &status) {
+            if preparation_cancel_requested {
+                // An acknowledged cancellation may still be publishing its
+                // terminal record. Observe it within the original deadline,
+                // without sending another cancellation every polling tick.
+                wait_for_job_poll(deadline).await?;
+                continue;
+            }
+            // Status I/O can race a final journal update. Reload without
+            // claiming custody: the daemon's no-launch proof binds the dead
+            // original owner, not this recovery process.
+            let latest = DurableLeaseWriter::load(&wrapper_id)?.snapshot();
+            if !same_unfinished_owner_without_recovery(&lease, &latest)
+                || !abandoned_preparation_can_be_cancelled(&latest, &status)
+            {
+                wait_for_job_poll(deadline).await?;
+                continue;
+            }
+            let id = latest
+                .identity
+                .remote_build_id
+                .context("preparation recovery requires an admitted build")?;
+            let response =
+                within_job_deadline(deadline, "abandoned preparation cancellation", async {
+                    super::helpers::send_daemon_cancellation(
+                        &format!("POST /builds/{id}/cancel?local_wrapper_id={wrapper_id}\n"),
+                        deadline,
+                    )
+                    .await
+                    .map_err(|error| cancellation_unconfirmed_error(&latest, error))
+                })
+                .await?;
+            let reply = parse_cancellation_response(&latest, &response)?;
+            match validate_admitted_cancellation(&latest, &reply)? {
+                AdmittedCancellation::AlreadyCompleted(_) => status = reply,
+                AdmittedCancellation::StopWrapper => {
+                    preparation_cancel_requested = true;
+                    // Only a full same-identity terminal receipt can retire
+                    // the journal. The normal completed branch does that on
+                    // the next observation; no local stop receipt is needed.
+                    continue;
+                }
+            }
         }
         if recover && process_matches(&lease) && lease.recovery.is_some() {
             // The live wrapper's retrieval select consumes this exact-identity
@@ -612,7 +1242,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             let latest_writer = within_job_deadline(
                 deadline,
                 "terminal journal ownership",
-                writer.claim_recovery(),
+                writer.claim_terminal_recovery(),
             )
             .await?;
             let latest = latest_writer.snapshot();
@@ -633,6 +1263,48 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             )?;
             return Ok(());
         }
+        if recover
+            && status["status"] == "not_found"
+            && lease.recovery.is_none()
+            && owner_presence(&lease) == OwnerPresence::Absent
+        {
+            let build_id = lease
+                .identity
+                .remote_build_id
+                .filter(|id| *id > 0)
+                .context("recovery requires an admitted build identity")?;
+            anyhow::ensure!(
+                lease
+                    .worker_id
+                    .as_deref()
+                    .is_some_and(|worker| !worker.is_empty()),
+                "recovery requires an admitted worker identity"
+            );
+            anyhow::ensure!(
+                crate::hook::daemon_absence_is_conclusive(&lease, crate::hook::unix_ms_now()),
+                "daemon has no record of recovered build {build_id}; acknowledgement waits until the lease is 24h old"
+            );
+            let latest_writer = within_job_deadline(
+                deadline,
+                "terminal journal ownership",
+                writer.claim_terminal_recovery(),
+            )
+            .await?;
+            let Some(code) = settle_absent_not_found_without_recovery(
+                &lease,
+                &latest_writer,
+                crate::hook::unix_ms_now(),
+            )?
+            else {
+                wait_for_job_poll(deadline).await?;
+                continue;
+            };
+            emit(
+                ctx,
+                &latest_writer.terminal_job_report(&wrapper_id, "recovered", Some(code))?,
+            )?;
+            return Ok(());
+        }
         if !process_matches(&lease) {
             anyhow::bail!(
                 "original wrapper is absent or its identity cannot be verified; use jobs recover with retained retrieval evidence (daemon status: {}); command will not be replayed",
@@ -643,11 +1315,475 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
     }
 }
 
+/// Automatic pre-admission recovery has no daemon or worker operation. The
+/// first observation is only eligibility; the claimed gate must reload the
+/// exact same old journal before publishing its local terminal state.
+#[cfg(unix)]
+async fn settle_pre_admission_locally(
+    writer: &crate::hook::DurableLeaseWriter,
+    deadline: Instant,
+) -> Result<DurableJobLease> {
+    use rch_common::job_identity::pre_admission_settlement_candidate;
+
+    let observed = writer.snapshot();
+    anyhow::ensure!(
+        pre_admission_settlement_candidate(&observed, crate::hook::unix_ms_now())
+            && owner_presence(&observed) == OwnerPresence::Absent,
+        "local pre-admission recovery requires an unchanged unadmitted journal at least 24h old with an absent wrapper; journal retained"
+    );
+    let owned = within_job_deadline(
+        deadline,
+        "pre-admission journal ownership",
+        writer.claim_terminal_recovery(),
+    )
+    .await?;
+    let latest = owned.snapshot();
+    let now_unix_ms = crate::hook::unix_ms_now();
+    anyhow::ensure!(
+        latest == observed
+            && pre_admission_settlement_candidate(&latest, now_unix_ms)
+            && owner_presence(&latest) == OwnerPresence::Absent,
+        "pre-admission journal or owner changed before local settlement; journal retained"
+    );
+    // The writer also verifies exact fully modeled bytes under this held gate,
+    // retaining future custody fields instead of dropping them during decode.
+    owned.settle_abandoned_pre_admission(now_unix_ms)?;
+    Ok(owned.snapshot())
+}
+
+#[cfg(unix)]
+fn settle_absent_not_found_without_recovery(
+    observed: &DurableJobLease,
+    writer: &crate::hook::DurableLeaseWriter,
+    now_unix_ms: u64,
+) -> Result<Option<i32>> {
+    let latest = writer.snapshot();
+    if !same_unfinished_owner_without_recovery(observed, &latest) {
+        return Ok(None);
+    }
+    let build_id = latest
+        .identity
+        .remote_build_id
+        .filter(|id| *id > 0)
+        .context("recovery requires an admitted build identity")?;
+    anyhow::ensure!(
+        latest
+            .worker_id
+            .as_deref()
+            .is_some_and(|worker| !worker.is_empty()),
+        "recovery requires an admitted worker identity"
+    );
+    anyhow::ensure!(
+        crate::hook::daemon_absence_is_conclusive(&latest, now_unix_ms),
+        "daemon has no record of recovered build {build_id}; acknowledgement waits until the lease is 24h old"
+    );
+    let code = latest.exit_code.unwrap_or(102);
+    writer.record_exit(code)?;
+    writer.acknowledge_terminal()?;
+    Ok(Some(code))
+}
+
+#[cfg(unix)]
+fn settle_absent_pre_admission(
+    observed: &DurableJobLease,
+    writer: &crate::hook::DurableLeaseWriter,
+    now_unix_ms: u64,
+) -> Result<bool> {
+    let latest = writer.snapshot();
+    if !same_unfinished_owner_without_recovery(observed, &latest) {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        latest.identity.remote_build_id.is_none() && latest.worker_id.is_none(),
+        "pre-admission recovery cannot retire an admitted lease"
+    );
+    writer.settle_abandoned_pre_admission(now_unix_ms)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::fd::AsFd;
+
+    #[test]
+    fn prune_age_requires_a_positive_bounded_duration_with_explicit_units() {
+        for (value, seconds) in [("1s", 1), ("15m", 900), ("24h", 86_400), ("7d", 604_800)] {
+            assert_eq!(parse_prune_age(value).unwrap().as_secs(), seconds);
+        }
+        for value in [
+            "",
+            "1",
+            "0s",
+            "-1h",
+            "+1h",
+            "1.5h",
+            "1h30m",
+            "1w",
+            " 1h",
+            "1h ",
+            "18446744073709551615s",
+            "18446744073709551615d",
+        ] {
+            assert!(parse_prune_age(value).is_err(), "accepted {value:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_settlement_pending_is_retryable_only_for_daemon_managed_recovery() {
+        use rch_common::job_recovery::{
+            AUTOMATIC_RECOVERY_PENDING_EXIT_CODE, WorkerSettlementPending,
+        };
+
+        for contextual in [false, true] {
+            let pending = anyhow::Error::new(WorkerSettlementPending);
+            let pending = if contextual {
+                pending.context("recover the original execution")
+            } else {
+                pending
+            };
+            assert_eq!(automatic_recovery_exit_code(&pending), None);
+
+            let managed = automatic_recovery_result(Err(pending)).unwrap_err();
+            assert!(managed.is::<WorkerSettlementPending>());
+            assert_eq!(
+                automatic_recovery_exit_code(&managed),
+                Some(AUTOMATIC_RECOVERY_PENDING_EXIT_CODE)
+            );
+            assert_eq!(
+                automatic_recovery_exit_code(&managed.context("outer CLI boundary")),
+                Some(AUTOMATIC_RECOVERY_PENDING_EXIT_CODE)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_contention_is_deferred_only_for_daemon_managed_recovery() {
+        use rch_common::job_recovery::AUTOMATIC_RECOVERY_DEFERRED_EXIT_CODE;
+
+        for contextual in [false, true] {
+            let busy = anyhow::Error::new(crate::hook::JobJournalBusy);
+            let busy = if contextual {
+                busy.context("claim the original job journal")
+            } else {
+                busy
+            };
+            assert_eq!(automatic_recovery_exit_code(&busy), None);
+
+            let managed = automatic_recovery_result(Err(busy)).unwrap_err();
+            assert!(managed.is::<crate::hook::JobJournalBusy>());
+            assert!(!managed.is::<AutomaticRecoveryPending>());
+            assert_eq!(
+                automatic_recovery_exit_code(&managed),
+                Some(AUTOMATIC_RECOVERY_DEFERRED_EXIT_CODE)
+            );
+            assert_eq!(
+                automatic_recovery_exit_code(&managed.context("outer CLI boundary")),
+                Some(AUTOMATIC_RECOVERY_DEFERRED_EXIT_CODE)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_recovery_keeps_real_failures_and_diagnostic_lookalikes_as_errors() {
+        for error in [
+            anyhow::anyhow!(rch_common::job_recovery::WorkerSettlementPending.to_string()),
+            anyhow::anyhow!(crate::hook::JobJournalBusy.to_string()),
+            anyhow::anyhow!("remote completion identity mismatch"),
+            std::io::Error::from(std::io::ErrorKind::WouldBlock).into(),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+            std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+        ] {
+            let expected = format!("{error:#}");
+            let managed = automatic_recovery_result(Err(error)).unwrap_err();
+            assert_eq!(automatic_recovery_exit_code(&managed), None);
+            assert_eq!(format!("{managed:#}"), expected);
+        }
+        assert!(automatic_recovery_result(Ok(())).is_ok());
+    }
+
+    #[test]
+    fn job_cancel_accepts_an_explicit_wait_budget() {
+        use clap::Parser;
+
+        assert!(
+            crate::Cli::try_parse_from([
+                "rch",
+                "jobs",
+                "cancel",
+                "rchw-12345678-1234-4321-8765-123456789abc",
+                "--timeout-secs",
+                "180",
+            ])
+            .is_ok()
+        );
+        assert!(
+            crate::Cli::try_parse_from([
+                "rch",
+                "jobs",
+                "cancel",
+                "wrapper",
+                "--timeout-secs",
+                "-1"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn offline_worker_local_settlement_requires_managed_recovery_without_cargo_output() {
+        use clap::Parser;
+
+        assert!(
+            crate::Cli::try_parse_from([
+                "rch",
+                "jobs",
+                "recover",
+                "wrapper",
+                "--daemon-local-only",
+            ])
+            .is_err()
+        );
+        assert!(
+            crate::Cli::try_parse_from([
+                "rch",
+                "jobs",
+                "recover",
+                "wrapper",
+                "--daemon-managed",
+                "false",
+                "--daemon-local-only",
+                "--cargo-json",
+            ])
+            .is_err()
+        );
+        assert!(
+            crate::Cli::try_parse_from([
+                "rch",
+                "jobs",
+                "recover",
+                "wrapper",
+                "--daemon-managed",
+                "false",
+                "--daemon-local-only",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn automatic_pre_admission_requires_explicit_local_managed_recovery() {
+        use clap::Parser;
+
+        let base = ["rch", "jobs", "recover", "wrapper"];
+        for flags in [
+            vec!["--daemon-pre-admission"],
+            vec!["--daemon-managed", "false", "--daemon-pre-admission"],
+            vec!["--daemon-local-only", "--daemon-pre-admission"],
+            vec![
+                "--daemon-managed",
+                "false",
+                "--daemon-local-only",
+                "--daemon-pre-admission",
+                "--cargo-json",
+            ],
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(base.into_iter().chain(flags.iter().copied())).is_err(),
+                "accepted incompatible flags: {flags:?}"
+            );
+        }
+        assert!(
+            crate::Cli::try_parse_from(base.into_iter().chain([
+                "--daemon-managed",
+                "false",
+                "--daemon-local-only",
+                "--daemon-pre-admission",
+            ]))
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_worker_automatic_recovery_ssh_policy_is_scoped() {
+        assert!(automatic_recovery_ssh_options().is_empty());
+        for can_disable_background in [false, true] {
+            let options = run_automatic_recovery(
+                can_disable_background,
+                std::future::pending::<()>(),
+                async { automatic_recovery_ssh_options() },
+            )
+            .await
+            .unwrap();
+            for expected in [
+                "ConnectionAttempts=1",
+                "ControlMaster=no",
+                "ControlPersist=no",
+                "ControlPath=none",
+            ] {
+                assert!(options.contains(expected), "{options}");
+            }
+            assert_eq!(
+                options.contains("ForkAfterAuthentication=no"),
+                can_disable_background
+            );
+            assert!(automatic_recovery_ssh_options().is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_worker_automatic_recovery_parent_pipe_revokes_before_and_during_work() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct WorkGuard(Arc<AtomicBool>);
+        impl Drop for WorkGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        for initially_closed in [false, true] {
+            let (parent, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let closed = Arc::new(AtomicBool::new(false));
+            let observed = closed.clone();
+            let (started, started_rx) = tokio::sync::oneshot::channel();
+            let mut parent = Some(parent);
+            if initially_closed {
+                drop(parent.take());
+            }
+            let run = tokio::spawn(async move {
+                run_automatic_recovery(
+                    true,
+                    automatic_recovery_parent_closed(client.into()),
+                    async {
+                        assert!(!initially_closed, "a closed daemon pipe must refuse work");
+                        let _guard = WorkGuard(observed);
+                        started.send(()).unwrap();
+                        std::future::pending::<()>().await
+                    },
+                )
+                .await
+            });
+            if !initially_closed {
+                started_rx.await.unwrap();
+                assert!(!run.is_finished());
+                drop(parent.take());
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), run)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(closed.load(Ordering::SeqCst), !initially_closed);
+        }
+        assert!(automatic_recovery_ssh_options().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_worker_automatic_recovery_parent_loss_stops_descendants() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::Stdio;
+
+        const CHILD_DIRECTORY: &str = "RCH_TEST_AUTO_RECOVERY_PARENT_LOSS";
+        if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+            let pid_path = std::path::PathBuf::from(directory).join("pids");
+            run_daemon_managed_recovery(true, async {
+                // Model a raw SSH child and its ProxyCommand in the CLI group.
+                let mut command = tokio::process::Command::new("/bin/sh");
+                command
+                    .args([
+                        "-c",
+                        "sleep 30 & printf '%s %s\\n' $$ $! >\"$1\"; wait",
+                        "rch-proxy",
+                    ])
+                    .arg(pid_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                let mut transport = command.spawn().unwrap();
+                transport.wait().await.unwrap();
+                anyhow::bail!("parent-loss fixture transport unexpectedly completed")
+            })
+            .await
+            .unwrap();
+            panic!("daemon parent loss must terminate this owned CLI group");
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let pid_path = directory.path().join("pids");
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "commands::jobs::tests::offline_worker_automatic_recovery_parent_loss_stops_descendants", "--nocapture"])
+            .env(CHILD_DIRECTORY, directory.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = rch_common::ssh::OwnedProcessGroup::spawn(&mut command).unwrap();
+        let lifetime = child.take_stdin().unwrap();
+        let identities: Vec<u32> = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(pids) = std::fs::read_to_string(&pid_path) {
+                    let pids: Vec<u32> = pids
+                        .split_whitespace()
+                        .filter_map(|pid| pid.parse().ok())
+                        .collect();
+                    if pids.len() == 2 {
+                        break pids;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("child CLI started its transport and proxy");
+        let mut unrelated = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        drop(lifetime);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("EOF from a lost daemon must stop automatic recovery")
+            .unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "the CLI must stop its own group on daemon loss"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stopped = identities.iter().all(|pid| {
+                    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                        Ok(stat) => matches!(
+                            stat.rsplit_once(") ")
+                                .and_then(|(_, fields)| fields.chars().next()),
+                            Some('Z' | 'X')
+                        ),
+                        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                    }
+                });
+                if stopped {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("daemon loss must not leave SSH or ProxyCommand descendants alive");
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.kill().await.unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -735,6 +1871,239 @@ mod tests {
         assert_eq!(std::fs::read(valid).unwrap(), valid_bytes);
         assert_eq!(std::fs::read(corrupt).unwrap(), corrupt_bytes);
         assert_eq!(std::fs::read(pending).unwrap(), b"pending evidence");
+    }
+
+    #[cfg(unix)]
+    fn write_private_job_evidence(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn retained_job_evidence_name(lease: &DurableJobLease, bytes: &[u8]) -> String {
+        format!(
+            "{}.recovery-{}.before",
+            lease.identity.local_wrapper_id,
+            blake3::hash(bytes).to_hex()
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_listing_discovers_retained_attempts_without_promoting_them_to_current_jobs() {
+        for current_present in [true, false] {
+            let retained = tempfile::tempdir().unwrap().keep();
+            let mut previous = queued_lease();
+            previous.admit(41, "previous-worker".into(), 1);
+            previous.exit_code = Some(137);
+            previous.recovery = Some(json!({
+                "retired": true,
+                "returned": 137,
+                "identity": "previous-retrieval-stage",
+                "retained_root": "/retained/previous-attempt",
+                "phases": [{"complete": false, "pending": ["report", "retained-hash"]}],
+            }));
+            let mut original = serde_json::to_value(&previous).unwrap();
+            original["producer_extension"] = json!({"future_receipt": "preserved in exact bytes"});
+            let previous_bytes = serde_json::to_vec_pretty(&original).unwrap();
+            let previous_path =
+                retained.join(retained_job_evidence_name(&previous, &previous_bytes));
+            write_private_job_evidence(&previous_path, &previous_bytes);
+
+            let mut legacy = previous.clone();
+            legacy.recovery = Some(json!({
+                "retired": false,
+                "identity": "older-artifact-policy-stage",
+                "transfer": {"retrieval_staging_dir": "/retained/original-stage"},
+            }));
+            let legacy_bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+            let legacy_path = retained.join(format!(
+                "artifact-policy-{}.before",
+                uuid::Uuid::new_v4().simple()
+            ));
+            write_private_job_evidence(&legacy_path, &legacy_bytes);
+
+            let mut current = previous.clone();
+            current.admit(42, "current-worker".into(), 2);
+            current.recovery = None;
+            current.exit_code = Some(0);
+            current.acknowledge_terminal(3);
+            let current_path = retained.join(format!("{}.json", current.identity.local_wrapper_id));
+            let current_bytes = serde_json::to_vec(&current).unwrap();
+            if current_present {
+                write_private_job_evidence(&current_path, &current_bytes);
+            }
+            let unrelated = retained.join("operator-note.before");
+            write_private_job_evidence(&unrelated, b"unrelated non-JSON operator evidence");
+
+            let listing = read_job_listing(&retained).unwrap();
+            assert_eq!(listing["complete"], true);
+            assert_eq!(listing["journal_errors"], json!([]));
+            let jobs = listing["jobs"].as_array().unwrap();
+            if current_present {
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0]["lease"], serde_json::to_value(&current).unwrap());
+                assert_eq!(std::fs::read(&current_path).unwrap(), current_bytes);
+            } else {
+                assert!(
+                    jobs.is_empty(),
+                    "historical evidence cannot recreate a current job"
+                );
+                assert!(!current_path.exists());
+            }
+            let evidence = listing["retained_evidence"].as_array().unwrap();
+            assert_eq!(evidence.len(), 2);
+            for (path, kind, lease, bytes) in [
+                (&previous_path, "recovery", &previous, &previous_bytes),
+                (
+                    &legacy_path,
+                    "legacy_artifact_policy",
+                    &legacy,
+                    &legacy_bytes,
+                ),
+            ] {
+                let report = evidence
+                    .iter()
+                    .find(|item| item["path"] == json!(path))
+                    .unwrap();
+                assert_eq!(report["kind"], kind);
+                assert_eq!(report["digest"], blake3::hash(bytes).to_hex().to_string());
+                assert_eq!(report["lease"], serde_json::to_value(lease).unwrap());
+                assert!(report.get("owner_presence").is_none());
+                assert!(report.get("wrapper_alive").is_none());
+                assert_eq!(std::fs::read(path).unwrap(), *bytes);
+            }
+            assert_eq!(
+                std::fs::read(unrelated).unwrap(),
+                b"unrelated non-JSON operator evidence"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_listing_reports_invalid_retained_evidence_without_losing_current_jobs() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+        for change in [
+            "corrupt",
+            "digest",
+            "identity",
+            "schema",
+            "malformed-name",
+            "malformed-legacy-name",
+            "writable",
+            "hardlink",
+            "symlink",
+            "fifo",
+            "directory",
+        ] {
+            let retained = tempfile::tempdir().unwrap().keep();
+            let current = admitted_lease();
+            let current_path = retained.join(format!("{}.json", current.identity.local_wrapper_id));
+            let current_bytes = serde_json::to_vec(&current).unwrap();
+            write_private_job_evidence(&current_path, &current_bytes);
+            let mut previous = queued_lease();
+            previous.admit(41, "previous-worker".into(), 1);
+            previous.recovery = Some(json!({"retired": true, "returned": 137}));
+            if change == "schema" {
+                previous.schema_version = 2;
+            }
+            let bytes = if change == "corrupt" {
+                b"{\"identity\":".to_vec()
+            } else {
+                serde_json::to_vec(&previous).unwrap()
+            };
+            let name = match change {
+                "digest" => format!(
+                    "{}.recovery-{}.before",
+                    previous.identity.local_wrapper_id,
+                    "0".repeat(64)
+                ),
+                "identity" => retained_job_evidence_name(&queued_lease(), &bytes),
+                "malformed-name" => format!(
+                    "{}.recovery-not-a-digest.before",
+                    previous.identity.local_wrapper_id
+                ),
+                "malformed-legacy-name" => "artifact-policy-not-a-uuid.before".to_owned(),
+                _ => retained_job_evidence_name(&previous, &bytes),
+            };
+            let path = retained.join(name);
+            let other_name = retained.join("preserved-evidence");
+            match change {
+                "symlink" => {
+                    write_private_job_evidence(&other_name, &bytes);
+                    std::os::unix::fs::symlink(&other_name, &path).unwrap();
+                }
+                "fifo" => {
+                    assert!(
+                        std::process::Command::new("mkfifo")
+                            .args(["-m", "600"])
+                            .arg(&path)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                }
+                "directory" => std::fs::create_dir(&path).unwrap(),
+                _ => {
+                    write_private_job_evidence(&path, &bytes);
+                    if change == "writable" {
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+                            .unwrap();
+                    } else if change == "hardlink" {
+                        std::fs::hard_link(&path, &other_name).unwrap();
+                    }
+                }
+            }
+
+            let listing = if change == "fifo" {
+                let directory = retained.clone();
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let reader = std::thread::spawn(move || {
+                    sender.send(read_job_listing(&directory)).unwrap();
+                });
+                let listing = receiver
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("retained evidence listing waited on a FIFO without a writer")
+                    .unwrap();
+                reader.join().unwrap();
+                listing
+            } else {
+                read_job_listing(&retained).unwrap()
+            };
+            assert_eq!(listing["complete"], false, "{change}");
+            assert!(listing["retained_evidence"].as_array().unwrap().is_empty());
+            assert_eq!(listing["jobs"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                listing["jobs"][0]["lease"],
+                serde_json::to_value(current).unwrap()
+            );
+            let errors = listing["journal_errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 1, "{change}: {errors:?}");
+            assert_eq!(errors[0]["path"], json!(path));
+            assert!(!errors[0]["error"].as_str().unwrap().is_empty());
+            assert_eq!(std::fs::read(current_path).unwrap(), current_bytes);
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            match change {
+                "symlink" => assert!(metadata.file_type().is_symlink()),
+                "fifo" => assert!(metadata.file_type().is_fifo()),
+                "directory" => assert!(metadata.is_dir()),
+                _ => assert_eq!(std::fs::read(&path).unwrap(), bytes),
+            }
+            if matches!(change, "symlink" | "hardlink") {
+                assert_eq!(std::fs::read(other_name).unwrap(), bytes);
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -1145,7 +2514,7 @@ mod tests {
         let listing = read_job_listing(&absent).unwrap();
         assert_eq!(
             listing,
-            json!({"jobs": [], "complete": true, "journal_errors": []})
+            json!({"jobs": [], "retained_evidence": [], "complete": true, "journal_errors": []})
         );
         assert!(!absent.exists());
     }
@@ -1273,6 +2642,45 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn spent_job_deadline_is_a_typed_timeout_not_internal_state() {
+        // #112: `rch jobs recover --timeout-secs` running out mid-publication
+        // was reported as RCH-E504 "Unexpected internal state" with advice to
+        // restart the daemon and clear lock files.
+        let stalled = within_job_deadline(
+            Instant::now() + Duration::from_millis(10),
+            "artifact recovery",
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        let expired = within_job_deadline(Instant::now(), "artifact recovery", async { Ok(()) })
+            .await
+            .unwrap_err();
+        let still_pending = wait_for_job_poll(Instant::now()).await.unwrap_err();
+        for error in [stalled, expired, still_pending] {
+            let api = crate::top_level_api_error(&error);
+            assert_eq!(api.code, "RCH-E303", "{error:#}");
+            assert!(
+                api.remediation
+                    .iter()
+                    .any(|step| step.contains("larger --timeout-secs")),
+                "{:?}",
+                api.remediation
+            );
+            assert!(
+                !api.remediation
+                    .iter()
+                    .any(|step| step.contains("Restart the daemon")),
+                "{:?}",
+                api.remediation
+            );
+            let details = api.details.unwrap_or_default();
+            assert!(details.contains("no command replayed"), "{details}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn job_deadline_preserves_completed_results_and_inner_errors() {
         let deadline = Instant::now() + Duration::from_secs(60);
         assert_eq!(
@@ -1286,6 +2694,114 @@ mod tests {
         })
         .await;
         assert_eq!(error.unwrap_err().to_string(), "identity mismatch");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queued_cancellation_receipt_survives_a_full_daemon_cleanup_window() -> Result<()> {
+        cancellation_receipt_after_delay(
+            queued_lease(),
+            super::super::helpers::daemon_job_cancellation_timeout(Default::default()),
+            Duration::from_secs(61),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_cancellation_budget_waits_past_the_default_transport_limit() -> Result<()> {
+        // A client at scale 1 can wait for a daemon with slower cleanup. The
+        // operator's 900s budget must not still hit the old 75s response cap.
+        cancellation_receipt_after_delay(
+            admitted_lease(),
+            Duration::from_secs(900),
+            Duration::from_secs(76),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn cancellation_receipt_after_delay(
+        lease: DurableJobLease,
+        budget: Duration,
+        elapsed: Duration,
+    ) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+        use tokio::sync::oneshot;
+
+        let directory = tempfile::tempdir()?;
+        let socket_path = directory.path().join("cancel.sock");
+        let listener = UnixListener::bind(&socket_path)?;
+        let wrapper = lease.identity.local_wrapper_id.clone();
+        let expected = json!({
+            "status": "cancelled",
+            "local_wrapper_id": wrapper,
+            "build_id": 42,
+            "worker_id": "worker-a",
+            "exit_code": 130,
+        });
+        let response = format!("HTTP/1.1 200 OK\r\n\r\n{expected}\n");
+        let request = match lease.identity.remote_build_id {
+            Some(id) => format!("POST /builds/{id}/cancel?local_wrapper_id={wrapper}\n"),
+            None => format!("POST /jobs/{wrapper}/cancel\n"),
+        };
+        let server_request = request.clone();
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut received = String::new();
+            stream.read_to_string(&mut received).await?;
+            assert_eq!(received, server_request);
+            arrived_tx.send(()).unwrap();
+            finish_rx.await?;
+            stream.write_all(response.as_bytes()).await?;
+            Result::<()>::Ok(())
+        });
+        let client = tokio::spawn(async move {
+            let deadline = Instant::now() + budget;
+            let response = within_job_deadline(
+                deadline,
+                "cancellation",
+                super::super::helpers::send_daemon_command_to_socket_with_cancellation_deadline(
+                    &socket_path,
+                    &request,
+                    Some(tokio::time::Instant::from_std(deadline)),
+                ),
+            )
+            .await?;
+            let reply = parse_cancellation_response(&lease, &response)?;
+            if lease.identity.remote_build_id.is_some() {
+                assert_eq!(
+                    validate_admitted_cancellation(&lease, &reply)?,
+                    AdmittedCancellation::StopWrapper
+                );
+            } else {
+                validate_queued_cancellation(&lease.identity.local_wrapper_id, &reply)?;
+            }
+            Result::<Value>::Ok(reply)
+        });
+
+        // Wait for real socket I/O before advancing virtual time. The wrapper
+        // can become admitted while cancellation is in flight, so this route
+        // must allow the same complete cleanup window as /builds/<id>/cancel.
+        arrived_rx.await?;
+        tokio::time::pause();
+        tokio::time::advance(elapsed).await;
+        tokio::task::yield_now().await;
+        let waiting_for_receipt = !client.is_finished();
+        tokio::time::resume();
+        finish_tx.send(()).unwrap();
+
+        let actual = client.await??;
+        server.await??;
+        assert!(
+            waiting_for_receipt,
+            "cancellation was abandoned before its receipt"
+        );
+        assert_eq!(actual, expected);
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -1308,6 +2824,309 @@ mod tests {
         })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn preparation_status(lease: &DurableJobLease) -> Value {
+        let worker = rch_common::WorkerConfig {
+            id: rch_common::WorkerId::new("worker-a"),
+            ..Default::default()
+        };
+        json!({
+            "status": "active",
+            "active": {
+                "id": lease.identity.remote_build_id,
+                "worker_id": lease.worker_id,
+                "local_wrapper_id": lease.identity.local_wrapper_id,
+                "hook_pid": lease.wrapper_pid,
+                "hook_process_identity": lease.owner_identity().unwrap().to_record(),
+                "location": "remote",
+                "heartbeat_phase": "sync_up",
+                "remote_pgid_file": null,
+                "worker_endpoint": {"config": worker},
+            },
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn preparation_recovery_requires_dead_exact_unlaunched_unix_owner() {
+        use rch_common::process_identity::{ProcessObservation, observe_process};
+
+        let mut wrapper = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let birth = observe_process(wrapper.id());
+        let mut lease = admitted_lease();
+        lease.wrapper_pid = wrapper.id();
+        if let ProcessObservation::Present(birth) = &birth {
+            lease.process_birth = Some(birth.clone());
+        }
+        let status = lease.owner_identity().map(|_| preparation_status(&lease));
+        let live_allowed = status
+            .as_ref()
+            .is_some_and(|status| abandoned_preparation_can_be_cancelled(&lease, status));
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        assert!(!live_allowed, "recovery must not cancel a live wrapper");
+        assert!(matches!(birth, ProcessObservation::Present(_)));
+        let status = status.unwrap();
+        assert!(abandoned_preparation_can_be_cancelled(&lease, &status));
+        let mut planned_path = status.clone();
+        planned_path["active"]["remote_pgid_file"] = json!("/worker/.rch-run/42.pgid");
+        assert!(abandoned_preparation_can_be_cancelled(
+            &lease,
+            &planned_path
+        ));
+
+        for (pointer, value) in [
+            ("/status", json!("not_found")),
+            ("/active/id", json!(43)),
+            ("/active/worker_id", json!("other-worker")),
+            ("/active/local_wrapper_id", json!("other-wrapper")),
+            ("/active/hook_pid", json!(std::process::id())),
+            ("/active/hook_process_identity", Value::Null),
+            ("/active/location", json!("local")),
+            ("/active/heartbeat_phase", json!("execute")),
+            ("/active/worker_endpoint", Value::Null),
+            ("/active/worker_endpoint/config/id", json!("other-worker")),
+            ("/active/worker_endpoint/config/tags", json!(["os:windows"])),
+        ] {
+            let mut changed = status.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                !abandoned_preparation_can_be_cancelled(&lease, &changed),
+                "accepted {pointer}"
+            );
+        }
+        for change in ["birth", "phase", "result", "terminal", "recovery", "schema"] {
+            let mut changed = lease.clone();
+            match change {
+                "birth" => changed.process_birth = None,
+                "phase" => changed.phase = "execute".into(),
+                "result" => changed.exit_code = Some(0),
+                "terminal" => changed.acknowledge_terminal(2),
+                "recovery" => changed.recovery = Some(json!({})),
+                "schema" => changed.schema_version += 1,
+                _ => unreachable!(),
+            }
+            assert!(
+                !abandoned_preparation_can_be_cancelled(&changed, &status),
+                "accepted {change}"
+            );
+        }
+        let mut unknown = lease;
+        unknown.wrapper_pid = std::process::id();
+        unknown.process_birth = None;
+        assert_eq!(owner_presence(&unknown), OwnerPresence::Unknown);
+        assert!(!abandoned_preparation_can_be_cancelled(&unknown, &status));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn recover_abandoned_preparation_uses_daemon_receipt_before_journal_settlement() {
+        use crate::ui::context::{ColorChoice, OutputConfig, OutputMode};
+        use crate::ui::writer::OutputWriter;
+        use rch_common::process_identity::{ProcessObservation, observe_process};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        const CHILD_DIRECTORY: &str = "RCH_TEST_PREPARATION_RECOVERY";
+        const CHILD_WRAPPER: &str = "RCH_TEST_PREPARATION_WRAPPER";
+        const CHILD_CASE: &str = "RCH_TEST_PREPARATION_CASE";
+        if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+            let directory = std::path::PathBuf::from(directory);
+            let case = std::env::var(CHILD_CASE).unwrap();
+            let ctx = OutputContext::with_writers(
+                OutputConfig {
+                    force_mode: Some(OutputMode::Json),
+                    color: ColorChoice::Never,
+                    ..Default::default()
+                },
+                OutputWriter::new(
+                    std::fs::File::create_new(directory.join("report.json")).unwrap(),
+                    false,
+                ),
+                OutputWriter::stderr(),
+            );
+            let result = run_unix(
+                Some(JobsAction::Recover {
+                    wrapper_id: std::env::var(CHILD_WRAPPER).unwrap(),
+                    timeout_secs: if case == "timeout" { 1 } else { 5 },
+                    cargo_json: false,
+                    daemon_managed: None,
+                    daemon_local_only: false,
+                    daemon_pre_admission: false,
+                }),
+                &ctx,
+            )
+            .await;
+            if let Err(error) = result {
+                std::fs::write(
+                    directory.join("error.json"),
+                    serde_json::to_vec(&crate::top_level_api_error(&error)).unwrap(),
+                )
+                .unwrap();
+            }
+            return;
+        }
+
+        for case in ["cancelled", "completed", "failed", "foreign", "timeout"] {
+            let directory = tempfile::Builder::new()
+                .prefix("rch-recover-prep-")
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let state = directory.path().join("state");
+            let journals = state.join("job-leases");
+            let config = directory.path().join("config");
+            std::fs::create_dir_all(&journals).unwrap();
+            std::fs::create_dir_all(&config).unwrap();
+            let mut wrapper = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let birth = observe_process(wrapper.id());
+            let mut lease = admitted_lease();
+            lease.wrapper_pid = wrapper.id();
+            wrapper.kill().unwrap();
+            wrapper.wait().unwrap();
+            let ProcessObservation::Present(birth) = birth else {
+                panic!("native wrapper birth could not be observed");
+            };
+            lease.process_birth = Some(birth);
+            let lease_path = journals.join(format!("{}.json", lease.identity.local_wrapper_id));
+            let original = serde_json::to_vec_pretty(&lease).unwrap();
+            write_private_job_evidence(&lease_path, &original);
+
+            let socket = directory.path().join("daemon.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let active = preparation_status(&lease);
+            let terminal = completion(&lease, if case == "completed" { 101 } else { 130 });
+            let cancel_reply = match case {
+                "completed" => terminal.clone(),
+                "failed" => json!({
+                    "status": "failed", "build_id": 42, "worker_id": "worker-a",
+                    "message": "Cancellation unconfirmed; reservations retained", "slots_released": 0,
+                }),
+                "foreign" => json!({
+                    "status": "cancelled", "build_id": 42, "worker_id": "other-worker",
+                }),
+                _ => json!({
+                    "status": "cancelled", "build_id": 42, "worker_id": "worker-a",
+                    "slots_released": 1,
+                }),
+            };
+            let expected_query = format!(
+                "GET /builds/42?local_wrapper_id={}\n",
+                lease.identity.local_wrapper_id
+            );
+            let expected_cancel = format!(
+                "POST /builds/42/cancel?local_wrapper_id={}\n",
+                lease.identity.local_wrapper_id
+            );
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+            let observed_path = lease_path.clone();
+            let observed_bytes = original.clone();
+            let server = tokio::spawn(async move {
+                let mut queries = 0;
+                let mut cancellations = 0;
+                loop {
+                    let (mut stream, _) = tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => break,
+                        connection = listener.accept() => connection.unwrap(),
+                    };
+                    let mut request = String::new();
+                    stream.read_to_string(&mut request).await.unwrap();
+                    assert_eq!(
+                        std::fs::read(&observed_path).unwrap(),
+                        observed_bytes,
+                        "the journal changed before a terminal receipt"
+                    );
+                    let response = if request == expected_query {
+                        queries += 1;
+                        if case == "cancelled" && queries >= 3 {
+                            &terminal
+                        } else {
+                            &active
+                        }
+                    } else {
+                        assert_eq!(request, expected_cancel, "unexpected daemon operation");
+                        cancellations += 1;
+                        assert_eq!(
+                            cancellations, 1,
+                            "an acknowledged cancellation was repeated"
+                        );
+                        &cancel_reply
+                    };
+                    stream
+                        .write_all(format!("HTTP/1.1 200 OK\r\n\r\n{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                (queries, cancellations)
+            });
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "commands::jobs::tests::recover_abandoned_preparation_uses_daemon_receipt_before_journal_settlement", "--nocapture"])
+                .env_clear()
+                .env(CHILD_DIRECTORY, directory.path())
+                .env(CHILD_WRAPPER, &lease.identity.local_wrapper_id)
+                .env(CHILD_CASE, case)
+                .env("RCH_STATE_HOME", &state)
+                .env("RCH_CONFIG_DIR", &config)
+                .env("RCH_SOCKET_PATH", &socket)
+                .current_dir(directory.path())
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(10), child.output())
+                .await
+                .expect("recovery fixture exceeded its operation budget")
+                .unwrap();
+            stop_tx.send(()).unwrap();
+            let (queries, cancellations) = server.await.unwrap();
+            assert!(output.status.success(), "{case}: {output:?}");
+            assert_eq!(cancellations, 1, "{case}");
+            assert!(queries >= 1);
+            assert!(!lease_path.with_extension("cancel").exists());
+            if matches!(case, "cancelled" | "completed") {
+                assert!(!directory.path().join("error.json").exists());
+                let report: Value = serde_json::from_slice(
+                    &std::fs::read(directory.path().join("report.json")).unwrap(),
+                )
+                .unwrap();
+                let code = if case == "completed" { 101 } else { 130 };
+                assert_eq!(report["status"], "completed");
+                assert_eq!(report["exit_code"], code);
+                assert_eq!(report["terminal_acknowledged"], true);
+                let settled: DurableJobLease =
+                    serde_json::from_slice(&std::fs::read(&lease_path).unwrap()).unwrap();
+                assert_eq!(settled.identity, lease.identity);
+                assert_eq!(settled.exit_code, Some(code));
+                assert!(settled.terminal_acknowledged);
+                assert_eq!(queries, if case == "completed" { 1 } else { 3 });
+            } else {
+                let error: Value = serde_json::from_slice(
+                    &std::fs::read(directory.path().join("error.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    error["code"],
+                    if case == "timeout" {
+                        "RCH-E303"
+                    } else {
+                        "RCH-E323"
+                    }
+                );
+                assert_eq!(std::fs::read(&lease_path).unwrap(), original);
+                assert!(
+                    std::fs::read(directory.path().join("report.json"))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
     #[test]
     fn cancellation_accepts_same_identity_completion_without_a_stop_receipt() {
         let lease = admitted_lease();
@@ -1317,6 +3136,432 @@ mod tests {
                 AdmittedCancellation::AlreadyCompleted(code)
             );
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn automatic_terminal_recovery_only_acknowledges_exact_completed_dead_jobs() {
+        use crate::ui::context::{ColorChoice, OutputConfig, OutputMode};
+        use crate::ui::writer::OutputWriter;
+        use rch_common::process_identity::{ProcessObservation, observe_process};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        const CHILD_DIRECTORY: &str = "RCH_TEST_TERMINAL_RECOVERY";
+        const CHILD_WRAPPER: &str = "RCH_TEST_TERMINAL_WRAPPER";
+        const CHILD_ATTACH: &str = "RCH_TEST_TERMINAL_ATTACH";
+        if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+            let directory = std::path::PathBuf::from(directory);
+            let ctx = OutputContext::with_writers(
+                OutputConfig {
+                    force_mode: Some(OutputMode::Json),
+                    color: ColorChoice::Never,
+                    ..Default::default()
+                },
+                OutputWriter::new(
+                    std::fs::File::create_new(directory.join("report.json")).unwrap(),
+                    false,
+                ),
+                OutputWriter::stderr(),
+            );
+            let wrapper_id = std::env::var(CHILD_WRAPPER).unwrap();
+            let action = if std::env::var_os(CHILD_ATTACH).is_some() {
+                JobsAction::Attach {
+                    wrapper_id,
+                    timeout_secs: 5,
+                }
+            } else {
+                JobsAction::Recover {
+                    wrapper_id,
+                    timeout_secs: 5,
+                    cargo_json: false,
+                    daemon_managed: Some(false),
+                    daemon_local_only: true,
+                    daemon_pre_admission: false,
+                }
+            };
+            let result = run_unix(Some(action), &ctx).await;
+            if let Err(error) = automatic_recovery_result(result) {
+                std::fs::write(
+                    directory.join("error.json"),
+                    serde_json::to_vec(&json!({
+                        "pending": automatic_recovery_exit_code(&error),
+                        "detail": format!("{error:#}"),
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            return;
+        }
+
+        for case in [
+            "sync_up",
+            "finalize",
+            "exclusions",
+            "malformed_exclusions",
+            "relocation",
+            "malformed_relocation",
+            "conflicting_policies",
+            "attach_with_exclusions",
+            "active",
+            "not_found",
+            "wrapper",
+            "worker",
+            "build",
+            "exit",
+            "live",
+            "unknown",
+            "busy",
+            "new_recipe",
+        ] {
+            let directory = tempfile::Builder::new()
+                .prefix("rch-terminal-recovery-")
+                .disable_cleanup(true)
+                .tempdir_in("/tmp")
+                .unwrap();
+            let state = directory.path().join("state");
+            let journals = state.join("job-leases");
+            let config = directory.path().join("config");
+            std::fs::create_dir_all(&journals).unwrap();
+            std::fs::create_dir_all(&config).unwrap();
+            let mut wrapper = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let ProcessObservation::Present(birth) = observe_process(wrapper.id()) else {
+                panic!("native wrapper birth could not be observed");
+            };
+            let mut lease = admitted_lease();
+            lease.wrapper_pid = wrapper.id();
+            lease.process_birth = Some(birth);
+            lease.phase = if case == "sync_up" {
+                "sync_up"
+            } else {
+                "finalize"
+            }
+            .into();
+            // Keep the unknown-history case older than the fallback threshold:
+            // local-only settlement still requires a terminal daemon receipt.
+            lease.heartbeat_unix_ms = if case == "not_found" {
+                1
+            } else {
+                crate::hook::unix_ms_now()
+            };
+            if case != "live" {
+                wrapper.kill().unwrap();
+                wrapper.wait().unwrap();
+            }
+            if case == "unknown" {
+                lease.wrapper_pid = 0;
+                lease.process_birth = None;
+            }
+            if case == "exit" {
+                lease.exit_code = Some(101);
+            }
+            let lease_path = journals.join(format!("{}.json", lease.identity.local_wrapper_id));
+            let original = serde_json::to_vec_pretty(&lease).unwrap();
+            write_private_job_evidence(&lease_path, &original);
+            let retained = directory.path().join("retained-output");
+            std::fs::write(&retained, b"caller output stays intact").unwrap();
+            let _held_gate = (case == "busy").then(|| {
+                rch_common::job_identity::journal::JobJournalGate::try_acquire(&lease_path)
+                    .unwrap()
+                    .unwrap()
+            });
+
+            let mut reply = completion(&lease, 1);
+            match case {
+                "active" => reply = preparation_status(&lease),
+                "not_found" => reply = json!({"status": "not_found"}),
+                "wrapper" => reply["local_wrapper_id"] = json!("another-wrapper"),
+                "worker" => reply["record"]["worker_id"] = json!("another-worker"),
+                "build" => reply["record"]["id"] = json!(43),
+                _ => {}
+            }
+            let mut updated = lease.clone();
+            updated.recovery =
+                Some(json!({"source_roots": ["/retained/source"], "retired": false}));
+            let updated_bytes = serde_json::to_vec_pretty(&updated).unwrap();
+            let socket = directory.path().join("daemon.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let expected_query = format!(
+                "GET /builds/42?local_wrapper_id={}\n",
+                lease.identity.local_wrapper_id
+            );
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+            let observed_path = lease_path.clone();
+            let observed_bytes = original.clone();
+            let updated_bytes_for_server = updated_bytes.clone();
+            let server = tokio::spawn(async move {
+                let mut queries = 0;
+                loop {
+                    let (mut stream, _) = tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => break,
+                        connection = listener.accept() => connection.unwrap(),
+                    };
+                    let mut request = String::new();
+                    stream.read_to_string(&mut request).await.unwrap();
+                    assert_eq!(
+                        request, expected_query,
+                        "local settlement must only read daemon status"
+                    );
+                    assert_eq!(std::fs::read(&observed_path).unwrap(), observed_bytes);
+                    queries += 1;
+                    assert_eq!(queries, 1, "one terminal observation is sufficient");
+                    if case == "new_recipe" {
+                        std::fs::write(&observed_path, &updated_bytes_for_server).unwrap();
+                    }
+                    stream
+                        .write_all(format!("HTTP/1.1 200 OK\r\n\r\n{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                queries
+            });
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "commands::jobs::tests::automatic_terminal_recovery_only_acknowledges_exact_completed_dead_jobs", "--nocapture"])
+                .env_clear()
+                .env(CHILD_DIRECTORY, directory.path())
+                .env(CHILD_WRAPPER, &lease.identity.local_wrapper_id)
+                .env("RCH_STATE_HOME", &state)
+                .env("RCH_CONFIG_DIR", &config)
+                .env("RCH_SOCKET_PATH", &socket)
+                // A local completion must not need any worker-side tools.
+                .env("PATH", directory.path())
+                .current_dir(directory.path())
+                .kill_on_drop(true);
+            // These requests belong to artifact recovery. Receipt-only
+            // settlement must neither parse them nor try to load a recipe.
+            if matches!(
+                case,
+                "exclusions" | "attach_with_exclusions" | "conflicting_policies"
+            ) {
+                child.env(
+                    "RCH_RECOVERY_ARTIFACT_EXCLUSIONS",
+                    json!({
+                        "wrapper_id": lease.identity.local_wrapper_id,
+                        "directories": ["build/synthetic"],
+                    })
+                    .to_string(),
+                );
+            }
+            if case == "malformed_exclusions" {
+                child.env("RCH_RECOVERY_ARTIFACT_EXCLUSIONS", "{");
+            }
+            if matches!(case, "relocation" | "conflicting_policies") {
+                child.env(
+                    "RCH_RECOVERY_RELOCATE_STAGING",
+                    &lease.identity.local_wrapper_id,
+                );
+            }
+            if case == "malformed_relocation" {
+                child.env("RCH_RECOVERY_RELOCATE_STAGING", "not/a/wrapper");
+            }
+            if case == "attach_with_exclusions" {
+                child.env(CHILD_ATTACH, "1");
+            }
+            let output = tokio::time::timeout(Duration::from_secs(10), child.output())
+                .await
+                .expect("terminal recovery exceeded its bounded operation")
+                .unwrap();
+            stop_tx.send(()).unwrap();
+            let queries = server.await.unwrap();
+            // Reap the live case's wrapper here; the others were reaped above, and a
+            // second kill/wait on a reaped child is a no-op (clippy::zombie_processes).
+            let _ = wrapper.kill();
+            wrapper.wait().unwrap();
+            assert!(output.status.success(), "{case}: {output:?}");
+            assert_eq!(
+                queries,
+                usize::from(!matches!(case, "live" | "unknown")),
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read(&retained).unwrap(),
+                b"caller output stays intact"
+            );
+            assert!(!lease_path.with_extension("cancel").exists());
+            assert!(!lease_path.with_extension("recover").exists());
+            if matches!(
+                case,
+                "sync_up"
+                    | "finalize"
+                    | "exclusions"
+                    | "malformed_exclusions"
+                    | "relocation"
+                    | "malformed_relocation"
+                    | "conflicting_policies"
+                    | "attach_with_exclusions"
+            ) {
+                assert!(!directory.path().join("error.json").exists());
+                let report: Value = serde_json::from_slice(
+                    &std::fs::read(directory.path().join("report.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(report["status"], "completed");
+                assert_eq!(report["exit_code"], 1);
+                assert_eq!(report["terminal_acknowledged"], true);
+                let settled: DurableJobLease =
+                    serde_json::from_slice(&std::fs::read(&lease_path).unwrap()).unwrap();
+                assert_eq!(settled.identity, lease.identity);
+                assert_eq!(settled.wrapper_pid, lease.wrapper_pid);
+                assert_eq!(settled.process_birth, lease.process_birth);
+                assert!(settled.recovery.is_none());
+                assert_eq!(settled.exit_code, Some(1));
+                assert!(settled.terminal_acknowledged);
+            } else {
+                let error: Value = serde_json::from_slice(
+                    &std::fs::read(directory.path().join("error.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    error["pending"],
+                    match case {
+                        "active" | "not_found" =>
+                            json!(rch_common::job_recovery::AUTOMATIC_RECOVERY_PENDING_EXIT_CODE),
+                        "busy" =>
+                            json!(rch_common::job_recovery::AUTOMATIC_RECOVERY_DEFERRED_EXIT_CODE),
+                        _ => Value::Null,
+                    },
+                    "{case}: {error}",
+                );
+                assert_eq!(
+                    std::fs::read(&lease_path).unwrap(),
+                    if case == "new_recipe" {
+                        updated_bytes
+                    } else {
+                        original
+                    }
+                );
+                assert!(
+                    std::fs::read(directory.path().join("report.json"))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unconfirmed_cancellation_retains_custody_and_same_job_recovery_guidance() {
+        let mut lease = admitted_lease();
+        lease.recovery = Some(json!({"retired": false, "sources_released": false}));
+        let before = lease.clone();
+        let reply = json!({
+            "status": "failed", "build_id": 42, "worker_id": "worker-a",
+            "message": "Cancellation unconfirmed; active build and reservations retained for retry",
+            "slots_released": 0,
+        });
+        let error = validate_admitted_cancellation(&lease, &reply).unwrap_err();
+        let api = crate::top_level_api_error(&error);
+        assert_eq!(api.code, "RCH-E323");
+        assert_eq!(api.message, "Cancellation outcome is unconfirmed");
+        let details = api.details.as_deref().unwrap();
+        assert!(details.contains("cancellation was not acknowledged"));
+        assert!(details.contains("reservations retained for retry"));
+        assert!(details.contains("worker-a"));
+        let guidance = api.remediation.join("\n");
+        assert!(guidance.contains(&format!(
+            "rch jobs recover {}",
+            lease.identity.local_wrapper_id
+        )));
+        assert!(guidance.contains("without replay"));
+        assert!(guidance.contains("terminal acknowledgement"));
+        let plaintext = error.to_string();
+        assert!(plaintext.contains(&format!(
+            "rch jobs recover {}",
+            lease.identity.local_wrapper_id
+        )));
+        assert!(plaintext.contains("without replay"));
+        assert!(!guidance.to_ascii_lowercase().contains("restart"));
+        assert!(!guidance.to_ascii_lowercase().contains("clear"));
+        assert!(!guidance.to_ascii_lowercase().contains("force"));
+        assert_eq!(lease, before);
+    }
+
+    #[test]
+    fn cancellation_responses_require_successful_http_and_valid_json() {
+        for lease in [queued_lease(), admitted_lease()] {
+            let before = lease.clone();
+            let expected = if lease.identity.remote_build_id.is_some() {
+                json!({"status": "cancelled", "build_id": 42, "worker_id": "worker-a"})
+            } else {
+                json!({
+                    "status": "cancelled_before_start",
+                    "local_wrapper_id": lease.identity.local_wrapper_id,
+                    "exit_code": 130, "build_id": null,
+                })
+            };
+            let body = expected.to_string();
+            for header in ["HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.0 200 OK\n\n"] {
+                assert_eq!(
+                    parse_cancellation_response(&lease, &format!("{header}{body}")).unwrap(),
+                    expected
+                );
+            }
+            for response in [
+                format!("HTTP/1.1 500 Internal Server Error\r\n\r\n{body}"),
+                format!("HTTP/1.1 401 Unauthorized\n\n{body}"),
+                format!("HTTP/9.9 200 OK\r\n\r\n{body}"),
+                body.clone(),
+                "HTTP/1.1 200 OK\r\n\r\n{invalid-json".to_string(),
+                "HTTP/1.1 200 OK".to_string(),
+                "HTTP/1.1 500 Failure\r\n\r\n\u{1b}[31m".to_string(),
+            ] {
+                let error = parse_cancellation_response(&lease, &response).unwrap_err();
+                let api = crate::top_level_api_error(&error);
+                assert_eq!(api.code, "RCH-E323");
+                assert!(
+                    api.details
+                        .as_deref()
+                        .unwrap()
+                        .contains(&format!("{response:?}"))
+                );
+                assert!(error.to_string().contains(&format!(
+                    "rch jobs recover {}",
+                    lease.identity.local_wrapper_id
+                )));
+                assert!(!error.to_string().contains('\u{1b}'));
+                assert_eq!(lease, before);
+            }
+        }
+    }
+
+    #[test]
+    fn unconfirmed_cancellation_guidance_uses_own_identity_and_keeps_valid_twins() {
+        let lease = admitted_lease();
+        let valid = json!({
+            "status": "cancelled", "build_id": 42, "worker_id": "worker-a",
+            "local_wrapper_id": lease.identity.local_wrapper_id,
+        });
+        assert_eq!(
+            validate_admitted_cancellation(&lease, &valid).unwrap(),
+            AdmittedCancellation::StopWrapper
+        );
+        for (field, value) in [
+            ("build_id", json!(43)),
+            ("worker_id", json!("foreign-worker")),
+            ("local_wrapper_id", json!("foreign-wrapper")),
+        ] {
+            let mut reply = valid.clone();
+            reply[field] = value;
+            let error = validate_admitted_cancellation(&lease, &reply).unwrap_err();
+            let api = crate::top_level_api_error(&error);
+            assert_eq!(api.code, "RCH-E323");
+            let guidance = api.remediation.join("\n");
+            assert!(guidance.contains(&format!(
+                "rch jobs recover {}",
+                lease.identity.local_wrapper_id
+            )));
+            assert!(!guidance.contains("foreign-"));
+        }
+        assert_eq!(
+            validate_admitted_cancellation(&lease, &completion(&lease, 0)).unwrap(),
+            AdmittedCancellation::AlreadyCompleted(0)
+        );
     }
 
     #[test]
@@ -1439,5 +3684,243 @@ mod tests {
             "3f1c2a9e-5b7d-4e2a-9c1f-0a1b2c3d4e5f:darwin:1791280000:123456",
         );
         assert!(!same_unfinished_owner_without_recovery(&observed, &latest));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recipeless_dead_lease_not_found_waits_24h_then_acknowledges_terminal() {
+        let directory = tempfile::tempdir().unwrap();
+        let writer = crate::hook::DurableLeaseWriter::create_in(
+            directory.path(),
+            "cargo build",
+            true,
+            false,
+        )
+        .unwrap();
+        writer
+            .admit(42, &rch_common::WorkerId::new("worker-a"))
+            .unwrap();
+        let observed = writer.snapshot();
+        let heartbeat = observed.heartbeat_unix_ms;
+        let twenty_four_hours_ms = 24 * 60 * 60 * 1000;
+
+        let premature = settle_absent_not_found_without_recovery(
+            &observed,
+            &writer,
+            heartbeat + twenty_four_hours_ms - 1,
+        )
+        .unwrap_err();
+        assert!(format!("{premature:#}").contains("waits until the lease is 24h old"));
+        assert!(!writer.snapshot().terminal_acknowledged);
+        assert_eq!(writer.snapshot().exit_code, None);
+
+        let code = settle_absent_not_found_without_recovery(
+            &observed,
+            &writer,
+            heartbeat + twenty_four_hours_ms,
+        )
+        .unwrap();
+        assert_eq!(code, Some(102));
+        let settled = writer.snapshot();
+        assert!(settled.terminal_acknowledged);
+        assert_eq!(settled.exit_code, Some(102));
+        assert_eq!(
+            settled.state,
+            rch_common::job_identity::JobLifecycleState::Finished
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recipeless_dead_lease_not_found_preserves_existing_observed_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let writer =
+            crate::hook::DurableLeaseWriter::create_in(directory.path(), "cargo test", true, false)
+                .unwrap();
+        writer
+            .admit(42, &rch_common::WorkerId::new("worker-a"))
+            .unwrap();
+        writer.record_exit(101).unwrap();
+        let observed = writer.snapshot();
+        let heartbeat = observed.heartbeat_unix_ms;
+        let twenty_four_hours_ms = 24 * 60 * 60 * 1000;
+
+        let code = settle_absent_not_found_without_recovery(
+            &observed,
+            &writer,
+            heartbeat + twenty_four_hours_ms,
+        )
+        .unwrap();
+        assert_eq!(code, Some(101));
+        let settled = writer.snapshot();
+        assert!(settled.terminal_acknowledged);
+        assert_eq!(settled.exit_code, Some(101));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_admission_dead_lease_waits_24h_then_settles_failed_before_admission() {
+        for phase in [
+            "queued",
+            "selection_pending",
+            "selection_unconfirmed",
+            "restart_admission_wait",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let writer = crate::hook::DurableLeaseWriter::create_in(
+                directory.path(),
+                "cargo test",
+                true,
+                false,
+            )
+            .unwrap();
+            writer.heartbeat(phase).unwrap();
+            let observed = writer.snapshot();
+            let heartbeat = observed.heartbeat_unix_ms;
+            let twenty_four_hours_ms = 24 * 60 * 60 * 1000;
+
+            let premature = settle_absent_pre_admission(
+                &observed,
+                &writer,
+                heartbeat + twenty_four_hours_ms - 1,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{premature:#}").contains("waits until the lease is 24h old"),
+                "{phase}: {premature:#}"
+            );
+            assert!(!writer.snapshot().terminal_acknowledged);
+            assert_eq!(
+                writer.snapshot().state,
+                rch_common::job_identity::JobLifecycleState::Queued
+            );
+
+            let settled_ok =
+                settle_absent_pre_admission(&observed, &writer, heartbeat + twenty_four_hours_ms)
+                    .unwrap();
+            assert!(settled_ok, "{phase}");
+            let settled = writer.snapshot();
+            assert!(settled.terminal_acknowledged);
+            assert_eq!(settled.exit_code, None);
+            assert_eq!(settled.phase, "failed_before_admission");
+            assert_eq!(
+                settled.state,
+                rch_common::job_identity::JobLifecycleState::FailedBeforeAdmission
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn automatic_pre_admission_reloads_and_retains_rewritten_journals() {
+        use rch_common::process_identity::{ProcessObservation, observe_process};
+
+        const CHILD_DIRECTORY: &str = "RCH_TEST_PRE_ADMISSION_RELOAD";
+        const CHILD_WRAPPER: &str = "RCH_TEST_PRE_ADMISSION_WRAPPER";
+        if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+            let directory = std::path::PathBuf::from(directory);
+            let wrapper = std::env::var(CHILD_WRAPPER).unwrap();
+            let writer = crate::hook::DurableLeaseWriter::load(&wrapper).unwrap();
+            let path = default_job_lease_directory().join(format!("{wrapper}.json"));
+            let replacement = std::fs::read(directory.join("replacement.json")).unwrap();
+            // An intervening writer publishes newer evidence after the CLI's
+            // observation and before its gate acquisition. A typed reload may
+            // still look eligible, or may hide an unknown future custody key.
+            std::fs::write(&path, &replacement).unwrap();
+            let result =
+                settle_pre_admission_locally(&writer, Instant::now() + Duration::from_secs(5))
+                    .await;
+            assert!(result.is_err(), "rewritten evidence was acknowledged");
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
+            assert!(!path.with_extension("cancel").exists());
+            assert!(!path.with_extension("recover").exists());
+            return;
+        }
+
+        for change in [
+            "phase",
+            "heartbeat",
+            "partial_build",
+            "partial_worker",
+            "recovery",
+            "exit",
+            "terminal",
+            "unknown_field",
+        ] {
+            let directory = tempfile::Builder::new()
+                .prefix("rch-pre-admission-reload-")
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let state = directory.path().join("state");
+            let journals = state.join("job-leases");
+            std::fs::create_dir_all(&journals).unwrap();
+            let mut wrapper = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let birth = observe_process(wrapper.id());
+            let pid = wrapper.id();
+            wrapper.kill().unwrap();
+            wrapper.wait().unwrap();
+            let ProcessObservation::Present(birth) = birth else {
+                panic!("native wrapper birth could not be observed");
+            };
+            let mut lease = queued_lease();
+            lease.wrapper_pid = pid;
+            lease.process_birth = Some(birth);
+            lease.heartbeat_unix_ms = crate::hook::unix_ms_now()
+                - rch_common::job_identity::PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS
+                - 1_000;
+            assert_eq!(owner_presence(&lease), OwnerPresence::Absent);
+            assert!(
+                rch_common::job_identity::pre_admission_settlement_candidate(
+                    &lease,
+                    crate::hook::unix_ms_now()
+                )
+            );
+            let lease_path = journals.join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_job_evidence(&lease_path, &serde_json::to_vec(&lease).unwrap());
+            let mut replacement = serde_json::to_value(&lease).unwrap();
+            match change {
+                "phase" => replacement["phase"] = json!("selection_pending"),
+                "heartbeat" => {
+                    replacement["heartbeat_unix_ms"] = json!(lease.heartbeat_unix_ms + 1);
+                }
+                "partial_build" => replacement["identity"]["remote_build_id"] = json!(42),
+                "partial_worker" => replacement["worker_id"] = json!("worker-a"),
+                "recovery" => {
+                    replacement["recovery"] = json!({"source_roots": ["/retained/source"]});
+                }
+                "exit" => replacement["exit_code"] = json!(0),
+                "terminal" => {
+                    replacement["state"] = json!("failed_before_admission");
+                    replacement["phase"] = json!("failed_before_admission");
+                    replacement["terminal_acknowledged"] = json!(true);
+                }
+                "unknown_field" => replacement["future_custody"] = json!("must remain"),
+                _ => unreachable!(),
+            }
+            let replacement = serde_json::to_vec(&replacement).unwrap();
+            std::fs::write(directory.path().join("replacement.json"), &replacement).unwrap();
+
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "commands::jobs::tests::automatic_pre_admission_reloads_and_retains_rewritten_journals", "--nocapture"])
+                .env_clear()
+                .env(CHILD_DIRECTORY, directory.path())
+                .env(CHILD_WRAPPER, &lease.identity.local_wrapper_id)
+                .env("RCH_STATE_HOME", &state)
+                .env("RCH_SOCKET_PATH", directory.path().join("absent.sock"))
+                .env("PATH", directory.path())
+                .current_dir(directory.path())
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(10), child.output())
+                .await
+                .expect("pre-admission reload exceeded its operation budget")
+                .unwrap();
+            assert!(output.status.success(), "{change}: {output:?}");
+            assert_eq!(std::fs::read(&lease_path).unwrap(), replacement, "{change}");
+        }
     }
 }

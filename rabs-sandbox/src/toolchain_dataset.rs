@@ -15,14 +15,13 @@
 //! Callers must reject outputs if verification fails. Failed new directories are
 //! retained for inspection, never overwritten or silently reused.
 
-#[cfg(target_os = "linux")]
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::toolchain_transfer::ToolchainEntry;
 #[cfg(target_os = "linux")]
 use crate::toolchain_transfer::ToolchainEntryKind;
+use crate::toolchain_transfer::{ToolchainEntry, ToolchainFile};
 
 pub const TOOLCHAIN_DATASET_VERSION: &str = "toolchain-dataset-v1";
 
@@ -60,6 +59,10 @@ pub struct PreparedToolchain {
     identity: ToolchainIdentity,
     #[cfg(target_os = "linux")]
     inventory: linux::Inventory,
+    #[cfg(target_os = "linux")]
+    source_inventory: Option<linux::Inventory>,
+    #[cfg(target_os = "linux")]
+    file_hashes: Vec<[u8; 32]>,
 }
 
 impl PreparedToolchain {
@@ -73,12 +76,86 @@ impl PreparedToolchain {
         &self.identity
     }
 
+    /// Rebind the same retained image after its enclosing owned directory moves.
+    ///
+    /// This performs no filesystem move and refreshes no inode or mutation
+    /// stamp. The new ordinary absolute path must name the original anchored
+    /// root, and every original file, directory and alias generation must still
+    /// match. Moving the dataset root itself can change its generation and is
+    /// deliberately not repaired here; move its enclosing owner instead.
+    ///
+    /// The caller retains ownership of the backing directory on both success
+    /// and error. Its content identity and original-source witness are unchanged.
+    /// Rebinding is not a byte verification or permission to publish a result;
+    /// consumers must still perform their normal full verification and sync.
+    pub fn rebind_root(self, new_root: &Path, stopped: impl Fn() -> bool) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut rebound = self;
+            rebound.inventory.rebind_root(new_root, &stopped)?;
+            rebound.root = new_root.to_path_buf();
+            Ok(rebound)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (self, new_root, stopped);
+            Err(unsupported())
+        }
+    }
+
+    /// Validate the complete original source generation without rereading bytes.
+    ///
+    /// A captured toolchain retains the source inventory that produced its
+    /// identity. This checks every original file, directory and symlink through
+    /// anchored descriptors, including entries outside rustc's selected sysroot
+    /// inventory. Added members, replaced inodes, rewritten bytes, mode changes
+    /// and retargeted aliases invalidate the witness; a later capture never
+    /// refreshes this one. Cost is proportional to entries, not toolchain bytes.
+    ///
+    /// This is a mutation witness, not a filesystem lock. Callers retaining a
+    /// source-to-dataset memo must check it before keying and again before using
+    /// a result. The exact source path is required. An open_toolchain owner
+    /// has no original-source witness and cannot establish this correspondence.
+    pub fn verify_source_unchanged(
+        &self,
+        source: &Path,
+        stopped: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.source_inventory
+                .as_ref()
+                .ok_or_else(|| invalid("toolchain has no retained original-source witness"))?
+                .verify_source(source, &stopped)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (source, stopped);
+            Err(unsupported())
+        }
+    }
+
     /// Export the retained namespace in the same order used by its identity.
     /// File contents remain on disk and are read through [`Self::read_chunk`].
     pub fn entries(&self) -> io::Result<Vec<ToolchainEntry>> {
         #[cfg(target_os = "linux")]
         {
             self.inventory.transfer_entries()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(unsupported())
+        }
+    }
+
+    /// Export regular-file identities from the original complete byte scan.
+    /// These are bound to the retained generation, not a refreshed observation
+    /// of mutable paths. A receiver may reuse matching independent bytes, but
+    /// must still verify the complete namespace and dataset identity at seal.
+    pub fn files(&self) -> io::Result<Vec<ToolchainFile>> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inventory.transfer_files(&self.file_hashes)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -129,12 +206,56 @@ impl PreparedToolchain {
         #[cfg(target_os = "linux")]
         {
             self.inventory.verify(&stopped)?;
-            let current = self.inventory.stream(None, &stopped)?;
+            let current = self.rehash_retained_bytes(&stopped)?;
             self.inventory.verify(&stopped)?;
             require(
                 current == self.identity,
                 "retained toolchain content changed",
             )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = stopped;
+            Err(unsupported())
+        }
+    }
+
+    /// Compute the retained inventory's current content identity by reading
+    /// every regular byte with the original before/after file-stamp checks.
+    ///
+    /// This is not namespace authority: directory membership and alias closure
+    /// need separate validation. A caller authorizing use must bracket this
+    /// scan with [`Self::verify_retained_generation`], or use [`Self::verify`].
+    /// This split lets an existing verification owner supply those barriers
+    /// without walking every entry twice again inside the byte scan.
+    pub fn rehash_retained_bytes(
+        &self,
+        stopped: impl Fn() -> bool,
+    ) -> io::Result<ToolchainIdentity> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inventory.stream(None, &stopped)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = stopped;
+            Err(unsupported())
+        }
+    }
+
+    /// Revalidate the exact retained generation without rehashing its bytes.
+    ///
+    /// Initial capture/open already verified every retained byte against the
+    /// content identity. This checks the same anchored file, directory and
+    /// alias generations, including a final directory-membership barrier.
+    /// Replaced inodes, writes, mode changes, added members and retargeted
+    /// aliases invalidate this owner; this call never refreshes its witness.
+    /// The original mutable source is checked separately by
+    /// [`Self::verify_source_unchanged`].
+    pub fn verify_retained_generation(&self, stopped: impl Fn() -> bool) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inventory.verify_source(&self.root, &stopped)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -204,13 +325,37 @@ pub fn capture_toolchain(
     limits: &ToolchainLimits,
     stopped: impl Fn() -> bool,
 ) -> io::Result<PreparedToolchain> {
+    capture_toolchain_with_cloner(source, destination, expected, limits, stopped, |_, _, _| {
+        false
+    })
+}
+
+/// Capture using an optional verified private copy-on-write primitive supplied
+/// by the effects-owning caller. The callback must never alias source inodes or
+/// mutate source bytes. It is tried only for files larger than one copy buffer.
+/// A false result falls back to a complete byte copy, resetting both cursors and
+/// truncating any partial destination left by the attempt.
+///
+/// Cloning replaces only writes: source bytes still determine the identity,
+/// source mutation barriers remain in force, and the complete actual destination
+/// is independently rehashed before ownership returns. A successful callback is
+/// never content evidence. Keeping the primitive here as a callback preserves
+/// the sandbox's dependency direction and its prohibition on unsafe code.
+pub fn capture_toolchain_with_cloner(
+    source: &Path,
+    destination: &Path,
+    expected: Option<&ToolchainIdentity>,
+    limits: &ToolchainLimits,
+    stopped: impl Fn() -> bool,
+    cloner: impl Fn(&File, &File, &Path) -> bool,
+) -> io::Result<PreparedToolchain> {
     #[cfg(target_os = "linux")]
     {
-        linux::capture(source, destination, expected, limits, &stopped)
+        linux::capture(source, destination, expected, limits, &stopped, &cloner)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (source, destination, expected, limits, stopped);
+        let _ = (source, destination, expected, limits, stopped, cloner);
         Err(unsupported())
     }
 }
@@ -229,7 +374,7 @@ pub fn open_toolchain(
     #[cfg(target_os = "linux")]
     {
         let inventory = linux::Inventory::scan(root, limits, &stopped)?;
-        let identity = inventory.stream(None, &stopped)?;
+        let (identity, file_hashes) = inventory.stream_with_file_hashes(&stopped)?;
         inventory.verify(&stopped)?;
         require(
             identity == *expected,
@@ -239,6 +384,8 @@ pub fn open_toolchain(
             root: root.to_owned(),
             identity,
             inventory,
+            source_inventory: None,
+            file_hashes,
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -251,13 +398,58 @@ pub fn open_toolchain(
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use rustix::fs::{CWD, Dir, Mode, OFlags, ResolveFlags, openat2, readlinkat};
+    use rustix::fs::{
+        Advice, CWD, Dir, Mode, OFlags, ResolveFlags, fadvise, openat2, readlinkat, syncfs,
+    };
     use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
     use std::fs::{self, Metadata, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
     use std::path::Component;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    // A successful clone may still wait for filesystem writeback. Stop trying
+    // this optional optimization after one slow call rather than multiplying
+    // that wait by every large SDK file. Ordinary copies keep all verification.
+    const MAX_USEFUL_CLONE_LATENCY: Duration = Duration::from_millis(50);
+
+    // One optional reader is shared by ALL dataset scans in this process.
+    // Small datasets and contended callers keep the original sequential path;
+    // there is no thread pool, queue, detached reader or cached byte digest.
+    const PARALLEL_READ_BYTES: u64 = 4 * 1024 * 1024;
+    const READ_BUFFER_BYTES: usize = 64 * 1024;
+    static READ_HELPER_BUSY: AtomicBool = AtomicBool::new(false);
+
+    struct ReadHelperPermit<'a>(&'a AtomicBool);
+
+    impl<'a> ReadHelperPermit<'a> {
+        fn acquire(busy: &'a AtomicBool) -> Option<Self> {
+            busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .ok()
+                .map(|_| Self(busy))
+        }
+    }
+
+    impl Drop for ReadHelperPermit<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    struct StopReaders<'a> {
+        stopped: &'a AtomicBool,
+        armed: bool,
+    }
+
+    impl Drop for StopReaders<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.stopped.store(true, Ordering::Release);
+            }
+        }
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Stamp {
@@ -325,23 +517,90 @@ mod linux {
     }
 
     impl Inventory {
+        pub(super) fn rebind_root(
+            &mut self,
+            new_root: &Path,
+            stopped: &impl Fn() -> bool,
+        ) -> io::Result<()> {
+            checkpoint(stopped)?;
+            absolute(new_root)?;
+            let original = &self
+                .entries
+                .get("")
+                .ok_or_else(|| invalid("missing toolchain root stamp"))?
+                .stamp;
+            let open_root = || -> io::Result<File> {
+                Ok(File::from(openat2(
+                    CWD,
+                    new_root,
+                    OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+                )?))
+            };
+            require(
+                Stamp::of(&self.root.metadata()?) == *original
+                    && Stamp::of(&open_root()?.metadata()?) == *original,
+                "rebound toolchain root differs from its retained generation",
+            )?;
+            // Only the pathname changes. All original descriptors, stamps,
+            // contents and alias text remain the verification authority.
+            self.root_path = new_root.to_path_buf();
+            self.verify_source(new_root, stopped)?;
+            // Do not admit a final or ancestor symlink introduced during the
+            // complete generation walk, even when it resolves to the same inode.
+            require(
+                Stamp::of(&open_root()?.metadata()?) == *original,
+                "rebound toolchain path changed during verification",
+            )?;
+            checkpoint(stopped)
+        }
+
         pub(super) fn sync(&self, stopped: &impl Fn() -> bool) -> io::Result<()> {
+            const SYNCFS_ENTRY_THRESHOLD: usize = 32;
+
             self.verify(stopped)?;
-            for (path, entry) in &self.entries {
+            // A real Rust toolchain (especially with rust-src, llvm-tools, or
+            // cross-targets) can hold tens of thousands of entries. Issuing one
+            // fsync(2) per file and directory serializes tens of thousands of
+            // ext4 journal commits (hundreds of seconds on cold adoption). When
+            // every verified entry shares `self.root`'s device, one `syncfs(2)`
+            // flushes the entire backing filesystem with equivalent crash
+            // durability in a single barrier while keeping per-entry `sync_all`
+            // for small trees.
+            let root_device = self.entries.get("").map(|entry| entry.stamp.device);
+            let same_device = root_device.is_some_and(|device| {
+                self.entries
+                    .values()
+                    .all(|entry| entry.stamp.device == device)
+            });
+            let synced_via_syncfs = if self.entries.len() > SYNCFS_ENTRY_THRESHOLD && same_device {
                 checkpoint(stopped)?;
-                if matches!(entry.kind, Kind::File) {
-                    self.open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?
-                        .sync_all()?;
+                match syncfs(&self.root) {
+                    Ok(()) => true,
+                    Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => false,
+                    Err(error) => return Err(io::Error::from(error)),
                 }
-            }
-            for (path, entry) in self.entries.iter().rev() {
-                checkpoint(stopped)?;
-                if matches!(entry.kind, Kind::Directory) {
-                    if path.is_empty() {
-                        self.root.sync_all()?;
-                    } else {
-                        self.open(path, OFlags::RDONLY | OFlags::DIRECTORY)?
+            } else {
+                false
+            };
+            if !synced_via_syncfs {
+                for (path, entry) in &self.entries {
+                    checkpoint(stopped)?;
+                    if matches!(entry.kind, Kind::File) {
+                        self.open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?
                             .sync_all()?;
+                    }
+                }
+                for (path, entry) in self.entries.iter().rev() {
+                    checkpoint(stopped)?;
+                    if matches!(entry.kind, Kind::Directory) {
+                        if path.is_empty() {
+                            self.root.sync_all()?;
+                        } else {
+                            self.open(path, OFlags::RDONLY | OFlags::DIRECTORY)?
+                                .sync_all()?;
+                        }
                     }
                 }
             }
@@ -375,6 +634,36 @@ mod linux {
                 entries.push(transfer);
             }
             Ok(entries)
+        }
+
+        pub(super) fn transfer_files(&self, hashes: &[[u8; 32]]) -> io::Result<Vec<ToolchainFile>> {
+            require(
+                hashes.len() as u64 == self.files,
+                "toolchain retained file hash count differs from its inventory",
+            )?;
+            let mut metadata_bytes = 0_usize;
+            let mut files = Vec::with_capacity(hashes.len());
+            for ((path, entry), sha256) in self
+                .entries
+                .iter()
+                .filter(|(_, entry)| matches!(entry.kind, Kind::File))
+                .zip(hashes)
+            {
+                let file = ToolchainFile {
+                    path: path.clone(),
+                    bytes: entry.stamp.size,
+                    executable: entry.stamp.mode & 0o111 != 0,
+                    sha256: *sha256,
+                };
+                metadata_bytes = metadata_bytes
+                    .checked_add(file.metadata_bytes())
+                    .filter(|bytes| {
+                        *bytes <= crate::toolchain_transfer::MAX_TOOLCHAIN_METADATA_BYTES
+                    })
+                    .ok_or_else(|| invalid("toolchain file metadata limit exceeded"))?;
+                files.push(file);
+            }
+            Ok(files)
         }
 
         pub(super) fn read_chunk(
@@ -615,14 +904,307 @@ mod linux {
             Ok(())
         }
 
+        pub(super) fn verify_source(
+            &self,
+            source: &Path,
+            stopped: &impl Fn() -> bool,
+        ) -> io::Result<()> {
+            require(
+                source == self.root_path,
+                "toolchain source witness names another root",
+            )?;
+            self.verify(stopped)?;
+            // Stamp checks cover all regular bytes without reading them again.
+            // Keep link text explicit because it defines the exported alias
+            // closure, and finish with directory generations to cover negative
+            // membership observed before the file/link pass.
+            for (path, entry) in &self.entries {
+                if let Kind::Link(expected) = &entry.kind {
+                    checkpoint(stopped)?;
+                    let held = self.open(path, OFlags::PATH)?;
+                    require(
+                        Stamp::of(&held.metadata()?) == entry.stamp,
+                        "toolchain source alias changed before validation",
+                    )?;
+                    let target = readlinkat(&held, "", Vec::new())?;
+                    require(
+                        target.to_bytes() == expected.as_bytes()
+                            && Stamp::of(&held.metadata()?) == entry.stamp
+                            && Stamp::of(&self.open(path, OFlags::PATH)?.metadata()?)
+                                == entry.stamp,
+                        "toolchain source alias changed during validation",
+                    )?;
+                }
+            }
+            for (path, entry) in self.entries.iter().rev() {
+                if matches!(entry.kind, Kind::Directory) {
+                    checkpoint(stopped)?;
+                    let metadata = if path.is_empty() {
+                        self.root.metadata()?
+                    } else {
+                        self.open(path, OFlags::PATH)?.metadata()?
+                    };
+                    require(
+                        Stamp::of(&metadata) == entry.stamp,
+                        "toolchain source membership changed during validation",
+                    )?;
+                }
+            }
+            checkpoint(stopped)?;
+            let original = self
+                .entries
+                .get("")
+                .ok_or_else(|| invalid("missing toolchain root stamp"))?;
+            require(
+                Stamp::of(&fs::symlink_metadata(source)?) == original.stamp,
+                "toolchain source root changed during validation",
+            )
+        }
+
         pub(super) fn stream(
             &self,
             destination: Option<&Path>,
             stopped: &impl Fn() -> bool,
         ) -> io::Result<ToolchainIdentity> {
+            if destination.is_none()
+                && let Some((identity, _)) = self.parallel_read(stopped, &READ_HELPER_BUSY)?
+            {
+                return Ok(identity);
+            }
+            self.stream_with_cloner(destination, stopped, &|_, _, _| false, None)
+        }
+
+        pub(super) fn stream_with_file_hashes(
+            &self,
+            stopped: &impl Fn() -> bool,
+        ) -> io::Result<(ToolchainIdentity, Vec<[u8; 32]>)> {
+            if let Some(result) = self.parallel_read(stopped, &READ_HELPER_BUSY)? {
+                return Ok(result);
+            }
+            // Retain only digests in the inventory's immutable canonical order.
+            // At most 100,000 hashes are stored; paths are cloned only when a
+            // bounded file-transfer manifest is actually requested.
+            let mut hashes = Vec::with_capacity(self.files as usize);
+            let identity =
+                self.stream_with_cloner(None, stopped, &|_, _, _| false, Some(&mut hashes))?;
+            Ok((identity, hashes))
+        }
+
+        /// Independently read every selected file, then fold its digest in the
+        /// original canonical order. Namespace barriers still belong to the
+        /// caller, exactly as for the sequential byte scan below.
+        fn parallel_read(
+            &self,
+            stopped: &impl Fn() -> bool,
+            helper_busy: &AtomicBool,
+        ) -> io::Result<Option<(ToolchainIdentity, Vec<[u8; 32]>)>> {
+            if self.bytes < PARALLEL_READ_BYTES
+                || self
+                    .entries
+                    .values()
+                    .filter(|entry| {
+                        matches!(entry.kind, Kind::File)
+                            && entry.stamp.size >= READ_BUFFER_BYTES as u64
+                    })
+                    .take(2)
+                    .count()
+                    < 2
+            {
+                return Ok(None);
+            }
+            checkpoint(stopped)?;
+            let Some(permit) = ReadHelperPermit::acquire(helper_busy) else {
+                return Ok(None);
+            };
+            let jobs: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| matches!(entry.kind, Kind::File))
+                .collect();
+            let mut order: Vec<_> = (0..jobs.len()).collect();
+            order.sort_unstable_by_key(|&index| {
+                (std::cmp::Reverse(jobs[index].1.stamp.size), index)
+            });
+            let next = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let hashes: Option<Vec<[u8; 32]>> = std::thread::scope(|scope| {
+                // This guard runs before scope's mandatory join on unwinding,
+                // including a panic in the caller's non-Sync stop callback.
+                let _owner = StopReaders {
+                    stopped: &abort,
+                    armed: true,
+                };
+                let (jobs, order, next, abort) = (&jobs, &order, &next, &abort);
+                let helper = std::thread::Builder::new()
+                    .name("rabs-dataset-read".into())
+                    .spawn_scoped(scope, move || {
+                        let _permit = permit;
+                        let mut failure = StopReaders {
+                            stopped: abort,
+                            armed: true,
+                        };
+                        let result =
+                            self.read_jobs(jobs, order, next, &|| abort.load(Ordering::Acquire));
+                        failure.armed = result.is_err();
+                        result
+                    });
+                let Ok(helper) = helper else {
+                    // A refused thread start drops its permit and closure.
+                    // No reads have started; use the ordinary scanner in full.
+                    return Ok(None);
+                };
+                let mut owner = self.read_jobs(jobs, order, next, &|| {
+                    abort.load(Ordering::Acquire) || stopped()
+                });
+                if owner.is_err() {
+                    abort.store(true, Ordering::Release);
+                }
+                // The helper may own the last large file. Keep evaluating the
+                // original callback on its owner's thread while awaiting it;
+                // neither deadlines nor cancellation require Fn: Sync/Send.
+                while !helper.is_finished() {
+                    if !abort.load(Ordering::Acquire) && stopped() {
+                        abort.store(true, Ordering::Release);
+                        owner = Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "toolchain capture interrupted",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let other = helper
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("toolchain dataset reader panicked")));
+                // A helper I/O/integrity failure may have interrupted its owner.
+                // Preserve that cause rather than reporting only its abort.
+                let mut complete = match (owner, other) {
+                    (Ok(mut owner), Ok(other)) => {
+                        owner.extend(other);
+                        owner
+                    }
+                    (Err(error), _) if error.kind() != io::ErrorKind::Interrupted => {
+                        return Err(error);
+                    }
+                    (_, Err(error)) | (Err(error), _) => return Err(error),
+                };
+                complete.sort_unstable_by_key(|(index, _)| *index);
+                require(
+                    complete.len() == jobs.len()
+                        && complete
+                            .iter()
+                            .enumerate()
+                            .all(|(position, (index, _))| position == *index),
+                    "toolchain dataset read lost a selected file",
+                )?;
+                Ok(Some(
+                    complete.into_iter().map(|(_, digest)| digest).collect(),
+                ))
+            })?;
+            let Some(hashes) = hashes else {
+                return Ok(None);
+            };
+            let mut digest = Sha256::new();
+            digest.update(TOOLCHAIN_DATASET_VERSION.as_bytes());
+            let mut files = hashes.iter();
+            for (path, entry) in &self.entries {
+                checkpoint(stopped)?;
+                digest.update((path.len() as u64).to_be_bytes());
+                digest.update(path.as_bytes());
+                match &entry.kind {
+                    Kind::Directory => digest.update([0]),
+                    Kind::Link(target) => {
+                        digest.update([1]);
+                        digest.update((target.len() as u64).to_be_bytes());
+                        digest.update(target.as_bytes());
+                    }
+                    Kind::File => {
+                        digest.update([2, u8::from(entry.stamp.mode & 0o111 != 0)]);
+                        digest.update(entry.stamp.size.to_be_bytes());
+                        digest.update(
+                            files
+                                .next()
+                                .ok_or_else(|| invalid("toolchain file digest absent"))?,
+                        );
+                    }
+                }
+            }
+            Ok(Some((
+                ToolchainIdentity {
+                    sha256: digest.finalize().into(),
+                    files: self.files,
+                    bytes: self.bytes,
+                },
+                hashes,
+            )))
+        }
+
+        fn read_jobs(
+            &self,
+            jobs: &[(&String, &Entry)],
+            order: &[usize],
+            next: &AtomicUsize,
+            stopped: &impl Fn() -> bool,
+        ) -> io::Result<Vec<(usize, [u8; 32])>> {
+            let mut complete = Vec::new();
+            let mut buffer = [0_u8; READ_BUFFER_BYTES];
+            loop {
+                checkpoint(stopped)?;
+                let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    return Ok(complete);
+                };
+                let (path, entry) = jobs[index];
+                let mut source =
+                    self.open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?;
+                require(
+                    Stamp::of(&source.metadata()?) == entry.stamp,
+                    "toolchain changed before read",
+                )?;
+                if let Some(bytes) = std::num::NonZeroU64::new(entry.stamp.size.min(1024 * 1024)) {
+                    let _ = fadvise(&source, 0, Some(bytes), Advice::WillNeed);
+                }
+                let mut digest = Sha256::new();
+                let mut copied = 0_u64;
+                loop {
+                    checkpoint(stopped)?;
+                    let read = source.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    copied = copied
+                        .checked_add(read as u64)
+                        .filter(|bytes| *bytes <= entry.stamp.size)
+                        .ok_or_else(|| invalid("toolchain file grew during capture"))?;
+                    digest.update(&buffer[..read]);
+                }
+                require(
+                    copied == entry.stamp.size && Stamp::of(&source.metadata()?) == entry.stamp,
+                    "toolchain file changed during capture",
+                )?;
+                complete.push((index, digest.finalize().into()));
+            }
+        }
+
+        fn stream_with_cloner(
+            &self,
+            destination: Option<&Path>,
+            stopped: &impl Fn() -> bool,
+            cloner: &impl Fn(&File, &File, &Path) -> bool,
+            mut file_hashes: Option<&mut Vec<[u8; 32]>>,
+        ) -> io::Result<ToolchainIdentity> {
             let mut digest = Sha256::new();
             digest.update(TOOLCHAIN_DATASET_VERSION.as_bytes());
             let mut buffer = [0_u8; 64 * 1024];
+            let mut try_cloning = true;
+            // A complete installed toolchain contains many small files. Keep
+            // only eight anchored descriptors ahead of the reader, with at
+            // most 1 MiB of advice per file, so filesystem reads can overlap.
+            // Advice supplies no content evidence: every selected file still
+            // passes the original read, stamp and independent-copy checks.
+            let mut ahead = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| matches!(entry.kind, Kind::File));
+            let mut pending = VecDeque::with_capacity(8);
             for (path, entry) in &self.entries {
                 checkpoint(stopped)?;
                 digest.update((path.len() as u64).to_be_bytes());
@@ -646,8 +1228,30 @@ mod linux {
                     Kind::File => {
                         digest.update([2, u8::from(entry.stamp.mode & 0o111 != 0)]);
                         digest.update(entry.stamp.size.to_be_bytes());
-                        let mut source =
-                            self.open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?;
+                        while pending.len() < 8 {
+                            let Some((next, observed)) = ahead.next() else {
+                                break;
+                            };
+                            checkpoint(stopped)?;
+                            let source = self
+                                .open(next, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?;
+                            require(
+                                Stamp::of(&source.metadata()?) == observed.stamp,
+                                "toolchain changed before read-ahead",
+                            )?;
+                            if let Some(bytes) =
+                                std::num::NonZeroU64::new(observed.stamp.size.min(1024 * 1024))
+                            {
+                                // Unsupported advice falls back to the same
+                                // ordinary verified read; it never admits a file.
+                                let _ = fadvise(&source, 0, Some(bytes), Advice::WillNeed);
+                            }
+                            pending.push_back((next, source));
+                        }
+                        let (next, mut source) = pending
+                            .pop_front()
+                            .ok_or_else(|| invalid("toolchain read-ahead lost a selected file"))?;
+                        require(next == path, "toolchain read-ahead changed file order")?;
                         require(
                             Stamp::of(&source.metadata()?) == entry.stamp,
                             "toolchain changed before read",
@@ -661,6 +1265,44 @@ mod linux {
                                     .open(root.join(path))
                             })
                             .transpose()?;
+                        let cloned = if let (Some(parent), Some(output)) =
+                            (destination, &mut output)
+                        {
+                            // The caller supplies the already-audited primitive;
+                            // small files avoid its filesystem isolation probe.
+                            let attempted = try_cloning && entry.stamp.size > buffer.len() as u64;
+                            let cloned = if attempted {
+                                let started = Instant::now();
+                                let cloned = cloner(&source, output, parent);
+                                try_cloning = started.elapsed() <= MAX_USEFUL_CLONE_LATENCY;
+                                cloned
+                            } else {
+                                false
+                            };
+                            checkpoint(stopped)?;
+                            if cloned {
+                                let metadata = output.metadata()?;
+                                require(
+                                    metadata.is_file()
+                                        && metadata.len() == entry.stamp.size
+                                        && (metadata.dev(), metadata.ino())
+                                            != (entry.stamp.device, entry.stamp.inode),
+                                    "toolchain clone is not an independent complete file",
+                                )?;
+                            } else if attempted {
+                                // Failed primitives may leave both a partial
+                                // suffix and moved file offsets. Neither may
+                                // leak into the verified fallback copy.
+                                output.set_len(0)?;
+                                output.rewind()?;
+                            }
+                            if attempted {
+                                source.rewind()?;
+                            }
+                            cloned
+                        } else {
+                            false
+                        };
                         let mut file_digest = Sha256::new();
                         let mut copied = 0_u64;
                         loop {
@@ -674,7 +1316,7 @@ mod linux {
                                 .filter(|bytes| *bytes <= entry.stamp.size)
                                 .ok_or_else(|| invalid("toolchain file grew during capture"))?;
                             file_digest.update(&buffer[..read]);
-                            if let Some(output) = &mut output {
+                            if !cloned && let Some(output) = &mut output {
                                 output.write_all(&buffer[..read])?;
                             }
                         }
@@ -683,7 +1325,11 @@ mod linux {
                                 && Stamp::of(&source.metadata()?) == entry.stamp,
                             "toolchain file changed during capture",
                         )?;
-                        digest.update(file_digest.finalize());
+                        let sha256: [u8; 32] = file_digest.finalize().into();
+                        digest.update(sha256);
+                        if let Some(hashes) = &mut file_hashes {
+                            hashes.push(sha256);
+                        }
                         if let Some(output) = output {
                             output.set_permissions(fs::Permissions::from_mode(
                                 if entry.stamp.mode & 0o111 != 0 {
@@ -728,6 +1374,7 @@ mod linux {
         expected: Option<&ToolchainIdentity>,
         limits: &ToolchainLimits,
         stopped: &impl Fn() -> bool,
+        cloner: &impl Fn(&File, &File, &Path) -> bool,
     ) -> io::Result<PreparedToolchain> {
         absolute(destination)?;
         let parent = fs::canonicalize(
@@ -753,22 +1400,280 @@ mod linux {
         let inventory = Inventory::scan(source, limits, stopped)?;
         checkpoint(stopped)?;
         fs::DirBuilder::new().mode(0o700).create(&destination)?;
-        let identity = inventory.stream(Some(&destination), stopped)?;
+        let identity = inventory.stream_with_cloner(Some(&destination), stopped, cloner, None)?;
         inventory.verify(stopped)?;
         require(
             expected.is_none_or(|expected| *expected == identity),
             "toolchain identity does not match expected dataset",
         )?;
         let retained = Inventory::scan(&destination, limits, stopped)?;
+        let (retained_identity, file_hashes) = retained.stream_with_file_hashes(stopped)?;
         require(
-            retained.stream(None, stopped)? == identity,
+            retained_identity == identity,
             "retained toolchain bytes differ from captured dataset",
         )?;
         retained.verify(stopped)?;
+        inventory.verify_source(source, stopped)?;
         Ok(PreparedToolchain {
             root: destination,
             identity,
             inventory: retained,
+            source_inventory: Some(inventory),
+            file_hashes,
         })
+    }
+
+    #[cfg(test)]
+    mod scan_tests {
+        use super::*;
+        use std::cell::Cell;
+
+        fn fixture() -> (tempfile::TempDir, Inventory) {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir(root.path().join("lib")).unwrap();
+            fs::create_dir(root.path().join("empty")).unwrap();
+            fs::write(root.path().join("compiler"), vec![43; 3 * 1024 * 1024 + 17]).unwrap();
+            fs::set_permissions(
+                root.path().join("compiler"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            fs::write(
+                root.path().join("lib/runtime"),
+                vec![71; 2 * 1024 * 1024 + 3],
+            )
+            .unwrap();
+            fs::write(root.path().join("lib/zero"), b"").unwrap();
+            fs::write(root.path().join("lib/small"), b"small\0\xff").unwrap();
+            symlink("lib/runtime", root.path().join("alias")).unwrap();
+            let inventory =
+                Inventory::scan(root.path(), &ToolchainLimits::default(), &|| false).unwrap();
+            (root, inventory)
+        }
+
+        fn sequential(inventory: &Inventory) -> (ToolchainIdentity, Vec<[u8; 32]>) {
+            let mut hashes = Vec::new();
+            let identity = inventory
+                .stream_with_cloner(None, &|| false, &|_, _, _| false, Some(&mut hashes))
+                .unwrap();
+            (identity, hashes)
+        }
+
+        #[test]
+        fn parallel_reads_match_original_ordered_identity_and_file_hashes() {
+            let (root, inventory) = fixture();
+            let expected = sequential(&inventory);
+            let busy = AtomicBool::new(false);
+            let owner = std::thread::current().id();
+            let checks = Cell::new(0);
+            let actual = inventory
+                .parallel_read(
+                    &|| {
+                        assert_eq!(std::thread::current().id(), owner);
+                        checks.set(checks.get() + 1);
+                        false
+                    },
+                    &busy,
+                )
+                .unwrap()
+                .expect("the fixture must exercise the actual helper");
+            assert_eq!(actual, expected);
+            assert!(checks.get() > 1);
+            assert!(!busy.load(Ordering::Acquire));
+            inventory.verify_source(root.path(), &|| false).unwrap();
+        }
+
+        #[test]
+        fn occupied_read_capacity_and_small_datasets_keep_the_serial_path() {
+            let (_root, inventory) = fixture();
+            let busy = AtomicBool::new(true);
+            assert!(inventory.parallel_read(&|| false, &busy).unwrap().is_none());
+            assert!(busy.load(Ordering::Acquire));
+            // Losing the optional permit does not prevent a complete scan.
+            assert_eq!(sequential(&inventory).0.bytes, inventory.bytes);
+
+            let small = tempfile::tempdir().unwrap();
+            fs::write(small.path().join("small"), b"ordinary input").unwrap();
+            let small =
+                Inventory::scan(small.path(), &ToolchainLimits::default(), &|| false).unwrap();
+            let available = AtomicBool::new(false);
+            assert!(
+                small
+                    .parallel_read(&|| false, &available)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!available.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn mutation_during_parallel_reads_cannot_refresh_the_original_inventory() {
+            for replacement in [false, true] {
+                let (root, inventory) = fixture();
+                let replacement_root = tempfile::tempdir().unwrap();
+                fs::write(
+                    replacement_root.path().join("runtime"),
+                    vec![71; 2 * 1024 * 1024 + 3],
+                )
+                .unwrap();
+                let busy = AtomicBool::new(false);
+                let checks = Cell::new(0);
+                let changed = Cell::new(false);
+                let result = inventory
+                    .parallel_read(
+                        &|| {
+                            checks.set(checks.get() + 1);
+                            if checks.get() == 2 {
+                                if replacement {
+                                    fs::rename(
+                                        replacement_root.path().join("runtime"),
+                                        root.path().join("lib/runtime"),
+                                    )
+                                    .unwrap();
+                                } else {
+                                    fs::write(
+                                        root.path().join("lib/runtime"),
+                                        vec![72; 2 * 1024 * 1024 + 3],
+                                    )
+                                    .unwrap();
+                                }
+                                changed.set(true);
+                            }
+                            false
+                        },
+                        &busy,
+                    )
+                    .and_then(|value| {
+                        inventory.verify_source(root.path(), &|| false)?;
+                        Ok(value)
+                    });
+                assert!(changed.get(), "mutation must occur after helper start");
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert!(!busy.load(Ordering::Acquire));
+            }
+        }
+
+        #[test]
+        fn failed_cancelled_and_panicking_read_owners_join_and_release_the_helper() {
+            let (root, inventory) = fixture();
+            let busy = AtomicBool::new(false);
+            let checks = Cell::new(0);
+            let error = inventory
+                .parallel_read(
+                    &|| {
+                        let count = checks.get() + 1;
+                        checks.set(count);
+                        count >= 8
+                    },
+                    &busy,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert!(!busy.load(Ordering::Acquire));
+            inventory.verify_source(root.path(), &|| false).unwrap();
+
+            let checks = Cell::new(0);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = inventory.parallel_read(
+                    &|| {
+                        checks.set(checks.get() + 1);
+                        assert!(checks.get() != 2, "owner callback panic after helper start");
+                        false
+                    },
+                    &busy,
+                );
+            }));
+            assert!(panic.is_err());
+            assert!(!busy.load(Ordering::Acquire));
+            assert_eq!(
+                inventory.parallel_read(&|| false, &busy).unwrap().unwrap(),
+                sequential(&inventory)
+            );
+
+            fs::write(root.path().join("lib/runtime"), b"changed generation").unwrap();
+            let error = inventory.parallel_read(&|| false, &busy).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(!busy.load(Ordering::Acquire));
+        }
+
+        #[test]
+        #[ignore = "reads a complete installed SDK; run explicitly with RABS_TEST_TOOLCHAIN_ROOT"]
+        fn installed_toolchain_serial_and_parallel_read_comparison() {
+            let root = std::env::var_os("RABS_TEST_TOOLCHAIN_ROOT")
+                .expect("set RABS_TEST_TOOLCHAIN_ROOT to an actual installed Rust toolchain");
+            let root = Path::new(&root);
+            let inventory = Inventory::scan(root, &ToolchainLimits::default(), &|| false).unwrap();
+            let busy = AtomicBool::new(false);
+            let read = |parallel| {
+                let started = Instant::now();
+                inventory.verify_source(root, &|| false).unwrap();
+                let observed = if parallel {
+                    inventory
+                        .parallel_read(&|| false, &busy)
+                        .unwrap()
+                        .expect("installed SDK must exercise the actual helper")
+                } else {
+                    sequential(&inventory)
+                };
+                inventory.verify_source(root, &|| false).unwrap();
+                (observed, started.elapsed())
+            };
+            // The unchanged serial scanner is live in this SAME invocation.
+            // Alternate order; compare every file digest as well as the final
+            // dataset identity. Timing is evidence, never a correctness gate.
+            for pair in 0..4 {
+                let (serial, parallel) = if pair % 2 == 0 {
+                    (read(false), read(true))
+                } else {
+                    let parallel = read(true);
+                    (read(false), parallel)
+                };
+                assert_eq!(serial.0, parallel.0);
+                assert!(!busy.load(Ordering::Acquire));
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "kind": "toolchain-dataset-read-comparison",
+                        "pair": pair,
+                        "first": if pair % 2 == 0 { "serial" } else { "parallel" },
+                        "files": inventory.files,
+                        "bytes": inventory.bytes,
+                        "entries": inventory.entries.len(),
+                        "sha256": rabs_protocol::raw_bytes::encode_hex(&serial.0.0.sha256),
+                        "serial_seconds": serial.1.as_secs_f64(),
+                        "parallel_seconds": parallel.1.as_secs_f64(),
+                    })
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{ToolchainLimits, capture_toolchain};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn rehash_reads_the_bytes_instead_of_returning_the_saved_identity() {
+        let parent = tempfile::tempdir().unwrap();
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let source = parent.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("compiler"), b"independently retained bytes").unwrap();
+        let mut retained = capture_toolchain(
+            &source,
+            &parent.path().join("retained"),
+            None,
+            &ToolchainLimits::default(),
+            || false,
+        )
+        .unwrap();
+        let actual = *retained.identity();
+        retained.identity.sha256[0] ^= 1;
+        assert_eq!(retained.rehash_retained_bytes(|| false).unwrap(), actual);
+        assert_ne!(retained.identity(), &actual);
+        assert!(retained.verify(|| false).is_err());
     }
 }

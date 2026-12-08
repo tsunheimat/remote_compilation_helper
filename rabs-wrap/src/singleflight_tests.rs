@@ -24,6 +24,7 @@ fn reader(stream: UnixStream) -> BufReader<ConsultStream> {
     BufReader::new(ConsultStream {
         stream,
         deadline: Instant::now() + Duration::from_secs(2),
+        panic_fence: PanicFence::default(),
     })
 }
 
@@ -59,12 +60,44 @@ fn exchange(replies: Vec<String>, settings: WaitPolicy) -> (Result<Live, ()>, Ve
 }
 
 #[test]
+fn names_only_observation_cannot_grant_live_work() {
+    for reply in [
+        EXECUTE,
+        "{\"kind\":\"rustc-decision\",\"decision\":\"hit\",\"capture_protocol\":1}\n",
+        "{\"kind\":\"rustc-decision\",\"decision\":\"remote\",\"action_key\":\"key\",\"remote_protocol\":1,\"capture_protocol\":1,\"compiler_skip_authorized\":false}\n",
+        WAIT,
+        PREPARING,
+    ] {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(reply.as_bytes()).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let outcome = read_with_policy(
+            reader(stream),
+            "names-only observation",
+            Duration::from_secs(1),
+            false,
+            policy(3),
+            None,
+            &|| true,
+        );
+        assert!(
+            outcome.is_err(),
+            "unexpected live reply to a shadow consult"
+        );
+        let mut sent = Vec::new();
+        peer.read_to_end(&mut sent).unwrap();
+        assert!(sent.is_empty(), "shadow consult sent a follow-up frame");
+    }
+}
+
+#[test]
 fn cold_facts_join_a_keyed_flight_then_one_admitted_execution() {
     let (result, requests) = exchange(
         vec![
             PREPARING.to_owned(),
             PREPARING.replace("toolchain-facts-pending", "package-facts-pending"),
             PREPARING.replace("toolchain-facts-pending", "dependency-facts-pending"),
+            PREPARING.replace("toolchain-facts-pending", "remote-toolchain-pending"),
             WAIT.to_owned(),
             EXECUTE.to_owned(),
         ],
@@ -77,7 +110,64 @@ fn cold_facts_join_a_keyed_flight_then_one_admitted_execution() {
         }
         _ => panic!("only the final keyed decision may admit execution"),
     }
-    assert_eq!(requests, vec!["original bytes\n"; 4]);
+    assert_eq!(requests, vec!["original bytes\n"; 5]);
+}
+
+#[test]
+fn cold_remote_toolchain_retries_before_accepting_private_execution_and_installation() {
+    let (stream, peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let mut peer = BufReader::new(peer);
+        peer.get_mut()
+            .write_all(
+                PREPARING
+                    .replace("toolchain-facts-pending", "remote-toolchain-pending")
+                    .as_bytes(),
+            )
+            .unwrap();
+        let mut line = String::new();
+        peer.read_line(&mut line).unwrap();
+        assert_eq!(line, "original bytes\n", "preparation grants no execution");
+        peer.get_mut()
+            .write_all(
+                b"{\"kind\":\"rustc-decision\",\"decision\":\"remote\",\"action_key\":\"key\",\"remote_protocol\":1,\"capture_protocol\":1,\"compiler_skip_authorized\":false}\n",
+            )
+            .unwrap();
+        line.clear();
+        peer.read_line(&mut line).unwrap();
+        assert_eq!(
+            line,
+            "{\"kind\":\"rustc-remote-accept\",\"remote_protocol\":1,\"action_key\":\"key\"}\n"
+        );
+        peer.get_mut()
+            .write_all(
+                b"{\"kind\":\"rustc-decision\",\"decision\":\"remote-ready\",\"action_key\":\"key\",\"remote_protocol\":1,\"capture_protocol\":1,\"capture\":\"current-output\",\"compiler_skip_authorized\":false}\n",
+            )
+            .unwrap();
+        line.clear();
+        peer.read_line(&mut line).unwrap();
+        assert_eq!(
+            line, "{\"kind\":\"rustc-accept\",\"capture\":\"current-output\"}\n",
+            "private execution must not authorize installation"
+        );
+        peer.get_mut()
+            .write_all(
+                b"{\"kind\":\"rustc-decision\",\"decision\":\"remote-complete\",\"action_key\":\"key\",\"remote_protocol\":1,\"compiler_skip_authorized\":true,\"writer_returned\":true,\"stderr_hex\":\"6f6b0a\"}\n",
+            )
+            .unwrap();
+    });
+    let outcome = read_with_policy(
+        reader(stream),
+        "original bytes",
+        Duration::from_secs(1),
+        true,
+        policy(3),
+        None,
+        &|| true,
+    );
+    daemon.join().unwrap();
+    assert!(matches!(outcome, Ok(Live::Served { ref stderr, .. }) if stderr == b"ok\n"));
 }
 
 #[test]
@@ -130,6 +220,46 @@ fn preparation_requires_a_real_unambiguous_key_before_execution() {
         let (result, requests) = exchange(vec![PREPARING.to_owned(), final_reply], policy(3));
         assert!(result.is_err());
         assert_eq!(requests, ["original bytes\n"]);
+    }
+}
+
+#[test]
+fn a_remote_offer_cannot_change_the_action_key_followed_by_this_waiter() {
+    for changed in [
+        "\"action_key\":\"different\"",
+        "\"action_key\":\"\"",
+        "\"action_key\":\"key\",\"action_key\":\"key\"",
+    ] {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let offer = format!(
+            "{{\"kind\":\"rustc-decision\",\"decision\":\"remote\",{changed},\"remote_protocol\":1,\"capture_protocol\":1,\"compiler_skip_authorized\":false}}\n"
+        );
+        let daemon = std::thread::spawn(move || {
+            let mut peer = BufReader::new(peer);
+            peer.get_mut().write_all(WAIT.as_bytes()).unwrap();
+            let mut retry = String::new();
+            peer.read_line(&mut retry).unwrap();
+            assert_eq!(retry, "original bytes\n");
+            peer.get_mut().write_all(offer.as_bytes()).unwrap();
+            let mut consent = String::new();
+            peer.read_line(&mut consent).unwrap();
+            consent
+        });
+        let outcome = read_with_policy(
+            reader(stream),
+            "original bytes",
+            Duration::from_secs(1),
+            true,
+            policy(3),
+            None,
+            &|| true,
+        );
+        assert!(outcome.is_err(), "a foreign remote offer is not our flight");
+        assert!(
+            daemon.join().unwrap().is_empty(),
+            "the changed action must receive no private-execution ACK"
+        );
     }
 }
 
@@ -204,7 +334,7 @@ fn a_prepared_hit_still_requires_acceptance_and_completed_installation() {
         None,
         &|| true,
     );
-    assert!(matches!(result, Ok(Live::Served(bytes)) if bytes == b"hi"));
+    assert!(matches!(result, Ok(Live::Served { stderr, .. }) if stderr == b"hi"));
     daemon.join().unwrap();
 }
 
@@ -630,7 +760,7 @@ fn cold_preparation_rolls_over_after_sixty_requests() {
         assert_eq!(hello.trim_end(), HELLO);
         second
             .get_mut()
-            .write_all(b"{\"kind\":\"hello-ok\"}\n")
+            .write_all(b"{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n")
             .unwrap();
         let mut request = String::new();
         second.read_line(&mut request).unwrap();
@@ -642,8 +772,10 @@ fn cold_preparation_rolls_over_after_sixty_requests() {
     let mut settings = policy(70);
     settings.budget = Duration::from_secs(8);
     settings.preparation_budget = Duration::from_secs(8);
+    let first = reader(client);
+    let panic_fence = first.get_ref().panic_fence.clone();
     let result = read_with_policy(
-        reader(client),
+        first,
         "original bytes",
         Duration::from_secs(1),
         true,
@@ -654,8 +786,9 @@ fn cold_preparation_rolls_over_after_sixty_requests() {
     let outcome = match &result {
         Ok(Live::Execute { .. }) => "execute",
         Ok(Live::PassThrough) => "pass-through",
-        Ok(Live::Served(_)) => "served",
+        Ok(Live::Served { .. }) => "served",
         Ok(Live::FailClosed(reason)) => reason.as_str(),
+        Ok(Live::FailClosedSilently) => "silent failure",
         Err(()) => "I/O or protocol refusal (see typed I/O evidence above)",
     };
     assert!(
@@ -670,4 +803,9 @@ fn cold_preparation_rolls_over_after_sixty_requests() {
     assert_eq!(stage.load(Ordering::SeqCst), 4);
     std::fs::remove_file(socket).unwrap();
     base.close().unwrap();
+    assert_eq!(
+        panic_fence.state.load(Ordering::SeqCst),
+        PanicFence::RETRY_FORBIDDEN,
+        "execution accepted on the replacement socket must fence the original invocation"
+    );
 }

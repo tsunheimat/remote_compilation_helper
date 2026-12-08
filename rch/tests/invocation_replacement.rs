@@ -1620,6 +1620,233 @@ fn interactive_duplex_output_does_not_deadlock_pending_input() {
     fixture.assert_guard_reclaimed();
 }
 
+fn cargo_multicall_tools(fixture: &Fixture) -> PathBuf {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tools = fixture.root.join("cargo-tools");
+    fs::create_dir(&tools).unwrap();
+    for frontend in ["cargo", "cargo-clippy"] {
+        symlink(env!("CARGO_BIN_EXE_rch"), tools.join(frontend)).unwrap();
+    }
+    let real = tools.join("real-cargo");
+    fs::write(
+        &real,
+        "#!/bin/sh\nprintf x >> \"$RUN_RECORD\"\nprintf '%s\\0' \"$@\"\nexit 17\n",
+    )
+    .unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fixture.project.join("Cargo.toml"),
+        "[package]\nname = 'multicall_fixture'\nversion = '0.1.0'\nedition = '2024'\n",
+    )
+    .unwrap();
+    fs::create_dir(fixture.project.join("src")).unwrap();
+    fs::write(fixture.project.join("src/lib.rs"), "").unwrap();
+    tools
+}
+
+fn cargo_multicall_command(fixture: &Fixture, tools: &Path, frontend: &str) -> Command {
+    let template = fixture.command();
+    let mut command = Command::new(tools.join(frontend));
+    command.env_clear().current_dir(&fixture.project);
+    for (name, value) in template.get_envs() {
+        if let Some(value) = value {
+            command.env(name, value);
+        }
+    }
+    command
+        .env("RCH_SOCKET_PATH", fixture.root.join("daemon.sock"))
+        .env("RCH_REAL_CARGO", tools.join("real-cargo"))
+        .env("RCH_SHIM_REAL_CARGO_CLIPPY", tools.join("real-cargo"))
+        .env("RUN_RECORD", fixture.root.join("cargo-local-runs"));
+    command
+}
+
+#[test]
+fn cargo_multicall_strict_hints_and_unowned_bypass_refuse_local_execution() {
+    let fixture = Fixture::new();
+    let tools = cargo_multicall_tools(&fixture);
+    for frontend in ["cargo", "cargo-clippy"] {
+        let args = if frontend == "cargo" {
+            vec!["check", "--message-format=json-diagnostic-short"]
+        } else {
+            vec!["--message-format=json-diagnostic-short"]
+        };
+        for (name, value) in [
+            ("RCH_SHIM_LOCAL_IDE", "1"),
+            ("RUSTC_WORKSPACE_WRAPPER", "/fixture/clippy-driver"),
+        ] {
+            let mut command = cargo_multicall_command(&fixture, &tools, frontend);
+            command
+                .args(&args)
+                .env("RCH_REQUIRE_REMOTE", "1")
+                .env(name, value);
+            let output = fixture.run(&mut command, b"");
+            assert_eq!(
+                output.status.code(),
+                Some(103),
+                "{frontend}/{name}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stdout.is_empty());
+            assert!(!fixture.root.join("cargo-local-runs").exists());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("remote required"));
+        }
+        let mut command = cargo_multicall_command(&fixture, &tools, frontend);
+        command
+            .args(&args)
+            .env("RCH_REQUIRE_REMOTE", "1")
+            .env("RCH_CARGO_WRAPPER_BYPASS", "1");
+        let output = fixture.run(&mut command, b"");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(!fixture.root.join("cargo-local-runs").exists());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("caller-set"));
+    }
+}
+
+#[test]
+fn cargo_multicall_owned_bypass_preserves_local_arguments() {
+    let fixture = Fixture::new();
+    let tools = cargo_multicall_tools(&fixture);
+    for (frontend, args) in [
+        ("cargo", vec!["test", "--", "literal space; $HOME", ""]),
+        (
+            "cargo-clippy",
+            vec!["clippy", "--all-targets", "--", "-Dwarnings"],
+        ),
+    ] {
+        let mut command = cargo_multicall_command(&fixture, &tools, frontend);
+        command
+            .args(&args)
+            .env("RCH_REQUIRE_REMOTE", "1")
+            .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+            .env("RCH_CARGO_WRAPPER_ORIGIN", "rch");
+        let output = fixture.run(&mut command, b"");
+        assert_eq!(output.status.code(), Some(17));
+        let expected: Vec<u8> = args
+            .iter()
+            .flat_map(|arg| arg.as_bytes().iter().copied().chain([0]))
+            .collect();
+        assert_eq!(output.stdout, expected);
+    }
+    assert_eq!(
+        fs::read(fixture.root.join("cargo-local-runs")).unwrap(),
+        b"xx"
+    );
+}
+
+#[test]
+fn cargo_multicall_local_effects_and_single_file_follow_explicit_policy() {
+    let fixture = Fixture::new();
+    let tools = cargo_multicall_tools(&fixture);
+    for (frontend, args, expected) in [
+        (
+            "cargo",
+            vec!["clippy", "--fix", "--allow-dirty"],
+            vec!["clippy", "--fix", "--allow-dirty"],
+        ),
+        (
+            "cargo-clippy",
+            vec!["--fix", "--allow-dirty"],
+            vec!["clippy", "--fix", "--allow-dirty"],
+        ),
+        ("cargo", vec!["script.rs"], vec!["script.rs"]),
+        (
+            "cargo",
+            vec!["check", "-m=script.rs"],
+            vec!["check", "-m=script.rs"],
+        ),
+        (
+            "cargo-clippy",
+            vec!["-mscript.rs"],
+            vec!["clippy", "-mscript.rs"],
+        ),
+    ] {
+        for policy in [None, Some("0")] {
+            let before = fs::read(fixture.root.join("cargo-local-runs")).unwrap_or_default();
+            let mut command = cargo_multicall_command(&fixture, &tools, frontend);
+            command.args(&args);
+            if let Some(policy) = policy {
+                command.env("RCH_REQUIRE_REMOTE", policy);
+            }
+            let output = fixture.run(&mut command, b"");
+            assert_eq!(
+                output.status.code(),
+                Some(17),
+                "{frontend}/{args:?}/{policy:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected: Vec<u8> = expected
+                .iter()
+                .flat_map(|arg| arg.as_bytes().iter().copied().chain([0]))
+                .collect();
+            assert_eq!(output.stdout, expected);
+            assert_eq!(
+                fs::read(fixture.root.join("cargo-local-runs"))
+                    .unwrap()
+                    .len(),
+                before.len() + 1
+            );
+
+            let output = fixture.run(command.env("RCH_REQUIRE_REMOTE", "1"), b"");
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{frontend}/{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stdout.is_empty());
+            assert_eq!(
+                fs::read(fixture.root.join("cargo-local-runs"))
+                    .unwrap()
+                    .len(),
+                before.len() + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn cargo_multicall_package_verification_reaches_remote_admission() {
+    let fixture = Fixture::new();
+    let tools = cargo_multicall_tools(&fixture);
+    let config_path = fixture.root.join("config/config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    let root = toml::Value::String(
+        fs::canonicalize(&fixture.root)
+            .unwrap()
+            .display()
+            .to_string(),
+    );
+    fs::write(
+        config_path,
+        format!("{config}\n[path_topology]\ncanonical_root = {root}\nalias_root = {root}\n"),
+    )
+    .unwrap();
+    for args in [vec!["package"], vec!["publish", "--dry-run"]] {
+        let mut command = cargo_multicall_command(&fixture, &tools, "cargo");
+        command.args(&args).env("RCH_REQUIRE_REMOTE", "1").env(
+            "RUSTUP_TOOLCHAIN",
+            "nightly-2026-08-31-x86_64-unknown-linux-gnu",
+        );
+        let output = fixture.run(&mut command, b"");
+        assert_eq!(
+            output.status.code(),
+            Some(103),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        assert!(!fixture.root.join("cargo-local-runs").exists());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("daemon unavailable"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 fn generic_tool_witness(fixture: &Fixture) -> PathBuf {
     let tools = fixture.root.join("generic-tools");
     fs::create_dir(&tools).unwrap();

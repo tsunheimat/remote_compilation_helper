@@ -16,16 +16,15 @@ use crate::fleet::progress::{DeployPhase, FleetProgress};
 use crate::fleet::rollback::{
     MAX_BACKUPS_PER_WORKER, REMOTE_BACKUP_DIR, REMOTE_RCH_PATH, RollbackManager, WorkerBackup,
 };
-use crate::fleet::ssh::{CommandOutput, FleetSshError, SshExecutor};
+use crate::fleet::ssh::{CommandOutput, CommandRunner, FleetSshError, SshExecutor};
 use crate::ui::context::OutputContext;
 use crate::ui::theme::StatusIndicator;
 use anyhow::Result;
 
 use crate::error::{FleetError, SshError};
-use futures::future::BoxFuture;
 use rch_common::capability_probe::{
     CapabilityRequirement, CapabilityVerdict, NamedToolProbe, ProbeSpec, assess_admissibility,
-    build_capability_probe_script, parse_capability_probe, remote_worker_binary_path,
+    build_capability_probe_script, parse_capability_probe,
 };
 use rch_common::disk_pressure_report::{
     DiskRootKind, PressureLevel, PressureThresholds, assess_root,
@@ -528,7 +527,9 @@ impl FleetExecutor {
                     return (idx, worker_id, false, DeploymentStatus::Failed);
                 }
 
-                if let Err(e) = copy_binary_via_scp(&worker_config, &local_binary).await {
+                if let Err(e) =
+                    copy_binary_via_scp(&worker_config, &local_binary, REMOTE_WORKER_BINARY).await
+                {
                     progress
                         .worker_failed(&worker_id, &format!("scp failed: {}", e))
                         .await;
@@ -1194,28 +1195,23 @@ fn now_unix_ms() -> u64 {
 // mock-SSH integration tests below.
 
 /// Exact-user/path capability probe spec for a worker's installed `rch-wkr`. The
-/// path is the exact configured binary location (no PATH resolution), matching
-/// the .7.3 exact-user/path validation discipline.
+/// probe tries the fixed locations RCH deploys to (no PATH resolution), matching
+/// the .7.3 exact-user/path validation discipline. Mirrors the daemon
+/// bypass-recovery prober via [`ProbeSpec::for_worker`]; the home-relative
+/// location expands to the configured user's real `$HOME` on the worker.
 fn smoke_capability_probe_spec(worker: &WorkerConfig) -> ProbeSpec {
-    // Use the ABSOLUTE binary path: the probe script shell-quotes it, so a
-    // literal `~` would never expand and every worker would look like it has a
-    // missing binary (the live-fleet bug the mock tests masked by injecting an
-    // already-expanded path). Mirrors the daemon bypass-recovery prober.
     let declared_os = rch_common::declared_os(&worker.tags);
-    ProbeSpec::new(
-        worker.user.clone(),
-        remote_worker_binary_path(&worker.user, declared_os.as_deref()),
-    )
-    // Declared tool probes ride along: the smoke scenario should see the same
-    // facts selection will, or a worker can pass the smoke check and still be
-    // inadmissible for a `--require-tool` job. Entries that fail validation are
-    // refused at config load, so any that reach here are usable.
-    .with_tools(
-        worker
-            .tools
-            .iter()
-            .filter_map(|tool| NamedToolProbe::try_from(tool).ok()),
-    )
+    ProbeSpec::for_worker(&worker.user, declared_os.as_deref())
+        // Declared tool probes ride along: the smoke scenario should see the same
+        // facts selection will, or a worker can pass the smoke check and still be
+        // inadmissible for a `--require-tool` job. Entries that fail validation are
+        // refused at config load, so any that reach here are usable.
+        .with_tools(
+            worker
+                .tools
+                .iter()
+                .filter_map(|tool| NamedToolProbe::try_from(tool).ok()),
+        )
 }
 
 /// Execute the WorkerCapabilitiesExactUserPath smoke scenario against a worker:
@@ -1239,7 +1235,8 @@ async fn run_smoke_capabilities_with_runner<R: CommandRunner>(
         return Ok(CapabilityVerdict::Rejected {
             reason: IncidentReasonCode::WrongUserPathWorkerBinary,
             detail: format!(
-                "capability probe at {REMOTE_WORKER_BINARY} produced no parseable facts as user {} (binary missing or unreachable)",
+                "capability probe at {} produced no parseable facts as user {} (binary missing or unreachable)",
+                spec.rch_wkr_paths.join(" or "),
                 worker.user
             ),
         });
@@ -1527,10 +1524,18 @@ async fn ensure_binary_matches_worker(worker: &WorkerConfig, local_binary: &Path
 /// Uploads to a temporary file in the target directory, then atomically renames
 /// it into place. Directly scp'ing onto `rch-wkr` can fail when the worker
 /// binary is currently executing.
-async fn copy_binary_via_scp(worker: &WorkerConfig, local_binary: &Path) -> Result<()> {
+pub(crate) async fn copy_binary_via_scp(
+    worker: &WorkerConfig,
+    local_binary: &Path,
+    remote_path: &str,
+) -> Result<()> {
     let ssh = SshExecutor::new(worker);
-    let remote_path = REMOTE_WORKER_BINARY;
-    let staging_path = remote_worker_binary_staging_path();
+    let staging_path = remote_worker_binary_staging_path(remote_path);
+    // Freeze the expected bytes before starting SCP. A local rebuild during
+    // transfer must not change which digest the worker is allowed to install.
+    let expected_sha256 = local_file_sha256_hex(local_binary)
+        .map_err(|e| anyhow::anyhow!("hash local binary {}: {}", local_binary.display(), e))?;
+    let finalize_cmd = staged_install_command(&staging_path, remote_path, &expected_sha256)?;
 
     debug!(
         "SCP: {} -> {}@{}:{}",
@@ -1549,9 +1554,6 @@ async fn copy_binary_via_scp(worker: &WorkerConfig, local_binary: &Path) -> Resu
     // all of that succeeds. `set -e` aborts BEFORE the rename on any failure
     // (truncated/corrupt transfer => checksum mismatch; wrong arch/bad binary
     // => `--version` exec error), so the previously working binary stays live.
-    let expected_sha256 = local_file_sha256_hex(local_binary)
-        .map_err(|e| anyhow::anyhow!("hash local binary {}: {}", local_binary.display(), e))?;
-    let finalize_cmd = staged_install_command(&staging_path, remote_path, &expected_sha256)?;
     let output = ssh
         .run_command(&finalize_cmd)
         .await
@@ -1561,17 +1563,13 @@ async fn copy_binary_via_scp(worker: &WorkerConfig, local_binary: &Path) -> Resu
         return Ok(());
     }
 
-    // Validation/checksum failed (or an interrupted transfer): the rename never
-    // ran, so the old binary is intact. Best-effort remove the staged temp.
-    if let Ok(staging_path) = remote_shell_path(&staging_path) {
-        let cleanup_cmd = format!("rm -f {staging_path}");
-        let _ = ssh.run_command(&cleanup_cmd).await;
-    }
-
+    // Keep the rejected bytes for diagnosis and operator-controlled cleanup.
+    // The staged validation failed before rename, so the old binary is intact.
     Err(anyhow::anyhow!(
-        "staged install rejected before switch (exit {}: {}); previous binary left active",
+        "staged install rejected before switch (exit {}: {}); previous binary left active; staged artifact retained at {}",
         output.exit_code,
-        output.stderr.trim()
+        output.stderr.trim(),
+        staging_path
     ))
 }
 
@@ -1804,14 +1802,15 @@ async fn verify_installation(worker: &WorkerConfig) -> Result<()> {
     Ok(())
 }
 
-fn remote_worker_binary_staging_path() -> String {
+fn remote_worker_binary_staging_path(remote_path: &str) -> String {
     let counter = STAGED_BINARY_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
+    let (directory, name) = remote_path.rsplit_once('/').unwrap_or((".", remote_path));
     format!(
-        "~/.local/bin/.rch-wkr.tmp.{}.{}.{}",
+        "{directory}/.{name}.tmp.{}.{}.{}",
         std::process::id(),
         nonce,
         counter
@@ -1846,8 +1845,12 @@ fn staged_install_command(
     }
     Ok(format!(
         "set -e; \
+         [ -f {staged} ] && [ ! -L {staged} ] && [ ! -d {final_path} ] || {{ echo 'invalid worker installation path' >&2; exit 1; }}; \
          chmod +x {staged}; \
-         actual=$(sha256sum {staged} | cut -d' ' -f1); \
+         if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum {staged}); \
+         elif command -v shasum >/dev/null 2>&1; then actual=$(shasum -a 256 {staged}); \
+         else echo 'SHA-256 tool unavailable for worker installation' >&2; exit 1; fi; \
+         actual=${{actual%% *}}; \
          [ \"$actual\" = \"{expected_sha256}\" ] || {{ echo \"checksum mismatch: $actual != {expected_sha256}\" >&2; exit 1; }}; \
          {staged} --version >/dev/null 2>&1 || {{ echo \"staged binary failed --version (wrong arch or corrupt)\" >&2; exit 1; }}; \
          mv -f {staged} {final_path}"
@@ -1887,32 +1890,6 @@ pub async fn backup_before_deploy(
 ) -> Result<Option<WorkerBackup>> {
     let ssh = SshExecutor::new(worker);
     backup_before_deploy_with_runner(worker, rollback_manager, &ssh).await
-}
-
-trait CommandRunner {
-    fn run_command<'a>(
-        &'a self,
-        cmd: &'a str,
-    ) -> BoxFuture<'a, Result<CommandOutput, FleetSshError>>;
-}
-
-impl<'a> CommandRunner for SshExecutor<'a> {
-    fn run_command<'b>(
-        &'b self,
-        cmd: &'b str,
-    ) -> BoxFuture<'b, Result<CommandOutput, FleetSshError>> {
-        Box::pin(SshExecutor::run_command(self, cmd))
-    }
-}
-
-#[cfg(test)]
-impl CommandRunner for crate::fleet::ssh::MockSshExecutor {
-    fn run_command<'a>(
-        &'a self,
-        cmd: &'a str,
-    ) -> BoxFuture<'a, Result<CommandOutput, FleetSshError>> {
-        Box::pin(crate::fleet::ssh::MockSshExecutor::run_command(self, cmd))
-    }
 }
 
 async fn backup_before_deploy_with_runner<R: CommandRunner>(
@@ -2217,6 +2194,7 @@ mod tests {
             priority: 1,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         }
     }
 
@@ -2473,6 +2451,112 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn staged_install_preserves_live_bytes_until_verified_promotion() {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let old = b"#!/bin/sh\nprintf 'rch-wkr old\\n'\n";
+        let new = b"#!/bin/sh\nprintf 'rch-wkr new\\n'\n";
+        let final_path = directory.path().join("worker with 'quotes");
+        let staged = directory.path().join(".worker-upload");
+        std::fs::write(&final_path, old).unwrap();
+        std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&staged, new).unwrap();
+        let expected = local_file_sha256_hex(&staged).unwrap();
+        let install = |digest: &str| {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(
+                    staged_install_command(
+                        staged.to_str().unwrap(),
+                        final_path.to_str().unwrap(),
+                        digest,
+                    )
+                    .unwrap(),
+                )
+                .output()
+                .unwrap()
+        };
+
+        // A truncated upload and an intact but unusable executable both fail
+        // before the live inode is replaced, including its executable mode.
+        std::fs::write(&staged, &new[..8]).unwrap();
+        assert!(!install(&expected).status.success());
+        std::fs::write(&staged, b"#!/rch-missing-interpreter\n").unwrap();
+        let broken_digest = local_file_sha256_hex(&staged).unwrap();
+        assert!(!install(&broken_digest).status.success());
+        assert_eq!(std::fs::read(&final_path).unwrap(), old);
+        assert_eq!(
+            std::process::Command::new(&final_path)
+                .arg("--version")
+                .output()
+                .unwrap()
+                .stdout,
+            b"rch-wkr old\n"
+        );
+
+        std::fs::write(&staged, new).unwrap();
+        let mut old_reader = std::fs::File::open(&final_path).unwrap();
+        let installed = install(&expected);
+        assert!(installed.status.success(), "{installed:?}");
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&final_path).unwrap(), new);
+        let mut original_bytes = Vec::new();
+        old_reader.read_to_end(&mut original_bytes).unwrap();
+        assert_eq!(
+            original_bytes, old,
+            "promotion must replace the inode atomically"
+        );
+        assert_eq!(
+            std::process::Command::new(&final_path)
+                .arg("--version")
+                .output()
+                .unwrap()
+                .stdout,
+            b"rch-wkr new\n"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staged_install_uses_the_macos_checksum_tool() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let tools = directory.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        // No GNU checksum tool on PATH. All three commands are macOS tools.
+        for (name, source) in [
+            ("chmod", "/bin/chmod"),
+            ("mv", "/bin/mv"),
+            ("shasum", "/usr/bin/shasum"),
+        ] {
+            symlink(source, tools.join(name)).unwrap();
+        }
+        let staged = directory.path().join(".upload");
+        let final_path = directory.path().join("worker");
+        let bytes = b"#!/bin/sh\nprintf 'rch-wkr test\\n'\n";
+        std::fs::write(&staged, bytes).unwrap();
+        let expected = local_file_sha256_hex(&staged).unwrap();
+        let command = staged_install_command(
+            staged.to_str().unwrap(),
+            final_path.to_str().unwrap(),
+            &expected,
+        )
+        .unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .env("PATH", &tools)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(std::fs::read(&final_path).unwrap(), bytes);
+    }
+
     #[test]
     fn local_file_sha256_matches_known_vector() {
         // SHA-256("") = e3b0c442...; SHA-256("abc") = ba7816bf...
@@ -2622,10 +2706,16 @@ mod tests {
 
     #[test]
     fn remote_worker_binary_staging_path_never_targets_live_binary() {
-        let staging_path = remote_worker_binary_staging_path();
-
-        assert!(staging_path.starts_with("~/.local/bin/.rch-wkr.tmp."));
-        assert_ne!(staging_path, REMOTE_WORKER_BINARY);
+        for (live, prefix) in [
+            (REMOTE_WORKER_BINARY, "~/.local/bin/.rch-wkr.tmp."),
+            ("/usr/local/bin/rch-wkr", "/usr/local/bin/.rch-wkr.tmp."),
+            ("C:/tools/rch-wkr.exe", "C:/tools/.rch-wkr.exe.tmp."),
+        ] {
+            let staging_path = remote_worker_binary_staging_path(live);
+            assert!(staging_path.starts_with(prefix));
+            assert_ne!(staging_path, live);
+            assert_ne!(staging_path, remote_worker_binary_staging_path(live));
+        }
     }
 
     // ========================
@@ -3474,6 +3564,32 @@ RCH_FACT cargo_version=cargo 1.98.0-nightly\n";
         assert_eq!(level, PressureLevel::Critical);
     }
 
+    // A filesystem without a fixed inode pool (btrfs reports 0 for every
+    // `df -Pi` column) is admissible on its bytes; an exhausted fixed pool
+    // reporting the same zero free inodes is still critical.
+    #[tokio::test]
+    async fn smoke_disk_inode_ignores_filesystems_without_an_inode_pool() {
+        use crate::fleet::ssh::{MockCommandResult, MockSshExecutor};
+        for (inodes, expected) in [
+            ("0;0", PressureLevel::Ok),
+            ("-;-", PressureLevel::Ok),
+            ("0;6553600", PressureLevel::Critical),
+        ] {
+            let probe_out = format!("RCH_FACT disk=/data/tmp;1048576;524288;{inodes}\n");
+            let mock =
+                MockSshExecutor::new().with_command("df -Pk", MockCommandResult::ok(probe_out));
+            let level = run_smoke_disk_inode_with_runner(
+                &smoke_worker(),
+                &["/data/tmp".to_string()],
+                &PressureThresholds::default(),
+                &mock,
+            )
+            .await
+            .unwrap();
+            assert_eq!(level, expected, "inodes={inodes}");
+        }
+    }
+
     // No probed roots (df returned nothing) => Unknown, never a silent pass.
     #[tokio::test]
     async fn smoke_disk_inode_unknown_when_no_roots() {
@@ -3523,22 +3639,36 @@ RCH_FACT disk=/var/cache;1048576;10240;900000\n";
         }
     }
 
-    // The smoke capability probe must target an ABSOLUTE binary path. The probe
-    // script single-quotes it, so a literal `~/.local/bin/rch-wkr` would never
-    // expand and EVERY real worker would be rejected as binary-missing (the
-    // live-fleet bug the mock tests masked by injecting an expanded path).
+    // The smoke capability probe targets the locations RCH deploys `rch-wkr` to,
+    // with the home-relative one resolved by the worker's own `$HOME` rather than
+    // a guessed `/home/<user>` (wrong on macOS and for accounts homed elsewhere,
+    // #116). The script must expand it: a single-quoted `~/...` never expands,
+    // which would reject EVERY real worker as binary-missing.
     #[test]
-    fn smoke_capability_probe_spec_uses_absolute_path() {
-        let spec = smoke_capability_probe_spec(&smoke_worker()); // user "rch"
-        assert_eq!(spec.rch_wkr_path, "/home/rch/.local/bin/rch-wkr");
-        assert!(!spec.rch_wkr_path.contains('~'));
-        let root = WorkerConfig {
-            user: "root".to_string(),
+    fn smoke_capability_probe_spec_uses_deployed_locations_under_real_home() {
+        for user in ["rch", "root"] {
+            let worker = WorkerConfig {
+                user: user.to_string(),
+                ..Default::default()
+            };
+            let spec = smoke_capability_probe_spec(&worker);
+            assert_eq!(
+                spec.rch_wkr_paths,
+                ["/usr/local/bin/rch-wkr", "~/.local/bin/rch-wkr"]
+            );
+            let script = build_capability_probe_script(&spec);
+            assert!(script.contains("\"${HOME:-}\"'/.local/bin/rch-wkr'"));
+            assert!(!script.contains("'~/"));
+            assert!(!script.contains("/home/"));
+        }
+        let windows = WorkerConfig {
+            user: "jeffr".to_string(),
+            tags: vec![rch_common::os_tag("windows")],
             ..Default::default()
         };
         assert_eq!(
-            smoke_capability_probe_spec(&root).rch_wkr_path,
-            "/root/.local/bin/rch-wkr"
+            smoke_capability_probe_spec(&windows).rch_wkr_paths,
+            ["/c/Users/jeffr/.local/bin/rch-wkr.exe"]
         );
     }
 

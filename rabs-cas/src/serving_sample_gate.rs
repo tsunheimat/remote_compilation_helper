@@ -6,7 +6,7 @@
 //! whether a request is eligible for sampled cache serving or must
 //! execute PRIVATELY as fresh shadow evidence:
 //!
-//! - only LOW-RISK registry classes are ever sampled;
+//! - only independently qualified, explicitly bounded classes are sampled;
 //! - a published action must have an eligible serving disposition and
 //!   no durable quarantine or named blocking references;
 //! - evidence counts independent, attributable attempts of THIS action,
@@ -54,13 +54,119 @@ use crate::trust_evidence::{
 /// authoritative stock during sampled serving.
 pub const SERVING_SAMPLE_QUARANTINE_REASON: &str = "k008-served-divergence";
 
-/// Risk tier of an action CLASS (plan §113). Only low-risk registry
-/// classes are eligible for sampled serving at all.
+/// Risk tier of an action CLASS (plan §113). Only explicitly bounded classes
+/// are eligible for sampled serving; unknown workspace actions remain private.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionClassRisk {
     /// Registry/git dependency actions (first served class, M4).
     LowRiskRegistry,
-    /// Anything else: workspace outputs, tool-generated code, unknown
+    /// Deterministic native archives reproduced by an independently supervised
+    /// closed execution against exact captured objects, SDK and runtime. Rust
+    /// compiler samples and optional dependency SPRT promotion do not qualify it.
+    ClosedNativeArchive,
+    /// Bounded C/C++ object compilation with complete retained include trees
+    /// and an independently supervised closed compiler execution. Native
+    /// archive and Rust compiler evidence cannot qualify this separate class.
+    ClosedNativeCompile,
+    /// Exact final native link with content-addressed linker profile, ordered
+    /// inputs, linker scripts, response files, and closed search-path closure.
+    /// Native compile, archive, and Rust evidence cannot qualify this class.
+    ClosedNativeLink,
+    /// Complete-workspace pure Rust leaf-library archives, qualified by the
+    /// retained Cargo graph and closed remote execution profile. This does not
+    /// inherit the dependency class's optional SPRT promotion evidence.
+    ClosedWorkspaceRlib,
+    /// Complete-workspace pure Rust leaf-library checks in the independently
+    /// negotiated closed metadata namespace. Archive and dependency evidence
+    /// cannot promote this separately qualified class.
+    ClosedWorkspaceMetadata,
+    /// Workspace leaf archives with a complete sealed Cargo OUT_DIR, exact
+    /// build-script output record and environment. This qualifies the compiler
+    /// action only; the build script still executes for the current operation.
+    GeneratedWorkspaceRlib,
+    /// The separately sampled closed-metadata counterpart of generated-input
+    /// workspace leaves. Neither pure-workspace nor archive evidence enrolls it.
+    GeneratedWorkspaceMetadata,
+    /// Generated workspace archives with closed own-OUT_DIR static native
+    /// inputs. Only this class's independent samples qualify its serving.
+    NativeGeneratedWorkspaceRlib,
+    /// Closed metadata with own-OUT_DIR static native inputs. Archive and pure
+    /// generated metadata evidence cannot enroll this independent class.
+    NativeGeneratedWorkspaceMetadata,
+    /// Complete-workspace archives whose entire retained Rust candidate set
+    /// comes from exact committed workspace producers. Separate class evidence
+    /// and transitive producer safety are required; dependency SPRT stays closed.
+    CommittedWorkspaceRlib,
+    /// Complete-workspace metadata checks whose entire retained Rust candidate
+    /// set comes from exact committed workspace producers. This class earns
+    /// its own samples and retains the same transitive producer safety gates.
+    CommittedWorkspaceMetadata,
+    /// Workspace archives that additionally admit exact qualified immutable
+    /// dependency leaves. Their broader producer contract has its own evidence.
+    MixedWorkspaceRlib,
+    /// Workspace checks with qualified immutable leaves and committed workspace
+    /// producers, independently sampled from both dependency and archive classes.
+    MixedWorkspaceMetadata,
+    /// Immutable dependency archives whose complete retained candidate set has
+    /// committed immutable producer ancestry. Generic dependency samples do
+    /// not qualify this independently keyed provenance contract.
+    ImmutableDagRlib,
+    /// Immutable dependency checks with exact committed immutable ancestry.
+    /// Metadata and archive producer contracts remain independently sampled.
+    ImmutableDagMetadata,
+    /// Immutable archives with complete own generated/static native inputs and
+    /// exact immutable archive ancestry, independently sampled from pure DAGs.
+    GeneratedImmutableDagRlib,
+    /// Immutable metadata with complete own generated/static native inputs and
+    /// exact immutable ancestry; archive and pure-DAG evidence cannot enroll it.
+    GeneratedImmutableDagMetadata,
+    /// Workspace archives that admit committed immutable dependency DAGs as
+    /// well as the narrower existing workspace and immutable-leaf classes.
+    WorkspaceDagRlib,
+    /// Workspace checks whose committed producer graph may include separately
+    /// qualified immutable dependency DAGs. Requires its own class evidence.
+    WorkspaceDagMetadata,
+    /// Workspace archives with complete generated inputs and committed Rust
+    /// producer ancestry. Their own Cargo run record and generated tree are
+    /// independently qualified from pure DAGs and generated leaves.
+    GeneratedWorkspaceDagRlib,
+    /// Closed metadata checks with complete generated inputs and committed
+    /// ancestry. Archive or pure-workspace evidence cannot enroll this class.
+    GeneratedWorkspaceDagMetadata,
+    /// Native-generated archives with committed Rust ancestry, independently
+    /// sampled from native leaves and generated Rust-only DAGs.
+    NativeGeneratedWorkspaceDagRlib,
+    /// Native-generated closed metadata with committed Rust ancestry, requiring
+    /// independent samples from native leaves and all archive DAG classes.
+    NativeGeneratedWorkspaceDagMetadata,
+    /// Closed workspace metadata with driver-bound inherited static native
+    /// trees and committed Rust ancestry. Its samples cannot be borrowed from
+    /// own-OUT_DIR native metadata, pure DAGs, or archive classes.
+    PropagatedNativeWorkspaceDagMetadata,
+    /// Workspace archives with inherited static native trees and committed
+    /// archive-capable Rust ancestry. Neither metadata nor own-OUT_DIR archive
+    /// samples qualify this independently keyed output-closure contract.
+    PropagatedNativeWorkspaceDagRlib,
+    /// Exact selected binary/example or harness metadata checks with a proven
+    /// empty candidate inventory. Terminal outputs never authorize consumers.
+    WorkspaceTerminalLeafMetadata,
+    /// Exact selected terminal checks with complete committed producer ancestry.
+    /// Independent samples cannot be borrowed from leaf or library classes.
+    WorkspaceTerminalMetadata,
+    /// Selected terminal checks with complete own generated inputs and an empty
+    /// candidate inventory. Pure terminal and generated library evidence cannot
+    /// enroll this separate class, whose outputs never authorize consumers.
+    GeneratedWorkspaceTerminalLeafMetadata,
+    /// Selected terminal checks with complete own generated inputs and exact
+    /// committed ancestry, independently sampled from every other terminal class.
+    GeneratedWorkspaceTerminalMetadata,
+    /// Terminal metadata with retained own/propagated static native inputs and
+    /// an empty Rust candidate inventory; separately sampled from all libraries.
+    NativeWorkspaceTerminalLeafMetadata,
+    /// Terminal metadata with retained static native inputs and exact committed
+    /// ancestry; no other terminal or native-library samples confer authority.
+    NativeWorkspaceTerminalMetadata,
+    /// Anything else: general workspace outputs, tool-generated code, unknown
     /// classes. Never sampled.
     Elevated,
 }
@@ -202,12 +308,72 @@ pub fn serving_sample_decision(
     decide(store, action, risk, policy, sprt_ladder::enabled())
 }
 
+/// Recheck one installation whose durable replay receipt was already spent.
+/// Every ordinary action, class, evidence and sampling veto still applies. Only
+/// the SPRT cadence considers the retained installation sequence instead of
+/// asking whether another installation may start.
+///
+/// This is not an installation permit. Under the same exclusive metadata lock,
+/// the caller must validate the exact retained comparison, action, manifest and
+/// installation receipt before continuing any output writes. This function does
+/// not spend a receipt or authorize a new installation.
+///
+/// # Errors
+/// [`StoreError`] for unreadable or malformed evidence and failed durable
+/// checkpoint/promotion writes.
+pub fn serving_sample_continuation_decision(
+    store: &mut dyn RabsMetadataStore,
+    action: &TypedDigest,
+    risk: ActionClassRisk,
+    policy: &SamplingPolicy,
+    install_seq: u64,
+) -> Result<SampleGateDecision, StoreError> {
+    decide_with_continuation(
+        store,
+        action,
+        risk,
+        policy,
+        sprt_ladder::enabled(),
+        Some(install_seq),
+    )
+}
+
+/// Existing durable class-wide negative-evidence veto without replay cadence.
+///
+/// A coordinator installing the freshly executed current producer still must
+/// reject a class with adverse evidence. This reads the same class receipts,
+/// incidents and quarantine rows used by serving_sample_decision, without
+/// requiring positive verification samples or spending cache-replay allowance.
+/// It does not check current authority, release authorization, the requested
+/// action's own serving state, artifact closure or destination ownership; those
+/// remain required under the caller's installation lock.
+///
+/// # Errors
+/// Store errors or malformed class/evidence rows refuse the installation.
+pub fn class_safety_refusal(
+    store: &mut dyn RabsMetadataStore,
+    action: &TypedDigest,
+) -> Result<Option<PrivateExecutionReason>, StoreError> {
+    class_quarantine::refusal(store, &digest_key(action))
+}
+
 fn decide(
     store: &mut dyn RabsMetadataStore,
     action: &TypedDigest,
     risk: ActionClassRisk,
     policy: &SamplingPolicy,
     use_sprt: bool,
+) -> Result<SampleGateDecision, StoreError> {
+    decide_with_continuation(store, action, risk, policy, use_sprt, None)
+}
+
+fn decide_with_continuation(
+    store: &mut dyn RabsMetadataStore,
+    action: &TypedDigest,
+    risk: ActionClassRisk,
+    policy: &SamplingPolicy,
+    use_sprt: bool,
+    continuing_install: Option<u64>,
 ) -> Result<SampleGateDecision, StoreError> {
     if risk == ActionClassRisk::Elevated {
         return Ok(SampleGateDecision::ExecutePrivately(
@@ -281,7 +447,7 @@ fn decide(
     // The live coordinator holds the same CAS mutex through this check and
     // installation. Check the durable class again for BOTH preview and install;
     // a previous healthy preview is never an authorization token.
-    if let Some(reason) = class_quarantine::refusal(store, &action_key)? {
+    if let Some(reason) = class_safety_refusal(store, action)? {
         return Ok(SampleGateDecision::ExecutePrivately(reason));
     }
     let bucket = key_bucket_basis_points(action);
@@ -292,7 +458,8 @@ fn decide(
             },
         ));
     }
-    if use_sprt && let Some(reason) = sprt_ladder::refusal(store, &action_key)? {
+    if use_sprt && let Some(reason) = sprt_ladder::refusal(store, &action_key, continuing_install)?
+    {
         return Ok(SampleGateDecision::ExecutePrivately(reason));
     }
     Ok(SampleGateDecision::ServeFromCache)
@@ -410,9 +577,11 @@ pub fn quarantine_served_divergence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "fsqlite")]
+    use crate::metadata_store::FsqliteEngine;
     use crate::metadata_store::{
-        ActionEntryRow, AuthorityRow, CommitOutcome, FsqliteEngine, PublicationRow, ResultKindTag,
-        RusqliteEngine, SqlMetadataStore,
+        ActionEntryRow, AuthorityRow, CommitOutcome, PublicationRow, ResultKindTag, RusqliteEngine,
+        SqlMetadataStore,
     };
     use crate::serving_state::{ServeDecision, serving_gate};
     use rabs_protocol::result_identity::DigestAlgorithm;
@@ -836,6 +1005,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fsqlite")]
     fn k008_differential_reference_vs_frankensqlite() {
         let reference_engine = RusqliteEngine::open(&fresh_path("ref")).unwrap();
         let mut reference = SqlMetadataStore::open(reference_engine).unwrap();
@@ -933,6 +1103,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fsqlite")]
     fn adverse_verification_is_a_safety_veto_differential() {
         let reference_engine = RusqliteEngine::open(&fresh_path("adverse-ref")).unwrap();
         let candidate_engine = FsqliteEngine::open(&fresh_path("adverse-fsq")).unwrap();

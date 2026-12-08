@@ -43,6 +43,19 @@ pub const PACK_MAGIC_V1: &[u8; 8] = b"RBSPACK1";
 /// Storage-profile / encoding tag for pack-resident member copies.
 pub const PACK_PROFILE_V1: &str = "pack-v1";
 
+/// Decode a member location into its physical pack path and payload offset.
+/// The suffix is location evidence, never a filesystem pathname. Shared by
+/// startup reconciliation and GC so both resolve the same backing file that
+/// the verified object reader opens.
+#[must_use]
+pub fn parse_member_location(location: &str) -> Option<(&str, u64)> {
+    let (path, offset) = location.rsplit_once('#')?;
+    if path.is_empty() {
+        return None;
+    }
+    Some((path, offset.parse().ok()?))
+}
+
 /// Hard cap on members per pack (bounded index; R95).
 pub const MAX_PACK_MEMBERS: u32 = 4096;
 
@@ -269,6 +282,18 @@ impl PackIndex {
                 at: members.last().map(|m| m.key.clone()).unwrap_or_default(),
             });
         }
+        let range_members: Vec<crate::closure_validation::PackMember> = members
+            .iter()
+            .map(|m| crate::closure_validation::PackMember {
+                offset: m.offset,
+                length: m.length,
+            })
+            .collect();
+        if crate::closure_validation::validate_pack_ranges(&range_members, payload_len).is_err() {
+            return Err(PackError::BrokenTiling {
+                at: members.last().map(|m| m.key.clone()).unwrap_or_default(),
+            });
+        }
         Ok(Self {
             members,
             payload_start: index_end,
@@ -322,9 +347,9 @@ pub fn record_pack_member_locations(
             .binary_search_by(|m| m.key.as_str().cmp(key.as_str()))
         {
             let member = &index.members[i];
-            store.record_object(digest, member.length)?;
-            store.add_location(
+            store.record_object_location(
                 digest,
+                member.length,
                 &format!("{pack_path}#{}", member.offset),
                 None,
                 PACK_PROFILE_V1,
@@ -339,7 +364,9 @@ pub fn record_pack_member_locations(
 mod tests {
     use super::*;
     use crate::digest_set::{DigestRequest, digest_set};
-    use crate::metadata_store::{FsqliteEngine, RusqliteEngine, SqlMetadataStore};
+    #[cfg(feature = "fsqlite")]
+    use crate::metadata_store::FsqliteEngine;
+    use crate::metadata_store::{RusqliteEngine, SqlMetadataStore};
 
     fn id_of(bytes: &[u8]) -> TypedDigest {
         digest_set(bytes, DigestRequest::default(), None)
@@ -587,21 +614,25 @@ mod tests {
         let alternate_path = directory.path().join("verified.pack");
         let mut reference =
             SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
-        let mut candidate = SqlMetadataStore::open(
-            FsqliteEngine::open(&directory.path().join("metadata.db")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            scenario(
-                &mut reference,
-                pack_path.to_str().unwrap(),
-                alternate_path.to_str().unwrap()
-            ),
-            scenario(
-                &mut candidate,
-                pack_path.to_str().unwrap(),
-                alternate_path.to_str().unwrap()
-            )
+        let _reference_snapshot = scenario(
+            &mut reference,
+            pack_path.to_str().unwrap(),
+            alternate_path.to_str().unwrap(),
         );
+        #[cfg(feature = "fsqlite")]
+        {
+            let mut candidate = SqlMetadataStore::open(
+                FsqliteEngine::open(&directory.path().join("metadata.db")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                _reference_snapshot,
+                scenario(
+                    &mut candidate,
+                    pack_path.to_str().unwrap(),
+                    alternate_path.to_str().unwrap()
+                )
+            );
+        }
     }
 }

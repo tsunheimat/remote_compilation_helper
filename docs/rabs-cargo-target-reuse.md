@@ -5,9 +5,82 @@ Cargo also passes layout settings through its environment. The exact environment
 policy keys these values, so separate agent/CI directories can still split
 otherwise identical dependency actions.
 
-## Opt in on the daemon
+The current live serving class is `--emit=metadata,dep-info`, as used by
+`cargo check`. Ordinary `cargo build` codegen still runs with its original
+arguments and environment. rustc's dep-info does not report every assembler
+input: `global_asm!` can introduce `.incbin` reads outside the captured package.
+Repeated identical builds cannot prove that those external bytes will stay
+unchanged. Such requests return `LIVE_DEP_CODEGEN_READ_CLOSURE` before toolchain
+warming or cache lookup, and the coordinator independently refuses admission,
+installation and publication. Older codegen publications remain retained history
+and cannot regain serving authority through their accumulated samples.
 
-Set `RABS_REUSE_CARGO_LAYOUT=1` (also `true` or `on`) **before starting rabsd**,
+This restriction applies equally to registry, Git and directory sources, and to
+link, object, assembly and LLVM outputs. Re-enabling codegen reuse requires an
+enforced complete input view under a distinct policy identity; a source-text scan
+or a switch that ignores the missing reads cannot supply that authority.
+
+Metadata-only reuse also refuses a dependency search directory containing a
+dynamic Rust library (`lib*.so` or `lib*.dylib`). A regular `.rmeta` dependency can
+reexport a procedural macro that rustc loads transitively, without a dynamic
+`--extern` in the consumer's arguments. That macro can read files or environment
+values absent from dep-info. Hashing the macro binary alone cannot close those
+reads. The compiler still executes normally, but the live lane cannot publish or
+serve that invocation. This conservative rule also affects unrelated dynamic
+libraries sharing the directory until their lack of transitive use can be proven.
+Ordinary dep-info and codegen scratch files remain excluded from crate inputs.
+Live dependency key epoch 4 prevents older dynamic-omitting publications from
+regaining serving authority through their previous verification samples.
+
+## Binary dependency evidence
+
+Nightly Cargo's `-Zbinary-dep-depinfo` mode is supported by the live dependency
+lane. For example:
+
+```sh
+cargo +nightly rabs -Zbinary-dep-depinfo check
+```
+
+Cargo forwards this flag to rustc, whose `.d` file then includes the compiled
+dependencies and sysroot artifacts it consumed. RABS validates those paths
+against the exact dependency inventory and original toolchain observation used
+to build the action key. An unobserved file, path traversal, changed compiler
+input or unsupported dynamic artifact still prevents publication. The same
+checks apply when canonical worker execution supplies the result.
+
+For an ordinary host invocation, only complete dependency path tokens in this
+validated `.d` file are translated into the existing canonical placement roots.
+Cache installation derives the next subscriber's real dependency paths and
+checks their freshness; environment comments remain unchanged. The flag and its
+value remain part of the compiler invocation key. Host-mode binary dep-info
+also keys the exact compiler installation path because sysroot paths remain
+verbatim: even byte-identical toolchains installed in different directories do
+not share these entries. Canonical workers already use their fixed toolchain
+namespace. RABS does not add the flag to commands that did not request it, and
+does not require it for ordinary metadata serving.
+
+Binary read evidence does **not** reduce the keyed candidate set. Every admitted
+crate-locator candidate, its bytes and directory membership remain inputs,
+including candidates rustc did not load on a particular run. This mode does not
+enable procedural-macro, build-script-run or unsandboxed codegen caching, and
+does not solve shared-directory key fragmentation (`bd-jwes2`).
+
+## Enable reuse through the launcher or daemon
+
+`cargo rabs check` enables the complete layout profile when it starts a new
+daemon. Separate agent target/build directories can then reuse eligible
+dependency results without an additional setting. The launcher's default is
+passed only to the new daemon; it does not introduce a new variable into Cargo's
+or rustc's environment. Explicit operator values are preserved, including
+`RABS_REUSE_CARGO_LAYOUT=0` to retain exact layout keying.
+
+An already-running shared daemon keeps its existing policy. Attaching a new
+`cargo rabs` invocation never restarts or reconfigures it, and readiness alone
+does not promise a cache hit. Use an explicitly configured daemon or separate
+state/socket paths when a different policy is required.
+
+When starting `rabsd` directly, set `RABS_REUSE_CARGO_LAYOUT=1` (also `true` or
+`on`) **before starting the daemon**,
 in addition to `RABS_LIVE_DEPENDENCY=1`. This projects eligible values of:
 
 - `CARGO_TARGET_DIR`: final artifact directory override.
@@ -22,14 +95,17 @@ Cargo still chooses the real directories; RABS does not reinterpret its config,
 precedence, templates or output paths.
 
 The existing `RABS_REUSE_CARGO_TARGET_DIR=1` remains a narrower opt-in: it projects
-only `CARGO_TARGET_DIR`. Both settings are off by default and read once per daemon
-process. Selecting both is equivalent to selecting the complete layout profile.
-The `scripts/cargo-rabs` launcher passes these settings to a new daemon; it does
-not reconfigure an already-running shared daemon. For example, with installed
-binaries and no existing daemon:
+only `CARGO_TARGET_DIR`. Both settings are off by default in a directly started
+daemon and read once per daemon process. Selecting both is equivalent to
+selecting the complete layout profile. To select the narrower profile through
+the launcher, explicitly disable its complete-layout default. For example, with
+installed binaries and no existing daemon:
 
 ```sh
-RABS_REUSE_CARGO_LAYOUT=1 cargo rabs build
+cargo rabs check
+
+# Or select only CARGO_TARGET_DIR reuse for a new daemon:
+RABS_REUSE_CARGO_LAYOUT=0 RABS_REUSE_CARGO_TARGET_DIR=1 cargo rabs check
 ```
 
 The profile removes only eligible values from the compiler key. It does not

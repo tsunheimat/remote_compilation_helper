@@ -41,7 +41,8 @@
 //! with admission. A completed build may retain its outputs for recovery long
 //! after its processes and mtimes go quiet; its active claim still forbids GC.
 
-const SOURCE_CLAIM_REGISTRY: &str = "/tmp/rch-source-authority-locks/claims-v1";
+/// Current worker ownership namespace, shared by admission, health and GC.
+pub const SOURCE_CLAIM_REGISTRY: &str = "/var/tmp/rch-source-authority-locks/claims-v1";
 
 /// Retirement failure leaves ambiguous durable ownership. Stop the entire
 /// supervisor before another candidate or successful metrics can hide it.
@@ -231,6 +232,28 @@ pub fn is_safe_reap_base(s: &str) -> bool {
         && s.chars().all(is_safe_reap_char)
 }
 
+/// A literal root for the worker-wide GC builders, which quote every operand.
+/// Keep the legacy reap predicates above for builders that interpolate raw
+/// ASCII paths. No normalization may turn a different spelling into authority.
+#[must_use]
+pub fn is_safe_gc_base(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() > 1
+        && path.len() <= 4096
+        && !path.contains("..")
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .skip(1)
+            .all(|part| !part.is_empty() && part != ".")
+}
+
+/// A literal GC candidate must additionally be below a top-level directory.
+#[must_use]
+pub fn is_safe_gc_path(path: &str) -> bool {
+    is_safe_gc_base(path) && path.matches('/').count() >= 2
+}
+
 /// Whether `s` is safe to embed as a directory basename token in a reap script
 /// (e.g. the current job's dir name, used to exclude it from reaping).
 pub fn is_safe_reap_token(s: &str) -> bool {
@@ -320,6 +343,13 @@ fn reap_loop_body_with_source_gate(
         Some(tok) => format!("[ \"$d\" = \"{tok}\" ] && continue; "),
         None => String::new(),
     };
+    // Only the pooled pass owns shared target stores. A worker id containing
+    // "-job-" or "-pid-" makes a pool match the per-job discovery glob too.
+    let exclude_pool = if trigger == Some("pooled-ttl") {
+        ""
+    } else {
+        "case \"${d##*/}\" in .rch-target-*-pool-*) continue;; esac; "
+    };
     let (claim, unlock, recent) = if source_gate {
         (
             checked_source_admission(&shell_escape::escape(trigger.unwrap_or("ttl").into())),
@@ -335,7 +365,8 @@ fn reap_loop_body_with_source_gate(
             String::new(),
             "",
             format!(
-                "if find \"$d\" -mmin -{idle_minutes} -print -quit 2>/dev/null | grep -q .; then continue; fi; "
+                "__recent=$(find \"$d\" -mmin -{idle_minutes} -print -quit) || continue; \
+                 [ -z \"$__recent\" ] || continue; "
             ),
         )
     };
@@ -346,15 +377,16 @@ fn reap_loop_body_with_source_gate(
         // Tagged (sweep) contexts capture rm's stderr instead of silencing it
         // (bd-kwvy8: a half-removed dir with removed=0 was undiagnosable
         // because the failing rm was 2>/dev/null'd) — a failed removal emits
-        // `RCH_REAP_ERR <trigger> <path> :: <first stderr line>`.
+        // The byte-framed error record preserves literal path delimiters.
         let removal_body = match trigger {
             Some(tag) => format!(
                 "if __rmerr=$(rm -rf -- \"$d\" 2>&1); then \
                    {removed_counter}=$(({removed_counter} + 1)); {freed_kb}=$(({freed_kb} + sz)); \
                    printf 'RCH_REAP_RM %s {tag} %s\\n' \"$sz\" \"$d\"; \
                  else \
-                   printf 'RCH_REAP_ERR {tag} %s :: %s\\n' \"$d\" \"$(printf '%s' \"$__rmerr\" | head -1)\"; \
-                 fi;"
+                   {error_event}\
+                 fi;",
+                error_event = reap_error_event(&shell_escape::escape(tag.into())),
             ),
             None => format!(
                 "if rm -rf -- \"$d\" 2>/dev/null; then {removed_counter}=$(({removed_counter} + 1)); {freed_kb}=$(({freed_kb} + sz)); fi;"
@@ -368,10 +400,20 @@ fn reap_loop_body_with_source_gate(
     };
     format!(
         "[ -d \"$d\" ] || continue; \
-         {exclude}\
+         {exclude}{exclude_pool}\
          {claim}\
          {recent}\
          {size_capture}{removal}{unlock}"
+    )
+}
+
+/// Length-frame a failed path: both it and `rm`'s message can contain the old
+/// ` :: ` separator. Count bytes in the C locale so Unicode paths round-trip.
+fn reap_error_event(trigger_argument: &str) -> String {
+    format!(
+        "__path_bytes=$(LC_ALL=C; export LC_ALL; printf '%s' \"${{#d}}\"); \
+         printf 'RCH_REAP_ERR_V2 %s %s %s %s\\n' {trigger_argument} \"$__path_bytes\" \"$d\" \
+           \"$(printf '%s' \"$__rmerr\" | head -1)\"; "
     )
 }
 
@@ -421,6 +463,9 @@ fn checked_source_recent_activity(
 /// claim remains after SIGKILL/OOM too; only completed child activity permits
 /// retirement, and an interrupted removal stays unavailable for inspection.
 /// Defines `__gc_source_begin` and `__gc_source_end` for the production registry.
+/// `__gc_source_inspect` is an advisory read-only check: it neither creates a
+/// registry nor repairs records or publishes a GC claim. Deletion still needs
+/// a successful begin and checked end around the entire mutation.
 /// A caller must check end after every successful begin, before leaving the
 /// candidate interval. Returning this fragment alone acquires no ownership.
 /// Begin returns 0 with ownership held, 1 for a verified ownership hold, 2 for
@@ -438,7 +483,7 @@ pub fn source_claim_gc_guard_fragment() -> String {
 pub const RETAINED_SOURCE_GC_GUARD: &str = r#"
 rch_retained_source_gc_hold() {
     case "$1" in /*) ;; *) return 2;; esac
-    if rch_retained_marker=$(find "$1" -name '.rch-retention-v1' -print -quit); then
+    if rch_retained_marker=$(find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' \) -print -quit); then
         if [ -n "$rch_retained_marker" ]; then return 0; fi
     else
         printf 'RCH_CLEANUP_RETENTION_UNKNOWN dir=%s\n' "$1" >&2
@@ -453,6 +498,8 @@ rch_retained_source_gc_hold() {
         # still cannot rule a marker out.
         rch_retained_marker=${rch_retained_parent%/}/.rch-retention-v1
         if [ -e "$rch_retained_marker" ] || [ -L "$rch_retained_marker" ]; then return 0; fi
+        rch_sbh_marker=${rch_retained_parent%/}/.sbh-protect
+        if [ -e "$rch_sbh_marker" ] || [ -L "$rch_sbh_marker" ]; then return 0; fi
         if [ ! -d "$rch_retained_parent" ] || [ ! -x "$rch_retained_parent" ]; then
             printf 'RCH_CLEANUP_RETENTION_UNKNOWN dir=%s ancestor=%s\n' \
                 "$1" "$rch_retained_parent" >&2
@@ -498,6 +545,7 @@ __gc_source_records_free() {
     for __gc_record in "$__gc_source_registry"/*.claim "$__gc_source_registry"/*.pending; do
         [ -e "$__gc_record" ] || [ -L "$__gc_record" ] || continue;
         if ! rch_claim_record_valid "$__gc_record"; then
+            [ "${2-}" != read-only ] || return 2;
             rch_claim_quarantine_pending "$__gc_source_registry" "$__gc_record" || return 2;
             continue;
         fi;
@@ -511,6 +559,78 @@ __gc_source_records_free() {
             case "$__gc_root" in "$__gc_candidate"/*) return 3;; esac;
         done < "$__gc_record";
     done;
+    __gc_legacy_registry=${RCH_LEGACY_SOURCE_CLAIM_REGISTRY-};
+    if [ -z "$__gc_legacy_registry" ] && [ "$__gc_source_registry" = "/var/tmp/rch-source-authority-locks/claims-v1" ]; then
+        __gc_legacy_registry="/tmp/rch-source-authority-locks/claims-v1";
+    fi;
+    if [ -n "$__gc_legacy_registry" ] && [ "$__gc_legacy_registry" != "$__gc_source_registry" ] \
+        && [ ! -L "$__gc_legacy_registry" ] && [ -d "$__gc_legacy_registry" ]; then
+        for __gc_record in "$__gc_legacy_registry"/*.claim "$__gc_legacy_registry"/*.pending; do
+            [ -e "$__gc_record" ] || [ -L "$__gc_record" ] || continue;
+            if ! rch_claim_record_valid "$__gc_record"; then
+                # Legacy active records can still authorize source activity.
+                # Unknown ownership must stop GC, never disappear from its
+                # inventory. Pending publication grants no activity and is
+                # left untouched because this reader holds no legacy mutex.
+                case "$__gc_record" in
+                    *.claim)
+                        printf 'RCH_GC_LEGACY_SOURCE_OWNERSHIP_UNKNOWN %s\n' "$__gc_record" >&2;
+                        return 2;;
+                    *) continue;;
+                esac;
+            fi;
+            while IFS= read -r __gc_root || [ -n "$__gc_root" ]; do
+                case "$__gc_root" in /*) ;; *) return 2;; esac;
+                case "$__gc_root" in *//*|*/./*|*/../*|*/.|*/..) return 2;; esac;
+                [ "$__gc_root" = / ] || [ "${__gc_root%/}" = "$__gc_root" ] || return 2;
+                __gc_source_realpath "$__gc_root" || return 2; __gc_root=$__gc_resolved;
+                [ "$__gc_root" != / ] && [ "$__gc_candidate" != / ] || return 2;
+                case "$__gc_candidate" in "$__gc_root"|"$__gc_root"/*) return 3;; esac;
+                case "$__gc_root" in "$__gc_candidate"/*) return 3;; esac;
+            done < "$__gc_record";
+        done;
+    fi;
+};
+__gc_source_inspect() {
+    __gc_reservation="";
+    [ ! -L "$1" ] && [ -d "$1" ] || return 2;
+    [ ! -L "$__gc_source_registry" ] || return 2;
+    [ ! -L "$__gc_source_registry/metadata.lock" ] || return 2;
+    __gc_inspection_lock=0;
+    if [ -d "$__gc_source_registry" ]; then
+        [ -r "$__gc_source_registry" ] && [ -x "$__gc_source_registry" ] || return 2;
+        [ -f "$__gc_source_registry/metadata.lock" ] || return 2;
+        exec 8<"$__gc_source_registry/metadata.lock" || return 2;
+        if ! flock -s 8; then exec 8>&-; return 2; fi;
+        __gc_inspection_lock=1;
+    elif [ -e "$__gc_source_registry" ]; then
+        return 2;
+    else
+        # Distinguish an absent registry from an unsearchable parent. Preview
+        # may observe absence; apply must still acquire the real transaction.
+        __gc_parent=${__gc_source_registry%/*};
+        while [ ! -e "$__gc_parent" ] && [ ! -L "$__gc_parent" ]; do
+            [ "$__gc_parent" != / ] && [ -n "$__gc_parent" ] || return 2;
+            __gc_parent=${__gc_parent%/*};
+            [ -n "$__gc_parent" ] || __gc_parent=/;
+        done;
+        [ -d "$__gc_parent" ] && [ -x "$__gc_parent" ] || return 2;
+    fi;
+    __gc_inspection_status=0;
+    if __gc_source_records_free "$1" read-only; then
+        if rch_retained_source_gc_hold "$__gc_candidate"; then
+            __gc_inspection_status=3;
+        else
+            __gc_retention_status=$?;
+            [ "$__gc_retention_status" -eq 1 ] || __gc_inspection_status=2;
+        fi;
+    else
+        __gc_records_status=$?;
+        if [ "$__gc_records_status" -eq 3 ]; then __gc_inspection_status=1;
+        else __gc_inspection_status=2; fi;
+    fi;
+    if [ "$__gc_inspection_lock" -eq 1 ]; then exec 8>&-; fi;
+    return "$__gc_inspection_status";
 };
 __gc_source_end() {
     if [ -n "${__gc_reservation-}" ]; then
@@ -527,6 +647,17 @@ __gc_source_end() {
             || ! sync -f "$__gc_source_registry/released" || ! sync -f "$__gc_source_registry"; then
             exec 8>&-; return 1;
         fi;
+        if ! rch_gc_reserve_claim settle "${__gc_reservation##*/}"; then
+            exec 8>&-; return 1;
+        fi;
+        __gc_retention_minutes=${RCH_SOURCE_CLAIM_RETENTION_MINUTES:-1440};
+        case "$__gc_retention_minutes" in ''|*[!0-9]*) __gc_retention_minutes=1440;; esac;
+        # GC owns only its fc- retirement receipts. Source releases remain
+        # recovery evidence, and cancellation receipts require their own
+        # permanent-fence checks; their age cannot transfer authority to GC.
+        __gc_tdir="$__gc_source_registry/released";
+        find "$__gc_tdir" -maxdepth 1 -type f -name 'fc-*.claim' \
+            ! -name "${__gc_reservation##*/}" -mmin +"$__gc_retention_minutes" -delete 2>/dev/null || true;
         __gc_reservation="";
     fi;
     exec 8>&-;
@@ -589,11 +720,18 @@ __gc_source_begin() {
         __gc_source_end; return 2;
     fi;
     __gc_reservation=$__gc_active;
+    # Publication precedes reserve binding; deletion can start only after the
+    # spent generation durably names this exact claim. A failed bind grants no
+    # removal and leaves the already published ownership record conservative.
+    if ! rch_gc_reserve_claim bind "${__gc_reservation##*/}"; then
+        exec 8>&-; return 2;
+    fi;
 };
 "#;
     format!(
-        "__gc_source_registry={}; {SOURCE_CLAIM_RECORD_HELPERS}\n{RETAINED_SOURCE_GC_GUARD}\n{GATE}",
-        shell_escape::escape(registry.into())
+        "__gc_source_registry={}; {}\n{SOURCE_CLAIM_RECORD_HELPERS}\n{RETAINED_SOURCE_GC_GUARD}\n{GATE}",
+        shell_escape::escape(registry.into()),
+        crate::recovery_reserve::GC_SHELL_HELPERS,
     )
 }
 
@@ -618,8 +756,10 @@ __gc_source_begin() {
 ///
 /// `on_guard_exit` is the `sh` fragment run before `exit 0` on every guard
 /// bail-out (e.g. printing an empty metrics line so callers always parse a
-/// result). The `find … > file` + `while read … < file` shape (instead of a
-/// pipe) keeps the caller's loop in the parent shell so counters survive.
+/// result). An incomplete discovery instead exits nonzero before any pass or
+/// successful metrics. Complete argv paths are validated before entering the
+/// line-oriented candidate list. The `find … > file` + `while read … < file`
+/// shape keeps the caller's loop in the parent shell so counters survive.
 /// Depth to scan under the worker's tmp base for dot-prefixed reap-class dirs.
 ///
 /// rch stages pooled/per-job targets at
@@ -647,12 +787,40 @@ const TMPBASE_MAXDEPTH: u32 = 6;
 /// tolerates via its leading `[ -d "$d" ] || continue`.
 fn dedup_candidate_file(var: &str) -> String {
     format!(
-        "if __ded=$(mktemp 2>/dev/null || mktemp -p \"$__tmpbase\" 2>/dev/null); then \
-           if sort -u \"${var}\" -o \"$__ded\" 2>/dev/null; then mv -f \"$__ded\" \"${var}\"; \
+        "if __ded=$(rch_gc_mktemp); then \
+           if TMPDIR=\"${{RCH_GC_SCRATCH:-$__tmpbase}}\" sort -u \"${var}\" -o \"$__ded\" 2>/dev/null; then mv -f \"$__ded\" \"${var}\"; \
            else rm -f \"$__ded\"; fi; \
          fi; "
     )
 }
+
+/// Capture both producer completion and the snapshot writer's status. Some
+/// lsof versions return success after stdout hit ENOSPC, so redirecting the
+/// producer straight to disk is insufficient. The native worker streams its
+/// pipe into the existing snapshot and keeps it unreaped until group cleanup.
+/// Shell job PIDs cannot provide that custody: a shell can reap before wait.
+/// There is no in-band marker for process arguments or readlink paths to forge.
+/// An absent or older worker leaves the inventory unavailable, never free.
+const GC_SNAPSHOT_CAPTURE: &str = concat!(
+    include_str!("wkr_locate.sh"),
+    r#"
+__gc_capture() {
+  if [ "${__gc_snapshot_ready:-0}" != 1 ]; then
+    if rch_wkr_locate &&
+      __gc_snapshot_version=$("$RCH_WKR" control-capture snapshot-probe 8>&-) &&
+      [ "$__gc_snapshot_version" = 'rch-wkr control-capture snapshot v1' ]; then
+      __gc_snapshot_worker=$RCH_WKR
+      __gc_snapshot_ready=1
+    else
+      printf '%s\n' 'RCH_GC_SNAPSHOT_UNAVAILABLE: deploy rch-wkr with native snapshot capture' >&2
+      return 1
+    fi
+  fi
+  # The supervising shell retains its metadata flock. Inventory producers
+  # must not inherit that witness and keep the registry locked after it exits.
+  "$__gc_snapshot_worker" control-capture snapshot 30000 "$@" 8>&-
+}; "#
+);
 
 /// Shell fragment that builds the two GATE SNAPSHOTS every collection of a
 /// pooled/cache dir is required to clear, plus the `__gc_gates_ok` helper that
@@ -666,11 +834,13 @@ fn dedup_candidate_file(var: &str) -> String {
 ///   `/proc/<pid>/{cwd,fd}` with one GNU `find -printf '%l'` (no fork per
 ///   pid); if `/proc` is unusable it falls back to a single system-wide
 ///   `lsof -F n`. `$__held_ok` is 1 only when a snapshot was actually
-///   produced.
-/// * `$__proc` — every process's full command line (`ps -eo args=`), so a
+///   produced by a successful command and checked writer. Raw lsof records
+///   are filtered during matching, after capture has proved completion.
+/// * `$__proc` — every process's full command line (`ps -ww -eo args=`), so a
 ///   build rooted at a dir is caught even when it holds no descriptor open at
 ///   the instant of the sweep (a `rustc` between writes, a `cargo` driver
-///   whose child does the I/O). `$__proc_ok` is 1 only when it is non-empty.
+///   whose child does the I/O). `$__proc_ok` is 1 only when the producer
+///   succeeded and its snapshot is non-empty.
 ///
 /// `__gc_gates_ok <dir>` returns 0 (safe to collect) ONLY when BOTH snapshots
 /// exist AND neither matches the dir. Every failure mode — no `/proc`, no
@@ -680,20 +850,20 @@ fn dedup_candidate_file(var: &str) -> String {
 /// live build.
 ///
 /// Matching is exact-prefix via `awk index()`, never a regex: candidate paths
-/// come from `find` output and must never be reinterpreted as a pattern.
+/// come from `find` output and must never be reinterpreted as a pattern. Both
+/// production and consumption must succeed: a partial ENOSPC write or a failed
+/// later read is unknown, never evidence that a directory is free.
 fn gate_snapshot_fragment() -> String {
-    concat!(
+    let snapshots = concat!(
         "__held=\"\"; __held_ok=0; __hsrc=none; __proc=\"\"; __proc_ok=0; ",
-        "if __held=$(mktemp 2>/dev/null || mktemp -p \"$__tmpbase\" 2>/dev/null); then ",
-        "  if [ -d /proc/self/fd ]; then ",
-        "    find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -printf '%l\\n' 2>/dev/null > \"$__held\" || :; ",
+        "if __held=$(rch_gc_mktemp); then ",
+        "  if [ -d /proc/self/fd ] && ",
+        "    __gc_capture \"$__held\" find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -printf '%l\\n' && ",
+        "    [ -s \"$__held\" ]; then __hsrc=proc; __held_ok=1; ",
+        "  elif command -v lsof >/dev/null 2>&1 && ",
+        "    __gc_capture \"$__held\" lsof -w -n -P -F n && ",
+        "    [ -s \"$__held\" ]; then __hsrc=lsof; __held_ok=1; ",
         "  fi; ",
-        "  if [ -s \"$__held\" ]; then __hsrc=proc; ",
-        "  elif command -v lsof >/dev/null 2>&1; then ",
-        "    lsof -w -n -P -F n 2>/dev/null | sed -n 's/^n//p' > \"$__held\" || :; ",
-        "    if [ -s \"$__held\" ]; then __hsrc=lsof; fi; ",
-        "  fi; ",
-        "  if [ -s \"$__held\" ]; then __held_ok=1; fi; ",
         "fi; ",
         // The sweep's OWN process chain is excluded from the command-line
         // snapshot. `collect_paths_command` embeds the paths it is about to
@@ -705,26 +875,31 @@ fn gate_snapshot_fragment() -> String {
         // `find`, `du`) that carry a candidate path are not in it.
         "__self_pids=\" $$ \"; __pp=$$; __i=0; ",
         "while [ \"$__i\" -lt 12 ]; do ",
-        "  __pp=$(ps -o ppid= -p \"$__pp\" 2>/dev/null | tr -d ' '); ",
+        "  __pp=$(ps -o ppid= -p \"$__pp\" 2>/dev/null) || break; ",
+        "  __pp=$(printf '%s' \"$__pp\" | tr -d ' '); ",
         "  case \"$__pp\" in ''|0|1) break;; *[!0-9]*) break;; esac; ",
         "  __self_pids=\"$__self_pids$__pp \"; __i=$((__i + 1)); ",
         "done; ",
-        "if __proc=$(mktemp 2>/dev/null || mktemp -p \"$__tmpbase\" 2>/dev/null); then ",
-        "  ps -ww -eo pid=,args= > \"$__proc\" 2>/dev/null ",
-        "    || ps -eo pid=,args= > \"$__proc\" 2>/dev/null || :; ",
-        "  if [ -s \"$__proc\" ]; then __proc_ok=1; fi; ",
+        "if __proc=$(rch_gc_mktemp); then ",
+        // A successful nonwide ps can silently truncate argv at COLUMNS and
+        // omit the target path. Unsupported unlimited width is unknown.
+        "  if __gc_capture \"$__proc\" ps -ww -eo pid=,args= && [ -s \"$__proc\" ]; then __proc_ok=1; fi; ",
         "fi; ",
         "__gc_handles() { ",
         "  if [ \"$__held_ok\" -ne 1 ]; then printf unknown; return 0; fi; ",
-        "  if awk -v p=\"$1\" '$0==p || index($0, p \"/\")==1 {f=1; exit} END{exit(f?0:1)}' \"$__held\"; ",
-        "  then printf held; else printf free; fi; ",
+        "  if __evidence=$(RCH_GC_MATCH_PATH=\"$1\" awk -v source=\"$__hsrc\" ",
+        "    'BEGIN {p=ENVIRON[\"RCH_GC_MATCH_PATH\"]} ",
+        "     source==\"lsof\" {if (substr($0,1,1)!=\"n\") next; $0=substr($0,2)} ",
+        "     $0==p || index($0, p \"/\")==1 {f=1; exit} END{print(f?\"held\":\"free\")}' \"$__held\"); ",
+        "  then printf '%s' \"$__evidence\"; else printf unknown; fi; ",
         "}; ",
         "__gc_procs() { ",
         "  if [ \"$__proc_ok\" -ne 1 ]; then printf unknown; return 0; fi; ",
-        "  if awk -v p=\"$1\" -v skip=\"$__self_pids\" ",
-        "    '{ if (index(skip, \" \" $1 \" \") > 0) next; if (index($0, p) > 0) { f=1; exit } } ",
-        "     END{exit(f?0:1)}' \"$__proc\"; ",
-        "  then printf held; else printf free; fi; ",
+        "  if __evidence=$(RCH_GC_MATCH_PATH=\"$1\" awk -v skip=\"$__self_pids\" ",
+        "    'BEGIN {p=ENVIRON[\"RCH_GC_MATCH_PATH\"]} ",
+        "     { if (index(skip, \" \" $1 \" \") > 0) next; if (index($0, p) > 0) { f=1; exit } } ",
+        "     END{print(f?\"held\":\"free\")}' \"$__proc\"); ",
+        "  then printf '%s' \"$__evidence\"; else printf unknown; fi; ",
         "}; ",
         "__gc_gates_ok() { ",
         "  [ \"$(__gc_handles \"$1\")\" = free ] || return 1; ",
@@ -732,8 +907,11 @@ fn gate_snapshot_fragment() -> String {
         "  return 0; ",
         "}; ",
         "printf 'RCH_GC_GATES handles=%s handles_source=%s procs=%s\\n' \"$__held_ok\" \"$__hsrc\" \"$__proc_ok\"; ",
+    );
+    format!(
+        "{}{GC_SNAPSHOT_CAPTURE}{snapshots}",
+        crate::recovery_reserve::GC_SHELL_HELPERS,
     )
-    .to_string()
 }
 
 /// Shell fragment removing the gate-snapshot temp files. Safe when a snapshot
@@ -746,6 +924,14 @@ fn gate_snapshot_fragment() -> String {
 fn gate_snapshot_cleanup() -> &'static str {
     "if [ -n \"$__held\" ]; then rm -f \"$__held\"; fi; \
      if [ -n \"$__proc\" ]; then rm -f \"$__proc\"; fi; "
+}
+
+/// The same fail-closed descriptor/cwd and process-argument observations used
+/// by worker GC. Local staging cleanup takes these snapshots after acquiring
+/// its source claim, and must run the returned cleanup after the observation.
+/// The fragment defines `__gc_handles`, `__gc_procs`, and `__gc_gates_ok`.
+pub fn gc_liveness_guard_fragments() -> (String, &'static str) {
+    (gate_snapshot_fragment(), gate_snapshot_cleanup())
 }
 
 /// Gate prefix for a POOLED-dir reap loop body, given that pass's idle window.
@@ -771,6 +957,12 @@ fn pooled_collect_gate(idle_minutes: u64) -> String {
 const SELECT_CANDIDATES: &str = "__gc_select() { \
     __sel_out=$1; shift; \
     while IFS= read -r __sel_d; do \
+      if [ -n \"${__gc_select_root:-}\" ]; then \
+        case \"$__sel_d\" in \"$__gc_select_root\"|\"$__gc_select_root\"/*) ;; \
+          *) if [ -z \"$__tmpscan\" ]; then continue; fi; \
+             case \"$__sel_d\" in \"$__tmpscan\"|\"$__tmpscan\"/*) ;; *) continue;; esac;; \
+        esac; \
+      fi; \
       __sel_b=${__sel_d##*/}; \
       for __sel_p in \"$@\"; do \
         case \"$__sel_b\" in $__sel_p) printf '%s\\n' \"$__sel_d\" >> \"$__sel_out\"; break;; esac; \
@@ -787,48 +979,119 @@ fn find_name_alternatives(names: &[&str]) -> String {
         .join(" -o ")
 }
 
+/// Validate complete `find -exec` argv paths before writing line records.
+/// Checking after `find -print` cannot distinguish an embedded newline from
+/// another candidate, including an absolute path outside every scan root.
+/// `$0` is the caller's diagnostic marker, never a discovered path.
+const DISCOVERY_PATH_RECORDS: &str = r#"__discover='__cr=$(printf "\r")
+for candidate do
+    case "$candidate" in *"
+"*|*"$__cr"*) printf "%s\n" "$0" >&2; exit 1;; esac
+    printf "%s\n" "$candidate" || exit 1
+done'; "#;
+
 /// `names` is every directory basename ANY pass of this script will look at.
 /// The tree is walked once for all of them (bd-2bsz0): a depth-8 walk of a
 /// worker's mirror root took 350-440 s with a cold dentry cache, and the
 /// sweep used to repeat it in every pass.
-fn candidate_discovery_preamble(escaped_base: &str, on_guard_exit: &str, names: &[&str]) -> String {
-    // The tmp base is resolved by the SAME prelude that creates the durable
-    // per-worker Cargo caches and stages target dirs
-    // (`remote_cargo_home_base_prelude`), so the sweep cannot look somewhere
-    // other than where rch writes. It used to be a hand-copied `$TMPDIR` →
-    // `/data/tmp` → `/tmp` ladder here — the duplication that let ~700 GB of
-    // pooled/cache dirs sit unscanned while `rch gc` reported 0 MB.
+fn candidate_discovery_preamble(bases: &[&str], on_guard_exit: &str, names: &[&str]) -> String {
+    // Resolve the worker temp base exactly as cache creation does. One process
+    // census, temp-root walk and dedup serve the whole request; a missing root
+    // must not hide the remaining registered aliases.
     let tmp_base_prelude = crate::gc_roots::remote_cargo_home_base_prelude();
     let tmp_base_var = crate::gc_roots::RCH_CARGO_HOME_BASE_VAR;
+    let bases = bases
+        .iter()
+        .map(|base| shell_escape::escape((*base).into()).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         "set -u; \
-         base=\"{escaped_base}\"; \
-         printf 'RCH_GC_ROOT base %s\\n' \"$base\"; \
-         if [ ! -d \"$base\" ]; then printf 'RCH_GC_ROOT_SKIPPED %s missing\\n' \"$base\"; {on_guard_exit}exit 0; fi; \
-         __rt=$(cd \"$base\" 2>/dev/null && pwd -P) || {{ printf 'RCH_GC_ROOT_SKIPPED %s unresolvable\\n' \"$base\"; {on_guard_exit}exit 0; }}; \
-         [ -n \"$__rt\" ] || {{ printf 'RCH_GC_ROOT_SKIPPED %s unresolvable\\n' \"$base\"; {on_guard_exit}exit 0; }}; \
-         case \"$__rt\" in */*/*) ;; *) printf 'RCH_GC_ROOT_SKIPPED %s too-shallow\\n' \"$__rt\"; {on_guard_exit}exit 0;; esac; \
-         printf 'RCH_GC_ROOT resolved %s\\n' \"$__rt\"; \
+         __lf='\n'; __cr=$(printf '\\r'); \
          {tmp_base_prelude}; \
          __tmpbase=\"${{{tmp_base_var}}}\"; \
+         case \"$__tmpbase\" in *\"$__lf\"*|*\"$__cr\"*) printf 'RCH_GC_DISCOVERY_INCOMPLETE invalid-temp-root\\n' >&2; exit 1;; esac; \
          __tmpscan=\"\"; \
-         case \"$__tmpbase\" in /*/*) __tmpscan=$(cd \"$__tmpbase\" 2>/dev/null && pwd -P) || __tmpscan=\"\";; esac; \
+         case \"$__tmpbase\" in /*/*) \
+           if __tmpscan=$(cd \"$__tmpbase\" 2>/dev/null && pwd -P && printf '.'); then \
+             __tmpscan=${{__tmpscan%.}}; __tmpscan=${{__tmpscan%\"$__lf\"}}; \
+           else __tmpscan=\"\"; fi;; esac; \
+         case \"$__tmpscan\" in *\"$__lf\"*|*\"$__cr\"*) printf 'RCH_GC_DISCOVERY_INCOMPLETE invalid-temp-root\\n' >&2; exit 1;; esac; \
          case \"$__tmpscan\" in /*/*) ;; *) __tmpscan=\"\";; esac; \
-         printf 'RCH_GC_ROOT tmp %s\\n' \"$__tmpscan\"; \
+         if [ -n \"$__tmpscan\" ] && [ ! \"$__tmpbase\" -ef \"$__tmpscan\" ]; then \
+           printf 'RCH_GC_DISCOVERY_INCOMPLETE changed-temp-root\\n' >&2; exit 1; fi; \
          {gates}\
-         __all=$(mktemp 2>/dev/null || mktemp -p \"$__tmpbase\" 2>/dev/null) || {{ {cleanup}{on_guard_exit}exit 0; }}; \
-         find \"$__rt\" -maxdepth 8 -type d \\( {name_alternatives} \\) -prune 2>/dev/null > \"$__all\"; \
-         if [ -n \"$__tmpscan\" ]; then find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune 2>/dev/null >> \"$__all\"; \
-           find \"$__tmpscan\" -maxdepth {TMPBASE_MAXDEPTH} -type d \\( {name_alternatives} \\) -prune 2>/dev/null >> \"$__all\"; fi; \
+         __all=$(rch_gc_mktemp) || {{ {cleanup}{on_guard_exit}exit 0; }}; \
+         __gc_roots=$(rch_gc_mktemp) || {{ rm -f \"$__all\"; {cleanup}{on_guard_exit}exit 0; }}; \
+         __gc_discovery_failed() {{ \
+           printf 'RCH_GC_DISCOVERY_INCOMPLETE\\n' >&2; \
+           rm -f \"$__all\" \"$__gc_roots\"; {cleanup}exit 1; \
+         }}; \
+         {DISCOVERY_PATH_RECORDS}\
+         __gc_select_root=\"\"; \
+         for base in {bases}; do \
+           printf 'RCH_GC_ROOT base %s\\n' \"$base\"; \
+           if [ ! -d \"$base\" ]; then printf 'RCH_GC_ROOT_SKIPPED %s missing\\n' \"$base\"; continue; fi; \
+           __rt=$(cd \"$base\" 2>/dev/null && pwd -P && printf '.') || {{ printf 'RCH_GC_ROOT_SKIPPED %s unresolvable\\n' \"$base\"; continue; }}; \
+           __rt=${{__rt%.}}; __rt=${{__rt%\"$__lf\"}}; \
+           case \"$__rt\" in *\"$__lf\"*|*\"$__cr\"*) __gc_discovery_failed;; esac; \
+           [ -n \"$__rt\" ] || {{ printf 'RCH_GC_ROOT_SKIPPED %s unresolvable\\n' \"$base\"; continue; }}; \
+           case \"$__rt\" in */*/*) ;; *) printf 'RCH_GC_ROOT_SKIPPED %s too-shallow\\n' \"$base\"; continue;; esac; \
+           case \"$__rt\" in *[[:cntrl:]]*|*..*) printf 'RCH_GC_ROOT_SKIPPED %s unsafe-resolved\\n' \"$base\"; continue;; esac; \
+           [ \"$base\" -ef \"$__rt\" ] || {{ printf 'RCH_GC_ROOT_SKIPPED %s changed-resolution\\n' \"$base\"; continue; }}; \
+           printf 'RCH_GC_ROOT resolved %s\\n' \"$__rt\"; \
+           __gc_seen=0; \
+           while IFS= read -r __gc_root; do \
+             if [ \"$__gc_root\" = \"$__rt\" ]; then __gc_seen=1; break; fi; \
+           done < \"$__gc_roots\"; \
+           [ \"$__gc_seen\" -eq 0 ] || continue; \
+           printf '%s\\n' \"$__rt\" >> \"$__gc_roots\" || __gc_discovery_failed; \
+           if ! find \"$__rt\" -maxdepth 8 -type d \\( {name_alternatives} \\) -prune \
+             -exec sh -c \"$__discover\" RCH_GC_DISCOVERY_INVALID_PATH {{}} + >> \"$__all\"; \
+           then __gc_discovery_failed; fi; \
+         done; \
+         printf 'RCH_GC_ROOT tmp %s\\n' \"$__tmpscan\"; \
+         if [ -n \"$__tmpscan\" ]; then \
+           if ! find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune \
+             -exec sh -c \"$__discover\" RCH_GC_DISCOVERY_INVALID_PATH {{}} + >> \"$__all\"; \
+           then __gc_discovery_failed; fi; \
+           if ! find \"$__tmpscan\" -maxdepth {TMPBASE_MAXDEPTH} -type d \\( {name_alternatives} \\) -prune \
+             -exec sh -c \"$__discover\" RCH_GC_DISCOVERY_INVALID_PATH {{}} + >> \"$__all\"; \
+           then __gc_discovery_failed; fi; \
+         fi; \
          {dedup}\
          {SELECT_CANDIDATES}\
-         __tmpf=$(mktemp 2>/dev/null || mktemp -p \"$__tmpbase\" 2>/dev/null) || {{ rm -f \"$__all\"; {cleanup}{on_guard_exit}exit 0; }}; \
+         __tmpf=$(rch_gc_mktemp) || {{ rm -f \"$__all\" \"$__gc_roots\"; {cleanup}{on_guard_exit}exit 0; }}; \
          __gc_select \"$__tmpf\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \"rch_target_*\"; ",
         gates = gate_snapshot_fragment(),
         cleanup = gate_snapshot_cleanup(),
         dedup = dedup_candidate_file("__all"),
         name_alternatives = find_name_alternatives(names),
     )
+}
+
+// Bound the aggregate before quoting as well as each path. A large worker
+// inventory must never become an unlaunchable SSH command or be truncated.
+const MAX_DISCOVERY_ROOTS: usize = 1024;
+const MAX_DISCOVERY_ROOT_BYTES: usize = 32 * 1024;
+
+fn validate_discovery_roots(bases: &[String]) -> Result<Vec<&str>, String> {
+    if bases.is_empty() || bases.len() > MAX_DISCOVERY_ROOTS {
+        return Err("GC requires between 1 and 1024 scan roots".to_string());
+    }
+    let mut bytes = 0usize;
+    for base in bases {
+        if !is_safe_gc_base(base) {
+            return Err(format!("unsafe GC scan root {base:?}"));
+        }
+        bytes = bytes
+            .checked_add(shell_escape::escape(base.as_str().into()).len() + 1)
+            .ok_or_else(|| "GC scan root size overflow".to_string())?;
+        if bytes > MAX_DISCOVERY_ROOT_BYTES {
+            return Err("GC scan roots exceed the 32 KiB command budget".to_string());
+        }
+    }
+    Ok(bases.iter().map(String::as_str).collect())
 }
 
 /// Minimum non-zero pooled idle window in minutes (24h). Pooled dirs are warm
@@ -839,8 +1102,9 @@ pub const MIN_POOLED_IDLE_MINUTES: u64 = 24 * 60;
 /// Build the worker-wide sweep script shared by the daemon's periodic reaper
 /// (`rchd::stale_target_reap`) and the on-demand `rch gc` — one builder so the
 /// two can never drift (bead 6dj11). Applies [`reap_loop_body`] to every
-/// candidate from `candidate_discovery_preamble` and always prints a final
-/// `RCH_WORKER_REAP_METRICS removed=<n> freed_kb=<kb>` line.
+/// candidate from [`candidate_discovery_preamble`] and prints a final
+/// `RCH_WORKER_REAP_METRICS removed=<n> freed_kb=<kb>` line after a complete
+/// discovery. Incomplete discovery aborts before any reclamation or metrics.
 ///
 /// `pooled_idle_minutes` adds a SECOND pass over the pooled
 /// `.rch-target-*-pool-*` dirs with its own (much longer) idle window —
@@ -850,8 +1114,8 @@ pub const MIN_POOLED_IDLE_MINUTES: u64 = 24 * 60;
 /// [`MIN_POOLED_IDLE_MINUTES`]. Same counters, same predicate, one metrics
 /// line covering both passes.
 ///
-/// `escaped_base` MUST already be validated with [`is_safe_reap_base`]; it is
-/// embedded inside double quotes.
+/// `escaped_base` MUST already be validated with [`is_safe_gc_base`]; the
+/// builder quotes it as one literal shell operand.
 #[must_use]
 pub fn worker_sweep_command(
     escaped_base: &str,
@@ -879,7 +1143,7 @@ pub fn worker_sweep_command_with_registry(
     registry: &str,
 ) -> String {
     worker_sweep_script(
-        escaped_base,
+        &[escaped_base],
         idle_minutes,
         pooled_idle_minutes,
         max_cache_kb,
@@ -925,7 +1189,7 @@ pub fn worker_sweep_command_under_pressure_with_registry(
     registry: &str,
 ) -> String {
     worker_sweep_script(
-        escaped_base,
+        &[escaped_base],
         idle_minutes,
         pooled_idle_minutes,
         max_cache_kb,
@@ -934,8 +1198,33 @@ pub fn worker_sweep_command_under_pressure_with_registry(
     )
 }
 
+/// Sweep a validated set of worker roots with one discovery walk per physical
+/// root and one pair of process/descriptor snapshots for the entire request.
+///
+/// Missing roots do not hide later ones. Aliases and overlapping trees produce
+/// one candidate inventory, while byte caps and pressure eviction retain their
+/// existing per-root scope (including the shared worker temp base). Each
+/// removal still passes the source-ownership and live-process gates.
+pub fn worker_sweep_command_for_roots_under_pressure(
+    bases: &[String],
+    idle_minutes: u64,
+    pooled_idle_minutes: Option<u64>,
+    max_cache_kb: Option<u64>,
+    low_disk_permille: u64,
+) -> Result<String, String> {
+    let bases = validate_discovery_roots(bases)?;
+    Ok(worker_sweep_script(
+        &bases,
+        idle_minutes,
+        pooled_idle_minutes,
+        max_cache_kb,
+        (low_disk_permille != 0).then_some(low_disk_permille),
+        SOURCE_CLAIM_REGISTRY,
+    ))
+}
+
 fn worker_sweep_script(
-    escaped_base: &str,
+    bases: &[&str],
     idle_minutes: u64,
     pooled_idle_minutes: Option<u64>,
     max_cache_kb: Option<u64>,
@@ -960,7 +1249,7 @@ fn worker_sweep_script(
     if pooled_idle_minutes.is_some() || low_disk_permille.is_some() {
         names.push(DEFAULT_TARGET_NAME);
     }
-    let preamble = candidate_discovery_preamble(escaped_base, guard, &names);
+    let preamble = candidate_discovery_preamble(bases, guard, &names);
     let pooled_pass = match pooled_idle_minutes {
         Some(window) => {
             let window = window.max(MIN_POOLED_IDLE_MINUTES);
@@ -973,7 +1262,7 @@ fn worker_sweep_script(
                 true,
             );
             format!(
-                "if __tmpf2=$(mktemp 2>/dev/null || mktemp -p \"$__tmpbase\" 2>/dev/null); then \
+                "if __tmpf2=$(rch_gc_mktemp); then \
                    __gc_select \"$__tmpf2\" \".rch-target-*-pool-*\" \"{DEFAULT_TARGET_NAME}\"; \
                    while IFS= read -r d; do {pooled_gate}{pooled_body} done < \"$__tmpf2\"; \
                    rm -f \"$__tmpf2\"; \
@@ -1000,8 +1289,8 @@ fn worker_sweep_script(
     let cap_pass = match max_cache_kb {
         Some(cap_kb) => format!(
             "if [ {cap_kb} -gt 0 ] \
-               && __lst=$(mktemp 2>/dev/null || mktemp -p \"$__tmpbase\" 2>/dev/null) \
-               && __tmpf3=$(mktemp 2>/dev/null || mktemp -p \"$__tmpbase\" 2>/dev/null); then \
+               && __lst=$(rch_gc_mktemp) \
+               && __tmpf3=$(rch_gc_mktemp); then \
                __gc_select \"$__tmpf3\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \".rch-target-*-pool-*\" \"rch_target_*\"; \
                : > \"$__lst\"; total_kb=0; \
                while IFS= read -r d; do \
@@ -1013,8 +1302,9 @@ fn worker_sweep_script(
                done < \"$__tmpf3\"; \
                if [ \"$total_kb\" -gt {cap_kb} ]; then \
                  printf 'RCH_REAP_CAP initial_kb=%s cap_kb={cap_kb}\\n' \"$total_kb\"; \
-                 sort -n \"$__lst\" > \"$__tmpf3\"; \
-                 while IFS=' ' read -r __n __k d; do \
+                 TMPDIR=\"${{RCH_GC_SCRATCH:-$__tmpbase}}\" sort -n \"$__lst\" > \"$__tmpf3\"; \
+                 while IFS= read -r __row; do \
+                   __row=${{__row#* }}; __k=${{__row%% *}}; d=${{__row#* }}; \
                    [ \"$total_kb\" -le {cap_kb} ] && break; \
                    [ -d \"$d\" ] || continue; \
                    {early_recent}\
@@ -1025,7 +1315,7 @@ fn worker_sweep_script(
                      removed=$((removed + 1)); freed_kb=$((freed_kb + __k)); total_kb=$((total_kb - __k)); \
                      printf 'RCH_REAP_RM %s cap %s\\n' \"$__k\" \"$d\"; \
                    else \
-                     printf 'RCH_REAP_ERR cap %s :: %s\\n' \"$d\" \"$(printf '%s' \"$__rmerr\" | head -1)\"; \
+                     {error_event}\
                    fi; \
                    {source_end}\
                  done < \"$__tmpf3\"; \
@@ -1037,12 +1327,27 @@ fn worker_sweep_script(
             source_end = SOURCE_GC_CHECKED_RETIREMENT,
             early_recent = checked_source_recent_activity(&idle_minutes.to_string(), "cap", false),
             held_recent = checked_source_recent_activity(&idle_minutes.to_string(), "cap", true),
+            error_event = reap_error_event("cap"),
         ),
         None => String::new(),
     };
     let pressure_pass = low_disk_permille
         .map(|permille| pressure_eviction_pass(idle_minutes, permille))
         .unwrap_or_default();
+    // Preserve the daemon's per-root cap. Combining unrelated roots before a
+    // byte-cap pass would silently turn N separate budgets into one shared
+    // budget and evict caches which were previously under their limit.
+    // Read exact records without a pipeline subshell so spaces and shell glob
+    // characters remain literal and the removal counters survive each root.
+    let scoped_passes = if cap_pass.is_empty() && pressure_pass.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "while IFS= read -r __rt; do \
+               __gc_select_root=$__rt; {cap_pass}{pressure_pass}\
+             done < \"$__gc_roots\"; __gc_select_root=\"\"; "
+        )
+    };
     format!(
         "{preamble}\
          {source_gate}\
@@ -1050,15 +1355,34 @@ fn worker_sweep_script(
          while IFS= read -r d; do {loop_body} done < \"$__tmpf\"; \
          rm -f \"$__tmpf\"; \
          {pooled_pass}\
-         {cap_pass}\
-         {pressure_pass}\
-         rm -f \"$__all\"; \
+         {scoped_passes}\
+         rm -f \"$__all\" \"$__gc_roots\"; \
          {gate_cleanup}\
          printf 'RCH_WORKER_REAP_METRICS removed=%s freed_kb=%s\\n' \"$removed\" \"$freed_kb\"",
         gate_cleanup = gate_snapshot_cleanup(),
         source_gate = source_claim_gate_fragment(registry),
     )
 }
+
+/// Capture one complete POSIX `df` response before parsing it. Checking only
+/// awk's status would accept a plausible row emitted before `df` failed. Keep
+/// the whole mount path, including spaces, for the same-filesystem gate.
+const GC_FILESYSTEM_SNAPSHOT: &str = r#"__gc_df_field() {
+  __gc_df_output=$(LC_ALL=C df -Pk "$1" 2>/dev/null) || return 1;
+  printf '%s\n' "$__gc_df_output" | awk -v field="$2" '
+    NR == 2 && NF >= 6 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+%$/ {
+      if (field == "mount") {
+        mount = $0;
+        for (i = 0; i < 5; i++) sub(/^[ \t]*[^ \t]+[ \t]+/, "", mount);
+        if (substr(mount, 1, 1) != "/") { bad = 1; next; }
+        print mount;
+      } else if (field == "2" || field == "4") print $field;
+      else { bad = 1; next; }
+      seen = 1;
+    }
+    END { if (NR != 2 || !seen || bad) exit 1; }
+  ';
+}; "#;
 
 /// Disk-pressure eviction for [`worker_sweep_command_under_pressure`].
 ///
@@ -1088,18 +1412,19 @@ fn pressure_eviction_pass(idle_minutes: u64, low_disk_permille: u64) -> String {
     // idleness, are what protect a build.
     let idle_minutes = idle_minutes.min(u64::from(MIN_IDLE_HOURS) * 60);
     format!(
-        "__fs_kb=$(df -Pk \"$__rt\" 2>/dev/null | awk 'NR==2 {{print $2}}'); \
+        "{filesystem_snapshot}\
+         __fs_kb=$(__gc_df_field \"$__rt\" 2) || __fs_kb=0; \
          case \"$__fs_kb\" in ''|*[!0-9]*) __fs_kb=0;; esac; \
          __want_kb=$((__fs_kb / 1000 * {low_disk_permille})); __pa=unknown; \
-         __rt_mnt=$(df -Pk \"$__rt\" 2>/dev/null | awk 'NR==2 {{print $6}}'); \
+         __rt_mnt=$(__gc_df_field \"$__rt\" mount) || __rt_mnt=\"\"; \
          __under_pressure() {{ \
-           __pa=$(df -Pk \"$__rt\" 2>/dev/null | awk 'NR==2 {{print $4}}'); \
+           __pa=$(__gc_df_field \"$__rt\" 4) || {{ __pa=unknown; return 1; }}; \
            case \"$__pa\" in ''|*[!0-9]*) __pa=unknown; return 1;; esac; \
            [ \"$__pa\" -lt \"$__want_kb\" ]; \
          }}; \
          if [ \"$__want_kb\" -gt 0 ] && [ -n \"$__rt_mnt\" ] && __under_pressure \
-           && __lst4=$(mktemp 2>/dev/null || mktemp -p \"$__tmpbase\" 2>/dev/null) \
-           && __tmpf4=$(mktemp 2>/dev/null || mktemp -p \"$__tmpbase\" 2>/dev/null); then \
+           && __lst4=$(rch_gc_mktemp) \
+           && __tmpf4=$(rch_gc_mktemp); then \
            printf 'RCH_REAP_PRESSURE start avail_kb=%s want_kb=%s\\n' \"$__pa\" \"$__want_kb\"; \
            __gc_select \"$__tmpf4\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \".rch-target-*-pool-*\" \"{DEFAULT_TARGET_NAME}\" \"rch_target_*\"; \
            : > \"$__lst4\"; \
@@ -1108,11 +1433,13 @@ fn pressure_eviction_pass(idle_minutes: u64, low_disk_permille: u64) -> String {
              __n=$(date -r \"$d\" +%s 2>/dev/null); [ -n \"$__n\" ] || __n=0; \
              printf '%s %s\\n' \"$__n\" \"$d\" >> \"$__lst4\"; \
            done < \"$__tmpf4\"; \
-           sort -n \"$__lst4\" > \"$__tmpf4\"; \
-           while IFS=' ' read -r __n d; do \
+           TMPDIR=\"${{RCH_GC_SCRATCH:-$__tmpbase}}\" sort -n \"$__lst4\" > \"$__tmpf4\"; \
+           while IFS= read -r __row; do \
+             d=${{__row#* }}; \
              __under_pressure || break; \
              [ -d \"$d\" ] || continue; \
-             [ \"$(df -Pk \"$d\" 2>/dev/null | awk 'NR==2 {{print $6}}')\" = \"$__rt_mnt\" ] || continue; \
+             __candidate_mnt=$(__gc_df_field \"$d\" mount) || continue; \
+             [ \"$__candidate_mnt\" = \"$__rt_mnt\" ] || continue; \
              {early_recent}\
              if ! __gc_gates_ok \"$d\"; then printf 'RCH_GC_SKIP pressure gate %s\\n' \"$d\"; continue; fi; \
              {source_begin}\
@@ -1122,7 +1449,7 @@ fn pressure_eviction_pass(idle_minutes: u64, low_disk_permille: u64) -> String {
                removed=$((removed + 1)); freed_kb=$((freed_kb + __k)); \
                printf 'RCH_REAP_RM %s pressure %s\\n' \"$__k\" \"$d\"; \
              else \
-               printf 'RCH_REAP_ERR pressure %s :: %s\\n' \"$d\" \"$(printf '%s' \"$__rmerr\" | head -1)\"; \
+               {error_event}\
              fi; \
              {source_end}\
            done < \"$__tmpf4\"; \
@@ -1130,10 +1457,12 @@ fn pressure_eviction_pass(idle_minutes: u64, low_disk_permille: u64) -> String {
            printf 'RCH_REAP_PRESSURE final avail_kb=%s want_kb=%s\\n' \"$__pa\" \"$__want_kb\"; \
            rm -f \"$__lst4\" \"$__tmpf4\"; \
          fi; ",
+        filesystem_snapshot = GC_FILESYSTEM_SNAPSHOT,
         source_begin = checked_source_admission("pressure"),
         source_end = SOURCE_GC_CHECKED_RETIREMENT,
         early_recent = checked_source_recent_activity(&idle_minutes.to_string(), "pressure", false),
         held_recent = checked_source_recent_activity(&idle_minutes.to_string(), "pressure", true),
+        error_event = reap_error_event("pressure"),
     )
 }
 
@@ -1179,11 +1508,11 @@ pub fn parse_reap_events(stdout: &str) -> Vec<ReapEvent> {
     stdout
         .lines()
         .filter_map(|line| {
-            let rest = line.trim().strip_prefix("RCH_REAP_RM ")?;
+            let rest = line.trim_start().strip_prefix("RCH_REAP_RM ")?;
             let mut parts = rest.splitn(3, ' ');
             let kb = parts.next()?.parse::<u64>().ok()?;
             let trigger = parts.next()?.to_string();
-            let path = parts.next()?.trim();
+            let path = parts.next()?;
             if path.is_empty() {
                 return None;
             }
@@ -1207,7 +1536,7 @@ pub struct ReapError {
     pub message: String,
 }
 
-/// Parse the `RCH_REAP_ERR <trigger> <path> :: <message>` lines a
+/// Parse `RCH_REAP_ERR_V2 <trigger> <path_bytes> <path> <message>` lines a
 /// [`worker_sweep_command`] run prints — one per FAILED removal (bd-kwvy8:
 /// silenced rm failures made a half-removed dir undiagnosable). Unparseable
 /// lines are skipped.
@@ -1216,9 +1545,12 @@ pub fn parse_reap_errors(stdout: &str) -> Vec<ReapError> {
     stdout
         .lines()
         .filter_map(|line| {
-            let rest = line.trim().strip_prefix("RCH_REAP_ERR ")?;
+            let rest = line.trim_start().strip_prefix("RCH_REAP_ERR_V2 ")?;
             let (trigger, rest) = rest.split_once(' ')?;
-            let (path, message) = rest.split_once(" :: ")?;
+            let (length, rest) = rest.split_once(' ')?;
+            let length = length.parse::<usize>().ok()?;
+            let (path, rest) = rest.split_at_checked(length)?;
+            let message = rest.strip_prefix(' ')?;
             if path.is_empty() {
                 return None;
             }
@@ -1252,11 +1584,72 @@ pub fn parse_reap_errors(stdout: &str) -> Vec<ReapError> {
 /// and exceeded 15 minutes live on a loaded worker whose pooled dirs held
 /// millions of inodes; apparent size instead of block usage is an acceptable
 /// trade for an observability surface. `escaped_base` MUST already be
-/// validated with [`is_safe_reap_base`].
+/// validated with [`is_safe_gc_base`].
+/// Portable, checked candidate metadata helper for [`enumerate_targets_command`].
+///
+/// Uses GNU `find -printf '%T@ %s\n'` when available (or `gfind` on macOS with
+/// findutils), falling back to BSD `find -exec stat -f '%m %z' {} +` on macOS/BSD.
+/// Emits a trailing `RCH_META_STATUS <exit_code>` sentinel into the `awk` stream
+/// so partial traversal failures, unsupported `find` flags, empty trees, or
+/// malformed rows fail closed instead of defaulting `newest` to `0` (epoch) and
+/// misclassifying a young target directory as expired (bd-ql5bu).
+const ENUMERATE_METADATA_FRAGMENT: &str = r#"__gc_enumerate_metadata() {
+  [ -d "$1" ] || return 1;
+  {
+    if find "$1" -maxdepth 0 -printf '' >/dev/null 2>&1; then
+      find "$1" -printf '%T@ %s\n' 2>/dev/null;
+    elif command -v gfind >/dev/null 2>&1 && gfind "$1" -maxdepth 0 -printf '' >/dev/null 2>&1; then
+      gfind "$1" -printf '%T@ %s\n' 2>/dev/null;
+    elif stat -f '%m %z' "$1" >/dev/null 2>&1; then
+      find "$1" -exec stat -f '%m %z' {} + 2>/dev/null;
+    else
+      (exit 1);
+    fi;
+    printf 'RCH_META_STATUS %d\n' "$?";
+  } | awk '
+    /^RCH_META_STATUS / {
+      if (NF != 2 || $2 != "0") bad = 1;
+      saw_status = 1;
+      next;
+    }
+    NF != 2 || $1 !~ /^[0-9]+(\.[0-9]+)?$/ || $2 !~ /^[0-9]+$/ {
+      bad = 1;
+      next;
+    }
+    {
+      split($1, parts, ".");
+      t = parts[1] + 0;
+      sz = $2 + 0;
+      if (t <= 0 || sz < 0) { bad = 1; next; }
+      rows++;
+      if (t > newest) newest = t;
+      bytes += sz;
+    }
+    END {
+      if (bad || !saw_status || rows < 1 || newest <= 0) exit 1;
+      kb = (bytes - (bytes % 1024)) / 1024;
+      printf "%.0f %.0f\n", newest, kb;
+    }
+  ';
+}; "#;
+
 #[must_use]
 pub fn enumerate_targets_command(escaped_base: &str) -> String {
+    enumerate_targets_script(&[escaped_base])
+}
+
+/// Enumerate all validated roots in one command, sharing liveness observations,
+/// worker-temp discovery and candidate deduplication. Exact root spellings are
+/// retained in the output so callers can attribute canonical paths correctly.
+/// A missing root is reported and skipped without hiding the remaining roots.
+pub fn enumerate_targets_command_for_roots(bases: &[String]) -> Result<String, String> {
+    let bases = validate_discovery_roots(bases)?;
+    Ok(enumerate_targets_script(&bases))
+}
+
+fn enumerate_targets_script(bases: &[&str]) -> String {
     let preamble = candidate_discovery_preamble(
-        escaped_base,
+        bases,
         "",
         &[
             ".rch-target-*-job-*",
@@ -1272,18 +1665,144 @@ pub fn enumerate_targets_command(escaped_base: &str) -> String {
     // on, tmp base included.
     format!(
         "{preamble}\
+         {meta_helper}\
          __gc_select \"$__tmpf\" \".rch-target-*-pool-*\" \"{DEFAULT_TARGET_NAME}\" \"{cache_glob}\"; \
          while IFS= read -r d; do \
            [ -d \"$d\" ] || continue; \
-           set -- $(find \"$d\" -printf '%T@ %s\\n' 2>/dev/null | awk '{{ t=int($1); if (t>n) n=t; s+=$2 }} END {{ printf \"%d %d\", n, int(s/1024) }}'); \
-           newest=${{1:-0}}; kb=${{2:-0}}; \
+           if ! __meta=$(__gc_enumerate_metadata \"$d\"); then \
+             printf 'RCH_TARGET_METADATA_ERR %s\\n' \"$d\" >&2; continue; \
+           fi; \
+           set -- $__meta; \
+           if [ \"$#\" -ne 2 ]; then \
+             printf 'RCH_TARGET_METADATA_ERR %s\\n' \"$d\" >&2; continue; \
+           fi; \
+           newest=$1; kb=$2; \
+           case \"$newest:$kb\" in \
+             ''|*[!0-9:]*) printf 'RCH_TARGET_METADATA_ERR %s\\n' \"$d\" >&2; continue ;; \
+           esac; \
+           if [ \"$newest\" -le 0 ]; then \
+             printf 'RCH_TARGET_METADATA_ERR %s\\n' \"$d\" >&2; continue; \
+           fi; \
            printf 'RCH_TARGET_ENTRY %s %s %s %s %s\\n' \"$newest\" \"$kb\" \"$(__gc_handles \"$d\")\" \"$(__gc_procs \"$d\")\" \"$d\"; \
          done < \"$__tmpf\"; \
-         rm -f \"$__tmpf\" \"$__all\"; \
+         rm -f \"$__tmpf\" \"$__all\" \"$__gc_roots\"; \
          {gate_cleanup}exit 0",
+        meta_helper = ENUMERATE_METADATA_FRAGMENT,
         cache_glob = CARGO_CACHE_GLOB,
         gate_cleanup = gate_snapshot_cleanup()
     )
+}
+
+/// Read Windows target/cache sizes through the same Git POSIX shell used by
+/// the tar transport. MSYS `/proc` and `ps` do not cover native processes, so
+/// neither can authorize collection. This script never reads or mutates the
+/// POSIX source registry and reports both exclusion gates as unavailable.
+/// Every discovery/metadata traversal is checked; partial scans fail instead
+/// of being reported as an empty or completely measured worker.
+pub fn enumerate_windows_targets_command(base: &str) -> Result<String, String> {
+    enumerate_windows_root(base, true)
+}
+
+/// Each command independently inventories one configured root. Only the first
+/// includes the worker's shared temp tree, even when that configured root is
+/// missing. Keeping root-sized commands preserves earlier results on timeout.
+pub fn enumerate_windows_target_scans(bases: &[String]) -> Vec<(String, Result<String, String>)> {
+    bases
+        .iter()
+        .enumerate()
+        .map(|(index, base)| (base.clone(), enumerate_windows_root(base, index == 0)))
+        .collect()
+}
+
+fn enumerate_windows_root(base: &str, include_worker_temp: bool) -> Result<String, String> {
+    if !crate::gc_roots::is_safe_windows_gc_base(base) {
+        return Err("unsafe Windows inventory root".to_string());
+    }
+    let names = find_name_alternatives(&[
+        ".rch-target-*-job-*",
+        ".rch-target-*-pid-*",
+        ".rch-target-*-pool-*",
+        DEFAULT_TARGET_NAME,
+        CARGO_CACHE_GLOB,
+        "rch_target_*",
+    ]);
+    Ok(format!(
+        r#"set -u
+base="{base}"
+__lf='
+'
+__cr=$(printf '\r')
+printf 'RCH_GC_ROOT base %s\n' "$base"
+__rt=""
+if [ -d "$base" ]; then
+    __rt=$(cd "$base" && pwd -P && printf '.') || exit 1
+    __rt=${{__rt%.}}
+    __rt=${{__rt%"$__lf"}}
+    case "$__rt" in ''|/|[a-zA-Z]:/|/[a-zA-Z]|/cygdrive/[a-zA-Z]|*"$__lf"*|*"$__cr"*) exit 1;; esac
+    printf 'RCH_GC_ROOT resolved %s\n' "$__rt"
+else
+    printf 'RCH_GC_ROOT_SKIPPED %s missing\n' "$base"
+fi
+__tmpscan=""
+if [ {scan_temp} -eq 1 ]; then
+    {temp_base}
+    __tmpbase="${{{temp_var}}}"
+    __tmpscan=$(cd "$__tmpbase" && pwd -P && printf '.') || exit 1
+    __tmpscan=${{__tmpscan%.}}
+    __tmpscan=${{__tmpscan%"$__lf"}}
+    case "$__tmpscan" in ''|/|[a-zA-Z]:/|/[a-zA-Z]|/cygdrive/[a-zA-Z]|*"$__lf"*|*"$__cr"*) exit 1;; esac
+    printf 'RCH_GC_ROOT tmp %s\n' "$__tmpscan"
+fi
+printf 'RCH_GC_GATES handles=0 handles_source=unsupported procs=0\n'
+__all=$(mktemp) || exit 1
+__unique=$(mktemp) || {{ rm -f "$__all"; exit 1; }}
+trap 'rm -f "$__all" "$__unique"' EXIT
+trap 'exit 1' HUP INT TERM
+{discovery}
+if [ -n "$__rt" ]; then
+    if ! find "$__rt" -maxdepth 8 -type d \( {names} \) -prune -exec sh -c "$__discover" RCH_WINDOWS_INVENTORY_INVALID_PATH {{}} + > "$__all"; then
+        printf 'RCH_WINDOWS_INVENTORY_INCOMPLETE %s\n' "$__rt" >&2
+        exit 1
+    fi
+fi
+if [ -n "$__tmpscan" ] && [ "$__tmpscan" != "$__rt" ]; then
+    if ! find "$__tmpscan" -maxdepth {TMPBASE_MAXDEPTH} -type d \( {names} \) -prune -exec sh -c "$__discover" RCH_WINDOWS_INVENTORY_INVALID_PATH {{}} + >> "$__all"; then
+        printf 'RCH_WINDOWS_INVENTORY_INCOMPLETE %s\n' "$__tmpscan" >&2
+        exit 1
+    fi
+fi
+LC_ALL=C sort -u "$__all" > "$__unique" || exit 1
+{metadata}
+while IFS= read -r d; do
+    [ -d "$d" ] && [ ! -L "$d" ] || {{
+        printf 'RCH_TARGET_METADATA_ERR %s\n' "$d" >&2
+        exit 1
+    }}
+    __meta=$(__gc_enumerate_metadata "$d") || {{
+        printf 'RCH_TARGET_METADATA_ERR %s\n' "$d" >&2
+        exit 1
+    }}
+    set -- $__meta
+    [ "$#" -eq 2 ] || exit 1
+    printf 'RCH_TARGET_ENTRY %s %s unknown unknown %s\n' "$1" "$2" "$d"
+done < "$__unique"
+"#,
+        scan_temp = u8::from(include_worker_temp),
+        temp_base = crate::gc_roots::remote_cargo_home_base_prelude(),
+        temp_var = crate::gc_roots::RCH_CARGO_HOME_BASE_VAR,
+        discovery = DISCOVERY_PATH_RECORDS,
+        metadata = ENUMERATE_METADATA_FRAGMENT,
+    ))
+}
+
+/// Windows inventory is useful even while native process/handle and durable
+/// ownership exclusion are unavailable. Keep *all* classes, including old
+/// per-job trees, and do not feed these entries to byte-cap eviction.
+#[must_use]
+pub fn evaluate_windows_gc_candidate(_entry: &RemoteTargetEntry) -> GcVerdict {
+    GcVerdict::Keep(GcKeepReason::GateUnavailable(
+        "Windows process/handle ownership",
+    ))
 }
 
 /// One enumerated remote target dir from [`enumerate_targets_command`] output.
@@ -1590,6 +2109,9 @@ pub fn evaluate_gc_candidate(
     let Some(required_secs) = policy.window_secs(class) else {
         return GcVerdict::Keep(GcKeepReason::ClassDisabled);
     };
+    if entry.newest_mtime_unix == 0 {
+        return GcVerdict::Keep(GcKeepReason::GateUnavailable("mtime"));
+    }
     let age_secs = entry.age_secs(now_unix);
     if age_secs < required_secs {
         return GcVerdict::Keep(GcKeepReason::TooYoung {
@@ -1662,7 +2184,7 @@ pub fn select_cap_evictions(
             if class == GcClass::Unrecognized || policy.window_secs(class).is_none() {
                 return false;
             }
-            if entry.age_secs(now_unix) < policy.idle_secs {
+            if entry.newest_mtime_unix == 0 || entry.age_secs(now_unix) < policy.idle_secs {
                 return false;
             }
             let strict = class.requires_known_gates();
@@ -1717,12 +2239,12 @@ pub struct GcCollectTarget {
 /// removal (a build can start in between — enumeration of a loaded worker takes
 /// minutes).
 ///
-/// Every path is re-validated with [`is_safe_reap_path`] and must carry a
+/// Every path is re-validated with [`is_safe_gc_path`] and must carry a
 /// recognized rch basename, so neither a corrupted enumeration nor a hostile
 /// path can widen what gets removed. Returns `Err` naming the offending path
 /// rather than silently dropping it.
 ///
-/// Emits the same `RCH_REAP_RM` / `RCH_REAP_ERR` / `RCH_WORKER_REAP_METRICS`
+/// Emits the same `RCH_REAP_RM` / `RCH_REAP_ERR_V2` / `RCH_WORKER_REAP_METRICS`
 /// lines as [`worker_sweep_command`], plus `RCH_GC_SKIP <trigger> <reason>
 /// <path>` for a dir the worker's re-check declined.
 pub fn collect_paths_command(targets: &[GcCollectTarget]) -> Result<String, String> {
@@ -1733,13 +2255,13 @@ pub fn collect_paths_command(targets: &[GcCollectTarget]) -> Result<String, Stri
 ///
 /// [`collect_paths_command`] refuses a batch containing any such target. Callers
 /// screen targets with this first and report each rejected one as a skip, so a
-/// single unembeddable path (e.g. `…/worker volume/…`, which contains a space)
+/// single unembeddable path (for example, one containing a control character)
 /// cannot abort a whole worker's collection (bd-kr4qb).
 #[must_use]
 pub fn collect_target_rejection(target: &GcCollectTarget) -> Option<String> {
-    if !is_safe_reap_path(&target.path) {
+    if !is_safe_gc_path(&target.path) {
         return Some(format!(
-            "refusing to collect {:?}: not an absolute, `..`-free, metacharacter-free path at \
+            "refusing to collect {:?}: not a normalized absolute, `..`-free, control-free path at \
              least two levels deep",
             target.path
         ));
@@ -1770,6 +2292,21 @@ fn collect_paths_command_with_registry(
     targets: &[GcCollectTarget],
     registry: &str,
 ) -> Result<String, String> {
+    collect_paths_script(targets, registry, false)
+}
+
+/// Transfers prefilter by the top directory's age, so many proposed caches
+/// still have recent descendants. Take the expensive worker-wide snapshots
+/// only when the whole-tree age check finds the first truly idle candidate.
+pub fn collect_transfer_paths_command(targets: &[GcCollectTarget]) -> Result<String, String> {
+    collect_paths_script(targets, SOURCE_CLAIM_REGISTRY, true)
+}
+
+fn collect_paths_script(
+    targets: &[GcCollectTarget],
+    registry: &str,
+    defer_snapshots: bool,
+) -> Result<String, String> {
     if targets.is_empty() {
         return Err("no targets to collect".to_string());
     }
@@ -1778,26 +2315,32 @@ fn collect_paths_command_with_registry(
         if let Some(rejection) = collect_target_rejection(target) {
             return Err(rejection);
         }
-        list.push_str(&format!(
-            " \"{}:{}:{}\"",
-            target.idle_minutes, target.trigger, target.path
-        ));
+        let entry = format!("{}:{}:{}", target.idle_minutes, target.trigger, target.path);
+        list.push(' ');
+        list.push_str(&shell_escape::escape(entry.into()));
     }
     // `$__tmpbase` is the mktemp location for the gate snapshots and is
     // resolved by the very prelude that creates the dirs being collected.
     let tmp_base_prelude = crate::gc_roots::remote_cargo_home_base_prelude();
     let tmp_base_var = crate::gc_roots::RCH_CARGO_HOME_BASE_VAR;
+    let first_snapshot = if defer_snapshots {
+        ""
+    } else {
+        "__gc_start_gates; __gc_gates_started=1; "
+    };
     Ok(format!(
         "set -u; \
          {tmp_base_prelude}; \
          __tmpbase=\"${{{tmp_base_var}}}\"; \
-         {gates}\
+         __held=\"\"; __proc=\"\"; __gc_gates_started=0; \
+         __gc_start_gates() {{ {gates} }}; {first_snapshot}\
          {source_gate}\
          removed=0; freed_kb=0; \
          for __e in{list}; do \
            __mins=${{__e%%:*}}; __r=${{__e#*:}}; __tag=${{__r%%:*}}; d=${{__r#*:}}; \
            if [ ! -d \"$d\" ]; then printf 'RCH_GC_SKIP %s missing %s\\n' \"$__tag\" \"$d\"; continue; fi; \
            {early_recent}\
+           if [ \"$__gc_gates_started\" -eq 0 ]; then __gc_start_gates; __gc_gates_started=1; fi; \
            if ! __gc_gates_ok \"$d\"; then printf 'RCH_GC_SKIP %s gate %s\\n' \"$__tag\" \"$d\"; continue; fi; \
            {source_begin}\
            {held_recent}\
@@ -1806,7 +2349,7 @@ fn collect_paths_command_with_registry(
              removed=$((removed + 1)); freed_kb=$((freed_kb + sz)); \
              printf 'RCH_REAP_RM %s %s %s\\n' \"$sz\" \"$__tag\" \"$d\"; \
            else \
-             printf 'RCH_REAP_ERR %s %s :: %s\\n' \"$__tag\" \"$d\" \"$(printf '%s' \"$__rmerr\" | head -1)\"; \
+             {error_event}\
            fi; \
            {source_end}\
          done; \
@@ -1819,6 +2362,7 @@ fn collect_paths_command_with_registry(
         source_end = SOURCE_GC_CHECKED_RETIREMENT,
         early_recent = checked_source_recent_activity("\"$__mins\"", "\"$__tag\"", false),
         held_recent = checked_source_recent_activity("\"$__mins\"", "\"$__tag\"", true),
+        error_event = reap_error_event("\"$__tag\""),
     ))
 }
 
@@ -1839,11 +2383,11 @@ pub fn parse_gc_skips(stdout: &str) -> Vec<GcSkip> {
     stdout
         .lines()
         .filter_map(|line| {
-            let rest = line.trim().strip_prefix("RCH_GC_SKIP ")?;
+            let rest = line.trim_start().strip_prefix("RCH_GC_SKIP ")?;
             let mut parts = rest.splitn(3, ' ');
             let trigger = parts.next()?.to_string();
             let reason = parts.next()?.to_string();
-            let path = parts.next()?.trim();
+            let path = parts.next()?;
             if path.is_empty() {
                 return None;
             }
@@ -1859,6 +2403,18 @@ pub fn parse_gc_skips(stdout: &str) -> Vec<GcSkip> {
 /// A stale-target GC reservation (`fc-*.claim`) younger than this is never
 /// judged abandoned (bd-gyehj).
 pub const ABANDONED_GC_CLAIM_MIN_MINUTES: u64 = 6 * 60;
+
+/// Add the worker-owned byte reserve to a known, finite GC transaction. This
+/// wrapper must precede every scratch allocation. It does not change candidate
+/// policy or waive ownership, liveness, retention, or retirement checks.
+#[must_use]
+pub fn with_gc_recovery_reserve(registry: &str, command: &str) -> String {
+    crate::recovery_reserve::gc_command(
+        registry,
+        command,
+        &abandoned_gc_claims_command_with_registry(true, registry, ABANDONED_GC_CLAIM_MIN_MINUTES),
+    )
+}
 
 /// Report, and with `apply` release, abandoned GC reservations on a worker.
 ///
@@ -1896,30 +2452,52 @@ pub fn abandoned_gc_claims_command_with_registry(
     let registry = shell_escape::escape(registry.into());
     let apply = u8::from(apply);
     format!(
-        r#"r={registry}; min={min_age_minutes}; apply={apply};
+        r#"{scratch}{capture}r={registry}; min={min_age_minutes}; apply={apply};
 if [ ! -d "$r" ] || [ -L "$r" ]; then printf 'RCH_GC_CLAIMS none\n'; exit 0; fi;
 if [ -L "$r/metadata.lock" ]; then printf 'RCH_GC_CLAIMS unsafe-lock\n'; exit 0; fi;
 if ! command -v flock >/dev/null 2>&1; then printf 'RCH_GC_CLAIMS no-flock\n'; exit 0; fi;
 exec 8>"$r/metadata.lock" || exit 1;
 if ! flock -x -w 30 8; then printf 'RCH_GC_CLAIMS busy\n'; exit 0; fi;
 if [ ! -d /proc/self/fd ]; then printf 'RCH_GC_CLAIMS no-proc\n'; exit 0; fi;
-refs=$(mktemp) && args=$(mktemp) || exit 1;
+refs=$(rch_gc_mktemp) && args=$(rch_gc_mktemp) || exit 1;
 trap 'rm -f -- "$refs" "$args"' EXIT;
-find /proc/[0-9]*/cwd /proc/[0-9]*/root /proc/[0-9]*/fd -maxdepth 1 -printf '%l\n' 2>/dev/null | grep '^/' | sort -u > "$refs";
-for p in /proc/[0-9]*; do tr '\0' ' ' 2>/dev/null < "$p/cmdline"; echo; done > "$args";
+# A nonempty prefix is not a complete inventory. Avoid pipelines that mask
+# producer errors and refuse retirement if either capture could be partial.
+# An operator may install the single-purpose census reader with file
+# capabilities on a non-root worker. Only this fixed system path is used.
+# The unprivileged snapshot writer still owns the file, deadline and flock boundary.
+if [ -e /usr/local/libexec/rch/gc-proc-references-v1 ]; then
+  __gc_capture "$refs" /usr/local/libexec/rch/gc-proc-references-v1 && __refs_ok=1 || __refs_ok=0;
+elif rch_wkr_locate && __proc_version=$("$RCH_WKR" control-capture proc-references-probe 8>&- 2>/dev/null) \
+  && [ "$__proc_version" = 'rch-wkr proc-references v1' ]; then
+  __gc_capture "$refs" "$RCH_WKR" control-capture proc-references && __refs_ok=1 || __refs_ok=0;
+else
+  # Older workers retain the checked producer. Never downgrade a failed native
+  # census or interpret a partial lsof listing as absence of other users' fds.
+  __gc_capture "$refs" find /proc/[0-9]*/cwd /proc/[0-9]*/root /proc/[0-9]*/fd -maxdepth 1 -printf '%l\n' \
+    && __refs_ok=1 || __refs_ok=0;
+fi;
+if [ "$__refs_ok" != 1 ] || [ ! -s "$refs" ]; then printf 'RCH_GC_CLAIMS incomplete-handles\n'; exit 0; fi;
+if __gc_capture "$args" ps -ww -eo pid=,args= && [ -s "$args" ]; then :;
+else printf 'RCH_GC_CLAIMS incomplete-processes\n'; exit 0; fi;
 printf 'RCH_GC_CLAIMS ok\n';
 now=$(date +%s);
 for c in "$r"/fc-*.claim; do
   [ -e "$c" ] || [ -L "$c" ] || continue;
   n=${{c##*/}}; p=-; age=0; v=keep;
+  # Automatic reserve recovery can retire only the exact generation-bound
+  # claim; ordinary operator scans retain their existing all-claim behavior.
+  if [ -n "${{RCH_RECOVERY_GC_CLAIM-}}" ] && [ "$n" != "$RCH_RECOVERY_GC_CLAIM" ]; then continue; fi;
   if [ -L "$c" ] || [ ! -f "$c" ]; then why=unsafe-record;
   else
     m=$(stat -c %Y -- "$c" 2>/dev/null) || m=$now; age=$(( (now - m) / 60 ));
     p=$(head -n 1 -- "$c"); d=${{n#*.}}; d=${{d%%.*}}; a=$(sha256sum -- "$c");
     if [ "${{a%% *}}" != "$d" ] || [ -z "$p" ]; then why=unsafe-record;
     elif [ "$age" -lt "$min" ]; then why=young;
-    elif awk -v p="$p/" -v q="$p" 'index($0,p)==1 || $0==q {{f=1; exit}} END{{exit !f}}' "$refs"; then why=open-handle;
-    elif grep -qF -- "$p" "$args"; then why=live-process;
+    elif ! h=$(RCH_GC_MATCH_PATH="$p" awk 'BEGIN {{q=ENVIRON["RCH_GC_MATCH_PATH"]; p=q "/"}} index($0,p)==1 || $0==q {{f=1; exit}} END{{print(f?"held":"free")}}' "$refs"); then why=unreadable-handles;
+    elif [ "$h" != free ]; then why=open-handle;
+    elif ! h=$(RCH_GC_MATCH_PATH="$p" awk 'BEGIN {{p=ENVIRON["RCH_GC_MATCH_PATH"]}} index($0,p)>0 {{f=1; exit}} END{{print(f?"held":"free")}}' "$args"); then why=unreadable-processes;
+    elif [ "$h" != free ]; then why=live-process;
     elif [ "$apply" = 1 ]; then
       dest="$r/released/$n";
       if [ ! -L "$r/released" ] && mkdir -p -- "$r/released" && [ ! -e "$dest" ] && [ ! -L "$dest" ] \
@@ -1930,7 +2508,9 @@ for c in "$r"/fc-*.claim; do
   printf 'RCH_GC_CLAIM %s %s %s %s %s\n' "$v" "$why" "$age" "$n" "$p";
 done;
 sync -f "$r" 2>/dev/null || :;
-"#
+"#,
+        capture = GC_SNAPSHOT_CAPTURE,
+        scratch = crate::recovery_reserve::GC_SHELL_HELPERS,
     )
 }
 
@@ -1953,7 +2533,7 @@ pub fn parse_gc_claim_reports(stdout: &str) -> (Option<String>, Vec<GcClaimRepor
     let mut status = None;
     let mut claims = Vec::new();
     for line in stdout.lines() {
-        let line = line.trim();
+        let line = line.trim_start();
         if let Some(rest) = line.strip_prefix("RCH_GC_CLAIMS ") {
             status = Some(rest.to_string());
         } else if let Some(rest) = line.strip_prefix("RCH_GC_CLAIM ") {
@@ -1982,6 +2562,129 @@ pub fn parse_gc_claim_reports(stdout: &str) -> (Option<String>, Vec<GcClaimRepor
     (status, claims)
 }
 
+/// One `RCH_GC_RETAINED` line from [`retained_source_trees_census_command`].
+///
+/// Retained `source-content-pair-<key>.retained-<identity>` trees are NEVER
+/// deleted automatically (bd-psywj); this census reports their size, age,
+/// marker status, and whether any active/pending source claim still references
+/// them so operators can inspect them in `rch gc --retained`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedSourceReport {
+    /// `keep` (when an active/pending claim references the tree) or
+    /// `unclaimed-preview` (read-only operator preview; never auto-deleted).
+    pub verdict: String,
+    /// `active-claim`, `retention-v1`, or `missing-marker`.
+    pub reason: String,
+    pub age_minutes: u64,
+    pub kb: u64,
+    pub path: String,
+}
+
+/// Build a read-only shell command that enumerates retained
+/// `source-content-pair-*.retained-*` trees directly under `escaped_base` and
+/// checks whether any active or pending source claim references each tree.
+///
+/// This command is strictly read-only and never deletes directories or claim
+/// files.
+#[must_use]
+pub fn retained_source_trees_census_command(escaped_base: &str) -> String {
+    retained_source_trees_census_command_with_registry(escaped_base, SOURCE_CLAIM_REGISTRY)
+}
+
+/// [`retained_source_trees_census_command`] against an explicit claim registry.
+#[must_use]
+pub fn retained_source_trees_census_command_with_registry(
+    escaped_base: &str,
+    registry: &str,
+) -> String {
+    if !is_safe_reap_base(escaped_base) {
+        return "printf 'RCH_GC_RETAINED_SOURCES skipped-invalid\\n'".to_string();
+    }
+    let registry = shell_escape::escape(registry.into());
+    format!(
+        r#"base="{escaped_base}"; r={registry};
+if [ ! -d "$base" ] || [ -L "$base" ]; then printf 'RCH_GC_RETAINED_SOURCES none\n'; exit 0; fi;
+base_real=$(cd "$base" 2>/dev/null && pwd -P);
+if [ -z "$base_real" ]; then printf 'RCH_GC_RETAINED_SOURCES unresolvable\n'; exit 0; fi;
+case "$base_real" in /*/*) ;; *) printf 'RCH_GC_RETAINED_SOURCES skipped-shallow\n'; exit 0;; esac;
+printf 'RCH_GC_RETAINED_SOURCES ok\n';
+now=$(date +%s);
+legacy_r="";
+if [ "$r" = "/var/tmp/rch-source-authority-locks/claims-v1" ]; then
+  legacy_r="/tmp/rch-source-authority-locks/claims-v1";
+fi;
+for d in "$base_real"/source-content-pair-*.retained-*; do
+  [ -d "$d" ] && [ ! -L "$d" ] || continue;
+  m=$(stat -c %Y -- "$d" 2>/dev/null) || m=$now;
+  age=$(( (now - m) / 60 ));
+  [ "$age" -lt 0 ] && age=0;
+  kb=$(du -sk -- "$d" 2>/dev/null | awk '{{print $1}}');
+  [ -z "$kb" ] && kb=0;
+  if [ -e "$d/.rch-retention-v1" ] || [ -L "$d/.rch-retention-v1" ]; then
+    marker=retention-v1;
+  else
+    marker=missing-marker;
+  fi;
+  id=${{d##*.retained-}};
+  claimed=0;
+  for reg in "$r" "$legacy_r"; do
+    [ -n "$reg" ] && [ -d "$reg" ] && [ ! -L "$reg" ] || continue;
+    for c in "$reg/$id".*.claim "$reg/$id".*.pending "$reg"/*.claim "$reg"/*.pending; do
+      [ -f "$c" ] && [ ! -L "$c" ] || continue;
+      case "${{c##*/}}" in
+        "$id".*.claim|"$id".*.pending) claimed=1; break;;
+      esac;
+      if grep -qFx -- "$d" "$c" 2>/dev/null; then claimed=1; break; fi;
+    done;
+    [ "$claimed" -eq 1 ] && break;
+  done;
+  if [ "$claimed" -eq 1 ]; then
+    v=keep; why=active-claim;
+  else
+    v=unclaimed-preview; why=$marker;
+  fi;
+  printf 'RCH_GC_RETAINED %s %s %s %s %s\n' "$v" "$why" "$age" "$kb" "$d";
+done;
+"#
+    )
+}
+
+/// Parse the retained-source census output (`RCH_GC_RETAINED_SOURCES <status>`
+/// and `RCH_GC_RETAINED <verdict> <reason> <age_minutes> <kb> <path>`).
+#[must_use]
+pub fn parse_retained_source_reports(stdout: &str) -> (Option<String>, Vec<RetainedSourceReport>) {
+    let mut status = None;
+    let mut entries = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("RCH_GC_RETAINED_SOURCES ") {
+            status = Some(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("RCH_GC_RETAINED ") {
+            let mut parts = rest.splitn(5, ' ');
+            let (Some(verdict), Some(reason), Some(age), Some(kb), Some(path)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
+                continue;
+            };
+            let (Ok(age_minutes), Ok(kb)) = (age.parse(), kb.parse()) else {
+                continue;
+            };
+            entries.push(RetainedSourceReport {
+                verdict: verdict.to_string(),
+                reason: reason.to_string(),
+                age_minutes,
+                kb,
+                path: path.to_string(),
+            });
+        }
+    }
+    (status, entries)
+}
+
 /// The roots one enumeration/sweep run actually looked at, as reported by the
 /// script itself (`RCH_GC_ROOT <kind> <path>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2002,9 +2705,12 @@ pub struct ScanRootReport {
 /// root that silently bails is exactly how this bug hid.
 #[must_use]
 pub fn parse_scan_roots(stdout: &str) -> ScanRootReport {
+    if let Some(report) = parse_scan_root_reports(stdout).pop() {
+        return report;
+    }
     let mut report = ScanRootReport::default();
     for line in stdout.lines() {
-        let line = line.trim();
+        let line = line.trim_start();
         if let Some(rest) = line.strip_prefix("RCH_GC_ROOT_SKIPPED ") {
             if !rest.is_empty() {
                 report.skipped = Some(rest.to_string());
@@ -2017,7 +2723,6 @@ pub fn parse_scan_roots(stdout: &str) -> ScanRootReport {
         let Some((kind, value)) = rest.split_once(' ') else {
             continue;
         };
-        let value = value.trim();
         let slot = match kind {
             "base" => &mut report.requested,
             "resolved" => &mut report.resolved,
@@ -2027,6 +2732,46 @@ pub fn parse_scan_roots(stdout: &str) -> ScanRootReport {
         *slot = (!value.is_empty()).then(|| value.to_string());
     }
     report
+}
+
+/// Parse every requested root from a combined enumeration/sweep. Each base
+/// marker starts one record; a skip belongs only to that request. The worker
+/// temp root is shared by the whole command and is copied into each report.
+#[must_use]
+pub fn parse_scan_root_reports(stdout: &str) -> Vec<ScanRootReport> {
+    let mut reports = Vec::new();
+    let mut current = None;
+    let mut temp_base = None;
+    for line in stdout.lines().map(str::trim_start) {
+        if let Some(value) = line.strip_prefix("RCH_GC_ROOT base ") {
+            if let Some(report) = current.take() {
+                reports.push(report);
+            }
+            current = Some(ScanRootReport {
+                requested: (!value.is_empty()).then(|| value.to_string()),
+                ..ScanRootReport::default()
+            });
+        } else if let Some(value) = line.strip_prefix("RCH_GC_ROOT resolved ") {
+            if let Some(report) = &mut current {
+                report.resolved = (!value.is_empty()).then(|| value.to_string());
+            }
+        } else if let Some(value) = line.strip_prefix("RCH_GC_ROOT_SKIPPED ") {
+            if let Some(report) = &mut current {
+                report.skipped = (!value.is_empty()).then(|| value.to_string());
+            }
+        } else if line == "RCH_GC_ROOT tmp" {
+            temp_base = None;
+        } else if let Some(value) = line.strip_prefix("RCH_GC_ROOT tmp ") {
+            temp_base = (!value.is_empty()).then(|| value.to_string());
+        }
+    }
+    if let Some(report) = current {
+        reports.push(report);
+    }
+    for report in &mut reports {
+        report.temp_base.clone_from(&temp_base);
+    }
+    reports
 }
 
 /// Whether both liveness-gate snapshots were available on this run, from the
@@ -2079,21 +2824,24 @@ pub fn parse_target_entries(stdout: &str) -> Vec<RemoteTargetEntry> {
     stdout
         .lines()
         .filter_map(|line| {
-            let rest = line.trim().strip_prefix("RCH_TARGET_ENTRY ")?;
+            let rest = line.trim_start().strip_prefix("RCH_TARGET_ENTRY ")?;
             let mut parts = rest.splitn(5, ' ');
             let newest_mtime_unix = parts.next()?.parse::<u64>().ok()?;
+            if newest_mtime_unix == 0 {
+                return None;
+            }
             let kb = parts.next()?.parse::<u64>().ok()?;
             let third = parts.next()?;
             let (open_handles, live_process, path) = match GateEvidence::from_token(third) {
                 Some(handles) => {
                     let live = GateEvidence::from_token(parts.next()?)?;
-                    (handles, live, parts.next()?.trim().to_string())
+                    (handles, live, parts.next()?.to_string())
                 }
                 // Legacy 3-field line: everything after `<kb> ` is the path.
                 None => (
                     GateEvidence::Unknown,
                     GateEvidence::Unknown,
-                    rest.splitn(3, ' ').nth(2)?.trim().to_string(),
+                    rest.splitn(3, ' ').nth(2)?.to_string(),
                 ),
             };
             if path.is_empty() {
@@ -2140,6 +2888,729 @@ mod tests {
 
     const POOL: &str = "/data/projects/repo/.rch-target-hz2-pool-deadbeef";
     const CACHE: &str = "/data/tmp/rch-cargo-cache-hz2";
+
+    #[test]
+    fn windows_inventory_keeps_every_class_without_native_exclusion_evidence() {
+        for name in [
+            ".rch-target-worker-job-1",
+            ".rch-target-worker-pid-2",
+            ".rch-target-worker-pool-key",
+            DEFAULT_TARGET_NAME,
+            "rch-cargo-cache-worker",
+            "rch_target_legacy",
+            "unrecognized",
+        ] {
+            // Even apparently free evidence from the MSYS process view cannot
+            // authorize deleting a directory used by a native Windows process.
+            let candidate = entry(&format!("C:/rch/project/{name}"), 100 * DAY, FREE);
+            assert!(matches!(
+                evaluate_windows_gc_candidate(&candidate),
+                GcVerdict::Keep(GcKeepReason::GateUnavailable(_))
+            ));
+        }
+        for root in ["C:/", "C:/../outside", "C:/rch;exit 0", "C:/rch\nforged"] {
+            assert!(enumerate_windows_targets_command(root).is_err(), "{root:?}");
+        }
+    }
+
+    // Git-sh-equivalent execution against real Linux directories whose `C:`
+    // component exercises the literal drive path. These are filesystem/script
+    // regressions, not native Windows process/handle qualification.
+    #[cfg(target_os = "linux")]
+    fn windows_inventory_fixture_output(
+        directory: &std::path::Path,
+        temp: &std::path::Path,
+        prefix: &str,
+        find_wrapper: Option<&str>,
+    ) -> std::process::Output {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = format!(
+            "{prefix}\n{}",
+            enumerate_windows_targets_command("C:/rch").unwrap()
+        );
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", &script])
+            .current_dir(directory)
+            .env("TMPDIR", temp)
+            .env("LC_ALL", "C");
+        if let Some(wrapper) = find_wrapper {
+            let tools = directory.join("tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            let find = tools.join("find");
+            std::fs::write(&find, wrapper).unwrap();
+            std::fs::set_permissions(&find, std::fs::Permissions::from_mode(0o755)).unwrap();
+            command.env("PATH", format!("{}:/usr/bin:/bin", tools.display()));
+        }
+        command
+            .output()
+            .expect("run Windows inventory POSIX script")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inventory_tree_bytes(path: &std::path::Path) -> u64 {
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        let mut total = metadata.len();
+        if metadata.is_dir() {
+            for child in std::fs::read_dir(path).unwrap() {
+                total += inventory_tree_bytes(&child.unwrap().path());
+            }
+        }
+        total
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_inventory_measures_worktrees_and_drive_temp_caches_without_following_symlinks() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(fixture.path()).unwrap();
+        let mut expected = std::collections::BTreeMap::new();
+        for relative in [
+            "C:/rch/worktree/hash/.rch-target-worker-job-1",
+            "C:/rch/worktree/hash/.rch-target-worker-pid-2",
+            "C:/rch/worktree/hash/.rch-target-worker-pool-key",
+            "C:/rch/other-worktree/hash/.rch-target",
+            "D:/worker-temp/rch-cargo-cache-worker",
+            "D:/worker-temp/rch_target_legacy",
+        ] {
+            let directory = root.join(relative);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("artifact"), vec![42; 8193]).unwrap();
+            expected.insert(directory, 0);
+        }
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("unrelated"), vec![7; 65_536]).unwrap();
+        let pool = root.join("C:/rch/worktree/hash/.rch-target-worker-pool-key");
+        symlink(&outside, pool.join("outside-link")).unwrap();
+        symlink(
+            &outside,
+            root.join("C:/rch/worktree/hash/.rch-target-worker-job-symlink"),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("C:/rch/worktree/hash/target")).unwrap();
+        for (path, size) in &mut expected {
+            *size = inventory_tree_bytes(path) / 1024;
+        }
+        let _open_artifact = fs::File::open(pool.join("artifact")).unwrap();
+
+        let output = windows_inventory_fixture_output(&root, Path::new("D:/worker-temp"), "", None);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let entries = parse_target_entries(&stdout);
+        let actual: std::collections::BTreeMap<_, _> = entries
+            .iter()
+            .map(|candidate| (std::path::PathBuf::from(&candidate.path), candidate.kb))
+            .collect();
+        assert_eq!(actual, expected, "{stdout}");
+        assert_eq!(entries.len(), expected.len(), "duplicate candidates");
+        assert!(!parse_gate_availability(&stdout).both());
+        for candidate in entries {
+            assert_eq!(candidate.open_handles, GateEvidence::Unknown);
+            assert_eq!(candidate.live_process, GateEvidence::Unknown);
+            assert!(!evaluate_windows_gc_candidate(&candidate).is_collect());
+            assert!(Path::new(&candidate.path).is_dir());
+        }
+        assert_eq!(
+            fs::read(outside.join("unrelated")).unwrap(),
+            vec![7; 65_536]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_inventory_scans_temp_cache_when_the_transfer_root_is_missing() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cache = fixture.path().join("D:/worker-temp/rch-cargo-cache-worker");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("registry-data"), vec![1; 4096]).unwrap();
+        let output = windows_inventory_fixture_output(
+            fixture.path(),
+            std::path::Path::new("D:/worker-temp"),
+            "",
+            None,
+        );
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("RCH_GC_ROOT_SKIPPED C:/rch missing"));
+        let entries = parse_target_entries(&stdout);
+        assert_eq!(entries.len(), 1, "{stdout}");
+        assert_eq!(
+            entries[0].path,
+            std::fs::canonicalize(cache).unwrap().to_str().unwrap()
+        );
+        assert!(!evaluate_windows_gc_candidate(&entries[0]).is_collect());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_inventory_walks_shared_temp_only_once_across_configured_roots() {
+        let fixture = tempfile::tempdir().unwrap();
+        let temp = fixture.path().join("worker-temp");
+        std::fs::create_dir_all(temp.join("rch-cargo-cache-worker")).unwrap();
+        let bases = vec!["C:/missing".into(), "D:/rch".into(), "E:/cache".into()];
+        for base in &bases[1..] {
+            std::fs::create_dir_all(fixture.path().join(base).join(".rch-target-worker-job-9"))
+                .unwrap();
+        }
+        for (index, (base, command)) in enumerate_windows_target_scans(&bases)
+            .into_iter()
+            .enumerate()
+        {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &command.unwrap()])
+                .current_dir(fixture.path())
+                .env("TMPDIR", &temp)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{base}: {output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let entries = parse_target_entries(&stdout);
+            assert_eq!(entries.len(), 1, "{base}: {stdout}");
+            if index == 0 {
+                assert!(stdout.contains("RCH_GC_ROOT_SKIPPED C:/missing missing"));
+                assert!(stdout.contains("RCH_GC_ROOT tmp "));
+                assert!(entries[0].path.ends_with("/rch-cargo-cache-worker"));
+            } else {
+                assert!(!stdout.contains("RCH_GC_ROOT tmp "));
+                assert!(
+                    entries[0]
+                        .path
+                        .ends_with(&format!("/{base}/.rch-target-worker-job-9"))
+                );
+            }
+            assert!(!evaluate_windows_gc_candidate(&entries[0]).is_collect());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_inventory_refuses_partial_discovery_and_partial_metadata() {
+        for wrapper in [
+            "#!/bin/sh\n/usr/bin/find \"$@\"\nexit 9\n",
+            r#"#!/bin/sh
+for argument do
+    if [ "$argument" = '%T@ %s\n' ]; then
+        printf '1000000000 8192\n'
+        exit 9
+    fi
+done
+exec /usr/bin/find "$@"
+"#,
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let target = fixture
+                .path()
+                .join("C:/rch/worktree/.rch-target-worker-job-1");
+            let temp = fixture.path().join("worker-temp");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::create_dir_all(&temp).unwrap();
+            std::fs::write(target.join("artifact"), b"complete data").unwrap();
+            let output = windows_inventory_fixture_output(fixture.path(), &temp, "", Some(wrapper));
+            assert!(!output.status.success(), "{output:?}");
+            assert!(parse_target_entries(&String::from_utf8_lossy(&output.stdout)).is_empty());
+            assert_eq!(
+                std::fs::read(target.join("artifact")).unwrap(),
+                b"complete data"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_inventory_refuses_protocol_newlines_and_physical_drive_roots() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        for separator in ['\n', '\r'] {
+            for placement in ["candidate", "temp", "resolved"] {
+                let fixture = tempfile::tempdir().unwrap();
+                let root = fixture.path();
+                let forged = format!("name{separator}RCH_TARGET_ENTRY 1 999999 free free forged");
+                let mut temp = root.join("worker-temp");
+                match placement {
+                    "candidate" => {
+                        fs::create_dir_all(
+                            root.join(format!("C:/rch/.rch-target-worker-job-{forged}")),
+                        )
+                        .unwrap();
+                    }
+                    "temp" => {
+                        fs::create_dir_all(root.join("C:/rch")).unwrap();
+                        temp = root.join(&forged);
+                    }
+                    _ => {
+                        fs::create_dir_all(root.join("C:")).unwrap();
+                        let destination = root.join(&forged);
+                        fs::create_dir_all(&destination).unwrap();
+                        symlink(destination, root.join("C:/rch")).unwrap();
+                    }
+                }
+                fs::create_dir_all(&temp).unwrap();
+                let output = windows_inventory_fixture_output(root, &temp, "", None);
+                assert!(
+                    !output.status.success(),
+                    "{placement} {separator:?}: {output:?}"
+                );
+                assert!(parse_target_entries(&String::from_utf8_lossy(&output.stdout)).is_empty());
+            }
+        }
+        for resolved in ["/c", "/cygdrive/c", "C:/"] {
+            let fixture = tempfile::tempdir().unwrap();
+            fs::create_dir_all(fixture.path().join("C:/rch")).unwrap();
+            let temp = fixture.path().join("worker-temp");
+            fs::create_dir(&temp).unwrap();
+            let prefix = format!("pwd() {{ printf '%s\\n' '{resolved}'; }}");
+            let output = windows_inventory_fixture_output(fixture.path(), &temp, &prefix, None);
+            assert!(!output.status.success(), "{resolved}: {output:?}");
+            assert!(parse_target_entries(&String::from_utf8_lossy(&output.stdout)).is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_inventory_does_not_trim_a_trailing_newline_into_another_root() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        for placement in ["resolved", "temp"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            let normal = root.join("physical");
+            let with_newline = root.join("physical\n");
+            fs::create_dir_all(normal.join("rch-cargo-cache-wrong-root")).unwrap();
+            fs::create_dir(&with_newline).unwrap();
+            let temp = if placement == "resolved" {
+                fs::create_dir(root.join("C:")).unwrap();
+                symlink(&with_newline, root.join("C:/rch")).unwrap();
+                let temp = root.join("worker-temp");
+                fs::create_dir(&temp).unwrap();
+                temp
+            } else {
+                fs::create_dir_all(root.join("C:/rch")).unwrap();
+                with_newline
+            };
+            let output = windows_inventory_fixture_output(root, &temp, "", None);
+            assert!(!output.status.success(), "{placement}: {output:?}");
+            assert!(parse_target_entries(&String::from_utf8_lossy(&output.stdout)).is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    fn posix_inventory_fixture() -> tempfile::TempDir {
+        // Keep forged absolute paths within the production depth bounds even
+        // when the host TMPDIR is a deep staging tree or macOS /var/folders.
+        tempfile::Builder::new()
+            .prefix("rch-gc-framing-")
+            .tempdir_in("/tmp")
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn posix_inventory_fixture_output(
+        directory: &std::path::Path,
+        base: &std::path::Path,
+        temp: &std::path::Path,
+        find_wrapper: Option<&str>,
+    ) -> std::process::Output {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = directory.join("inventory-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let script = directory.join("inventory.sh");
+        std::fs::write(
+            &script,
+            enumerate_targets_command_for_roots(&[base.to_str().unwrap().to_owned()]).unwrap(),
+        )
+        .unwrap();
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg(&script)
+            .current_dir(directory)
+            .env("TMPDIR", temp)
+            .env("RCH_GC_SCRATCH", scratch)
+            .env("RCH_WKR_BIN", "/absent/rch-wkr")
+            .env("LC_ALL", "C");
+        if let Some(wrapper) = find_wrapper {
+            let tools = directory.join("tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            let find = tools.join("find");
+            std::fs::write(&find, wrapper).unwrap();
+            std::fs::set_permissions(&find, std::fs::Permissions::from_mode(0o755)).unwrap();
+            command.env("PATH", format!("{}:/usr/bin:/bin", tools.display()));
+        }
+        command.output().expect("run POSIX inventory script")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_inventory_preserves_ordinary_candidates_and_root_aliases() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let fixture = posix_inventory_fixture();
+        let root = fixture.path();
+        let base = root.join("projects");
+        let temp = root.join("worker-temp");
+        let candidates = [
+            base.join("repo/.rch-target-worker-job-1"),
+            temp.join("rch_target_legacy"),
+            temp.join("rch/project/hash/.rch-target-worker-pool-key"),
+        ];
+        for candidate in &candidates {
+            fs::create_dir_all(candidate).unwrap();
+            fs::write(candidate.join("artifact"), b"preserved").unwrap();
+        }
+        let base_alias = root.join("projects-alias");
+        let temp_alias = root.join("temp-alias");
+        symlink(&base, &base_alias).unwrap();
+        symlink(&temp, &temp_alias).unwrap();
+        for (base, temp) in [(&base, &temp), (&base_alias, &temp_alias)] {
+            let output = posix_inventory_fixture_output(root, base, temp, None);
+            assert!(output.status.success(), "{output:?}");
+            let entries = parse_target_entries(&String::from_utf8_lossy(&output.stdout));
+            assert_eq!(entries.len(), candidates.len(), "{entries:?}");
+            for candidate in &candidates {
+                let physical = fs::canonicalize(candidate).unwrap();
+                assert!(
+                    entries
+                        .iter()
+                        .any(|entry| entry.path == physical.to_str().unwrap())
+                );
+                assert_eq!(fs::read(candidate.join("artifact")).unwrap(), b"preserved");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_inventory_preserves_literal_roots_candidates_and_aliases() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let fixture = posix_inventory_fixture();
+        let root = fixture.path();
+        let base = root.join(r#"Build Disk's "quote" $HOME $(touch injected) back\n *?[root] "#);
+        let temp = root.join("worker temp ");
+        let candidate = base.join("repo/.rch-target-worker-pool-key ");
+        let cache = temp.join("rch-cargo-cache-worker ");
+        let outside = root.join("outside/.rch-target-worker-pool-outside");
+        for path in [&candidate, &cache, &outside] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("artifact"), b"preserved").unwrap();
+        }
+        let alias = root.join("literal 'alias' ");
+        symlink(&base, &alias).unwrap();
+        for base in [&base, &alias] {
+            let output = posix_inventory_fixture_output(root, base, &temp, None);
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let entries = parse_target_entries(&stdout);
+            assert_eq!(entries.len(), 2, "{stdout}");
+            for path in [&candidate, &cache] {
+                let physical = fs::canonicalize(path).unwrap();
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.path == physical.to_str().unwrap())
+                    .unwrap();
+                assert_eq!(entry.open_handles, GateEvidence::Unknown);
+                assert!(
+                    collect_target_rejection(&GcCollectTarget {
+                        path: entry.path.clone(),
+                        idle_minutes: 60,
+                        trigger: "cap",
+                    })
+                    .is_none()
+                );
+            }
+            let report = parse_scan_roots(&stdout);
+            assert_eq!(report.requested.as_deref(), base.to_str());
+            assert_eq!(
+                report.resolved.as_deref(),
+                fs::canonicalize(base).unwrap().to_str()
+            );
+            assert_eq!(
+                report.temp_base.as_deref(),
+                fs::canonicalize(&temp).unwrap().to_str()
+            );
+        }
+        assert!(
+            !root.join("injected").exists(),
+            "command substitutions must remain literal"
+        );
+        for path in [&candidate, &cache, &outside] {
+            assert_eq!(fs::read(path.join("artifact")).unwrap(), b"preserved");
+        }
+    }
+
+    /// Exercise the actual discovery, per-root selection, sort records and
+    /// record readers without running any collection or ownership mutation.
+    #[cfg(unix)]
+    #[test]
+    fn literal_roots_keep_cap_and_pressure_selection_exact_and_separate() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let fixture = posix_inventory_fixture();
+        let root = fixture.path();
+        let temp = root.join("empty temp ");
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&temp).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        let bases = [
+            root.join(r#"first ' " $HOME $(touch injected) \t *?[a] "#),
+            root.join("second "),
+        ];
+        let candidates: Vec<_> = bases
+            .iter()
+            .map(|base| base.join(".rch-target-worker-pool-key "))
+            .collect();
+        let outside = root.join("outside/.rch-target-worker-pool-outside");
+        for path in candidates.iter().chain([&outside]) {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("artifact"), b"preserved").unwrap();
+        }
+        let alias = root.join("first alias");
+        symlink(&bases[0], &alias).unwrap();
+        let scan_bases: Vec<&str> = bases
+            .iter()
+            .chain([&alias])
+            .map(|path| path.to_str().unwrap())
+            .collect();
+        let preamble = candidate_discovery_preamble(&scan_bases, "", &[".rch-target-*-pool-*"]);
+        let generated = worker_sweep_script(
+            &scan_bases,
+            60,
+            None,
+            Some(1),
+            Some(1000),
+            "/unused/registry",
+        );
+        let root_loop = generated
+            .split_once("while IFS= read -r __rt; do ")
+            .unwrap()
+            .1
+            .split_once("if [ 1 -gt 0 ]")
+            .unwrap()
+            .0;
+        let cap_start = generated
+            .split_once("if [ 1 -gt 0 ]")
+            .unwrap()
+            .1
+            .split_once("if [ \"$total_kb\" -gt 1 ]; then")
+            .unwrap()
+            .0;
+        let cap_reader = generated
+            .split_once("while IFS= read -r __row; do ")
+            .unwrap()
+            .1
+            .split_once("[ \"$total_kb\" -le 1 ]")
+            .unwrap()
+            .0;
+        let pressure = pressure_eviction_pass(60, 1000);
+        let pressure_inventory = pressure
+            .split_once("__gc_select \"$__tmpf4\"")
+            .unwrap()
+            .1
+            .split_once("while IFS= read -r __row; do ")
+            .unwrap()
+            .0;
+        let pressure_reader = pressure
+            .split_once("while IFS= read -r __row; do ")
+            .unwrap()
+            .1
+            .split_once("__under_pressure || break;")
+            .unwrap()
+            .0;
+        let script = format!(
+            "{preamble}\
+             while IFS= read -r __rt; do {root_loop}\
+               if [ 1 -gt 0 ]{cap_start}\
+                 sort -n \"$__lst\" > \"$__tmpf3\" || exit 1; \
+                 while IFS= read -r __row; do {cap_reader}\
+                   printf 'SELECTION cap %s\\t%s\\n' \"$__rt\" \"$d\"; \
+                 done < \"$__tmpf3\"; fi; \
+               __lst4=$(rch_gc_mktemp) || exit 1; __tmpf4=$(rch_gc_mktemp) || exit 1; \
+               __gc_select \"$__tmpf4\"{pressure_inventory}\
+               while IFS= read -r __row; do {pressure_reader}\
+                 printf 'SELECTION pressure %s\\t%s\\n' \"$__rt\" \"$d\"; \
+               done < \"$__tmpf4\"; \
+             done < \"$__gc_roots\";"
+        );
+        assert!(!script.contains("rm -rf"));
+        assert!(!script.contains("__gc_source_begin"));
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .current_dir(root)
+            .env("TMPDIR", &temp)
+            .env("RCH_GC_SCRATCH", scratch)
+            .env("RCH_WKR_BIN", "/absent/rch-wkr")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let actual: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.starts_with("SELECTION "))
+            .collect();
+        let mut expected = Vec::new();
+        for (base, candidate) in bases.iter().zip(&candidates) {
+            let base = fs::canonicalize(base).unwrap();
+            let candidate = fs::canonicalize(candidate).unwrap();
+            for pass in ["cap", "pressure"] {
+                expected.push(format!(
+                    "SELECTION {pass} {}\t{}",
+                    base.display(),
+                    candidate.display()
+                ));
+            }
+        }
+        assert_eq!(actual, expected, "{stdout}");
+        assert!(!root.join("injected").exists());
+        for path in candidates.iter().chain([&outside]) {
+            assert_eq!(fs::read(path.join("artifact")).unwrap(), b"preserved");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_inventory_refuses_forged_records_in_every_discovery_walk() {
+        use std::fs;
+
+        for separator in ['\n', '\r'] {
+            for placement in ["configured", "temp", "legacy-temp"] {
+                let fixture = posix_inventory_fixture();
+                let root = fixture.path();
+                let base = root.join("projects");
+                let temp = root.join("worker-temp");
+                let ordinary = base.join(".rch-target-worker-job-valid");
+                let outside = root.join("outside/.rch-target-worker-job-outside");
+                fs::create_dir_all(&temp).unwrap();
+                for candidate in [&ordinary, &outside] {
+                    fs::create_dir_all(candidate).unwrap();
+                    fs::write(candidate.join("artifact"), b"preserved").unwrap();
+                }
+                let malformed = if placement == "legacy-temp" {
+                    temp.join(format!("rch_target_legacy{separator}forged"))
+                } else {
+                    let scan_root = if placement == "configured" {
+                        &base
+                    } else {
+                        &temp
+                    };
+                    // With raw find -print, the LF separates an existing
+                    // absolute candidate outside both authorized scan roots.
+                    scan_root
+                        .join(format!("ancestor{separator}"))
+                        .join(outside.strip_prefix("/").unwrap())
+                };
+                fs::create_dir_all(&malformed).unwrap();
+                fs::write(malformed.join("artifact"), b"preserved").unwrap();
+
+                let output = posix_inventory_fixture_output(root, &base, &temp, None);
+                assert!(
+                    !output.status.success(),
+                    "{placement} {separator:?}: {output:?}"
+                );
+                assert!(parse_target_entries(&String::from_utf8_lossy(&output.stdout)).is_empty());
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("RCH_GC_DISCOVERY_INCOMPLETE")
+                );
+                for candidate in [&ordinary, &outside, &malformed] {
+                    assert_eq!(fs::read(candidate.join("artifact")).unwrap(), b"preserved");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_inventory_discards_partial_discovery_from_every_walk() {
+        use std::fs;
+
+        for depth in [8, 1, TMPBASE_MAXDEPTH] {
+            let fixture = posix_inventory_fixture();
+            let root = fixture.path();
+            let base = root.join("projects");
+            let temp = root.join("worker-temp");
+            let candidates = [
+                base.join(".rch-target-worker-job-valid"),
+                temp.join("rch_target_legacy"),
+                temp.join("rch/project/.rch-target-worker-pool-key"),
+            ];
+            for candidate in &candidates {
+                fs::create_dir_all(candidate).unwrap();
+                fs::write(candidate.join("artifact"), b"preserved").unwrap();
+            }
+            let wrapper = format!(
+                "#!/bin/sh\n/usr/bin/find \"$@\" || exit $?\n\
+                 if [ \"${{2:-}}\" = -maxdepth ] && [ \"${{3:-}}\" = {depth} ]; then exit 9; fi\n"
+            );
+            let output = posix_inventory_fixture_output(root, &base, &temp, Some(&wrapper));
+            assert!(!output.status.success(), "depth {depth}: {output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(parse_target_entries(&stdout).is_empty(), "{stdout}");
+            assert!(!stdout.contains("RCH_WORKER_REAP_METRICS"));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("RCH_GC_DISCOVERY_INCOMPLETE")
+            );
+            for candidate in &candidates {
+                assert_eq!(fs::read(candidate.join("artifact")).unwrap(), b"preserved");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_inventory_refuses_unframed_roots_without_trimming_them() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        for separator in ['\n', '\r'] {
+            for placement in ["configured-alias", "temp-alias", "temp-literal"] {
+                let fixture = posix_inventory_fixture();
+                let root = fixture.path();
+                let mut base = root.join("projects");
+                let mut temp = root.join("worker-temp");
+                let physical = root.join("physical");
+                let malformed = root.join(format!("physical{separator}"));
+                let outside = physical.join(".rch-target-worker-job-wrong-root");
+                fs::create_dir_all(&base).unwrap();
+                fs::create_dir_all(&temp).unwrap();
+                fs::create_dir_all(&malformed).unwrap();
+                fs::create_dir_all(&outside).unwrap();
+                fs::write(outside.join("artifact"), b"preserved").unwrap();
+                match placement {
+                    "configured-alias" => {
+                        base = root.join("projects-alias");
+                        symlink(&malformed, &base).unwrap();
+                    }
+                    "temp-alias" => {
+                        temp = root.join("temp-alias");
+                        symlink(&malformed, &temp).unwrap();
+                    }
+                    _ => temp = malformed.clone(),
+                }
+                let output = posix_inventory_fixture_output(root, &base, &temp, None);
+                assert!(
+                    !output.status.success(),
+                    "{placement} {separator:?}: {output:?}"
+                );
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(parse_target_entries(&stdout).is_empty(), "{stdout}");
+                assert!(!stdout.contains(malformed.to_str().unwrap()));
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("RCH_GC_DISCOVERY_INCOMPLETE")
+                );
+                assert_eq!(fs::read(outside.join("artifact")).unwrap(), b"preserved");
+            }
+        }
+    }
 
     /// The glob gc enumerates with must stay welded to the prefix the creator
     /// uses; a rename on one side is exactly how these dirs went unscanned.
@@ -2452,8 +3923,8 @@ mod tests {
 
     #[test]
     fn collect_target_rejection_screens_unembeddable_paths_individually() {
-        // bd-kr4qb: `…/worker volume/…` (a space) must be rejected on its own,
-        // so callers can skip it and still collect every other target.
+        // Invalid framing is refused individually; ordinary literal worker
+        // volumes now remain in the collectable batch.
         let good = GcCollectTarget {
             path: POOL.to_string(),
             idle_minutes: 10_080,
@@ -2465,19 +3936,24 @@ mod tests {
             ..good.clone()
         };
         assert_eq!(collect_target_rejection(&good), None);
-        let reason = collect_target_rejection(&spaced).expect("space must be rejected");
-        assert!(reason.contains("metacharacter-free"), "{reason}");
+        assert_eq!(collect_target_rejection(&spaced), None);
+        let invalid = GcCollectTarget {
+            path: "/tmp/line\nbreak/.rch-target-w-pool-a".into(),
+            ..good.clone()
+        };
+        let reason = collect_target_rejection(&invalid).expect("control must be rejected");
+        assert!(reason.contains("control-free"), "{reason}");
         // The rejection is exactly what fails the batch...
         assert_eq!(
-            collect_paths_command(&[good.clone(), spaced.clone()]),
+            collect_paths_command(&[good.clone(), spaced.clone(), invalid.clone()]),
             Err(reason)
         );
         // ...so screening it out leaves a collectable batch.
-        let screened: Vec<GcCollectTarget> = [good, spaced]
+        let screened: Vec<GcCollectTarget> = [good, spaced, invalid]
             .into_iter()
             .filter(|t| collect_target_rejection(t).is_none())
             .collect();
-        assert_eq!(screened.len(), 1);
+        assert_eq!(screened.len(), 2);
         assert!(collect_paths_command(&screened).is_ok());
     }
 
@@ -2504,6 +3980,157 @@ mod tests {
         assert!(cmd.contains("[ \"$(__gc_procs \"$1\")\" = free ] || return 1"));
         assert!(cmd.contains("__held_ok\" -ne 1 ]; then printf unknown"));
         assert!(cmd.contains("__proc_ok\" -ne 1 ]; then printf unknown"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_collect_operands_round_trip_without_running_collection() {
+        let paths = [
+            r#"/tmp/it's "quoted" $HOME $(touch injected) \n *?[root]/.rch-target-w-pool-a "#,
+            "/tmp/colon:root/.rch-target-w-job-a ",
+        ];
+        let targets: Vec<_> = paths
+            .iter()
+            .map(|path| GcCollectTarget {
+                path: (*path).to_owned(),
+                idle_minutes: 60,
+                trigger: "cap",
+            })
+            .collect();
+        let command = collect_paths_command(&targets).unwrap();
+        let loop_body = command
+            .split_once("for __e in")
+            .unwrap()
+            .1
+            .split_once("if [ ! -d \"$d\" ]")
+            .unwrap()
+            .0;
+        let script = format!("for __e in{loop_body} printf '%s\\n' \"$d\"; done");
+        assert!(!script.contains("rm "));
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\n", paths.join("\n"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn liveness_matchers_treat_backslashes_and_metacharacters_literally() {
+        let fixture = posix_inventory_fixture();
+        let handles = fixture.path().join("handles");
+        let processes = fixture.path().join("processes");
+        let snapshot = gate_snapshot_fragment();
+        // Only the production readers run: the fixture supplies checked
+        // snapshot contents, avoiding the host's native capture dependency.
+        let matchers = snapshot.split_once("__gc_handles() {").unwrap().1;
+        let matchers = matchers.split_once("printf 'RCH_GC_GATES").unwrap().0;
+        for path in [
+            r#"/tmp/a\n\t\x41 ' " $HOME *?[glob]/.rch-target-w-pool-a "#,
+            "/tmp/space root/.rch-target-w-pool-a ",
+        ] {
+            for source in ["proc", "lsof"] {
+                let prefix = if source == "lsof" { "n" } else { "" };
+                std::fs::write(&handles, format!("{prefix}{path}/artifact\n")).unwrap();
+                std::fs::write(&processes, format!("123456 cargo --target-dir {path}\n")).unwrap();
+                let script = format!(
+                    "__held=$2; __proc=$3; __held_ok=1; __proc_ok=1; __hsrc=$4; __self_pids=' 999999 '; \
+                     __gc_handles() {{{matchers}\
+                     printf '%s %s %s %s\\n' \"$(__gc_handles \"$1\")\" \"$(__gc_procs \"$1\")\" \
+                       \"$(__gc_handles \"$1-sibling\")\" \"$(__gc_procs \"$1-sibling\")\"; \
+                     if __gc_gates_ok \"$1\"; then exit 9; fi; \
+                     __held_ok=0; __proc_ok=0; \
+                     printf '%s %s\\n' \"$(__gc_handles \"$1\")\" \"$(__gc_procs \"$1\")\";"
+                );
+                let output = std::process::Command::new("sh")
+                    .args(["-c", &script, "literal-match", path])
+                    .arg(&handles)
+                    .arg(&processes)
+                    .arg(source)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(
+                    String::from_utf8(output.stdout).unwrap(),
+                    "held held free free\nunknown unknown\n",
+                    "{path:?} {source}"
+                );
+            }
+        }
+    }
+
+    /// Missing native support must disable both gates without inspecting an
+    /// empty/partial file as a free inventory. Worker integration tests exercise
+    /// successful captures, producer/writer failures and process settlement.
+    #[cfg(unix)]
+    #[test]
+    fn gc_inventory_requires_native_snapshot_support() {
+        let scratch = tempfile::tempdir().unwrap().keep();
+        let script = format!(
+            "__tmpbase=$TMPDIR; {} printf 'handles=%s processes=%s\\n' \
+             \"$(__gc_handles /candidate/pool)\" \"$(__gc_procs /candidate/pool)\"; \
+             if __gc_gates_ok /candidate/pool; then exit 9; fi; exit 0",
+            gate_snapshot_fragment()
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("TMPDIR", &scratch)
+            .env("RCH_GC_SCRATCH", &scratch)
+            .env("RCH_WKR_BIN", "/absent/rch-wkr")
+            .output()
+            .expect("run native-inventory refusal");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("handles=unknown processes=unknown")
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("RCH_GC_SNAPSHOT_UNAVAILABLE"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_inventory_requires_success_and_preserves_mount_spaces() {
+        for (row, status, expected) in [
+            (
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 10000 9000 1000 90% /Volumes/Build  Disk\n",
+                0,
+                "mount=/Volumes/Build  Disk\n",
+            ),
+            (
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 10000 9000 1000 90% /Volumes/Build  Disk\n",
+                1,
+                "unknown\n",
+            ),
+            ("", 0, "unknown\n"),
+            ("Filesystem only\n", 0, "unknown\n"),
+            (
+                "Filesystem\n/dev/test invalid 0 0 0% /tmp\n",
+                0,
+                "unknown\n",
+            ),
+        ] {
+            let script = format!(
+                "df() {{ printf '%s' \"$RCH_TEST_DF_ROW\"; return {status}; }}; \
+                 {GC_FILESYSTEM_SNAPSHOT}\
+                 if value=$(__gc_df_field /any mount); then printf 'mount=%s\\n' \"$value\"; \
+                 else printf 'unknown\\n'; fi;"
+            );
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("RCH_TEST_DF_ROW", row)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
     }
 
     /// The gates must ride on the SAME temp-base resolution that creates the
@@ -2600,7 +4227,7 @@ mod tests {
         // Under pressure the idle floor applies, not the 12 h TTL window.
         assert!(pass.contains("__gc_source_recent_activity \"$d\" 60;"));
         assert!(!pass.contains("__gc_source_recent_activity \"$d\" 720;"));
-        assert!(pass.contains("RCH_REAP_ERR pressure"));
+        assert!(pass.contains("RCH_REAP_ERR_V2 %s %s %s %s"));
         // An unreadable df never reads as pressure.
         assert!(cmd.contains("''|*[!0-9]*) __pa=unknown; return 1;; esac"));
     }
@@ -3000,11 +4627,11 @@ mod tests {
         // The depth guard is applied to the raw tmp base before resolution AND
         // to the resolved path, so neither a shallow `/tmp` nor a `/tmp` that
         // canonicalizes deeper (macOS `/private/tmp`) becomes sweepable.
-        assert!(cmd.contains("case \"$__tmpbase\" in /*/*) __tmpscan="));
+        assert!(cmd.contains("case \"$__tmpbase\" in /*/*) if __tmpscan="));
         assert!(cmd.contains("case \"$__tmpscan\" in /*/*) ;; *) __tmpscan=\"\";; esac"));
         // Both roots are canonicalized, which is what makes string dedup sound.
-        assert!(cmd.contains("__rt=$(cd \"$base\" 2>/dev/null && pwd -P)"));
-        assert!(cmd.contains("__tmpscan=$(cd \"$__tmpbase\" 2>/dev/null && pwd -P)"));
+        assert!(cmd.contains("__rt=$(cd \"$base\" 2>/dev/null && pwd -P && printf '.')"));
+        assert!(cmd.contains("__tmpscan=$(cd \"$__tmpbase\" 2>/dev/null && pwd -P && printf '.')"));
 
         // Every tmp-base scan must sit behind the resolved, guarded variable —
         // never scan `$__tmpbase` directly, which is only the mktemp location.
@@ -3107,7 +4734,8 @@ mod tests {
     fn worker_sweep_pooled_pass_is_optional_and_floored() {
         // Without a pooled window, pool dirs are never touched.
         let cmd = worker_sweep_command("/data/projects", 720, None, None);
-        assert!(!cmd.contains("-pool-"));
+        assert!(!cmd.contains("-name \".rch-target-*-pool-*\""));
+        assert!(!cmd.contains("RCH_REAP_RM %s pooled-ttl"));
 
         // With one, a second pass targets exactly the pool glob and the shared
         // default target under its own (floored) window, feeding the same
@@ -3160,7 +4788,7 @@ mod tests {
         assert!(!cmd.contains("sweep-pool"));
         // 6dj11: the legacy tmp-base pass, depth-guarded so /tmp is never swept.
         assert!(cmd.contains(
-            "if [ -n \"$__tmpscan\" ]; then find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune"
+            "if [ -n \"$__tmpscan\" ]; then if ! find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune"
         ));
         // Metrics survive the loop: no `find | while` pipe subshell.
         assert!(cmd.contains("done < \"$__tmpf\""));
@@ -4330,7 +5958,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             std::fs::create_dir(&bin).unwrap();
             source_gc_fixture_dir(&candidate);
             let remover = bin.join("rm");
-            std::fs::write(&remover, b"#!/bin/sh\nexec 8>&-\n: > \"$RCH_GC_TEST_READY\"\ni=0\nwhile [ ! -e \"$RCH_GC_TEST_RESUME\" ]; do i=$((i+1)); [ \"$i\" -lt 1000 ] || exit 9; sleep 0.01; done\nexec /bin/rm \"$@\"\n").unwrap();
+            std::fs::write(&remover, b"#!/bin/sh\nexec 8>&-\n: > \"$RCH_GC_TEST_READY\"\ni=0\nwhile [ ! -e \"$RCH_GC_TEST_RESUME\" ]; do i=$((i+1)); [ \"$i\" -lt 6000 ] || exit 9; sleep 0.01; done\nexec /bin/rm \"$@\"\n").unwrap();
             std::fs::set_permissions(&remover, std::fs::Permissions::from_mode(0o755)).unwrap();
             let script = format!(
                 "{} __gc_source_begin \"$1\" || exit 1; rm -rf -- \"$1\"; __gc_source_end;",
@@ -4475,6 +6103,119 @@ flock -n "$__gc_source_registry/metadata.lock" true;
                 "metadata lock was not released after deletion"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn abandoned_claims_require_complete_census_from_the_selected_reader() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = tmp.path().join("claims");
+        std::fs::create_dir(&registry).unwrap();
+        let worker = tmp.path().join("rch-wkr");
+        let calls = tmp.path().join("calls");
+        // Model the snapshot producer and checked writer together. A failed
+        // writer deliberately leaves a nonempty prefix at its destination.
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+case "$2" in
+proc-references-probe)
+    [ "$RCH_TEST_CAPTURE_MODE" != legacy ] || exit 125
+    printf 'rch-wkr proc-references v1\n' ;;
+snapshot-probe) printf 'rch-wkr control-capture snapshot v1\n' ;;
+snapshot)
+    case "$5" in
+    "$RCH_TEST_HELPER") printf 'helper\n' >> "$RCH_TEST_CAPTURE_LOG"
+          [ "$#" = 5 ] || exit 125
+          case "$RCH_TEST_CAPTURE_MODE" in
+          helper-held) printf '/fixture-owned-target/output\n' > "$4" ;;
+          helper-free) printf '/unrelated\n' > "$4" ;;
+          *) printf '/unrelated\n' > "$4"; exit 125 ;;
+          esac ;;
+    "$0") printf 'native\n' >> "$RCH_TEST_CAPTURE_LOG"
+          printf '/unrelated\n' > "$4"; exit 125 ;;
+    find) printf 'legacy\n' >> "$RCH_TEST_CAPTURE_LOG"
+          printf '/unrelated\n' > "$4" ;;
+    ps)   printf 'args\n' >> "$RCH_TEST_CAPTURE_LOG"
+          printf '123 sleep\n' > "$4" ;;
+    *) exit 125 ;;
+    esac ;;
+*) exit 125 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let record = tmp.path().join("record");
+        std::fs::write(&record, b"/fixture-owned-target\n").unwrap();
+        let digest = Command::new("sha256sum").arg(&record).output().unwrap();
+        assert!(digest.status.success());
+        let digest = std::str::from_utf8(&digest.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let name = format!("fc-00000000-0000-4000-8000-000000000001.{digest}.claim");
+        let claim = registry.join(&name);
+        std::fs::rename(record, &claim).unwrap();
+        let helper = tmp.path().join("system-reader");
+        let command =
+            abandoned_gc_claims_command_with_registry(true, registry.to_str().unwrap(), 0).replace(
+                "/usr/local/libexec/rch/gc-proc-references-v1",
+                &shell_escape::escape(helper.to_str().unwrap().into()),
+            );
+        let run = |mode: &str| {
+            std::fs::write(&calls, "").unwrap();
+            let output = Command::new("sh")
+                .args(["-c", &command])
+                .env("RCH_WKR_BIN", &worker)
+                .env("RCH_GC_SCRATCH", tmp.path())
+                .env("TMPDIR", tmp.path())
+                .env_remove("RCH_RECOVERY_GC_CLAIM")
+                .env("RCH_TEST_HELPER", &helper)
+                .env("RCH_TEST_CAPTURE_MODE", mode)
+                .env("RCH_TEST_CAPTURE_LOG", &calls)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            parse_gc_claim_reports(&String::from_utf8(output.stdout).unwrap())
+        };
+
+        let (status, reports) = run("native-failure");
+        assert_eq!(status.as_deref(), Some("incomplete-handles"));
+        assert!(reports.is_empty());
+        assert!(claim.is_file());
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "native\n");
+
+        std::fs::write(&helper, "").unwrap();
+        let (status, reports) = run("helper-failed");
+        assert_eq!(status.as_deref(), Some("incomplete-handles"));
+        assert!(reports.is_empty());
+        assert!(claim.is_file());
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "helper\n");
+
+        let (status, reports) = run("helper-held");
+        assert_eq!(status.as_deref(), Some("ok"));
+        assert_eq!(reports[0].reason, "open-handle");
+        assert!(claim.is_file());
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "helper\nargs\n");
+
+        let (status, reports) = run("helper-free");
+        assert_eq!(status.as_deref(), Some("ok"));
+        assert_eq!(reports[0].verdict, "released");
+        let released = registry.join("released").join(&name);
+        std::fs::rename(released, &claim).unwrap();
+        std::fs::remove_file(&helper).unwrap();
+
+        let (status, reports) = run("legacy");
+        assert_eq!(status.as_deref(), Some("ok"));
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].verdict, "released");
+        assert!(registry.join("released").join(name).is_file());
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "legacy\nargs\n");
     }
 
     #[cfg(target_os = "linux")]
@@ -4696,6 +6437,322 @@ flock -n "$__gc_source_registry/metadata.lock" true;
     }
 
     #[test]
+    fn combined_gc_commands_reject_unsafe_or_unbounded_roots() {
+        for roots in [
+            Vec::new(),
+            vec!["/".to_string()],
+            vec!["/tmp/cache/../source".to_string()],
+            vec!["/tmp/cache/./source".to_string()],
+            vec!["/tmp//cache".to_string()],
+            vec!["/tmp/cache/".to_string()],
+            vec!["/tmp/cache\tother".to_string()],
+            vec!["/tmp/cache\n/other".to_string()],
+            vec!["/tmp/cache".to_string(); MAX_DISCOVERY_ROOTS + 1],
+            vec![format!("/tmp/{}", "a".repeat(4000)); 9],
+            // Quoting expansion also counts toward the command-byte limit.
+            vec![format!("/tmp/{}", "'".repeat(4000)); 3],
+        ] {
+            assert!(enumerate_targets_command_for_roots(&roots).is_err());
+            assert!(
+                worker_sweep_command_for_roots_under_pressure(
+                    &roots,
+                    60,
+                    Some(MIN_POOLED_IDLE_MINUTES),
+                    None,
+                    0,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn combined_scan_reports_keep_each_request_and_skip_separate() {
+        let output = "RCH_GC_ROOT base /data/projects\n\
+            RCH_GC_ROOT resolved /data/projects\n\
+            RCH_GC_ROOT base /missing/source\n\
+            RCH_GC_ROOT_SKIPPED /missing/source missing\n\
+            RCH_GC_ROOT base /dp/project\n\
+            RCH_GC_ROOT resolved /data/projects/project\n\
+            RCH_GC_ROOT tmp /data/tmp\n\
+            RCH_GC_ROOT tmp-other /ignored\n";
+        let reports = parse_scan_root_reports(output);
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0].requested.as_deref(), Some("/data/projects"));
+        assert_eq!(reports[0].resolved.as_deref(), Some("/data/projects"));
+        assert!(reports[0].skipped.is_none());
+        assert_eq!(reports[1].requested.as_deref(), Some("/missing/source"));
+        assert!(reports[1].resolved.is_none());
+        assert_eq!(
+            reports[1].skipped.as_deref(),
+            Some("/missing/source missing")
+        );
+        assert_eq!(reports[2].requested.as_deref(), Some("/dp/project"));
+        assert_eq!(
+            reports[2].resolved.as_deref(),
+            Some("/data/projects/project")
+        );
+        assert!(reports[2].skipped.is_none());
+        assert!(
+            reports
+                .iter()
+                .all(|report| report.temp_base.as_deref() == Some("/data/tmp"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn combined_inventory_finds_exact_off_root_targets_once_without_broadening() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let retained = tempfile::tempdir().unwrap().keep();
+        let configured = retained.join("projects");
+        let off_root = retained.join("private/tmp/session/scratchpad/project");
+        let alias = retained.join("project-alias");
+        let temporary = retained.join("worker-temp");
+        let configured_pool = configured.join("repo/.rch-target-w-pool-configured");
+        let off_root_pool = off_root.join(".rch-target-w-pool-scratch");
+        let temporary_pool = temporary.join("rch/project/hash/.rch-target-w-pool-temp");
+        let unrelated = retained.join("private/tmp/unrecorded/.rch-target-w-pool-other");
+        let source = off_root.join("src");
+        let nested_artifact = off_root_pool.join(".rch-target-w-pool-nested");
+        for path in [
+            &configured_pool,
+            &off_root_pool,
+            &temporary_pool,
+            &unrelated,
+            &source,
+            &nested_artifact,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("sentinel"), b"preserved").unwrap();
+        }
+        symlink(&off_root, &alias).unwrap();
+        let roots: Vec<String> = [
+            retained.join("missing"),
+            configured.clone(),
+            off_root.clone(),
+            alias,
+            temporary.clone(),
+        ]
+        .iter()
+        .map(|path| path.to_str().unwrap().to_string())
+        .collect();
+        let command = enumerate_targets_command_for_roots(&roots).unwrap();
+        let output = Command::new("sh")
+            .args(["-c", &command])
+            .env("TMPDIR", &temporary)
+            .env("RCH_WKR_BIN", retained.join("absent-worker"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let entries = parse_target_entries(&stdout);
+        let listed: std::collections::BTreeSet<_> =
+            entries.iter().map(|entry| entry.path.clone()).collect();
+        let expected: std::collections::BTreeSet<_> =
+            [&configured_pool, &off_root_pool, &temporary_pool]
+                .into_iter()
+                .map(|path| {
+                    std::fs::canonicalize(path)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect();
+        assert_eq!(listed, expected, "{stdout}");
+        assert_eq!(entries.len(), 3, "aliases and temp overlap must dedup");
+        assert_eq!(stdout.matches("RCH_GC_GATES ").count(), 1);
+        assert_eq!(stdout.matches("RCH_GC_ROOT tmp ").count(), 1);
+        let reports = parse_scan_root_reports(&stdout);
+        assert_eq!(reports.len(), roots.len());
+        assert!(reports[0].skipped.as_ref().unwrap().ends_with(" missing"));
+        assert_eq!(reports[2].resolved, reports[3].resolved);
+        for path in [unrelated, source, nested_artifact] {
+            assert_eq!(std::fs::read(path.join("sentinel")).unwrap(), b"preserved");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn combined_inventory_includes_an_exact_registered_managed_target_root() {
+        use std::process::Command;
+
+        let retained = tempfile::tempdir().unwrap().keep();
+        let configured = retained.join("projects");
+        let temporary = retained.join("worker-temp");
+        let target = retained.join("off-root/.rch-target-w-pool-direct");
+        let nested = target.join(".rch-target-w-pool-nested");
+        for directory in [&configured, &temporary, &nested] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(target.join("artifact.o"), b"preserved").unwrap();
+
+        // Source-authority records contain exact auxiliary target pools as
+        // well as source mirrors. Discovery must inspect the root itself when
+        // its name is managed; excluding depth zero would hide these pools.
+        // This remains only inventory: the usual live-process, source-claim
+        // and idle checks separately decide whether a target can be removed.
+        let mut roots = crate::gc_roots::derive_gc_roots(
+            &crate::remediation_config::PooledTargetConfig {
+                remote_base: configured.to_str().unwrap().to_string(),
+                ..Default::default()
+            },
+            &[],
+        );
+        roots
+            .extend_source_claim_roots(&crate::gc_roots::SourceClaimRootsInventory {
+                schema_version: crate::gc_roots::SOURCE_CLAIM_ROOTS_SCHEMA_VERSION,
+                roots: vec![target.to_str().unwrap().to_string()],
+            })
+            .unwrap();
+        let command = enumerate_targets_command_for_roots(&roots.scan_bases()).unwrap();
+        let output = Command::new("sh")
+            .args(["-c", &command])
+            .env("TMPDIR", &temporary)
+            .env("RCH_WKR_BIN", retained.join("absent-worker"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let entries = parse_target_entries(&stdout);
+        assert_eq!(entries.len(), 1, "{stdout}");
+        assert_eq!(
+            entries[0].path,
+            std::fs::canonicalize(&target).unwrap().to_str().unwrap()
+        );
+        assert!(
+            nested.is_dir(),
+            "managed target discovery must prune its contents"
+        );
+        assert_eq!(
+            std::fs::read(target.join("artifact.o")).unwrap(),
+            b"preserved"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn combined_sweep_keeps_independent_roots_under_their_individual_cap() {
+        use std::process::Command;
+
+        let retained = tempfile::tempdir().unwrap().keep();
+        let temporary = retained.join("worker-temp");
+        std::fs::create_dir(&temporary).unwrap();
+        let roots = [retained.join("first"), retained.join("second")];
+        let targets = roots
+            .iter()
+            .map(|root| root.join("project/.rch-target-w-pool-cache"))
+            .collect::<Vec<_>>();
+        let mut sizes = Vec::new();
+        for target in &targets {
+            std::fs::create_dir_all(target).unwrap();
+            std::fs::write(target.join("artifact.o"), vec![b'x'; 80 * 1024]).unwrap();
+            let output = Command::new("du").arg("-sk").arg(target).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            sizes.push(
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap(),
+            );
+        }
+        let budget = sizes.iter().copied().max().unwrap() + 1;
+        assert!(sizes.iter().sum::<u64>() > budget);
+        let bases = roots
+            .iter()
+            .map(|root| root.to_str().unwrap())
+            .collect::<Vec<_>>();
+        let command = worker_sweep_script(
+            &bases,
+            60,
+            None,
+            Some(budget),
+            None,
+            retained.join("claims-v1").to_str().unwrap(),
+        );
+        let output = Command::new("sh")
+            .args(["-c", &command])
+            .env("TMPDIR", &temporary)
+            .env("RCH_WKR_BIN", retained.join("absent-worker"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(parse_worker_reap_metrics(&stdout), Some((0, 0)));
+        assert!(
+            !stdout.contains("RCH_REAP_CAP initial"),
+            "separate root budgets must not turn into one shared budget: {stdout}"
+        );
+        assert_eq!(stdout.matches("RCH_GC_GATES ").count(), 1);
+        for target in targets {
+            assert!(target.join("artifact.o").is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn combined_inventory_does_not_trim_a_physical_alias_into_another_root() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let retained = tempfile::tempdir().unwrap().keep();
+        let ordinary = retained.join("physical");
+        let with_newline = retained.join("physical\n");
+        let alias = retained.join("alias");
+        let temporary = retained.join("worker-temp");
+        for root in [&ordinary, &with_newline] {
+            let target = root.join(".rch-target-w-pool-cache");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("sentinel"), b"preserved").unwrap();
+        }
+        std::fs::create_dir(&temporary).unwrap();
+        symlink(&with_newline, &alias).unwrap();
+        let command =
+            enumerate_targets_command_for_roots(&[alias.to_str().unwrap().to_string()]).unwrap();
+        let output = Command::new("sh")
+            .args(["-c", &command])
+            .env("TMPDIR", &temporary)
+            .env("RCH_WKR_BIN", retained.join("absent-worker"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Since 40d410c8 a resolved root containing a newline aborts the whole
+        // discovery instead of being trimmed into its sibling and inventoried.
+        assert!(!output.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stderr.contains("RCH_GC_DISCOVERY_INCOMPLETE"),
+            "{stdout}\n{stderr}"
+        );
+        assert!(!stdout.contains("RCH_GC_ROOT resolved"), "{stdout}");
+        assert!(parse_target_entries(&stdout).is_empty(), "{stdout}");
+        for root in [ordinary, with_newline] {
+            assert_eq!(
+                std::fs::read(root.join(".rch-target-w-pool-cache/sentinel")).unwrap(),
+                b"preserved"
+            );
+        }
+    }
+
+    #[test]
     fn parse_worker_reap_metrics_roundtrips() {
         let out = "noise\nRCH_WORKER_REAP_METRICS removed=3 freed_kb=204800\n";
         assert_eq!(parse_worker_reap_metrics(out), Some((3, 204_800)));
@@ -4741,7 +6798,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
     fn rm_failures_are_captured_in_tagged_contexts_only() {
         // Tagged sweep bodies capture rm stderr into an ERR event…
         let tagged = reap_loop_body_with_event(720, None, "removed", "freed_kb", Some("ttl"));
-        assert!(tagged.contains("RCH_REAP_ERR ttl"));
+        assert!(tagged.contains("RCH_REAP_ERR_V2 %s %s %s %s"));
         assert!(!tagged.contains("rm -rf -- \"$d\" 2>/dev/null"));
         // …while the untagged hook body keeps its historical silent shape.
         let untagged = reap_loop_body(720, None, "removed", "freed_kb");
@@ -4750,7 +6807,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
 
         // The cap pass captures failures and accounts totals.
         let cmd = worker_sweep_command("/data/projects", 720, None, Some(1024));
-        assert!(cmd.contains("RCH_REAP_ERR cap"));
+        assert!(cmd.contains("RCH_REAP_ERR_V2 %s %s %s %s"));
         assert!(cmd.contains("RCH_REAP_CAP initial_kb=%s cap_kb=1024"));
         assert!(cmd.contains("RCH_REAP_CAP final_kb=%s"));
         // Cap skips now speak the parseable `RCH_GC_SKIP <trigger> <reason>
@@ -4761,13 +6818,355 @@ flock -n "$__gc_source_registry/metadata.lock" true;
 
     #[test]
     fn parse_reap_errors_reads_trigger_path_and_message() {
-        let out = "RCH_REAP_RM 5 ttl /data/projects/r/.rch-target-w-job-1\n\
-                   RCH_REAP_ERR cap /data/projects/r/.rch-target-w-pool-x :: rm: cannot remove 'x': Permission denied\n\
-                   garbage\n";
-        let errors = parse_reap_errors(out);
+        let path = "/data/projects/r/.rch-target-w-pool-x";
+        let out = format!(
+            "RCH_REAP_RM 5 ttl /data/projects/r/.rch-target-w-job-1\n\
+                   RCH_REAP_ERR_V2 cap {} {path} rm: cannot remove 'x': Permission denied\n\
+                   garbage\n",
+            path.len()
+        );
+        let errors = parse_reap_errors(&out);
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].trigger, "cap");
         assert_eq!(errors[0].path, "/data/projects/r/.rch-target-w-pool-x");
         assert!(errors[0].message.contains("Permission denied"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_error_records_are_byte_framed_and_read_only() {
+        let path = r#"/tmp/é :: ' " $HOME \t/.rch-target-w-pool-key "#;
+        let message = format!("cannot remove {path} :: permission denied");
+        let script = format!("d=$1; __rmerr=$2; {}", reap_error_event("cap"));
+        assert!(!script.contains("rm -"));
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "literal-error", path, &message])
+            .env("LC_ALL", "C.UTF-8")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let errors = parse_reap_errors(&String::from_utf8(output.stdout).unwrap());
+        assert_eq!(
+            errors,
+            [ReapError {
+                trigger: "cap".into(),
+                path: path.into(),
+                message
+            }]
+        );
+        for malformed in [
+            "RCH_REAP_ERR_V2 cap 100 /tmp/short message",
+            "RCH_REAP_ERR_V2 cap 0  message",
+            "RCH_REAP_ERR_V2 cap 1 éx message",
+            "RCH_REAP_ERR_V2 cap 2 /xmissing-separator",
+            "RCH_REAP_ERR_V2 cap invalid /tmp/path message",
+        ] {
+            assert!(parse_reap_errors(malformed).is_empty(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn literal_path_reports_never_trim_trailing_spaces() {
+        let path = r#"/tmp/it's "quoted" $HOME \t *?[root]/.rch-target-w-pool-key "#;
+        let output = format!(
+            "RCH_REAP_RM 12 cap {path}\n\
+             RCH_GC_SKIP cap gate {path}\n\
+             RCH_TARGET_ENTRY 1000000000 12 free held {path}\n\
+             RCH_TARGET_ENTRY 1000000000 12 {path}\n\
+             RCH_GC_ROOT base {path}\n\
+             RCH_GC_ROOT resolved {path}\n\
+             RCH_GC_ROOT tmp {path}\n\
+             RCH_GC_CLAIM keep open-handle 600 abc {path}\n"
+        );
+        assert_eq!(parse_reap_events(&output)[0].path, path);
+        assert_eq!(parse_gc_skips(&output)[0].path, path);
+        let entries = parse_target_entries(&output);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.path == path));
+        let report = parse_scan_roots(&output);
+        assert_eq!(report.requested.as_deref(), Some(path));
+        assert_eq!(report.resolved.as_deref(), Some(path));
+        assert_eq!(report.temp_base.as_deref(), Some(path));
+        assert_eq!(parse_gc_claim_reports(&output).1[0].path, path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_source_trees_census_reports_claimed_and_unclaimed_without_deleting() {
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("rch-base");
+        let registry = tmp.path().join("claims-v1");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&registry).unwrap();
+
+        let unclaimed = base.join("source-content-pair-aaaa1111.retained-101-deadbeef");
+        std::fs::create_dir_all(&unclaimed).unwrap();
+        std::fs::write(unclaimed.join(".rch-retention-v1"), b"retained\n").unwrap();
+        std::fs::write(unclaimed.join("payload.bin"), vec![b'x'; 4096]).unwrap();
+
+        let claimed = base.join("source-content-pair-bbbb2222.retained-202-cafef00d");
+        std::fs::create_dir_all(&claimed).unwrap();
+        std::fs::write(claimed.join(".rch-retention-v1"), b"retained\n").unwrap();
+        std::fs::write(
+            registry.join("202-cafef00d.0123456789abcdef.claim"),
+            format!("{}\n", claimed.display()),
+        )
+        .unwrap();
+
+        let cmd = retained_source_trees_census_command_with_registry(
+            base.to_str().unwrap(),
+            registry.to_str().unwrap(),
+        );
+        assert!(
+            !cmd.contains("rm ") && !cmd.contains("rmdir") && !cmd.contains("-delete"),
+            "retained source census must be strictly read-only: {cmd}"
+        );
+
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("retained source census should execute");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let (status, reports) = parse_retained_source_reports(&stdout);
+        assert_eq!(status.as_deref(), Some("ok"));
+        assert_eq!(reports.len(), 2, "stdout: {stdout}");
+
+        let unclaimed_canon = std::fs::canonicalize(&unclaimed).unwrap();
+        let claimed_canon = std::fs::canonicalize(&claimed).unwrap();
+        let unclaimed_entry = reports
+            .iter()
+            .find(|r| std::path::Path::new(&r.path) == unclaimed_canon)
+            .expect("unclaimed entry present");
+        assert_eq!(unclaimed_entry.verdict, "unclaimed-preview");
+        assert_eq!(unclaimed_entry.reason, "retention-v1");
+        assert!(unclaimed_entry.kb > 0);
+
+        let claimed_entry = reports
+            .iter()
+            .find(|r| std::path::Path::new(&r.path) == claimed_canon)
+            .expect("claimed entry present");
+        assert_eq!(claimed_entry.verdict, "keep");
+        assert_eq!(claimed_entry.reason, "active-claim");
+
+        // Both directories must still exist intact after the census.
+        assert!(unclaimed.exists());
+        assert!(claimed.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enumerate_metadata_distinguishes_recent_and_expired_pools_and_bsd_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("projects");
+        let tmpbase = tmp.path().join("scratch");
+        std::fs::create_dir_all(&tmpbase).unwrap();
+
+        let recent_pool = base
+            .join("frankensonos")
+            .join(".rch-target-mminiold-pool-recent");
+        let expired_pool = base
+            .join("frankensonos")
+            .join(".rch-target-mminiold-pool-expired");
+        std::fs::create_dir_all(recent_pool.join("nested")).unwrap();
+        std::fs::create_dir_all(expired_pool.join("nested")).unwrap();
+
+        let recent_file = recent_pool.join("nested/artifact.rlib");
+        let expired_file = expired_pool.join("nested/artifact.rlib");
+        std::fs::write(&recent_file, vec![b'r'; 6 * 1024]).unwrap();
+        std::fs::write(&expired_file, vec![b'e'; 10 * 1024]).unwrap();
+
+        let now = SystemTime::now();
+        let now_unix = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        // 5.04 days old (435,872 seconds), strictly below the 168h (604,800s) pooled window.
+        let recent_mtime = now - Duration::from_secs(435_872);
+        let older_mtime = now - Duration::from_secs(8 * DAY);
+        for (root, nested, file, mtime) in [
+            (
+                &recent_pool,
+                recent_pool.join("nested"),
+                &recent_file,
+                recent_mtime,
+            ),
+            (
+                &expired_pool,
+                expired_pool.join("nested"),
+                &expired_file,
+                older_mtime,
+            ),
+        ] {
+            std::fs::File::open(file)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            std::fs::File::open(nested)
+                .unwrap()
+                .set_modified(older_mtime)
+                .unwrap();
+            std::fs::File::open(root)
+                .unwrap()
+                .set_modified(older_mtime)
+                .unwrap();
+        }
+
+        // 1. Native enumeration pass:
+        let cmd = enumerate_targets_command(base.to_str().unwrap());
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env("TMPDIR", &tmpbase)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let entries = parse_target_entries(&String::from_utf8_lossy(&out.stdout));
+        let recent_entry = entries
+            .iter()
+            .find(|e| e.path.ends_with(".rch-target-mminiold-pool-recent"))
+            .expect("recent pool enumerated");
+        let expired_entry = entries
+            .iter()
+            .find(|e| e.path.ends_with(".rch-target-mminiold-pool-expired"))
+            .expect("expired pool enumerated");
+        assert!(recent_entry.kb >= 6);
+        assert!(expired_entry.kb >= 10);
+
+        let mut recent_eval = recent_entry.clone();
+        recent_eval.open_handles = GateEvidence::Free;
+        recent_eval.live_process = GateEvidence::Free;
+        let mut expired_eval = expired_entry.clone();
+        expired_eval.open_handles = GateEvidence::Free;
+        expired_eval.live_process = GateEvidence::Free;
+
+        assert!(
+            matches!(
+                evaluate_gc_candidate(&recent_eval, now_unix, &policy()),
+                GcVerdict::Keep(GcKeepReason::TooYoung { .. })
+            ),
+            "5.04-day-old pooled target must be kept under 168h retention: {recent_eval:?}"
+        );
+        assert_eq!(
+            evaluate_gc_candidate(&expired_eval, now_unix, &policy()),
+            GcVerdict::Collect,
+            "8-day-old pooled target must be collectible under 168h retention: {expired_eval:?}"
+        );
+
+        // 2. BSD fallback (`find` lacks `-printf`, `stat -f '%m %z'` used) and >32-bit KiB:
+        let shim_bin = tmp.path().join("bsd-shims");
+        std::fs::create_dir_all(&shim_bin).unwrap();
+        let find_shim = shim_bin.join("find");
+        std::fs::write(
+            &find_shim,
+            "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = \"-printf\" ] && exit 1; done\nfor real in /usr/bin/find /bin/find; do [ -x \"$real\" ] && exec \"$real\" \"$@\"; done\nexit 127\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&find_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gfind_shim = shim_bin.join("gfind");
+        std::fs::write(&gfind_shim, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&gfind_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stat_shim = shim_bin.join("stat");
+        std::fs::write(
+            &stat_shim,
+            "#!/bin/sh\nif [ \"$1\" = \"-f\" ] && [ \"$2\" = \"%m %z\" ]; then\n  shift 2\n  for real in /usr/bin/stat /bin/stat; do\n    if [ -x \"$real\" ]; then\n      if \"$real\" -c '%Y %s' \"$1\" >/dev/null 2>&1; then exec \"$real\" -c '%Y %s' \"$@\"; else exec \"$real\" -f '%m %z' \"$@\"; fi\n    fi\n  done\nfi\nfor real in /usr/bin/stat /bin/stat; do [ -x \"$real\" ] && exec \"$real\" \"$@\"; done\nexit 127\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stat_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bsd_script = format!("{ENUMERATE_METADATA_FRAGMENT}\n__gc_enumerate_metadata \"$1\"");
+        let bsd_recent = Command::new("sh")
+            .args(["-c", &bsd_script, "bsd-meta"])
+            .arg(&recent_pool)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    shim_bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .unwrap();
+        assert!(bsd_recent.status.success(), "{bsd_recent:?}");
+        let bsd_tokens: Vec<u64> = String::from_utf8_lossy(&bsd_recent.stdout)
+            .split_whitespace()
+            .map(|tok| tok.parse::<u64>().unwrap())
+            .collect();
+        assert_eq!(bsd_tokens.len(), 2);
+        assert_eq!(bsd_tokens[0], recent_entry.newest_mtime_unix);
+        assert!(bsd_tokens[1] >= 6);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enumerate_metadata_refuses_partial_empty_and_malformed_observations() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        // Rust parser and evaluator refuse zero/epoch timestamps:
+        assert!(
+            parse_target_entries("RCH_TARGET_ENTRY 0 4096 free free /data/p/.rch-target\n")
+                .is_empty()
+        );
+        let zero_entry = RemoteTargetEntry {
+            newest_mtime_unix: 0,
+            kb: 4096,
+            path: POOL.to_string(),
+            open_handles: GateEvidence::Free,
+            live_process: GateEvidence::Free,
+        };
+        assert_eq!(
+            evaluate_gc_candidate(&zero_entry, NOW, &policy()),
+            GcVerdict::Keep(GcKeepReason::GateUnavailable("mtime"))
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = tmp.path().join(".rch-target-w1-pool-abc");
+        std::fs::create_dir_all(&pool).unwrap();
+        std::fs::write(pool.join("artifact.o"), b"xxxx").unwrap();
+
+        let script = format!("{ENUMERATE_METADATA_FRAGMENT}\n__gc_enumerate_metadata \"$1\"");
+
+        // Missing directory fails closed:
+        let missing = Command::new("sh")
+            .args(["-c", &script, "meta-missing"])
+            .arg(tmp.path().join("does-not-exist"))
+            .output()
+            .unwrap();
+        assert!(!missing.status.success());
+
+        // Partial `find` failure (prints one valid row then exits 1) fails closed:
+        let shim_bin = tmp.path().join("fail-shims");
+        std::fs::create_dir_all(&shim_bin).unwrap();
+        let find_shim = shim_bin.join("find");
+        std::fs::write(
+            &find_shim,
+            "#!/bin/sh\nif [ \"$2\" = \"-maxdepth\" ]; then exit 0; fi\nprintf '1800000000 4096\\n'\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&find_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let partial = Command::new("sh")
+            .args(["-c", &script, "meta-partial"])
+            .arg(&pool)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    shim_bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            !partial.status.success(),
+            "partial find failure must not emit metadata: {partial:?}"
+        );
+        assert!(partial.stdout.is_empty());
     }
 }

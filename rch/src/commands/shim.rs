@@ -78,9 +78,26 @@ use crate::ui::theme::StatusIndicator;
 ///
 /// `7` preserves caller RCH_REQUIRE_REMOTE values and marks only the shim's
 /// default injection, bound to the exec process, for safe speed-gate admission.
-/// `8` refuses known build/test fallback when the router is missing under
-/// strict install policy; explicit remote-only also overrides local IDE hints.
-const SHIM_VERSION: &str = "8";
+///
+/// `8` routes package verification and explicit publish dry-runs through RCH.
+/// Actual publication and ambiguous/non-verification arguments remain local.
+///
+/// `9` refuses a bare caller-set `RCH_CARGO_WRAPPER_BYPASS=1` when
+/// `RCH_REQUIRE_REMOTE` is enabled unless accompanied by `RCH_CARGO_WRAPPER_ORIGIN=rch`
+/// (bd-h6y17), preventing agents from bypassing RCH on dispatchers via env var.
+///
+/// `10` keeps Cargo single-file Rust packages out of remote manifest planning.
+/// These use capped local execution unless the caller explicitly requires
+/// remote execution, in which case they fail before contacting the daemon.
+///
+/// `11` also recognizes the short manifest selector (`-m`), including attached
+/// paths and grouped short options, before sending a build to RCH.
+///
+/// `14` keeps explicit Cargo artifact exports with their caller.
+///
+/// `15` preserves strict missing-router and explicit remote-only policy across
+/// the native frontend, local hints, and the expanded Cargo routing grammar.
+const SHIM_VERSION: &str = "15";
 
 /// Marker line embedded in the generated shim, used to recognize an rch-managed
 /// file (vs. a hand-rolled or unrelated `cargo` on `PATH`) and read its version.
@@ -136,13 +153,21 @@ fn shim_refusal_policy(default_strict: bool) -> String {
     format!(
         r#"rch_shim_requested=0
 case "${{RCH_REQUIRE_REMOTE-}}" in
-  1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) rch_shim_requested=1 ;;
+  1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]|[Ee][Nn][Aa][Bb][Ll][Ee][Dd]) rch_shim_requested=1 ;;
 esac
 rch_shim_required=$rch_shim_requested
 if [ "${{RCH_REQUIRE_REMOTE+x}}" != x ]; then rch_shim_required={default}; fi
+rch_shim_owned_bypass=0
+if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" = 1 ] && [ "${{RCH_CARGO_WRAPPER_ORIGIN:-}}" = rch ]; then
+  rch_shim_owned_bypass=1
+fi
 rch_shim_refuse() {{
   printf 'rch shim: remote required; refusing local build (%s)\n' "$1" >&2
   exit 103
+}}
+rch_shim_refuse_bypass() {{
+  echo 'rch shim: refusing caller-set RCH_CARGO_WRAPPER_BYPASS=1 while RCH_REQUIRE_REMOTE is enabled; set [general] force_local = true in .rch/config.toml for repos that must build locally' >&2
+  exit 1
 }}
 "#,
         default = u8::from(default_strict)
@@ -151,31 +176,190 @@ rch_shim_refuse() {{
 
 /// One bounded argv classifier for PATH and absolute-toolchain frontends.
 /// It inspects a function-local copy; it never mutates the executed argv.
-fn cargo_shim_classifier() -> &'static str {
-    r#"find_subcommand() {
+fn cargo_shim_classifier() -> String {
+    [
+        CARGO_LOCAL_EFFECT,
+        r#"package_verification() {
+  rch_packaging_command=$1
+  shift
+  rch_packaging_dry_run=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run|-n) rch_packaging_dry_run=1; shift ;;
+      --workspace|--allow-dirty|--no-metadata|--exclude-lockfile|\
+      --all-features|--no-default-features|--keep-going|\
+      --locked|--offline|--frozen|--verbose|-v|-vv|-vvv|--quiet|-q)
+        shift ;;
+      --index|--registry|--token|--color|--config|-Z|-C|\
+      -p|--package|--exclude|-F|--features|-j|--jobs|--target|\
+      --target-dir|-m|--manifest-path|--lockfile-path|--message-format)
+        [ "$#" -ge 2 ] || return 1
+        case "$2" in ''|-*) return 1 ;; esac
+        shift 2 ;;
+      --index=?*|--registry=?*|--token=?*|--color=?*|--config=?*|\
+      -Z=?*|-C=?*|-p=?*|--package=?*|--exclude=?*|-F=?*|--features=?*|\
+      -j=?*|--jobs=?*|--target=?*|--target-dir=?*|-m=?*|\
+      --manifest-path=?*|--lockfile-path=?*|--message-format=?*|\
+      -j?*|-p?*|-F?*|-m?*|-Z?*) shift ;;
+      *) return 1 ;;
+    esac
+  done
+  [ "$rch_packaging_command" = package ] || [ "$rch_packaging_dry_run" = 1 ]
+}
+find_subcommand() {
   rch_subcommand=
+  rch_local_effect=0
+  rch_packaging=0
+  rch_packaging_globals=1
   case "${1:-}" in +?*) shift ;; esac
   while [ "$#" -gt 0 ]; do
     case "$1" in
       -v|-vv|-vvv|--verbose|-q|--quiet|--locked|--offline|--frozen) shift ;;
       --color|--config|-Z|-C)
         [ "$#" -ge 2 ] || return 0
+        case "$2" in ''|-*) rch_packaging_globals=0 ;; esac
         shift 2 ;;
       --color=?*|--config=?*|-Z?*|-C?*) shift ;;
-      --) shift; break ;;
+      --) rch_packaging_globals=0; shift; break ;;
       -*) return 0 ;;
       *) break ;;
     esac
   done
   rch_subcommand="${1:-}"
+  cargo_needs_local_effect "$@" && rch_local_effect=1
+  case "$rch_subcommand" in
+    package|publish)
+      if [ "$rch_packaging_globals" = 1 ] && package_verification "$@"; then
+        rch_packaging=1
+      fi ;;
+  esac
 }
 find_subcommand "$@"
 rch_shim_build=0
 case "$rch_subcommand" in
   build|b|test|t|check|c|clippy|bench|doc|nextest|run|r|zigbuild|xwin) rch_shim_build=1 ;;
+  package|publish) rch_shim_build=$rch_packaging ;;
 esac
-"#
+"#,
+    ]
+    .join("\n")
 }
+/// Shared argv prefilter for both Cargo entrypoints. It mirrors the shared
+/// classifier's single-file and artifact-export exclusions without starting RCH for every Cargo
+/// call. Option values and test/program arguments are not routing flags.
+/// -Zscript only enables the feature; a .rs manifest/command selects a script.
+fn cargo_local_path_routing(command_prefix: &str) -> String {
+    format!(
+        r#"# RFC 3424 single-file packages have no remotely plannable Cargo.toml.
+cargo_needs_local_path() {{
+  rch_script_subcommand=0
+  rch_export_build=0
+  rch_local_path_reason='Cargo single-file Rust packages are not supported remotely'
+  case "${{1:-}}" in +?*) shift ;; esac
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --)
+        [ "$rch_script_subcommand" = 0 ] || return 1
+        shift ;;
+      --manifest-path)
+        [ "$#" -ge 2 ] || return 1
+        case "$2" in *.rs) return 0 ;; esac
+        shift 2 ;;
+      --manifest-path=*.rs) return 0 ;;
+      --artifact-dir|--out-dir|--artifact-dir=*|--out-dir=*)
+        if [ "$rch_export_build" = 1 ]; then
+          rch_local_path_reason="Cargo ${{1%%=*}} requires a caller-local artifact directory"
+          return 0
+        fi
+        case "$1" in
+          *=*) shift ;;
+          *) [ "$#" -ge 2 ] || return 1; shift 2 ;;
+        esac ;;
+      --color|--config|-Z|-C|-p|--package|--exclude|-F|--features|-j|--jobs|\
+      --target|--target-dir|--build-dir|--lockfile-path|--message-format|\
+      --bin|--example|--test|--bench|--profile|--crate-type|\
+      --index|--registry|--token)
+        [ "$#" -ge 2 ] || return 1
+        shift 2 ;;
+      --*) shift ;;
+      -?*)
+        # Cargo permits -mfile.rs, -m=file.rs, and groups like -vvm file.rs.
+        # Stop at a value-taking option: an m inside -F/-p/-Z values is data.
+        rch_script_flags=${{1#-}}
+        while :; do
+          case "$rch_script_flags" in
+            [qvrnlhV]*) rch_script_flags=${{rch_script_flags#?}} ;;
+            m)
+              [ "$#" -ge 2 ] || return 1
+              case "$2" in *.rs) return 0 ;; esac
+              shift
+              break ;;
+            m*.rs) return 0 ;;
+            Z|C|p|F|j|o|E|P)
+              [ "$#" -ge 2 ] || return 1
+              shift
+              break ;;
+            *) break ;;
+          esac
+        done
+        shift ;;
+      -*|+*) shift ;;
+      *)
+        if [ "$rch_script_subcommand" = 0 ]; then
+          case "$1" in
+            *.rs) return 0 ;;
+            build|b|zigbuild) rch_export_build=1 ;;
+            xwin) [ "${{2:-}}" = build ] && rch_export_build=1 ;;
+          esac
+          rch_script_subcommand=1
+        fi
+        shift ;;
+    esac
+  done
+  return 1
+}}
+if cargo_needs_local_path {command_prefix}"$@"; then
+  # The installation's default remote policy applies only to supported builds.
+  # A caller's explicit remote-only request still forbids local compilation.
+  case "${{RCH_REQUIRE_REMOTE:-}}" in
+    ""|0|false|FALSE|no|NO|off|OFF) exec_local "$@" ;;
+    *)
+      echo "rch shim: $rch_local_path_reason; refusing local execution while RCH_REQUIRE_REMOTE is enabled" >&2
+      exit 1 ;;
+  esac
+fi
+"#
+    )
+}
+
+/// Shell prefilter shared by the Cargo and direct Clippy shims. It sees
+/// expanded argv starting at the subcommand. The shims use the caller's
+/// remote-only setting here, before installing their default for builds.
+const CARGO_LOCAL_EFFECT: &str = r#"cargo_needs_local_effect() {
+  case "${1:-}" in
+    clippy) rch_effect_option=--fix ;;
+    xwin)
+      [ "${2:-}" = clippy ] || return 1
+      shift
+      rch_effect_option=--fix ;;
+    doc|rustdoc) rch_effect_option=--open ;;
+    *) return 1 ;;
+  esac
+  shift
+  for rch_effect_arg in "$@"; do
+    case "$rch_effect_arg" in
+      --) break ;;
+      "$rch_effect_option")
+        case "${RCH_REQUIRE_REMOTE:-}" in
+          ""|0|false|FALSE|no|NO|off|OFF) return 0 ;;
+          *)
+            echo "rch shim: $rch_effect_option requires local execution, but RCH_REQUIRE_REMOTE is enabled" >&2
+            exit 1 ;;
+        esac ;;
+    esac
+  done
+  return 1
+}"#;
 
 /// Render the `cargo-clippy` shim.
 ///
@@ -193,6 +377,7 @@ esac
 fn cargo_clippy_shim_body(require_remote: bool) -> String {
     let offload = shim_offload(require_remote, "cargo clippy");
     let policy = shim_refusal_policy(require_remote);
+    let script_routing = cargo_local_path_routing("clippy ");
     format!(
         r##"#!/bin/sh
 # rch cargo-clippy shim — MANAGED FILE, edit via `rch shim install`.
@@ -209,7 +394,7 @@ REAL="${{RCH_SHIM_REAL_CARGO_CLIPPY:-$HOME/.cargo/bin/cargo-clippy}}"
 # here is the only reliable cap. An explicitly-set CARGO_BUILD_JOBS always wins;
 # tune the default with RCH_LOCAL_MAX_JOBS.
 exec_local() {{
-  if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" != 1 ] && [ "$rch_shim_requested" = 1 ]; then
+  if [ "$rch_shim_owned_bypass" != 1 ] && [ "$rch_shim_requested" = 1 ]; then
     rch_shim_refuse 'local clippy placement conflicts with RCH_REQUIRE_REMOTE'
   fi
   if [ -z "${{CARGO_BUILD_JOBS:-}}" ]; then
@@ -218,16 +403,32 @@ exec_local() {{
   fi
   exec "$REAL" "$@"
 }}
-if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" = "1" ] || [ "${{RCH_SHIM_LOCAL_IDE:-}}" = "1" ]; then
+if [ "$rch_shim_owned_bypass" = 1 ]; then
   exec_local "$@"
 fi
-if ! command -v rch >/dev/null 2>&1; then
-  [ "$rch_shim_required" != 1 ] || rch_shim_refuse 'rch executable unavailable'
+if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" = "1" ]; then
+  [ "$rch_shim_required" != 1 ] || rch_shim_refuse_bypass
+  exec_local "$@"
+fi
+if [ "${{RCH_SHIM_LOCAL_IDE:-}}" = 1 ]; then
   exec_local "$@"
 fi
 # Invoked BY cargo as a subcommand (`cargo-clippy clippy ...`): the outer cargo
 # already made the offload decision, so never re-enter rch here.
+{CARGO_LOCAL_EFFECT}
 if [ "${{1:-}}" = "clippy" ]; then
+  # Enforce explicit remote-only policy even for the delegated argv form.
+  cargo_needs_local_effect "$@"
+  exec_local "$@"
+fi
+{script_routing}
+if cargo_needs_local_effect clippy "$@"; then
+  # cargo-clippy consumes argv[1] as the Cargo subcommand, including when
+  # the executable was invoked directly and needs that word supplied.
+  exec_local clippy "$@"
+fi
+if ! command -v rch >/dev/null 2>&1; then
+  [ "$rch_shim_required" != 1 ] || rch_shim_refuse 'rch executable unavailable'
   exec_local "$@"
 fi
 # Direct invocation — normalize to `cargo clippy` and offload.
@@ -249,6 +450,7 @@ fn cargo_shim_body(require_remote: bool) -> String {
     let offload = shim_offload(require_remote, "cargo");
     let policy = shim_refusal_policy(require_remote);
     let classifier = cargo_shim_classifier();
+    let script_routing = cargo_local_path_routing("");
     format!(
         r##"#!/bin/sh
 # rch cargo shim — MANAGED FILE, edit via `rch shim install`.
@@ -309,7 +511,7 @@ resolve_real() {{
 # here is the only reliable cap. An explicitly-set CARGO_BUILD_JOBS always wins;
 # tune the default with RCH_LOCAL_MAX_JOBS.
 exec_local() {{
-  if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" != 1 ] && [ "$rch_shim_build" = 1 ] && [ "$rch_shim_requested" = 1 ]; then
+  if [ "$rch_shim_owned_bypass" != 1 ] && [ "$rch_shim_build" = 1 ] && [ "$rch_shim_requested" = 1 ]; then
     rch_shim_refuse 'local Cargo placement conflicts with RCH_REQUIRE_REMOTE'
   fi
   if [ -z "${{CARGO_BUILD_JOBS:-}}" ]; then
@@ -333,7 +535,8 @@ exec_local() {{
         exit 127
       fi
       RCH_CARGO_WRAPPER_BYPASS=1
-      export RCH_CARGO_WRAPPER_BYPASS
+      RCH_CARGO_WRAPPER_ORIGIN=rch
+      export RCH_CARGO_WRAPPER_BYPASS RCH_CARGO_WRAPPER_ORIGIN
       exec rustup run "$selected_toolchain" cargo "$@" ;;
   esac
   resolve_real
@@ -351,10 +554,16 @@ exec_local() {{
 }}
 # Trusted worker/re-exec loop-break; explicit remote policy is enforced before
 # any other local build path. Ordinary non-build queries remain available.
+if [ "$rch_shim_owned_bypass" = 1 ]; then
+  exec_local "$@"
+fi
 if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" = "1" ]; then
+  [ "$rch_shim_required" != 1 ] || rch_shim_refuse_bypass
   exec_local "$@"
 fi
 # This operator hint may override the install default, not an explicit request.
+{script_routing}
+[ "$rch_local_effect" = 1 ] && exec_local "$@"
 if [ "${{RCH_SHIM_LOCAL_IDE:-}}" = "1" ]; then
   exec_local "$@"
 fi
@@ -393,9 +602,35 @@ for a in "$@"; do
       exec_local "$@" ;;
   esac
 done
-# Eligibility/topology still belong to RCH; classification changed no argv.
-case "$rch_shim_build" in
-  1)
+# A build that names no manifest, run where neither the working directory nor
+# any ancestor holds a Cargo.toml, can only end in cargo's "could not find
+# `Cargo.toml`". Let the real cargo say that at once, instead of reserving a
+# worker for a retryable RCH-E415 about a manifest that does not exist
+# (bd-y6jtw). Anything that can point cargo elsewhere (a manifest path, -C, any
+# -Z flag) keeps the RCH route, and argv after `--` belongs to the program.
+manifest_unreachable() {{
+  for a in "$@"; do
+    case "$a" in
+      --) break ;;
+      --manifest-path|--manifest-path=*|-m|-m?*|-C|-C?*|-Z|-Z?*) return 1 ;;
+    esac
+  done
+  rch_manifest_dir=$(pwd -P 2>/dev/null) || return 1
+  while [ -n "$rch_manifest_dir" ]; do
+    [ -e "$rch_manifest_dir/Cargo.toml" ] && return 1
+    [ "$rch_manifest_dir" = / ] && return 0
+    rch_manifest_dir=${{rch_manifest_dir%/*}}
+    [ -n "$rch_manifest_dir" ] || rch_manifest_dir=/
+  done
+  return 1
+}}
+case "$rch_subcommand" in
+  build|b|test|t|check|c|clippy|bench|doc|nextest|run|r|zigbuild|xwin)
+    manifest_unreachable "$@" && exec_local "$@"
+    {offload} ;;
+  package|publish)
+    [ "$rch_packaging" = 1 ] || exec_local "$@"
+    manifest_unreachable "$@" && exec_local "$@"
     {offload} ;;
   *)
     exec_local "$@" ;;
@@ -720,7 +955,12 @@ fn cargo_interception_in(path: &std::ffi::OsStr, shim: &Path, cwd: &Path) -> Int
 /// resolution of shim v4 (same 2026-08-30 nightly-renamed-cargo incident).
 /// `4` refuses known builds when the canonical frontend is missing, unless
 /// explicitly opted out, and lets an intact frontend own its install policy.
-const TOOLCHAIN_WRAP_VERSION: &str = "4";
+///
+/// `5` requires `RCH_CARGO_WRAPPER_ORIGIN=rch` on `RCH_CARGO_WRAPPER_BYPASS=1`
+/// before bypassing `$SHIM` when `$SHIM` is installed, so a bare caller-set
+/// `RCH_CARGO_WRAPPER_BYPASS=1` on an absolute toolchain cargo still passes
+/// through `$SHIM`'s `RCH_REQUIRE_REMOTE` gate (bd-h6y17).
+const TOOLCHAIN_WRAP_VERSION: &str = "5";
 
 /// Marker identifying an rch-managed toolchain wrapper (vs. the real binary).
 const TOOLCHAIN_MARKER: &str = "# rch-toolchain-wrap-version:";
@@ -779,7 +1019,7 @@ SHIM="$HOME/.rch/shims/cargo"
 # Same local-parallelism cap as the cargo shim: this path runs the real toolchain
 # cargo directly, so it must not inherit an unbounded `-j` from a repo config.
 exec_local() {{
-  if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" != 1 ] && [ "$rch_shim_build" = 1 ] && [ "$rch_shim_requested" = 1 ]; then
+  if [ "$rch_shim_owned_bypass" != 1 ] && [ "$rch_shim_build" = 1 ] && [ "$rch_shim_requested" = 1 ]; then
     rch_shim_refuse 'local toolchain placement conflicts with RCH_REQUIRE_REMOTE'
   fi
   if [ -z "${{CARGO_BUILD_JOBS:-}}" ]; then
@@ -795,10 +1035,13 @@ exec_local() {{
 }}
 # The intact canonical shim owns the install policy even if rch is unavailable.
 # Without that frontend, default to refusal for known builds, not local load.
-if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" = "1" ]; then
+if [ "$rch_shim_owned_bypass" = 1 ]; then
   exec_local "$@"
 fi
 if [ ! -x "$SHIM" ]; then
+  if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" = 1 ] && [ "$rch_shim_required" = 1 ]; then
+    rch_shim_refuse_bypass
+  fi
   if [ "$rch_shim_build" = 1 ] && [ "$rch_shim_required" = 1 ]; then
     rch_shim_refuse 'canonical Cargo shim unavailable'
   fi
@@ -1628,6 +1871,7 @@ fn exec_local_cargo_native(args: &[std::ffi::OsString]) -> ! {
             .args(&args[1..])
             .env("CARGO_BUILD_JOBS", jobs)
             .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+            .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
             .exec();
         eprintln!("rch shim: failed to exec rustup: {err}");
         std::process::exit(127);
@@ -1732,6 +1976,23 @@ fn is_ide_diagnostic_format(args: &[std::ffi::OsString]) -> bool {
     false
 }
 
+#[cfg(unix)]
+fn native_cargo_compilation(prefix: &str, args: &[std::ffi::OsString]) -> Option<(bool, bool)> {
+    let arguments = args
+        .iter()
+        .map(|argument| {
+            argument
+                .to_str()
+                .map(|text| shell_escape::escape(text.into()).into_owned())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let command = format!("{prefix} {}", arguments.join(" "));
+    Some((
+        rch_common::patterns::classify_command(&command).is_compilation,
+        rch_common::patterns::cargo_single_file_package(&command),
+    ))
+}
+
 /// Native Rust multicall shim dispatch when `rch` itself is symlinked, linked,
 /// or copied as `cargo`, `cargo-clippy`, or any `GENERIC_TOOLS` frontend.
 #[cfg(unix)]
@@ -1745,43 +2006,56 @@ pub(crate) fn multicall_entrypoint() -> Option<i32> {
         return None;
     }
     let rest: Vec<std::ffi::OsString> = os_args.collect();
+    let explicit_remote = std::env::var("RCH_REQUIRE_REMOTE")
+        .ok()
+        .map(|value| rch_common::placement::env_truthy(&value));
+    let require_remote = explicit_remote.unwrap_or_else(|| {
+        std::env::var_os("RCH_SHIM_ALLOW_LOCAL_FALLBACK").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    });
+    let requested_bypass =
+        std::env::var_os("RCH_CARGO_WRAPPER_BYPASS").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let owned_bypass = requested_bypass
+        && std::env::var_os("RCH_CARGO_WRAPPER_ORIGIN").as_deref()
+            == Some(std::ffi::OsStr::new("rch"));
+    if matches!(name, "cargo" | "cargo-clippy")
+        && requested_bypass
+        && !owned_bypass
+        && require_remote
+    {
+        eprintln!(
+            "rch shim: refusing caller-set RCH_CARGO_WRAPPER_BYPASS=1 while RCH_REQUIRE_REMOTE is enabled; set [general] force_local = true in .rch/config.toml for repos that must build locally"
+        );
+        return Some(1);
+    }
 
     if name == "cargo" {
         // Check if invoked from a rustup toolchain bin directory with sibling cargo-rch-real.
         if let Some(parent) = argv0.parent() {
             let sibling_real = parent.join(REAL_CARGO_NAME);
-            if is_executable_file(&sibling_real) {
-                if std::env::var_os("RCH_CARGO_WRAPPER_BYPASS").as_deref()
-                    == Some(std::ffi::OsStr::new("1"))
-                {
-                    let jobs = std::env::var_os("CARGO_BUILD_JOBS").unwrap_or_else(|| {
-                        std::env::var_os("RCH_LOCAL_MAX_JOBS")
-                            .unwrap_or_else(|| std::ffi::OsString::from("8"))
-                    });
-                    let mut paths = vec![parent.to_path_buf()];
-                    paths.extend(std::env::split_paths(
-                        &std::env::var_os("PATH").unwrap_or_default(),
-                    ));
-                    let mut cmd = std::process::Command::new(&sibling_real);
-                    cmd.args(&rest).env("CARGO_BUILD_JOBS", jobs);
-                    if let Ok(joined) = std::env::join_paths(paths) {
-                        cmd.env("PATH", joined);
-                    }
-                    let err = cmd.exec();
-                    eprintln!("rch shim: failed to exec {}: {err}", sibling_real.display());
-                    return Some(127);
+            if owned_bypass && is_executable_file(&sibling_real) {
+                let jobs = std::env::var_os("CARGO_BUILD_JOBS").unwrap_or_else(|| {
+                    std::env::var_os("RCH_LOCAL_MAX_JOBS")
+                        .unwrap_or_else(|| std::ffi::OsString::from("8"))
+                });
+                let mut paths = vec![parent.to_path_buf()];
+                paths.extend(std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                ));
+                let mut cmd = std::process::Command::new(&sibling_real);
+                cmd.args(&rest).env("CARGO_BUILD_JOBS", jobs);
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
                 }
+                let err = cmd.exec();
+                eprintln!("rch shim: failed to exec {}: {err}", sibling_real.display());
+                return Some(127);
             }
         }
-        if std::env::var_os("RCH_CARGO_WRAPPER_BYPASS").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-            || std::env::var_os("RCH_SHIM_LOCAL_IDE").as_deref() == Some(std::ffi::OsStr::new("1"))
-            || std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|v| !v.is_empty())
-            || is_ide_diagnostic_format(&rest)
-        {
+        if owned_bypass || (requested_bypass && !require_remote) {
             exec_local_cargo_native(&rest);
         }
-        if matches!(
+        let known_build = matches!(
             find_cargo_subcommand(&rest),
             Some(
                 "build"
@@ -1799,19 +2073,65 @@ pub(crate) fn multicall_entrypoint() -> Option<i32> {
                     | "zigbuild"
                     | "xwin"
             )
-        ) && let Ok(exe) = std::env::current_exe()
-        {
+        );
+        let (offload, script) =
+            native_cargo_compilation("cargo", &rest).unwrap_or((known_build, false));
+        let explicit_manifest = rest
+            .iter()
+            .map(|argument| argument.to_str())
+            .take_while(|argument| *argument != Some("--"))
+            .flatten()
+            .any(|argument| {
+                matches!(argument, "--manifest-path" | "-m" | "-C" | "-Z")
+                    || argument.starts_with("--manifest-path=")
+                    || argument.starts_with("-m")
+                    || argument.starts_with("-C")
+                    || argument.starts_with("-Z")
+            });
+        let missing_manifest = !explicit_manifest
+            && std::env::current_dir().is_ok_and(|directory| {
+                directory
+                    .ancestors()
+                    .all(|ancestor| !ancestor.join("Cargo.toml").exists())
+            });
+        let local_hint = std::env::var_os("RCH_SHIM_LOCAL_IDE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            || std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|v| !v.is_empty())
+            || is_ide_diagnostic_format(&rest);
+        if explicit_remote == Some(true) && !offload && (known_build || script) {
+            if script {
+                eprintln!(
+                    "rch shim: Cargo single-file Rust packages require local execution while RCH_REQUIRE_REMOTE is enabled"
+                );
+            } else {
+                eprintln!(
+                    "rch shim: this Cargo invocation requires local execution while RCH_REQUIRE_REMOTE is enabled"
+                );
+            }
+            return Some(1);
+        }
+        if local_hint || !offload || missing_manifest {
+            if explicit_remote == Some(true) && (known_build || offload || script) {
+                eprintln!("rch shim: remote required; refusing local Cargo placement");
+                return Some(103);
+            }
+            exec_local_cargo_native(&rest);
+        }
+        if let Ok(exe) = std::env::current_exe() {
             let mut cmd = std::process::Command::new(exe);
             cmd.args(["exec", "--", "cargo"]).args(&rest);
-            if std::env::var_os("RCH_SHIM_ALLOW_LOCAL_FALLBACK").as_deref()
-                != Some(std::ffi::OsStr::new("1"))
-            {
+            cmd.env_remove("RCH_SPEED_GATE_SHIM_PID");
+            if explicit_remote.is_none() && require_remote {
                 cmd.env("RCH_REQUIRE_REMOTE", "1")
-                    .env("RCH_QUEUE_WHEN_BUSY", "1");
+                    .env("RCH_SPEED_GATE_SHIM_PID", std::process::id().to_string());
             }
-            let _ = cmd.exec();
+            if require_remote {
+                cmd.env("RCH_QUEUE_WHEN_BUSY", "1");
+            }
+            let error = cmd.exec();
+            eprintln!("rch shim: failed to dispatch Cargo: {error}");
         }
-        exec_local_cargo_native(&rest);
+        return Some(127);
     }
 
     if name == "cargo-clippy" {
@@ -1819,21 +2139,40 @@ pub(crate) fn multicall_entrypoint() -> Option<i32> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| dirs::home_dir().map(|h| h.join(".cargo/bin/cargo-clippy")));
-        let bypass = std::env::var_os("RCH_CARGO_WRAPPER_BYPASS").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
+        let delegated = rest.first().and_then(|a| a.to_str()) == Some("clippy");
+        let local_command =
+            native_cargo_compilation(if delegated { "cargo" } else { "cargo clippy" }, &rest)
+                .is_some_and(|(compilation, _)| !compilation);
+        let bypass = owned_bypass
+            || (requested_bypass && !require_remote)
             || std::env::var_os("RCH_SHIM_LOCAL_IDE").as_deref() == Some(std::ffi::OsStr::new("1"))
-            || rest.first().and_then(|a| a.to_str()) == Some("clippy")
+            || delegated
+            || local_command
             || !real.as_deref().is_some_and(is_executable_file);
+        if local_command && !owned_bypass && explicit_remote == Some(true) {
+            eprintln!(
+                "rch shim: this Clippy invocation requires local execution while RCH_REQUIRE_REMOTE is enabled"
+            );
+            return Some(1);
+        }
+        if bypass && !owned_bypass && explicit_remote == Some(true) {
+            eprintln!("rch shim: remote required; refusing local Clippy placement");
+            return Some(103);
+        }
         if !bypass && let Ok(exe) = std::env::current_exe() {
             let mut cmd = std::process::Command::new(exe);
             cmd.args(["exec", "--", "cargo", "clippy"]).args(&rest);
-            if std::env::var_os("RCH_SHIM_ALLOW_LOCAL_FALLBACK").as_deref()
-                != Some(std::ffi::OsStr::new("1"))
-            {
+            cmd.env_remove("RCH_SPEED_GATE_SHIM_PID");
+            if explicit_remote.is_none() && require_remote {
                 cmd.env("RCH_REQUIRE_REMOTE", "1")
-                    .env("RCH_QUEUE_WHEN_BUSY", "1");
+                    .env("RCH_SPEED_GATE_SHIM_PID", std::process::id().to_string());
             }
-            let _ = cmd.exec();
+            if require_remote {
+                cmd.env("RCH_QUEUE_WHEN_BUSY", "1");
+            }
+            let error = cmd.exec();
+            eprintln!("rch shim: failed to dispatch Clippy: {error}");
+            return Some(127);
         }
         let Some(real_bin) = real else {
             eprintln!("rch shim: no real cargo-clippy executable found");
@@ -1842,10 +2181,11 @@ pub(crate) fn multicall_entrypoint() -> Option<i32> {
         let jobs = std::env::var_os("CARGO_BUILD_JOBS").unwrap_or_else(|| {
             std::env::var_os("RCH_LOCAL_MAX_JOBS").unwrap_or_else(|| std::ffi::OsString::from("8"))
         });
-        let err = std::process::Command::new(&real_bin)
-            .args(&rest)
-            .env("CARGO_BUILD_JOBS", jobs)
-            .exec();
+        let mut command = std::process::Command::new(&real_bin);
+        if local_command && !delegated {
+            command.arg("clippy");
+        }
+        let err = command.args(&rest).env("CARGO_BUILD_JOBS", jobs).exec();
         eprintln!("rch shim: failed to exec {}: {err}", real_bin.display());
         return Some(127);
     }
@@ -1875,6 +2215,19 @@ pub(crate) fn multicall_entrypoint() -> Option<i32> {
     }
 
     None
+}
+
+/// Render the installed scripts for tests of RCH's worker-side handoff. The
+/// transfer tests exercise these scripts together with the generated remote
+/// command, so a change to either side cannot silently break their contract.
+#[cfg(all(test, unix))]
+pub(crate) fn test_cargo_shim_body() -> String {
+    cargo_shim_body(true)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_toolchain_wrap_body() -> String {
+    toolchain_wrap_body()
 }
 
 #[cfg(test)]
@@ -2176,6 +2529,297 @@ mod tests {
         assert!(body.contains("*)\n    exec_local \"$@\" ;;"));
     }
 
+    /// Observe the real rendered shim with inert executables. PATH contains
+    /// only this fixture: no host Cargo, rustup, compiler or registry is used.
+    #[cfg(unix)]
+    fn packaging_invocation(
+        strict: bool,
+        args: &[&str],
+        environment: &[(&str, &str)],
+        rch_available: bool,
+    ) -> std::process::Output {
+        let root = tempfile::tempdir().unwrap();
+        // A reachable manifest, so these argv-routing cases are not decided by
+        // the no-manifest check (bd-y6jtw).
+        std::fs::write(root.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let tools = root.path().join("tools with ' quotes");
+        std::fs::create_dir(&tools).unwrap();
+        let shim = root.path().join("cargo");
+        write_exe(&shim, &cargo_shim_body(strict));
+        let stub = r#"#!/bin/sh
+printf '%s\n' "${0##*/}" >> "$RCH_SHIM_TEST_EVENTS"
+printf '%s\000' "${0##*/}" "${CARGO_BUILD_JOBS-unset}" \
+  "${RCH_REQUIRE_REMOTE-unset}" "${RCH_QUEUE_WHEN_BUSY-unset}" \
+  "${RCH_SPEED_GATE_SHIM_PID-unset}" "$$" "$@"
+exit "${RCH_SHIM_TEST_STATUS:-0}"
+"#;
+        for program in ["rch", "real-cargo", "rustup"] {
+            if program != "rch" || rch_available {
+                write_exe(&tools.join(program), stub);
+            }
+        }
+        let events = root.path().join("events");
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg(&shim)
+            .args(args)
+            .current_dir(root.path())
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", &tools)
+            .env("LC_ALL", "C")
+            .env("RCH_REAL_CARGO", tools.join("real-cargo"))
+            .env("RCH_SHIM_TEST_EVENTS", &events)
+            .env("RCH_SPEED_GATE_SHIM_PID", "inherited-not-current");
+        for (key, value) in environment {
+            command.env(key, value);
+        }
+        let output = output_retrying_text_busy(&mut command);
+        let events = match std::fs::read_to_string(events) {
+            Ok(events) => events,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => panic!("read packaging invocation events: {error}"),
+        };
+        let router_refusal = strict && !rch_available;
+        assert_eq!(
+            events.lines().count(),
+            usize::from(!router_refusal),
+            "multiple execution routes: {events}"
+        );
+        if !router_refusal {
+            assert!(output.stderr.is_empty(), "{output:?}");
+        }
+        output
+    }
+
+    #[cfg(unix)]
+    fn packaging_fields(output: &std::process::Output) -> Vec<&str> {
+        assert_eq!(output.stdout.last(), Some(&0), "{output:?}");
+        std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packaging_verification_reaches_rch_without_rewriting_argv() {
+        for strict in [true, false] {
+            for args in [
+                vec!["package"],
+                vec!["package", "--locked", "--allow-dirty"],
+                vec!["package", "--workspace", "--exclude", "other"],
+                vec!["publish", "--dry-run"],
+                vec!["publish", "-n"],
+                vec!["publish", "--locked", "--registry", "staging", "--dry-run"],
+                vec!["publish", "-n", "-pcrate", "-j2", "-Ffeature"],
+                vec!["+nightly", "--color", "never", "publish", "--dry-run"],
+                vec!["--config", "build.jobs=2", "--offline", "package"],
+                vec![
+                    "-Zunstable-options",
+                    "package",
+                    "--lockfile-path",
+                    "scratch.lock",
+                ],
+            ] {
+                let output = packaging_invocation(strict, &args, &[], true);
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                let fields = packaging_fields(&output);
+                assert_eq!(fields[0], "rch", "{args:?}");
+                assert_eq!(
+                    fields[1], "unset",
+                    "offload must not acquire a local job cap"
+                );
+                let mut expected = vec!["exec", "--", "cargo"];
+                expected.extend_from_slice(&args);
+                assert_eq!(&fields[6..], expected.as_slice());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packaging_publication_listing_and_ambiguous_forms_stay_local() {
+        for args in [
+            vec!["publish"],
+            vec!["publish", "--registry", "staging"],
+            vec!["publish", "--token", "fixture-token"],
+            vec!["package", "--no-verify"],
+            vec!["publish", "--dry-run", "--no-verify"],
+            vec!["publish", "--no-verify", "-n"],
+            vec!["package", "--list"],
+            vec!["package", "-l"],
+            vec!["package", "--help"],
+            vec!["publish", "-n", "-h"],
+            vec!["publish", "--dry-run=false"],
+            vec!["publish", "--dry-run=true"],
+            vec!["publish", "--", "--dry-run"],
+            vec!["--", "publish", "-n"],
+            vec!["publish", "--future-option", "--dry-run"],
+            vec!["publish", "--dry-run", "--future-option"],
+            vec!["publish", "-nq"],
+            vec!["package", "positional"],
+            vec!["package", "--manifest-path"],
+            vec!["package", "--manifest-path="],
+            vec!["--config", "", "publish", "--dry-run"],
+            vec!["--config", "-n", "publish", "--dry-run"],
+        ] {
+            let output = packaging_invocation(true, &args, &[], true);
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            let fields = packaging_fields(&output);
+            assert_eq!(fields[0], "real-cargo", "{args:?}");
+            assert_eq!(fields[1], "8");
+            assert_eq!(&fields[6..], args.as_slice());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packaging_option_values_never_enable_a_dry_run() {
+        for flag in [
+            "--index",
+            "--registry",
+            "--token",
+            "--color",
+            "--config",
+            "-Z",
+            "-C",
+            "-p",
+            "--package",
+            "--exclude",
+            "-F",
+            "--features",
+            "-j",
+            "--jobs",
+            "--target",
+            "--target-dir",
+            "-m",
+            "--manifest-path",
+            "--lockfile-path",
+            "--message-format",
+        ] {
+            let inline = format!("{flag}=--dry-run");
+            for args in [
+                vec!["publish", flag, "--dry-run"],
+                vec!["publish", flag, "-n"],
+                vec!["publish", flag, "ordinary --dry-run text"],
+                vec!["publish", &inline],
+                vec!["publish", "--dry-run", flag, ""],
+                vec!["publish", "--dry-run", flag, "-n"],
+            ] {
+                let output = packaging_invocation(true, &args, &[], true);
+                assert!(output.status.success());
+                let fields = packaging_fields(&output);
+                assert_eq!(fields[0], "real-cargo", "{args:?}");
+                assert_eq!(&fields[6..], args.as_slice());
+            }
+            let args = ["publish", flag, "fixture", "--dry-run"];
+            let output = packaging_invocation(true, &args, &[], true);
+            assert!(output.status.success());
+            assert_eq!(packaging_fields(&output)[0], "rch", "{args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packaging_escape_hatches_keep_the_local_toolchain() {
+        for cause in [
+            vec![
+                ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+            ],
+            vec![("RCH_SHIM_LOCAL_IDE", "1")],
+            vec![("RUSTC_WORKSPACE_WRAPPER", "/fake/clippy-driver")],
+        ] {
+            let args = ["publish", "--dry-run"];
+            let output = packaging_invocation(true, &args, &cause, true);
+            assert!(output.status.success());
+            let fields = packaging_fields(&output);
+            assert_eq!(fields[0], "real-cargo", "{cause:?}");
+            assert_eq!(&fields[6..], &args);
+            let args = ["+nightly", "publish", "--dry-run"];
+            let output = packaging_invocation(true, &args, &cause, true);
+            assert!(output.status.success());
+            let fields = packaging_fields(&output);
+            assert_eq!(fields[0], "rustup", "{cause:?}");
+            assert_eq!(
+                &fields[6..],
+                &["run", "nightly", "cargo", "publish", "--dry-run"]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packaging_offload_keeps_caller_placement_controls() {
+        for strict in [true, false] {
+            for caller in [None, Some(""), Some("0"), Some("1")] {
+                let mut environment = vec![("RCH_QUEUE_WHEN_BUSY", "caller-queue")];
+                if let Some(value) = caller {
+                    environment.push(("RCH_REQUIRE_REMOTE", value));
+                }
+                let output = packaging_invocation(strict, &["package"], &environment, true);
+                assert!(output.status.success());
+                let fields = packaging_fields(&output);
+                assert_eq!(fields[0], "rch");
+                assert_eq!(
+                    fields[2],
+                    caller.unwrap_or(if strict { "1" } else { "unset" })
+                );
+                assert_eq!(fields[3], if strict { "1" } else { "caller-queue" });
+                assert_eq!(
+                    fields[4],
+                    if strict && caller.is_none() {
+                        fields[5]
+                    } else {
+                        "unset"
+                    }
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packaging_arguments_and_failure_status_survive_the_handoff() {
+        let args = [
+            "publish",
+            "--dry-run",
+            "--manifest-path",
+            "dir with ' quote/Cargo.toml",
+            "--config",
+            "alias.note=\"$(echo not-executed); --no-verify\"",
+        ];
+        let output = packaging_invocation(true, &args, &[("RCH_SHIM_TEST_STATUS", "23")], true);
+        assert_eq!(output.status.code(), Some(23));
+        let fields = packaging_fields(&output);
+        assert_eq!(fields[0], "rch");
+        let mut expected = vec!["exec", "--", "cargo"];
+        expected.extend_from_slice(&args);
+        assert_eq!(&fields[6..], expected.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packaging_missing_rch_preserves_policy_and_ide_formats_keep_the_local_route() {
+        for args in [vec!["package"], vec!["publish", "--dry-run"]] {
+            let output = packaging_invocation(true, &args, &[], false);
+            assert_eq!(output.status.code(), Some(103));
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("rch executable unavailable"));
+
+            let output = packaging_invocation(false, &args, &[], false);
+            assert!(output.status.success());
+            let fields = packaging_fields(&output);
+            assert_eq!(fields[0], "real-cargo");
+            assert_eq!(&fields[6..], args.as_slice());
+        }
+        let args = ["package", "--message-format=json-diagnostic-short"];
+        let output = packaging_invocation(true, &args, &[], true);
+        assert!(output.status.success());
+        assert_eq!(packaging_fields(&output)[0], "real-cargo");
+    }
+
     /// Execute a rendered shim body under `/bin/sh` in a sandbox and report
     /// whether it offloaded or ran the real cargo.
     ///
@@ -2278,10 +2922,28 @@ mod tests {
         env: &[(&str, &str)],
         home: Option<&Path>,
     ) -> std::process::Output {
+        exec_shim_from(dir, name, args, env, home, None)
+    }
+
+    /// [`exec_shim`] from an explicit working directory (the shim's manifest
+    /// reachability check reads the cwd and its ancestors).
+    #[cfg(unix)]
+    fn exec_shim_from(
+        dir: &Path,
+        name: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        home: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> std::process::Output {
         let mut cmd = std::process::Command::new(dir.join(name));
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
         cmd.args(args)
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
             .env_remove("RCH_CARGO_WRAPPER_BYPASS")
+            .env_remove("RCH_CARGO_WRAPPER_ORIGIN")
             .env_remove("RCH_SHIM_LOCAL_IDE")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .env_remove("RCH_REQUIRE_REMOTE")
@@ -2487,6 +3149,7 @@ mod tests {
                 &[
                     ("RCH_REQUIRE_REMOTE", "1"),
                     ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                    ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
                 ],
                 None,
             );
@@ -2548,6 +3211,105 @@ mod tests {
         assert_eq!(recorded_fields(&output)[0], b"LOCAL");
     }
 
+    /// Run the standard sandboxed cargo shim from `cwd`; assert success and
+    /// return the stub's trimmed stdout ("OFFLOAD ..." or "LOCAL ...").
+    #[cfg(unix)]
+    fn run_shim_from(body: &str, args: &[&str], cwd: &Path) -> String {
+        let dir = shim_sandbox(body, "cargo", args);
+        let real = dir.join("real-cargo");
+        let env = [
+            ("RCH_SHIM_REAL_CARGO", real.to_str().unwrap()),
+            ("RCH_SHIM_REAL_CARGO_CLIPPY", real.to_str().unwrap()),
+        ];
+        let out = exec_shim_from(&dir, "cargo", args, &env, None, Some(cwd));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "shim exited {:?}; stderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A fresh directory under /tmp whose physical path has no `Cargo.toml` in
+    /// it or any ancestor, or None if this host cannot provide one.
+    #[cfg(unix)]
+    fn manifestless_dir(tag: &str) -> Option<PathBuf> {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = Path::new("/tmp").join(format!(
+            "rch-shim-nomanifest-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).ok()?;
+        let physical = dir.join("sub").canonicalize().ok()?;
+        if physical.ancestors().any(|a| a.join("Cargo.toml").exists()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some(dir)
+    }
+
+    /// bd-y6jtw: `cargo run -p x` typed in a directory with no Cargo.toml up to
+    /// `/` reserved a worker and came back 30-90 s later as a retryable
+    /// RCH-E415. The shim now hands it to the real cargo, which fails at once
+    /// with its own "could not find `Cargo.toml`", for every offload route.
+    #[cfg(unix)]
+    #[test]
+    fn build_with_no_reachable_manifest_runs_real_cargo() {
+        let Some(root) = manifestless_dir("local") else {
+            eprintln!("skipped: /tmp has a Cargo.toml ancestor on this host");
+            return;
+        };
+        let cwd = root.join("sub");
+        let body = cargo_shim_body(true);
+        for args in [
+            &["run", "--release", "-p", "flife-studio"][..],
+            &["build"][..],
+            &["test", "--workspace"][..],
+            &["check", "--message-format=json"][..],
+            // Arguments after `--` belong to the program, not to cargo.
+            &["test", "--", "--manifest-path", "x/Cargo.toml"][..],
+            &["package"][..],
+        ] {
+            let out = run_shim_from(&body, args, &cwd);
+            assert!(out.starts_with("LOCAL"), "{args:?} from {cwd:?}: {out}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The manifest check must never keep a build local that cargo could run:
+    /// an explicit manifest, `-C`, any `-Z` flag, or a Cargo.toml in an
+    /// ancestor all keep the RCH route.
+    #[cfg(unix)]
+    #[test]
+    fn manifest_hints_and_ancestor_manifests_still_offload() {
+        let Some(root) = manifestless_dir("offload") else {
+            eprintln!("skipped: /tmp has a Cargo.toml ancestor on this host");
+            return;
+        };
+        let cwd = root.join("sub");
+        let body = cargo_shim_body(true);
+        for args in [
+            &["build", "--manifest-path", "/elsewhere/Cargo.toml"][..],
+            &["build", "--manifest-path=/elsewhere/Cargo.toml"][..],
+            &["-C", "/elsewhere", "build"][..],
+            &["-Zunstable-options", "build"][..],
+            &["build", "-Z", "build-std"][..],
+        ] {
+            let out = run_shim_from(&body, args, &cwd);
+            assert!(out.starts_with("OFFLOAD"), "{args:?} from {cwd:?}: {out}");
+        }
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let nested = root.join("sub/crates/a");
+        std::fs::create_dir_all(&nested).unwrap();
+        let out = run_shim_from(&body, &["build"], &nested);
+        assert!(out.starts_with("OFFLOAD"), "ancestor manifest: {out}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The regression this whole change exists for: a plain
     /// `--message-format=json` is what scripts, CI and lint gates pass, and
     /// shim v1 sent every one of them to a LOCAL build.
@@ -2598,7 +3360,13 @@ mod tests {
     fn local_fallbacks_cap_parallelism() {
         let body = cargo_shim_body(true);
         for (args, env) in [
-            (vec!["build"], vec![("RCH_CARGO_WRAPPER_BYPASS", "1")]),
+            (
+                vec!["build"],
+                vec![
+                    ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                    ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+                ],
+            ),
             (vec!["build"], vec![("RCH_SHIM_LOCAL_IDE", "1")]),
             (
                 vec!["check"],
@@ -2647,6 +3415,7 @@ mod tests {
             &["build"],
             &[
                 ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
                 ("CARGO_BUILD_JOBS", "64"),
             ],
         );
@@ -2658,6 +3427,7 @@ mod tests {
             &["build"],
             &[
                 ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
                 ("RCH_LOCAL_MAX_JOBS", "16"),
             ],
         );
@@ -2670,7 +3440,13 @@ mod tests {
     fn clippy_shim_local_paths_cap_parallelism() {
         let body = cargo_clippy_shim_body(true);
         for (args, env) in [
-            (vec!["--version"], vec![("RCH_CARGO_WRAPPER_BYPASS", "1")]),
+            (
+                vec!["--version"],
+                vec![
+                    ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                    ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+                ],
+            ),
             // Invoked BY cargo as a subcommand: outer cargo already decided.
             (vec!["clippy", "--workspace"], vec![]),
         ] {
@@ -2718,16 +3494,21 @@ mod tests {
             "$(false)",
         ];
         for cause in [
-            ("RCH_CARGO_WRAPPER_BYPASS", "1"),
-            ("RCH_SHIM_LOCAL_IDE", "1"),
-            ("RUSTC_WORKSPACE_WRAPPER", "/clippy-driver"),
+            vec![
+                ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+            ],
+            vec![("RCH_SHIM_LOCAL_IDE", "1")],
+            vec![("RUSTC_WORKSPACE_WRAPPER", "/clippy-driver")],
         ] {
             for (setting, cap) in [
                 (("RCH_LOCAL_MAX_JOBS", "8"), "8"),
                 (("RCH_LOCAL_MAX_JOBS", "3"), "3"),
                 (("CARGO_BUILD_JOBS", "19"), "19"),
             ] {
-                let out = selected_local_output(&args, &[cause, setting]);
+                let mut extras = cause.clone();
+                extras.push(setting);
+                let out = selected_local_output(&args, &extras);
                 assert!(out.status.success(), "{cause:?}: {:?}", out.stderr);
                 let mut expected = vec!["1", cap, "run", "nightly", "cargo"];
                 expected.extend_from_slice(&args[1..]);
@@ -2828,6 +3609,96 @@ exec "$HOME/.rustup/toolchains/selected/bin/cargo" "$@"
         assert!(out.status.success(), "{:?}", out.stderr);
         assert_eq!(out.stdout, b"SELECTED\x001\x008\x00build\x00--locked\x00");
         assert!(out.stderr.is_empty());
+    }
+
+    /// Execute the production command builder and generated dual-role shims.
+    /// Rustup alone is a fixture: it models the documented direct handoff.
+    /// The final executable is the real Cargo that compiled this test; only
+    /// --version runs, without a project, registry, compiler, or remote worker.
+    #[cfg(unix)]
+    #[test]
+    fn managed_toolchain_handoff_runs_real_cargo_without_a_proxy_selector() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let bin = root.join("toolchain with 'quotes'/bin");
+        let shims = root.join(".rch/shims");
+        let tools = root.join("tools");
+        for path in [&bin, &shims, &tools] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let direct = bin.join("cargo");
+        write_exe(&direct, &toolchain_wrap_body());
+        write_exe(&shims.join("cargo"), &cargo_shim_body(true));
+        std::os::unix::fs::symlink(env!("CARGO"), bin.join(REAL_CARGO_NAME)).unwrap();
+        write_exe(&tools.join("rch"), "#!/bin/sh\nexit 93\n");
+        write_exe(
+            &tools.join("rustup"),
+            r#"#!/bin/sh
+[ "$1" = run ] && [ "$2" = selected ] || exit 92
+case "$3" in
+    cargo) program=$RCH_SELECTED_CARGO ;;
+    "$RCH_SELECTED_CARGO") program=$3 ;;
+    *) exit 91 ;;
+esac
+printf '%s\000' "$2" >> "$RCH_SELECTOR_LOG"
+RUSTUP_TOOLCHAIN=$2
+export RUSTUP_TOOLCHAIN
+shift 3
+exec "$program" "$@"
+"#,
+        );
+        let selected = root.join("selected.log");
+        let run = |command: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", command])
+                .current_dir(root)
+                .env_clear()
+                .env("HOME", root)
+                .env(
+                    "PATH",
+                    format!("{}:{}:/usr/bin:/bin", shims.display(), tools.display()),
+                )
+                .env("RCH_REQUIRE_REMOTE", "1")
+                .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
+                .env("RCH_SELECTED_CARGO", &direct)
+                .env("RCH_SELECTOR_LOG", &selected)
+                .output()
+                .unwrap()
+        };
+
+        // The old renderer passed the proxy-only selector to real Cargo.
+        // This counterexample must fail even though authenticated --version
+        // probes of the same direct shim succeed.
+        let broken = run("rustup run selected cargo +selected --version");
+        assert_eq!(broken.status.code(), Some(101), "{broken:?}");
+        assert!(String::from_utf8_lossy(&broken.stderr).contains("no such command"));
+        let version = run("rustup run selected cargo --version");
+        assert!(version.status.success(), "{version:?}");
+        assert!(version.stdout.starts_with(b"cargo "));
+
+        let inherited = rch_common::ToolchainInfo::new("wrong-ambient", None, "");
+        let direct_command = format!(
+            "env 'RUSTUP_TOOLCHAIN=wrong-env' {} '+selected' --version",
+            shell_escape::escape(std::borrow::Cow::Borrowed(direct.to_str().unwrap()))
+        );
+        for command in [
+            "cargo +selected --version",
+            "env 'RUSTUP_TOOLCHAIN=wrong-env' 'cargo' '+selected' --version",
+            direct_command.as_str(),
+        ] {
+            let rendered = rch_common::wrap_command_with_toolchain(command, Some(&inherited));
+            let output = run(&rendered);
+            assert!(output.status.success(), "{rendered}: {output:?}");
+            assert_eq!(output.stdout, version.stdout);
+        }
+        let proxy_command = "cargo +selected --version";
+        let unwrapped = rch_common::wrap_command_with_toolchain(proxy_command, None);
+        assert_eq!(unwrapped, proxy_command);
+        let output = run(&unwrapped);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, version.stdout);
+        assert_eq!(std::fs::read(selected).unwrap(), b"selected\0".repeat(6));
     }
 
     /// Exercise the generated POSIX shell, not a second routing model. The
@@ -3073,6 +3944,328 @@ exit "${STUB_RCH_EXIT:-0}"
 
     #[cfg(unix)]
     #[test]
+    fn cargo_single_file_packages_use_local_argv_and_toolchain_without_remote_attempts() {
+        let cases: &[&[&str]] = &[
+            &["-Zscript", "check", "--manifest-path", "scripts/example.rs"],
+            &[
+                "+nightly",
+                "-Z",
+                "script",
+                "test",
+                "--manifest-path",
+                "script.rs",
+            ],
+            &["build", "-Zscript", "--manifest-path=script.rs"],
+            &["clippy", "-Z", "script", "--manifest-path", "script.rs"],
+            &["-Z=script", "build", "--manifest-path", "script.rs"],
+            &["-Zscript=yes", "check", "--manifest-path", "script.rs"],
+            &["-Zscript", "check", "-m", "scripts/example.rs"],
+            &["+nightly", "-Z", "script", "test", "-mscripts/example.rs"],
+            &["build", "-m=scripts/example.rs"],
+            &["clippy", "-m", "scripts/a file with ' quotes.rs"],
+            &["check", "-mscripts/a file with ' quotes.rs"],
+            &["check", "-m=scripts/a file with ' quotes.rs"],
+            &["check", "-qm", "scripts/example.rs"],
+            &["check", "-qmscripts/example.rs"],
+            &["check", "-vvm=scripts/example.rs"],
+            &["check", "-rm", "scripts/example.rs"],
+            &["package", "-m", "scripts/example.rs"],
+            &["publish", "--dry-run", "-mscripts/example.rs"],
+            &[
+                "check",
+                "--manifest-path",
+                "scripts/a file with ' quotes.rs",
+            ],
+            &["check", "--manifest-path=scripts/a file with ' quotes.rs"],
+            &["--", "check", "--manifest-path", "script.rs"],
+            &["+nightly", "scripts/example.rs", "--", "payload"],
+        ];
+        for strict in [false, true] {
+            for args in cases {
+                let command =
+                    shell_words::join(std::iter::once("cargo").chain(args.iter().copied()));
+                assert!(
+                    !rch_common::classify_command(&command).is_compilation,
+                    "{command}"
+                );
+                let output = record_shim(&cargo_shim_body(strict), &argv_bytes(args), &[]);
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                assert!(output.stderr.is_empty(), "{output:?}");
+                let fields = recorded_fields(&output);
+                assert_eq!(&fields[..2], &[b"LOCAL".as_slice(), b"8"], "{args:?}");
+                let expected = if args.first().is_some_and(|arg| arg.starts_with('+')) {
+                    &args[1..]
+                } else {
+                    args
+                };
+                assert_eq!(
+                    &fields[2..],
+                    expected
+                        .iter()
+                        .map(|arg| arg.as_bytes())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        let output = packaging_invocation(
+            true,
+            &[
+                "+nightly",
+                "-Zscript",
+                "check",
+                "--manifest-path",
+                "script.rs",
+            ],
+            &[("RCH_SHIM_TEST_STATUS", "101"), ("CARGO_BUILD_JOBS", "2")],
+            true,
+        );
+        assert_eq!(output.status.code(), Some(101));
+        let fields = packaging_fields(&output);
+        assert_eq!(&fields[..3], &["rustup", "2", "unset"]);
+        assert_eq!(&fields[6..9], &["run", "nightly", "cargo"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_single_file_packages_honor_explicit_remote_only_policy() {
+        for strict in [false, true] {
+            for (body, args) in [
+                (
+                    cargo_shim_body(strict),
+                    vec!["-Zscript", "check", "--manifest-path", "script.rs"],
+                ),
+                (
+                    cargo_shim_body(strict),
+                    vec!["+nightly", "test", "--manifest-path=script.rs"],
+                ),
+                (
+                    cargo_clippy_shim_body(strict),
+                    vec!["-Z", "script", "--manifest-path", "script.rs"],
+                ),
+                (
+                    cargo_shim_body(strict),
+                    vec!["-Zscript", "check", "-m", "script.rs"],
+                ),
+                (cargo_shim_body(strict), vec!["test", "-mscript.rs"]),
+                (cargo_shim_body(strict), vec!["check", "-vvm=script.rs"]),
+                (cargo_clippy_shim_body(strict), vec!["-m=script.rs"]),
+                (cargo_clippy_shim_body(strict), vec!["-vm", "script.rs"]),
+            ] {
+                for remote in ["1", "true", "TRUE", "yes", "on"] {
+                    let output =
+                        record_shim(&body, &argv_bytes(&args), &[("RCH_REQUIRE_REMOTE", remote)]);
+                    assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+                    assert!(
+                        output.stdout.is_empty(),
+                        "neither local Cargo nor RCH may execute"
+                    );
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr)
+                            .contains("single-file Rust packages")
+                    );
+                }
+                for remote in ["", "0", "false", "FALSE", "no", "off"] {
+                    let output =
+                        record_shim(&body, &argv_bytes(&args), &[("RCH_REQUIRE_REMOTE", remote)]);
+                    assert!(output.status.success(), "{args:?}: {output:?}");
+                    assert_eq!(recorded_fields(&output)[0], b"LOCAL");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_and_direct_clippy_shims_preserve_local_effects() {
+        for strict in [false, true] {
+            for (body, args, expected) in [
+                (
+                    cargo_shim_body(strict),
+                    vec!["+nightly", "-q", "clippy", "--fix"],
+                    vec!["-q", "clippy", "--fix"],
+                ),
+                (
+                    cargo_shim_body(strict),
+                    vec!["--config", "alias.x='doc'", "doc", "--open"],
+                    vec!["--config", "alias.x='doc'", "doc", "--open"],
+                ),
+                (
+                    cargo_shim_body(strict),
+                    vec!["xwin", "clippy", "--fix"],
+                    vec!["xwin", "clippy", "--fix"],
+                ),
+                (
+                    cargo_clippy_shim_body(strict),
+                    vec!["--fix", "--allow-dirty"],
+                    vec!["clippy", "--fix", "--allow-dirty"],
+                ),
+                (
+                    cargo_clippy_shim_body(strict),
+                    vec!["clippy", "--fix"],
+                    vec!["clippy", "--fix"],
+                ),
+            ] {
+                let args = argv_bytes(&args);
+                let output = record_shim(&body, &args, &[]);
+                assert!(output.status.success(), "{output:?}");
+                let fields = recorded_fields(&output);
+                assert_eq!(&fields[..2], &[b"LOCAL".as_slice(), b"8"]);
+                assert_eq!(
+                    &fields[2..],
+                    expected
+                        .iter()
+                        .map(|arg| arg.as_bytes())
+                        .collect::<Vec<_>>()
+                );
+
+                let output = record_shim(&body, &args, &[("RCH_REQUIRE_REMOTE", "1")]);
+                assert_eq!(output.status.code(), Some(1));
+                assert!(output.stdout.is_empty());
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("requires local execution")
+                );
+            }
+        }
+        for (body, args) in [
+            (cargo_shim_body(true), vec!["clippy", "--", "--fix"]),
+            (cargo_shim_body(true), vec!["run", "--", "doc", "--open"]),
+            (cargo_clippy_shim_body(true), vec!["--", "--fix"]),
+        ] {
+            let output = record_shim(&body, &argv_bytes(&args), &[]);
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(recorded_fields(&output)[0], b"RCH");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_export_paths_preserve_argv_and_honor_explicit_remote_only() {
+        for strict in [false, true] {
+            let shim = cargo_shim_body(strict);
+            for args in [
+                vec!["build", "--artifact-dir", "relative dist"],
+                vec!["b", "--out-dir=/caller/archive"],
+                vec!["-Z", "unstable-options", "build", "--artifact-dir=../out"],
+                vec!["xwin", "build", "--out-dir", "dist"],
+                vec!["zigbuild", "--artifact-dir=release files"],
+            ] {
+                let bytes = argv_bytes(&args);
+                let output = record_shim(&shim, &bytes, &[]);
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                let fields = recorded_fields(&output);
+                assert_eq!(&fields[..2], &[b"LOCAL".as_slice(), b"8"]);
+                assert_eq!(
+                    &fields[2..],
+                    args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>()
+                );
+                let refused = record_shim(&shim, &bytes, &[("RCH_REQUIRE_REMOTE", "1")]);
+                assert_eq!(refused.status.code(), Some(1));
+                assert!(refused.stdout.is_empty());
+                assert!(
+                    String::from_utf8_lossy(&refused.stderr)
+                        .contains("caller-local artifact directory")
+                );
+            }
+            for args in [
+                vec!["build", "--target-dir=normal"],
+                vec!["build", "--features", "--artifact-dir=decoy"],
+                vec!["build", "-qvp", "--out-dir", "--release"],
+                vec!["run", "--", "--out-dir", "program-output"],
+            ] {
+                let output = record_shim(&shim, &argv_bytes(&args), &[]);
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                assert_eq!(recorded_fields(&output)[0], b"RCH");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_script_option_values_and_payload_arguments_still_offload() {
+        for args in [
+            vec!["-Zscript", "check"],
+            vec!["-Z", "script", "build"],
+            vec!["+nightly", "-Z=script", "test"],
+            vec!["check", "-Z", "script"],
+            vec!["-Zscript", "build", "--manifest-path", "Cargo.toml"],
+            vec![
+                "-Zscript",
+                "check",
+                "--manifest-path",
+                "scripts.rs/Cargo.toml",
+            ],
+            vec!["--config", "-Zscript", "check"],
+            vec!["--config=-Zscript", "check"],
+            vec!["--config", "alias.script=\"-Zscript\"", "check"],
+            vec![
+                "-Z",
+                "unstable-options",
+                "check",
+                "--manifest-path",
+                "scripts.rs/Cargo.toml",
+            ],
+            vec!["check", "--manifest-path=ordinary/Cargo.toml"],
+            vec!["check", "--manifest-path", "example.rs.toml"],
+            vec!["check", "-m", "Cargo.toml"],
+            vec!["check", "-mCargo.toml"],
+            vec!["check", "-m=Cargo.toml"],
+            vec!["check", "-qm", "scripts.rs/Cargo.toml"],
+            vec!["check", "-vvm=script.rs.toml"],
+            vec!["check", "-pmanifest.rs"],
+            vec!["check", "-Fmanifest.rs"],
+            vec!["check", "-qF", "manifest.rs"],
+            vec!["check", "-qF", "-mscripts/example.rs"],
+            vec!["check", "-qZ", "script"],
+            vec!["check", "--message-format=json.rs"],
+            vec!["check", "--config", "-mscripts/example.rs"],
+            vec!["test", "--", "-m", "scripts/example.rs"],
+            vec!["run", "--", "-mscripts/example.rs"],
+            vec!["test", "--", "-qm", "scripts/example.rs"],
+            vec!["test", "--test", "script.rs"],
+            vec!["test", "--", "-Zscript"],
+            vec!["test", "--", "-Z", "script"],
+            vec!["run", "--", "--manifest-path", "script.rs"],
+            vec!["run", "--", "--manifest-path=script.rs"],
+            vec!["check", "--target-dir", "scripts.rs"],
+        ] {
+            let command = shell_words::join(std::iter::once("cargo").chain(args.iter().copied()));
+            assert!(
+                rch_common::classify_command(&command).is_compilation,
+                "{command}"
+            );
+            let output = record_shim(&cargo_shim_body(true), &argv_bytes(&args), &[]);
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert_eq!(recorded_fields(&output)[0], b"RCH", "{args:?}");
+        }
+        for args in [
+            vec!["-Zscript", "--manifest-path", "script.rs"],
+            vec!["--manifest-path", "script.rs"],
+            vec!["--manifest-path=script.rs"],
+            vec!["-m", "script.rs"],
+            vec!["-mscript.rs"],
+            vec!["-m=script.rs"],
+            vec!["-qm", "scripts/a file with ' quotes.rs"],
+            vec!["-vvmscript.rs"],
+        ] {
+            let output = record_shim(&cargo_clippy_shim_body(true), &argv_bytes(&args), &[]);
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert_eq!(recorded_fields(&output)[0], b"LOCAL");
+            let payload = [&["--"][..], args.as_slice()].concat();
+            let output = record_shim(&cargo_clippy_shim_body(true), &argv_bytes(&payload), &[]);
+            assert_eq!(recorded_fields(&output)[0], b"RCH");
+        }
+        for args in [
+            vec!["-Zscript"],
+            vec!["-Z", "script", "--manifest-path", "Cargo.toml"],
+        ] {
+            let output = record_shim(&cargo_clippy_shim_body(true), &argv_bytes(&args), &[]);
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert_eq!(recorded_fields(&output)[0], b"RCH");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn opaque_global_values_and_local_aliases_are_not_build_commands() {
         let cases: &[&[&str]] = &[
             &["--config", "build", "metadata"],
@@ -3244,15 +4437,18 @@ exit "${STUB_RCH_EXIT:-0}"
     #[cfg(unix)]
     #[test]
     fn explicit_local_controls_still_bypass_prefixed_builds() {
-        for control in [
-            "RCH_CARGO_WRAPPER_BYPASS",
-            "RCH_SHIM_LOCAL_IDE",
-            "RUSTC_WORKSPACE_WRAPPER",
+        for controls in [
+            vec![
+                ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+            ],
+            vec![("RCH_SHIM_LOCAL_IDE", "1")],
+            vec![("RUSTC_WORKSPACE_WRAPPER", "1")],
         ] {
             let output = record_shim(
                 &cargo_shim_body(true),
                 &argv_bytes(&["+nightly", "--offline", "build"]),
-                &[(control, "1")],
+                &controls,
             );
             assert!(output.status.success());
             assert_eq!(&recorded_fields(&output)[..2], &[b"LOCAL".as_slice(), b"8"]);
@@ -3644,9 +4840,104 @@ esac
             &body,
             "cargo",
             &["build"],
-            &[("RCH_CARGO_WRAPPER_BYPASS", "1")],
+            &[
+                ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+            ],
         );
         assert!(out.starts_with("LOCAL"), "expected local, got: {out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn caller_set_wrapper_bypass_is_refused_when_require_remote_is_enabled() {
+        for (body, args) in [
+            (cargo_shim_body(true), vec!["test"]),
+            (cargo_shim_body(true), vec!["--version"]),
+            (cargo_shim_body(true), vec!["+selected", "test"]),
+            (cargo_clippy_shim_body(true), vec!["--all-targets"]),
+        ] {
+            for require_remote in [None, Some("1"), Some("true")] {
+                for origin in [
+                    None,
+                    Some(""),
+                    Some("caller"),
+                    Some("rch-extra"),
+                    Some("RCH"),
+                ] {
+                    let mut environment = vec![("RCH_CARGO_WRAPPER_BYPASS", "1")];
+                    if let Some(value) = require_remote {
+                        environment.push(("RCH_REQUIRE_REMOTE", value));
+                    }
+                    if let Some(value) = origin {
+                        environment.push(("RCH_CARGO_WRAPPER_ORIGIN", value));
+                    }
+                    let out = record_shim(&body, &argv_bytes(&args), &environment);
+                    assert_eq!(
+                        out.status.code(),
+                        Some(1),
+                        "unpaired bypass must fail closed: {args:?}, {environment:?}"
+                    );
+                    assert!(out.stdout.is_empty(), "neither rch nor real cargo may run");
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        stderr.contains("refusing caller-set RCH_CARGO_WRAPPER_BYPASS=1"),
+                        "stderr: {stderr}"
+                    );
+                    assert!(
+                        stderr.contains("force_local = true"),
+                        "stderr should point to .rch/config.toml: {stderr}"
+                    );
+                }
+            }
+        }
+
+        // Fail-open shim (`--allow-local`) honors bare bypass unless caller sets RCH_REQUIRE_REMOTE=1.
+        let open_body = cargo_shim_body(false);
+        let allowed = record_shim(
+            &open_body,
+            &argv_bytes(&["test"]),
+            &[("RCH_CARGO_WRAPPER_BYPASS", "1")],
+        );
+        assert!(allowed.status.success());
+        assert_eq!(recorded_fields(&allowed)[0], b"LOCAL");
+
+        let refused = record_shim(
+            &open_body,
+            &argv_bytes(&["test"]),
+            &[
+                ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                ("RCH_REQUIRE_REMOTE", "1"),
+            ],
+        );
+        assert_eq!(refused.status.code(), Some(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn origin_marker_without_exact_bypass_still_offloads() {
+        for (body, args) in [
+            (cargo_shim_body(true), vec!["test"]),
+            (cargo_shim_body(true), vec!["+selected", "test"]),
+            (cargo_clippy_shim_body(true), vec!["--all-targets"]),
+        ] {
+            for bypass in [None, Some(""), Some("0"), Some("true")] {
+                let mut environment = vec![
+                    ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+                    ("RCH_REQUIRE_REMOTE", "1"),
+                ];
+                if let Some(value) = bypass {
+                    environment.push(("RCH_CARGO_WRAPPER_BYPASS", value));
+                }
+                let out = record_shim(&body, &argv_bytes(&args), &environment);
+                assert!(out.status.success(), "{:?}", out.stderr);
+                assert_eq!(
+                    recorded_fields(&out)[0],
+                    b"RCH",
+                    "origin alone must not authorize a local build: {args:?}, {environment:?}"
+                );
+            }
+        }
     }
 
     /// A direct `cargo-clippy` call is the leak; it must offload.
@@ -3712,41 +5003,128 @@ esac
         assert!(body.contains(r#"PATH="$SELF_DIR:$PATH""#));
     }
 
-    /// Executed for real: a bypassed toolchain-wrapper build runs the sibling
-    /// real cargo with the toolchain's bin dir leading PATH.
+    /// A dual-role host has BOTH a PATH shim and wrapped absolute toolchain
+    /// Cargo. Execute those installed scripts; only RCH and the final Cargo
+    /// are recording stubs. In particular, an absent shim must not accidentally
+    /// make a bare bypass pass through the wrapper's fail-open branch.
+    #[cfg(unix)]
+    fn installed_toolchain_output(
+        args: &[&str],
+        environment: &[(&str, &str)],
+    ) -> (std::process::Output, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(".rustup/toolchains/test 'toolchain/bin");
+        let shims = dir.path().join(".rch/shims");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&shims).unwrap();
+        write_exe(&shims.join("cargo"), &cargo_shim_body(true));
+        write_exe(&bin.join("cargo"), &toolchain_wrap_body());
+        write_exe(
+            &dir.path().join("rch"),
+            "#!/bin/sh\nprintf '%s\\0' OFFLOAD \"$@\"\n",
+        );
+        write_exe(
+            &bin.join(REAL_CARGO_NAME),
+            concat!(
+                "#!/bin/sh\n",
+                "printf '%s\\0' TC-REAL \"${RCH_CARGO_WRAPPER_BYPASS-unset}\" ",
+                "\"${RCH_CARGO_WRAPPER_ORIGIN-unset}\" ",
+                "\"${CARGO_BUILD_JOBS-unset}\" \"${PATH%%:*}\" \"$@\"\n",
+                "exit \"${STUB_CARGO_STATUS:-0}\"\n",
+            ),
+        );
+        let mut cmd = std::process::Command::new(bin.join("cargo"));
+        cmd.args(args).env_clear().env("HOME", dir.path()).env(
+            "PATH",
+            format!("{}:{}:/usr/bin:/bin", shims.display(), dir.path().display()),
+        );
+        for (key, value) in environment {
+            cmd.env(key, value);
+        }
+        (output_retrying_text_busy(&mut cmd), bin)
+    }
+
     #[cfg(unix)]
     #[test]
     fn toolchain_wrapper_local_fallback_prepends_its_bin() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        write_exe(&bin.join("cargo"), &toolchain_wrap_body());
-        write_exe(
-            &bin.join(REAL_CARGO_NAME),
-            "#!/bin/sh\necho TC-REAL \"$@\" jobs=${CARGO_BUILD_JOBS:-unset} first=${PATH%%:*}\n",
-        );
-        let mut cmd = std::process::Command::new(bin.join("cargo"));
-        cmd.arg("build")
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-            .env("RCH_CARGO_WRAPPER_BYPASS", "1")
-            .env_remove("CARGO_BUILD_JOBS")
-            .env_remove("RCH_LOCAL_MAX_JOBS");
-        let out = output_retrying_text_busy(&mut cmd);
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        assert!(
-            stdout.starts_with("TC-REAL"),
-            "must exec the real cargo: {stdout}"
-        );
-        assert!(
-            stdout.contains(&format!("first={}", bin.display())),
-            "toolchain bin must lead PATH for child rustc: {stdout}"
-        );
-        assert!(stdout.contains("jobs=8"), "local cap must hold: {stdout}");
+        let args = [
+            "test",
+            "--",
+            "spaces and 'quotes'",
+            "$(false)",
+            "line\nbreak",
+            "",
+        ];
+        for require_remote in [None, Some("1")] {
+            for (status, expected_status) in [("0", 0), ("101", 101)] {
+                let mut environment = vec![
+                    ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                    ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+                    ("STUB_CARGO_STATUS", status),
+                ];
+                if let Some(value) = require_remote {
+                    environment.push(("RCH_REQUIRE_REMOTE", value));
+                }
+                let (out, bin) = installed_toolchain_output(&args, &environment);
+                assert_eq!(out.status.code(), Some(expected_status), "{:?}", out.stderr);
+                let mut expected = vec!["TC-REAL", "1", "rch", "8", bin.to_str().unwrap()];
+                expected.extend_from_slice(&args);
+                expected.push("");
+                assert_eq!(out.stdout, expected.join("\0").as_bytes());
+                assert!(out.stderr.is_empty());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_toolchain_wrapper_cannot_bypass_strict_shim_with_unpaired_markers() {
+        for require_remote in [None, Some("1")] {
+            for origin in [
+                None,
+                Some(""),
+                Some("caller"),
+                Some("rch-extra"),
+                Some("RCH"),
+            ] {
+                for args in [vec!["test"], vec!["--version"]] {
+                    let mut environment = vec![("RCH_CARGO_WRAPPER_BYPASS", "1")];
+                    if let Some(value) = require_remote {
+                        environment.push(("RCH_REQUIRE_REMOTE", value));
+                    }
+                    if let Some(value) = origin {
+                        environment.push(("RCH_CARGO_WRAPPER_ORIGIN", value));
+                    }
+                    let (out, _) = installed_toolchain_output(&args, &environment);
+                    assert_eq!(
+                        out.status.code(),
+                        Some(1),
+                        "{environment:?}: {:?}",
+                        out.stderr
+                    );
+                    assert!(out.stdout.is_empty(), "neither rch nor real Cargo may run");
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr)
+                            .contains("refusing caller-set RCH_CARGO_WRAPPER_BYPASS=1")
+                    );
+                }
+            }
+        }
+
+        // The origin alone is not enough, including on the absolute-path
+        // entry point: ordinary builds must still reach RCH admission.
+        for bypass in [None, Some("0"), Some("true")] {
+            let mut environment = vec![
+                ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+                ("RCH_REQUIRE_REMOTE", "1"),
+            ];
+            if let Some(value) = bypass {
+                environment.push(("RCH_CARGO_WRAPPER_BYPASS", value));
+            }
+            let (out, _) = installed_toolchain_output(&["test"], &environment);
+            assert!(out.status.success(), "{:?}", out.stderr);
+            assert_eq!(out.stdout, b"OFFLOAD\0exec\0--\0cargo\0test\0");
+        }
     }
 
     #[test]

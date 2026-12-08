@@ -41,8 +41,9 @@ env:
   RCH_TEST_ALLOW_SUDO_UNSHARE: "1"
 
 jobs:
-  # One checkout/cache for formatting and the compiler-backed Clippy check.
-  # Clippy type-checks the same complete target/feature graph as cargo check.
+  # One checkout/cache for formatting and compiler-backed Clippy checks.
+  # Default and all-feature selections cover their distinct cfg branches.
+  # Each Clippy invocation type-checks the corresponding cargo check graph.
   check:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
@@ -62,7 +63,11 @@ jobs:
           cache-on-failure: true
       # Collect diagnostics from independent targets in one run. Failed
       # dependencies still block their consumers; every warning remains fatal.
-      - run: cargo clippy --locked --workspace --all-targets --all-features --keep-going -- -D warnings
+      - name: Check default-feature targets
+        run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+      - name: Check all-feature targets
+        if: success() || failure()
+        run: cargo clippy --locked --workspace --all-targets --all-features --keep-going -- -D warnings
 
   # Bundle integrity, installer syntax and workflow wiring share one cheap job.
   manifest_sync:
@@ -367,6 +372,8 @@ jobs:
           cargo bench -p rch-common --bench remediation_hotpath -- --save-baseline ci
       - name: Verify performance budgets
         run: python3 scripts/check_benchmark_budgets.py
+      - name: Verify RABS corpus regression gates (B013)
+        run: cargo test -p rabs-replay --lib b013_ci_regression_gate_enforces_baseline_and_override_protocol
       - name: Upload benchmark results
         uses: actions/upload-artifact@v4
         with:

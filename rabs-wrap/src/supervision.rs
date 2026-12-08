@@ -25,7 +25,25 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 const GUARD_ARGUMENT: &str = "--rabs-internal-compiler-guard-v2";
+/// The coarsest observation period: ownership, liveness and exit are always
+/// re-checked at least this often.
 const POLL: Duration = Duration::from_millis(20);
+
+/// The period for re-observing something that started `elapsed` ago. Most
+/// dependency compiles, `kill` invocations and terminal sweeps finish within
+/// milliseconds, where a fixed [`POLL`] dominated the whole action (an exited
+/// compiler waited up to 20ms at each of four layers). Every check still runs
+/// on every iteration; only the pause before re-checking shrinks, and a
+/// long-running process settles to [`POLL`].
+pub(super) fn poll_interval(elapsed: Duration) -> Duration {
+    if elapsed < Duration::from_millis(50) {
+        Duration::from_millis(1)
+    } else if elapsed < Duration::from_millis(500) {
+        Duration::from_millis(5)
+    } else {
+        POLL
+    }
+}
 const KILL_BUDGET: Duration = Duration::from_secs(2);
 const MAX_SCAN_ENTRIES: usize = 262_144;
 
@@ -99,6 +117,57 @@ fn process_disappeared(error: &io::Error) -> bool {
         || (cfg!(target_os = "linux") && error.raw_os_error() == Some(3))
 }
 
+fn kernel_process_group(pid: u32) -> io::Result<Option<u32>> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .map(nix::unistd::Pid::from_raw)
+        .ok_or_else(|| io::Error::other("invalid process ID in compiler group scan"))?;
+    match nix::unistd::getpgid(Some(pid)) {
+        Ok(group) => u32::try_from(group.as_raw())
+            .map(Some)
+            .map_err(|_| io::Error::other("invalid kernel process group")),
+        Err(nix::errno::Errno::ESRCH) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A zombie thread-group leader is not necessarily a waitable process: another
+/// thread may still be running or completing kernel exit work. Observe the
+/// kernel's whole-process exit without reaping our PID-reuse fence.
+fn compiler_waitable(pid: u32) -> io::Result<bool> {
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    {
+        use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+        let pid = i32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .map(nix::unistd::Pid::from_raw)
+            .ok_or_else(|| io::Error::other("invalid owned compiler PID"))?;
+        match waitid(
+            Id::Pid(pid),
+            WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+        ) {
+            Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR) => Ok(false),
+            Ok(WaitStatus::Exited(observed, _) | WaitStatus::Signaled(observed, _, _))
+                if observed == pid =>
+            {
+                Ok(true)
+            }
+            Ok(_) => Err(io::Error::other("unexpected owned compiler wait state")),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+    {
+        let _ = pid;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "whole-process compiler observation requires Linux",
+        ))
+    }
+}
+
 fn scan_budget(entries: &mut usize, deadline: Instant) -> io::Result<()> {
     if Instant::now() >= deadline {
         return Err(io::Error::new(
@@ -129,6 +198,7 @@ fn quiescent_group_snapshot(
     leader: u32,
     parent: u32,
     deadline: Instant,
+    mut process_group: impl FnMut(u32) -> io::Result<Option<u32>>,
 ) -> io::Result<Option<Vec<(u32, u64)>>> {
     let mut entries = 0;
     scan_budget(&mut entries, deadline)?;
@@ -149,6 +219,15 @@ fn quiescent_group_snapshot(
         let Some(pid) = number::<u32>(entry.file_name().as_bytes()) else {
             continue;
         };
+        // Enumerate EVERY visible PID. The kernel can identify nonmembers
+        // without opening thousands of unrelated stat files. A failed query
+        // remains uncertain; only ESRCH is disappearance. Matching members
+        // still require their full identity and every thread below, including
+        // a zombie leader's live threads. PID reuse cannot replace the pinned,
+        // unreaped compiler leader, and both terminal sweeps remain required.
+        if process_group(pid)? != Some(leader) {
+            continue;
+        }
         let process_path = entry.path();
         let stat = match read_stat_path(&process_path.join("stat"), pid) {
             Ok(stat) => stat,
@@ -229,6 +308,15 @@ pub(super) struct Owner {
 
 impl Owner {
     pub(super) fn capture() -> io::Result<Self> {
+        // Admitted compilers see output pipes and cache hits replay bytes.
+        // Preserve the original chain for programs that can observe a terminal
+        // on any stream, including diagnostics with redirected stdin.
+        if io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "terminal-dependent compiler invocation",
+            ));
+        }
         if !cfg!(target_os = "linux") {
             // Preserve the existing non-Linux lane; no Linux supervision claim.
             return Ok(Self {
@@ -242,14 +330,6 @@ impl Owner {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "unqualified supervisor architecture",
-            ));
-        }
-        // A detached process group must not change terminal input semantics.
-        // Interactive callers retain the original direct-exec path instead.
-        if io::stdin().is_terminal() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "interactive compiler input",
             ));
         }
         // /proc/self must agree with the process-visible namespace too. Reading
@@ -288,30 +368,39 @@ impl Owner {
     }
 }
 
+fn spawn_with_etxtbsy_retry(command: &mut Command, owned: impl Fn() -> bool) -> io::Result<Child> {
+    // No child has started on cancellation. Even a diagnostic on inherited
+    // stderr could block indefinitely after the original caller disappeared.
+    super::start_while_owned(owned, || command.spawn()).unwrap_or_else(|| std::process::exit(1))
+}
+
 /// No compiler has started when this returns Err. The caller may abandon the
 /// admission and exec the original chain, without publishing an observed run.
 /// A lost caller instead terminates the wrapper: cancellation must never pass
 /// through that ordinary fail-open error path and start an orphaned compiler.
 pub(super) fn spawn(
     compiler: &OsStr,
+    argv0: &OsStr,
     args: &[OsString],
     env: &[(String, String)],
     owner: Owner,
 ) -> io::Result<Child> {
     if !cfg!(target_os = "linux") {
-        return Command::new(compiler)
-            .args(args)
-            .env_clear()
-            .envs(env.iter().map(|(key, value)| (key, value)))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-    }
-    if owner.pid != std::process::id() || !owner.alive() {
-        eprintln!("rabs-wrap: compiler caller disappeared before execution");
-        std::process::exit(1);
+        return spawn_with_etxtbsy_retry(
+            Command::new(compiler)
+                .arg0(argv0)
+                .args(args)
+                .env_clear()
+                .envs(env.iter().map(|(key, value)| (key, value)))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+            || owner.can_acknowledge_capture(),
+        );
     }
     kill_program()?;
+    if !owner.can_acknowledge_capture() {
+        std::process::exit(1);
+    }
     let compiler_has_profile = env.iter().any(|(key, _)| key == "LLVM_PROFILE_FILE");
     let mut guard = Command::new("/proc/self/exe");
     guard
@@ -327,6 +416,7 @@ pub(super) fn spawn(
         })
         .arg("--")
         .arg(compiler)
+        .arg(argv0)
         .args(args)
         .env_clear()
         .envs(env.iter().map(|(key, value)| (key, value)))
@@ -340,7 +430,7 @@ pub(super) fn spawn(
     if !compiler_has_profile && let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         guard.env("LLVM_PROFILE_FILE", profile);
     }
-    guard.spawn()
+    spawn_with_etxtbsy_retry(&mut guard, || owner.can_acknowledge_capture())
 }
 
 fn kill_program() -> io::Result<&'static str> {
@@ -395,6 +485,7 @@ pub(super) fn run_if_guard() {
             return Err(invalid());
         }
         let compiler = args.next().ok_or_else(invalid)?;
+        let argv0 = args.next().ok_or_else(invalid)?;
         let own = Owner::capture()?;
         let stat = read_stat(own.pid)?;
         if stat.parent != owner.pid || stat.group != own.pid || !owner.alive() {
@@ -417,16 +508,17 @@ pub(super) fn run_if_guard() {
         }
         let kill = kill_program()?;
         let mut compiler = Command::new(compiler);
-        compiler.args(args).process_group(0);
+        compiler.arg0(argv0).args(args).process_group(0);
         if !compiler_has_profile {
             compiler.env_remove("LLVM_PROFILE_FILE");
         }
-        let child = compiler.spawn()?;
+        let child = spawn_with_etxtbsy_retry(&mut compiler, || owner.alive())?;
         let mut owned = OwnedCompiler {
             child,
             kill,
             reaped: false,
         };
+        let started = Instant::now();
         loop {
             let stat = read_stat(owned.child.id())?;
             if stat.parent != own.pid || stat.group != owned.child.id() {
@@ -439,10 +531,10 @@ pub(super) fn run_if_guard() {
                     "compiler wrapper or original caller disappeared",
                 ));
             }
-            if stat.exited() {
+            if compiler_waitable(owned.child.id())? {
                 return owned.finish();
             }
-            std::thread::sleep(POLL);
+            std::thread::sleep(poll_interval(started.elapsed()));
         }
     })();
     match result {
@@ -477,7 +569,8 @@ impl OwnedCompiler {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        let deadline = Instant::now() + KILL_BUDGET;
+        let started = Instant::now();
+        let deadline = started + KILL_BUDGET;
         loop {
             if let Some(status) = kill.try_wait()? {
                 return if status.success() {
@@ -496,13 +589,14 @@ impl OwnedCompiler {
                     "compiler group termination timed out",
                 ));
             }
-            std::thread::sleep(POLL);
+            std::thread::sleep(poll_interval(started.elapsed()));
         }
     }
 
     fn finish(&mut self) -> io::Result<ExitStatus> {
         self.kill_group()?;
-        let deadline = Instant::now() + KILL_BUDGET;
+        let started = Instant::now();
+        let deadline = started + KILL_BUDGET;
         let mut previous = None;
         loop {
             let current = quiescent_group_snapshot(
@@ -510,6 +604,7 @@ impl OwnedCompiler {
                 self.child.id(),
                 std::process::id(),
                 deadline,
+                kernel_process_group,
             )?;
             if current.is_some() && current == previous {
                 // Keep the PID fence through two independent terminal sweeps.
@@ -520,7 +615,10 @@ impl OwnedCompiler {
                 return Ok(status);
             }
             previous = current;
-            std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+            std::thread::sleep(
+                poll_interval(started.elapsed())
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
 }
@@ -568,6 +666,28 @@ mod tests {
         ] {
             assert!(parse_stat(&input).is_none());
         }
+    }
+
+    #[test]
+    fn stat_file_reads_keep_the_exact_bound_and_identity_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stat");
+        let mut bytes = stat(b"rustc", "Z", "456");
+        bytes.resize(8192, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        let record = read_stat_path(&path, 123).unwrap();
+        assert_eq!((record.pid, record.start), (123, 456));
+        assert!(record.exited());
+        assert!(read_stat_path(&path, 124).is_err());
+
+        bytes.push(b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            read_stat_path(&path, 123).unwrap_err().to_string(),
+            "oversized process identity"
+        );
+        std::fs::write(&path, b"").unwrap();
+        assert!(read_stat_path(&path, 123).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -644,7 +764,21 @@ mod tests {
     }
 
     fn snapshot(root: &Path) -> io::Result<Option<Vec<(u32, u64)>>> {
-        quiescent_group_snapshot(root, 123, 99, Instant::now() + Duration::from_secs(2))
+        quiescent_group_snapshot(
+            root,
+            123,
+            99,
+            Instant::now() + Duration::from_secs(2),
+            |pid| fixture_process_group(root, pid),
+        )
+    }
+
+    fn fixture_process_group(root: &Path, pid: u32) -> io::Result<Option<u32>> {
+        match read_stat_path(&root.join(pid.to_string()).join("stat"), pid) {
+            Ok(stat) => Ok(Some(stat.group)),
+            Err(error) if process_disappeared(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     #[test]
@@ -702,21 +836,126 @@ mod tests {
                 dir.path(),
                 123,
                 100,
-                Instant::now() + Duration::from_secs(2)
+                Instant::now() + Duration::from_secs(2),
+                |pid| fixture_process_group(dir.path(), pid),
             )
             .is_err()
         );
-        let error = quiescent_group_snapshot(dir.path(), 123, 99, Instant::now()).unwrap_err();
+        let error = quiescent_group_snapshot(dir.path(), 123, 99, Instant::now(), |pid| {
+            fixture_process_group(dir.path(), pid)
+        })
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let mut entries = MAX_SCAN_ENTRIES;
         assert!(scan_budget(&mut entries, Instant::now() + Duration::from_secs(2)).is_err());
     }
 
+    #[test]
+    fn failed_group_queries_and_an_absent_pinned_leader_cannot_confirm_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_process(dir.path(), 123, 123, 'Z');
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let error = quiescent_group_snapshot(dir.path(), 123, 99, deadline, |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(quiescent_group_snapshot(dir.path(), 123, 99, deadline, |_| Ok(None)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kernel_group_queries_keep_live_and_unreaped_members_distinct_from_disappearance() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let live = kernel_process_group(pid);
+        let other = kernel_process_group(std::process::id());
+        child.kill().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut terminal = false;
+        while Instant::now() < deadline {
+            if read_stat(pid).is_ok_and(Stat::exited) {
+                terminal = true;
+                break;
+            }
+            std::thread::sleep(POLL);
+        }
+        let unreaped = kernel_process_group(pid);
+        child.wait().unwrap();
+        let gone = kernel_process_group(pid);
+        assert_eq!(live.unwrap(), Some(pid));
+        assert_ne!(other.unwrap(), Some(pid));
+        assert!(terminal);
+        assert_eq!(unreaped.unwrap(), Some(pid));
+        assert_eq!(gone.unwrap(), None);
+        assert!(kernel_process_group(0).is_err());
+        assert!(kernel_process_group(u32::MAX).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kernel_group_queries_preserve_visible_zero_groups() {
+        let mut zero_groups = 0;
+        for entry in std::fs::read_dir("/proc").unwrap() {
+            let entry = entry.unwrap();
+            let Some(pid) = number::<u32>(entry.file_name().as_bytes()) else {
+                continue;
+            };
+            let before = match read_stat(pid) {
+                Ok(stat) => stat,
+                Err(error) if process_disappeared(&error) => continue,
+                Err(error) => panic!("cannot observe PID {pid}: {error}"),
+            };
+            let observed = kernel_process_group(pid).unwrap();
+            if before.group == 0
+                && read_stat(pid).is_ok_and(|after| after.start == before.start && after.group == 0)
+            {
+                assert_eq!(observed, Some(0), "kernel PID {pid}");
+                zero_groups += 1;
+            }
+        }
+        // Containers may expose no kernel threads. Native qualification on
+        // the host that exposed this bug must retain a NONZERO observation.
+        eprintln!("kernel-group-zero-observed: {zero_groups}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn whole_process_exit_observation_does_not_reap_the_pid_fence() {
+        let mut child = Command::new("/bin/true")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !compiler_waitable(pid).unwrap() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(POLL);
+        }
+        let before = read_stat(pid).unwrap();
+        assert!(before.exited());
+        assert!(compiler_waitable(pid).unwrap());
+        assert_eq!(read_stat(pid).unwrap().start, before.start);
+        assert!(child.wait().unwrap().success());
+        assert!(compiler_waitable(pid).is_err());
+        assert!(compiler_waitable(0).is_err());
+        assert!(compiler_waitable(u32::MAX).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn successful_signal_helper_cannot_authorize_live_group_completion() {
-        let child = Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
+        let child = Command::new("/bin/true")
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

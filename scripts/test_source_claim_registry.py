@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run the production source-claim transaction against isolated local registries.
 
-No daemon, SSH connection, configured worker, or Rust build is used. The record
+No daemon, SSH connection, configured worker, or Rust build is used. The local native
+worker binary provides the same file barriers as production. The record
 helpers are extracted from the same Rust constant that production prepends to
 source_claim_registry.sh; no alternate implementation substitutes for them.
 
@@ -34,6 +35,8 @@ SCRIPT = Path(os.environ.get(
     str(ROOT / "rch/src/hook/source_claim_registry.sh"),
 ))
 HELPER_SOURCE = ROOT / "rch-common/src/stale_target_reap.rs"
+WORKER = os.environ.get("RCH_WKR_BIN", str(ROOT / "target/debug/rch-wkr"))
+LOCATOR = (ROOT / "rch-common/src/wkr_locate.sh").read_text()
 
 
 def production_script() -> str:
@@ -44,7 +47,7 @@ def production_script() -> str:
     helpers, end, _ = source.split(marker, 1)[1].partition('"#;')
     if not end:
         raise RuntimeError("unterminated production source-claim helper constant")
-    return helpers + "\n" + SCRIPT.read_text(encoding="utf-8")
+    return LOCATOR + "\n" + helpers + "\n" + SCRIPT.read_text(encoding="utf-8")
 
 
 def root_bytes(roots: list[str]) -> bytes:
@@ -63,6 +66,7 @@ class Registry:
         self.script = production_script()
         self.env = os.environ.copy()
         self.env["LC_ALL"] = "C"
+        self.env["RCH_WKR_BIN"] = WORKER
         self.calls = root / "realpath-calls"
         self.env["RCH_TEST_REALPATH_CALLS"] = str(self.calls)
         realpath = shutil.which("realpath")
@@ -311,22 +315,23 @@ class SourceAdmission105Tests(unittest.TestCase):
             time.sleep(0.01)
         self.fail(message)
 
-    def start_retry(self, attempts=3):
+    def start_retry(self, retry_seconds=3):
         # Production retry loop, not a Python retry substitute. Its source-lock
         # descriptor is opened INSIDE the fresh attempt subshell, as in ssh.rs.
         command = shlex.join(self.fixture.command("bb", self.roots, "try-acquire"))
         payload = root_bytes(self.roots).decode()
         retry = (ROOT / "rch/src/hook/source_claim_admission.sh").read_text()
         script = (
-            "rch_source_attempt() { (\nset -eu\n"
+            LOCATOR + "\nrch_source_attempt() { (\nset -eu\n"
             f"exec 9<>{shlex.quote(str(self.source_lock))}\nflock -x 9\n"
             f"printf 'attempt\n' >> {shlex.quote(str(self.attempts))}\n"
             f"exec {command} <<'RCH_TEST_ROOTS'\n{payload}RCH_TEST_ROOTS\n"
             "); }\n"
-            f"rch_admission_attempts={attempts}\n{retry}"
+            f"rch_admission_retry_seconds={retry_seconds}\n{retry}"
         )
         child = subprocess.Popen(["sh"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, env=self.fixture.env)
+                                 stderr=subprocess.PIPE,
+                                 env={**self.fixture.env, "RCH_TIMING_SCALE": "1"})
         child.stdin.write(script.encode())
         child.stdin.close()
         child.stdin = None
@@ -474,43 +479,32 @@ class SourceAdmission105Tests(unittest.TestCase):
         self.assertEqual(self.fixture.run("aa", self.roots, "cancel").returncode, 73)
 
     def test_pending_sync_error_cannot_be_mistaken_for_retryable_contention(self):
-        # The transaction now uses direct Python fsync, not a utility subprocess.
-        # Observe its actual descriptor after the production open/type checks.
+        # Observe the exact native barrier request and forward successful calls.
         # Exit 75 at exactly the pending-record barrier must still mean an
         # unconfirmed transaction (73), never retryable source contention (75).
         tools = self.root / "tools"
         real_python = str(Path(sys.executable).resolve())
         probe = tools / "pending_fsync_probe.py"
         probe.write_text(r'''
-import json, os, sys
+import json, os, subprocess, sys
 args = sys.argv[1:]
-real_python = os.environ['RCH_TEST_REAL_PYTHON']
-if len(args) < 4 or args[:3] != ['-I', '-S', '-c'] or 'os.fsync(' not in args[3]:
-    os.execv(real_python, [real_python] + args)
-real_open, real_fsync = os.open, os.fsync
-opened = {}
-def observe_open(path, flags, *rest, **keywords):
-    fd = real_open(path, flags, *rest, **keywords)
-    opened[fd] = os.fsdecode(path)
-    return fd
+worker = os.environ['RCH_TEST_REAL_WORKER']
+if args[:2] != ['file-sync', 'sync']:
+    os.execv(worker, [worker] + args)
 def record(path, phase):
     with open(os.environ['RCH_TEST_FSYNC_TRACE'], 'a') as stream:
         stream.write(json.dumps({'path': path, 'phase': phase}) + '\n')
-def observe_fsync(fd):
-    path = opened[fd]
+for path in args[2:]:
     if path == os.environ['RCH_TEST_PENDING_PATH']:
         record(path, 'entered')
         if os.environ['RCH_TEST_FAIL_PENDING'] == '1':
             os._exit(75)
-        real_fsync(fd)
+        subprocess.run([worker, 'file-sync', 'sync', path], check=True)
         record(path, 'confirmed')
-        return
-    return real_fsync(fd)
-os.open, os.fsync = observe_open, observe_fsync
-sys.argv = ['-c'] + args[4:]
-exec(compile(args[3], '<production-pending-fsync>', 'exec'))
+    else:
+        subprocess.run([worker, 'file-sync', 'sync', path], check=True)
 ''', encoding="utf-8")
-        shim = tools / "python3"
+        shim = tools / "rch-wkr"
         shim.write_text("#!/bin/sh\nexec " + shlex.quote(real_python) + " -I -S "
                         + shlex.quote(str(probe)) + ' "$@"\n', encoding="utf-8")
         shim.chmod(0o700)
@@ -520,7 +514,8 @@ exec(compile(args[3], '<production-pending-fsync>', 'exec'))
         pending = self.fixture.path("bb", self.roots, "pending")
         trace = self.root / "pending-fsync.jsonl"
         self.fixture.env.update({
-            "RCH_TEST_REAL_PYTHON": real_python,
+            "RCH_TEST_REAL_WORKER": self.fixture.env["RCH_WKR_BIN"],
+            "RCH_WKR_BIN": str(shim),
             "RCH_TEST_FSYNC_TRACE": str(trace),
             "RCH_TEST_PENDING_PATH": str(pending),
             "RCH_TEST_FAIL_PENDING": "1",
@@ -570,11 +565,14 @@ exec(compile(args[3], '<production-pending-fsync>', 'exec'))
         self.assertEqual(self.fixture.path("bb", self.roots).read_bytes(), root_bytes(self.roots))
         self.assertTrue((self.fixture.registry / "released" / self.fixture.path("aa", self.roots).name).exists())
 
-    def test_live_owner_exhausts_bounded_attempts_without_losing_ownership(self):
+    def test_live_owner_expires_retry_window_without_losing_ownership(self):
         self.accepted(self.fixture.run("aa", self.roots))
-        child = self.start_retry(attempts=2)
+        started = time.monotonic()
+        child = self.start_retry(retry_seconds=2)
         self.finish(child, 75)
-        self.assertEqual(len(self.attempts.read_text().splitlines()), 2)
+        self.assertGreaterEqual(time.monotonic() - started, 2)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertGreaterEqual(len(self.attempts.read_text().splitlines()), 1)
         self.assertFalse(self.fixture.path("bb", self.roots).exists())
         self.assertEqual(self.fixture.path("aa", self.roots).read_bytes(), root_bytes(self.roots))
 
@@ -597,9 +595,10 @@ exec(compile(args[3], '<production-pending-fsync>', 'exec'))
         retry = (ROOT / "rch/src/hook/source_claim_admission.sh").read_text()
         result = subprocess.run(
             ["sh"], input=(
-                "rch_source_attempt() { ( set -eu; false; echo UNSAFE; ); }\n"
-                f"rch_admission_attempts=2\n{retry}"
+                LOCATOR + "\nrch_source_attempt() { ( set -eu; false; echo UNSAFE; ); }\n"
+                f"rch_admission_retry_seconds=2\n{retry}"
             ).encode(), capture_output=True, timeout=5, check=False,
+            env={**self.fixture.env, "RCH_TIMING_SCALE": "1"},
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stdout, b"", "failed setup must never reach admission")

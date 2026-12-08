@@ -38,7 +38,7 @@
 //! `pub(super)` items are reached only by the hook test suite (which imports them
 //! into `hook::tests`). Four helpers used solely within this cluster
 //! (`env_allowlist_contains`, `cargo_kind_uses_target_dir`,
-//! `default_host_target_triple`, `skip_env_option_prefix`) stay private.
+//! `default_host_target_triple`) stay private.
 
 use super::formatting::detect_target_label;
 use super::*;
@@ -87,28 +87,30 @@ where
         return None;
     }
 
-    let raw = command_tokens
-        .and_then(|tokens| {
-            extract_cargo_target_dir_from_command_tokens(tokens).inspect(|_| {
-                reporter.verbose(
-                    "[RCH] CARGO_TARGET_DIR forwarding detected from delegated command tokens",
-                );
-            })
-        })
-        .or_else(|| {
-            lookup_env("CARGO_TARGET_DIR").inspect(|_| {
-                reporter.verbose("[RCH] CARGO_TARGET_DIR forwarding detected from environment");
-            })
-        });
+    let command_value = command_tokens
+        .map(cargo_target_dir_override_from_command_tokens)
+        .unwrap_or_default();
+    let raw = match command_value {
+        CommandEnvironmentValue::Set(value) => {
+            reporter.verbose(
+                "[RCH] CARGO_TARGET_DIR forwarding detected from delegated command tokens",
+            );
+            Some(value)
+        }
+        CommandEnvironmentValue::Unset => None,
+        CommandEnvironmentValue::Inherited => lookup_env("CARGO_TARGET_DIR").inspect(|_| {
+            reporter.verbose("[RCH] CARGO_TARGET_DIR forwarding detected from environment");
+        }),
+    };
 
     let resolved = raw.and_then(|value| {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
+        if value.is_empty() {
             reporter.verbose("[RCH] CARGO_TARGET_DIR is empty; using default Cargo target dir");
             return None;
         }
 
-        let requested = PathBuf::from(trimmed);
+        // Whitespace inside a quoted assignment is part of Cargo's path.
+        let requested = PathBuf::from(value);
         Some(if requested.is_absolute() {
             requested
         } else {
@@ -167,7 +169,7 @@ pub(super) fn cargo_target_env_overrides(
 /// alphanumerics, `-` and `_` are kept; everything else collapses to `-`,
 /// leading/trailing `-` are trimmed, and an empty result falls back to
 /// `"worker"`. Shared by the per-job target dir and isolated CARGO_HOME naming.
-pub(super) fn sanitize_cargo_home_token(token: &str) -> String {
+pub(crate) fn sanitize_cargo_home_token(token: &str) -> String {
     let safe = token
         .chars()
         .map(|ch| {
@@ -238,7 +240,9 @@ pub(super) fn target_triple_for_command(command: &str) -> String {
 /// macros as foreign target output, and also selected the wrong pooled cache.
 pub(super) fn explicit_target_triple_for_command(command: &str) -> Option<String> {
     let (tokens, cargo_index) = cargo_command_tokens(command).ok()?;
-    let mut iter = tokens[cargo_index + 1..].iter();
+    let args =
+        rch_common::cargo_args::normalize_manifest_options(&tokens[cargo_index + 1..]).ok()?;
+    let mut iter = args.iter();
     let mut configured_target = None;
     while let Some(token) = iter.next() {
         if token == "--" {
@@ -256,6 +260,9 @@ pub(super) fn explicit_target_triple_for_command(command: &str) -> Option<String
             let config = if token == "--config" {
                 iter.next().map(String::as_str)
             } else {
+                if rch_common::cargo_args::takes_separate_value(token) {
+                    iter.next()?;
+                }
                 token.strip_prefix("--config=")
             };
             if let Some(config) = config
@@ -440,12 +447,20 @@ pub(super) fn rewrite_cargo_target_dir_command_for_remote(
 pub(super) fn managed_clean_overlay_cargo_tokens(
     command: &str,
 ) -> anyhow::Result<(Vec<String>, usize)> {
-    literal_cargo_tokens(command, false)
+    literal_command_tokens(command, CommandPrefixMode::Cargo)
 }
 
-fn literal_cargo_tokens(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandPrefixMode {
+    Cargo,
+    ClassifiedCargo,
+    Compiler,
+    Job,
+}
+
+fn literal_command_tokens(
     command: &str,
-    allow_classified_wrappers: bool,
+    mode: CommandPrefixMode,
 ) -> anyhow::Result<(Vec<String>, usize)> {
     // shell_words preserves literal argv, not shell evaluation. Refuse syntax
     // whose expansion or execution would change when those words are re-quoted.
@@ -475,20 +490,250 @@ fn literal_cargo_tokens(
     if escaped || quote.is_some() {
         anyhow::bail!("cannot safely bind Cargo build directory across shell evaluation");
     }
-    cargo_command_tokens_with_wrappers(command, allow_classified_wrappers)
+    command_tokens_with_wrappers(command, mode)
+}
+
+/// Resolve only a literal command-local Cargo home. The isolated worker home
+/// otherwise remains authoritative. Removing its environment or introducing
+/// shell evaluation cannot certify a bounded set of cache output roots.
+pub(crate) fn cargo_disk_home_override(command: &str) -> anyhow::Result<Option<String>> {
+    let (tokens, executable_index) = literal_command_tokens(command, CommandPrefixMode::Cargo)?;
+    disk_home_override(&tokens, executable_index)
+}
+
+/// Resolve the cache scope of a literal native compiler invocation. Compiler
+/// arguments may spell environment options or CARGO_HOME without changing the
+/// environment. Shells and other command launchers require their own contract.
+pub(crate) fn compiler_disk_home_override(command: &str) -> anyhow::Result<Option<String>> {
+    let (tokens, executable_index) = literal_command_tokens(command, CommandPrefixMode::Compiler)?;
+    disk_home_override(&tokens, executable_index)
+}
+
+/// An explicitly admitted job may invoke a script whose arguments mention
+/// Cargo. Resolve the environment presented to that executable, without
+/// interpreting its payload as another command or an environment prefix.
+/// Nested commands remain the job's responsibility; the isolated worker home
+/// and any literal top-level override still belong to the disk monitor.
+pub(crate) fn job_disk_home_override(command: &str) -> anyhow::Result<Option<String>> {
+    let (tokens, executable_index) = literal_command_tokens(command, CommandPrefixMode::Job)?;
+    disk_home_override(&tokens, executable_index)
+}
+
+fn disk_home_override(
+    tokens: &[String],
+    executable_index: usize,
+) -> anyhow::Result<Option<String>> {
+    match command_prefix_environment(tokens, executable_index, "CARGO_HOME")?.value {
+        CommandEnvironmentValue::Inherited => Ok(None),
+        CommandEnvironmentValue::Unset => {
+            anyhow::bail!("command removes the supervised Cargo home")
+        }
+        CommandEnvironmentValue::Set(value) => {
+            anyhow::ensure!(
+                Path::new(&value).is_absolute(),
+                "disk supervision requires an absolute literal CARGO_HOME"
+            );
+            Ok(Some(value))
+        }
+    }
+}
+
+#[derive(Default)]
+enum CommandEnvironmentValue {
+    #[default]
+    Inherited,
+    Unset,
+    Set(String),
+}
+
+#[derive(Default)]
+struct CommandPrefixEnvironment {
+    value: CommandEnvironmentValue,
+    assignment_indices: Vec<usize>,
+    final_assignment_end: Option<usize>,
+}
+
+/// Read environment changes in execution order, sharing the same wrapper and
+/// opaque-operand rules for Cargo home supervision and artifact placement.
+/// An explicit unset is distinct from absence of a command-local override.
+fn command_prefix_environment(
+    tokens: &[String],
+    executable_index: usize,
+    key: &str,
+) -> anyhow::Result<CommandPrefixEnvironment> {
+    let mut environment = CommandPrefixEnvironment::default();
+    let mut index = 0;
+    while index < executable_index {
+        match Path::new(&tokens[index])
+            .file_name()
+            .and_then(|name| name.to_str())
+        {
+            Some("env") => {
+                index += 1;
+                let mut options = true;
+                while index < executable_index {
+                    let token = &tokens[index];
+                    if super::is_shell_assignment(token) {
+                        if let Some((name, value)) = token.split_once('=')
+                            && name == key
+                        {
+                            environment.value = CommandEnvironmentValue::Set(value.to_owned());
+                            environment.assignment_indices.push(index);
+                        }
+                        options = false;
+                        index += 1;
+                    } else if options {
+                        match token.as_str() {
+                            "--" => {
+                                options = false;
+                                index += 1;
+                            }
+                            "-i" | "--ignore-environment" => {
+                                environment.value = CommandEnvironmentValue::Unset;
+                                index += 1;
+                            }
+                            "-" => {
+                                environment.value = CommandEnvironmentValue::Unset;
+                                options = false;
+                                index += 1;
+                            }
+                            "-u" | "--unset" | "-C" | "--chdir" => {
+                                let value = tokens
+                                    .get(index + 1)
+                                    .ok_or_else(|| anyhow::anyhow!("missing env option value"))?;
+                                if matches!(token.as_str(), "-u" | "--unset") && value == key {
+                                    environment.value = CommandEnvironmentValue::Unset;
+                                }
+                                index += 2;
+                            }
+                            value if value.starts_with("--unset=") => {
+                                if value.strip_prefix("--unset=") == Some(key) {
+                                    environment.value = CommandEnvironmentValue::Unset;
+                                }
+                                index += 1;
+                            }
+                            value if value.starts_with('-') && !value.starts_with("--") => {
+                                // GNU env accepts short option clusters. A -u
+                                // operand consumes the remainder of its word,
+                                // so -iuNAME clears the environment then NAME,
+                                // while -uiv unsets the variable named "iv".
+                                for (offset, flag) in value[1..].char_indices() {
+                                    match flag {
+                                        'i' => environment.value = CommandEnvironmentValue::Unset,
+                                        'v' => {}
+                                        'u' => {
+                                            let suffix = &value[offset + 2..];
+                                            let name = if suffix.is_empty() {
+                                                index += 1;
+                                                tokens
+                                                    .get(index)
+                                                    .ok_or_else(|| {
+                                                        anyhow::anyhow!("missing env unset operand")
+                                                    })?
+                                                    .as_str()
+                                            } else {
+                                                suffix
+                                            };
+                                            if name == key {
+                                                environment.value = CommandEnvironmentValue::Unset;
+                                            }
+                                            break;
+                                        }
+                                        _ => {
+                                            anyhow::bail!("unsupported env option in Cargo prefix")
+                                        }
+                                    }
+                                }
+                                index += 1;
+                            }
+                            "--debug" => index += 1,
+                            value if value.starts_with("--chdir=") => index += 1,
+                            _ => break,
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                environment.final_assignment_end = Some(index);
+            }
+            Some("time") => {
+                index += 1;
+                while index < executable_index && tokens[index].starts_with('-') {
+                    let token = &tokens[index];
+                    // Option values remain opaque, even when they spell an
+                    // assignment or an environment-clearing option.
+                    index += if matches!(token.as_str(), "-f" | "--format" | "-o" | "--output") {
+                        2
+                    } else {
+                        1
+                    };
+                    if token == "--" {
+                        break;
+                    }
+                }
+            }
+            Some("rustup") => {
+                index += 2; // rustup run, already validated by the shared parser
+                if tokens.get(index).is_some_and(|token| token == "--install") {
+                    index += 1;
+                }
+                index += 1; // the toolchain is an opaque option value
+            }
+            Some("nice") => {
+                index += 1;
+                while index < executable_index && tokens[index].starts_with('-') {
+                    let token = &tokens[index];
+                    index += if matches!(token.as_str(), "-n" | "--adjustment") {
+                        2
+                    } else {
+                        1
+                    };
+                    if token == "--" {
+                        break;
+                    }
+                }
+            }
+            Some("sudo") => {
+                index += 1;
+                while index < executable_index && tokens[index].starts_with('-') {
+                    let separator = tokens[index] == "--";
+                    index += 1;
+                    if separator {
+                        break;
+                    }
+                }
+                // sudo itself accepts NAME=value operands before the command;
+                // unlike time/nice, these are not executable names.
+                while index < executable_index && super::is_shell_assignment(&tokens[index]) {
+                    if let Some((name, value)) = tokens[index].split_once('=')
+                        && name == key
+                    {
+                        environment.value = CommandEnvironmentValue::Set(value.to_owned());
+                        environment.assignment_indices.push(index);
+                    }
+                    index += 1;
+                }
+                environment.final_assignment_end = Some(index);
+            }
+            _ => anyhow::bail!("unsupported Cargo cache environment prefix"),
+        }
+    }
+    anyhow::ensure!(index == executable_index, "invalid command prefix operands");
+    Ok(environment)
 }
 
 /// Tokenize without evaluating shell syntax and skip supported executable
 /// prefixes. Shared with target detection so `env --` and wrapper option values
 /// are not mistaken for Cargo's argument separator or executable.
 fn cargo_command_tokens(command: &str) -> anyhow::Result<(Vec<String>, usize)> {
-    cargo_command_tokens_with_wrappers(command, false)
+    command_tokens_with_wrappers(command, CommandPrefixMode::Cargo)
 }
 
-fn cargo_command_tokens_with_wrappers(
+fn command_tokens_with_wrappers(
     command: &str,
-    allow_classified_wrappers: bool,
+    mode: CommandPrefixMode,
 ) -> anyhow::Result<(Vec<String>, usize)> {
+    let allow_classified_wrappers = mode == CommandPrefixMode::ClassifiedCargo;
     let mut tokens = shell_words::split(command)?;
     let assignment = super::is_shell_assignment;
     // Quoting an assignment as an entire shell word makes it an executable.
@@ -507,7 +752,12 @@ fn cargo_command_tokens_with_wrappers(
             Some(
                 "cargo" | "cargo.exe" | "cargo-zigbuild" | "cargo-zigbuild.exe" | "cargo-xwin"
                 | "cargo-xwin.exe",
-            ) => break,
+            ) if mode != CommandPrefixMode::Compiler => break,
+            Some("rustc" | "gcc" | "g++" | "cc" | "c++" | "clang" | "clang++")
+                if mode == CommandPrefixMode::Compiler =>
+            {
+                break;
+            }
             Some("env") => {
                 index += 1;
                 while let Some(token) = tokens.get(index) {
@@ -600,6 +850,10 @@ fn cargo_command_tokens_with_wrappers(
                 let cargo_index = classified_cargo_suffix(&tokens, wrapper_start)?;
                 return Ok((tokens, cargo_index));
             }
+            _ if mode == CommandPrefixMode::Job => {
+                anyhow::ensure!(!token.is_empty(), "missing job executable");
+                break;
+            }
             _ => anyhow::bail!("unsupported executable prefix in managed Cargo command: {token}"),
         }
     }
@@ -651,9 +905,10 @@ pub(super) fn managed_clean_overlay_cargo_build_dir(
         .file_name()
         .and_then(|name| name.to_str());
     let standalone_xwin = matches!(executable, Some("cargo-xwin" | "cargo-xwin.exe"));
+    let standalone_zigbuild = matches!(executable, Some("cargo-zigbuild" | "cargo-zigbuild.exe"));
     anyhow::ensure!(
-        standalone_xwin || matches!(executable, Some("cargo" | "cargo.exe")),
-        "managed clean-overlay build directory requires Cargo or an exact xwin build"
+        standalone_xwin || standalone_zigbuild || matches!(executable, Some("cargo" | "cargo.exe")),
+        "managed clean-overlay build directory requires Cargo or an exact supported Cargo plugin"
     );
     let mut index = cargo_index + 1;
     if !standalone_xwin
@@ -692,12 +947,31 @@ pub(super) fn managed_clean_overlay_cargo_build_dir(
         .get(index)
         .ok_or_else(|| anyhow::anyhow!("missing Cargo subcommand"))?;
     let xwin = standalone_xwin || subcommand == "xwin";
+    let zigbuild = standalone_zigbuild || subcommand == "zigbuild";
+    let nextest = !standalone_xwin && !standalone_zigbuild && subcommand == "nextest";
     if xwin {
+        // Match the exact plugin entry points used by classification and
+        // worker admission. Check and Clippy need the same managed cache
+        // binding as build, including placement before compiler arguments.
         anyhow::ensure!(
-            rch_common::patterns::is_cargo_xwin_build(command),
-            "managed xwin requires an exact classified xwin build"
+            rch_common::patterns::cargo_xwin_compilation_kind(command).is_some(),
+            "managed xwin requires an exact classified build, check, or clippy command"
         );
         if subcommand == "xwin" {
+            index += 1;
+        }
+    } else if zigbuild || nextest {
+        let expected = if zigbuild {
+            CompilationKind::CargoZigbuild
+        } else {
+            CompilationKind::CargoNextest
+        };
+        let classified = rch_common::patterns::classify_command(command);
+        anyhow::ensure!(
+            classified.is_compilation && classified.kind == Some(expected),
+            "managed Cargo plugin requires an exact classified zigbuild build or nextest run"
+        );
+        if nextest {
             index += 1;
         }
     }
@@ -719,6 +993,7 @@ pub(super) fn managed_clean_overlay_cargo_build_dir(
     }
     anyhow::ensure!(
         packaging
+            || zigbuild
             || matches!(
                 subcommand.as_str(),
                 "build"
@@ -743,6 +1018,42 @@ pub(super) fn managed_clean_overlay_cargo_build_dir(
         .iter()
         .position(|token| token == "--")
         .map_or(tokens.len(), |offset| index + 1 + offset);
+    if zigbuild || nextest {
+        anyhow::ensure!(
+            !tokens[index + 1..end]
+                .iter()
+                .any(|token| matches!(token.as_str(), "--help" | "-h" | "--version" | "-V")),
+            "managed Cargo plugin requires compilation rather than help or version output"
+        );
+    }
+    if nextest {
+        // Archive reuse and metadata/remap modes can execute binaries outside
+        // this invocation's selected source and managed build directory.
+        // They remain available on ordinary routes, but cannot acquire this
+        // fresh-source binding merely by carrying the `run` subcommand.
+        const REUSE_OPTIONS: &[&str] = &[
+            "--archive-file",
+            "--archive-format",
+            "--extract-to",
+            "--extract-overwrite",
+            "--persist-extract-tempdir",
+            "--cargo-metadata",
+            "--workspace-remap",
+            "--binaries-metadata",
+            "--target-dir-remap",
+            "--build-dir-remap",
+        ];
+        anyhow::ensure!(
+            !tokens[index + 1..end].iter().any(|token| {
+                REUSE_OPTIONS.contains(
+                    &token
+                        .split_once('=')
+                        .map_or(token.as_str(), |(flag, _)| flag),
+                )
+            }),
+            "managed nextest requires a fresh build without archive reuse or path remapping"
+        );
+    }
     anyhow::ensure!(
         !tokens[index + 1..end]
             .iter()
@@ -855,6 +1166,56 @@ pub(super) fn bind_owned_cargo_target_dir(
     Ok(join_exec_command(&tokens))
 }
 
+/// Rebind the worker target inside the last caller environment wrapper.
+/// An outer exported target can be erased by `env -u`, `env -i`, or sudo.
+/// Appending to the last assignment list preserves those wrappers and their
+/// other effects, without introducing a wrapper that hides Cargo preparation.
+pub(super) fn bind_remote_cargo_target_environment(
+    command: &str,
+    managed_target: &str,
+) -> anyhow::Result<String> {
+    // The pipeline validates the worker path. Do not interpret a Windows
+    // worker's drive path using the client's native Path::is_absolute rules.
+    anyhow::ensure!(
+        !managed_target.is_empty() && !managed_target.chars().any(char::is_control),
+        "managed Cargo target must be a nonempty literal worker path"
+    );
+    let (mut tokens, cargo_index) =
+        literal_command_tokens(command, CommandPrefixMode::ClassifiedCargo)?;
+    let environment = command_prefix_environment(&tokens, cargo_index, "CARGO_TARGET_DIR")?;
+    let Some(index) = environment.final_assignment_end else {
+        // Plain Cargo and time/nice/rustup wrappers preserve the pipeline's
+        // existing outer export. Keep their command bytes unchanged.
+        return Ok(command.to_owned());
+    };
+    tokens.insert(index, format!("CARGO_TARGET_DIR={managed_target}"));
+    if shell_words::split(command)?
+        .first()
+        .is_some_and(|token| super::is_shell_assignment(token))
+    {
+        // Tokenization adds an env for leading shell assignments. Rendering
+        // that synthetic wrapper before a real env would hide Cargo from the
+        // existing toolchain/preparer parser. Quote values as assignments.
+        let end = 1 + tokens[1..]
+            .iter()
+            .take_while(|token| super::is_shell_assignment(token))
+            .count();
+        let assignments = tokens[1..end]
+            .iter()
+            .map(|token| {
+                let (key, value) = token.split_once('=').expect("validated assignment");
+                format!("{key}={}", shell_words::quote(value))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Ok(format!(
+            "{assignments} {}",
+            join_exec_command(&tokens[end..])
+        ));
+    }
+    Ok(join_exec_command(&tokens))
+}
+
 /// Keep the caller's output contract separate from execution-only rewrites.
 /// In particular, injected TOML configuration contains shell quotes which the
 /// conservative package classifier must not interpret as publication authority.
@@ -889,7 +1250,8 @@ pub(super) fn bind_build_source_stamp(command: &str, stamp: &str) -> anyhow::Res
         !stamp.is_empty() && !stamp.chars().any(char::is_control),
         "invalid build-source stamp"
     );
-    let (mut tokens, cargo_index) = literal_cargo_tokens(command, true)?;
+    let (mut tokens, cargo_index) =
+        literal_command_tokens(command, CommandPrefixMode::ClassifiedCargo)?;
     let end = tokens
         .iter()
         .enumerate()
@@ -944,11 +1306,33 @@ fn cargo_subcommand_is_nextest(tokens: &[String], cargo_index: usize) -> bool {
     false
 }
 
+/// Bind opt-in preparation to Cargo before a configuration guard hides it
+/// inside an opaque shell. Prefix environment controls and the guard still
+/// execute before any installed launcher or Cargo code.
+pub(super) fn prepare_guarded_worker_cargo(tokens: &mut Vec<String>, cargo_index: usize) {
+    let command = join_exec_command(&tokens[cargo_index..]);
+    let prepared = rch_common::wrap_command_with_toolchain(&command, None);
+    if prepared != command {
+        tokens.splice(
+            cargo_index..,
+            ["/bin/sh".to_owned(), "-c".to_owned(), prepared],
+        );
+    }
+}
+
 /// Refuse unselected worker Cargo configuration immediately before Unix Cargo.
 /// The outer command prefixes run first, so the guard sees Cargo's effective
 /// environment. This checks ordinary filesystem state, not atomic protection
 /// against an adversary changing paths between inspection and execution.
-pub(super) fn guard_clean_overlay_cargo_config(command: &str) -> anyhow::Result<String> {
+pub(super) fn guard_clean_overlay_cargo_config(
+    command: &str,
+    selected_repository_root: &str,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        selected_repository_root.starts_with('/')
+            && !selected_repository_root.chars().any(char::is_control),
+        "selected Cargo configuration root must be an absolute Unix path"
+    );
     let (mut tokens, cargo_index) = managed_clean_overlay_cargo_tokens(command)?;
     let guard = r#"rch_config_refuse() {
     printf '%s\n' 'RCH-E413 clean-overlay unselected Cargo configuration' >&2
@@ -971,11 +1355,20 @@ case "${CARGO_HOME-}" in
 esac
 rch_config_directory "$CARGO_HOME"
 rch_config_absent "$CARGO_HOME"
-rch_config_parent=$(pwd -P) || rch_config_refuse
-case "$rch_config_parent" in
+rch_config_current=$(pwd -P) || rch_config_refuse
+case "$1" in
     /*) ;;
     *) rch_config_refuse ;;
 esac
+rch_config_directory "$1"
+rch_config_parent=$(CDPATH= cd -P "$1" && pwd -P) || rch_config_refuse
+shift
+if [ "$rch_config_parent" != / ]; then
+    case "$rch_config_current" in
+        "$rch_config_parent"|"$rch_config_parent"/*) ;;
+        *) rch_config_refuse ;;
+    esac
+fi
 while [ "$rch_config_parent" != / ]; do # ubs:ignore — compares a directory path with filesystem root, not a secret.
     rch_config_parent=${rch_config_parent%/*}
     [ -n "$rch_config_parent" ] || rch_config_parent=/
@@ -986,6 +1379,7 @@ while [ "$rch_config_parent" != / ]; do # ubs:ignore — compares a directory pa
     fi
 done
 exec "$@""#;
+    prepare_guarded_worker_cargo(&mut tokens, cargo_index);
     tokens.splice(
         cargo_index..cargo_index,
         [
@@ -993,6 +1387,7 @@ exec "$@""#;
             "-c".to_string(),
             guard.to_string(),
             "rch-clean-overlay-config".to_string(),
+            selected_repository_root.to_string(),
         ],
     );
     Ok(join_exec_command(&tokens))
@@ -1001,73 +1396,38 @@ exec "$@""#;
 pub(super) fn strip_cargo_target_dir_assignments_from_command_tokens(
     tokens: &[String],
 ) -> Option<Vec<String>> {
-    fn strip_assignment_prefix(tokens: &mut Vec<String>, mut index: usize) -> bool {
-        let mut changed = false;
-        while let Some(token) = tokens.get(index) {
-            let Some((key, _)) = token.split_once('=') else {
-                break;
-            };
-            if key == "CARGO_TARGET_DIR" {
-                tokens.remove(index);
-                changed = true;
-            } else {
-                index += 1;
-            }
-        }
-        changed
+    let environment = cargo_target_dir_prefix_environment(tokens)?;
+    if environment.assignment_indices.is_empty() {
+        return None;
     }
-
     let mut stripped = tokens.to_vec();
-    let mut index = 0usize;
-    while let Some(token) = stripped.get(index) {
-        match token.as_str() {
-            "sudo" | "time" => {
-                index += 1;
-                while let Some(flag) = stripped.get(index) {
-                    if flag.starts_with('-') {
-                        index += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            "env" => {
-                index = skip_env_option_prefix(&stripped, index + 1);
-                return strip_assignment_prefix(&mut stripped, index).then_some(stripped);
-            }
-            _ => {
-                return strip_assignment_prefix(&mut stripped, index).then_some(stripped);
-            }
-        }
+    for index in environment.assignment_indices.into_iter().rev() {
+        stripped.remove(index);
     }
-
-    None
+    Some(stripped)
 }
 
-fn skip_env_option_prefix(tokens: &[String], mut index: usize) -> usize {
-    while let Some(flag) = tokens.get(index).map(String::as_str) {
-        if flag == "--" {
-            return index + 1;
-        }
-
-        match flag {
-            "-u" | "--unset" => {
-                index += 1;
-                if tokens.get(index).is_some() {
-                    index += 1;
-                }
-            }
-            _ if flag.starts_with("--unset=") => {
-                index += 1;
-            }
-            _ if flag.starts_with('-') && !flag.contains('=') => {
-                index += 1;
-            }
-            _ => break,
-        }
+fn cargo_target_dir_prefix_environment(tokens: &[String]) -> Option<CommandPrefixEnvironment> {
+    let command = shell_words::join(tokens);
+    let (normalized, cargo_index) =
+        command_tokens_with_wrappers(&command, CommandPrefixMode::ClassifiedCargo).ok()?;
+    let added = normalized.len().checked_sub(tokens.len())?;
+    if added > 1 || normalized.get(added..)? != tokens {
+        return None;
     }
-
-    index
+    let mut environment =
+        command_prefix_environment(&normalized, cargo_index, "CARGO_TARGET_DIR").ok()?;
+    // Prefix parsing uses the normalized argv (possibly with an inserted env),
+    // while removal must preserve the caller's exact original wrapper words.
+    environment.assignment_indices = environment
+        .assignment_indices
+        .into_iter()
+        .map(|index| index.checked_sub(added))
+        .collect::<Option<_>>()?;
+    if let Some(index) = environment.final_assignment_end {
+        environment.final_assignment_end = Some(index.checked_sub(added)?);
+    }
+    Some(environment)
 }
 
 /// Find the single literal --target-dir option belonging to Cargo. Both
@@ -1075,7 +1435,8 @@ fn skip_env_option_prefix(tokens: &[String], mut index: usize) -> usize {
 /// option value cannot make those two operations disagree about the target.
 fn cargo_target_dir_flag_span(tokens: &[String]) -> Option<(std::ops::Range<usize>, String)> {
     let command = shell_words::join(tokens);
-    let (normalized, cargo_index) = cargo_command_tokens_with_wrappers(&command, true).ok()?;
+    let (normalized, cargo_index) =
+        command_tokens_with_wrappers(&command, CommandPrefixMode::ClassifiedCargo).ok()?;
     // The shared parser may add `env` for leading assignments. Map its index
     // back to the original argv; never reconstruct or change wrapper arguments.
     let added = normalized.len().checked_sub(tokens.len())?;
@@ -1083,10 +1444,22 @@ fn cargo_target_dir_flag_span(tokens: &[String]) -> Option<(std::ops::Range<usiz
         return None;
     }
     let mut index = cargo_index.checked_sub(added)? + 1;
+    // Read original spans: normalizing -qvm here would shift the indices used
+    // to remove only Cargo's actual --target-dir from the caller's argv.
+    let cargo_args_start = index;
+    let manifest = rch_common::cargo_args::parse_manifest_selection(&tokens[index..])
+        .ok()?
+        .manifest;
     let mut selected = None;
     while let Some(token) = tokens.get(index) {
         if token == "--" {
             break;
+        }
+        if let Some(manifest) = &manifest
+            && index == cargo_args_start + manifest.option_index
+        {
+            index = cargo_args_start + manifest.value_index + 1;
+            continue;
         }
         let (end, value) = if token == "--target-dir" {
             let value = tokens.get(index + 1)?;
@@ -1099,32 +1472,7 @@ fn cargo_target_dir_flag_span(tokens: &[String]) -> Option<(std::ops::Range<usiz
         } else {
             // A value can itself spell --target-dir or --. It remains an
             // opaque value, not an option to extract/remove or a separator.
-            let takes_value = matches!(
-                token.as_str(),
-                "--config"
-                    | "--target"
-                    | "--manifest-path"
-                    | "--lockfile-path"
-                    | "--profile"
-                    | "--package"
-                    | "-p"
-                    | "--exclude"
-                    | "--features"
-                    | "-F"
-                    | "--bin"
-                    | "--example"
-                    | "--test"
-                    | "--bench"
-                    | "--color"
-                    | "--message-format"
-                    | "--jobs"
-                    | "-j"
-                    | "-Z"
-                    | "-C"
-                    | "--artifact-dir"
-                    | "--out-dir"
-                    | "--build-dir"
-            );
+            let takes_value = rch_common::cargo_args::takes_separate_value(token);
             if takes_value {
                 tokens.get(index + 1)?;
             }
@@ -1152,49 +1500,23 @@ pub(super) fn strip_cargo_target_dir_flags_from_command_tokens(
     Some(stripped)
 }
 
+#[cfg(test)]
 pub(super) fn extract_cargo_target_dir_from_command_tokens(tokens: &[String]) -> Option<String> {
+    match cargo_target_dir_override_from_command_tokens(tokens) {
+        CommandEnvironmentValue::Set(value) => Some(value),
+        CommandEnvironmentValue::Inherited | CommandEnvironmentValue::Unset => None,
+    }
+}
+
+fn cargo_target_dir_override_from_command_tokens(tokens: &[String]) -> CommandEnvironmentValue {
     // Cargo's explicit option wins over inline and inherited environment.
     // Resolve it before scanning assignment prefixes, not afterward.
     if let Some((_, value)) = cargo_target_dir_flag_span(tokens) {
-        return Some(value);
+        return CommandEnvironmentValue::Set(value);
     }
-
-    fn scan_assignment_prefix(tokens: &[String], start: usize) -> Option<String> {
-        let mut index = start;
-        while let Some(token) = tokens.get(index) {
-            if let Some((key, value)) = token.split_once('=') {
-                if key == "CARGO_TARGET_DIR" {
-                    return Some(value.to_string());
-                }
-                index += 1;
-                continue;
-            }
-            break;
-        }
-        None
-    }
-
-    let mut index = 0usize;
-    while let Some(token) = tokens.get(index) {
-        match token.as_str() {
-            "sudo" | "time" => {
-                index += 1;
-                while let Some(flag) = tokens.get(index) {
-                    if flag.starts_with('-') {
-                        index += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            "env" => {
-                index = skip_env_option_prefix(tokens, index + 1);
-                return scan_assignment_prefix(tokens, index);
-            }
-            _ => return scan_assignment_prefix(tokens, index),
-        }
-    }
-    None
+    cargo_target_dir_prefix_environment(tokens)
+        .map(|environment| environment.value)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1203,6 +1525,226 @@ mod managed_build_dir_tests {
         bind_owned_cargo_target_dir, managed_clean_overlay_cargo_build_dir,
         managed_clean_overlay_cargo_tokens,
     };
+
+    #[test]
+    fn cargo_disk_cache_scope_preserves_literal_home_and_supported_prefixes() {
+        for command in [
+            "cargo check",
+            "RUSTFLAGS='-C debuginfo=0' cargo build",
+            "env -- CARGO_INCREMENTAL=1 rustup run nightly cargo check",
+            "time -p cargo test -- --nocapture",
+            "time -f CARGO_HOME=/format cargo check",
+            "time -f '-i' cargo check",
+            "env -C CARGO_HOME=/cwd cargo check",
+            "rustup run CARGO_HOME=/toolchain cargo check",
+        ] {
+            assert_eq!(
+                super::cargo_disk_home_override(command).unwrap(),
+                None,
+                "{command}"
+            );
+        }
+        for (command, home) in [
+            ("CARGO_HOME=/worker/cache cargo check", "/worker/cache"),
+            (
+                "env -- CARGO_HOME='/worker/cache with spaces' cargo check",
+                "/worker/cache with spaces",
+            ),
+            (
+                "env -i CARGO_HOME=/worker/cache cargo check",
+                "/worker/cache",
+            ),
+            (
+                "env -u CARGO_HOME CARGO_HOME=/worker/cache cargo check",
+                "/worker/cache",
+            ),
+            (
+                "rustup run nightly env CARGO_HOME=/worker/cache cargo check",
+                "/worker/cache",
+            ),
+        ] {
+            assert_eq!(
+                super::cargo_disk_home_override(command).unwrap().as_deref(),
+                Some(home),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_disk_cache_scope_rejects_unset_relative_and_opaque_homes() {
+        for command in [
+            "CARGO_HOME=relative cargo check",
+            "CARGO_HOME= cargo check",
+            "CARGO_HOME=$HOME/cache cargo check",
+            "env -i cargo check",
+            "env -u CARGO_HOME cargo check",
+            "env --unset=CARGO_HOME cargo check",
+            "env -uCARGO_HOME cargo check",
+            "env -u CARGO_HOME time -f CARGO_HOME=/format cargo check",
+            "env -u CARGO_HOME rustup run CARGO_HOME=/toolchain cargo check",
+            "env -S 'CARGO_HOME=/worker/cache OTHER=1' cargo check",
+            "sh -c 'CARGO_HOME=/worker/cache cargo check'",
+            "CARGO_HOME=/worker/cache cargo check; cargo build",
+        ] {
+            assert!(
+                super::cargo_disk_home_override(command).is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn compiler_disk_cache_scope_separates_arguments_from_environment() {
+        for (command, home) in [
+            ("gcc -S cargo_bridge.c", None),
+            ("/usr/bin/gcc -S cargo_bridge.c", None),
+            ("cc -S cargo_bridge.c", None),
+            ("c++ -S cargo_bridge.cpp", None),
+            ("gcc -c 'cargo bridge.c' -DCARGO_HOME=relative", None),
+            (
+                "rustc -C link-arg=CARGO_HOME=relative cargo_bridge.rs",
+                None,
+            ),
+            ("time -f CARGO_HOME=/format gcc -S cargo_bridge.c", None),
+            ("time -f '-i' gcc -S cargo_bridge.c", None),
+            (
+                "CARGO_HOME='/worker/cache with spaces' gcc -S cargo_bridge.c",
+                Some("/worker/cache with spaces"),
+            ),
+            (
+                "env -u CARGO_HOME CARGO_HOME='/worker/cache with spaces' gcc -S cargo_bridge.c",
+                Some("/worker/cache with spaces"),
+            ),
+            (
+                "env -i CARGO_HOME=/worker/cache clang -DCARGO_HOME=payload -S cargo_bridge.c",
+                Some("/worker/cache"),
+            ),
+        ] {
+            assert_eq!(
+                super::compiler_disk_home_override(command)
+                    .unwrap()
+                    .as_deref(),
+                home,
+                "{command}"
+            );
+        }
+        for command in [
+            "env -i gcc -S cargo_bridge.c",
+            "env -u CARGO_HOME gcc -S cargo_bridge.c",
+            "env --unset=CARGO_HOME clang -S cargo_bridge.c",
+            "env CARGO_HOME=/one env -i gcc cargo_bridge.c",
+            "CARGO_HOME=relative gcc -S cargo_bridge.c",
+            "CARGO_HOME=$HOME/cache rustc cargo_bridge.rs",
+            "env -S 'CARGO_HOME=/worker/cache gcc -S cargo_bridge.c'",
+            "gcc -S cargo_bridge.c; CARGO_HOME=relative cargo check",
+            "timeout 10 env CARGO_HOME=/untracked gcc -S cargo_bridge.c",
+            "sh -c 'env -u CARGO_HOME gcc -S cargo_bridge.c'",
+            "nix develop -c env CARGO_HOME=/untracked cargo check",
+            "timeout 10 gcc -S cargo_bridge.c",
+            "sh -c 'gcc -S cargo_bridge.c'",
+            "cargo check",
+        ] {
+            assert!(
+                super::compiler_disk_home_override(command).is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_disk_cache_scope_treats_script_arguments_as_data() {
+        for command in [
+            "bash scripts/gate_of_record_job.sh /stage cargo_test_05 cargo -j 2 test -p mtdt-page --test movement_headings",
+            "bash scripts/cargo_gate.sh /stage row",
+            "./cargo-gate.sh row",
+            "bash scripts/gate.sh cargo -i --ignore-environment -S --split-string=CARGO_HOME=relative CARGO_HOME=relative",
+            "time -f CARGO_HOME=/format bash scripts/gate.sh cargo",
+            "env -C CARGO_HOME=/cwd bash scripts/gate.sh cargo",
+            "rustup run CARGO_HOME=/toolchain bash scripts/gate.sh cargo",
+            "sh -c 'cargo test -- --nocapture'",
+        ] {
+            assert_eq!(
+                super::job_disk_home_override(command).unwrap(),
+                None,
+                "{command}"
+            );
+            assert!(
+                super::cargo_disk_home_override(command).is_err(),
+                "arbitrary scripts still require explicit job admission: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_disk_cache_scope_preserves_literal_top_level_homes() {
+        for (command, home) in [
+            (
+                "CARGO_HOME='/worker/cache with spaces' bash scripts/gate.sh cargo",
+                "/worker/cache with spaces",
+            ),
+            (
+                "env -- CARGO_HOME=/worker/cache bash scripts/gate.sh cargo",
+                "/worker/cache",
+            ),
+            (
+                "env -i CARGO_HOME=/worker/cache bash scripts/gate.sh cargo",
+                "/worker/cache",
+            ),
+            (
+                "env -u CARGO_HOME CARGO_HOME=/worker/cache bash scripts/gate.sh cargo",
+                "/worker/cache",
+            ),
+            (
+                "rustup run nightly env CARGO_HOME=/worker/cache bash scripts/gate.sh cargo",
+                "/worker/cache",
+            ),
+            (
+                "time -f CARGO_HOME=/format env CARGO_HOME=/worker/cache bash scripts/gate.sh cargo",
+                "/worker/cache",
+            ),
+        ] {
+            assert_eq!(
+                super::job_disk_home_override(command).unwrap().as_deref(),
+                Some(home),
+                "{command}"
+            );
+        }
+
+        // `--job` can also name Cargo itself. Its home contract is unchanged.
+        for command in [
+            "cargo check",
+            "env -- CARGO_INCREMENTAL=1 rustup run nightly cargo test",
+            "CARGO_HOME='/worker/cache with spaces' cargo check",
+            "env -i CARGO_HOME=/worker/cache cargo check",
+        ] {
+            assert_eq!(
+                super::job_disk_home_override(command).unwrap(),
+                super::cargo_disk_home_override(command).unwrap(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_disk_cache_scope_rejects_unbounded_top_level_homes() {
+        for command in [
+            "CARGO_HOME=relative bash scripts/gate.sh cargo",
+            "CARGO_HOME= bash scripts/gate.sh cargo",
+            "CARGO_HOME=$HOME/cache bash scripts/gate.sh cargo",
+            "env -i bash scripts/gate.sh cargo",
+            "env -u CARGO_HOME bash scripts/gate.sh cargo CARGO_HOME=/payload",
+            "env --unset=CARGO_HOME bash scripts/gate.sh cargo",
+            "env -uCARGO_HOME bash scripts/gate.sh cargo",
+            "env -u CARGO_HOME time -f CARGO_HOME=/format bash scripts/gate.sh cargo",
+            "env -S 'CARGO_HOME=/worker/cache OTHER=1' bash scripts/gate.sh cargo",
+            "bash scripts/gate.sh cargo; cargo build",
+            "env -u CARGO_HOME cargo check",
+            "CARGO_HOME=relative cargo check",
+        ] {
+            assert!(super::job_disk_home_override(command).is_err(), "{command}");
+        }
+    }
 
     #[test]
     fn owned_target_binding_preserves_wrappers_and_passthrough() {
@@ -1315,17 +1857,28 @@ mod managed_build_dir_tests {
             }
         }
 
-        let root = tempfile::Builder::new()
-            .prefix("rch-managed-package-")
+        let container = tempfile::Builder::new()
+            .prefix("rch-managed-package-src-")
+            .tempdir_in("/tmp")
+            .unwrap()
+            .keep();
+        let root = container.join("pkg");
+        fs::create_dir(&root).unwrap();
+        let storage = tempfile::Builder::new()
+            .prefix("rch-managed-package-storage-")
             .tempdir()
             .unwrap()
             .keep();
         eprintln!(
-            "managed packaging fixture and logs retained at {}",
-            root.display()
+            "managed packaging fixture retained at {} (storage at {})",
+            root.display(),
+            storage.display()
         );
-        for directory in ["src", ".cargo", "bin", "cargo-home", "logs", "returned"] {
+        for directory in ["src", ".cargo", "bin"] {
             fs::create_dir(root.join(directory)).unwrap();
+        }
+        for directory in ["cargo-home", "logs", "returned"] {
+            fs::create_dir(storage.join(directory)).unwrap();
         }
         // Explicit inclusion keeps the toolchain symlink, logs and managed
         // caches out of the package, and makes the negative source meaningful.
@@ -1349,8 +1902,8 @@ mod managed_build_dir_tests {
 "#,
         )
         .unwrap();
-        let outside_file = root.join("outside-file-config");
-        let outside_env = root.join("outside-environment");
+        let outside_file = storage.join("outside-file-config");
+        let outside_env = storage.join("outside-environment");
         fs::write(
             root.join(".cargo/config.toml"),
             format!(
@@ -1391,7 +1944,8 @@ mod managed_build_dir_tests {
                 super::ManagedCargoCommand::new(command, Some(pool.to_str().unwrap())).unwrap();
             let stamped =
                 super::bind_build_source_stamp(plan.execution_command(), &"a".repeat(40)).unwrap();
-            let guarded = super::guard_clean_overlay_cargo_config(&stamped).unwrap();
+            let guarded =
+                super::guard_clean_overlay_cargo_config(&stamped, root.to_str().unwrap()).unwrap();
             // Fixed, fixture-owned commands only. timeout also bounds compiler
             // descendants; no test relies on an indefinitely running child.
             let output = Command::new("/usr/bin/timeout") // ubs:ignore — native Cargo regression in an owned temporary project.
@@ -1400,22 +1954,23 @@ mod managed_build_dir_tests {
                 .env_clear()
                 .env("PATH", &path)
                 .env("HOME", &root)
-                .env("CARGO_HOME", root.join("cargo-home"))
+                .env("CARGO_HOME", storage.join("cargo-home"))
                 .env("CARGO_TARGET_DIR", pool)
                 .env("CARGO_BUILD_BUILD_DIR", &outside_env)
                 .env("RUSTC", cargo_bin.join("rustc"))
                 .env("RUSTUP_AUTO_INSTALL", "0")
                 .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
                 .env("LC_ALL", "C")
                 .output()
                 .expect("GNU timeout and the fixture's native Cargo must be available");
-            fs::write(root.join(format!("logs/{name}.stdout")), &output.stdout).unwrap();
-            fs::write(root.join(format!("logs/{name}.stderr")), &output.stderr).unwrap();
+            fs::write(storage.join(format!("logs/{name}.stdout")), &output.stdout).unwrap();
+            fs::write(storage.join(format!("logs/{name}.stderr")), &output.stderr).unwrap();
             output
         };
 
         let command = "cargo package --offline --allow-dirty --no-metadata -j1";
-        let pool = root.join("managed pool");
+        let pool = storage.join("managed pool");
         let packaged = run("package", command, &pool);
         assert!(packaged.status.success(), "{packaged:?}");
         let mut inventory = Vec::new();
@@ -1437,8 +1992,9 @@ mod managed_build_dir_tests {
             Some(rch_common::CompilationKind::CargoBuild),
             Some(plan.policy_command()),
         );
+        let returned_dir = storage.join("returned");
         let pipeline = crate::transfer::TransferPipeline::new(
-            root.join("returned"),
+            returned_dir.clone(),
             "native-package".into(),
             "fixture".into(),
             rch_common::TransferConfig::default(),
@@ -1471,7 +2027,7 @@ mod managed_build_dir_tests {
                 "--",
             ])
             .arg(format!("{}/", pool.display()))
-            .arg(format!("{}/", root.join("returned").display()))
+            .arg(format!("{}/", returned_dir.display()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1492,7 +2048,7 @@ mod managed_build_dir_tests {
         assert!(!root.join("returned/package/tmp-registry").exists());
         for relative in &selected {
             let original = fs::read(pool.join(relative)).unwrap();
-            let returned = fs::read(root.join("returned").join(relative)).unwrap();
+            let returned = fs::read(returned_dir.join(relative)).unwrap();
             assert_eq!(
                 blake3::hash(&returned),
                 blake3::hash(&original),
@@ -1500,7 +2056,7 @@ mod managed_build_dir_tests {
             );
         }
         let original = fs::read(pool.join(&archive)).unwrap();
-        let returned = fs::read(root.join("returned").join(&archive)).unwrap();
+        let returned = fs::read(returned_dir.join(&archive)).unwrap();
         assert_eq!(blake3::hash(&returned), blake3::hash(&original));
         let mut members = tar::Archive::new(flate2::read::GzDecoder::new(returned.as_slice()));
         let mut saw_source = false;
@@ -1526,10 +2082,10 @@ mod managed_build_dir_tests {
         let check = run(
             "worktree",
             "cargo check --offline -j1",
-            &root.join("check pool"),
+            &storage.join("check pool"),
         );
         assert!(check.status.success(), "{check:?}");
-        let failed_pool = root.join("failed package pool");
+        let failed_pool = storage.join("failed package pool");
         let failed = run("package-missing-input", command, &failed_pool);
         assert_eq!(failed.status.code(), Some(101), "{failed:?}");
         assert!(String::from_utf8_lossy(&failed.stderr).contains("worktree-only.txt"));
@@ -1588,6 +2144,22 @@ mod managed_build_dir_tests {
             b"excluded input\n"
         );
         assert!(!outside_file.exists() && !outside_env.exists());
+
+        // Planted unselected physical ancestor config is refused before Cargo starts.
+        fs::create_dir(container.join(".cargo")).unwrap();
+        fs::write(container.join(".cargo/config.toml"), "[build]\njobs=1\n").unwrap();
+        let ancestor_pool = storage.join("ancestor pool");
+        let refused = run(
+            "unselected-ancestor",
+            "cargo check --offline -j1",
+            &ancestor_pool,
+        );
+        assert_eq!(refused.status.code(), Some(113), "{refused:?}");
+        assert_eq!(
+            refused.stderr,
+            b"RCH-E413 clean-overlay unselected Cargo configuration\n"
+        );
+        assert!(!ancestor_pool.exists());
     }
 
     #[test]
@@ -1891,14 +2463,20 @@ mod managed_build_dir_tests {
         }
 
         fn run(&self, prefix: &str) -> std::process::Output {
+            self.run_from(prefix, &self.project)
+        }
+
+        fn run_from(&self, prefix: &str, directory: &std::path::Path) -> std::process::Output {
             let command = format!(
                 "{prefix} {} test -- 'literal $value; with spaces'",
                 shell_words::quote(self.cargo.to_str().unwrap())
             );
-            let guarded = super::guard_clean_overlay_cargo_config(&command).unwrap();
+            let guarded =
+                super::guard_clean_overlay_cargo_config(&command, self.project.to_str().unwrap())
+                    .unwrap();
             std::process::Command::new("/bin/sh") // ubs:ignore — executes the quoted guard under test with owned fixture argv.
                 .args(["-c", &guarded])
-                .current_dir(&self.project)
+                .current_dir(directory)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("CARGO_HOME", &self.home)
@@ -1935,6 +2513,38 @@ mod managed_build_dir_tests {
             std::fs::read_to_string(&fixture.sentinel).unwrap(),
             "test\n--\nliteral $value; with spaces\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_overlay_subdirectory_config_guard_allows_selected_ancestors_only() {
+        let fixture = ConfigGuardFixture::new();
+        let nested = fixture.project.join("crates/app/src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(fixture.project.join(".cargo")).unwrap();
+        std::fs::write(
+            fixture.project.join(".cargo/config.toml"),
+            "[build]\njobs=1\n",
+        )
+        .unwrap();
+        let output = fixture.run_from("", &nested);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(&fixture.sentinel).unwrap(),
+            "test\n--\nliteral $value; with spaces\n"
+        );
+
+        let outside = ConfigGuardFixture::new();
+        let nested = outside.project.join("crates/app/src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(outside.root.join(".cargo")).unwrap();
+        std::fs::write(outside.root.join(".cargo/config"), "[build]\njobs=1\n").unwrap();
+        outside.assert_refused(&outside.run_from("", &nested));
+
+        let escaped = ConfigGuardFixture::new();
+        let sibling = escaped.root.join("project-other");
+        std::fs::create_dir(&sibling).unwrap();
+        escaped.assert_refused(&escaped.run_from("", &sibling));
     }
 
     #[cfg(unix)]
@@ -2128,6 +2738,7 @@ mod managed_build_dir_tests {
                 .env("RUSTFLAGS", "")
                 .env("RUSTUP_AUTO_INSTALL", "0")
                 .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
                 .env_remove("RUSTUP_TOOLCHAIN")
                 .env_remove("CARGO_ENCODED_RUSTFLAGS")
                 .env_remove("CARGO_BUILD_RUSTC")
@@ -2356,59 +2967,144 @@ mod managed_build_dir_tests {
         }
     }
 
-    /// The bound command must run under real cargo-nextest, which rejected the
-    /// former `--config env.RCH_BUILD_SOURCE.force=true` with exit 96 (bd-k90ud).
-    #[test]
-    fn build_source_stamp_real_nextest_accepts_bound_command() {
+    fn real_cargo_plugin_path(plugin: &str) -> (std::path::PathBuf, std::ffi::OsString) {
         let cargo = std::path::PathBuf::from(env!("CARGO"));
         let cargo_bin = cargo.parent().unwrap().to_path_buf();
-        let path = std::env::join_paths(std::iter::once(cargo_bin.clone()).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
-        .unwrap();
         let cargo_home_bin = std::env::var_os("CARGO_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| {
                 std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".cargo"))
             })
             .map(|home| home.join("bin"));
-        let has_nextest = std::env::split_paths(&path)
-            .chain(cargo_home_bin)
-            .any(|directory| directory.join("cargo-nextest").is_file());
-        if !has_nextest {
-            eprintln!("skipping: cargo-nextest is not installed");
-            return;
+        let path = std::env::join_paths(
+            std::iter::once(cargo_bin.clone())
+                .chain(std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                ))
+                .chain(cargo_home_bin),
+        )
+        .unwrap();
+        assert!(
+            std::env::split_paths(&path).any(|directory| directory.join(plugin).is_file()),
+            "this explicit integration test requires the real {plugin} executable"
+        );
+        (cargo_bin, path)
+    }
+
+    /// Exercise the actual plugin, including Cargo's intermediate-directory
+    /// override and source stamp. Nextest rejected the former force=true stamp
+    /// config with exit 96 (bd-k90ud); a test failure must instead retain 100.
+    #[test]
+    #[ignore = "requires real cargo-nextest; run explicitly with --ignored"]
+    fn build_source_stamp_real_nextest_accepts_bound_command() {
+        let (cargo_bin, path) = real_cargo_plugin_path("cargo-nextest");
+        let root = tempfile::tempdir().unwrap().keep();
+        for directory in ["src", ".cargo", "cargo-home"] {
+            std::fs::create_dir(root.join(directory)).unwrap();
         }
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("src")).unwrap();
+        eprintln!("real Nextest evidence retained at {}", root.display());
+        let pool = root.join("managed pool");
+        let outside: Vec<_> = ["outside-file", "outside-env", "outside-cli"]
+            .into_iter()
+            .map(|name| root.join(name))
+            .collect();
         std::fs::write(
-            root.path().join("Cargo.toml"),
+            root.join("Cargo.toml"),
             "[package]\nname='nextest_stamp_fixture'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
         )
         .unwrap();
         std::fs::write(
-            root.path().join("src/lib.rs"),
-            "#[test]\nfn stamp() {\n    assert_eq!(env!(\"RCH_BUILD_SOURCE\"), \"bound\");\n    \
-             assert_eq!(std::env::var(\"RCH_BUILD_SOURCE\").unwrap(), \"bound\");\n}\n",
+            root.join(".cargo/config.toml"),
+            format!(
+                "[build]\nbuild-dir={}\n",
+                toml::Value::String(outside[0].to_str().unwrap().to_owned())
+            ),
         )
         .unwrap();
-        let bound = super::bind_build_source_stamp("cargo nextest run", "bound").unwrap();
-        let output = std::process::Command::new("/bin/sh")
-            .args(["-c", &bound])
-            .current_dir(root.path())
-            .env("PATH", &path)
-            .env("CARGO_TARGET_DIR", root.path().join("target"))
-            .env("RCH_BUILD_SOURCE", "ambient")
-            .env("RCH_CARGO_WRAPPER_BYPASS", "1")
-            .env_remove("CARGO_BUILD_TARGET_DIR")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{bound}: {:?}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
+        std::fs::write(
+            root.join("src/lib.rs"),
+            r#"#[test]
+fn stamp() {
+    assert_eq!(env!("RCH_BUILD_SOURCE"), "bound");
+    assert_eq!(std::env::var("RCH_BUILD_SOURCE").unwrap(), "bound");
+    let executable = std::env::current_exe().unwrap();
+    let pool = std::path::PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap());
+    assert!(executable.starts_with(pool), "test executable outside managed pool: {executable:?}");
+    println!("RCH_MANAGED_NEXTEST_EXECUTED:{}", executable.display());
+    assert_ne!(std::env::var("RCH_TEST_EXPECT_FAIL").as_deref(), Ok("1"), "intentional failure");
+}
+"#,
+        )
+        .unwrap();
+        for (label, subcommand, managed, fail, expected_exit) in [
+            ("run", "run", true, false, 0),
+            ("alias", "r", true, false, 0),
+            ("test-failure", "run", true, true, 100),
+            ("unmanaged-control", "run", false, false, 100),
+        ] {
+            let command = format!(
+                "cargo nextest {subcommand} --offline --no-capture --config {} -- --exact stamp",
+                shell_words::quote(&format!(
+                    "build.build-dir={}",
+                    toml::Value::String(outside[2].to_str().unwrap().to_owned())
+                ))
+            );
+            let managed =
+                super::ManagedCargoCommand::new(&command, managed.then(|| pool.to_str().unwrap()))
+                    .unwrap();
+            assert_eq!(managed.policy_command(), command);
+            let bound =
+                super::bind_build_source_stamp(managed.execution_command(), "bound").unwrap();
+            let output = std::process::Command::new("/bin/sh") // ubs:ignore — executes the production binding with the actual plugin in an owned fixture.
+                .args(["-c", &bound])
+                .current_dir(&root)
+                .env("PATH", &path)
+                .env("CARGO_HOME", root.join("cargo-home"))
+                .env("CARGO_TARGET_DIR", &pool)
+                .env("CARGO_BUILD_BUILD_DIR", &outside[1])
+                .env("CARGO_BUILD_JOBS", "1")
+                .env("CARGO_INCREMENTAL", "0")
+                .env("RUSTC", cargo_bin.join("rustc"))
+                .env("RCH_BUILD_SOURCE", "ambient")
+                .env("RCH_TEST_EXPECT_FAIL", if fail { "1" } else { "0" })
+                .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env_remove("CARGO_BUILD_TARGET")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .env_remove("CARGO_BUILD_RUSTC")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+                .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+                .output()
+                .unwrap();
+            let evidence = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::write(root.join(format!("{label}.log")), &evidence).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(expected_exit),
+                "{bound}\n{evidence}"
+            );
+            if label == "unmanaged-control" {
+                assert!(
+                    evidence.contains("test executable outside managed pool"),
+                    "{evidence}"
+                );
+                assert!(outside[2].is_dir());
+            } else {
+                assert!(
+                    evidence.contains("RCH_MANAGED_NEXTEST_EXECUTED:"),
+                    "{evidence}"
+                );
+                assert!(outside.iter().all(|directory| !directory.exists()));
+            }
+            assert!(pool.is_dir());
+        }
     }
 
     #[test]
@@ -2613,6 +3309,7 @@ mod managed_build_dir_tests {
                 .env("RUSTFLAGS", "")
                 .env("RUSTUP_AUTO_INSTALL", "0")
                 .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
                 .env_remove("RUSTUP_TOOLCHAIN")
                 .env_remove("CARGO_ENCODED_RUSTFLAGS")
                 .env_remove("CARGO_BUILD_RUSTC")
@@ -2643,7 +3340,7 @@ mod managed_build_dir_tests {
         }
 
         let env_i_command = format!(
-            "env -i PATH={} HOME={} RUSTC={} CARGO_HOME={} CARGO_TARGET_DIR={} RUSTUP_AUTO_INSTALL=0 RCH_CARGO_WRAPPER_BYPASS=1 {} run --quiet --offline --jobs 1",
+            "env -i PATH={} HOME={} RUSTC={} CARGO_HOME={} CARGO_TARGET_DIR={} RUSTUP_AUTO_INSTALL=0 RCH_CARGO_WRAPPER_BYPASS=1 RCH_CARGO_WRAPPER_ORIGIN=rch {} run --quiet --offline --jobs 1",
             shell_words::quote(path.to_str().unwrap()),
             shell_words::quote(root.to_str().unwrap()),
             shell_words::quote(rustc.to_str().unwrap()),
@@ -2700,40 +3397,360 @@ mod managed_build_dir_tests {
     }
 
     #[test]
-    fn managed_xwin_build_preserves_plugin_argv_and_original_output_policy() {
-        for command in [
-            "cargo xwin build --release --target=x86_64-pc-windows-msvc --bin cli",
-            "cargo +nightly xwin build --release '--target=aarch64-pc-windows-msvc' --bin cli",
-            "cargo-xwin build --release --target=x86_64-pc-windows-msvc --bin cli",
-            "cargo-xwin xwin build --release --target=x86_64-pc-windows-msvc --bin cli",
+    fn managed_xwin_compilations_preserve_plugin_argv_and_original_output_policy() {
+        use rch_common::CompilationKind;
+
+        for (subcommand, kind, arguments) in [
+            (
+                "build",
+                CompilationKind::CargoBuild,
+                "--release --target=x86_64-pc-windows-msvc --bin cli",
+            ),
+            (
+                "check",
+                CompilationKind::CargoCheck,
+                "--locked --all-targets '--target=aarch64-pc-windows-msvc'",
+            ),
+            (
+                "clippy",
+                CompilationKind::CargoClippy,
+                "--locked --all-targets --target=x86_64-pc-windows-msvc -- -D warnings",
+            ),
         ] {
-            let managed = super::ManagedCargoCommand::new(command, Some("/managed/cache")).unwrap();
-            let original = shell_words::split(command).unwrap();
-            let actual = shell_words::split(managed.execution_command()).unwrap();
-            assert_eq!(&actual[..original.len()], original.as_slice(), "{command}");
-            assert_eq!(actual[original.len()], "--config");
-            assert_eq!(
-                actual[original.len() + 1],
-                "build.build-dir=\"/managed/cache\""
-            );
-            assert_eq!(actual.len(), original.len() + 2);
-            assert_eq!(managed.policy_command(), command);
-            assert!(rch_common::patterns::is_cargo_xwin_build(
-                managed.policy_command()
-            ));
+            for prefix in [
+                "cargo xwin",
+                "cargo +nightly xwin",
+                "cargo --color never --config build.jobs=2 xwin",
+                "env -- CARGO_HOME=/selected/cargo-home cargo xwin",
+                "cargo-xwin",
+                "cargo-xwin xwin",
+                "/home/ubuntu/.local/bin/cargo-xwin xwin",
+            ] {
+                let command = format!("{prefix} {subcommand} {arguments}");
+                let classification = rch_common::patterns::classify_command(&command);
+                assert!(classification.is_compilation, "{command}");
+                assert_eq!(classification.kind, Some(kind), "{command}");
+                let managed =
+                    super::ManagedCargoCommand::new(&command, Some("/managed/cache")).unwrap();
+                let original = shell_words::split(&command).unwrap();
+                let actual = shell_words::split(managed.execution_command()).unwrap();
+                let (_, cargo_index) = managed_clean_overlay_cargo_tokens(&command).unwrap();
+                let separator = original[cargo_index + 1..]
+                    .iter()
+                    .position(|token| token == "--")
+                    .map_or(original.len(), |offset| cargo_index + 1 + offset);
+                assert_eq!(&actual[..separator], &original[..separator], "{command}");
+                assert_eq!(actual[separator], "--config", "{command}");
+                assert_eq!(
+                    actual[separator + 1],
+                    "build.build-dir=\"/managed/cache\"",
+                    "{command}"
+                );
+                assert_eq!(
+                    &actual[separator + 2..],
+                    &original[separator..],
+                    "{command}"
+                );
+                assert_eq!(actual.len(), original.len() + 2, "{command}");
+                assert_eq!(managed.policy_command(), command);
+                assert_eq!(
+                    rch_common::patterns::cargo_xwin_compilation_kind(managed.policy_command()),
+                    Some(kind),
+                    "{command}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn managed_xwin_compilations_preserve_refusals() {
         for command in [
-            "cargo xwin check --bin cli",
             "cargo xwin build --help",
+            "cargo xwin check --help",
+            "cargo xwin clippy --version",
+            "cargo-xwin xwin check -h",
+            "cargo-xwin clippy -V",
             "cargo xwin install cli",
+            "cargo xwin cache clear",
+            "cargo xwin publish --dry-run",
+            "cargo xwin check-extra --bin cli",
+            "cargo xwin 'check' --bin cli",
             "cargo-xwin +nightly build --bin cli",
             "cargo-xwin xwin test --bin cli",
             "cargo xwin build --build-dir=/unmanaged",
+            "cargo xwin check --build-dir /unmanaged",
+            "cargo-xwin clippy --build-dir=/unmanaged -- -D warnings",
             "cargo xwin build --bin cli; echo surprise",
+            "cargo xwin check && cargo check",
+            "cargo xwin clippy | cat",
         ] {
             assert!(
                 super::ManagedCargoCommand::new(command, Some("/managed/cache")).is_err(),
                 "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_nextest_and_zigbuild_preserve_plugin_argv_and_policy() {
+        use rch_common::CompilationKind;
+
+        for (command, kind) in [
+            (
+                "cargo nextest run --workspace",
+                CompilationKind::CargoNextest,
+            ),
+            (
+                "cargo +nightly nextest r --no-capture -- --exact fixture",
+                CompilationKind::CargoNextest,
+            ),
+            (
+                "cargo --color never --config build.jobs=2 nextest run --locked -- --skip slow",
+                CompilationKind::CargoNextest,
+            ),
+            (
+                "env -- CARGO_HOME=/selected/cargo-home cargo nextest run -- --nocapture",
+                CompilationKind::CargoNextest,
+            ),
+            (
+                "cargo nextest run --config 'build.build-dir=\"/caller/cache\"'",
+                CompilationKind::CargoNextest,
+            ),
+            (
+                "cargo zigbuild --release --target=aarch64-unknown-linux-gnu",
+                CompilationKind::CargoZigbuild,
+            ),
+            (
+                "cargo +nightly zigbuild --locked --bin cli",
+                CompilationKind::CargoZigbuild,
+            ),
+            (
+                "env -- cargo-zigbuild build --target x86_64-unknown-linux-musl",
+                CompilationKind::CargoZigbuild,
+            ),
+            (
+                "/opt/bin/cargo-zigbuild b --config 'build.build-dir=\"/caller/cache\"'",
+                CompilationKind::CargoZigbuild,
+            ),
+            (
+                "/usr/bin/time -p cargo-zigbuild zigbuild --locked",
+                CompilationKind::CargoZigbuild,
+            ),
+            (
+                "cargo-zigbuild +nightly --color never zigbuild --release",
+                CompilationKind::CargoZigbuild,
+            ),
+        ] {
+            let classified = rch_common::patterns::classify_command(command);
+            assert!(classified.is_compilation, "{command}");
+            assert_eq!(classified.kind, Some(kind), "{command}");
+            let managed =
+                super::ManagedCargoCommand::new(command, Some("/managed/cache pool")).unwrap();
+            let (original, cargo_index) = managed_clean_overlay_cargo_tokens(command).unwrap();
+            let actual = shell_words::split(managed.execution_command()).unwrap();
+            let separator = original[cargo_index + 1..]
+                .iter()
+                .position(|token| token == "--")
+                .map_or(original.len(), |offset| cargo_index + 1 + offset);
+            let mut expected = original;
+            expected.splice(
+                separator..separator,
+                [
+                    "--config".to_owned(),
+                    "build.build-dir=\"/managed/cache pool\"".to_owned(),
+                ],
+            );
+            assert_eq!(actual, expected, "{command}");
+            assert_eq!(managed.policy_command(), command);
+            assert_eq!(
+                rch_common::patterns::classify_command(managed.policy_command()).kind,
+                Some(kind)
+            );
+        }
+    }
+
+    #[test]
+    fn managed_nextest_refuses_reuse_before_test_separator() {
+        for flag in [
+            "--archive-file",
+            "--archive-format",
+            "--extract-to",
+            "--extract-overwrite",
+            "--persist-extract-tempdir",
+            "--cargo-metadata",
+            "--workspace-remap",
+            "--binaries-metadata",
+            "--target-dir-remap",
+            "--build-dir-remap",
+        ] {
+            for spelling in [format!("{flag} /outside"), format!("{flag}=/outside")] {
+                let command = format!("cargo nextest run {spelling}");
+                assert!(
+                    super::ManagedCargoCommand::new(&command, Some("/managed")).is_err(),
+                    "{command}"
+                );
+                assert_eq!(
+                    super::ManagedCargoCommand::new(&command, None)
+                        .unwrap()
+                        .execution_command(),
+                    command,
+                    "the ordinary route retains the caller's plugin policy"
+                );
+                let tail = format!("cargo nextest run -- {spelling}");
+                let managed = super::ManagedCargoCommand::new(&tail, Some("/managed")).unwrap();
+                let tokens = shell_words::split(managed.execution_command()).unwrap();
+                let separator = tokens.iter().position(|token| token == "--").unwrap();
+                assert_eq!(
+                    tokens[separator + 1..],
+                    shell_words::split(&spelling).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn managed_nextest_and_zigbuild_preserve_refusals() {
+        for command in [
+            "cargo nextest",
+            "cargo nextest list",
+            "cargo nextest archive --archive-file /archive",
+            "cargo nextest show-config",
+            "cargo nextest run-extra",
+            "cargo-nextest nextest run",
+            "cargo nextest run --help",
+            "cargo nextest r -V",
+            "cargo nextest run --build-dir /outside",
+            "cargo nextest run --build-dir=/outside",
+            "cargo nextest run && echo surprise",
+            "cargo nextest r $FILTER",
+            "rustup run nightly cargo nextest run",
+            "cargo-zigbuild",
+            "cargo-zigbuild check",
+            "cargo-zigbuild test",
+            "cargo-zigbuild install cli",
+            "cargo-zigbuild run",
+            "cargo-zigbuild build-extra",
+            "cargo-zigbuild build --help",
+            "cargo zigbuild --version",
+            "cargo zigbuild --build-dir /outside",
+            "cargo-zigbuild build --build-dir=/outside",
+            "cargo zigbuild; echo surprise",
+            "cargo-zigbuild build $(echo flags)",
+            "rustup run nightly cargo-zigbuild build",
+        ] {
+            assert!(
+                super::ManagedCargoCommand::new(command, Some("/managed")).is_err(),
+                "{command}"
+            );
+        }
+        // A plugin's compilation classification does not expand the separate
+        // owned-source-content route's narrower Cargo output contract.
+        for command in [
+            "cargo nextest run",
+            "cargo zigbuild",
+            "cargo-zigbuild build",
+        ] {
+            assert!(
+                super::bind_owned_cargo_target_dir(command, "/owned/pool").is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    /// Without --target, the real plugin delegates to Cargo without requiring
+    /// Zig. This verifies plugin argv/config/output binding, not cross linking.
+    #[test]
+    #[ignore = "requires real cargo-zigbuild; run explicitly with --ignored"]
+    fn managed_zigbuild_real_plugin_uses_managed_pool() {
+        let (cargo_bin, path) = real_cargo_plugin_path("cargo-zigbuild");
+        let root = tempfile::tempdir().unwrap().keep();
+        for directory in ["src", ".cargo", "cargo-home"] {
+            std::fs::create_dir(root.join(directory)).unwrap();
+        }
+        eprintln!("real Zigbuild evidence retained at {}", root.display());
+        let pool = root.join("managed pool");
+        let outside = root.join("outside-build");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='zigbuild_managed_fixture'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            format!(
+                "[build]\nbuild-dir={}\n",
+                toml::Value::String(outside.to_str().unwrap().to_owned())
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() { assert_eq!(env!(\"RCH_BUILD_SOURCE\"), \"bound\"); println!(\"RCH_MANAGED_ZIGBUILD_EXECUTED\"); }\n",
+        )
+        .unwrap();
+        for (index, prefix) in [
+            "cargo zigbuild",
+            "cargo-zigbuild build",
+            "cargo-zigbuild b",
+            "cargo-zigbuild zigbuild",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let command = format!(
+                "{prefix} --offline --jobs 1 --config {}",
+                shell_words::quote(&format!(
+                    "build.build-dir={}",
+                    toml::Value::String(outside.to_str().unwrap().to_owned())
+                ))
+            );
+            let managed =
+                super::ManagedCargoCommand::new(&command, Some(pool.to_str().unwrap())).unwrap();
+            assert_eq!(managed.policy_command(), command);
+            let bound =
+                super::bind_build_source_stamp(managed.execution_command(), "bound").unwrap();
+            let output = std::process::Command::new("/bin/sh") // ubs:ignore — executes the production binding with the actual plugin in an owned fixture.
+                .args(["-c", &bound])
+                .current_dir(&root)
+                .env("PATH", &path)
+                .env("CARGO_HOME", root.join("cargo-home"))
+                .env("CARGO_TARGET_DIR", &pool)
+                .env("CARGO_BUILD_BUILD_DIR", &outside)
+                .env("CARGO_BUILD_JOBS", "1")
+                .env("CARGO_INCREMENTAL", "0")
+                .env("RUSTC", cargo_bin.join("rustc"))
+                .env("RCH_BUILD_SOURCE", "ambient")
+                .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env_remove("CARGO_BUILD_TARGET")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .env_remove("CARGO_BUILD_RUSTC")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+                .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+                .output()
+                .unwrap();
+            let evidence = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::write(root.join(format!("plugin-{index}.log")), &evidence).unwrap();
+            assert!(
+                output.status.success(),
+                "{bound}: {:?}\n{evidence}",
+                output.status
+            );
+            assert!(!outside.exists());
+            let output = std::process::Command::new(pool.join("debug/zigbuild_managed_fixture"))
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap().trim(),
+                "RCH_MANAGED_ZIGBUILD_EXECUTED"
             );
         }
     }
@@ -2748,7 +3765,7 @@ mod managed_build_dir_tests {
         for command in [
             "",
             "cargo",
-            "cargo-zigbuild build --release",
+            "cargo-zigbuild check --release",
             "nice -n 5 cargo build",
             "env --debug cargo build",
             "cargo --config",
@@ -2780,6 +3797,406 @@ mod managed_build_dir_tests {
             shell_words::split(&passthrough).unwrap().last().unwrap(),
             "--build-dir=/literal"
         );
+    }
+
+    #[test]
+    fn target_dir_worker_binding_preserves_caller_prefixes_and_arguments() {
+        for (command, expected) in [
+            (
+                "env -u CARGO_TARGET_DIR cargo build",
+                "env -u CARGO_TARGET_DIR CARGO_TARGET_DIR=/managed cargo build",
+            ),
+            (
+                "env -i CARGO_HOME=/restored cargo build",
+                "env -i CARGO_HOME=/restored CARGO_TARGET_DIR=/managed cargo build",
+            ),
+            (
+                "time -f CARGO_TARGET_DIR=decoy env -u CARGO_TARGET_DIR rustup run nightly cargo test -- CARGO_TARGET_DIR=argument",
+                "time -f CARGO_TARGET_DIR=decoy env -u CARGO_TARGET_DIR CARGO_TARGET_DIR=/managed rustup run nightly cargo test -- CARGO_TARGET_DIR=argument",
+            ),
+            (
+                "nice -n 5 env -u OTHER cargo-zigbuild build --target aarch64-unknown-linux-gnu",
+                "nice -n 5 env -u OTHER CARGO_TARGET_DIR=/managed cargo-zigbuild build --target aarch64-unknown-linux-gnu",
+            ),
+            (
+                "sudo -- CARGO_TARGET_DIR=caller cargo build",
+                "sudo -- CARGO_TARGET_DIR=caller CARGO_TARGET_DIR=/managed cargo build",
+            ),
+            (
+                "CARGO_HOME='/cache path' env -u CARGO_TARGET_DIR cargo build",
+                "CARGO_HOME='/cache path' env -u CARGO_TARGET_DIR CARGO_TARGET_DIR=/managed cargo build",
+            ),
+            (
+                "CARGO_HOME='/cache path' cargo build",
+                "CARGO_HOME='/cache path' CARGO_TARGET_DIR=/managed cargo build",
+            ),
+        ] {
+            let bound = super::bind_remote_cargo_target_environment(command, "/managed")
+                .unwrap_or_else(|error| panic!("{command}: {error}"));
+            assert_eq!(
+                shell_words::split(&bound).unwrap(),
+                shell_words::split(expected).unwrap(),
+                "{command}"
+            );
+        }
+        let windows = super::bind_remote_cargo_target_environment(
+            "env -u CARGO_TARGET_DIR cargo.exe build",
+            "D:/rch target/worker",
+        )
+        .unwrap();
+        assert_eq!(
+            shell_words::split(&windows).unwrap(),
+            [
+                "env",
+                "-u",
+                "CARGO_TARGET_DIR",
+                "CARGO_TARGET_DIR=D:/rch target/worker",
+                "cargo.exe",
+                "build"
+            ]
+        );
+        for command in [
+            "cargo build",
+            "rustup run nightly cargo build",
+            "time -p cargo build",
+            "nice -n 5 cargo build",
+        ] {
+            assert_eq!(
+                super::bind_remote_cargo_target_environment(command, "/managed").unwrap(),
+                command,
+                "the outer pipeline export survives {command}"
+            );
+        }
+        for command in [
+            "cargo test $FILTER",
+            "cargo build; echo next",
+            "env -S 'cargo build'",
+            "env -u",
+            "sh -c 'cargo build'",
+        ] {
+            assert!(
+                super::bind_remote_cargo_target_environment(command, "/managed").is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_dir_worker_binding_preserves_toolchain_preparation() {
+        let toolchain = super::ToolchainInfo::new("stable", None, "");
+        for command in [
+            "env -u CARGO_TARGET_DIR cargo build",
+            "env -u RUSTC_WRAPPER cargo build",
+            "CARGO_HOME='/cache path' env -u CARGO_TARGET_DIR cargo build",
+            "CARGO_HOME='/cache path' cargo build",
+        ] {
+            let bound =
+                super::bind_remote_cargo_target_environment(command, "/managed target").unwrap();
+            assert_eq!(
+                rch_common::toolchain::rustup_toolchain_from_command(&bound).unwrap(),
+                rch_common::toolchain::rustup_toolchain_from_command(command).unwrap(),
+                "{command}: {bound}"
+            );
+            let prepared = rch_common::wrap_command_with_toolchain(&bound, Some(&toolchain));
+            assert!(
+                prepared.contains("rustup run stable cargo build"),
+                "{command}: {prepared}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn target_dir_worker_binding_survives_real_cargo_environment_resets() {
+        use std::io::Read;
+
+        let root = tempfile::tempdir().unwrap().keep();
+        let cargo_home = root.join("cargo-home");
+        std::fs::create_dir(&cargo_home).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='target_binding_fixture'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("lib.rs"), "pub const VALUE: u8 = 1;\n").unwrap();
+
+        let mut cargo = std::path::PathBuf::from(env!("CARGO"));
+        if std::fs::metadata(&cargo).unwrap().len() <= 8 * 1024
+            && std::fs::read_to_string(&cargo)
+                .unwrap()
+                .lines()
+                .any(|line| line.starts_with("# rch-toolchain-wrap-version:"))
+        {
+            cargo.set_file_name("cargo-rch-real");
+        }
+        let mut magic = [0; 4];
+        std::fs::File::open(&cargo)
+            .unwrap()
+            .read_exact(&mut magic)
+            .unwrap();
+        assert_eq!(&magic, b"\x7fELF", "fixture requires real Cargo");
+        let cargo_bin = cargo.parent().unwrap();
+        let fixture_bin = root.join("bin");
+        std::fs::create_dir(&fixture_bin).unwrap();
+        let fixture_cargo = fixture_bin.join("cargo");
+        std::os::unix::fs::symlink(&cargo, &fixture_cargo).unwrap();
+        let path = std::env::join_paths([
+            cargo_bin.to_path_buf(),
+            std::path::PathBuf::from("/usr/bin"),
+            std::path::PathBuf::from("/bin"),
+        ])
+        .unwrap();
+        let managed = root.join("managed target");
+        let cargo_args = [
+            fixture_cargo.to_str().unwrap().to_owned(),
+            "metadata".to_owned(),
+            "--no-deps".to_owned(),
+            "--format-version=1".to_owned(),
+        ];
+        for mut prefix in [
+            vec![
+                "env".to_owned(),
+                "-u".to_owned(),
+                "CARGO_TARGET_DIR".to_owned(),
+            ],
+            vec![
+                "env".to_owned(),
+                "-i".to_owned(),
+                format!("CARGO_HOME={}", cargo_home.display()),
+                format!("PATH={}", path.to_str().unwrap()),
+                format!("RUSTC={}", cargo_bin.join("rustc").display()),
+            ],
+            vec![
+                "env".to_owned(),
+                "CARGO_TARGET_DIR=outer".to_owned(),
+                "env".to_owned(),
+                "-u".to_owned(),
+                "CARGO_TARGET_DIR".to_owned(),
+            ],
+        ] {
+            prefix.extend(cargo_args.iter().cloned());
+            let original = shell_words::join(&prefix);
+            let bound =
+                super::bind_remote_cargo_target_environment(&original, managed.to_str().unwrap())
+                    .unwrap();
+            for (command, expected) in [
+                (original.as_str(), root.join("target")),
+                (bound.as_str(), managed.clone()),
+            ] {
+                let output = std::process::Command::new("/usr/bin/timeout")
+                    .args(["--kill-after=2", "20", "/bin/sh", "-c", command])
+                    .current_dir(&root)
+                    .env_clear()
+                    .env("PATH", &path)
+                    .env("HOME", &root)
+                    .env("CARGO_HOME", &cargo_home)
+                    .env("CARGO_TARGET_DIR", root.join("outer target"))
+                    .env("RUSTC", cargo_bin.join("rustc"))
+                    .env("RUSTUP_AUTO_INSTALL", "0")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{command}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(
+                    metadata["target_directory"].as_str(),
+                    expected.to_str(),
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn target_dir_environment_uses_effective_assignment_and_wrapper_operands() {
+        let reporter = super::HookReporter::new(super::OutputVisibility::None);
+        for (command, expected) in [
+            (
+                "CARGO_TARGET_DIR=first CARGO_TARGET_DIR=last cargo build",
+                "/project/last",
+            ),
+            (
+                "env -- CARGO_TARGET_DIR=first CARGO_TARGET_DIR=last cargo check",
+                "/project/last",
+            ),
+            (
+                "env CARGO_TARGET_DIR=outer env CARGO_TARGET_DIR=inner cargo test",
+                "/project/inner",
+            ),
+            (
+                "/usr/bin/time -f CARGO_TARGET_DIR=decoy /usr/bin/env CARGO_TARGET_DIR=actual cargo build",
+                "/project/actual",
+            ),
+            (
+                "nice -n 10 env CARGO_TARGET_DIR=actual cargo build",
+                "/project/actual",
+            ),
+            (
+                "sudo CARGO_TARGET_DIR=first CARGO_TARGET_DIR=last cargo build",
+                "/project/last",
+            ),
+            (
+                "sudo -- CARGO_TARGET_DIR=first CARGO_TARGET_DIR=last cargo build",
+                "/project/last",
+            ),
+            (
+                "env CARGO_TARGET_DIR=outer rustup run nightly cargo check",
+                "/project/outer",
+            ),
+            (
+                "env -u CARGO_TARGET_DIR CARGO_TARGET_DIR=restored cargo build",
+                "/project/restored",
+            ),
+            (
+                "env -i CARGO_TARGET_DIR=restored cargo build",
+                "/project/restored",
+            ),
+            (
+                "env CARGO_TARGET_DIR=' target with spaces ' cargo build",
+                "/project/ target with spaces ",
+            ),
+            (
+                "cargo build --target-dir ' target with spaces '",
+                "/project/ target with spaces ",
+            ),
+            ("cargo test -- CARGO_TARGET_DIR=program", "/ambient"),
+            (
+                "/usr/bin/time -f CARGO_TARGET_DIR=decoy cargo build",
+                "/ambient",
+            ),
+        ] {
+            let tokens = shell_words::split(command).unwrap();
+            let local = super::resolve_forwarded_cargo_target_dir_with_lookup(
+                Some(super::CompilationKind::CargoBuild),
+                std::path::Path::new("/project"),
+                &reporter,
+                |_| Some("/ambient".to_string()),
+                Some(&tokens),
+            );
+            assert_eq!(
+                local.as_deref(),
+                Some(std::path::Path::new(expected)),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_dir_environment_clear_never_resurrects_ambient_target() {
+        let reporter = super::HookReporter::new(super::OutputVisibility::None);
+        for command in [
+            "env -i cargo build",
+            "env - cargo build",
+            "env -iv cargo build",
+            "env -iuCARGO_TARGET_DIR cargo build",
+            "env --ignore-environment cargo build",
+            "env -u CARGO_TARGET_DIR cargo build",
+            "env -uCARGO_TARGET_DIR cargo build",
+            "env --unset CARGO_TARGET_DIR cargo build",
+            "env --unset=CARGO_TARGET_DIR cargo build",
+            "CARGO_TARGET_DIR=outer env -u CARGO_TARGET_DIR cargo build",
+            "env CARGO_TARGET_DIR=outer env -i cargo build",
+            "/usr/bin/time -p env --unset=CARGO_TARGET_DIR rustup run nightly cargo build",
+        ] {
+            let tokens = shell_words::split(command).unwrap();
+            let local = super::resolve_forwarded_cargo_target_dir_with_lookup(
+                Some(super::CompilationKind::CargoBuild),
+                std::path::Path::new("/project"),
+                &reporter,
+                |_| panic!("{command} must not read the removed ambient target"),
+                Some(&tokens),
+            );
+            assert_eq!(
+                local.as_deref(),
+                Some(std::path::Path::new("/project/target")),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_dir_removal_preserves_opaque_words_and_every_other_assignment() {
+        let command = "/usr/bin/time -f CARGO_TARGET_DIR=decoy env CARGO_TARGET_DIR=first OTHER=keep env -- CARGO_TARGET_DIR=last cargo test -- CARGO_TARGET_DIR=program";
+        let tokens = shell_words::split(command).unwrap();
+        assert_eq!(
+            super::extract_cargo_target_dir_from_command_tokens(&tokens).as_deref(),
+            Some("last")
+        );
+        let stripped = super::strip_cargo_target_dir_assignments_from_command_tokens(&tokens)
+            .expect("both actual assignments must be removed");
+        assert_eq!(
+            stripped,
+            shell_words::split("/usr/bin/time -f CARGO_TARGET_DIR=decoy env OTHER=keep env -- cargo test -- CARGO_TARGET_DIR=program").unwrap()
+        );
+        for separator in ["", "-- "] {
+            let command = format!(
+                "sudo {separator}CARGO_TARGET_DIR=first OTHER=keep CARGO_TARGET_DIR=last cargo build"
+            );
+            let tokens = shell_words::split(&command).unwrap();
+            let stripped = super::strip_cargo_target_dir_assignments_from_command_tokens(&tokens)
+                .expect("sudo assignments must be removed");
+            assert_eq!(
+                stripped,
+                shell_words::split(&format!("sudo {separator}OTHER=keep cargo build")).unwrap()
+            );
+        }
+        for command in [
+            "cargo test -- CARGO_TARGET_DIR=program",
+            "/usr/bin/time -f CARGO_TARGET_DIR=decoy cargo build",
+            "env -u CARGO_TARGET_DIR cargo build",
+        ] {
+            assert!(
+                super::strip_cargo_target_dir_assignments_from_command_tokens(
+                    &shell_words::split(command).unwrap()
+                )
+                .is_none(),
+                "{command}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn target_dir_environment_matches_real_env_execution() {
+        let reporter = super::HookReporter::new(super::OutputVisibility::None);
+        for prefix in [
+            "env CARGO_TARGET_DIR=first CARGO_TARGET_DIR=last",
+            "env -i",
+            "env -",
+            "env -iv",
+            "env -iuCARGO_TARGET_DIR",
+            "env -u CARGO_TARGET_DIR",
+            "env --unset=CARGO_TARGET_DIR CARGO_TARGET_DIR=restored",
+            "env CARGO_TARGET_DIR=outer env -u CARGO_TARGET_DIR",
+            "env CARGO_TARGET_DIR=' target with spaces '",
+        ] {
+            // Observe the actual shell/env semantics without invoking Cargo or
+            // replacing its parser with a second model of those semantics.
+            let probe = format!("{prefix} /bin/sh -c 'printf %s \"${{CARGO_TARGET_DIR-target}}\"'");
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &probe])
+                .env("CARGO_TARGET_DIR", "ambient")
+                .output()
+                .expect("execute environment probe");
+            assert!(output.status.success(), "{prefix}: {:?}", output.stderr);
+            let effective = String::from_utf8(output.stdout).unwrap();
+            let tokens = shell_words::split(&format!("{prefix} cargo build")).unwrap();
+            let local = super::resolve_forwarded_cargo_target_dir_with_lookup(
+                Some(super::CompilationKind::CargoBuild),
+                std::path::Path::new("/project"),
+                &reporter,
+                |_| Some("ambient".to_string()),
+                Some(&tokens),
+            );
+            assert_eq!(
+                local,
+                Some(std::path::Path::new("/project").join(effective)),
+                "{prefix}"
+            );
+        }
     }
 
     #[test]
@@ -2836,6 +4253,9 @@ mod managed_build_dir_tests {
             "--config",
             "--target",
             "--manifest-path",
+            "-m",
+            "-qm",
+            "-vvm",
             "--lockfile-path",
             "--profile",
             "--package",
@@ -2890,6 +4310,69 @@ mod managed_build_dir_tests {
             );
             assert_eq!(
                 super::strip_cargo_target_dir_flags_from_command_tokens(&tokens),
+                None,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn short_manifest_operands_preserve_target_and_original_rewrite_spans() {
+        for selector in [
+            vec!["-m", "crates/an app/Cargo.toml"],
+            vec!["-mcrates/an app/Cargo.toml"],
+            vec!["-m=crates/an app/Cargo.toml"],
+            vec!["-qrm", "crates/an app/Cargo.toml"],
+            vec!["-vvm=crates/an app/Cargo.toml"],
+        ] {
+            let mut tokens = vec!["env", "--", "cargo", "build"];
+            tokens.extend(selector);
+            let mut expected: Vec<_> = tokens.iter().map(|word| (*word).to_owned()).collect();
+            expected.extend(["--".into(), "--target-dir=program".into()]);
+            tokens.extend([
+                "--target-dir",
+                "actual outputs",
+                "--",
+                "--target-dir=program",
+            ]);
+            let tokens: Vec<_> = tokens.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                super::extract_cargo_target_dir_from_command_tokens(&tokens).as_deref(),
+                Some("actual outputs")
+            );
+            assert_eq!(
+                super::strip_cargo_target_dir_flags_from_command_tokens(&tokens),
+                Some(expected)
+            );
+        }
+        for selector in [
+            "--manifest-path '--target=x86_64-pc-windows-msvc'",
+            "-m '--target=x86_64-pc-windows-msvc'",
+            "-qm '--target=x86_64-pc-windows-msvc'",
+            "-vvm=--target=x86_64-pc-windows-msvc",
+        ] {
+            let command = format!("cargo build {selector} --target wasm32-unknown-unknown");
+            assert_eq!(
+                super::explicit_target_triple_for_command(&command).as_deref(),
+                Some("wasm32-unknown-unknown"),
+                "{command}"
+            );
+            let command = format!(
+                "cargo build {selector} --config 'build.target=\"aarch64-unknown-linux-gnu\"'"
+            );
+            assert_eq!(
+                super::explicit_target_triple_for_command(&command).as_deref(),
+                Some("aarch64-unknown-linux-gnu"),
+                "{command}"
+            );
+        }
+        for command in [
+            "cargo build -m Cargo.toml --manifest-path other/Cargo.toml --target-dir target",
+            "cargo build --target-dir target -qm=",
+        ] {
+            let tokens = shell_words::split(command).unwrap();
+            assert_eq!(
+                super::cargo_target_dir_flag_span(&tokens),
                 None,
                 "{command}"
             );

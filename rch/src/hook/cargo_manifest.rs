@@ -9,6 +9,7 @@ use super::super::dependency_closure::{
     SyncClosureMode, SyncClosurePlanEntry, SyncRootOutcome, canonicalize_sync_root_for_plan,
     is_within_sync_topology,
 };
+use rch_common::cargo_args::{is_manifest_selector_candidate, parse_manifest_selection};
 use rch_common::path_topology::PathTopologyPolicy;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,91 +26,29 @@ pub(super) fn selected_manifest_root(
     let words = shell_words::split(command)?;
     if !words
         .iter()
-        .any(|word| word == "--manifest-path" || word.starts_with("--manifest-path="))
+        .any(|word| is_manifest_selector_candidate(word))
     {
         return Ok(None);
     }
     let (words, cargo_index) = managed_clean_overlay_cargo_tokens(command)?;
-    let mut selected = None;
-    let mut changes_directory = words[..cargo_index]
-        .iter()
-        .any(|word| matches!(word.as_str(), "-C" | "--chdir") || word.starts_with("--chdir="));
-    let mut args = words[cargo_index + 1..].iter();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            break;
-        }
-        let manifest = if arg == "--manifest-path" {
-            Some(
-                args.next()
-                    .ok_or_else(|| anyhow::anyhow!("missing --manifest-path value"))?
-                    .as_str(),
-            )
-        } else if let Some(value) = arg.strip_prefix("--manifest-path=") {
-            Some(value)
-        } else {
-            // Never interpret another option's value as a manifest selector.
-            // Changing cwd requires a separate, explicit replay mapping; refuse
-            // that combination instead of discovering the wrong package graph.
-            if arg.starts_with("-C") {
-                changes_directory = true;
-            }
-            if matches!(
-                arg.as_str(),
-                "--config"
-                    | "--target"
-                    | "--target-dir"
-                    | "--profile"
-                    | "--package"
-                    | "-p"
-                    | "--exclude"
-                    | "--features"
-                    | "-F"
-                    | "--bin"
-                    | "--example"
-                    | "--test"
-                    | "--bench"
-                    | "--color"
-                    | "--message-format"
-                    | "--jobs"
-                    | "-j"
-                    | "-Z"
-                    | "-C"
-                    | "--lockfile-path"
-                    | "--artifact-dir"
-                    | "--out-dir"
-            ) {
-                anyhow::ensure!(
-                    args.next().is_some(),
-                    "missing value for Cargo option {arg}"
-                );
-            }
-            None
-        };
-        if let Some(manifest) = manifest {
-            anyhow::ensure!(
-                selected.is_none(),
-                "multiple --manifest-path options are unsupported"
-            );
-            anyhow::ensure!(
-                !manifest.is_empty() && manifest != "--" && !manifest.chars().any(char::is_control),
-                "--manifest-path must name a nonempty Cargo.toml path without control characters"
-            );
-            selected = Some(manifest);
-        }
-    }
-    let Some(selected) = selected else {
+    let selection =
+        parse_manifest_selection(&words[cargo_index + 1..]).map_err(anyhow::Error::msg)?;
+    let changes_directory = selection.changes_directory
+        || words[..cargo_index]
+            .iter()
+            .any(|word| matches!(word.as_str(), "-C" | "--chdir") || word.starts_with("--chdir="));
+    let Some(selected) = selection.manifest else {
         return Ok(None);
     };
     anyhow::ensure!(
-        policy.source_root().is_none() || !Path::new(selected).is_absolute(),
+        policy.source_root().is_none() || !Path::new(&selected.value).is_absolute(),
         "separate source-root mirrors require a relative --manifest-path; an absolute path would select the original shared source"
     );
     anyhow::ensure!(
         !changes_directory,
-        "--manifest-path with env --chdir/-C or cargo -C requires an explicit working-directory mapping"
+        "Cargo manifest selection with env --chdir/-C or cargo -C requires an explicit working-directory mapping"
     );
-    let manifest = invocation_root.join(selected);
+    let manifest = invocation_root.join(selected.value);
     anyhow::ensure!(
         manifest
             .file_name()
@@ -141,12 +80,27 @@ pub(super) fn manifest_preflight_outcomes(
     package_roots: &[PathBuf],
     policy: &PathTopologyPolicy,
 ) -> anyhow::Result<Vec<(SyncClosurePlanEntry, SyncRootOutcome)>> {
+    let plan: Vec<_> = transfers.iter().map(|(entry, _)| entry.clone()).collect();
+    Ok(manifest_preflight_projection(&plan, package_roots, policy)?
+        .into_iter()
+        .map(|(index, entry)| (entry, transfers[index].1.clone()))
+        .collect())
+}
+
+/// Use the same package authorities before upload and after transfer. The
+/// index identifies the covering transfer, so local source selection never
+/// invents a successful sync outcome or uses a nested package's own filters.
+pub(super) fn manifest_preflight_projection(
+    transfers: &[SyncClosurePlanEntry],
+    package_roots: &[PathBuf],
+    policy: &PathTopologyPolicy,
+) -> anyhow::Result<Vec<(usize, SyncClosurePlanEntry)>> {
     anyhow::ensure!(
         !package_roots.is_empty(),
         "selected Cargo closure has no package roots"
     );
     let mut checks = BTreeMap::new();
-    for (entry, outcome) in transfers {
+    for (index, entry) in transfers.iter().enumerate() {
         // Only a primary *transfer basis* may lack a manifest. All dependency
         // and workspace-metadata entries keep their existing requirements,
         // even when their local manifest has disappeared since planning.
@@ -156,18 +110,19 @@ pub(super) fn manifest_preflight_outcomes(
         {
             checks.insert(
                 (entry.local_root.clone(), entry.mode),
-                (entry.clone(), outcome.clone()),
+                (index, entry.clone()),
             );
         }
     }
     for root in package_roots {
         let root = canonicalize_sync_root_for_plan(root, policy);
-        let (cover, outcome) = transfers
+        let (index, cover) = transfers
             .iter()
-            .filter(|(entry, _)| {
+            .enumerate()
+            .filter(|(_, entry)| {
                 entry.mode == SyncClosureMode::Full && root.starts_with(&entry.local_root)
             })
-            .max_by_key(|(entry, _)| entry.local_root.components().count())
+            .max_by_key(|(_, entry)| entry.local_root.components().count())
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "Cargo package {} is not covered by a full source transfer",
@@ -181,10 +136,7 @@ pub(super) fn manifest_preflight_outcomes(
             .to_string_lossy()
             .into_owned();
         entry.local_root = root;
-        checks.insert(
-            (entry.local_root.clone(), entry.mode),
-            (entry, outcome.clone()),
-        );
+        checks.insert((entry.local_root.clone(), entry.mode), (index, entry));
     }
     Ok(checks.into_values().collect())
 }
@@ -219,53 +171,59 @@ mod tests {
         let root = base.join("crate with ' quotes; $cash");
         package(&root, "selected", "");
         let path = root.join("Cargo.toml");
-        let value = path.to_str().unwrap();
-        for args in [
-            vec!["cargo", "test", "--manifest-path", value],
-            vec!["cargo", "+nightly", "test", "--manifest-path", value],
-            vec![
-                "env",
-                "--",
-                "KEY=value",
-                "rustup",
-                "run",
-                "nightly",
-                "cargo",
-                "test",
-                "--manifest-path",
-                value,
-            ],
-            vec![
-                "/usr/bin/time",
-                "-f",
-                "cargo",
-                "cargo",
-                "test",
-                "--manifest-path",
-                value,
-            ],
-        ] {
-            assert_eq!(
-                selected_manifest_root(&shell_words::join(args), &base, &policy).unwrap(),
-                Some(root.clone())
-            );
-        }
         let relative = "crate with ' quotes; $cash/Cargo.toml";
-        let equals = format!("--manifest-path={relative}");
-        assert_eq!(
-            selected_manifest_root(
-                &shell_words::join(["cargo", "test", equals.as_str()]),
-                &base,
-                &policy,
-            )
-            .unwrap(),
-            Some(root)
-        );
+        for value in [path.to_str().unwrap(), relative] {
+            for selector in [
+                vec!["--manifest-path".to_owned(), value.to_owned()],
+                vec![format!("--manifest-path={value}")],
+                vec!["-m".to_owned(), value.to_owned()],
+                vec![format!("-m{value}")],
+                vec![format!("-m={value}")],
+                vec!["-qm".to_owned(), value.to_owned()],
+                vec![format!("-qvm{value}")],
+                vec![format!("-qvm={value}")],
+            ] {
+                for prefix in [
+                    vec!["cargo", "test"],
+                    vec!["cargo", "+nightly", "test"],
+                    vec![
+                        "env",
+                        "--",
+                        "KEY=value",
+                        "rustup",
+                        "run",
+                        "nightly",
+                        "cargo",
+                        "test",
+                    ],
+                    vec!["/usr/bin/time", "-f", "cargo", "cargo", "test"],
+                ] {
+                    let command = shell_words::join(
+                        prefix
+                            .into_iter()
+                            .chain(selector.iter().map(String::as_str)),
+                    );
+                    assert_eq!(
+                        selected_manifest_root(&command, &base, &policy).unwrap(),
+                        Some(root.clone()),
+                        "{command}"
+                    );
+                }
+            }
+        }
         for command in [
             "cargo test -- --manifest-path nonexistent/Cargo.toml",
+            "cargo test -- -m nonexistent/Cargo.toml",
             "cargo nextest run -- --manifest-path=nonexistent/Cargo.toml",
             "env -- cargo test -- --manifest-path=nonexistent/Cargo.toml",
+            "env -- cargo test -- -qmnonexistent/Cargo.toml",
             "cargo test --config --manifest-path=not-a-selector",
+            "cargo test --features -mnot-a-selector",
+            "cargo test -F -qmnot-a-selector",
+            "cargo test -p -m=not-a-selector",
+            "cargo test -Z -qmnot-a-selector",
+            "cargo test -F-mnot-a-selector",
+            "cargo test -qF -mnot-a-selector",
             "cargo build",
         ] {
             assert_eq!(
@@ -288,11 +246,24 @@ mod tests {
             "cargo build --manifest-path",
             "cargo build --manifest-path=",
             "cargo build --manifest-path --",
+            "cargo build -m",
+            "cargo build -m=",
+            "cargo build -m --",
+            "cargo build -qm",
+            "cargo build -qvm=",
             "cargo build --manifest-path missing/Cargo.toml",
+            "cargo build -mmissing/Cargo.toml",
             "cargo build --manifest-path ../outside/Cargo.toml",
+            "cargo build -m=../outside/Cargo.toml",
             "cargo build --manifest-path Cargo.toml --manifest-path Cargo.toml",
+            "cargo build -m Cargo.toml --manifest-path Cargo.toml",
+            "cargo build --manifest-path Cargo.toml -qmCargo.toml",
+            "cargo build -mCargo.toml -qvm=Cargo.toml",
             "env -C ignored cargo build --manifest-path Cargo.toml",
             "cargo -C ignored build --manifest-path Cargo.toml",
+            "env -C ignored cargo build -m Cargo.toml",
+            "cargo -qCignored build -m Cargo.toml",
+            "cargo build -mCargo.toml -qC ignored",
         ] {
             assert!(
                 selected_manifest_root(command, &root, &policy).is_err(),
@@ -319,9 +290,10 @@ mod tests {
         package(&dep, "external_dep", "");
         assert_eq!(a.join("../../../dep").canonicalize().unwrap(), dep);
         let reporter = HookReporter::new(OutputVisibility::None);
-        for (name, selected, external) in [("a", &a, true), ("b", &b, false)] {
-            let command =
-                format!("cargo test --manifest-path crates/{name}/Cargo.toml --all-targets");
+        for (name, selected, external, selector) in
+            [("a", &a, true, "-m "), ("b", &b, false, "-qvm=")]
+        {
+            let command = format!("cargo test {selector}crates/{name}/Cargo.toml --all-targets");
             let entry = selected_manifest_root(&command, &repo, &policy)
                 .unwrap()
                 .unwrap();
@@ -460,5 +432,88 @@ mod tests {
             manifest_preflight_outcomes(&[(metadata, SyncRootOutcome::Synced)], &[nested], &policy)
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manifest_selection_preflight_uses_covering_repository_filters() {
+        use super::super::super::dependency_closure::{
+            DependencyPreflightFailure, verify_selected_dependency_inputs,
+        };
+        use crate::transfer::TransferPipeline;
+        use rch_common::TransferConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let repo = base.join("manifestless-repository");
+        let member = repo.join("crates/selected");
+        package(&member, "selected", "");
+        std::fs::create_dir_all(member.join("tests")).unwrap();
+        std::fs::write(member.join("tests/ignored.rs"), "#[test] fn fixture() {}\n").unwrap();
+        std::fs::write(
+            repo.join(".rchignore"),
+            "/crates/selected/tests/ignored.rs\n",
+        )
+        .unwrap();
+        // This nested policy is not the policy of the covering transfer.
+        std::fs::write(member.join(".rchignore"), "# nothing excluded here\n").unwrap();
+        let policy = PathTopologyPolicy::new(base.clone(), base);
+        let plan = vec![SyncClosurePlanEntry {
+            local_root: repo.clone(),
+            remote_root: "/worker/owned/repository".into(),
+            project_id: "selected".into(),
+            root_hash: "fixture".into(),
+            is_primary: true,
+            mode: SyncClosureMode::Full,
+        }];
+        let projection = manifest_preflight_projection(&plan, &[member], &policy).unwrap();
+        assert_eq!(projection.len(), 1);
+        assert_eq!(projection[0].0, 0);
+        assert_eq!(
+            projection[0].1.remote_root,
+            "/worker/owned/repository/crates/selected"
+        );
+        let pipeline = TransferPipeline::new(
+            repo.clone(),
+            "selected".into(),
+            "fixture".into(),
+            TransferConfig::default(),
+        );
+        let failure = verify_selected_dependency_inputs(
+            &WorkerConfig::default(),
+            &plan[0],
+            &[&projection[0].1],
+            &pipeline,
+            None,
+        )
+        .await
+        .expect_err("collapsed package checks must use the repository transfer policy")
+        .downcast::<DependencyPreflightFailure>()
+        .unwrap();
+        let summary = failure.evidence_summary();
+        assert!(
+            summary.contains("crates/selected/tests/ignored.rs"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(repo.join(".rchignore").to_str().unwrap()),
+            "{summary}"
+        );
+        assert!(!summary.contains("repository/Cargo.toml"), "{summary}");
+
+        std::fs::write(
+            repo.join(".rchignore"),
+            "# source entrypoint is now selected\n",
+        )
+        .unwrap();
+        verify_selected_dependency_inputs(
+            &WorkerConfig::default(),
+            &plan[0],
+            &[&projection[0].1],
+            &pipeline,
+            None,
+        )
+        .await
+        .expect("a manifestless transfer basis must not acquire a root Cargo.toml obligation");
     }
 }

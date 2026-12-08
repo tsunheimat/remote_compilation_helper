@@ -19,14 +19,22 @@
 //! immutable blobs and evidence but can never publish (risk R120).
 
 pub mod action_actor;
+pub mod atp_object_transfer;
+#[cfg(target_os = "linux")]
+pub mod canonical_local;
+pub mod cross_edge_protocol;
 pub mod target_lease;
 
 pub mod delivery_ack;
 pub mod delivery_archive;
 pub mod delivery_recovery;
+pub mod incremental_snapshots;
 pub mod live;
 pub mod live_dependency;
+pub(crate) mod native_archives;
 pub mod prepared_operation;
+pub mod remote_dependency_transport;
 pub mod secure_worker_delivery;
 pub mod source_delivery;
+pub mod source_manifest;
 pub mod worker_delivery;

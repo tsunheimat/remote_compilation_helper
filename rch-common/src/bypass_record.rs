@@ -39,13 +39,14 @@
 //! truncated to [`MAX_DIAGNOSTIC_CHARS`].
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::incident::IncidentReasonCode;
 use crate::schema_versions::{SchemaComponent, current_version};
@@ -86,6 +87,12 @@ pub enum BypassFailureClass {
     CircuitBreaker,
     /// Worker OS/architecture does not match the build target.
     OsArchMismatch,
+    /// Remote process admission/completion could not be observed reliably.
+    /// SSH reachability alone cannot clear this failure (issue #129).
+    ProcessObservation,
+    /// A remote compiler, build script or command terminated with SIGILL.
+    /// Its cause is unverified; a fresh compile/run probe gates a guarded retry.
+    RuntimeExecution,
 }
 
 impl BypassFailureClass {
@@ -101,6 +108,8 @@ impl BypassFailureClass {
         Self::ArtifactRetrieval,
         Self::CircuitBreaker,
         Self::OsArchMismatch,
+        Self::ProcessObservation,
+        Self::RuntimeExecution,
     ];
 
     /// Stable `snake_case` wire identifier (matches the serde form).
@@ -116,6 +125,8 @@ impl BypassFailureClass {
             Self::ArtifactRetrieval => "artifact_retrieval",
             Self::CircuitBreaker => "circuit_breaker",
             Self::OsArchMismatch => "os_arch_mismatch",
+            Self::ProcessObservation => "process_observation",
+            Self::RuntimeExecution => "runtime_execution",
         }
     }
 
@@ -132,6 +143,8 @@ impl BypassFailureClass {
             Self::ArtifactRetrieval => "artifact retrieval failure",
             Self::CircuitBreaker => "circuit breaker open",
             Self::OsArchMismatch => "OS/arch mismatch",
+            Self::ProcessObservation => "process admission/completion unconfirmed",
+            Self::RuntimeExecution => "SIGILL observed; runtime cause unverified",
         }
     }
 
@@ -154,6 +167,8 @@ impl BypassFailureClass {
             Self::ArtifactRetrieval => IncidentReasonCode::ArtifactMiss,
             Self::CircuitBreaker => IncidentReasonCode::CircuitOpen,
             Self::OsArchMismatch => IncidentReasonCode::OsArchMismatch,
+            Self::ProcessObservation => IncidentReasonCode::HardPreflight,
+            Self::RuntimeExecution => IncidentReasonCode::HardPreflight,
         }
     }
 
@@ -195,7 +210,8 @@ impl BypassState {
 /// pure doubling step used when a probe fails again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BypassBackoff {
-    /// Current backoff window in milliseconds (gap before the next probe).
+    /// Current failure-backoff window in milliseconds. Successful recovery
+    /// confirmations use the configured normal probe interval instead.
     pub current_ms: u64,
     /// Number of probe attempts scheduled since the bypass began.
     pub attempts: u32,
@@ -394,15 +410,17 @@ impl BypassRecord {
     }
 
     /// Record a successful recovery probe: bump the pass count, reset the
-    /// failure count, and reschedule the next probe. Returns `true` once the
+    /// failure count, and schedule confirmation at `probe_interval_ms` rather
+    /// than the accumulated failure backoff. Preserve that backoff so a failed
+    /// confirmation or canary still slows retries. Returns `true` once the
     /// worker has met [`AutoRejoinCriteria::required_consecutive_passes`]. When
     /// the criteria require a canary, the state advances to
     /// [`BypassState::RecoveredPendingCanary`]; otherwise the caller may rejoin
     /// the worker (removing this record).
-    pub fn record_probe_pass(&mut self, now_unix_ms: u64) -> bool {
+    pub fn record_probe_pass(&mut self, now_unix_ms: u64, probe_interval_ms: u64) -> bool {
         self.consecutive_passes = self.consecutive_passes.saturating_add(1);
         self.consecutive_failures = 0;
-        self.next_probe_unix_ms = now_unix_ms.saturating_add(self.backoff.current_ms);
+        self.next_probe_unix_ms = now_unix_ms.saturating_add(probe_interval_ms);
         let met = self.consecutive_passes >= self.auto_rejoin.required_consecutive_passes;
         if met && self.auto_rejoin.canary_required {
             self.state = BypassState::RecoveredPendingCanary;
@@ -486,6 +504,81 @@ pub struct BypassRecordStore {
     records: BTreeMap<String, BypassRecord>,
 }
 
+/// Whether a staged retirement replaced the durable document. Once published,
+/// a directory-sync error must not be described as an unpublished rollback.
+#[derive(Debug)]
+#[must_use]
+pub enum BypassRetirementOutcome {
+    /// The caller's final proof/deadline check refused publication.
+    NotPublished,
+    /// The replacement was renamed into place. A sync failure keeps the live
+    /// quarantine record discoverable and must not authorize worker rejoin.
+    Published {
+        directory_sync_error: Option<std::io::Error>,
+    },
+}
+
+/// A removal staged without changing either the live map or durable document.
+///
+/// The exclusive store borrow spans staging and commit, preventing a queued
+/// update from being replaced by this removal's older map. Dropping this value
+/// discards its private temporary file and leaves the quarantine in place.
+#[derive(Debug)]
+#[must_use]
+pub struct PreparedBypassRetirement<'a> {
+    store: &'a mut BypassRecordStore,
+    proposed: BTreeMap<String, BypassRecord>,
+    staged: StagedBypassRecords,
+}
+
+impl PreparedBypassRetirement<'_> {
+    /// Revalidate the caller's original proof and deadline immediately before
+    /// atomic replacement. There are no awaits or file writes before rename
+    /// after this gate. An error return means rename did not publish.
+    ///
+    /// After rename, inspect the explicit publication outcome even if the
+    /// caller's deadline elapsed during directory synchronization. Only a
+    /// successfully synchronized replacement updates the live map.
+    pub fn commit(
+        self,
+        still_current: impl FnOnce() -> bool,
+    ) -> std::io::Result<BypassRetirementOutcome> {
+        if !still_current() {
+            return Ok(BypassRetirementOutcome::NotPublished);
+        }
+        let directory_sync_error = self.staged.publish(&self.store.path)?;
+        if directory_sync_error.is_none() {
+            self.store.records = self.proposed;
+        }
+        Ok(BypassRetirementOutcome::Published {
+            directory_sync_error,
+        })
+    }
+}
+
+/// The file body and directory handle are prepared before publication locks.
+/// Each staging operation owns a distinct file, including stores in the same
+/// process and directory; abandoning one cannot overwrite another's snapshot.
+#[derive(Debug)]
+struct StagedBypassRecords {
+    file: tempfile::NamedTempFile,
+    #[cfg(unix)]
+    directory: fs::File,
+}
+
+impl StagedBypassRecords {
+    /// An outer error is exclusively pre-publication. A directory-sync error
+    /// is returned as data because the atomic replacement already happened.
+    fn publish(self, path: &Path) -> std::io::Result<Option<std::io::Error>> {
+        self.file.persist(path).map_err(|error| error.error)?;
+        #[cfg(unix)]
+        let directory_sync_error = self.directory.sync_all().err();
+        #[cfg(not(unix))]
+        let directory_sync_error = None;
+        Ok(directory_sync_error)
+    }
+}
+
 impl BypassRecordStore {
     /// An empty store bound to `path` (nothing read from disk).
     #[must_use]
@@ -550,57 +643,94 @@ impl BypassRecordStore {
         self.records.is_empty()
     }
 
-    /// Insert or replace a worker's record and persist the store.
+    /// Insert or replace a worker's record and persist the store. The live
+    /// quarantine remains present on a write failure so recovery can retry it.
     pub fn upsert(&mut self, record: BypassRecord) -> std::io::Result<()> {
         self.records.insert(record.worker_id.clone(), record);
-        self.persist()
+        self.persist(&self.records)
     }
 
     /// Remove a worker's record (e.g. after full rejoin) and persist. Returns
-    /// the removed record, if any.
+    /// the removed record, if any. Retirement is published to the live map
+    /// only after durable persistence succeeds; a failed clear must retain the
+    /// quarantine and remain discoverable by the recovery scanner.
     pub fn remove(&mut self, worker_id: &str) -> std::io::Result<Option<BypassRecord>> {
-        let removed = self.records.remove(worker_id);
-        if removed.is_some() {
-            self.persist()?;
+        let Some(removed) = self.records.get(worker_id).cloned() else {
+            return Ok(None);
+        };
+        let mut proposed = self.records.clone();
+        proposed.remove(worker_id);
+        self.persist(&proposed)?;
+        self.records = proposed;
+        Ok(Some(removed))
+    }
+
+    /// Stage one removal while retaining the live quarantine and durable file.
+    /// Writing, flushing and file synchronization finish before this returns,
+    /// so the caller can acquire its destination locks afterward and perform a
+    /// final synchronous proof/deadline check in the returned commit method.
+    pub fn prepare_remove(
+        &mut self,
+        worker_id: &str,
+    ) -> std::io::Result<Option<PreparedBypassRetirement<'_>>> {
+        if !self.records.contains_key(worker_id) {
+            return Ok(None);
         }
-        Ok(removed)
+        let mut proposed = self.records.clone();
+        proposed.remove(worker_id);
+        let staged = self.stage(&proposed)?;
+        Ok(Some(PreparedBypassRetirement {
+            store: self,
+            proposed,
+            staged,
+        }))
     }
 
     /// Atomically and durably publish the records. The file and directory
     /// must reach storage before an owner-bound failure receipt is acknowledged.
-    fn persist(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
+    fn persist(&self, records: &BTreeMap<String, BypassRecord>) -> std::io::Result<()> {
+        match self.stage(records)?.publish(&self.path)? {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
-        let doc = BypassRecordFile {
-            schema_version: bypass_record_schema_version().to_string(),
-            records: self.records.values().cloned().collect(),
-        };
-        let body = serde_json::to_vec_pretty(&doc)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    }
 
+    fn stage(
+        &self,
+        records: &BTreeMap<String, BypassRecord>,
+    ) -> std::io::Result<StagedBypassRecords> {
         let parent = self
             .path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let tmp = parent.join(format!(".bypass_records.{}.tmp", std::process::id()));
-        {
-            let mut tmp_file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
-            tmp_file.write_all(&body)?;
-            tmp_file.flush()?;
-            tmp_file.sync_all()?;
-        }
-        fs::rename(&tmp, &self.path)?;
+        fs::create_dir_all(parent)?;
         #[cfg(unix)]
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        let directory = fs::File::open(parent)?;
+
+        let doc = BypassRecordFile {
+            schema_version: bypass_record_schema_version().to_string(),
+            records: records.values().cloned().collect(),
+        };
+        let body = serde_json::to_vec_pretty(&doc)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".bypass_records.").suffix(".tmp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Match the previous OpenOptions create mode, including umask.
+            builder.permissions(fs::Permissions::from_mode(0o666));
+        }
+        let mut file = builder.tempfile_in(parent)?;
+        file.write_all(&body)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        Ok(StagedBypassRecords {
+            file,
+            #[cfg(unix)]
+            directory,
+        })
     }
 }
 
@@ -616,10 +746,10 @@ impl BypassRecordStore {
 /// (observed live 2026-08-09: ovh-b, quarantined for SIGILL-ing AVX2 build
 /// scripts, rejoined the pool after a `launchctl kickstart` and would have
 /// served one false build failure per restart). Unlike a [`BypassRecord`],
-/// an admin disable has NO recovery probing or auto-rejoin: hardware does not
-/// heal on restart, and an operator's explicit disable stands until an
-/// explicit enable removes the record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// a permanent admin disable has no recovery probing or auto-rejoin. Only an
+/// explicit operator deadline permits the daemon to replace that disable with
+/// durable quarantine and fresh recovery probes; expiry is not health evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AdminDisableRecord {
     /// Worker id (the store's key).
     pub worker_id: String,
@@ -628,6 +758,78 @@ pub struct AdminDisableRecord {
     pub reason: Option<String>,
     /// Unix epoch milliseconds when the disable was recorded.
     pub disabled_unix_ms: u64,
+    /// Explicit operator deadline. Older records and system fault disables are
+    /// permanent. Passing this deadline permits recovery, never direct rejoin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix_ms: Option<u64>,
+}
+
+/// An old administrative hold deserves operator review, never automatic removal.
+pub const ADMIN_DISABLE_STALE_AFTER_SECS: u64 = 7 * 24 * 60 * 60;
+
+impl AdminDisableRecord {
+    /// A malformed or backward deadline cannot authorize automatic recovery.
+    #[must_use]
+    pub fn expiry_due(&self, now_unix_ms: u64) -> bool {
+        self.expires_unix_ms
+            .is_some_and(|deadline| deadline > self.disabled_unix_ms && now_unix_ms >= deadline)
+    }
+
+    /// Age from the durable event, not from the most recent daemon restart.
+    /// Missing or future timestamps cannot establish an age or a stale hold.
+    #[must_use]
+    pub fn age_secs(&self, now_unix_ms: u64) -> Option<u64> {
+        if self.disabled_unix_ms == 0 {
+            return None;
+        }
+        now_unix_ms
+            .checked_sub(self.disabled_unix_ms)
+            .map(|elapsed| elapsed / 1000)
+    }
+
+    #[must_use]
+    pub fn is_stale(&self, now_unix_ms: u64) -> bool {
+        self.age_secs(now_unix_ms)
+            .is_some_and(|age| age >= ADMIN_DISABLE_STALE_AFTER_SECS)
+    }
+
+    /// Plain terminal-safe review guidance shared by status and inventory.
+    #[must_use]
+    pub fn describe(&self, now_unix_ms: u64) -> String {
+        let age = self.age_secs(now_unix_ms).map_or_else(
+            || "age unknown".to_owned(),
+            |seconds| {
+                format!(
+                    "{}d {}h {}m",
+                    seconds / 86_400,
+                    seconds % 86_400 / 3600,
+                    seconds % 3600 / 60
+                )
+            },
+        );
+        let stale = if self.is_stale(now_unix_ms) {
+            "; stale hold: review recommended"
+        } else {
+            ""
+        };
+        let reason = self.reason.as_deref().unwrap_or("no reason recorded");
+        let deadline = self.expires_unix_ms.map_or_else(
+            || "explicit enable required".to_owned(),
+            |deadline| {
+                if self.expiry_due(now_unix_ms) {
+                    "expiry reached; fresh recovery checks still required".to_owned()
+                } else if deadline > self.disabled_unix_ms {
+                    format!(
+                        "recovery eligible in {}s",
+                        deadline.saturating_sub(now_unix_ms).div_ceil(1000)
+                    )
+                } else {
+                    "invalid expiry; explicit review required".to_owned()
+                }
+            },
+        );
+        format!("Administratively disabled ({age}{stale}); reason: {reason:?}; {deadline}")
+    }
 }
 
 /// On-disk document for [`AdminDisableStore`].
@@ -646,15 +848,143 @@ pub fn default_admin_disable_path() -> PathBuf {
     default_bypass_record_path().with_file_name("admin_disables.json")
 }
 
+/// ENOENT from opening a state document is not necessarily first startup: a
+/// broken link anywhere in its path produces the same error. Walk upward to
+/// the first existing entry without following the final component. A valid
+/// directory alias is fine (including macOS /tmp); an unreadable/broken alias
+/// is not evidence that the operator has never disabled a worker.
+fn admin_disable_document_is_missing(path: &Path) -> std::io::Result<bool> {
+    for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                // The document appeared after open failed, or is a dangling
+                // link. Neither observation authorizes an empty state.
+                if ancestor == path {
+                    return Ok(false);
+                }
+                return if metadata.file_type().is_symlink() {
+                    fs::metadata(ancestor).map(|target| target.is_dir())
+                } else {
+                    Ok(metadata.is_dir())
+                };
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // A relative missing path has no explicit "." ancestor.
+    fs::metadata(".").map(|directory| directory.is_dir())
+}
+
+/// Read only a regular administrative document. The writer atomically replaces
+/// this directory entry, so following a leaf symlink would give reads and
+/// writes different authorities. On Unix, enforce that at open (not with a
+/// check-then-open race), and never block startup opening a substituted FIFO.
+fn read_admin_disable_document(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    if path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "administrative disable state must name a file",
+        ));
+    }
+    #[cfg(unix)]
+    let opened = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(std::io::Error::from);
+    #[cfg(not(unix))]
+    let opened = fs::symlink_metadata(path).and_then(|metadata| {
+        if metadata.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "administrative disable state cannot be a symlink",
+            ));
+        }
+        fs::File::open(path)
+    });
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if admin_disable_document_is_missing(path)? {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "administrative disable state is not a regular file: {}",
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Revocable administrative permission for automatic recovery of owned work.
+///
+/// This follows a worker ID across inventory replacement, independently of
+/// health and endpoint identity. It never authorizes a different SSH target:
+/// the caller must still use its immutable build ownership evidence.
+#[derive(Debug)]
+pub struct AdminNetworkPermit {
+    intent: watch::Receiver<AdminNetworkIntent>,
+    revision: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AdminNetworkIntent {
+    disabled: Option<AdminDisableRecord>,
+    revision: u64,
+}
+
+impl AdminNetworkPermit {
+    /// Every administrative change invalidates an old permit, including a
+    /// disable followed immediately by enable. A closed store fails closed.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        let intent = self.intent.borrow();
+        intent.disabled.is_none()
+            && intent.revision == self.revision
+            && self.intent.has_changed().is_ok()
+    }
+
+    /// Stop automatic work when administrative intent changes. The operation
+    /// must own its transport so dropping it also stops its SSH descendants.
+    pub async fn run<F: std::future::Future>(&mut self, operation: F) -> Option<F::Output> {
+        if !self.is_current() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = self.intent.changed() => None,
+            result = operation => self.is_current().then_some(result),
+        }
+    }
+}
+
 /// A single-document, atomically-persisted store of current
-/// [`AdminDisableRecord`]s keyed by worker id. Same corruption tolerance as
-/// [`BypassRecordStore`]: a missing or unreadable file yields an empty store
-/// and never blocks daemon startup (the failure mode is "worker rejoins until
-/// re-disabled", the pre-existing behavior).
+/// [`AdminDisableRecord`]s keyed by worker id. Administrative intent cannot be
+/// reconstructed by probing a worker, so unreadable/corrupt state must fail
+/// closed instead of silently enabling the fleet. Only a missing file is empty.
 #[derive(Debug)]
 pub struct AdminDisableStore {
     path: PathBuf,
     records: BTreeMap<String, AdminDisableRecord>,
+    /// Runtime generations survive worker removal/re-add; startup reconstructs
+    /// permission from durable records before automatic recovery can begin.
+    network_intent: BTreeMap<String, watch::Sender<AdminNetworkIntent>>,
 }
 
 impl AdminDisableStore {
@@ -664,22 +994,71 @@ impl AdminDisableStore {
         Self {
             path: path.into(),
             records: BTreeMap::new(),
+            network_intent: BTreeMap::new(),
         }
     }
 
-    /// Load the store from `path`; missing/corrupt files yield an empty store.
+    /// Load trusted state, failing closed if it cannot be read. Production
+    /// callers should use [`Self::try_load`] to report an actionable error.
+    ///
+    /// # Panics
+    /// Panics on an unreadable, corrupt, or unsupported state document.
     #[must_use]
     pub fn load(path: impl Into<PathBuf>) -> Self {
+        Self::try_load(path).expect("cannot safely load administrative worker disablement")
+    }
+
+    /// Load administrative intent before any worker activity starts. Only a
+    /// genuinely absent document represents first startup. Symlink documents,
+    /// broken directory aliases and non-regular files fail closed without
+    /// modifying the state; every other read/parse error reaches the caller.
+    pub fn try_load(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
+        let Some(bytes) = read_admin_disable_document(&path)? else {
+            return Ok(Self::with_path(path));
+        };
+        let file: AdminDisableFile = serde_json::from_slice(&bytes).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "invalid administrative disable state {}: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+        if file.schema_version != ADMIN_DISABLE_SCHEMA_VERSION {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported administrative disable schema {} in {} (expected {})",
+                    file.schema_version,
+                    path.display(),
+                    ADMIN_DISABLE_SCHEMA_VERSION,
+                ),
+            ));
+        }
         let mut records = BTreeMap::new();
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(file) = serde_json::from_slice::<AdminDisableFile>(&bytes)
-        {
-            for record in file.records {
-                records.insert(record.worker_id.clone(), record);
+        for record in file.records {
+            if record.worker_id.trim().is_empty()
+                || record
+                    .expires_unix_ms
+                    .is_some_and(|deadline| deadline <= record.disabled_unix_ms)
+                || records.insert(record.worker_id.clone(), record).is_some()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid deadline or empty/duplicate worker id in administrative disable state {}",
+                        path.display()
+                    ),
+                ));
             }
         }
-        Self { path, records }
+        Ok(Self {
+            path,
+            records,
+            network_intent: BTreeMap::new(),
+        })
     }
 
     /// The store file path.
@@ -688,10 +1067,21 @@ impl AdminDisableStore {
         &self.path
     }
 
-    /// The current record for a worker, if disabled.
+    /// The last successfully persisted record for a worker, if disabled.
     #[must_use]
     pub fn get(&self, worker_id: &str) -> Option<&AdminDisableRecord> {
         self.records.get(worker_id)
+    }
+
+    /// Effective intent for this daemon, including a disable whose save failed.
+    /// Inventory replacement must preserve that live refusal and its reason;
+    /// a new daemon can reconstruct only the successfully persisted records.
+    #[must_use]
+    pub fn effective_disable(&self, worker_id: &str) -> Option<AdminDisableRecord> {
+        match self.network_intent.get(worker_id) {
+            Some(intent) => intent.borrow().disabled.clone(),
+            None => self.records.get(worker_id).cloned(),
+        }
     }
 
     /// All current records, ordered by worker id.
@@ -700,54 +1090,118 @@ impl AdminDisableStore {
         self.records.values().collect()
     }
 
+    /// Admit automatic recovery independently of current inventory/health.
+    /// Disabled IDs are refused even if their worker is currently absent.
+    pub fn automatic_network_permit(&mut self, worker_id: &str) -> Option<AdminNetworkPermit> {
+        let disabled = self.records.get(worker_id).cloned();
+        let intent = self
+            .network_intent
+            .entry(worker_id.to_string())
+            .or_insert_with(|| {
+                watch::channel(AdminNetworkIntent {
+                    disabled,
+                    revision: 0,
+                })
+                .0
+            });
+        let current = intent.borrow().clone();
+        current.disabled.is_none().then(|| AdminNetworkPermit {
+            intent: intent.subscribe(),
+            revision: current.revision,
+        })
+    }
+
+    fn publish_network_intent(&mut self, worker_id: &str, disabled: Option<AdminDisableRecord>) {
+        let intent = self
+            .network_intent
+            .entry(worker_id.to_string())
+            .or_insert_with(|| {
+                watch::channel(AdminNetworkIntent {
+                    disabled: None,
+                    revision: 0,
+                })
+                .0
+            });
+        intent.send_modify(|intent| {
+            intent.disabled = disabled;
+            intent.revision = intent.revision.wrapping_add(1);
+        });
+    }
+
     /// Record a worker disable and persist the store.
     pub fn upsert(&mut self, record: AdminDisableRecord) -> std::io::Result<()> {
-        self.records.insert(record.worker_id.clone(), record);
-        self.persist()
+        if record.worker_id.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "administrative disable worker id cannot be empty",
+            ));
+        }
+        if record
+            .expires_unix_ms
+            .is_some_and(|deadline| deadline <= record.disabled_unix_ms)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "administrative disable deadline must follow its creation time",
+            ));
+        }
+        // Stop live recovery even if persistence fails. The API already keeps
+        // the live worker disabled on that error; background owned-work SSH
+        // must obey the same intent, including for absent/retired endpoints.
+        self.publish_network_intent(&record.worker_id, Some(record.clone()));
+        let mut proposed = self.records.clone();
+        proposed.insert(record.worker_id.clone(), record);
+        self.persist(&proposed)?;
+        self.records = proposed;
+        Ok(())
     }
 
     /// Remove a worker's record (operator enable) and persist. Returns the
     /// removed record, if any.
     pub fn remove(&mut self, worker_id: &str) -> std::io::Result<Option<AdminDisableRecord>> {
-        let removed = self.records.remove(worker_id);
-        if removed.is_some() {
-            self.persist()?;
+        let removed = self.records.get(worker_id).cloned();
+        // A failed disable may have completed its rename before directory
+        // sync failed. Even a volatile-only intent therefore needs a durable
+        // clear before enable can be acknowledged or live traffic restored.
+        if removed.is_some() || self.effective_disable(worker_id).is_some() {
+            let mut proposed = self.records.clone();
+            proposed.remove(worker_id);
+            self.persist(&proposed)?;
+            self.records = proposed;
         }
+        self.publish_network_intent(worker_id, None);
         Ok(removed)
     }
 
-    /// Atomically write the current records to disk (temp-file + rename).
-    fn persist(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
+    /// Persist a proposed state before publishing it in memory. A failed
+    /// enable must retain the record so a repeated request cannot skip I/O and
+    /// accidentally authorize the worker after an earlier failed write.
+    fn persist(&self, records: &BTreeMap<String, AdminDisableRecord>) -> std::io::Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
         let doc = AdminDisableFile {
             schema_version: ADMIN_DISABLE_SCHEMA_VERSION,
-            records: self.records.values().cloned().collect(),
+            records: records.values().cloned().collect(),
         };
         let body = serde_json::to_vec_pretty(&doc)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let tmp = parent.join(format!(".admin_disables.{}.tmp", std::process::id()));
-        {
-            let mut tmp_file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
-            tmp_file.write_all(&body)?;
-            tmp_file.flush()?;
-        }
-        match fs::rename(&tmp, &self.path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(e)
-            }
-        }
+        // Open the directory before changing the durable document, so a
+        // permission error here cannot occur after the rename.
+        #[cfg(unix)]
+        let directory = fs::File::open(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(&body)?;
+        temporary.flush()?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&self.path).map_err(|error| error.error)?;
+        #[cfg(unix)]
+        directory.sync_all()?;
+        Ok(())
     }
 }
 
@@ -1049,12 +1503,21 @@ mod tests {
     fn probe_pass_advances_to_canary_when_criteria_met() {
         let mut r = record(BypassFailureClass::Ssh);
         // Default criteria: 2 passes, canary required.
-        assert!(!r.record_probe_pass(TS + 1));
+        assert!(!r.record_probe_pass(TS + 1, 30_000));
         assert_eq!(r.state, BypassState::TemporaryBypass);
-        assert!(r.record_probe_pass(TS + 2));
+        assert!(r.record_probe_pass(TS + 2, 30_000));
         assert_eq!(r.state, BypassState::RecoveredPendingCanary);
         assert_eq!(r.consecutive_passes, 2);
         assert_eq!(r.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn probe_pass_schedule_saturates_at_timestamp_limit() {
+        let mut r = record(BypassFailureClass::Ssh);
+        assert!(!r.record_probe_pass(u64::MAX - 10, 30_000));
+        assert_eq!(r.next_probe_unix_ms, u64::MAX);
+        assert!(!r.probe_due(u64::MAX - 1));
+        assert!(r.probe_due(u64::MAX));
     }
 
     #[test]
@@ -1130,6 +1593,344 @@ mod tests {
         let r = reopened.get("css").unwrap();
         assert_eq!(r.failure_class, BypassFailureClass::CircuitBreaker);
         assert_eq!(r.last_diagnostic, "circuit churn");
+    }
+
+    #[test]
+    fn bypass_failed_retirement_keeps_live_record_until_durable_clear() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bypass.json");
+        let saved = directory.path().join("saved-bypass.json");
+        let mut store = BypassRecordStore::with_path(&path);
+        let expected =
+            record(BypassFailureClass::DiskInodePressure).with_diagnostic("worker filesystem full");
+        let peer = BypassRecord::new("peer", "peer.example", "u", BypassFailureClass::Ssh, TS);
+        store.upsert(expected.clone()).unwrap();
+        store.upsert(peer.clone()).unwrap();
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for _ in 0..3 {
+            assert!(store.remove("css").is_err());
+            assert_eq!(store.get("css"), Some(&expected));
+            assert_eq!(store.get("peer"), Some(&peer));
+            assert_eq!(BypassRecordStore::load(&saved).get("css"), Some(&expected));
+        }
+        std::fs::rename(&path, directory.path().join("obstruction")).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+        assert_eq!(store.remove("css").unwrap(), Some(expected));
+        assert!(store.remove("css").unwrap().is_none());
+        let restarted = BypassRecordStore::load(&path);
+        assert!(!restarted.contains("css"));
+        assert_eq!(restarted.get("peer"), Some(&peer));
+    }
+
+    #[test]
+    fn prepared_retirement_stages_and_revalidates_without_publishing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bypass.json");
+        let mut store = BypassRecordStore::with_path(&path);
+        let expected = record(BypassFailureClass::Ssh);
+        let peer = BypassRecord::new(
+            "peer",
+            "peer.example",
+            "u",
+            BypassFailureClass::PathSync,
+            TS,
+        );
+        store.upsert(expected.clone()).unwrap();
+        store.upsert(peer.clone()).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        let current = std::cell::Cell::new(true);
+        let calls = std::cell::Cell::new(0);
+        let prepared = store.prepare_remove("css").unwrap().unwrap();
+        let staged_path = prepared.staged.file.path().to_path_buf();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let staged = BypassRecordStore::load(&staged_path);
+        assert!(!staged.contains("css"));
+        assert_eq!(staged.get("peer"), Some(&peer));
+
+        // Staging was allowed; evidence expired while destination locks were
+        // being acquired. Only the final gate can authorize replacement.
+        current.set(false);
+        let outcome = prepared
+            .commit(|| {
+                calls.set(calls.get() + 1);
+                assert!(staged_path.is_file());
+                assert_eq!(fs::read(&path).unwrap(), original);
+                current.get()
+            })
+            .unwrap();
+        assert!(matches!(outcome, BypassRetirementOutcome::NotPublished));
+        assert_eq!(calls.get(), 1);
+        assert!(!staged_path.exists());
+        assert_eq!(store.get("css"), Some(&expected));
+        assert_eq!(store.get("peer"), Some(&peer));
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let abandoned = store.prepare_remove("css").unwrap().unwrap();
+        let abandoned_path = abandoned.staged.file.path().to_path_buf();
+        drop(abandoned);
+        assert!(!abandoned_path.exists());
+        assert_eq!(store.get("css"), Some(&expected));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(store.prepare_remove("absent").unwrap().is_none());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn prepared_retirement_commits_exact_map_and_preserves_peers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bypass.json");
+        let mut store = BypassRecordStore::with_path(&path);
+        let peer = BypassRecord::new("peer", "peer.example", "u", BypassFailureClass::Ssh, TS);
+        store
+            .upsert(record(BypassFailureClass::DiskInodePressure))
+            .unwrap();
+        store.upsert(peer.clone()).unwrap();
+
+        let prepared = store.prepare_remove("css").unwrap().unwrap();
+        let staged_path = prepared.staged.file.path().to_path_buf();
+        assert!(matches!(
+            prepared.commit(|| true).unwrap(),
+            BypassRetirementOutcome::Published {
+                directory_sync_error: None
+            }
+        ));
+        assert!(!staged_path.exists());
+        assert!(!store.contains("css"));
+        assert_eq!(store.get("peer"), Some(&peer));
+        let document: BypassRecordFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document.schema_version, bypass_record_schema_version());
+        assert_eq!(document.records, vec![peer.clone()]);
+        let restarted = BypassRecordStore::load(&path);
+        assert!(!restarted.contains("css"));
+        assert_eq!(restarted.get("peer"), Some(&peer));
+    }
+
+    #[test]
+    fn prepared_retirement_failed_staging_keeps_live_and_durable_quarantine() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let saved = directory.path().join("saved-state");
+        let path = state.join("bypass.json");
+        let mut store = BypassRecordStore::with_path(&path);
+        let expected = record(BypassFailureClass::DiskInodePressure);
+        store.upsert(expected.clone()).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        // A native filesystem obstruction prevents staging. It must not clear
+        // the discoverable live record or alter the last durable document.
+        fs::rename(&state, &saved).unwrap();
+        fs::write(&state, b"not a directory").unwrap();
+        assert!(store.prepare_remove("css").is_err());
+        assert_eq!(store.get("css"), Some(&expected));
+        assert_eq!(fs::read(saved.join("bypass.json")).unwrap(), original);
+        assert_eq!(
+            BypassRecordStore::load(saved.join("bypass.json")).get("css"),
+            Some(&expected)
+        );
+    }
+
+    #[test]
+    fn prepared_retirement_rename_failure_keeps_quarantine_and_allows_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bypass.json");
+        let saved = directory.path().join("saved-bypass.json");
+        let mut store = BypassRecordStore::with_path(&path);
+        let expected = record(BypassFailureClass::DiskInodePressure);
+        let peer = BypassRecord::new("peer", "peer.example", "u", BypassFailureClass::Ssh, TS);
+        store.upsert(expected.clone()).unwrap();
+        store.upsert(peer.clone()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let prepared = store.prepare_remove("css").unwrap().unwrap();
+        let staged_path = prepared.staged.file.path().to_path_buf();
+
+        fs::rename(&path, &saved).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(prepared.commit(|| true).is_err());
+        assert!(!staged_path.exists());
+        assert!(path.is_dir());
+        assert_eq!(store.get("css"), Some(&expected));
+        assert_eq!(store.get("peer"), Some(&peer));
+        assert_eq!(fs::read(&saved).unwrap(), original);
+
+        fs::rename(&path, directory.path().join("obstruction")).unwrap();
+        fs::rename(&saved, &path).unwrap();
+        assert!(matches!(
+            store
+                .prepare_remove("css")
+                .unwrap()
+                .unwrap()
+                .commit(|| true)
+                .unwrap(),
+            BypassRetirementOutcome::Published {
+                directory_sync_error: None
+            }
+        ));
+        assert!(!store.contains("css"));
+        assert!(!BypassRecordStore::load(&path).contains("css"));
+        assert_eq!(store.get("peer"), Some(&peer));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_retirement_sync_failure_reports_publication_without_rejoin() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bypass.json");
+        let mut store = BypassRecordStore::with_path(&path);
+        let expected = record(BypassFailureClass::ProcessObservation);
+        let peer = BypassRecord::new("peer", "peer.example", "u", BypassFailureClass::Ssh, TS);
+        store.upsert(expected.clone()).unwrap();
+        store.upsert(peer.clone()).unwrap();
+        let mut prepared = store.prepare_remove("css").unwrap().unwrap();
+        let staged_path = prepared.staged.file.path().to_path_buf();
+
+        // Use an actual failing sync_all syscall after the real rename. This
+        // local fault injection does not replace the publication operation.
+        let (socket, _peer_socket) = std::os::unix::net::UnixStream::pair().unwrap();
+        let descriptor: std::os::fd::OwnedFd = socket.into();
+        let unsyncable = fs::File::from(descriptor);
+        assert!(unsyncable.sync_all().is_err());
+        prepared.staged.directory = unsyncable;
+        assert!(matches!(
+            prepared.commit(|| true).unwrap(),
+            BypassRetirementOutcome::Published {
+                directory_sync_error: Some(_)
+            }
+        ));
+        assert!(!staged_path.exists());
+        let renamed = BypassRecordStore::load(&path);
+        assert!(!renamed.contains("css"), "rename already published");
+        assert_eq!(renamed.get("peer"), Some(&peer));
+        assert_eq!(
+            store.get("css"),
+            Some(&expected),
+            "live quarantine is retained"
+        );
+        assert_eq!(store.get("peer"), Some(&peer));
+
+        // A later complete synchronization may retire the retained record;
+        // the earlier published-but-unconfirmed outcome did not authorize it.
+        assert!(matches!(
+            store
+                .prepare_remove("css")
+                .unwrap()
+                .unwrap()
+                .commit(|| true)
+                .unwrap(),
+            BypassRetirementOutcome::Published {
+                directory_sync_error: None
+            }
+        ));
+        assert!(!store.contains("css"));
+        assert_eq!(store.get("peer"), Some(&peer));
+    }
+
+    #[test]
+    fn prepared_retirements_have_independent_staging_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let first_path = directory.path().join("first.json");
+        let second_path = directory.path().join("second.json");
+        let mut first = BypassRecordStore::with_path(&first_path);
+        let mut second = BypassRecordStore::with_path(&second_path);
+        let first_peer = BypassRecord::new(
+            "first-peer",
+            "first.example",
+            "u",
+            BypassFailureClass::Ssh,
+            TS,
+        );
+        let second_peer = BypassRecord::new(
+            "second-peer",
+            "second.example",
+            "u",
+            BypassFailureClass::PathSync,
+            TS,
+        );
+        first.upsert(record(BypassFailureClass::Ssh)).unwrap();
+        first.upsert(first_peer.clone()).unwrap();
+        second
+            .upsert(record(BypassFailureClass::StaleTelemetry))
+            .unwrap();
+        second.upsert(second_peer.clone()).unwrap();
+
+        let first_pending = first.prepare_remove("css").unwrap().unwrap();
+        let second_pending = second.prepare_remove("css").unwrap().unwrap();
+        assert_ne!(
+            first_pending.staged.file.path(),
+            second_pending.staged.file.path()
+        );
+        assert!(matches!(
+            second_pending.commit(|| true).unwrap(),
+            BypassRetirementOutcome::Published {
+                directory_sync_error: None
+            }
+        ));
+        assert!(matches!(
+            first_pending.commit(|| true).unwrap(),
+            BypassRetirementOutcome::Published {
+                directory_sync_error: None
+            }
+        ));
+        assert_eq!(
+            BypassRecordStore::load(&first_path).all(),
+            vec![&first_peer]
+        );
+        assert_eq!(
+            BypassRecordStore::load(&second_path).all(),
+            vec![&second_peer]
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_retirement_serializes_queued_quarantine_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bypass.json");
+        let mut initial = BypassRecordStore::with_path(&path);
+        initial.upsert(record(BypassFailureClass::Ssh)).unwrap();
+        let peer = BypassRecord::new(
+            "peer",
+            "peer.example",
+            "u",
+            BypassFailureClass::PathSync,
+            TS,
+        );
+        initial.upsert(peer.clone()).unwrap();
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(initial));
+        let mut locked = shared.lock().await;
+        let prepared = locked.prepare_remove("css").unwrap().unwrap();
+        let replacement = record(BypassFailureClass::ProcessObservation)
+            .with_diagnostic("new quarantine observed after the old recovery");
+
+        let queued_store = shared.clone();
+        let queued_record = replacement.clone();
+        let (queued, waiting) = tokio::sync::oneshot::channel();
+        let mutation = tokio::spawn(async move {
+            queued.send(()).unwrap();
+            let mut current = queued_store.lock().await;
+            current.upsert(queued_record)
+        });
+        waiting.await.unwrap();
+        assert!(!mutation.is_finished());
+        assert!(matches!(
+            prepared.commit(|| true).unwrap(),
+            BypassRetirementOutcome::Published {
+                directory_sync_error: None
+            }
+        ));
+        drop(locked);
+        tokio::time::timeout(std::time::Duration::from_secs(5), mutation)
+            .await
+            .expect("queued replacement must run after the prepared borrow ends")
+            .unwrap()
+            .unwrap();
+
+        let live = shared.lock().await;
+        assert_eq!(live.get("css"), Some(&replacement));
+        assert_eq!(live.get("peer"), Some(&peer));
+        let restarted = BypassRecordStore::load(&path);
+        assert_eq!(restarted.get("css"), Some(&replacement));
+        assert_eq!(restarted.get("peer"), Some(&peer));
     }
 
     #[test]
@@ -1242,6 +2043,7 @@ mod tests {
                 worker_id: "ovh-b".to_string(),
                 reason: Some("cpu-capability-fault (SIGILL)".to_string()),
                 disabled_unix_ms: 1_700_000_000_000,
+                expires_unix_ms: None,
             })
             .unwrap();
 
@@ -1265,6 +2067,7 @@ mod tests {
                 worker_id: "w1".to_string(),
                 reason: None,
                 disabled_unix_ms: 1,
+                expires_unix_ms: None,
             })
             .unwrap();
         assert!(store.remove("w1").unwrap().is_some());
@@ -1273,15 +2076,569 @@ mod tests {
     }
 
     #[test]
-    fn admin_disable_store_tolerates_missing_and_corrupt_files() {
+    fn timed_admin_disable_roundtrips_and_legacy_records_remain_permanent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        std::fs::write(
+            &path,
+            br#"{"schema_version":1,"records":[{"worker_id":"legacy","reason":"operator","disabled_unix_ms":1000}]}"#,
+        )
+        .unwrap();
+        let mut store = AdminDisableStore::try_load(&path).unwrap();
+        assert_eq!(store.get("legacy").unwrap().expires_unix_ms, None);
+        assert!(!store.get("legacy").unwrap().expiry_due(u64::MAX));
+        let timed = AdminDisableRecord {
+            worker_id: "timed".into(),
+            reason: Some("maintenance".into()),
+            disabled_unix_ms: 1000,
+            expires_unix_ms: Some(2000),
+        };
+        store.upsert(timed.clone()).unwrap();
+        let mut reloaded = AdminDisableStore::try_load(&path).unwrap();
+        assert_eq!(reloaded.get("timed"), Some(&timed));
+        assert!(!timed.expiry_due(1999));
+        assert!(timed.expiry_due(2000));
+        assert!(reloaded.automatic_network_permit("timed").is_none());
+        // Time passing alone is not permission to contact the worker. The
+        // daemon must first establish its durable recovery quarantine.
+        assert!(reloaded.effective_disable("timed").is_some());
+        assert!(reloaded.automatic_network_permit("timed").is_none());
+    }
+
+    #[test]
+    fn timed_admin_disable_rejects_invalid_deadlines_without_changing_intent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let mut store = AdminDisableStore::with_path(&path);
+        let permanent = AdminDisableRecord {
+            worker_id: "worker".into(),
+            reason: Some("operator".into()),
+            disabled_unix_ms: 1000,
+            expires_unix_ms: None,
+        };
+        store.upsert(permanent.clone()).unwrap();
+        for deadline in [0, 999, 1000] {
+            let invalid = AdminDisableRecord {
+                expires_unix_ms: Some(deadline),
+                ..permanent.clone()
+            };
+            assert!(!invalid.expiry_due(u64::MAX));
+            assert!(store.upsert(invalid.clone()).is_err());
+            assert_eq!(store.effective_disable("worker"), Some(permanent.clone()));
+            let malformed = directory.path().join(format!("invalid-{deadline}.json"));
+            std::fs::write(
+                &malformed,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 1,
+                    "records": [invalid],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(AdminDisableStore::try_load(&malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn admin_disable_store_accepts_only_missing_file_as_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = AdminDisableStore::load(dir.path().join("nope.json"));
+        let missing = AdminDisableStore::try_load(dir.path().join("nope.json")).unwrap();
         assert!(missing.all().is_empty());
 
-        let corrupt_path = dir.path().join("corrupt.json");
-        std::fs::write(&corrupt_path, b"{ not json").unwrap();
-        let corrupt = AdminDisableStore::load(&corrupt_path);
-        assert!(corrupt.all().is_empty());
+        for (name, bytes) in [
+            ("corrupt", "{ not json"),
+            ("empty", ""),
+            ("old-schema", r#"{"schema_version":0,"records":[]}"#),
+            ("new-schema", r#"{"schema_version":2,"records":[]}"#),
+            (
+                "empty-id",
+                r#"{"schema_version":1,"records":[{"worker_id":" ","disabled_unix_ms":1}]}"#,
+            ),
+            (
+                "duplicate-id",
+                r#"{"schema_version":1,"records":[{"worker_id":"w1","disabled_unix_ms":1},{"worker_id":"w1","disabled_unix_ms":2}]}"#,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let error = AdminDisableStore::try_load(&path).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData,
+                "{name}: {error}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+
+        // Reading a directory fails even when tests run as root (unlike a
+        // mode-000 file), exercising the unreadable-state branch reliably.
+        assert!(AdminDisableStore::try_load(dir.path()).is_err());
+        let non_directory = dir.path().join("not-a-directory");
+        std::fs::write(&non_directory, "file").unwrap();
+        assert!(AdminDisableStore::try_load(non_directory.join("state.json")).is_err());
+    }
+
+    #[test]
+    fn admin_disable_document_missing_is_not_an_empty_path_or_an_existing_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        assert!(admin_disable_document_is_missing(&path).unwrap());
+        assert_eq!(
+            AdminDisableStore::try_load("").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        // Model a document appearing between the failed open and the absence
+        // check: never reinterpret a current entry as first-start state.
+        fs::write(&path, b"{\"schema_version\":1,\"records\":[]}").unwrap();
+        assert!(!admin_disable_document_is_missing(&path).unwrap());
+        assert!(!admin_disable_document_is_missing(directory.path()).unwrap());
+    }
+
+    #[test]
+    fn admin_disable_document_first_start_and_restart_keep_network_intent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("not-created/nested/state.json");
+        let mut store = AdminDisableStore::try_load(&path).unwrap();
+        assert!(store.all().is_empty());
+        assert!(!path.parent().unwrap().exists(), "load must be read-only");
+        let disabled = AdminDisableRecord {
+            worker_id: "offline".into(),
+            reason: Some("operator: powered off".into()),
+            disabled_unix_ms: TS,
+            expires_unix_ms: None,
+        };
+        store.upsert(disabled.clone()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let mut restarted = AdminDisableStore::try_load(&path).unwrap();
+        assert_eq!(restarted.get("offline"), Some(&disabled));
+        assert!(restarted.automatic_network_permit("offline").is_none());
+        assert!(restarted.automatic_network_permit("healthy-peer").is_some());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_disable_document_links_never_become_empty_or_redirected_state() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("retained-state.json");
+        let mut store = AdminDisableStore::with_path(&target);
+        let disabled = AdminDisableRecord {
+            worker_id: "offline".into(),
+            reason: Some("operator: do not reconnect".into()),
+            disabled_unix_ms: TS,
+            expires_unix_ms: None,
+        };
+        store.upsert(disabled.clone()).unwrap();
+        let bytes = fs::read(&target).unwrap();
+        for (name, destination) in [
+            ("valid-link", target.clone()),
+            ("broken-link", directory.path().join("missing-state.json")),
+            ("directory-link", directory.path().to_path_buf()),
+            ("cycle-link", directory.path().join("cycle-link")),
+        ] {
+            let path = directory.path().join(name);
+            symlink(&destination, &path).unwrap();
+            for _ in 0..3 {
+                assert!(AdminDisableStore::try_load(&path).is_err(), "{name}");
+                assert_eq!(fs::read_link(&path).unwrap(), destination);
+                assert_eq!(fs::read(&target).unwrap(), bytes);
+            }
+        }
+        assert!(!directory.path().join("missing-state.json").exists());
+        let mut restarted = AdminDisableStore::try_load(&target).unwrap();
+        assert_eq!(restarted.get("offline"), Some(&disabled));
+        assert!(restarted.automatic_network_permit("offline").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_disable_document_broken_parent_cannot_erase_restart_disablement() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let state_home = directory.path().join("state-home");
+        fs::create_dir(&state_home).unwrap();
+        let alias = directory.path().join("state-alias");
+        symlink(&state_home, &alias).unwrap();
+        let path = alias.join("admin_disables.json");
+        // Valid directory aliases, including an absent descendant on genuine
+        // first startup, remain supported. Only the state leaf must be regular.
+        assert!(
+            AdminDisableStore::try_load(alias.join("not-created/state.json"))
+                .unwrap()
+                .all()
+                .is_empty()
+        );
+        let mut store = AdminDisableStore::try_load(&path).unwrap();
+        let disabled = AdminDisableRecord {
+            worker_id: "offline".into(),
+            reason: Some("operator: maintenance".into()),
+            disabled_unix_ms: TS,
+            expires_unix_ms: None,
+        };
+        store.upsert(disabled.clone()).unwrap();
+        let retained = directory.path().join("retained-state-home");
+        fs::rename(&state_home, &retained).unwrap();
+        for suffix in ["admin_disables.json", "not-created/nested/state.json"] {
+            let broken = alias.join(suffix);
+            assert_eq!(
+                fs::read(&broken).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert!(AdminDisableStore::try_load(&broken).is_err());
+        }
+        assert!(
+            !state_home.exists(),
+            "load must not repair or overwrite state"
+        );
+        let saved = retained.join("admin_disables.json");
+        assert_eq!(
+            AdminDisableStore::try_load(&saved).unwrap().get("offline"),
+            Some(&disabled)
+        );
+        fs::rename(&retained, &state_home).unwrap();
+        let mut restarted = AdminDisableStore::try_load(&path).unwrap();
+        assert_eq!(restarted.get("offline"), Some(&disabled));
+        assert!(restarted.automatic_network_permit("offline").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_disable_document_fifo_fails_without_waiting_for_a_writer() {
+        use std::os::unix::fs::FileTypeExt;
+
+        const CHILD_PATH: &str = "RCH_ADMIN_DISABLE_FIFO_TEST_PATH";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let path = PathBuf::from(path);
+            let error = AdminDisableStore::try_load(&path).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            fs::write(path.with_extension("checked"), b"rejected").unwrap();
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.fifo");
+        #[cfg(not(target_vendor = "apple"))]
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        // rustix has no mkfifoat on Apple targets.
+        #[cfg(target_vendor = "apple")]
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .args(["-m", "600"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // A regression must fail, not hang the test runner inside blocking
+        // open(). No writer ever opens the FIFO, and no global env is changed.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bypass_record::tests::admin_disable_document_fifo_fails_without_waiting_for_a_writer",
+                "--nocapture",
+            ])
+            .env(CHILD_PATH, &path)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "FIFO loader subprocess failed: {status}");
+                break;
+            }
+            if started.elapsed() >= std::time::Duration::from_secs(10) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("administrative state load waited for a FIFO writer");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read(path.with_extension("checked")).unwrap(),
+            b"rejected"
+        );
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn admin_disable_failed_enable_stays_disabled_on_retry_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let saved = dir.path().join("saved-state.json");
+        let mut store = AdminDisableStore::with_path(&path);
+        let record = AdminDisableRecord {
+            worker_id: "w1".into(),
+            reason: Some("operator: powered off".into()),
+            disabled_unix_ms: 123,
+            expires_unix_ms: None,
+        };
+        store.upsert(record.clone()).unwrap();
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for _ in 0..3 {
+            assert!(store.remove("w1").is_err());
+            assert_eq!(store.get("w1"), Some(&record));
+            assert_eq!(
+                AdminDisableStore::try_load(&saved).unwrap().get("w1"),
+                Some(&record)
+            );
+        }
+        // Remove the obstruction by moving it, then restore and reload the
+        // durable pre-operation state exactly as a daemon restart would.
+        std::fs::rename(&path, dir.path().join("obstruction")).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+        let mut restarted = AdminDisableStore::try_load(&path).unwrap();
+        assert_eq!(restarted.get("w1"), Some(&record));
+        assert_eq!(restarted.remove("w1").unwrap(), Some(record));
+        assert!(
+            AdminDisableStore::try_load(&path)
+                .unwrap()
+                .get("w1")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn admin_disable_failed_write_preserves_existing_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let saved = dir.path().join("saved-state.json");
+        let mut store = AdminDisableStore::with_path(&path);
+        let original = AdminDisableRecord {
+            worker_id: "w1".into(),
+            reason: Some("operator: keep out".into()),
+            disabled_unix_ms: 123,
+            expires_unix_ms: None,
+        };
+        store.upsert(original.clone()).unwrap();
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for worker_id in ["w1", "w2"] {
+            assert!(
+                store
+                    .upsert(AdminDisableRecord {
+                        worker_id: worker_id.into(),
+                        reason: Some("replacement intent".into()),
+                        disabled_unix_ms: 456,
+                        expires_unix_ms: None,
+                    })
+                    .is_err()
+            );
+            assert_eq!(store.get("w1"), Some(&original));
+            assert!(store.get("w2").is_none());
+            let restarted = AdminDisableStore::try_load(&saved).unwrap();
+            assert_eq!(restarted.all(), store.all());
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_network_permits_revoke_owned_work_and_fence_disable_enable_aba() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AdminDisableStore::with_path(dir.path().join("state.json"));
+        let mut permit = store.automatic_network_permit("absent-worker").unwrap();
+        let obsolete = store.automatic_network_permit("absent-worker").unwrap();
+        let peer = store.automatic_network_permit("healthy-peer").unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let operation = permit.run(async {
+            let _owned = Dropped(dropped.clone());
+            std::future::pending::<()>().await;
+        });
+        tokio::pin!(operation);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(operation.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        store
+            .upsert(AdminDisableRecord {
+                worker_id: "absent-worker".into(),
+                reason: Some("operator".into()),
+                disabled_unix_ms: 123,
+                expires_unix_ms: None,
+            })
+            .unwrap();
+        store.remove("absent-worker").unwrap();
+        assert!(operation.await.is_none());
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(
+            !obsolete.is_current(),
+            "enable cannot revive the old admission"
+        );
+        assert!(
+            peer.is_current(),
+            "an unrelated worker must keep its admission"
+        );
+        let mut enabled = store.automatic_network_permit("absent-worker").unwrap();
+        assert_eq!(enabled.run(async { 42 }).await, Some(42));
+    }
+
+    #[test]
+    fn admin_network_permits_honor_restart_and_failed_disable_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = AdminDisableStore::with_path(&path);
+        store
+            .upsert(AdminDisableRecord {
+                worker_id: "disabled".into(),
+                reason: Some("operator".into()),
+                disabled_unix_ms: 123,
+                expires_unix_ms: None,
+            })
+            .unwrap();
+        let mut restarted = AdminDisableStore::try_load(&path).unwrap();
+        assert!(restarted.automatic_network_permit("disabled").is_none());
+        assert!(
+            restarted
+                .automatic_network_permit("absent-worker")
+                .is_some()
+        );
+
+        // A failed save still stops live recovery. Block the parent with a
+        // regular file so neither disable nor enable can claim persistence,
+        // including when these tests run with root filesystem privileges.
+        let blocked_parent = dir.path().join("blocked-parent");
+        std::fs::write(&blocked_parent, "obstruction").unwrap();
+        let volatile_path = blocked_parent.join("state.json");
+        let mut unwritable = AdminDisableStore::with_path(&volatile_path);
+        let permit = unwritable
+            .automatic_network_permit("absent-worker")
+            .unwrap();
+        let volatile = AdminDisableRecord {
+            worker_id: "absent-worker".into(),
+            reason: Some("operator".into()),
+            disabled_unix_ms: 456,
+            expires_unix_ms: None,
+        };
+        assert!(unwritable.upsert(volatile.clone()).is_err());
+        assert!(!permit.is_current());
+        assert!(
+            unwritable
+                .automatic_network_permit("absent-worker")
+                .is_none()
+        );
+        assert!(unwritable.get("absent-worker").is_none());
+        assert_eq!(
+            unwritable
+                .effective_disable("absent-worker")
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("operator")
+        );
+        for _ in 0..3 {
+            assert!(unwritable.remove("absent-worker").is_err());
+            assert!(unwritable.get("absent-worker").is_none());
+            assert_eq!(
+                unwritable.effective_disable("absent-worker"),
+                Some(volatile.clone())
+            );
+            assert!(
+                unwritable
+                    .automatic_network_permit("absent-worker")
+                    .is_none()
+            );
+        }
+
+        // Model the other possible failed-save outcome: rename succeeded but
+        // directory sync did not. Restore the parent, then write that disabled
+        // disk state without changing the original store's volatile-only view.
+        std::fs::rename(&blocked_parent, dir.path().join("parent-obstruction")).unwrap();
+        let mut disk = AdminDisableStore::with_path(&volatile_path);
+        disk.upsert(volatile).unwrap();
+        assert!(
+            AdminDisableStore::try_load(&volatile_path)
+                .unwrap()
+                .get("absent-worker")
+                .is_some()
+        );
+        assert!(unwritable.remove("absent-worker").unwrap().is_none());
+        assert!(unwritable.effective_disable("absent-worker").is_none());
+        assert!(
+            AdminDisableStore::try_load(&volatile_path)
+                .unwrap()
+                .get("absent-worker")
+                .is_none()
+        );
+        assert!(
+            unwritable
+                .automatic_network_permit("absent-worker")
+                .is_some()
+        );
+        assert!(!permit.is_current());
+    }
+
+    #[test]
+    fn admin_disable_age_and_review_survive_restart_without_granting_permission() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let mut store = AdminDisableStore::with_path(&path);
+        let record = AdminDisableRecord {
+            worker_id: "held".into(),
+            reason: Some("CPU diagnosis\nneeds review\u{1b}[31m".into()),
+            disabled_unix_ms: 1000,
+            expires_unix_ms: None,
+        };
+        store.upsert(record.clone()).unwrap();
+        let mut reloaded = AdminDisableStore::try_load(&path).unwrap();
+        let held = reloaded.effective_disable("held").unwrap();
+        assert_eq!(held, record);
+        let stale_at = 1000 + ADMIN_DISABLE_STALE_AFTER_SECS * 1000;
+        assert!(!held.is_stale(stale_at - 1));
+        assert!(held.is_stale(stale_at));
+        assert_eq!(held.age_secs(stale_at), Some(7 * 86_400));
+        let description = held.describe(stale_at);
+        assert!(description.contains("7d 0h 0m"));
+        assert!(description.contains("stale hold"));
+        assert!(description.contains("explicit enable required"));
+        assert!(!description.contains('\n'));
+        assert!(!description.contains('\u{1b}'));
+        assert!(reloaded.automatic_network_permit("held").is_none());
+        assert_eq!(reloaded.effective_disable("held"), Some(record));
+    }
+
+    #[test]
+    fn admin_disable_unknown_age_and_due_expiry_never_claim_rejoin() {
+        for disabled_unix_ms in [0, 2000] {
+            let record = AdminDisableRecord {
+                worker_id: "held".into(),
+                reason: None,
+                disabled_unix_ms,
+                expires_unix_ms: None,
+            };
+            assert_eq!(record.age_secs(1000), None);
+            assert!(!record.is_stale(1000));
+            assert!(record.describe(1000).contains("age unknown"));
+        }
+        let timed = AdminDisableRecord {
+            worker_id: "held".into(),
+            reason: Some("maintenance".into()),
+            disabled_unix_ms: 1000,
+            expires_unix_ms: Some(2000),
+        };
+        assert!(timed.describe(1999).contains("recovery eligible in 1s"));
+        assert!(
+            timed
+                .describe(2000)
+                .contains("fresh recovery checks still required")
+        );
     }
 
     #[test]

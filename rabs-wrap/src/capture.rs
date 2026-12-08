@@ -7,11 +7,14 @@
 //! The original caller is checked between bounded I/O slices as well as before
 //! the ACK: cancellation cannot strand a wrapper behind a stalled capture peer.
 
-use super::{ConsultStream, MAX_REPLY_BYTES, json_string, reply_json};
+use super::{ConsultStream, InvocationKind, MAX_REPLY_BYTES, json_string, reply_json};
 use std::io::{self, BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
 
 const DEFAULT_WAIT_MS: u64 = 10_000;
+// Native publication independently executes the captured archiver under a
+// 15-second process bound. Keep output custody through that proof and hashing.
+const NATIVE_WAIT_MS: u64 = 30_000;
 const MAX_WAIT_MS: u64 = 60_000;
 const MAX_CAPTURE_ID_BYTES: usize = 160;
 const OWNER_POLL: Duration = Duration::from_millis(100);
@@ -23,11 +26,18 @@ pub(super) fn supported(reply: &reply_json::Value) -> bool {
     )
 }
 
-fn wait_budget(value: Option<&str>) -> Duration {
+fn wait_budget(kind: InvocationKind, value: Option<&str>) -> Duration {
+    let default = match kind {
+        InvocationKind::Rustc => DEFAULT_WAIT_MS,
+        InvocationKind::NativeArchive
+        | InvocationKind::NativeC
+        | InvocationKind::NativeCxx
+        | InvocationKind::NativeLink => NATIVE_WAIT_MS,
+    };
     Duration::from_millis(
         value
             .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_WAIT_MS)
+            .unwrap_or(default)
             .min(MAX_WAIT_MS),
     )
 }
@@ -154,6 +164,7 @@ fn read_owned_receipt(
 /// `owned` rechecks the original caller throughout I/O and before consent.
 /// No error here can run a compiler or change the compiler's observed status.
 pub(super) fn finish(
+    kind: InvocationKind,
     session: &mut BufReader<ConsultStream>,
     attempt: &str,
     report: &str,
@@ -164,7 +175,7 @@ pub(super) fn finish(
         session,
         attempt,
         report,
-        wait_budget(setting.as_deref()),
+        wait_budget(kind, setting.as_deref()),
         owned,
     )
 }
@@ -211,6 +222,7 @@ mod tests {
         BufReader::new(ConsultStream {
             stream,
             deadline: Instant::now(),
+            panic_fence: super::super::PanicFence::default(),
         })
     }
 
@@ -254,14 +266,42 @@ mod tests {
 
     #[test]
     fn capture_wait_is_bounded_and_can_disable_cache_population() {
-        assert_eq!(wait_budget(None), Duration::from_secs(10));
-        assert_eq!(wait_budget(Some("0")), Duration::ZERO);
-        assert_eq!(wait_budget(Some("25")), Duration::from_millis(25));
         assert_eq!(
-            wait_budget(Some("18446744073709551615")),
+            wait_budget(InvocationKind::Rustc, None),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::Rustc, Some("0")),
+            Duration::ZERO
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::Rustc, Some("25")),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::Rustc, Some("18446744073709551615")),
             Duration::from_secs(60)
         );
-        assert_eq!(wait_budget(Some("invalid")), Duration::from_secs(10));
+        assert_eq!(
+            wait_budget(InvocationKind::Rustc, Some("invalid")),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::NativeArchive, None),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::NativeArchive, Some("invalid")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::NativeArchive, Some("0")),
+            Duration::ZERO
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::NativeArchive, Some("90000")),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]
@@ -458,7 +498,34 @@ mod tests {
     fn caller_loss_interrupts_a_backpressured_completion_report() {
         let owned = Arc::new(AtomicBool::new(true));
         let server_owned = Arc::clone(&owned);
-        let (client, mut server) = UnixStream::pair().unwrap();
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        // Do not assume the host's socket queue is smaller than 8 MiB. The
+        // real Linux run accepted the entire old report into a 16 MiB queue,
+        // so that fixture never exercised a backpressured write. Measure this
+        // exact pair, drain only the probe, then exceed its observed capacity.
+        client.set_nonblocking(true).unwrap();
+        let padding = [b'x'; 16 * 1024];
+        let mut queued = 0_usize;
+        loop {
+            match client.write(&padding) {
+                Ok(0) => panic!("socket capacity probe stopped accepting bytes"),
+                Ok(written) => queued += written,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("socket capacity probe failed: {error}"),
+            }
+            assert!(queued <= 64 * 1024 * 1024, "unbounded fixture socket queue");
+        }
+        assert!(queued > 0);
+        client.set_nonblocking(false).unwrap();
+        let mut remaining = queued;
+        let mut drained = [0; 16 * 1024];
+        while remaining > 0 {
+            let length = remaining.min(drained.len());
+            server.read_exact(&mut drained[..length]).unwrap();
+            assert!(drained[..length].iter().all(|byte| *byte == b'x'));
+            remaining -= length;
+        }
         let (release, released) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             server
@@ -476,7 +543,11 @@ mod tests {
         });
         let report = format!(
             "{{\"kind\":\"rustc-complete\",\"padding\":\"{}\"}}\n",
-            "x".repeat(8 * 1024 * 1024)
+            "x".repeat((queued * 2).max(8 * 1024 * 1024))
+        );
+        eprintln!(
+            "capture backpressure fixture: queued {queued} bytes; report {} bytes",
+            report.len()
         );
         let mut client = session(client);
         let result = finish_with_budget(

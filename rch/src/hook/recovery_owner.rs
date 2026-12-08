@@ -6,8 +6,10 @@
 //! writers can roll back each other's durable retirement or failure evidence.
 
 use super::*;
+use rch_common::job_identity::journal::JobJournalGate;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[path = "recovery_artifact_policy.rs"]
 mod artifact_policy;
@@ -15,73 +17,90 @@ mod artifact_policy;
 /// The inode stays on disk. Unlinking it on release would let a waiting opener
 /// lock the old inode while a new recovery command locks its replacement.
 pub(in crate::hook) struct RecoveryOwnership {
-    _gate: File,
-    directory: File,
-    parent: PathBuf,
-    gate_name: std::ffi::CString,
-    journal_name: std::ffi::CString,
+    gate: JobJournalGate,
+    // Only an exclusively created live wrapper can prove it has no archived
+    // predecessors. Loaded/recovered owners start protected. Reservation is
+    // final so a concurrent snapshot cannot acquire custody after release.
+    custody: AtomicU8,
 }
 
-impl Drop for RecoveryOwnership {
-    fn drop(&mut self) {
-        // An unrelated fork can retain the open-file description until exec.
-        // Release this owner's lock explicitly without unlinking the gate.
-        let _ = self._gate.unlock();
-    }
-}
+const CUSTODY_PROTECTED: u8 = 0;
+const CUSTODY_FRESH: u8 = 1;
+const CUSTODY_RELEASE_RESERVED: u8 = 2;
 
 impl RecoveryOwnership {
     /// Both the persistent gate and journal must still name the held directory.
     /// Reads/writes use that descriptor even if a rename races this check.
     pub(in crate::hook) fn verify(&self) -> anyhow::Result<()> {
-        use rustix::fs::{Mode, OFlags};
-        use std::os::fd::AsFd;
+        self.gate.verify()
+    }
 
-        let held_directory = self.directory.metadata()?;
-        let named_directory = std::fs::symlink_metadata(&self.parent)?;
-        anyhow::ensure!(
-            named_directory.is_dir()
-                && held_directory.dev() == named_directory.dev()
-                && held_directory.ino() == named_directory.ino(),
-            "recovery journal directory changed; retry the retained same wrapper"
-        );
-        let named_gate = File::from(rustix::fs::openat(
-            self.directory.as_fd(),
-            self.gate_name.as_c_str(),
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY,
-            Mode::empty(),
-        )?);
-        let held = self._gate.metadata()?;
-        let named = named_gate.metadata()?;
-        anyhow::ensure!(
-            named.is_file()
-                && held.is_file()
-                && named.dev() == held.dev()
-                && named.ino() == held.ino()
-                && named.uid() == held.uid()
-                && named.nlink() == 1
-                && held.nlink() == 1
-                && named.mode() & 0o077 == 0,
-            "recovery lock changed; no journal mutation acknowledged"
-        );
-        Ok(())
+    /// Publication journals share the lease's held directory and owner gate.
+    /// Never resolve their names against an unverified replacement directory.
+    pub(in crate::hook) fn publication_directory(&self) -> anyhow::Result<&File> {
+        self.verify()?;
+        Ok(self.gate.directory())
     }
 
     pub(in crate::hook) fn read(&self, wrapper_id: &str) -> anyhow::Result<DurableJobLease> {
-        use std::os::fd::AsFd;
-        self.verify()?;
-        let bytes = crate::state::primitives::read_regular_file_at(
-            self.directory.as_fd(),
-            &self.journal_name,
-        )?;
-        self.verify()?;
+        let (_, bytes) = self.gate.read_snapshot()?;
         DurableLeaseWriter::decode_journal(&bytes, wrapper_id)
+    }
+
+    /// A local no-admission settlement cannot interpret or discard evidence
+    /// introduced by another writer version. Check the bytes under this gate,
+    /// not a second path-based observation made before ownership was acquired.
+    pub(in crate::hook) fn read_fully_modeled(
+        &self,
+        wrapper_id: &str,
+    ) -> anyhow::Result<DurableJobLease> {
+        let (_, bytes) = self.gate.read_snapshot()?;
+        let lease = DurableLeaseWriter::decode_journal(&bytes, wrapper_id)?;
+        anyhow::ensure!(
+            rch_common::job_identity::journal::lease_bytes_fully_modeled(&bytes, &lease),
+            "pre-admission journal contains unknown evidence; journal retained"
+        );
+        Ok(lease)
+    }
+
+    /// Keep prior custody separately from the current attempt's authority.
+    /// The gate verifies exact current bytes before and after the durable copy.
+    pub(in crate::hook) fn retain_snapshot(
+        &self,
+        expected: &DurableJobLease,
+    ) -> anyhow::Result<PathBuf> {
+        self.custody
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state != CUSTODY_RELEASE_RESERVED).then_some(CUSTODY_PROTECTED)
+            })
+            .map_err(|_| {
+                anyhow::anyhow!("final custody release refuses a new recovery snapshot")
+            })?;
+        self.gate.retain_snapshot(expected)
+    }
+
+    pub(in crate::hook) fn has_fresh_custody(&self) -> bool {
+        self.custody.load(Ordering::Acquire) == CUSTODY_FRESH
+    }
+
+    /// Reserve the final handoff against every snapshot using this owner.
+    /// A failed publication keeps the reservation: its durability is unknown.
+    pub(in crate::hook) fn reserve_custody_release(&self) -> bool {
+        self.custody
+            .compare_exchange(
+                CUSTODY_FRESH,
+                CUSTODY_RELEASE_RESERVED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     /// The first lease must never replace an existing wrapper's evidence.
     /// Readers can refuse an incomplete initial file; daemon admission starts
     /// only after this write and its held directory have been synchronized.
-    /// An initialization failure retains its exact partial bytes, too.
+    /// An initialization failure retains its exact partial bytes, too, while a
+    /// zero-byte creation failure unlinks our own empty file before admission.
     pub(in crate::hook) fn initialize(&self, bytes: &[u8]) -> anyhow::Result<()> {
         use rustix::fs::{Mode, OFlags};
         use std::io::Write;
@@ -89,26 +108,42 @@ impl RecoveryOwnership {
 
         self.verify()?;
         let mut file = File::from(rustix::fs::openat(
-            self.directory.as_fd(),
-            self.journal_name.as_c_str(),
+            self.gate.directory().as_fd(),
+            self.gate.journal_name(),
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::RUSR | Mode::WUSR,
         )?);
-        file.write_all(bytes)?;
+        if let Err(error) = file.write_all(bytes) {
+            if file.metadata().is_ok_and(|metadata| metadata.len() == 0)
+                && self
+                    .require_named_file(&file, self.gate.journal_name())
+                    .is_ok()
+            {
+                let _ = rustix::fs::unlinkat(
+                    self.gate.directory().as_fd(),
+                    self.gate.journal_name(),
+                    rustix::fs::AtFlags::empty(),
+                );
+            }
+            return Err(error.into());
+        }
         file.sync_all()?;
-        self.finish_initialization(&file, bytes)
+        self.finish_initialization(&file, bytes)?;
+        self.custody.store(CUSTODY_FRESH, Ordering::Release);
+        Ok(())
     }
 
     fn finish_initialization(&self, file: &File, expected: &[u8]) -> anyhow::Result<()> {
         self.verify()?;
-        self.require_named_file(file, &self.journal_name)?;
+        self.require_named_file(file, self.gate.journal_name())?;
         crate::state::primitives::verify_atomic_write_bytes(file, expected)
             .context("verify initial journal bytes before admission")?;
-        self.directory
+        self.gate
+            .directory()
             .sync_all()
             .context("sync initial held job journal directory before admission")?;
         self.verify()?;
-        self.require_named_file(file, &self.journal_name)?;
+        self.require_named_file(file, self.gate.journal_name())?;
         crate::state::primitives::verify_atomic_write_bytes(file, expected)
             .context("verify synchronized initial journal bytes before admission")
     }
@@ -123,13 +158,18 @@ impl RecoveryOwnership {
         // these exact serialized bytes, not a snapshot from the writer.
         let prospective: DurableJobLease =
             serde_json::from_slice(bytes).context("invalid prospective recovery journal")?;
-        super::recovery_completion::validate_recorded_delivery(&prospective)?;
+        anyhow::ensure!(
+            self.custody.load(Ordering::Acquire) != CUSTODY_RELEASE_RESERVED
+                || prospective.custody_release.is_some(),
+            "reserved final custody release cannot be rolled back"
+        );
+        super::recovery_completion::validate_recorded_delivery(&prospective, Some(self))?;
         // An exclusive fresh name cannot truncate an existing receipt. A failed
         // publication retains its temporary bytes for diagnosis, never cleanup.
         let temporary =
             std::ffi::CString::new(format!(".recovery-{}.tmp", uuid::Uuid::new_v4().simple(),))?;
         let mut file = File::from(rustix::fs::openat(
-            self.directory.as_fd(),
+            self.gate.directory().as_fd(),
             temporary.as_c_str(),
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::RUSR | Mode::WUSR,
@@ -145,7 +185,7 @@ impl RecoveryOwnership {
         use std::os::fd::AsFd;
 
         let named = File::from(rustix::fs::openat(
-            self.directory.as_fd(),
+            self.gate.directory().as_fd(),
             name,
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY,
             Mode::empty(),
@@ -177,104 +217,37 @@ impl RecoveryOwnership {
         crate::state::primitives::verify_atomic_write_bytes(file, expected)
             .context("verify recovery journal bytes before publication")?;
         rustix::fs::renameat(
-            self.directory.as_fd(),
+            self.gate.directory().as_fd(),
             temporary,
-            self.directory.as_fd(),
-            self.journal_name.as_c_str(),
+            self.gate.directory().as_fd(),
+            self.gate.journal_name(),
         )?;
-        self.require_named_file(file, &self.journal_name)?;
-        self.directory
+        self.require_named_file(file, self.gate.journal_name())?;
+        self.gate
+            .directory()
             .sync_all()
             .context("sync held recovery journal directory before advancing ownership")?;
         self.verify()?;
-        self.require_named_file(file, &self.journal_name)?;
+        self.require_named_file(file, self.gate.journal_name())?;
         crate::state::primitives::verify_atomic_write_bytes(file, expected)
             .context("verify synchronized recovery journal bytes before acknowledgment")
     }
 }
 
 pub(in crate::hook) fn acquire_gate(lease_path: &Path) -> anyhow::Result<RecoveryOwnership> {
-    use rustix::fs::{Mode, OFlags};
-    use std::os::fd::AsFd;
-    use std::os::unix::ffi::OsStrExt;
+    Ok(RecoveryOwnership {
+        gate: JobJournalGate::try_acquire(lease_path)?.ok_or(JobJournalBusy)?,
+        custody: AtomicU8::new(CUSTODY_PROTECTED),
+    })
+}
 
-    let path = lease_path.with_extension("recovery.lock");
-    let parent = path.parent().context("recovery lock has no parent")?;
-    let name = std::ffi::CString::new(
-        path.file_name()
-            .context("recovery lock has no name")?
-            .as_bytes(),
-    )?;
-    let directory = File::from(rustix::fs::open(
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?);
-    // Gate acquisition is also used by the synchronous live constructor.
-    // It must not allocate a Tokio socket or require a running reactor.
-    let uid = rustix::process::geteuid().as_raw();
-    let safe = |metadata: &std::fs::Metadata| {
-        metadata.file_type().is_file()
-            && metadata.uid() == uid
-            && metadata.nlink() == 1
-            && metadata.mode() & 0o077 == 0
-    };
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => anyhow::ensure!(safe(&metadata), "unsafe recovery lock file"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    // A replaced parent cannot redirect creation. The leaf is never followed
-    // or truncated, and the persistent inode remains the cross-recovery gate.
-    let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
-    let gate = File::from(rustix::fs::openat(
-        directory.as_fd(),
-        name.as_c_str(),
-        OFlags::RDWR | OFlags::CREATE | flags,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    anyhow::ensure!(safe(&gate.metadata()?), "unsafe recovery lock file");
-    let held = gate.metadata()?;
-    let named_gate = File::from(rustix::fs::openat(
-        directory.as_fd(),
-        name.as_c_str(),
-        OFlags::RDONLY | flags,
-        Mode::empty(),
-    )?);
-    let named = named_gate.metadata()?;
-    let held_directory = directory.metadata()?;
-    let named_directory = std::fs::symlink_metadata(parent)?;
-    anyhow::ensure!(
-        safe(&held)
-            && safe(&named)
-            && held.dev() == named.dev()
-            && held.ino() == named.ino()
-            && named_directory.is_dir()
-            && held_directory.dev() == named_directory.dev()
-            && held_directory.ino() == named_directory.ino(),
-        "recovery lock path changed during acquisition"
-    );
-    match gate.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Err(JobJournalBusy.into()),
-        Err(std::fs::TryLockError::Error(error)) => {
-            return Err(error).context("cannot inspect exclusive job journal ownership");
-        }
-    }
-    let ownership = RecoveryOwnership {
-        _gate: gate,
-        directory,
-        parent: parent.to_owned(),
-        gate_name: name,
-        journal_name: std::ffi::CString::new(
-            lease_path
-                .file_name()
-                .context("journal has no name")?
-                .as_bytes(),
-        )?,
-    };
-    ownership.verify()?;
-    Ok(ownership)
+pub(super) fn validate_publication_rebind(
+    lease: &DurableJobLease,
+    previous: &RecoveryRecipe,
+    next: &RecoveryRecipe,
+    index: usize,
+) -> anyhow::Result<()> {
+    artifact_policy::validate_publication_rebind(lease, previous, next, index)
 }
 
 fn validate_same_owner(observed: &DurableJobLease, latest: &DurableJobLease) -> anyhow::Result<()> {
@@ -381,9 +354,18 @@ async fn owner_is_absent(lease: &DurableJobLease) -> anyhow::Result<bool> {
 pub(in crate::hook) async fn claim(
     writer: &DurableLeaseWriter,
 ) -> anyhow::Result<DurableLeaseWriter> {
-    let owned = claim_with(writer, |lease| async move { owner_is_absent(&lease).await }).await?;
+    let owned = claim_journal(writer).await?;
     artifact_policy::apply_from_environment(&owned)?;
     Ok(owned)
+}
+
+/// Acquire and reload the original journal without changing artifact policy.
+/// Local terminal settlement must validate its current evidence before any
+/// write, and has no remaining collection to which an override could apply.
+pub(in crate::hook) async fn claim_journal(
+    writer: &DurableLeaseWriter,
+) -> anyhow::Result<DurableLeaseWriter> {
+    claim_with(writer, |lease| async move { owner_is_absent(&lease).await }).await
 }
 
 async fn claim_with<F, Fut>(
@@ -408,7 +390,7 @@ where
     // A legacy premature `returned = 0` must not reach source retirement or
     // the acknowledged shortcut. This is read-only and precedes every peer
     // probe and artifact-policy/config mutation under the recovered owner.
-    super::recovery_completion::validate_recorded_delivery(&latest)?;
+    super::recovery_completion::validate_recorded_delivery(&latest, Some(&ownership))?;
     if !latest.terminal_acknowledged {
         anyhow::ensure!(
             inspect(latest.clone()).await?,
@@ -527,7 +509,7 @@ mod tests {
                     .unwrap();
                 let path = directory.path().join("lease.json");
                 let ownership = acquire_gate(&path).unwrap();
-                let gate_inode = ownership._gate.metadata().unwrap().ino();
+                let gate_inode = ownership.gate.lock_metadata().unwrap().ino();
                 let mut lease = DurableJobLease::new(
                     JobIdentity::new_local(),
                     12345,
@@ -618,7 +600,7 @@ mod tests {
                         std::io::ErrorKind::NotFound
                     );
                 }
-                assert_eq!(ownership._gate.metadata().unwrap().ino(), gate_inode);
+                assert_eq!(ownership.gate.lock_metadata().unwrap().ino(), gate_inode);
                 ownership.verify().unwrap();
             }
         }
@@ -693,6 +675,7 @@ mod tests {
             priority: 100,
             tags: Vec::new(),
             tools: Vec::new(),
+            remote_base: None,
         };
         RecoverySession::begin(
             &writer,
@@ -722,6 +705,7 @@ mod tests {
             output_gate: false,
             cargo_outputs: None,
             native_outputs: None,
+            publication_journal: None,
             baseline: BTreeMap::new(),
             published: BTreeMap::new(),
             pending: None,
@@ -967,14 +951,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_owner_unlocks_the_journal_with_an_inherited_handle_open() {
+    async fn dropping_owner_unlocks_the_same_journal_gate() {
         let (_directory, writer) = fixture();
         let before = std::fs::read(&writer.path).unwrap();
         let owner = acquire_gate(&writer.path).unwrap();
-        // This duplicate models the shared open-file description retained by
-        // a concurrent fork before its CLOEXEC descriptors are closed.
-        let inherited = owner._gate.try_clone().unwrap();
-        let inode = inherited.metadata().unwrap().ino();
+        // JobJournalGate's duplicated-descriptor test covers the inherited
+        // handle lifetime. This wrapper must release that same durable gate.
+        let inode = owner.gate.lock_metadata().unwrap().ino();
         assert!(acquire_gate(&writer.path).is_err());
         drop(owner);
         let next = acquire_gate(&writer.path).unwrap();
@@ -984,7 +967,6 @@ mod tests {
                 .ino(),
             inode
         );
-        drop(inherited);
         assert!(acquire_gate(&writer.path).is_err());
         drop(next);
         let _released = acquire_gate(&writer.path).unwrap();
@@ -1100,6 +1082,18 @@ mod tests {
         let clone = bound.clone();
         drop(bound);
         assert!(acquire_gate(&writer.path).is_err());
+        assert_eq!(
+            clone
+                .recovery_ownership
+                .as_ref()
+                .unwrap()
+                .publication_directory()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .ino(),
+            std::fs::metadata(root.join("jobs")).unwrap().ino()
+        );
         clone.record_exit(102).unwrap();
         clone.acknowledge_terminal().unwrap();
         let wrapper = clone.wrapper_id();
@@ -1117,6 +1111,14 @@ mod tests {
         let before = std::fs::read_dir(root.join("jobs")).unwrap().count();
         assert!(clone.record_exit(103).is_err());
         assert!(clone.persist().is_err());
+        assert!(
+            clone
+                .recovery_ownership
+                .as_ref()
+                .unwrap()
+                .publication_directory()
+                .is_err()
+        );
         assert!(
             clone
                 .terminal_job_report(&wrapper, "recovered", Some(102))
@@ -1170,6 +1172,14 @@ mod tests {
             .unwrap();
         assert!(bound.record_exit(103).is_err());
         assert!(bound.persist().is_err());
+        assert!(
+            bound
+                .recovery_ownership
+                .as_ref()
+                .unwrap()
+                .publication_directory()
+                .is_err()
+        );
         assert_eq!(bound.snapshot(), original);
         assert_eq!(std::fs::read(&writer.path).unwrap(), bytes);
         assert_eq!(
@@ -1178,8 +1188,8 @@ mod tests {
                 .recovery_ownership
                 .as_ref()
                 .unwrap()
-                ._gate
-                .metadata()
+                .gate
+                .lock_metadata()
                 .unwrap()
                 .ino()
         );

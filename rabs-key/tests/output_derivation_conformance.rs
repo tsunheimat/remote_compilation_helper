@@ -18,7 +18,10 @@ use std::collections::BTreeSet;
 use std::process::Command;
 
 use rabs_key::invocation::parse;
-use rabs_key::output_derivation::derive_output_declarations;
+use rabs_key::output_derivation::{
+    derive_dependency_output_declarations, derive_output_declarations,
+    derive_workspace_output_declarations,
+};
 
 /// The host triple this rustc builds for by default.
 fn host_triple() -> String {
@@ -167,6 +170,68 @@ fn derived_outputs_equal_what_rustc_writes() {
              derived:  {derived:?}\n\
              produced: {produced:?}"
         );
+    }
+}
+
+#[test]
+fn workspace_binary_and_test_metadata_match_actual_empty_rmeta_and_dep_info() {
+    let owner = tempfile::tempdir().unwrap();
+    let source = owner.path().join("selected.rs");
+    std::fs::write(
+        &source,
+        "fn main() {}\n#[test] fn checked_without_running() { panic!(\"metadata must not run tests\"); }\n",
+    )
+    .unwrap();
+    let host = host_triple();
+    for (index, shape) in [
+        case(&["--crate-type=bin"]),
+        case(&["--test"]),
+        case(&["--test", "--crate-type=lib"]),
+        case(&["--test", "--crate-type=rlib"]),
+        case(&["--test", "--crate-type=bin"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = owner.path().join(format!("metadata-{index}"));
+        let mut args = case(&[
+            "--crate-name=selected",
+            "--edition=2024",
+            "--emit=dep-info,metadata",
+            "-Cextra-filename=-checked",
+        ]);
+        args.extend(shape);
+        let produced = actually_produced(&args, &source, &output);
+        let argv = std::iter::once("rustc".to_owned())
+            .chain(args)
+            .chain(["--out-dir".into(), output.display().to_string()])
+            .chain([source.display().to_string()])
+            .collect::<Vec<_>>();
+        let invocation = parse(&argv, None).unwrap();
+        let expected = derive_workspace_output_declarations(&invocation, &host).unwrap();
+        assert_eq!(
+            produced,
+            expected
+                .declarations
+                .iter()
+                .map(|entry| entry.virtual_path.clone())
+                .collect::<BTreeSet<_>>(),
+            "actual compiler outputs differ for {argv:?}"
+        );
+        assert!(expected.declarations.iter().all(|entry| !entry.optional));
+        assert_eq!(
+            std::fs::metadata(output.join("libselected-checked.rmeta"))
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(
+            std::fs::metadata(output.join("selected-checked.d"))
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert!(derive_dependency_output_declarations(&invocation, &host).is_err());
     }
 }
 
@@ -341,4 +406,267 @@ fn save_temps_really_adds_files_that_dependency_serving_must_not_omit() {
     ]);
     let invocation = parse(&argv, None).unwrap();
     assert!(derive_dependency_output_declarations(&invocation, &host_triple()).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_rustc_diagnostic_widths_have_distinct_live_replay_keys() {
+    use std::path::Path;
+
+    use rabs_key::live_dependency::{
+        LiveRustcRequest, ToolchainFacts, canonicalize_compiler_transcript, live_dependency_key,
+        plan_dependency_action,
+    };
+    use rabs_key::typed_digest::compute;
+    use rabs_protocol::input_evidence::{
+        ActionInputManifest, INPUT_EVIDENCE_SCHEMA_VERSION, InputFileType, PositiveInput,
+    };
+    use rabs_protocol::raw_bytes::RawBytes;
+    use rabs_protocol::result_identity::ObjectId;
+
+    let sysroot = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("probe real rustc sysroot");
+    assert!(sysroot.status.success());
+    let rustc = Path::new(String::from_utf8(sysroot.stdout).unwrap().trim()).join("bin/rustc");
+    let version = Command::new(&rustc).arg("-vV").output().unwrap();
+    assert!(version.status.success());
+    // The fixture's fixed identities isolate the presentation component;
+    // the actual compiler/version and source stay identical in all runs.
+    let digest = |tag: u8| compute("rabs.test-object.v1", &[tag]);
+    let facts = ToolchainFacts {
+        compiler_binary_digest: digest(1),
+        verbose_version: String::from_utf8(version.stdout).unwrap(),
+        sysroot_root_digest: digest(2),
+        runtime_libraries: vec![digest(3)],
+    };
+    let host = facts.host_triple().unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let cargo_home = temporary.path().join("cargo-home");
+    let package = cargo_home.join("registry/src/index.example-0123456789abcdef/width-1.0.0");
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname='width'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    let source = package.join("src/lib.rs");
+    std::fs::write(
+        &source,
+        "pub fn render() { let a_long_variable_name_that_is_deliberately_unused_to_exercise_the_compiler_diagnostic_width_contract = 1; }\n",
+    )
+    .unwrap();
+    let environment = vec![
+        ("CARGO_HOME".into(), cargo_home.display().to_string()),
+        ("CARGO_MANIFEST_DIR".into(), package.display().to_string()),
+        ("CARGO_PKG_NAME".into(), "width".into()),
+    ];
+    let mut runs = Vec::new();
+    for (index, width, attached) in [(0, "30", false), (1, "160", false), (2, "30", true)] {
+        let out = temporary.path().join(format!("out-{index}"));
+        std::fs::create_dir(&out).unwrap();
+        let mut arguments = vec![
+            rustc.display().to_string(),
+            "--crate-name=width".into(),
+            "--crate-type=lib".into(),
+            "--emit=dep-info,metadata".into(),
+            "--error-format=json".into(),
+            "--force-warn=unused_variables".into(),
+            "--cap-lints=allow".into(),
+            "--out-dir".into(),
+            out.display().to_string(),
+            source.display().to_string(),
+        ];
+        if attached {
+            arguments.push(format!("--diagnostic-width={width}"));
+        } else {
+            arguments.extend(["--diagnostic-width".into(), width.into()]);
+        }
+        let plan = plan_dependency_action(
+            LiveRustcRequest {
+                argv: &arguments,
+                cwd: package.to_str().unwrap(),
+                env: &environment,
+            },
+            host,
+        )
+        .unwrap();
+        let output = Command::new(&rustc)
+            .args(&arguments[1..])
+            .env_clear()
+            .envs(plan.execution_env.iter().cloned())
+            .current_dir(&package)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        let transcript = canonicalize_compiler_transcript(&output.stderr, &plan).unwrap();
+        assert!(
+            transcript
+                .windows(b"unused variable".len())
+                .any(|bytes| bytes == b"unused variable")
+        );
+        let input = |relative: &str, tag: u8| PositiveInput {
+            virtual_path: RawBytes::new(plan.input_virtual_path(relative).into_bytes()),
+            object: ObjectId(digest(tag)),
+            file_type: InputFileType::Regular,
+            executable: false,
+            symlink_resolution: Vec::new(),
+        };
+        let inputs = ActionInputManifest {
+            schema_version: INPUT_EVIDENCE_SCHEMA_VERSION,
+            inputs: vec![input("Cargo.toml", 10), input("src/lib.rs", 11)],
+            ..ActionInputManifest::default()
+        };
+        let key = live_dependency_key(&plan, &facts, &[], &[], None, &inputs)
+            .unwrap()
+            .action_key;
+        runs.push((
+            key,
+            transcript,
+            std::fs::read(out.join("libwidth.rmeta")).unwrap(),
+        ));
+    }
+    assert_ne!(
+        runs[0].1, runs[1].1,
+        "real rustc renders different diagnostic widths"
+    );
+    assert_eq!(
+        runs[0].2, runs[1].2,
+        "only presentation changed, not metadata"
+    );
+    assert_ne!(
+        runs[0].0, runs[1].0,
+        "different real transcripts must have different replay keys"
+    );
+    assert_eq!(
+        runs[0], runs[2],
+        "attached and separate widths preserve exact output and reuse"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compiler_option_errors_and_first_lint_cap_never_become_false_cache_hits() {
+    use rabs_key::invocation::ParseError;
+    use rabs_key::live_dependency::{LiveRefusal, LiveRustcRequest, plan_dependency_action};
+
+    let owner = tempfile::tempdir().unwrap();
+    let cargo_home = owner.path().join("cargo-home");
+    let package = cargo_home.join("registry/src/index.example-0123456789abcdef/options-1.0.0");
+    let out = owner.path().join("out");
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::create_dir(&out).unwrap();
+    let source = package.join("src/lib.rs");
+    std::fs::write(&source, "pub fn f() { let unused_variable = 1; }\n").unwrap();
+    let host = host_triple();
+    let env = vec![
+        ("CARGO_HOME".into(), cargo_home.display().to_string()),
+        ("CARGO_MANIFEST_DIR".into(), package.display().to_string()),
+        ("CARGO_PKG_NAME".into(), "options".into()),
+    ];
+    let base = vec![
+        "rustc".to_owned(),
+        "--crate-name=options".into(),
+        "--crate-type=lib".into(),
+        "--edition=2021".into(),
+        format!("--target={host}"),
+        "--emit=dep-info,metadata".into(),
+        "--error-format=json".into(),
+        "-Dunused_variables".into(),
+        "--out-dir".into(),
+        out.display().to_string(),
+        source.display().to_string(),
+    ];
+    let plan = |argv: &[String]| {
+        plan_dependency_action(
+            LiveRustcRequest {
+                argv,
+                cwd: package.to_str().unwrap(),
+                env: &env,
+            },
+            &host,
+        )
+    };
+    let run = |argv: &[String]| Command::new("rustc").args(&argv[1..]).output().unwrap();
+    let mut valid = base.clone();
+    valid.push("--cap-lints=allow".into());
+    assert!(plan(&valid).is_ok());
+    let output = run(&valid);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+
+    for (flag, value) in [
+        ("--crate-name", "options"),
+        ("--edition", "2021"),
+        ("--target", host.as_str()),
+        ("--out-dir", out.to_str().unwrap()),
+    ] {
+        let mut duplicate = valid.clone();
+        duplicate.extend([flag.to_owned(), value.to_owned()]);
+        assert_eq!(
+            parse(&duplicate, None),
+            Err(ParseError::DuplicateOption(flag))
+        );
+        assert!(matches!(plan(&duplicate), Err(LiveRefusal::Unparseable(_))));
+        let output = run(&duplicate);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("given more than once"));
+    }
+    for flag in ["--color", "--diagnostic-width"] {
+        let mut missing = valid.clone();
+        missing.push(flag.into());
+        assert_eq!(parse(&missing, None), Err(ParseError::MissingValue(flag)));
+        assert!(matches!(plan(&missing), Err(LiveRefusal::Unparseable(_))));
+        let output = run(&missing);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!(
+                "Argument to option '{}' missing",
+                flag.trim_start_matches("--")
+            )),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for (first, last, succeeds, diagnostic) in [
+        ("invalid", "allow", false, "unknown lint level"),
+        ("allow", "invalid", true, ""),
+        ("warn", "allow", true, "unused variable"),
+        ("allow", "warn", true, ""),
+        ("deny", "allow", false, "unused variable"),
+        ("allow", "deny", true, ""),
+    ] {
+        let mut repeated = base.clone();
+        repeated.extend([
+            format!("--cap-lints={first}"),
+            "--cap-lints".into(),
+            last.into(),
+        ]);
+        assert_eq!(
+            parse(&repeated, None).unwrap().cap_lints.as_deref(),
+            Some(first)
+        );
+        assert_eq!(plan(&repeated).is_ok(), first == "allow");
+        let output = run(&repeated);
+        assert_eq!(output.status.success(), succeeds, "{first}, {last}");
+        if diagnostic.is_empty() {
+            assert!(output.stderr.is_empty(), "{first}, {last}");
+        } else {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 }

@@ -276,6 +276,8 @@ min_local_time_ms = 2000
 compression_level = 3
 exclude_patterns = [
 {exclude_lines}]
+# Optional worker-private directories, relative to the Cargo target root.
+# cargo_retrieval_exclude_dirs = ["debug/.wrapper-shims", "debug/.kache-build-script-shims"]
 "###
         );
         write_configuration(config_path, &config_content, false)?
@@ -625,6 +627,8 @@ min_local_time_ms = {}
 compression_level = {}
 exclude_patterns = [
 {exclude_lines}]
+# Optional worker-private directories, relative to the Cargo target root.
+# cargo_retrieval_exclude_dirs = ["debug/.wrapper-shims", "debug/.kache-build-script-shims"]
 
 # [remediation]
 # Session-history remediation knobs: temporary bypass, auto-rejoin, proof mode,
@@ -658,9 +662,11 @@ fn generate_workers_toml(workers: &[WizardWorker]) -> Result<String> {
                 total_slots: u32::from(worker.total_slots),
                 priority: u32::from(worker.priority),
                 tags: Vec::new(),
+                tools: Vec::new(),
                 // The wizard has no OS question; leaving it unset keeps the new
                 // worker a candidate for any job, which is the safe default.
                 os: None,
+                remote_base: None,
                 enabled: true,
             })
             .collect(),
@@ -940,6 +946,8 @@ mod tests {
         );
         assert_eq!(parsed.workers[0].user, "ubuntu\"admin");
         assert_eq!(parsed.workers[0].identity_file, "/tmp/key\\with\"quote");
+        assert!(parsed.workers[0].tools.is_empty());
+        assert!(parsed.workers[0].os.is_none());
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //!
 //! A terminal status is not permission to print arbitrary files. The daemon
 //! first revalidates the entire delivery against its saved request and worker
-//! pin. The local client then snapshots and hashes BOTH diagnostic streams
-//! before exposing either. This grants no execution, release or cache authority.
+//! pin. The local client snapshots and hashes BOTH diagnostic streams before
+//! final replay. Explicit live-stderr clients also bind their previously shown
+//! prefix to that snapshot. This grants no execution, release or cache authority.
 //! Directories remain exclusively operator-owned; this is not a hostile
 //! same-credential, race-proof filesystem API.
 
@@ -13,7 +14,7 @@ use super::{
 };
 use crate::coord::delivery_recovery::{DeliveryTrust, recover_existing_delivery};
 use crate::coord::secure_worker_delivery::parse_worker_pin;
-use crate::coord::worker_delivery::{MAX_DELIVERY_BYTES, MAX_FRAME_BYTES};
+use crate::coord::worker_delivery::{Delivery, MAX_DELIVERY_BYTES, MAX_FRAME_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -269,20 +270,40 @@ impl PreparedCompletion {
         self.validate()?;
         checkpoint(until)?;
         self.check_receipt()?;
-        let directory = self.delivery.join("diagnostics");
-        ordinary_directory(&directory, false)?;
-        let before = fs::symlink_metadata(&directory)?;
-        let stdout = capture(&directory.join("stdout"), &self.stdout, until)?;
-        let stderr = capture(&directory.join("stderr"), &self.stderr, until)?;
-        ordinary_directory(&directory, false)?;
-        require(
-            same_identity(&before, &fs::symlink_metadata(&directory)?),
-            "diagnostic directory changed",
-        )?;
+        let snapshot = capture_streams(&self.delivery, &self.stdout, &self.stderr, until)?;
         self.check_receipt()?;
         checkpoint(until)?;
-        Ok(DiagnosticSnapshot { stdout, stderr })
+        Ok(snapshot)
     }
+}
+
+fn capture_streams(
+    delivery: &Path,
+    stdout: &DiagnosticStream,
+    stderr: &DiagnosticStream,
+    until: Instant,
+) -> io::Result<DiagnosticSnapshot> {
+    require(
+        canonical_hash(&stdout.sha256)
+            && canonical_hash(&stderr.sha256)
+            && stdout
+                .bytes
+                .checked_add(stderr.bytes)
+                .is_some_and(|bytes| bytes <= MAX_DELIVERY_BYTES),
+        "invalid or excessive diagnostic descriptors",
+    )?;
+    let directory = delivery.join("diagnostics");
+    ordinary_directory(&directory, false)?;
+    let before = fs::symlink_metadata(&directory)?;
+    let stdout = capture(&directory.join("stdout"), stdout, until)?;
+    let stderr = capture(&directory.join("stderr"), stderr, until)?;
+    ordinary_directory(&directory, false)?;
+    require(
+        same_identity(&before, &fs::symlink_metadata(&directory)?),
+        "diagnostic directory changed",
+    )?;
+    checkpoint(until)?;
+    Ok(DiagnosticSnapshot { stdout, stderr })
 }
 
 fn same_identity(before: &Metadata, after: &Metadata) -> bool {
@@ -387,6 +408,97 @@ pub struct DiagnosticSnapshot {
     stderr: File,
 }
 impl DiagnosticSnapshot {
+    /// Confirm the exact stderr prefix already presented by an explicit live
+    /// client, then retain only its unseen suffix for emission. Both complete
+    /// streams were verified when this private snapshot was created. A length
+    /// alone is not evidence that preview bytes match the final delivery.
+    ///
+    /// No stdout or remaining stderr may be exposed until this succeeds. This
+    /// consumes the snapshot on failure; neither stream is implicitly retried.
+    pub fn after_stderr_prefix(
+        mut self,
+        prefix: &DiagnosticStream,
+        until: Instant,
+    ) -> io::Result<Self> {
+        checkpoint(until)?;
+        require(
+            canonical_hash(&prefix.sha256) && prefix.bytes <= self.stderr.metadata()?.len(),
+            "live stderr prefix exceeds the verified diagnostic stream",
+        )?;
+        self.stderr.seek(SeekFrom::Start(0))?;
+        let mut remaining = prefix.bytes;
+        let mut hasher = Sha256::new();
+        let mut bytes = [0_u8; COPY_BYTES];
+        while remaining != 0 {
+            checkpoint(until)?;
+            let count = remaining.min(COPY_BYTES as u64) as usize;
+            self.stderr.read_exact(&mut bytes[..count])?;
+            hasher.update(&bytes[..count]);
+            remaining -= count as u64;
+        }
+        require(
+            rabs_protocol::raw_bytes::encode_hex(&hasher.finalize()) == prefix.sha256,
+            "live stderr prefix differs from the verified diagnostic stream",
+        )?;
+        checkpoint(until)?;
+        Ok(self)
+    }
+
+    /// Snapshot the diagnostics of an already verified synchronous delivery.
+    ///
+    /// The caller must obtain `delivery` from the live receiver or full local
+    /// recovery against its exact request and transport policy. This method
+    /// adds no execution, installation or cache authority, and invents no
+    /// daemon job identity. It binds both private stream copies to that same
+    /// durable receipt before returning any bytes for console replay.
+    pub fn from_delivery(delivery: &Delivery, until: Instant) -> io::Result<Self> {
+        checkpoint(until)?;
+        let receipt = &delivery.receipt;
+        require(
+            receipt["kind"] == "verified-worker-delivery"
+                && receipt["publication_authorized"] == false
+                && receipt["reexecute"] == false
+                && receipt["exit_code"]
+                    .as_u64()
+                    .is_some_and(|code| code <= 255),
+            "diagnostic replay requires a verified terminal delivery",
+        )?;
+        let descriptor = |name: &str| -> io::Result<DiagnosticStream> {
+            Ok(DiagnosticStream {
+                bytes: receipt[format!("{name}_bytes")]
+                    .as_u64()
+                    .ok_or_else(|| invalid("missing diagnostic length"))?,
+                sha256: receipt[format!("{name}_sha256")]
+                    .as_str()
+                    .ok_or_else(|| invalid("missing diagnostic digest"))?
+                    .to_owned(),
+            })
+        };
+        let check_receipt = || -> io::Result<()> {
+            ordinary_directory(&delivery.directory, false)?;
+            let bytes = read_bounded(
+                &delivery.directory.join("delivery.json"),
+                MAX_FRAME_BYTES,
+                true,
+            )?;
+            let retained: Value = serde_json::from_slice(&bytes)?;
+            require(
+                retained == *receipt,
+                "diagnostic receipt differs from the verified delivery",
+            )
+        };
+        check_receipt()?;
+        let snapshot = capture_streams(
+            &delivery.directory,
+            &descriptor("stdout")?,
+            &descriptor("stderr")?,
+            until,
+        )?;
+        check_receipt()?;
+        checkpoint(until)?;
+        Ok(snapshot)
+    }
+
     pub fn emit(
         mut self,
         stdout: &mut impl Write,
@@ -607,6 +719,229 @@ mod tests {
     }
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(10)
+    }
+
+    fn retained_delivery(fixture: &Fixture) -> Delivery {
+        recover_existing_delivery(
+            &fixture.request,
+            "worker",
+            &fixture.spec.delivery,
+            DeliveryTrust::PinnedWorker([1; 32]),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn verified_stderr_prefix_replays_only_the_unseen_suffix_for_all_terminal_outcomes() {
+        for (exit, stop) in [(0, None), (101, None), (130, Some("cancelled"))] {
+            let fixture = Fixture::new();
+            fixture.complete(exit, stop);
+            let proof = fixture.proof();
+            for length in [0, 2, STDERR.len()] {
+                let prefix = DiagnosticStream {
+                    bytes: length as u64,
+                    sha256: hash(&STDERR[..length]),
+                };
+                let snapshot = proof
+                    .snapshot(deadline())
+                    .unwrap()
+                    .after_stderr_prefix(&prefix, deadline())
+                    .unwrap();
+                let mut stdout = Vec::new();
+                let mut stderr = STDERR[..length].to_vec();
+                snapshot.emit(&mut stdout, &mut stderr, deadline()).unwrap();
+                assert_eq!(stdout, STDOUT);
+                assert_eq!(stderr, STDERR, "stderr must appear exactly once");
+                assert_eq!(proof.exit_code, exit);
+                assert_eq!(fixture.spec.output.exists(), exit == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_live_prefix_refuses_before_stdout_or_suffix_exposure() {
+        let fixture = Fixture::new();
+        fixture.complete(0, None);
+        let proof = fixture.proof();
+        for prefix in [
+            DiagnosticStream {
+                bytes: 2,
+                sha256: hash(b"xx"),
+            },
+            DiagnosticStream {
+                bytes: STDERR.len() as u64 + 1,
+                sha256: hash(STDERR),
+            },
+            DiagnosticStream {
+                bytes: 0,
+                sha256: hash(b"not empty"),
+            },
+        ] {
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let result = proof
+                .snapshot(deadline())
+                .unwrap()
+                .after_stderr_prefix(&prefix, deadline())
+                .and_then(|snapshot| snapshot.emit(&mut stdout, &mut stderr, deadline()));
+            assert!(result.is_err());
+            assert!(stdout.is_empty(), "Cargo readiness must remain withheld");
+            assert!(stderr.is_empty());
+        }
+    }
+
+    #[test]
+    fn live_prefix_verification_uses_the_private_snapshot_and_keeps_its_deadline() {
+        let fixture = Fixture::new();
+        fixture.complete(0, None);
+        let proof = fixture.proof();
+        let snapshot = proof.snapshot(deadline()).unwrap();
+        let expired = proof.snapshot(deadline()).unwrap();
+        let prefix = DiagnosticStream {
+            bytes: 2,
+            sha256: hash(&STDERR[..2]),
+        };
+        fs::write(fixture.spec.delivery.join("diagnostics/stderr"), b"changed").unwrap();
+        assert!(proof.snapshot(deadline()).is_err());
+        let snapshot = snapshot.after_stderr_prefix(&prefix, deadline()).unwrap();
+        let (mut stdout, mut stderr) = (Vec::new(), STDERR[..2].to_vec());
+        snapshot.emit(&mut stdout, &mut stderr, deadline()).unwrap();
+        assert_eq!(stdout, STDOUT);
+        assert_eq!(stderr, STDERR);
+        assert_eq!(
+            expired
+                .after_stderr_prefix(&prefix, Instant::now())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn synchronous_delivery_replays_success_failure_and_cancellation_without_a_job_proof() {
+        for (exit, stop) in [(0, None), (101, None), (130, Some("cancelled"))] {
+            let fixture = Fixture::new();
+            fixture.complete(exit, stop);
+            let delivery = retained_delivery(&fixture);
+            let receipt = delivery.receipt.clone();
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            DiagnosticSnapshot::from_delivery(&delivery, deadline())
+                .unwrap()
+                .emit(&mut stdout, &mut stderr, deadline())
+                .unwrap();
+            assert_eq!(stdout, STDOUT);
+            assert_eq!(stderr, STDERR);
+            assert_eq!(delivery.receipt, receipt);
+            assert_eq!(delivery.receipt["exit_code"], exit);
+            assert_eq!(fixture.spec.output.exists(), exit == 0);
+        }
+    }
+
+    #[test]
+    fn synchronous_replay_binds_both_streams_and_the_exact_retained_receipt() {
+        for changed in [
+            "stdout",
+            "stderr",
+            "receipt",
+            "descriptor",
+            "excessive",
+            "deadline",
+        ] {
+            let fixture = Fixture::new();
+            fixture.complete(101, None);
+            let mut delivery = retained_delivery(&fixture);
+            match changed {
+                "stdout" | "stderr" => {
+                    let path = fixture.spec.delivery.join("diagnostics").join(changed);
+                    // Equal length catches digest failures rather than only the
+                    // simpler file-length guard.
+                    let bytes = fs::read(&path).unwrap();
+                    fs::write(path, vec![b'x'; bytes.len()]).unwrap();
+                }
+                "receipt" => {
+                    let mut receipt = delivery.receipt.clone();
+                    receipt["request_id"] = json!(8);
+                    fs::write(
+                        fixture.spec.delivery.join("delivery.json"),
+                        serde_json::to_vec(&receipt).unwrap(),
+                    )
+                    .unwrap();
+                }
+                "descriptor" => {
+                    delivery.receipt["stderr_sha256"] = json!(hash(b"different stream"));
+                }
+                "excessive" => {
+                    delivery.receipt["stdout_bytes"] = json!(u64::MAX);
+                    delivery.receipt["stderr_bytes"] = json!(1);
+                    fs::write(
+                        fixture.spec.delivery.join("delivery.json"),
+                        serde_json::to_vec(&delivery.receipt).unwrap(),
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+            assert!(
+                DiagnosticSnapshot::from_delivery(
+                    &delivery,
+                    if changed == "deadline" {
+                        Instant::now()
+                    } else {
+                        deadline()
+                    },
+                )
+                .is_err(),
+                "changed {changed} was accepted for console replay",
+            );
+            assert!(!fixture.spec.output.exists());
+        }
+    }
+
+    #[test]
+    fn synchronous_replay_snapshots_are_private_and_console_failure_never_retries() {
+        struct BrokenConsole {
+            bytes: Vec<u8>,
+            attempts: usize,
+        }
+        impl Write for BrokenConsole {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.attempts += 1;
+                if self.bytes.is_empty() {
+                    self.bytes.extend_from_slice(&bytes[..1]);
+                    Ok(1)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed console"))
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let fixture = Fixture::new();
+        fixture.complete(101, None);
+        let delivery = retained_delivery(&fixture);
+        let snapshot = DiagnosticSnapshot::from_delivery(&delivery, deadline()).unwrap();
+        let second_snapshot = DiagnosticSnapshot::from_delivery(&delivery, deadline()).unwrap();
+        fs::write(fixture.spec.delivery.join("diagnostics/stdout"), b"changed").unwrap();
+        fs::write(fixture.spec.delivery.join("diagnostics/stderr"), b"changed").unwrap();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        snapshot.emit(&mut stdout, &mut stderr, deadline()).unwrap();
+        assert_eq!(stdout, STDOUT);
+        assert_eq!(stderr, STDERR);
+
+        let mut broken = BrokenConsole {
+            bytes: Vec::new(),
+            attempts: 0,
+        };
+        let mut error_stream = Vec::new();
+        let error = second_snapshot
+            .emit(&mut broken, &mut error_stream, deadline())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(broken.bytes, &STDOUT[..1]);
+        assert_eq!(broken.attempts, 2);
+        assert!(error_stream.is_empty());
     }
 
     #[test]

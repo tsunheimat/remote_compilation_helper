@@ -5,16 +5,17 @@ Fast tests double ONLY policy discovery and systemd/cgroup operations. Actual
 shell launch, niceness, V2 records, gates, result parsing, deadlines, process
 identity, streams and cancellation/recovery are exercised. These are not live
 cgroup or SSH/daemon tests. RCH_TEST_SYSTEMD_SLICE opts into real systemd tests.
-Cargo passes the compiled protocol; standalone execution expands the exact
-literal concat! expression and rejects any unknown Rust syntax.
+Cargo passes the compiled protocol; standalone execution expands the same
+literal inputs and quoting and compares bytes whenever Cargo supplies them.
 """
 from __future__ import annotations
 
 import json
 import fcntl
+import inspect
 import os
+import runpy
 from pathlib import Path
-import re
 import shlex
 import signal
 import string
@@ -23,6 +24,12 @@ import sys
 import tempfile
 import time
 import unittest
+
+# Explicit file loading also works under -I and never writes source bytecode.
+_protocol_support = runpy.run_path(str(Path(__file__).with_name("remote_process_platform.py")))
+assemble_protocol = _protocol_support["assemble_protocol"]
+quote_protocol_source = _protocol_support["quote_protocol_source"]
+replace_protocol_source = _protocol_support["replace_protocol_source"]
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 THIS = Path(__file__).resolve()
@@ -83,20 +90,6 @@ SHELL = _neutral_shell(SHELL)
 
 
 
-def assemble_protocol() -> str:
-    rust = (SOURCE / "remote_scoped_launch.rs").read_text()
-    expression = rust.split("= concat!(\n", 1)[1].split("\n);", 1)[0]
-    parts = []
-    for line in expression.splitlines():
-        item = line.strip().removesuffix(",")
-        include = re.fullmatch(r'include_str!\(("[^"\n]+")\)', item)
-        if include:
-            parts.append((SOURCE / json.loads(include[1])).read_text())
-        else:
-            parts.append(json.loads(item))
-    return "".join(parts)
-
-
 SELECT = r'''
 rch_policy_select_file() {
     rch_policy_file=$RCH_TEST_POLICY_FILE
@@ -125,10 +118,53 @@ rch_policy_enter_scope() {
     rch_scope_cgroup="/fixture/$rch_scope_unit"
     rch_scope_bound=1
     RCH_TEST_SCOPE_KEY=$rch_pgid; export RCH_TEST_SCOPE_KEY
-    "$RCH_TEST_PYTHON" "$RCH_TEST_DRIVER" --backend bind "$RCH_TEST_ROOT" "$rch_pgid" "$rch_start"
+    "$RCH_TEST_PYTHON" -I -S -c "$RCH_TEST_BACKEND" bind "$RCH_TEST_ROOT" "$rch_pgid" "$rch_start"
 }
 rch_scope_operation() {
-    "$RCH_TEST_PYTHON" "$RCH_TEST_DRIVER" --backend "$1" "$RCH_TEST_ROOT" "$rch_pgid" "$rch_start"
+    # Explicit admission-observation fault injection. The real launcher still
+    # owns the gate, records, child birth checks, cancellation and retry deadline.
+    # Keep cleanup on the ordinary backend so a failed admission can be
+    # distinguished from an unconfirmed stop of the setup process.
+    if [ "$1" = state ] && { [ "$0" = rch-build ] || [ "$0" = rch-process-health ]; } &&
+        [ "${__sl_admitted:-1}" = 0 ] && [ "${__sl_reason:-}" = setup ] &&
+        [ -n "${RCH_TEST_ADMISSION_FAILURES:-}" ]; then
+        rch_fixture_attempt=0
+        if [ -f "$RCH_TEST_ROOT/admission-attempts" ]; then
+            read -r rch_fixture_attempt < "$RCH_TEST_ROOT/admission-attempts"
+        fi
+        rch_fixture_attempt=$((rch_fixture_attempt + 1))
+        printf '%s\n' "$rch_fixture_attempt" > "$RCH_TEST_ROOT/admission-attempts"
+        if [ -n "${RCH_TEST_ADMISSION_TICKS:-}" ]; then
+            rch_fixture_clock_offset=0
+            if [ -f "$RCH_TEST_ROOT/admission-clock-offset" ]; then
+                read -r rch_fixture_clock_offset < "$RCH_TEST_ROOT/admission-clock-offset" || return 2
+            fi
+            printf '%s\n' "$((rch_fixture_clock_offset + RCH_TEST_ADMISSION_TICKS))" \
+                > "$RCH_TEST_ROOT/admission-clock-offset" || return 2
+        fi
+        if [ "${RCH_TEST_ADMISSION_FREEZE:-0}" = 1 ] &&
+            [ ! -e "$RCH_TEST_ROOT/admission-frozen-clock" ]; then
+            printf '%s\n' "$rch_launch_now" > "$RCH_TEST_ROOT/admission-frozen-clock" || return 2
+        fi
+        if [ -e "$__sl_control/go" ]; then
+            printf 'gate opened before admission proof\n' > "$RCH_TEST_ROOT/unsafe-admission"
+        fi
+        if [ "$rch_fixture_attempt" -le "$RCH_TEST_ADMISSION_FAILURES" ]; then
+            # Cancellation and receipt corruption can race a failed probe;
+            # neither permits the subsequent retry to open the gate.
+            if [ "${RCH_TEST_ADMISSION_CANCEL:-0}" = 1 ]; then kill -TERM "$$"; fi
+            if [ "${RCH_TEST_ADMISSION_CORRUPT:-0}" = 1 ]; then
+                printf 'invalid record\n' > "$__sl_record"
+            fi
+            return "${RCH_TEST_ADMISSION_STATE:-2}"
+        fi
+    fi
+    "$RCH_TEST_PYTHON" -I -S -c "$RCH_TEST_BACKEND" "$1" "$RCH_TEST_ROOT" "$rch_pgid" "$rch_start"
+    rch_fixture_result=$?
+    if [ "$1:$rch_fixture_result" = state:1 ] && [ "${RCH_TEST_ADMISSION_EXPIRE:-0}" = 1 ]; then
+        : > "$RCH_TEST_ROOT/admission-observed"
+    fi
+    return "$rch_fixture_result"
 }
 '''
 
@@ -196,6 +232,18 @@ def resource_backend(operation: str, root: Path, pgid: int, start: int) -> int:
     return 0
 
 
+# Keep exactly the same backend logic while avoiding a fresh import of this
+# entire test module from disk on every scope observation. Under memory
+# pressure those repeated ext4 lookups stalled fixtures before their intended
+# boundary; they are not part of the production systemctl/cgroup exchange.
+BACKEND_PROGRAM = ("from __future__ import annotations\nimport os, signal, sys\n"
+                   "from pathlib import Path\n" +
+                   "\n".join(inspect.getsource(function) for function in
+                             (stat_process, alive, resource_backend)) +
+                   "\nsys.exit(resource_backend(sys.argv[1], Path(sys.argv[2]), "
+                   "int(sys.argv[3]), int(sys.argv[4])))\n")
+
+
 def protocol(instrument: bool = True, fixture: bool = True) -> str:
     expanded = assemble_protocol()
     compiled_path = os.environ.get("RCH_TEST_PROTOCOL_SCRIPT")
@@ -207,9 +255,7 @@ def protocol(instrument: bool = True, fixture: bool = True) -> str:
     if not instrument:
         return expanded
     core = (SOURCE / "remote_process.sh").read_text()
-    if expanded.count(core) != 1:
-        raise AssertionError("expected one literal source shared by parent and child")
-    return expanded.replace(core, core + SELECT + (MOCK_RESOURCE_BACKEND if fixture else ""))
+    return replace_protocol_source(expanded, core, core + SELECT + (MOCK_RESOURCE_BACKEND if fixture else ""))
 
 
 def transport_quote(value: str) -> str:
@@ -348,13 +394,69 @@ class ScriptTransport(unittest.TestCase):
         return subprocess.run([SHELL, "-c", script, "rch-observer", *args],
                               capture_output=True, timeout=10, **options)
 
+    @staticmethod
+    def timing_env(scale):
+        env = dict(os.environ)
+        env.pop("RCH_TIMING_SCALE", None)
+        if scale is not None:
+            env["RCH_TIMING_SCALE"] = scale
+        return env
+
+    def test_worker_scale_validates_fractional_caps_and_default(self):
+        core = (SOURCE / "remote_process.sh").read_text()
+        command = core + "\nrch_timing_budget 5; printf '%s:' \"$rch_timing_scaled\"\n"
+        command += "rch_timing_budget 200; printf '%s\\n' \"$rch_timing_scaled\"\n"
+        for scale, expected in ((None, b"5:200\n"), ("1", b"5:200\n"),
+                                ("2", b"10:400\n"), ("1.25", b"7:250\n"),
+                                ("10", b"50:2000\n")):
+            with self.subTest(scale=scale):
+                result = self.invoke(command, env=self.timing_env(scale))
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (0, expected, b""))
+
+    def test_invalid_worker_scale_refuses_before_command_evaluation(self):
+        core = (SOURCE / "remote_process.sh").read_text()
+        for scale in ("", "0", "0.99", "-1", "10.1", "NaN", "inf", "-inf",
+                      "1e9999", "1e-9999", " 2", "2 ", "1_0",
+                      "1;printf INJECTED", "$(printf INJECTED)"):
+            with self.subTest(scale=scale):
+                result = self.invoke(core + "\nprintf UNEXPECTED\n",
+                                     env=self.timing_env(scale))
+                self.assertEqual((result.returncode, result.stdout), (125, b""))
+                self.assertIn(b"invalid RCH_TIMING_SCALE", result.stderr)
+                self.assertNotIn(b"INJECTED", result.stderr)
+
+    def test_scaled_control_capture_admits_delayed_success(self):
+        core = (SOURCE / "remote_process.sh").read_text()
+        command = core + "\nrch_control_capture 1s /bin/sh -c 'sleep 1.4; printf ready'\n"
+        for scale, succeeds in (("1", False), ("2", True), ("1.25", True)):
+            with self.subTest(scale=scale):
+                started = time.monotonic()
+                result = self.invoke(command, env=self.timing_env(scale))
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+                self.assertEqual(result.stdout, b"ready" if succeeds else b"")
+
+    def test_scaled_capture_cannot_disable_near_exhausted_deadline(self):
+        core = (SOURCE / "remote_process.sh").read_text()
+        command = core + """
+rch_observation_clock_checked || exit 99
+rch_observation_deadline=$((rch_observation_now + 50))
+rch_control_capture 1s /bin/sh -c 'printf UNEXPECTED'
+"""
+        for scale in ("1", "2", "1.25", "10"):
+            with self.subTest(scale=scale):
+                result = self.invoke(command, env=self.timing_env(scale))
+                self.assertEqual((result.returncode, result.stdout), (125, b""))
+
     def test_one_literal_hydrates_the_exact_child_program(self):
         source = protocol(instrument=False)
+        locate = (SOURCE / "wkr_locate.sh").read_text()
         core = (SOURCE / "remote_process.sh").read_text()
         launch = (SOURCE / "remote_scoped_launch.sh").read_text()
-        self.assertEqual(source.count(core), 1)
-        self.assertEqual(source.count(launch), 1)
-        expected = (core + "\n" + launch).rstrip("\n").encode()
+        self.assertEqual(source.count(quote_protocol_source(core)), 1)
+        self.assertEqual(source.count(quote_protocol_source(launch)), 1)
+        expected = (locate + "\n" + core + "\n" + launch).encode()
         result = self.invoke(source + '\nprintf "%s" "$rch_launch_source"\n')
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b""))
 
@@ -376,14 +478,14 @@ class ScriptTransport(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout, result.stderr),
                          (0, b"reached'!$()\\", b""))
 
-    def test_failed_source_capture_does_not_evaluate_partial_output(self):
+    def test_bootstrap_does_not_execute_a_path_supplied_source_reader(self):
         with tempfile.TemporaryDirectory(prefix="rch-source-capture-") as name:
             program = Path(name) / "cat"
             program.write_text("#!/bin/sh\nprintf 'printf INJECTED; exit 0\\n'\nexit 1\n")
             program.chmod(0o700)
             result = self.invoke(protocol(instrument=False) + '\nprintf AFTER\n',
                                  env={**os.environ, "PATH": name})
-            self.assertEqual((result.returncode, result.stdout, result.stderr), (125, b"", b""))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"AFTER", b""))
 
 
 # Workload fixture: detached descendants ignore TERM and keep writing after the
@@ -392,6 +494,8 @@ WORKLOAD = r'''
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 root = Path(sys.argv[1]); mode = sys.argv[2]; code = int(sys.argv[3])
+with (root/'executions').open('a') as output:
+    output.write(str(os.getpid()) + '\n')
 child_code = """
 import os, signal, sys, time
 from pathlib import Path
@@ -435,7 +539,7 @@ class ScopedLaunch(unittest.TestCase):
         self.policy.chmod(0o600)
         self.env = {**os.environ, "RCH_TEST_POLICY_FILE": str(self.policy),
                     "RCH_TEST_ROOT": str(self.root), "RCH_TEST_PYTHON": PYTHON,
-                    "RCH_TEST_DRIVER": str(THIS)}
+                    "RCH_TEST_BACKEND": BACKEND_PROGRAM}
 
     def cleanup_owned(self) -> None:
         for child in self.root.glob("*/child"):
@@ -504,6 +608,271 @@ class ScopedLaunch(unittest.TestCase):
                 self.assertEqual((job / "artifact").read_text(), "artifact-evidence")
                 self.assertTrue(record.read_text().startswith("RCH_REMOTE_PROCESS_V2:"))
                 self.assertNotIn("IDENTITY_UNAVAILABLE", (job / "stderr").read_text())
+
+    def admission_clock_protocol(self) -> str:
+        # Keep real child identities, receipts, resource observations, gates,
+        # cancellation and cleanup. Only the supervisor clock is controlled.
+        launch = (SOURCE / "remote_scoped_launch.sh").read_text()
+        self.assertEqual(launch.count("rch_scope_launch_clock() {"), 1)
+        adapted = launch.replace(
+            "rch_scope_launch_clock() {", "rch_fixture_launch_clock() {",
+        ) + r'''
+rch_scope_launch_clock() {
+    rch_fixture_launch_clock || return 1
+    case "$0" in
+        rch-build|rch-process-health)
+            if [ -f "$RCH_TEST_ROOT/admission-frozen-clock" ]; then
+                read -r rch_launch_now < "$RCH_TEST_ROOT/admission-frozen-clock" || return 1
+            elif [ -f "$RCH_TEST_ROOT/admission-clock-offset" ]; then
+                read -r rch_fixture_clock_offset < "$RCH_TEST_ROOT/admission-clock-offset" || return 1
+                rch_launch_now=$((rch_launch_now + rch_fixture_clock_offset))
+            fi;;
+    esac
+}
+# The supervisor and bounded census read the same monotonic clock in
+# production. Keep their test offsets coherent when the census inherits
+# the supervisor's current lower bound.
+rch_observation_clock() {
+    rch_scope_launch_clock || return 1
+    rch_observation_now=$rch_launch_now
+}
+'''
+        source = protocol()
+        return replace_protocol_source(source, launch, adapted)
+
+    def test_transient_unknown_admission_retries_before_running_payload_once(self) -> None:
+        for failures in (2, 4):
+            with self.subTest(failures=failures):
+                (self.root / "admission-attempts").write_text("0\n")
+                proc, job, record = self.start(str(40 + failures), code=23, env={
+                    **self.env, "RCH_TIMING_SCALE": "1",
+                    "RCH_TEST_ADMISSION_FAILURES": str(failures),
+                })
+                self.finish(proc, job, 23)
+                self.assertFalse((self.root / "unsafe-admission").exists())
+                self.assertEqual(len((job / "executions").read_text().splitlines()), 1)
+                self.assertEqual((job / "artifact").read_text(), "artifact-evidence")
+                self.assertTrue(record.read_text().startswith("RCH_REMOTE_PROCESS_V2:"))
+                self.assertEqual(self.recover(record).returncode, 0)
+
+    def test_persistent_unknown_admission_is_bounded_and_never_runs_payload(self) -> None:
+        proc, job, record = self.start(
+            script=self.admission_clock_protocol(),
+            env={
+                **self.env, "RCH_TIMING_SCALE": "1",
+                "RCH_TEST_ADMISSION_FAILURES": "99",
+                "RCH_TEST_ADMISSION_TICKS": "1200",
+            },
+        )
+        self.finish(proc, job, 255)
+        self.assertEqual((self.root / "admission-clock-offset").read_text(), "6000\n")
+        self.assertFalse((self.root / "unsafe-admission").exists())
+        self.assertFalse((Path(str(record) + ".supervisor.v1") / "go").exists())
+        self.assertFalse((job / "executions").exists())
+        self.assertFalse((job / "artifact").exists())
+        self.assertIn("RCH_SCOPED_COMPLETION_UNCONFIRMED", (job / "stderr").read_text())
+        self.assertNotIn("IDENTITY_UNAVAILABLE", (job / "stderr").read_text())
+        # Preserve the one-shot claim and exact receipt for fresh-channel
+        # recovery. A failed observer must never authorize unsafe replay.
+        before = record.read_bytes()
+        self.assertEqual(self.recover(record).returncode, 0)
+        self.assertEqual(record.read_bytes(), before)
+        replay = subprocess.run(
+            [SHELL, "-c", protocol(), "rch-build", str(record), "0", "RCH_TEST_DEADLINE",
+             record.stem, SHELL, "-c", "printf unsafe-replay"],
+            env=self.env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(replay.returncode, 255, replay.stderr)
+        self.assertEqual(replay.stdout, "")
+        self.assertIn("RCH_SCOPED_LAUNCH_ALREADY_OWNED", replay.stderr)
+
+    def test_scaled_unknown_admission_expires_without_opening_gate(self) -> None:
+        for index, (scale, ticks, expected_offset) in enumerate(
+            (("2", "2400", "12000\n"), ("10", "12000", "60000\n")),
+            start=201,
+        ):
+            with self.subTest(scale=scale):
+                (self.root / "admission-attempts").write_text("0\n")
+                (self.root / "admission-clock-offset").write_text("0\n")
+                proc, job, record = self.start(
+                    str(index), script=self.admission_clock_protocol(),
+                    env={
+                        **self.env, "RCH_TIMING_SCALE": scale,
+                        "RCH_TEST_ADMISSION_FAILURES": "99",
+                        "RCH_TEST_ADMISSION_TICKS": ticks,
+                    },
+                )
+                self.finish(proc, job, 255)
+                self.assertEqual(
+                    (self.root / "admission-clock-offset").read_text(),
+                    expected_offset,
+                )
+                self.assertFalse((self.root / "unsafe-admission").exists())
+                self.assertFalse((Path(str(record) + ".supervisor.v1") / "go").exists())
+                self.assertFalse((job / "executions").exists())
+                self.assertFalse((job / "artifact").exists())
+                before = (record.stat().st_ino, record.read_bytes())
+                self.assertEqual(self.recover(record).returncode, 0)
+                self.assertEqual((record.stat().st_ino, record.read_bytes()), before)
+
+    def test_frozen_admission_clock_cannot_wait_or_open_gate(self) -> None:
+        proc, job, record = self.start(
+            script=self.admission_clock_protocol(),
+            env={
+                **self.env, "RCH_TIMING_SCALE": "10",
+                "RCH_TEST_ADMISSION_FAILURES": "99",
+                "RCH_TEST_ADMISSION_FREEZE": "1",
+            },
+        )
+        self.finish(proc, job, 255)
+        self.assertEqual((self.root / "admission-attempts").read_text(), "1\n")
+        self.assertTrue((self.root / "admission-frozen-clock").exists())
+        self.assertFalse((self.root / "unsafe-admission").exists())
+        self.assertFalse((Path(str(record) + ".supervisor.v1") / "go").exists())
+        self.assertFalse((job / "executions").exists())
+        self.assertFalse((job / "artifact").exists())
+        before = (record.stat().st_ino, record.read_bytes())
+        self.assertEqual(self.recover(record).returncode, 0)
+        self.assertEqual((record.stat().st_ino, record.read_bytes()), before)
+
+    def test_known_empty_admission_is_not_retried_as_transient_unknown(self) -> None:
+        proc, job, record = self.start(env={
+            **self.env, "RCH_TEST_ADMISSION_FAILURES": "99", "RCH_TEST_ADMISSION_STATE": "0",
+        })
+        self.finish(proc, job, 255)
+        self.assertEqual((self.root / "admission-attempts").read_text(), "1\n")
+        self.assertFalse((job / "executions").exists())
+        self.assertFalse((Path(str(record) + ".supervisor.v1") / "go").exists())
+
+    def test_cancellation_between_admission_retries_starts_no_payload(self) -> None:
+        proc, job, record = self.start(env={
+            **self.env, "RCH_TEST_ADMISSION_FAILURES": "1", "RCH_TEST_ADMISSION_CANCEL": "1",
+        })
+        self.finish(proc, job, 143)
+        self.assertEqual((self.root / "admission-attempts").read_text(), "1\n")
+        self.assertFalse((job / "executions").exists())
+        self.assertFalse((Path(str(record) + ".supervisor.v1") / "go").exists())
+        self.assertEqual(self.recover(record).returncode, 0)
+
+    def test_admission_retry_revalidates_receipt_before_opening_gate(self) -> None:
+        proc, job, record = self.start(env={
+            **self.env, "RCH_TEST_ADMISSION_FAILURES": "1", "RCH_TEST_ADMISSION_CORRUPT": "1",
+        })
+        self.finish(proc, job, 255)
+        self.assertEqual((self.root / "admission-attempts").read_text(), "1\n")
+        self.assertFalse((job / "executions").exists())
+        self.assertFalse((Path(str(record) + ".supervisor.v1") / "go").exists())
+        self.assertEqual(record.read_text(), "invalid record\n")
+        self.assertNotEqual(self.recover(record).returncode, 0)
+
+    def test_successful_observation_after_setup_deadline_cannot_open_gate(self) -> None:
+        # Advance the observer's clock only after a successful state probe.
+        # This deterministically exercises a slow pre-admission operation
+        # crossing the absolute 60s cap, without a minute-long sleep.
+        launch = (SOURCE / "remote_scoped_launch.sh").read_text()
+        self.assertEqual(launch.count("rch_scope_launch_clock() {"), 1)
+        adapted = launch.replace("rch_scope_launch_clock() {", "rch_fixture_launch_clock() {") + r'''
+rch_scope_launch_clock() {
+    rch_fixture_launch_clock || return 1
+    if [ "$0" = rch-build ] && [ -e "$RCH_TEST_ROOT/admission-observed" ]; then
+        rch_launch_now=$((rch_launch_now + 6100))
+    fi
+}
+'''
+        proc, job, record = self.start(script=replace_protocol_source(protocol(), launch, adapted), env={
+            **self.env, "RCH_TEST_ADMISSION_EXPIRE": "1",
+        })
+        self.finish(proc, job, 255)
+        self.assertTrue((self.root / "admission-observed").exists())
+        self.assertFalse((job / "executions").exists())
+        self.assertFalse((Path(str(record) + ".supervisor.v1") / "go").exists())
+        self.assertEqual(self.recover(record).returncode, 0)
+
+    def test_backward_clock_after_successful_observation_cannot_open_gate(self) -> None:
+        # Keep the real birth-bound resource backend and successful admission
+        # observation. Only the supervisor's following clock read moves back.
+        launch = (SOURCE / "remote_scoped_launch.sh").read_text()
+        self.assertEqual(launch.count("rch_scope_launch_clock() {"), 1)
+        adapted = launch.replace("rch_scope_launch_clock() {", "rch_fixture_launch_clock() {") + r'''
+rch_scope_launch_clock() {
+    rch_fixture_launch_clock || return 1
+    if [ "$0" = rch-build ] && [ -e "$RCH_TEST_ROOT/admission-observed" ]; then
+        rch_launch_now=$((__sl_setup_started - 1))
+    fi
+}
+'''
+        proc, job, record = self.start(script=replace_protocol_source(protocol(), launch, adapted), env={
+            **self.env, "RCH_TEST_ADMISSION_EXPIRE": "1",
+        })
+        self.finish(proc, job, 255)
+        self.assertTrue((self.root / "admission-observed").exists())
+        self.assertFalse((job / "executions").exists())
+        self.assertFalse((Path(str(record) + ".supervisor.v1") / "go").exists())
+        before = (record.stat().st_ino, record.read_bytes())
+        self.assertTrue(before[1].startswith(b"RCH_REMOTE_PROCESS_V2:"))
+        self.assertEqual(self.recover(record).returncode, 0)
+        self.assertEqual((record.stat().st_ino, record.read_bytes()), before)
+
+    def health_probe(self, env=None, script=None):
+        source = protocol() if script is None else script
+        return subprocess.run([SHELL, "-c", source + "\nrch_process_health_probe\n",
+                               "rch-health-observer"],
+                              env={**self.env, "TMPDIR": str(self.root), **(env or {})},
+                              capture_output=True, text=True, timeout=40)
+
+    def test_health_probe_requires_real_admission_execution_and_completion(self) -> None:
+        result = self.health_probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "RCH_PROCESS_HEALTH_V1\n")
+        self.assertEqual(list(self.root.glob("rch-process-health.*")), [],
+                         "confirmed probe should retire its private scratch receipts")
+
+    def test_health_probe_does_not_restore_capacity_after_failed_admission(self) -> None:
+        result = self.health_probe(
+            {
+                "RCH_TIMING_SCALE": "1",
+                "RCH_TEST_ADMISSION_FAILURES": "99",
+                "RCH_TEST_ADMISSION_TICKS": "1200",
+            },
+            script=self.admission_clock_protocol(),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("RCH_PROCESS_HEALTH_V1", result.stdout)
+        self.assertEqual((self.root / "admission-clock-offset").read_text(), "6000\n")
+        retained = list(self.root.glob("rch-process-health.*/receipt"))
+        self.assertEqual(len(retained), 1)
+        self.assertFalse((Path(str(retained[0]) + ".supervisor.v1") / "go").exists())
+
+    def test_health_probe_retains_unknown_completion_until_fresh_recovery(self) -> None:
+        binaries = self.root / "fault-bin"
+        binaries.mkdir()
+        ps = binaries / "ps"
+        ps.write_text(
+            "#!/bin/sh\n"
+            'for result in "$RCH_TEST_ROOT"/rch-process-health.*/receipt.supervisor.v1/result; do\n'
+            '    if [ -f "$result" ]; then\n'
+            '        case "$1" in -e|-L) exit 124;; esac\n'
+            '    fi\n'
+            'done\n'
+            'exec /bin/ps "$@"\n'
+        )
+        ps.chmod(0o700)
+        result = self.health_probe({"PATH": f"{binaries}:{os.environ['PATH']}"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("RCH_PROCESS_HEALTH_V1", result.stdout)
+        self.assertIn("RCH_SCOPED_COMPLETION_UNCONFIRMED", result.stderr)
+        retained = list(self.root.glob("rch-process-health.*/receipt"))
+        self.assertEqual(len(retained), 1)
+        control = Path(str(retained[0]) + ".supervisor.v1")
+        self.assertTrue((control / "go").exists(), "the probe must reach actual execution")
+        self.assertTrue((control / "result").exists(), "payload status alone is not completion")
+        before = retained[0].read_bytes()
+        recovery = subprocess.run(
+            [SHELL, "-c", protocol() + '\nrch_remote_cancel "$1" 0 kill\n',
+             "rch-recovery", str(retained[0])], env=self.env,
+            capture_output=True, text=True, timeout=40)
+        self.assertEqual(recovery.returncode, 0, recovery.stderr)
+        self.assertEqual(retained[0].read_bytes(), before)
+        self.assertEqual(self.health_probe().stdout, "RCH_PROCESS_HEALTH_V1\n")
 
     def test_streams_working_directory_and_priority(self) -> None:
         proc, job, _ = self.start(mode="hold")

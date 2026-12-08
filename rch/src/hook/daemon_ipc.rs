@@ -10,6 +10,9 @@
 use super::*;
 use serde::Deserialize;
 
+#[path = "daemon_ipc/ssh_transport.rs"]
+pub(super) mod ssh_transport;
+
 const MAX_DAEMON_HEADER_BYTES: usize = 16 * 1024;
 const MAX_DAEMON_BODY_BYTES: usize = 64 * 1024;
 const MAX_DAEMON_STATUS_BYTES: usize = 1024;
@@ -309,7 +312,7 @@ pub(crate) fn restart_admission_wait_bound() -> Duration {
 pub(crate) enum RestartAdmissionWait {
     /// Admission is open, or there was no barrier to wait for.
     Open,
-    /// The barrier was still closed when the bound expired.
+    /// A closed barrier was observed and reopening was not verified before the bound expired.
     StillClosed,
 }
 
@@ -321,25 +324,46 @@ pub(crate) enum RestartAdmissionWait {
 /// waiting for it. If no barrier was ever seen, a probe error keeps the
 /// previous meaning: proceed and let selection and recovery handle the daemon.
 /// `on_wait` runs before each sleep (the caller heartbeats and reports).
-pub(crate) async fn wait_for_restart_admission(
-    mut probe: impl AsyncFnMut() -> anyhow::Result<bool>,
+/// After a closed observation, later probes share the remaining wait budget;
+/// a stalled socket cannot extend that budget by its independent I/O timeout.
+pub(crate) async fn wait_for_restart_admission<F, Fut>(
+    mut probe: F,
     bound: Duration,
     poll: Duration,
-    mut on_wait: impl FnMut(),
-) -> RestartAdmissionWait {
+    mut on_wait: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<RestartAdmissionWait>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
     let started = tokio::time::Instant::now();
     let mut saw_closed = false;
     loop {
-        match probe().await {
-            Ok(false) => return RestartAdmissionWait::Open,
+        let observation = if saw_closed {
+            let remaining = bound.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(RestartAdmissionWait::StillClosed);
+            }
+            match timeout(remaining, probe()).await {
+                Ok(observation) => observation,
+                Err(_) => return Ok(RestartAdmissionWait::StillClosed),
+            }
+        } else {
+            // Always allow the initial bounded status probe, including when
+            // the operator selected zero wait. Without a closed observation,
+            // selection retains responsibility for recovering an unavailable daemon.
+            probe().await
+        };
+        match observation {
+            Ok(false) => return Ok(RestartAdmissionWait::Open),
             Ok(true) => saw_closed = true,
-            Err(_) if !saw_closed => return RestartAdmissionWait::Open,
+            Err(_) if !saw_closed => return Ok(RestartAdmissionWait::Open),
             Err(_) => {}
         }
         if started.elapsed() >= bound {
-            return RestartAdmissionWait::StillClosed;
+            return Ok(RestartAdmissionWait::StillClosed);
         }
-        on_wait();
+        on_wait()?;
         tokio::time::sleep(poll.min(bound.saturating_sub(started.elapsed()))).await;
     }
 }
@@ -354,16 +378,10 @@ fn unresolved_toolchain_refusal(
     toolchain: Option<&ToolchainInfo>,
     required_runtime: RequiredRuntime,
 ) -> Option<SelectionResponse> {
-    if required_runtime != RequiredRuntime::Rust {
+    if !required_runtime.needs_rust_toolchain() {
         return None;
     }
-    if toolchain.is_some_and(|info| {
-        !info.channel.is_empty()
-            && !info
-                .rustup_toolchain()
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control())
-    }) {
+    if toolchain.is_some_and(ToolchainInfo::is_valid_rustup_argument) {
         return None;
     }
     Some(SelectionResponse {
@@ -377,6 +395,13 @@ fn unresolved_toolchain_refusal(
         build_id: None,
         diagnostics: None,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionQueryIntent {
+    Admit,
+    ColdRetry,
+    Preview,
 }
 
 /// Query the daemon for a worker (reserves slots and opens a durable build).
@@ -398,6 +423,8 @@ pub(crate) async fn query_daemon(
     job_mode: bool,
     required_tools: &[String],
     remote_environment: Option<&std::collections::BTreeMap<String, String>>,
+    source_topology: Option<&rch_common::SourceTopology>,
+    isolated_source: bool,
 ) -> anyhow::Result<SelectionResponse> {
     query_daemon_with_mode(
         socket_path,
@@ -416,7 +443,57 @@ pub(crate) async fn query_daemon(
         job_mode,
         required_tools,
         remote_environment,
-        false,
+        SelectionQueryIntent::Admit,
+        source_topology,
+        isolated_source,
+    )
+    .await
+}
+
+/// Obtain an unconditional cold reservation after an acknowledged prelaunch
+/// refusal. The numeric headroom remains a minimum: it must not be the signal
+/// that disables warm admission, since ordinary callers also set that minimum.
+#[allow(clippy::too_many_arguments)] // Mirrors the owning selection query.
+pub(crate) async fn query_daemon_cold(
+    socket_path: &str,
+    project: &str,
+    cores: u32,
+    disk_headroom_gib: u32,
+    command: &str,
+    toolchain: Option<&ToolchainInfo>,
+    required_runtime: RequiredRuntime,
+    command_priority: CommandPriority,
+    classification_duration_us: u64,
+    hook_pid: Option<u32>,
+    local_wrapper_id: Option<&str>,
+    wait_for_worker: bool,
+    preferred_workers: &[WorkerId],
+    job_mode: bool,
+    required_tools: &[String],
+    remote_environment: Option<&std::collections::BTreeMap<String, String>>,
+    source_topology: Option<&rch_common::SourceTopology>,
+    isolated_source: bool,
+) -> anyhow::Result<SelectionResponse> {
+    query_daemon_with_mode(
+        socket_path,
+        project,
+        cores,
+        disk_headroom_gib,
+        command,
+        toolchain,
+        required_runtime,
+        command_priority,
+        classification_duration_us,
+        hook_pid,
+        local_wrapper_id,
+        wait_for_worker,
+        preferred_workers,
+        job_mode,
+        required_tools,
+        remote_environment,
+        SelectionQueryIntent::ColdRetry,
+        source_topology,
+        isolated_source,
     )
     .await
 }
@@ -435,6 +512,8 @@ pub(crate) async fn query_daemon_dry_run(
     required_runtime: RequiredRuntime,
     preferred_workers: &[WorkerId],
     remote_environment: Option<&std::collections::BTreeMap<String, String>>,
+    source_topology: Option<&rch_common::SourceTopology>,
+    isolated_source: bool,
 ) -> anyhow::Result<SelectionResponse> {
     query_daemon_with_mode(
         socket_path,
@@ -453,9 +532,45 @@ pub(crate) async fn query_daemon_dry_run(
         false,
         &[],
         remote_environment,
-        true,
+        SelectionQueryIntent::Preview,
+        source_topology,
+        isolated_source,
     )
     .await
+}
+
+/// Query the versioned, non-owning admission-preview route. Unlike a dry-run
+/// flag on a reservation endpoint, this route cannot be silently ignored by an
+/// older daemon: an unsupported daemon rejects the route instead of admitting a
+/// build. The response is accepted only if the shared protocol validates that
+/// it contains no build ownership and that worker/reason fields are consistent.
+pub(crate) async fn query_admission_preview(
+    socket_path: &str,
+    request: &rch_common::admission_preview::PreviewRequest,
+) -> anyhow::Result<rch_common::admission_preview::PreviewResponse> {
+    request.validate().map_err(anyhow::Error::new)?;
+    if !Path::new(socket_path).exists() {
+        return Err(DaemonError::SocketNotFound {
+            socket_path: socket_path.to_string(),
+        }
+        .into());
+    }
+    let stream = timeout(daemon_io_timeout(), UnixStream::connect(socket_path))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Daemon connect timed out after {}ms",
+                daemon_io_timeout().as_millis()
+            )
+        })??;
+    let (reader, mut writer) = stream.into_split();
+    let line = request.request_line().map_err(anyhow::Error::new)?;
+    write_daemon_request(&mut writer, line.as_bytes(), daemon_io_timeout()).await?;
+    let body = read_daemon_body(reader, daemon_io_timeout(), false).await?;
+    let response: rch_common::admission_preview::PreviewResponse =
+        serde_json::from_str(&body).context("invalid admission-preview response")?;
+    response.validate().map_err(anyhow::Error::new)?;
+    Ok(response)
 }
 
 #[allow(clippy::too_many_arguments)] // Command routing query wires many independent fields.
@@ -476,8 +591,18 @@ async fn query_daemon_with_mode(
     job_mode: bool,
     required_tools: &[String],
     remote_environment: Option<&std::collections::BTreeMap<String, String>>,
-    dry_run: bool,
+    intent: SelectionQueryIntent,
+    source_topology: Option<&rch_common::SourceTopology>,
+    isolated_source: bool,
 ) -> anyhow::Result<SelectionResponse> {
+    let dry_run = intent == SelectionQueryIntent::Preview;
+    if let Some(topology) = source_topology {
+        topology
+            .for_worker_remote_base(isolated_source, None)
+            .map_err(anyhow::Error::msg)?;
+    } else if isolated_source {
+        anyhow::bail!("isolated source selection requires an explicit staging topology");
+    }
     if let Some(refusal) = unresolved_toolchain_refusal(toolchain, required_runtime) {
         return Ok(refusal);
     }
@@ -519,10 +644,31 @@ async fn query_daemon_with_mode(
 
     // Build query string
     let mut query = format!("project={}&cores={}", urlencoding_encode(project), cores);
+    // Only the durable exec path can acknowledge release and obtain a cold
+    // reservation after an exact prelaunch pool refusal. Legacy hooks keep
+    // conservative cold admission until they support that transition.
+    // Explicit cold retries omit capability even if concurrent learning raises
+    // the cold requirement above the requested minimum. An ordinary positive
+    // minimum must not disable verified retained-pool credit.
+    if intent != SelectionQueryIntent::ColdRetry && (local_wrapper_id.is_some() || dry_run) {
+        query.push_str(&format!(
+            "&disk_observation_version={}",
+            rch_common::BuildDiskObservation::VERSION
+        ));
+    }
     if disk_headroom_gib > 0 {
         query.push_str(&format!("&disk_headroom_gib={disk_headroom_gib}"));
     }
     query.push_str(&format!("&command={}", urlencoding_encode(command)));
+    if let Some(topology) = source_topology {
+        query.push_str(&format!(
+            "&source_topology={}",
+            urlencoding_encode(&serde_json::to_string(topology)?)
+        ));
+    }
+    if isolated_source {
+        query.push_str("&isolated_source=true");
+    }
 
     if let Some(tc) = toolchain
         && let Ok(json) = serde_json::to_string(tc)
@@ -596,16 +742,9 @@ async fn query_daemon_with_mode(
 
     // When all workers are at capacity, queue the build on the daemon instead of
     // falling back to a local compilation storm. Disable with RCH_QUEUE_WHEN_BUSY=0.
+    let response_timeout = daemon_response_timeout(wait_for_worker, job_mode);
     if wait_for_worker {
-        query.push_str("&wait=1");
-        // Keep daemon queue timeout aligned with the client-side socket timeout
-        // so queued requests return a structured SelectionReason instead of
-        // triggering a client communication timeout.
-        let wait_timeout_secs = daemon_response_timeout(wait_for_worker, job_mode)
-            .as_secs()
-            .saturating_sub(1)
-            .max(1);
-        query.push_str(&format!("&wait_timeout_secs={}", wait_timeout_secs));
+        response_timeout.append_queue_parameters(&mut query, command, dry_run);
     }
 
     if dry_run {
@@ -621,8 +760,10 @@ async fn query_daemon_with_mode(
         has_toolchain_environment,
     );
     let request = format!("GET {route}?{query}\n");
-    let response_budget = daemon_response_timeout(wait_for_worker, job_mode);
-    let deadline = tokio::time::Instant::now() + response_budget;
+    let response_budget = response_timeout.budget;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(response_budget)
+        .context("configured daemon response timeout exceeds the clock range")?;
     let result = timeout(
         response_budget,
         exchange_selection_request(
@@ -792,6 +933,15 @@ pub(crate) struct ReleaseFaults<'a> {
     pub(crate) live_checkout_refused: bool,
     /// Another owner held this worker's source past the admission wait.
     pub(crate) source_busy: bool,
+    /// A deterministic refusal of this worker's requested source mapping.
+    /// This report is scoped to the exact admitted worker and topology.
+    pub(crate) source_topology_mismatch: Option<&'a rch_common::SourceTopologyMismatch>,
+    /// Attributable output high water, even when the job exceeded its budget.
+    pub(crate) disk_peak_output_bytes: Option<u64>,
+    /// Additional allocation lower bound from a settled, started disk failure.
+    /// This never supplies a complete build or retained-pool observation.
+    pub(crate) disk_peak_growth_bytes: Option<u64>,
+    pub(crate) disk_observation: Option<rch_common::BuildDiskObservation>,
 }
 
 /// [`release_worker`] for a completed remote run, also telling the daemon
@@ -812,6 +962,24 @@ pub(crate) async fn release_worker_with_fault(
     local_wrapper_id: Option<&str>,
     faults: ReleaseFaults<'_>,
 ) -> anyhow::Result<()> {
+    // A release without a durable build cannot teach the daemon a footprint.
+    // Preserve its original slot-release path without unbound new evidence.
+    let disk_peak_growth_bytes = faults
+        .disk_peak_growth_bytes
+        .filter(|_| build_id.is_some_and(|id| id > 0));
+    anyhow::ensure!(
+        disk_peak_growth_bytes.is_none_or(|growth| {
+            exit_code == Some(137)
+                && faults.worker_fault
+                && faults.disk_observation.is_none()
+                && faults.disk_peak_output_bytes.is_some_and(|peak| {
+                    peak <= i64::MAX as u64
+                        && growth <= i64::MAX as u64
+                        && growth <= peak.saturating_mul(2)
+                })
+        }),
+        "failed disk growth requires bounded output and a started worker failure"
+    );
     if !Path::new(socket_path).exists() {
         anyhow::bail!("daemon socket is missing; release was not acknowledged");
     }
@@ -847,6 +1015,24 @@ pub(crate) async fn release_worker_with_fault(
     if let Some(bytes_transferred) = bytes_transferred {
         request.push_str(&format!("&bytes_transferred={}", bytes_transferred));
     }
+    if let Some(peak) = faults.disk_peak_output_bytes {
+        request.push_str(&format!("&disk_peak_output_bytes={peak}"));
+    }
+    if let Some(growth) = disk_peak_growth_bytes {
+        request.push_str(&format!("&disk_peak_growth_bytes={growth}"));
+    }
+    if let Some(observation) = faults.disk_observation {
+        anyhow::ensure!(
+            faults
+                .disk_peak_output_bytes
+                .is_some_and(|peak| observation.valid_for_peak(peak)),
+            "invalid incremental disk observation"
+        );
+        request.push_str(&format!(
+            "&disk_observation={}",
+            urlencoding_encode(&serde_json::to_string(&observation)?)
+        ));
+    }
     if faults.worker_fault {
         request.push_str("&worker_fault=1");
     }
@@ -862,6 +1048,13 @@ pub(crate) async fn release_worker_with_fault(
     }
     if faults.source_busy {
         request.push_str("&worker_source_busy=1");
+    }
+    if let Some(mismatch) = faults.source_topology_mismatch {
+        mismatch.validate().map_err(anyhow::Error::msg)?;
+        request.push_str(&format!(
+            "&worker_source_topology_mismatch={}",
+            urlencoding_encode(&serde_json::to_string(mismatch)?)
+        ));
     }
     request.push('\n');
 
@@ -883,6 +1076,58 @@ pub(crate) async fn release_worker_with_fault(
     read_daemon_ack(reader, io_timeout)
         .await
         .context("release was not acknowledged")
+}
+
+/// A pre-intent namespace failure has no command result of its own. Release
+/// can acknowledge a prior cancellation, so read this exact build's terminal
+/// receipt using the same configured socket before publishing its outcome.
+pub(super) async fn query_source_namespace_preflight_completion(
+    socket_path: &str,
+    observed: &DurableJobLease,
+) -> anyhow::Result<SourceNamespacePreflightCompletion> {
+    let build_id = observed
+        .identity
+        .remote_build_id
+        .filter(|id| *id > 0)
+        .context("namespace completion requires an admitted build")?;
+    let stream = timeout(Duration::from_secs(2), UnixStream::connect(socket_path))
+        .await
+        .context("namespace completion daemon connection timed out")??;
+    let (reader, mut writer) = stream.into_split();
+    let request = format!(
+        "GET /builds/{build_id}?local_wrapper_id={}\n",
+        urlencoding_encode(&observed.identity.local_wrapper_id)
+    );
+    let budget = daemon_io_timeout();
+    write_daemon_request(&mut writer, request.as_bytes(), budget).await?;
+    let body = read_daemon_body(reader, budget, false).await?;
+    let reply: serde_json::Value =
+        serde_json::from_str(&body).context("malformed namespace completion receipt")?;
+    let exit = crate::commands::jobs::validate_completion(observed, &reply)?;
+    match exit {
+        EXIT_BUILD_ERROR => {
+            anyhow::ensure!(
+                reply["record"]["cancellation"].is_null(),
+                "namespace failure receipt contains conflicting cancellation evidence"
+            );
+            Ok(SourceNamespacePreflightCompletion::Failed)
+        }
+        130 => {
+            let cancellation: rch_common::BuildCancellationMetadata = serde_json::from_value(
+                reply["record"]["cancellation"].clone(),
+            )
+            .context("namespace cancellation receipt has no complete cancellation evidence")?;
+            anyhow::ensure!(
+                cancellation.operation_id == format!("cancel-{build_id}")
+                    && cancellation.final_state == "completed"
+                    && cancellation.cleanup_ok
+                    && cancellation.history_cancelled,
+                "namespace cancellation receipt does not prove completed cancellation"
+            );
+            Ok(SourceNamespacePreflightCompletion::Cancelled)
+        }
+        _ => anyhow::bail!("namespace preflight received an unexpected daemon exit {exit}"),
+    }
 }
 
 /// Record a successful build on a worker (for cache affinity).
@@ -920,7 +1165,92 @@ pub(crate) async fn record_build(
     Ok(())
 }
 
-/// Quarantine a worker by reporting a fault to the daemon (bd-68hon):
+/// Report loss of process observability without releasing the admitted owner.
+/// This health-only route never treats the report/ack as completion evidence.
+/// The daemon binds it to the active build's wrapper and admitted endpoint,
+/// persists temporary bypass, and deduplicates retries of the same incident.
+pub(super) async fn report_process_observation_failure(
+    socket_path: &str,
+    worker_id: &WorkerId,
+    build_id: u64,
+    local_wrapper_id: Option<&str>,
+) -> anyhow::Result<()> {
+    report_admitted_worker_fault(
+        socket_path,
+        worker_id,
+        build_id,
+        local_wrapper_id,
+        "process-observation-failure",
+    )
+    .await
+}
+
+/// Record an observed SIGILL while the active admission still authenticates
+/// the worker endpoint. This requests recoverable runtime bypass, never an
+/// administrative disable or a claim about the workload's required ISA.
+pub(super) async fn report_runtime_execution_failure(
+    socket_path: &str,
+    worker_id: &WorkerId,
+    build_id: u64,
+    local_wrapper_id: Option<&str>,
+) -> anyhow::Result<()> {
+    report_admitted_worker_fault(
+        socket_path,
+        worker_id,
+        build_id,
+        local_wrapper_id,
+        "runtime-execution-failure",
+    )
+    .await
+}
+
+async fn report_admitted_worker_fault(
+    socket_path: &str,
+    worker_id: &WorkerId,
+    build_id: u64,
+    local_wrapper_id: Option<&str>,
+    route: &str,
+) -> anyhow::Result<()> {
+    #[derive(Deserialize)]
+    struct Acknowledgement {
+        status: String,
+        build_id: u64,
+        ownership_retained: bool,
+        slots_released: u32,
+    }
+
+    // One wall clock covers connect, write and the durable response. A missing
+    // or saturated daemon cannot strand the hook after a remote failure.
+    let budget = daemon_io_timeout().min(Duration::from_secs(10));
+    timeout(budget, async {
+        let stream = UnixStream::connect(socket_path).await?;
+        let (reader, mut writer) = stream.into_split();
+        let mut request = format!(
+            "POST /workers/{}/{route}?build_id={build_id}",
+            urlencoding_encode(worker_id.as_str()),
+        );
+        if let Some(wrapper) = local_wrapper_id {
+            request.push_str("&local_wrapper_id=");
+            request.push_str(&urlencoding_encode(wrapper));
+        }
+        request.push('\n');
+        write_daemon_request(&mut writer, request.as_bytes(), budget).await?;
+        let body = read_daemon_body(reader, budget, false).await?;
+        let ack: Acknowledgement = serde_json::from_str(&body)?;
+        anyhow::ensure!(
+            ack.status == "ok"
+                && ack.build_id == build_id
+                && ack.ownership_retained
+                && ack.slots_released == 0,
+            "daemon did not acknowledge {route} bypass with retained ownership"
+        );
+        Ok(())
+    })
+    .await
+    .with_context(|| format!("{route} bypass report timed out"))?
+}
+
+/// Report legacy orphan quarantine to the daemon:
 /// `POST /workers/{id}/disable?reason=…`. Fire-and-forget with the same
 /// fail-open discipline as `record_build` — a missing/busy daemon never
 /// blocks the hook, and the caller's retry logic proceeds either way.
@@ -1036,31 +1366,59 @@ fn parse_timeout_secs(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok().filter(|secs| *secs > 0)
 }
 
+#[derive(Debug)]
+pub(super) struct DaemonResponseTimeout {
+    pub(super) budget: Duration,
+    // Only a wait-specific override opts a classified compilation into the
+    // extended queue. The general socket timeout still takes precedence.
+    batch_wait: bool,
+}
+
+impl DaemonResponseTimeout {
+    pub(super) fn append_queue_parameters(&self, query: &mut String, command: &str, dry_run: bool) {
+        // Give the daemon a second to return its queue outcome before the
+        // client's response deadline.
+        let secs = self.budget.as_secs().saturating_sub(1).max(1);
+        query.push_str(&format!("&wait=1&wait_timeout_secs={secs}"));
+        if self.batch_wait && !dry_run && classify_command(command).is_compilation {
+            query.push_str("&queue_wait_class=batch");
+        }
+    }
+}
+
 pub(super) fn daemon_response_timeout_for(
     wait_for_worker: bool,
     job_mode: bool,
     global_override: Option<&str>,
     wait_override: Option<&str>,
-) -> Duration {
+) -> DaemonResponseTimeout {
     if let Some(secs) = global_override.and_then(parse_timeout_secs) {
-        return Duration::from_secs(secs);
+        return DaemonResponseTimeout {
+            budget: Duration::from_secs(secs),
+            batch_wait: false,
+        };
     }
 
     if wait_for_worker {
-        let secs = wait_override
-            .and_then(parse_timeout_secs)
-            .unwrap_or(if job_mode {
-                DEFAULT_JOB_WAIT_RESPONSE_TIMEOUT_SECS
-            } else {
-                DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS
-            });
-        return Duration::from_secs(secs);
+        let explicit_secs = wait_override.and_then(parse_timeout_secs);
+        let secs = explicit_secs.unwrap_or(if job_mode {
+            DEFAULT_JOB_WAIT_RESPONSE_TIMEOUT_SECS
+        } else {
+            DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS
+        });
+        return DaemonResponseTimeout {
+            budget: Duration::from_secs(secs),
+            batch_wait: !job_mode && explicit_secs.is_some(),
+        };
     }
 
-    Duration::from_secs(DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS)
+    DaemonResponseTimeout {
+        budget: Duration::from_secs(DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS),
+        batch_wait: false,
+    }
 }
 
-fn daemon_response_timeout(wait_for_worker: bool, job_mode: bool) -> Duration {
+fn daemon_response_timeout(wait_for_worker: bool, job_mode: bool) -> DaemonResponseTimeout {
     let global_override = std::env::var("RCH_DAEMON_RESPONSE_TIMEOUT_SECS").ok();
     let wait_override = std::env::var("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS").ok();
     daemon_response_timeout_for(
@@ -1130,6 +1488,121 @@ mod daemon_io_timeout_tests {
 mod bounded_ipc_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn warm_capability_distinguishes_minimum_headroom_from_cold_retry() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let path = directory.join("warm-capability.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let body = serde_json::to_string(&SelectionResponse {
+            worker: None,
+            reason: SelectionReason::AllWorkersBusy,
+            build_id: None,
+            diagnostics: None,
+        })
+        .unwrap();
+        let server = async {
+            let mut requests = Vec::new();
+            for _ in 0..6 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut request = String::new();
+                BufReader::new(reader)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                requests.push(request);
+                writer
+                    .write_all(format!("HTTP/1.1 200 OK\r\n\r\n{body}").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            requests
+        };
+        let client = async {
+            for (wrapper, headroom) in [
+                (None, 0),
+                (Some("warm-capability-wrapper"), 0),
+                (Some("warm-capability-wrapper"), 1),
+            ] {
+                query_daemon(
+                    path.to_str().unwrap(),
+                    "project",
+                    1,
+                    headroom,
+                    "make",
+                    None,
+                    RequiredRuntime::None,
+                    CommandPriority::Normal,
+                    0,
+                    None,
+                    wrapper,
+                    false,
+                    &[],
+                    false,
+                    &[],
+                    None,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+            // Explicit cold intent stays unconditional even if the minimum
+            // is smaller than newly learned cold history during selection.
+            for headroom in [1, 103] {
+                query_daemon_cold(
+                    path.to_str().unwrap(),
+                    "project",
+                    1,
+                    headroom,
+                    "make",
+                    None,
+                    RequiredRuntime::None,
+                    CommandPriority::Normal,
+                    0,
+                    None,
+                    Some("warm-capability-wrapper"),
+                    false,
+                    &[],
+                    false,
+                    &[],
+                    None,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+            query_daemon_dry_run(
+                path.to_str().unwrap(),
+                "project",
+                1,
+                1,
+                "make",
+                None,
+                RequiredRuntime::None,
+                &[],
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        };
+        let (requests, ()) = tokio::join!(server, client);
+        assert!(!requests[0].contains("disk_observation_version="));
+        assert!(requests[1].contains("&disk_observation_version=1"));
+        assert!(requests[2].contains("&disk_observation_version=1"));
+        assert!(requests[2].contains("disk_headroom_gib=1"));
+        assert!(!requests[3].contains("disk_observation_version="));
+        assert!(requests[3].contains("disk_headroom_gib=1"));
+        assert!(!requests[4].contains("disk_observation_version="));
+        assert!(requests[4].contains("disk_headroom_gib=103"));
+        assert!(requests[5].contains("&disk_observation_version=1"));
+        assert!(requests[5].contains("disk_headroom_gib=1"));
+        assert!(requests[5].contains("dry_run=1"));
+    }
+
     #[test]
     fn tool_requirement_routes_never_fall_back_to_legacy_selection() {
         for (budget, resume, expected) in [
@@ -1145,17 +1618,25 @@ mod bounded_ipc_tests {
     }
 
     #[tokio::test]
-    async fn unresolved_rust_queries_never_connect_or_create_a_queue_owner() {
+    async fn unresolved_rust_and_zig_queries_never_connect_or_create_a_queue_owner() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("selection.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
-        for toolchain in [
-            None,
-            Some(ToolchainInfo::new("", None, "")),
-            Some(ToolchainInfo::new("nightly bad", None, "")),
-            Some(ToolchainInfo::new("nightly\0", None, "")),
-        ] {
+        for (runtime, toolchain) in [RequiredRuntime::Rust, RequiredRuntime::Zig]
+            .into_iter()
+            .flat_map(|runtime| {
+                [
+                    None,
+                    Some(ToolchainInfo::new("", None, "")),
+                    Some(ToolchainInfo::new("nightly bad", None, "")),
+                    Some(ToolchainInfo::new("nightly\0", None, "")),
+                    Some(ToolchainInfo::new("--help", None, "")),
+                ]
+                .into_iter()
+                .map(move |toolchain| (runtime, toolchain))
+            })
+        {
             for wait in [false, true] {
                 let response = query_daemon(
                     path.to_str().unwrap(),
@@ -1164,7 +1645,7 @@ mod bounded_ipc_tests {
                     0,
                     "cargo build",
                     toolchain.as_ref(),
-                    RequiredRuntime::Rust,
+                    runtime,
                     CommandPriority::Normal,
                     0,
                     None,
@@ -1174,6 +1655,8 @@ mod bounded_ipc_tests {
                     false,
                     &[],
                     None,
+                    None,
+                    false,
                 )
                 .await
                 .unwrap();
@@ -1196,9 +1679,11 @@ mod bounded_ipc_tests {
                 0,
                 "cargo build",
                 toolchain.as_ref(),
-                RequiredRuntime::Rust,
+                runtime,
                 &[],
                 None,
+                None,
+                false,
             )
             .await
             .unwrap();
@@ -1215,11 +1700,20 @@ mod bounded_ipc_tests {
     }
 
     #[test]
-    fn toolchain_preflight_is_rust_specific_and_does_not_rewrite_an_identity() {
-        assert!(unresolved_toolchain_refusal(None, RequiredRuntime::None).is_none());
+    fn toolchain_preflight_is_cargo_specific_and_does_not_rewrite_an_identity() {
+        for runtime in [
+            RequiredRuntime::None,
+            RequiredRuntime::Bun,
+            RequiredRuntime::Node,
+            RequiredRuntime::Nix,
+            RequiredRuntime::Go,
+        ] {
+            assert!(unresolved_toolchain_refusal(None, runtime).is_none());
+        }
         for name in ["stable", "nightly-2026-08-31", "custom-with-checks"] {
             let info = ToolchainInfo::new(name, None, "diagnostic compiler version");
             assert!(unresolved_toolchain_refusal(Some(&info), RequiredRuntime::Rust).is_none());
+            assert!(unresolved_toolchain_refusal(Some(&info), RequiredRuntime::Zig).is_none());
             assert_eq!(info.rustup_toolchain(), name);
         }
         let info = ToolchainInfo::new("nightly", Some("2026-08-31\n".into()), "");
@@ -1276,6 +1770,8 @@ mod bounded_ipc_tests {
             RequiredRuntime::Rust,
             &[],
             Some(&environment),
+            None,
+            false,
         );
         let (response, ()) = timeout(Duration::from_secs(2), async {
             tokio::join!(client, server)
@@ -1286,6 +1782,63 @@ mod bounded_ipc_tests {
             response.unwrap().reason,
             SelectionReason::NoWorkersConfigured
         );
+    }
+
+    #[tokio::test]
+    async fn admission_preview_uses_dedicated_non_owning_route_and_validates_response() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admission-preview.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let request = rch_common::admission_preview::PreviewRequest {
+            toolchain_environment: None,
+            protocol_version: rch_common::admission_preview::PROTOCOL_VERSION,
+            project: "project with spaces".into(),
+            command: "./run job --arg='a&b'".into(),
+            estimated_cores: 3,
+            disk_headroom_gib: 9,
+            preferred_workers: vec![WorkerId::new("worker-a")],
+            toolchain: None,
+            required_runtime: RequiredRuntime::None,
+            job_mode: true,
+            required_tools: vec!["clang".into()],
+            source_topology: None,
+            isolated_source: false,
+        };
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.unwrap();
+            assert!(
+                line.starts_with("GET /admission-preview?request="),
+                "{line}"
+            );
+            assert!(!line.contains("/select-worker"), "{line}");
+            writer
+                .write_all(
+                    concat!(
+                        "HTTP/1.1 200 OK\r\n\r\n",
+                        "{\"protocol_version\":1,\"selection\":{",
+                        "\"worker\":null,\"reason\":\"all_workers_busy\",",
+                        "\"build_id\":null,\"diagnostics\":null}}"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        };
+        let client = query_admission_preview(path.to_str().unwrap(), &request);
+        let (response, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .unwrap();
+        let response = response.unwrap();
+        assert!(response.selection.build_id.is_none());
+        assert!(matches!(
+            response.selection.reason,
+            SelectionReason::AllWorkersBusy
+        ));
     }
 
     async fn caller_fixture(
@@ -1341,6 +1894,99 @@ mod bounded_ipc_tests {
             let result =
                 caller_fixture(response.into_bytes(), "GET /restart-admission", true).await;
             assert_eq!(result.is_ok(), success, "{status}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn process_observation_report_requires_exact_retained_owner_ack() {
+        admitted_fault_report_requires_exact_retained_owner_ack(false).await;
+    }
+
+    #[tokio::test]
+    async fn runtime_execution_report_requires_exact_retained_owner_ack() {
+        admitted_fault_report_requires_exact_retained_owner_ack(true).await;
+    }
+
+    async fn admitted_fault_report_requires_exact_retained_owner_ack(runtime_fault: bool) {
+        let valid = serde_json::json!({
+            "status": "ok",
+            "build_id": 42,
+            "ownership_retained": true,
+            "slots_released": 0,
+        });
+        for case in [
+            "valid",
+            "error",
+            "wrong_build",
+            "released",
+            "not_retained",
+            "header_only",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("worker-health.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let mut body = valid.clone();
+            match case {
+                "error" => body["status"] = "error".into(),
+                "wrong_build" => body["build_id"] = 43.into(),
+                "released" => body["slots_released"] = 1.into(),
+                "not_retained" => body["ownership_retained"] = false.into(),
+                _ => {}
+            }
+            let response = if case == "header_only" {
+                "HTTP/1.0 200 OK\r\n\r\n".to_owned()
+            } else {
+                format!("HTTP/1.0 200 OK\r\n\r\n{body}\n")
+            };
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut request = String::new();
+                BufReader::new(reader)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    request,
+                    format!(
+                        "POST /workers/worker%2Fone/{}?build_id=42&local_wrapper_id=owner%26one\n",
+                        if runtime_fault {
+                            "runtime-execution-failure"
+                        } else {
+                            "process-observation-failure"
+                        }
+                    )
+                );
+                assert!(!request.contains("release-worker"));
+                assert!(!request.contains("/disable"));
+                writer.write_all(response.as_bytes()).await.unwrap();
+            };
+            let worker_id = WorkerId::new("worker/one");
+            let client = async {
+                if runtime_fault {
+                    report_runtime_execution_failure(
+                        path.to_str().unwrap(),
+                        &worker_id,
+                        42,
+                        Some("owner&one"),
+                    )
+                    .await
+                } else {
+                    report_process_observation_failure(
+                        path.to_str().unwrap(),
+                        &worker_id,
+                        42,
+                        Some("owner&one"),
+                    )
+                    .await
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(2), async {
+                tokio::join!(client, server)
+            })
+            .await
+            .expect("admitted health reporting must terminate");
+            assert_eq!(result.is_ok(), case == "valid", "{case}: {result:?}");
         }
     }
 
@@ -1449,6 +2095,10 @@ mod bounded_ipc_tests {
                     worker_disk_roots: &[],
                     live_checkout_refused,
                     source_busy,
+                    source_topology_mismatch: None,
+                    disk_peak_output_bytes: Some(21 * rch_common::BuildDiskBudget::GIB),
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
                 },
             );
             let (result, request) = timeout(Duration::from_secs(2), async {
@@ -1457,6 +2107,10 @@ mod bounded_ipc_tests {
             .await
             .expect("release fixture must terminate");
             result.unwrap();
+            assert!(
+                request.contains("&disk_peak_output_bytes=22548578304"),
+                "{request}"
+            );
             assert!(
                 request.starts_with("POST /release-worker?worker=ipc-test&slots=1&build_id=42"),
                 "{request}"
@@ -1482,6 +2136,322 @@ mod bounded_ipc_tests {
                 "{request}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn failed_disk_release_keeps_growth_distinct_from_retained_output() {
+        let gib = rch_common::BuildDiskBudget::GIB;
+        for (build_id, growth) in [
+            (Some(42), None),
+            (Some(42), Some(0)),
+            (Some(42), Some(2 * gib)),
+            // Warm accounting can charge an unproven rewritten baseline twice.
+            (Some(42), Some(164 * gib)),
+            (None, Some(2 * gib)),
+        ] {
+            let root = tempfile::tempdir().unwrap().keep();
+            let path = root.join("ipc.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut request = String::new();
+                BufReader::new(reader)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                writer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+                request
+            };
+            let worker = WorkerId::new("growth-worker");
+            let client = release_worker_with_fault(
+                path.to_str().unwrap(),
+                &worker,
+                1,
+                build_id,
+                Some(137),
+                None,
+                None,
+                None,
+                Some("growth-owner"),
+                ReleaseFaults {
+                    worker_fault: true,
+                    disk_peak_output_bytes: Some(82 * gib),
+                    disk_peak_growth_bytes: growth,
+                    ..Default::default()
+                },
+            );
+            let (result, request) = timeout(Duration::from_secs(2), async {
+                tokio::join!(client, server)
+            })
+            .await
+            .expect("failed disk release fixture must terminate");
+            result.unwrap();
+            assert!(request.contains(&format!("&disk_peak_output_bytes={}", 82 * gib)));
+            if let Some(growth) = growth.filter(|_| build_id.is_some()) {
+                assert!(request.contains(&format!("&disk_peak_growth_bytes={growth}")));
+            } else {
+                assert!(!request.contains("disk_peak_growth_bytes="), "{request}");
+            }
+            assert!(!request.contains("disk_observation="), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_disk_release_rejects_contradictory_growth_before_connecting() {
+        let gib = rch_common::BuildDiskBudget::GIB;
+        let root = tempfile::tempdir().unwrap().keep();
+        let path = root.join("not-connected.sock");
+        let worker = WorkerId::new("growth-worker");
+        for case in 0..8 {
+            let mut exit_code = Some(137);
+            let mut faults = ReleaseFaults {
+                worker_fault: true,
+                disk_peak_output_bytes: Some(82 * gib),
+                disk_peak_growth_bytes: Some(2 * gib),
+                ..Default::default()
+            };
+            match case {
+                0 => exit_code = Some(0),
+                1 => exit_code = None,
+                2 => exit_code = Some(130),
+                3 => faults.worker_fault = false,
+                4 => faults.disk_peak_output_bytes = None,
+                5 => faults.disk_peak_output_bytes = Some(u64::MAX),
+                6 => faults.disk_peak_growth_bytes = Some(u64::MAX),
+                _ => faults.disk_peak_growth_bytes = Some(164 * gib + 1),
+            }
+            let error = release_worker_with_fault(
+                path.to_str().unwrap(),
+                &worker,
+                1,
+                Some(42),
+                exit_code,
+                None,
+                None,
+                None,
+                Some("growth-owner"),
+                faults,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("failed disk growth"),
+                "{case}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_source_selection_is_explicit_for_admission_cold_retry_and_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("isolated-topology.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let topology = rch_common::SourceTopology {
+            canonical_root: "/data/tmp/rch".into(),
+            alias_root: "/data/tmp/rch".into(),
+        };
+        let server = async {
+            let mut observed = Vec::new();
+            for _ in 0..6 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut request = String::new();
+                BufReader::new(reader)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                observed.push(request);
+                writer
+                    .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"worker\":null,\"reason\":\"no_workers_configured\"}")
+                    .await
+                    .unwrap();
+            }
+            observed
+        };
+        let client = async {
+            for intent in [
+                SelectionQueryIntent::Admit,
+                SelectionQueryIntent::ColdRetry,
+                SelectionQueryIntent::Preview,
+            ] {
+                for isolated_source in [false, true] {
+                    let response = query_daemon_with_mode(
+                        path.to_str().unwrap(),
+                        "project",
+                        1,
+                        0,
+                        "make",
+                        None,
+                        RequiredRuntime::None,
+                        CommandPriority::Normal,
+                        0,
+                        None,
+                        Some("isolated-topology-wrapper"),
+                        false,
+                        &[],
+                        false,
+                        &[],
+                        None,
+                        intent,
+                        Some(&topology),
+                        isolated_source,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(response.reason, SelectionReason::NoWorkersConfigured);
+                }
+            }
+        };
+        let (observed, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        let encoded_topology = urlencoding_encode(&serde_json::to_string(&topology).unwrap());
+        for (index, request) in observed.iter().enumerate() {
+            assert!(
+                request.contains(&format!("&source_topology={encoded_topology}")),
+                "{request}"
+            );
+            assert_eq!(
+                request.contains("&isolated_source=true"),
+                index % 2 == 1,
+                "{request}"
+            );
+            assert_eq!(request.contains("&dry_run=1"), index >= 4, "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_source_selection_refuses_missing_or_shared_topology_before_connecting() {
+        let shared = rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default());
+        for topology in [None, Some(&shared)] {
+            let error = query_daemon(
+                "/does-not-exist/isolated-selection.sock",
+                "project",
+                1,
+                0,
+                "make",
+                None,
+                RequiredRuntime::None,
+                CommandPriority::Normal,
+                0,
+                None,
+                None,
+                false,
+                &[],
+                false,
+                &[],
+                None,
+                topology,
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("isolated source"), "{error:#}");
+            assert!(error.downcast_ref::<DaemonError>().is_none());
+            assert!(
+                error
+                    .downcast_ref::<SelectionOutcomeUnconfirmed>()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn source_topology_selection_and_release_carry_the_exact_mapping() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("topology.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let topology = rch_common::SourceTopology {
+            canonical_root: "/Users/builder/projects & research".into(),
+            alias_root: "/dp".into(),
+        };
+        let mismatch = rch_common::SourceTopologyMismatch {
+            topology: topology.clone(),
+            detail: "canonical resolves to /Users/builder/projects & research; alias resolves to /data/projects".into(),
+        };
+        let worker = WorkerId::new("topology-worker");
+        let server = async {
+            let mut observed = Vec::new();
+            for body in [
+                "{\"worker\":null,\"reason\":\"source_topology_incompatible\"}",
+                "{}",
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut request = String::new();
+                BufReader::new(reader)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                observed.push(request);
+                writer
+                    .write_all(format!("HTTP/1.1 200 OK\r\n\r\n{body}").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            observed
+        };
+        let client = async {
+            let response = query_daemon(
+                path.to_str().unwrap(),
+                "project",
+                1,
+                0,
+                "make",
+                None,
+                RequiredRuntime::None,
+                CommandPriority::Normal,
+                0,
+                None,
+                Some("topology-wrapper"),
+                false,
+                std::slice::from_ref(&worker),
+                false,
+                &[],
+                None,
+                Some(&topology),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.reason, SelectionReason::SourceTopologyIncompatible);
+            release_worker_with_fault(
+                path.to_str().unwrap(),
+                &worker,
+                1,
+                Some(42),
+                Some(1),
+                None,
+                None,
+                None,
+                Some("topology-wrapper"),
+                ReleaseFaults {
+                    worker_fault: true,
+                    source_topology_mismatch: Some(&mismatch),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let ((), observed) = timeout(Duration::from_secs(3), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .unwrap();
+        assert!(observed[0].contains(&format!(
+            "&source_topology={}",
+            urlencoding_encode(&serde_json::to_string(&topology).unwrap()),
+        )));
+        assert!(observed[1].contains(&format!(
+            "&worker_source_topology_mismatch={}",
+            urlencoding_encode(&serde_json::to_string(&mismatch).unwrap()),
+        )));
+        assert!(observed[1].contains("&local_wrapper_id=topology-wrapper&exit_code=1"));
+        assert!(!observed[1].contains("worker_source_busy=1"));
     }
 
     #[tokio::test]
@@ -1617,15 +2587,15 @@ mod bounded_ipc_tests {
             .unwrap_err();
         assert!(error.to_string().contains("response timed out"));
         assert_eq!(
-            daemon_response_timeout_for(false, false, None, None),
+            daemon_response_timeout_for(false, false, None, None).budget,
             Duration::from_secs(30)
         );
         assert_eq!(
-            daemon_response_timeout_for(true, false, None, None),
+            daemon_response_timeout_for(true, false, None, None).budget,
             Duration::from_secs(330)
         );
         assert_eq!(
-            daemon_response_timeout_for(true, false, Some("90"), Some("450")),
+            daemon_response_timeout_for(true, false, Some("90"), Some("450")).budget,
             Duration::from_secs(90)
         );
     }
@@ -1641,18 +2611,23 @@ mod bounded_ipc_tests {
             let mut probes = 0;
             let mut waits = 0;
             let outcome = wait_for_restart_admission(
-                async || {
+                || {
                     probes += 1;
-                    match script.pop_front().unwrap_or(Some(true)) {
+                    let result = match script.pop_front().unwrap_or(Some(true)) {
                         Some(closed) => Ok(closed),
                         None => Err(anyhow::anyhow!("socket missing")),
-                    }
+                    };
+                    std::future::ready(result)
                 },
                 Duration::from_millis(bound_ms),
                 Duration::from_millis(1),
-                || waits += 1,
+                || {
+                    waits += 1;
+                    Ok(())
+                },
             )
-            .await;
+            .await
+            .unwrap();
             (outcome, probes, waits)
         }
         // Open at once: no wait.
@@ -1678,6 +2653,56 @@ mod bounded_ipc_tests {
         assert_eq!(
             run(&[Some(true)], 0).await,
             (RestartAdmissionWait::StillClosed, 1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_admission_wait_bounds_a_stalled_probe_after_observing_closed() {
+        let mut probes = 0;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_restart_admission(
+                || {
+                    probes += 1;
+                    let first = probes == 1;
+                    async move {
+                        if first {
+                            Ok(true)
+                        } else {
+                            std::future::pending::<anyhow::Result<bool>>().await
+                        }
+                    }
+                },
+                Duration::from_millis(100),
+                Duration::ZERO,
+                || Ok(()),
+            ),
+        )
+        .await
+        .expect("a later stalled probe must not outlive the admission wait budget")
+        .unwrap();
+        assert_eq!(outcome, RestartAdmissionWait::StillClosed);
+        assert!((1..=2).contains(&probes));
+    }
+
+    #[tokio::test]
+    async fn restart_admission_wait_stops_on_unrecorded_wait_ownership() {
+        let mut probes = 0;
+        let error = wait_for_restart_admission(
+            || {
+                probes += 1;
+                std::future::ready(Ok(true))
+            },
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+            || anyhow::bail!("durable heartbeat failed"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("durable heartbeat failed"));
+        assert_eq!(
+            probes, 1,
+            "unrecorded ownership must stop before another wait"
         );
     }
 }

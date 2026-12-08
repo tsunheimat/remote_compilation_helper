@@ -133,7 +133,9 @@ impl Drop for CapturePins {
             return;
         }
         let Ok(mut store) = self.cas.store().lock() else {
-            eprintln!("rabsd: retaining compiler capture pins after poisoned store lock");
+            crate::edge::server::report_log_line(
+                "rabsd: retaining compiler capture pins after poisoned store lock",
+            );
             return;
         };
         // Check the class as well as the owner: even contradictory metadata
@@ -144,14 +146,16 @@ impl Drop for CapturePins {
                 if row.owner == self.owner && row.class == CAPTURE_PIN_CLASS
                     && row.root_key == digest_key(root))
             {
-                eprintln!("rabsd: retaining changed compiler capture pin {id:032x}");
+                crate::edge::server::report_log_line(&format!(
+                    "rabsd: retaining changed compiler capture pin {id:032x}"
+                ));
                 continue;
             }
             match release_pin_scoped(&mut *store, *id, &releaser) {
                 Ok(ReleaseOutcome::Released | ReleaseOutcome::AlreadyReleased) => {}
-                other => eprintln!(
+                other => crate::edge::server::report_log_line(&format!(
                     "rabsd: compiler capture pin {id:032x} release unconfirmed: {other:?}"
-                ),
+                )),
             }
         }
         // Drain old-incarnation custody only AFTER this capture's ordinary
@@ -161,12 +165,14 @@ impl Drop for CapturePins {
         // Failure retains unreconciled roots and cannot change compiler status
         // or undo a publication that has already acquired independent pins.
         match recovery::reconcile_page(&mut *store, &self.authority.coordinator) {
-            Ok(page) if page.released != 0 => eprintln!(
+            Ok(page) if page.released != 0 => crate::edge::server::report_log_line(&format!(
                 "rabsd: recovered {} fenced capture pins (scanned {}, complete {})",
                 page.released, page.scanned, page.complete
-            ),
+            )),
             Ok(_) => {}
-            Err(error) => eprintln!("rabsd: capture recovery incomplete: {error}"),
+            Err(error) => crate::edge::server::report_log_line(&format!(
+                "rabsd: capture recovery incomplete: {error}"
+            )),
         }
     }
 }
@@ -281,7 +287,7 @@ mod tests {
         let cas = Arc::new(mount_and_reconcile(dir.path()).unwrap());
         let first_source = dir.path().join("first.rlib");
         let second_source = dir.path().join("second.rlib");
-        let bytes = vec![19; 3 * 65536 + 7];
+        let bytes = crate::test_util::closed_rlib_fixture(&vec![19; 3 * 65536 + 7]);
         std::fs::write(&first_source, &bytes).unwrap();
         std::fs::write(&second_source, &bytes).unwrap();
         let mut first = CapturePins::new(Arc::clone(&cas), &authority(41));
@@ -316,9 +322,10 @@ mod tests {
         let dir = crate::test_util::private_tempdir();
         let cas = Arc::new(mount_and_reconcile(dir.path()).unwrap());
         let source = dir.path().join("caller.rlib");
-        std::fs::write(&source, b"original compiler artifact").unwrap();
+        let bytes = crate::test_util::closed_rlib_fixture(b"original compiler artifact");
+        std::fs::write(&source, &bytes).unwrap();
         let digest = rabs_cas::digest_set::digest_set(
-            b"original compiler artifact",
+            &bytes,
             rabs_cas::digest_set::DigestRequest::default(),
             None,
         )
@@ -352,6 +359,81 @@ mod tests {
     }
 
     #[test]
+    fn compiler_archive_capture_records_only_validated_exact_bytes() {
+        use crate::coord::native_archives::require_manifest;
+        use rabs_cas::digest_set::{DigestRequest, digest_set};
+        use rabs_protocol::result_identity::ObjectId;
+
+        let dir = crate::test_util::private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(&dir.path().join("cas")).unwrap());
+        let source = dir.path().join("libnative.rlib");
+        let mut pins = CapturePins::new(Arc::clone(&cas), &authority(1));
+        let manifest = |object: TypedDigest| {
+            let mut manifest = rabs_cas::test_support::sample_manifest();
+            manifest.logical_outputs = vec![LogicalOutput {
+                role: OutputRole::Materializable,
+                virtual_path: RawBytes::from("libnative.rlib"),
+                object: ObjectId(object),
+            }];
+            manifest
+        };
+
+        for bytes in [
+            b"!<thin>\n".as_slice(),
+            b"INPUT(/outside/native.o)\n".as_slice(),
+            b"opaque successful compiler output".as_slice(),
+        ] {
+            std::fs::write(&source, bytes).unwrap();
+            let object = digest_set(bytes, DigestRequest::default(), None)
+                .unwrap()
+                .atp_content_id;
+            let error = put_output(&cas, &source, 1 << 20, &mut pins).unwrap_err();
+            assert!(error.contains("output native closure"), "{error}");
+            assert!(
+                pins.held.is_empty(),
+                "invalid archive created capture custody"
+            );
+            let mut store = cas.store().lock().unwrap();
+            assert!(store.object_locations(&object).unwrap().is_empty());
+            assert!(!store.object_durably_located(&object).unwrap());
+            assert!(require_manifest(&mut *store, &manifest(object)).is_err());
+        }
+
+        let mut previous = None;
+        for marker in [
+            b"first generation".as_slice(),
+            b"changed generation".as_slice(),
+        ] {
+            let bytes = crate::test_util::closed_rlib_fixture(marker);
+            std::fs::write(&source, &bytes).unwrap();
+            let object = digest_set(&bytes, DigestRequest::default(), None)
+                .unwrap()
+                .atp_content_id;
+            assert!(
+                require_manifest(&mut *cas.store().lock().unwrap(), &manifest(object.clone()))
+                    .is_err()
+            );
+            let captured = put_output(&cas, &source, 1 << 20, &mut pins).unwrap();
+            assert_eq!(captured.digest, object);
+            let mut store = cas.store().lock().unwrap();
+            require_manifest(&mut *store, &manifest(object.clone())).unwrap();
+            assert!(store.object_durably_located(&object).unwrap());
+            assert!(
+                store
+                    .published_manifest_key(&authority(1).action_key)
+                    .unwrap()
+                    .is_none()
+            );
+            if let Some(previous) = previous.replace(object) {
+                // Content evidence survives replacement of the compiler path,
+                // but cannot authorize the replacement's different digest.
+                require_manifest(&mut *store, &manifest(previous)).unwrap();
+            }
+        }
+        assert_eq!(pins.held.len(), 2);
+    }
+
+    #[test]
     fn publication_protection_survives_capture_release() {
         let dir = crate::test_util::private_tempdir();
         let cas = Arc::new(mount_and_reconcile(dir.path()).unwrap());
@@ -382,6 +464,64 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .released
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stalled_capture_notice_releases_store_and_only_owned_pins() {
+        crate::controlled_output::with_stalled_stderr(
+            concat!(
+                module_path!(),
+                "::stalled_capture_notice_releases_store_and_only_owned_pins"
+            ),
+            || {
+                use rabs_cas::metadata_store::{RusqliteEngine, SqlEngine, SqlValue};
+
+                let dir = crate::test_util::private_tempdir();
+                let cas = Arc::new(mount_and_reconcile(dir.path()).unwrap());
+                let mut pins = CapturePins::new(Arc::clone(&cas), &authority(1));
+                put_bytes(&cas, b"first captured output", &mut pins).unwrap();
+                put_bytes(&cas, b"second captured output", &mut pins).unwrap();
+                let (&changed_id, changed_root) = pins.held.first_key_value().unwrap();
+                let changed_root = changed_root.clone();
+                let (&owned_id, owned_root) = pins.held.last_key_value().unwrap();
+                let owned_root = owned_root.clone();
+                assert_ne!(changed_id, owned_id);
+                // Change the first durable row, not the destructor's in-memory
+                // ownership. It must be retained while the later owned pin is
+                // released even when the retention notice cannot be consumed.
+                assert_eq!(
+                    {
+                        let _store = cas.store().lock().unwrap();
+                        let mut engine =
+                            RusqliteEngine::open(&cas.cas_root().join("meta.sqlite")).unwrap();
+                        engine
+                            .execute(
+                                "UPDATE pins SET owner = ?1 WHERE id_hex = ?2",
+                                &[
+                                    SqlValue::Text("changed-owner".into()),
+                                    SqlValue::Text(format!("{changed_id:032x}")),
+                                ],
+                            )
+                            .unwrap()
+                    },
+                    1
+                );
+                drop(pins);
+                let mut store = cas
+                    .store()
+                    .try_lock()
+                    .expect("capture released the CAS lock");
+                let changed = store.pin_row(changed_id).unwrap().unwrap();
+                assert_eq!(changed.owner, "changed-owner");
+                assert!(!changed.released);
+                assert!(store.pin_row(owned_id).unwrap().unwrap().released);
+                drop(store);
+                let candidates = collectible(&cas);
+                assert!(!candidates.contains(&digest_key(&changed_root)));
+                assert!(candidates.contains(&digest_key(&owned_root)));
+            },
         );
     }
 
@@ -467,14 +607,15 @@ mod tests {
         use std::io::Write;
         let dir = crate::test_util::private_tempdir();
         let source = dir.path().join("libstream.rlib");
-        let chunk = [123_u8; 64 * 1024];
-        let size = 17 * chunk.len() as u64 + 3;
+        let mut marker = vec![123_u8; 17 * 64 * 1024];
+        marker.extend_from_slice(b"end");
+        let bytes = crate::test_util::closed_rlib_fixture(&marker);
+        let size = bytes.len() as u64;
         {
             let mut file = std::fs::File::create(&source).unwrap();
-            for _ in 0..17 {
-                file.write_all(&chunk).unwrap();
+            for chunk in bytes.chunks(64 * 1024) {
+                file.write_all(chunk).unwrap();
             }
-            file.write_all(b"end").unwrap();
         }
         let cas = Arc::new(mount_and_reconcile(&dir.path().join("cas")).unwrap());
         let mut first = CapturePins::new(Arc::clone(&cas), &authority(1));

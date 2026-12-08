@@ -1246,6 +1246,27 @@ mod linux {
         }
     }
 
+    async fn wait_for_pty(master: &File, interest: rustix::event::PollFlags) -> io::Result<()> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        loop {
+            let mut descriptors = [PollFd::new(master, interest)];
+            match poll(&mut descriptors, Some(&Timespec::default())) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => {}
+                Ok(_) => {
+                    if descriptors[0].revents().contains(PollFlags::NVAL) {
+                        return Err(rustix::io::Errno::BADF.into());
+                    }
+                    // Read/write reports EOF or EIO for a retired slave. Return
+                    // those readiness events so the owner can finish draining.
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
     // The broker becomes a session/group leader, then acquires a controlling
     // terminal in pure safe Rust. Its workload starts in that same owned process
     // group; a command may subsequently leave it. Never fork into a second session.
@@ -1334,8 +1355,6 @@ mod linux {
             let flags = fcntl_getfl(&master)?;
             fcntl_setfl(&master, flags | OFlags::NONBLOCK)?;
             let master_file = File::from(master);
-            #[allow(deprecated)]
-            let async_master = tokio::io::unix::AsyncFd::new(master_file)?;
 
             let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
             let _ = std::thread::Builder::new()
@@ -1376,11 +1395,11 @@ mod linux {
 
             while master_open {
                 tokio::select! {
-                    guard = async_master.readable() => {
-                        let mut guard = guard?;
+                    ready = wait_for_pty(&master_file, rustix::event::PollFlags::IN) => {
+                        ready?;
                         let mut buf = [0u8; 64 * 1024];
                         loop {
-                            let mut reader: &File = guard.get_inner();
+                            let mut reader: &File = &master_file;
                             match reader.read(&mut buf) {
                                 Ok(0) => {
                                     master_open = false;
@@ -1390,7 +1409,6 @@ mod linux {
                                     write_out(&buf[..n])?;
                                 }
                                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                                    guard.clear_ready();
                                     break;
                                 }
                                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1402,20 +1420,19 @@ mod linux {
                             }
                         }
                     }
-                    guard = async_master.writable(), if !pending_input.is_empty() => {
-                        let mut guard = guard?;
+                    ready = wait_for_pty(&master_file, rustix::event::PollFlags::OUT), if !pending_input.is_empty() => {
+                        ready?;
                         loop {
                             if pending_input.is_empty() {
                                 break;
                             }
-                            let mut writer: &File = guard.get_inner();
+                            let mut writer: &File = &master_file;
                             match writer.write(&pending_input) {
                                 Ok(0) => break,
                                 Ok(n) => {
                                     pending_input.drain(..n);
                                 }
                                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                                    guard.clear_ready();
                                     break;
                                 }
                                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1434,7 +1451,7 @@ mod linux {
                                 stdin_open = false;
                                 // Canonical VEOF first flushes a partial line; a second VEOF
                                 // makes the next read return zero. Do not invent bytes in raw mode.
-                                if let Ok(attrs) = rustix::termios::tcgetattr(async_master.get_ref())
+                                if let Ok(attrs) = rustix::termios::tcgetattr(&master_file)
                                     && attrs
                                         .local_modes
                                         .contains(rustix::termios::LocalModes::ICANON)
@@ -1452,7 +1469,7 @@ mod linux {
                         // Drain any remaining buffered slave bytes before closing master.
                         let mut buf = [0u8; 64 * 1024];
                         loop {
-                            let mut reader: &File = async_master.get_ref();
+                            let mut reader: &File = &master_file;
                             match reader.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(n) => write_out(&buf[..n])?,
@@ -1470,7 +1487,7 @@ mod linux {
                     }
                     _ = resize.recv() => {
                         if let Ok(winsize) = rustix::termios::tcgetwinsize(io::stdin()) {
-                            let _ = rustix::termios::tcsetwinsize(async_master.get_ref(), winsize);
+                            let _ = rustix::termios::tcsetwinsize(&master_file, winsize);
                         }
                     }
                     _ = interrupt.recv() => {}
@@ -1483,7 +1500,7 @@ mod linux {
                 Some(s) => s,
                 None => child.wait().await?,
             };
-            drop(async_master);
+            drop(master_file);
             drop(test_stream);
 
             if let Some(sig) = status.signal() {

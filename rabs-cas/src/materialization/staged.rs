@@ -3,8 +3,9 @@
 //! Selection and installation require metadata access; private copying does not.
 //! A selected location is NOT serving authority. Callers must retain destination
 //! ownership and recheck their action/release/lease gates after staging. This
-//! layer additionally rechecks logical quarantine and the selected raw location
-//! before publishing any prepared file. It never installs unverified bytes.
+//! layer additionally persists observed replica corruption, then rechecks logical
+//! quarantine and the selected raw location before publishing any prepared file.
+//! It never installs unverified bytes.
 
 use super::{
     ActionMaterializationReceipt, ActionMaterializeFailure, MaterializationMode, MaterializeError,
@@ -61,6 +62,7 @@ struct PrivateStage {
     path: PathBuf,
     file: Option<File>,
     identity: Option<Identity>,
+    installed: bool,
 }
 
 impl PrivateStage {
@@ -94,7 +96,7 @@ impl PrivateStage {
             match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
                 Ok(()) => {
                     use rustix::fs::{Mode, OFlags, open};
-                    let directory_file = open(
+                    let directory_file = match open(
                         &directory,
                         OFlags::RDONLY
                             | OFlags::DIRECTORY
@@ -102,13 +104,22 @@ impl PrivateStage {
                             | OFlags::NOFOLLOW
                             | OFlags::NONBLOCK,
                         Mode::empty(),
-                    )
-                    .map(File::from)
-                    .map_err(|error| io_err("open-stage-dir")(error.into()))?;
-                    let held = directory_file
-                        .metadata()
-                        .map_err(io_err("stat-stage-dir"))?;
+                    ) {
+                        Ok(fd) => File::from(fd),
+                        Err(error) => {
+                            let _ = std::fs::remove_dir(&directory);
+                            return Err(io_err("open-stage-dir")(error.into()));
+                        }
+                    };
+                    let held = match directory_file.metadata() {
+                        Ok(meta) => meta,
+                        Err(error) => {
+                            let _ = std::fs::remove_dir(&directory);
+                            return Err(io_err("stat-stage-dir")(error));
+                        }
+                    };
                     if held.mode() & 0o077 != 0 {
+                        let _ = std::fs::remove_dir(&directory);
                         return Err(io_err("private-stage-dir")(std::io::Error::other(
                             "staging directory is not private",
                         )));
@@ -120,10 +131,13 @@ impl PrivateStage {
                         path,
                         file: None,
                         identity: None,
+                        installed: false,
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(io_err("create-stage-dir")(error)),
+                Err(error) => {
+                    return Err(io_err("create-stage-dir")(error));
+                }
             }
         }
         Err(io_err("create-stage-dir")(std::io::Error::other(
@@ -180,6 +194,79 @@ impl PrivateStage {
         }
         Ok(())
     }
+
+    fn install_new(&mut self, destination: &Path) -> std::io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{AtFlags, Mode, OFlags, linkat, open, openat, unlinkat};
+            let parent = destination.parent().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "destination has no parent",
+                )
+            })?;
+            let name = destination.file_name().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "destination has no name")
+            })?;
+            let directory = open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let file = self
+                .file
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("no prepared descriptor"))?;
+            file.sync_all()?;
+            // Link only the verified private copy, never the CAS object. The
+            // kernel enforces absence atomically on NFS as well as local Unix
+            // filesystems. Removing the private name leaves a single mutable
+            // subscriber file with the prepared inode, mode and timestamps.
+            if let Err(error) = linkat(
+                &self.directory_file,
+                "object",
+                &directory,
+                name,
+                AtFlags::empty(),
+            ) {
+                // A remote filesystem can commit the link before its reply is
+                // lost. A bounded, no-follow read can confirm that exact inode;
+                // a different or unreadable destination remains a refusal.
+                let target = openat(
+                    &directory,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                    Mode::empty(),
+                )
+                .map(File::from);
+                let confirmed = target.and_then(|target| {
+                    let held = file.metadata().map_err(|_| error)?;
+                    let named = target.metadata().map_err(|_| error)?;
+                    Ok(named.is_file() && (named.dev(), named.ino()) == (held.dev(), held.ino()))
+                });
+                if confirmed != Ok(true) {
+                    return Err(error.into());
+                }
+            }
+            // Once the name is exposed, any later sync/unlink failure must
+            // report this output in the installed prefix and retain evidence.
+            self.installed = true;
+            File::from(directory).sync_all()?;
+            // Closing the source descriptor before unlink avoids an NFS
+            // silly-rename that would retain a second link to the output.
+            self.file.take();
+            unlinkat(&self.directory_file, "object", AtFlags::empty())?;
+            self.directory_file.sync_all()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = destination;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "atomic absent-output installation is unsupported on this platform",
+            ))
+        }
+    }
 }
 
 impl Drop for PrivateStage {
@@ -187,9 +274,10 @@ impl Drop for PrivateStage {
         if self.directory_current().is_err() {
             return;
         }
-        // On success the file was renamed out. On failure remove only a
-        // retained, unchanged inode; unexpected entries preserve the directory.
-        if self.identity.is_some() && self.verify().is_ok() {
+        // A successful publication removes the private name. On failure,
+        // remove only an unexposed unchanged inode. An exposed result or an
+        // unexpected entry preserves any remaining private evidence.
+        if !self.installed && self.identity.is_some() && self.verify().is_ok() {
             self.file.take();
             let _ = std::fs::remove_file(&self.path);
         }
@@ -241,26 +329,36 @@ pub struct SelectedActionOutputs {
 }
 
 /// A staging failure retains the exact object/location attribution needed to
-/// durably quarantine a corrupt replica. The caller must settle it under the
+/// durably quarantine every corrupt replica. The caller must settle it under the
 /// original store lock before returning the failure. No destination was installed.
 #[derive(Debug)]
 pub struct PreparationFailure {
     error: MaterializeError,
-    // Only corruption failures carry this attribution. Keep the cold payload
-    // off the success-path Result without discarding its quarantine identity.
-    corrupt: Option<Box<(TypedDigest, String)>>,
+    corrupt: Vec<(TypedDigest, String)>,
+}
+
+fn quarantine_locations(
+    store: &mut dyn RabsMetadataStore,
+    corrupt: &[(TypedDigest, String)],
+) -> Result<(), MaterializeError> {
+    let mut failure = None;
+    for (object, path) in corrupt {
+        if let Err(error) = store.set_location_quarantined(object, path, true) {
+            // Keep trying the other observed locations even if one update is
+            // unavailable. No destination may be exposed after ANY failure.
+            failure.get_or_insert_with(|| MaterializeError::Store(format!("{error:?}")));
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 impl PreparationFailure {
     /// Persist corruption containment, then return the original typed error.
     /// An unavailable quarantine write takes precedence over an ordinary error.
     pub fn settle(self, store: &mut dyn RabsMetadataStore) -> ActionMaterializeFailure {
-        let mut error = self.error;
-        if let Some((object, path)) = self.corrupt.map(|attribution| *attribution)
-            && let Err(failure) = store.set_location_quarantined(&object, &path, true)
-        {
-            error = MaterializeError::Store(format!("{failure:?}"));
-        }
+        let error = quarantine_locations(store, &self.corrupt)
+            .err()
+            .unwrap_or(self.error);
         ActionMaterializeFailure {
             installed: Vec::new(),
             error,
@@ -317,77 +415,127 @@ impl SelectedActionOutputs {
         })
     }
 
+    /// Partition a completely selected action before any payload staging.
+    /// When declared metadata exists, it and every declared dep-info output
+    /// enter the head: rustc can announce dep-info before metadata. All selected
+    /// outputs retain their exact locations, ordering, copy mode and freshness.
+    /// Without metadata, the original complete selection remains unchanged.
+    ///
+    /// This grants no early exposure authority. The caller must retain its
+    /// reservation for the COMPLETE destination set across both phases, recheck
+    /// the committed action and serving gates before each installation, and
+    /// treat any failure after exposing metadata as a terminal delivery failure.
+    /// The tail has been namespace/location-validated, but its bytes have not
+    /// been read or copied and may still fail verification when staged.
+    #[must_use]
+    pub fn split_metadata(self) -> (Option<Self>, Self) {
+        if !self
+            .selected
+            .iter()
+            .any(|output| output.output.role == OutputRole::ProvisionalMetadata)
+        {
+            return (None, self);
+        }
+        let (metadata, remainder) = self.selected.into_iter().partition(|output| {
+            matches!(
+                output.output.role,
+                OutputRole::ProvisionalMetadata | OutputRole::DepInfo
+            )
+        });
+        (
+            Some(Self {
+                selected: metadata,
+                mode: self.mode,
+                freshness: self.freshness,
+            }),
+            Self {
+                selected: remainder,
+                mode: self.mode,
+                freshness: self.freshness,
+            },
+        )
+    }
+
+    /// Whether this selection owns no outputs, including an empty phase tail.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty()
+    }
+
     /// Copy, hash, derive and freshness-stamp private files WITHOUT metadata
     /// access. The existing materializer is the sole byte-verification/CoW path.
-    /// Retain the returned owner until the caller rechecks action authority.
+    /// Both results retain every observed corrupt location. On success, call
+    /// [`PreparedActionOutputs::settle_corruption`] under the metadata lock before
+    /// any later authority refusal can discard the owner. On failure, call
+    /// [`PreparationFailure::settle`]. Installation also settles defensively.
     pub fn stage(
         self,
         prepare: &impl Fn(&PlannedActionOutput, &File) -> std::io::Result<()>,
     ) -> Result<PreparedActionOutputs, PreparationFailure> {
-        let started = Instant::now();
-        let mut prepared = Vec::with_capacity(self.selected.len());
-        for selected in self.selected {
-            let output = selected.output;
-            let parent = output
-                .destination
-                .parent()
-                .ok_or_else(|| PreparationFailure {
-                    error: MaterializeError::UnsafeDestination {
+        let mut out = PreparedActionOutputs {
+            prepared: Vec::with_capacity(self.selected.len()),
+            started: Instant::now(),
+            corrupt: Vec::new(),
+        };
+        let result = (|| -> Result<(), MaterializeError> {
+            for selected in self.selected {
+                let output = selected.output;
+                let parent = output.destination.parent().ok_or_else(|| {
+                    MaterializeError::UnsafeDestination {
                         path: output.destination.to_string_lossy().into_owned(),
-                    },
-                    corrupt: None,
+                    }
                 })?;
-            let mut last = MaterializeError::NoUsableCopy {
-                object: digest_key(&output.object),
-            };
-            let mut ready = None;
-            for source in selected.locations {
-                let mut stage =
-                    PrivateStage::create(parent).map_err(|error| PreparationFailure {
-                        error,
-                        corrupt: None,
-                    })?;
-                let result = copy_verified(
-                    &source,
-                    &output.object,
-                    &digest_key(&output.object),
-                    &stage.directory,
-                    &stage.path,
-                    self.mode,
-                    &|file| {
-                        prepare(&output, file)?;
-                        file.set_modified(self.freshness)
-                    },
-                );
-                match result {
-                    Ok((bytes, _)) => {
-                        stage.retain().map_err(|error| PreparationFailure {
-                            error,
-                            corrupt: None,
-                        })?;
-                        ready = Some(PreparedOutput {
-                            output: output.clone(),
-                            source,
-                            bytes,
-                            stage,
-                        });
-                        break;
+                let mut last = MaterializeError::NoUsableCopy {
+                    object: digest_key(&output.object),
+                };
+                let mut corruption = None;
+                let mut ready = None;
+                for source in selected.locations {
+                    let mut stage = PrivateStage::create(parent)?;
+                    let result = copy_verified(
+                        &source,
+                        &output.object,
+                        &digest_key(&output.object),
+                        &stage.directory,
+                        &stage.path,
+                        self.mode,
+                        &|file| {
+                            prepare(&output, file)?;
+                            file.set_modified(self.freshness)
+                        },
+                    );
+                    match result {
+                        Ok((bytes, _)) => {
+                            stage.retain()?;
+                            ready = Some(PreparedOutput {
+                                output: output.clone(),
+                                source,
+                                bytes,
+                                stage,
+                            });
+                            break;
+                        }
+                        Err(error @ MaterializeError::ContentMismatch { .. }) => {
+                            out.corrupt.push((output.object.clone(), source));
+                            corruption.get_or_insert(error);
+                        }
+                        Err(error @ MaterializeError::Unreadable { .. }) => last = error,
+                        // Destination writes and subscriber derivation must
+                        // stop, rather than run again against another replica.
+                        Err(error) => return Err(error),
                     }
-                    Err(error @ MaterializeError::ContentMismatch { .. }) => {
-                        return Err(PreparationFailure {
-                            error,
-                            corrupt: Some(Box::new((output.object.clone(), source))),
-                        });
-                    }
-                    Err(error) => last = error,
                 }
+                out.prepared.push(ready.ok_or(corruption.unwrap_or(last))?);
             }
-            prepared.push(ready.ok_or(PreparationFailure {
-                error: last,
-                corrupt: None,
-            })?);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            return Err(PreparationFailure {
+                error,
+                corrupt: std::mem::take(&mut out.corrupt),
+            });
         }
-        Ok(PreparedActionOutputs { prepared, started })
+        Ok(out)
     }
 }
 
@@ -401,15 +549,40 @@ struct PreparedOutput {
 
 /// Verified private bytes, not serving permission. No public path or writable
 /// file handle is exposed. Dropping the owner abandons only its private staging.
+/// Settle observed corruption under the metadata lock before abandoning it.
 #[derive(Debug)]
 pub struct PreparedActionOutputs {
     prepared: Vec<PreparedOutput>,
     started: Instant,
+    corrupt: Vec<(TypedDigest, String)>,
+}
+
+impl Drop for PreparedActionOutputs {
+    fn drop(&mut self) {
+        while let Some(prepared) = self.prepared.pop() {
+            drop(prepared);
+        }
+    }
 }
 
 impl PreparedActionOutputs {
-    /// Recheck every quarantine/location and staged generation before the FIRST
-    /// destination write. The caller holds its store lock and destination claim
+    /// Persist every corrupt replica found while staging, without installing
+    /// outputs or granting serving authority. Call immediately after reacquiring
+    /// metadata access, BEFORE any later authority/cancellation check can discard
+    /// this owner. Installation repeats it defensively for direct callers.
+    /// A failed write retains the observations for an explicit retry.
+    pub fn settle_corruption(
+        &mut self,
+        store: &mut dyn RabsMetadataStore,
+    ) -> Result<(), MaterializeError> {
+        quarantine_locations(store, &self.corrupt)?;
+        self.corrupt.clear();
+        Ok(())
+    }
+
+    /// Persist observed corrupt replicas, then recheck every quarantine/location
+    /// and staged generation before the FIRST destination write.
+    /// The caller holds its store lock and destination claim
     /// across these checks and installation, after rerunning its serving gates.
     /// No payload reads or hashing occur here. A rename failure reports the exact
     /// installed prefix; it NEVER grants fallback execution authority.
@@ -417,6 +590,31 @@ impl PreparedActionOutputs {
         self,
         store: &mut dyn RabsMetadataStore,
     ) -> Result<ActionMaterializationReceipt, ActionMaterializeFailure> {
+        self.install_inner(store, false)
+    }
+
+    /// Install only into absent destinations, atomically refusing any file,
+    /// directory or symlink that appeared after selection or private staging.
+    /// This preserves a fresh-output action's negative input fact. As with
+    /// `install`, a failure reports the exact installed prefix and grants no
+    /// fallback permission; the caller must retain its destination ownership.
+    pub fn install_new(
+        self,
+        store: &mut dyn RabsMetadataStore,
+    ) -> Result<ActionMaterializationReceipt, ActionMaterializeFailure> {
+        self.install_inner(store, true)
+    }
+
+    fn install_inner(
+        mut self,
+        store: &mut dyn RabsMetadataStore,
+        require_absent: bool,
+    ) -> Result<ActionMaterializationReceipt, ActionMaterializeFailure> {
+        self.settle_corruption(store)
+            .map_err(|error| ActionMaterializeFailure {
+                installed: Vec::new(),
+                error,
+            })?;
         for prepared in &self.prepared {
             let mut validate = || -> Result<(), MaterializeError> {
                 if !usable_locations(store, &prepared.output.object)?.contains(&prepared.source) {
@@ -434,12 +632,12 @@ impl PreparedActionOutputs {
         let mut installed = Vec::with_capacity(self.prepared.len());
         let mut head_nanos = 0;
         let mut tail_started = None;
-        for prepared in self.prepared {
+        for prepared in &mut self.prepared {
             if prepared.output.role != OutputRole::ProvisionalMetadata && tail_started.is_none() {
                 tail_started = Some(Instant::now());
             }
             let began = Instant::now();
-            if let Err(error) = prepared.stage.verify().and_then(|()| {
+            let result = prepared.stage.verify().and_then(|()| {
                 // Only the final, authorized installation may create the
                 // subscriber namespace. Failed renames retain the exact prefix.
                 let parent = prepared.output.destination.parent().ok_or_else(|| {
@@ -448,23 +646,34 @@ impl PreparedActionOutputs {
                     }
                 })?;
                 std::fs::create_dir_all(parent).map_err(io_err("create-destination-dir"))?;
-                std::fs::rename(&prepared.stage.path, &prepared.output.destination)
-                    .map_err(io_err("rename-into-place"))
-            }) {
+                if require_absent {
+                    prepared
+                        .stage
+                        .install_new(&prepared.output.destination)
+                        .map_err(io_err("publish-new-into-place"))
+                } else {
+                    std::fs::rename(&prepared.stage.path, &prepared.output.destination)
+                        .map_err(io_err("rename-into-place"))
+                }
+            });
+            if result.is_ok() || prepared.stage.installed {
+                prepared.stage.installed = true;
+                if prepared.output.role == OutputRole::ProvisionalMetadata {
+                    // Include staging and the caller's authorization handoff, not
+                    // just the cheap rename. This is not an early-metadata stream.
+                    head_nanos = self.started.elapsed().as_nanos();
+                }
+                installed.push(OutputMaterialized {
+                    role: prepared.output.role,
+                    virtual_path: std::mem::take(&mut prepared.output.virtual_path),
+                    destination: std::mem::take(&mut prepared.output.destination),
+                    bytes: prepared.bytes,
+                    nanos: began.elapsed().as_nanos(),
+                });
+            }
+            if let Err(error) = result {
                 return Err(ActionMaterializeFailure { installed, error });
             }
-            if prepared.output.role == OutputRole::ProvisionalMetadata {
-                // Include staging and the caller's authorization handoff, not
-                // just the cheap rename. This is not an early-metadata stream.
-                head_nanos = self.started.elapsed().as_nanos();
-            }
-            installed.push(OutputMaterialized {
-                role: prepared.output.role,
-                virtual_path: prepared.output.virtual_path,
-                destination: prepared.output.destination,
-                bytes: prepared.bytes,
-                nanos: began.elapsed().as_nanos(),
-            });
         }
         Ok(ActionMaterializationReceipt {
             total_nanos: self.started.elapsed().as_nanos(),
@@ -477,3 +686,6 @@ impl PreparedActionOutputs {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod metadata_pipeline_tests;

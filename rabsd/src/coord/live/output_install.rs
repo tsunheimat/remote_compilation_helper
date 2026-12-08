@@ -33,6 +33,7 @@ pub(super) struct PreparedOutputs {
     dep_info: BTreeMap<PathBuf, DerivedDepInfo>,
     freshness: SystemTime,
     action_key: String,
+    require_absent: bool,
 }
 
 fn preparation(path: &Path, reason: impl ToString) -> ServeError {
@@ -44,7 +45,10 @@ fn preparation(path: &Path, reason: impl ToString) -> ServeError {
 
 fn expected_paths(expected: &ExpectedOutputs) -> Option<&BTreeSet<String>> {
     match expected {
-        ExpectedOutputs::Exactly(paths) | ExpectedOutputs::WithDepInfo { paths, .. } => Some(paths),
+        ExpectedOutputs::Exactly(paths)
+        | ExpectedOutputs::NewExactly(paths)
+        | ExpectedOutputs::WithDepInfo { paths, .. }
+        | ExpectedOutputs::CanonicalCargo { paths, .. } => Some(paths),
         ExpectedOutputs::WhateverWasCommitted => None,
     }
 }
@@ -60,8 +64,10 @@ type DirectoryMappings = Vec<(Vec<u8>, Vec<u8>)>;
 /// For example, `dep_info_mappings: [[".", "/home/agent/project"]]` resolves
 /// `src/lib.rs` and `target/debug/libcrate.rlib` in that subscriber only.
 fn directory_mappings(expected: &ExpectedOutputs) -> Result<DirectoryMappings, String> {
-    let ExpectedOutputs::WithDepInfo { mappings, .. } = expected else {
-        return Ok(Vec::new());
+    let mappings = match expected {
+        ExpectedOutputs::WithDepInfo { mappings, .. }
+        | ExpectedOutputs::CanonicalCargo { mappings, .. } => mappings,
+        _ => return Ok(Vec::new()),
     };
     if mappings.len() > MAX_MAPPINGS {
         return Err("too many dep-info mappings".into());
@@ -90,6 +96,11 @@ fn directory_mappings(expected: &ExpectedOutputs) -> Result<DirectoryMappings, S
     };
     let mut unique = BTreeMap::new();
     for (canonical, subscriber) in mappings {
+        if canonical.as_slice() == b"."
+            && matches!(expected, ExpectedOutputs::CanonicalCargo { .. })
+        {
+            return Err("canonical Cargo I/O mappings must name complete namespace roots".into());
+        }
         let canonical = if canonical.as_slice() == b"." {
             canonical.clone()
         } else {
@@ -113,6 +124,75 @@ fn directory_mappings(expected: &ExpectedOutputs) -> Result<DirectoryMappings, S
     let mut mappings: Vec<_> = unique.into_iter().collect();
     mappings.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
     Ok(mappings)
+}
+
+/// Translate a canonical dep-info token for coordinator I/O only. Resolve
+/// relative paths against the explicit compiler cwd, then normalize within the
+/// selected retained root. Parent components cannot escape that root even
+/// temporarily. The original .d bytes are never changed by this projection.
+fn canonical_io_path(
+    token: &[u8],
+    working_directory: &[u8],
+    mappings: &DirectoryMappings,
+) -> Result<PathBuf, String> {
+    if working_directory.len() > MAX_MAPPING_PATH_BYTES
+        || !working_directory.starts_with(b"/__rabs/")
+        || working_directory
+            .iter()
+            .any(|byte| matches!(byte, 0 | b'\n' | b'\r' | b'\t' | b':'))
+        || working_directory
+            .split(|byte| *byte == b'/')
+            .skip(1)
+            .any(|part| part.is_empty() || part == b"." || part == b"..")
+        || !mappings.iter().any(|(source, _)| {
+            source.strip_suffix(b"/") == Some(working_directory)
+                || working_directory.starts_with(source)
+        })
+    {
+        return Err("canonical dep-info cwd is outside its retained normalized roots".into());
+    }
+    if token.is_empty()
+        || token
+            .iter()
+            .any(|byte| matches!(byte, 0 | b'\n' | b'\r' | b'\t'))
+    {
+        return Err("canonical dep-info contains an invalid path".into());
+    }
+    let absolute = if token.starts_with(b"/") {
+        std::borrow::Cow::Borrowed(token)
+    } else {
+        let mut absolute = working_directory.to_vec();
+        absolute.push(b'/');
+        absolute.extend_from_slice(token);
+        std::borrow::Cow::Owned(absolute)
+    };
+    let (source, backing) = mappings
+        .iter()
+        .find(|(source, _)| absolute.starts_with(source))
+        .ok_or("canonical dep-info path is outside its retained roots")?;
+    let mut components = Vec::new();
+    for component in absolute[source.len()..].split(|byte| *byte == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => {
+                components
+                    .pop()
+                    .ok_or("canonical dep-info path escapes its retained root")?;
+            }
+            component => components.push(component),
+        }
+    }
+    if components.is_empty() {
+        return Err("canonical dep-info path does not name a file".into());
+    }
+    let mut projected = backing.clone();
+    for (index, component) in components.into_iter().enumerate() {
+        if index != 0 {
+            projected.push(b'/');
+        }
+        projected.extend_from_slice(component);
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(projected)))
 }
 
 /// Bound the rendered expansion BEFORE derivation allocates replacement tokens.
@@ -291,8 +371,9 @@ pub(super) fn prepare(
         ));
     }
 
-    // Every .d is byte-verified and derived before ANY target output is installed.
-    // Only private scratch files are written on a derivation/input refusal.
+    // Every .d is byte-verified and its complete I/O contract checked before ANY
+    // target output is installed. Canonical Cargo keeps its original bytes;
+    // ordinary subscribers receive a private derivation. Refusal writes scratch only.
     let mut dep_info = BTreeMap::new();
     let mut total_derived_bytes = 0_usize;
     let mut freshness = SystemTime::now();
@@ -323,8 +404,18 @@ pub(super) fn prepare(
                 "canonical dep-info exceeds byte limit",
             ));
         }
-        let expanded = check_expansion(&canonical, &mappings)
-            .map_err(|error| preparation(&output.destination, error))?;
+        let canonical_cwd = match expected {
+            ExpectedOutputs::CanonicalCargo {
+                working_directory, ..
+            } => Some(working_directory),
+            _ => None,
+        };
+        let expanded = if canonical_cwd.is_some() {
+            canonical.len()
+        } else {
+            check_expansion(&canonical, &mappings)
+                .map_err(|error| preparation(&output.destination, error))?
+        };
         total_derived_bytes = total_derived_bytes
             .checked_add(expanded)
             .filter(|total| *total <= MAX_TOTAL_DEP_INFO_BYTES)
@@ -334,20 +425,40 @@ pub(super) fn prepare(
                     "complete dep-info set exceeds byte limit",
                 )
             })?;
-        let derived = derive_subscriber_dep_info(&canonical, &mappings)
-            .map_err(|error| preparation(&output.destination, error.reason))?;
-        if derived.bytes.len() != expanded {
-            return Err(preparation(
-                &output.destination,
-                "dep-info derivation size differs from the validated grammar",
-            ));
-        }
-        let parsed = parse_dep_info(&derived.bytes)
-            .map_err(|error| preparation(&output.destination, error.reason))?;
+        let (derived, parsed) = if canonical_cwd.is_some() {
+            let parsed = parse_dep_info(&canonical)
+                .map_err(|error| preparation(&output.destination, error.reason))?;
+            if render_dep_info(&parsed) != canonical {
+                return Err(preparation(
+                    &output.destination,
+                    "canonical dep-info is outside the lossless grammar",
+                ));
+            }
+            (None, parsed)
+        } else {
+            let derived = derive_subscriber_dep_info(&canonical, &mappings)
+                .map_err(|error| preparation(&output.destination, error.reason))?;
+            if derived.bytes.len() != expanded {
+                return Err(preparation(
+                    &output.destination,
+                    "dep-info derivation size differs from the validated grammar",
+                ));
+            }
+            let parsed = parse_dep_info(&derived.bytes)
+                .map_err(|error| preparation(&output.destination, error.reason))?;
+            (Some(derived), parsed)
+        };
+        let io_path = |bytes: Vec<u8>| -> Result<PathBuf, ServeError> {
+            match canonical_cwd {
+                Some(cwd) => canonical_io_path(&bytes, cwd, &mappings)
+                    .map_err(|error| preparation(&output.destination, error)),
+                None => Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes))),
+            }
+        };
         let mut declared_target_seen = false;
         for line in parsed.lines {
             if let DepInfoLine::Rule { target, deps } = line {
-                let target = PathBuf::from(std::ffi::OsString::from_vec(target));
+                let target = io_path(target)?;
                 let normalized: PathBuf = target
                     .components()
                     .filter(|part| *part != Component::CurDir)
@@ -364,7 +475,7 @@ pub(super) fn prepare(
                     ));
                 }
                 for dep in deps {
-                    let input = PathBuf::from(std::ffi::OsString::from_vec(dep));
+                    let input = io_path(dep)?;
                     // rustc reports `include_str!("../../README.md")` from
                     // `src/` as `<abs>/src/../../README.md`. Publication's
                     // closure check already proved such a read inside the
@@ -395,13 +506,16 @@ pub(super) fn prepare(
                 "dep-info has no declared output target",
             ));
         }
-        dep_info.insert(output.destination.clone(), derived);
+        if let Some(derived) = derived {
+            dep_info.insert(output.destination.clone(), derived);
+        }
     }
     Ok(Ok(PreparedOutputs {
         outputs,
         dep_info,
         freshness,
         action_key: digest_key(&manifest.action_key),
+        require_absent: matches!(expected, ExpectedOutputs::NewExactly(_)),
     }))
 }
 
@@ -409,20 +523,37 @@ pub(super) fn select_for_install(
     store: &mut dyn RabsMetadataStore,
     plan: &PreparedOutputs,
 ) -> Result<SelectedActionOutputs, ServeError> {
-    SelectedActionOutputs::select(
-        store,
-        &plan.outputs,
-        MaterializationMode::VerifiedCowReflink,
-        plan.freshness,
-    )
-    .map_err(ServeError::Materialize)
+    // Metadata-only results need prompt delivery. Probing CoW isolation and
+    // cloning each metadata file can cost more than copying its bytes.
+    // PrivateCopy still hashes every staged byte and retains the same guards.
+    // Keep verified CoW available for output sets containing archive payloads.
+    let mode = if plan.outputs.iter().all(|output| {
+        matches!(
+            output.role,
+            OutputRole::ProvisionalMetadata | OutputRole::DepInfo
+        )
+    }) {
+        MaterializationMode::PrivateCopy
+    } else {
+        MaterializationMode::VerifiedCowReflink
+    };
+    SelectedActionOutputs::select(store, &plan.outputs, mode, plan.freshness)
+        .map_err(ServeError::Materialize)
 }
 
+#[allow(clippy::result_large_err)]
 pub(super) fn stage_for_install(
     selected: SelectedActionOutputs,
     plan: &PreparedOutputs,
 ) -> Result<PreparedActionOutputs, PreparationFailure> {
     selected.stage(&|output, staged| {
+        // Receipts authorize early metadata from an already checked result;
+        // this independently validates the exact private archive bytes about
+        // to be installed after CAS copying and digest verification.
+        if output.virtual_path.as_bytes().ends_with(b".rlib") {
+            rabs_sandbox::native_archive::validate_rlib_native_closure_file(staged)
+                .map_err(std::io::Error::other)?;
+        }
         if let Some(derived) = plan.dep_info.get(&output.destination) {
             let mut staged = staged.try_clone()?;
             staged.rewind()?;
@@ -440,10 +571,71 @@ pub(super) fn settle_stage_failure(
     ServeError::Materialize(failure.settle(store))
 }
 
+/// Recheck every installed dep-info file before early artifact notification.
+/// Ordinary subscribers receive derived bytes, whose identity deliberately
+/// differs from the canonical CAS object. Canonical Cargo keeps the original.
+/// The coordinator calls this without its store lock and retains the complete
+/// destination reservation; no receipt or serving authority is created here.
+pub(super) fn verify_installed_dep_info(
+    plan: &PreparedOutputs,
+    installed: &[PathBuf],
+) -> Result<(), ServeError> {
+    use crate::edge::live_facts::read_stable;
+    use rabs_cas::digest_set::{DigestRequest, digest_set};
+
+    for output in plan
+        .outputs
+        .iter()
+        .filter(|output| output.role == OutputRole::DepInfo)
+    {
+        let path = &output.destination;
+        if !installed.contains(path) {
+            return Err(preparation(
+                path,
+                "dep-info is absent from the installed metadata head",
+            ));
+        }
+        let derived = plan.dep_info.get(path);
+        let limit = derived.map_or(MAX_DEP_INFO_BYTES, |derived| derived.bytes.len());
+        let (_, bytes) =
+            read_stable(path, limit as u64).map_err(|error| preparation(path, error))?;
+        let matches = match derived {
+            Some(derived) => bytes == derived.bytes,
+            None => {
+                digest_set(&bytes, DigestRequest::default(), None)
+                    .map_err(|error| preparation(path, format!("{error:?}")))?
+                    .atp_content_id
+                    == output.object
+            }
+        };
+        if !matches {
+            return Err(preparation(
+                path,
+                "installed dep-info differs from its prepared bytes",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn install_prepared(
     store: &mut dyn RabsMetadataStore,
     plan: &PreparedOutputs,
     prepared: PreparedActionOutputs,
+) -> Result<Vec<PathBuf>, ServeError> {
+    install_prepared_observed(store, plan, prepared, &mut |notice| {
+        // The caller retains the CAS store and destination reservation until
+        // installation returns. A stopped diagnostic consumer must not hold
+        // either owner, or prevent metadata readiness from reaching Cargo.
+        crate::edge::server::report_log_line(&notice.to_string());
+    })
+}
+
+fn install_prepared_observed(
+    store: &mut dyn RabsMetadataStore,
+    plan: &PreparedOutputs,
+    prepared: PreparedActionOutputs,
+    notice: &mut impl FnMut(&serde_json::Value),
 ) -> Result<Vec<PathBuf>, ServeError> {
     // Destination components can change while private bytes are staged without
     // the metadata lock. Recheck the complete namespace before any public mkdir
@@ -451,22 +643,27 @@ pub(super) fn install_prepared(
     for output in &plan.outputs {
         preflight_destination(&output.destination)?;
     }
-    let receipt = prepared.install(store).map_err(ServeError::Materialize)?;
-    for (destination, derived) in &plan.dep_info {
+    let receipt = if plan.require_absent {
+        prepared.install_new(store)
+    } else {
+        prepared.install(store)
+    }
+    .map_err(ServeError::Materialize)?;
+    for output in &receipt.installed {
+        let destination = &output.destination;
+        let Some(derived) = plan.dep_info.get(destination) else {
+            continue;
+        };
         // Digests distinguish canonical identity from subscriber derivation.
         // Never log raw dep-info or source/environment contents.
         // A diagnostic sink failure must not hide a completed installation.
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "{}",
-            serde_json::json!({
-                "kind": "rabs-dep-info-installed", "action_key": plan.action_key,
-                "contract": DEP_INFO_DERIVATION_CONTRACT,
-                "destination_bytes": destination.as_os_str().as_bytes(),
-                "canonical_sha256": derived.derivation.canonical_sha256,
-                "derived_sha256": derived.derivation.derived_sha256,
-            })
-        );
+        notice(&serde_json::json!({
+            "kind": "rabs-dep-info-installed", "action_key": plan.action_key,
+            "contract": DEP_INFO_DERIVATION_CONTRACT,
+            "destination_bytes": destination.as_os_str().as_bytes(),
+            "canonical_sha256": derived.derivation.canonical_sha256,
+            "derived_sha256": derived.derivation.derived_sha256,
+        }));
     }
     Ok(receipt
         .installed
@@ -704,8 +901,8 @@ mod tests {
         let outside = directory.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("tail.rlib"), b"unrelated library").unwrap();
-        let bytes = b"verified new output";
-        let object = digest_set(bytes, DigestRequest::default(), None)
+        let bytes = crate::test_util::closed_rlib_fixture(b"verified new output");
+        let object = digest_set(&bytes, DigestRequest::default(), None)
             .unwrap()
             .atp_content_id;
         let mut manifest = outputs_named(&[b"head.rmeta", b"late/tail.rlib"]);
@@ -853,5 +1050,405 @@ mod tests {
         canonical.push(b'\n');
         assert!(canonical.len() < MAX_DEP_INFO_BYTES);
         assert!(check_expansion(&canonical, &mappings).is_err());
+    }
+
+    #[test]
+    fn canonical_io_projection_resolves_only_inside_retained_roots() {
+        let contract = ExpectedOutputs::CanonicalCargo {
+            paths: BTreeSet::new(),
+            working_directory: b"/__rabs/workspace/member".to_vec(),
+            mappings: vec![
+                (b"/__rabs/workspace".to_vec(), b"/private/source".to_vec()),
+                (b"/__rabs/out/cargo".to_vec(), b"/private/target".to_vec()),
+            ],
+        };
+        let mappings = directory_mappings(&contract).unwrap();
+        let cwd = b"/__rabs/workspace/member";
+        for (logical, physical) in [
+            (&b"src/lib.rs"[..], "/private/source/member/src/lib.rs"),
+            (&b"../README.md"[..], "/private/source/README.md"),
+            (&b"src/../../README.md"[..], "/private/source/README.md"),
+            (
+                &b"/__rabs/out/cargo/debug/deps/libunit.rmeta"[..],
+                "/private/target/debug/deps/libunit.rmeta",
+            ),
+        ] {
+            assert_eq!(
+                canonical_io_path(logical, cwd, &mappings).unwrap(),
+                Path::new(physical)
+            );
+        }
+        for logical in [
+            &b"../../outside"[..],
+            b"/__rabs/workspace/../workspace/member/src/lib.rs",
+            b"/__rabs/workspace-other/src/lib.rs",
+            b"/unobserved/source.rs",
+            b"/__rabs/workspace",
+        ] {
+            assert!(
+                canonical_io_path(logical, cwd, &mappings).is_err(),
+                "{logical:?}"
+            );
+        }
+        assert!(canonical_io_path(b"src/lib.rs", b"/__rabs/unknown", &mappings).is_err());
+    }
+
+    #[test]
+    fn canonical_cargo_install_preserves_dep_info_and_uses_backing_input_freshness() {
+        use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, put_if_absent};
+        use rabs_cas::digest_set::{DigestRequest, digest_set};
+        use rabs_protocol::raw_bytes::RawBytes;
+        use rabs_protocol::result_identity::{LogicalOutput, ObjectId};
+
+        let directory = crate::test_util::private_tempdir();
+        let cas =
+            crate::janitor::store::mount_and_reconcile(&directory.path().join("cas")).unwrap();
+        let workspace = directory.path().join("source");
+        let target = directory.path().join("target");
+        std::fs::create_dir_all(workspace.join("member/src")).unwrap();
+        std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+        std::fs::write(workspace.join("member/src/lib.rs"), b"pub fn unit() {}\n").unwrap();
+        std::fs::write(workspace.join("README.md"), b"workspace documentation\n").unwrap();
+        let future = SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::open(workspace.join("README.md"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(future))
+            .unwrap();
+        let metadata = b"verified compiler metadata";
+        let dep_info = b"/__rabs/out/cargo/debug/deps/libunit.rmeta: src/lib.rs ../README.md\n\nsrc/lib.rs:\n../README.md:\n";
+        let put = |bytes: &[u8]| {
+            let id = digest_set(bytes, DigestRequest::default(), None)
+                .unwrap()
+                .atp_content_id;
+            put_if_absent(
+                cas.layout(),
+                &mut *cas.store().lock().unwrap(),
+                &id,
+                &mut &bytes[..],
+                PutLimits::default(),
+                DurabilityPolicy::FULL,
+            )
+            .unwrap();
+            ObjectId(id)
+        };
+        let mut manifest = rabs_cas::test_support::sample_manifest();
+        manifest.result_kind = ResultKind::Success;
+        manifest.artifact_bundle_root = None;
+        manifest.logical_outputs = vec![
+            LogicalOutput {
+                role: OutputRole::ProvisionalMetadata,
+                virtual_path: RawBytes::from("libunit.rmeta"),
+                object: put(metadata),
+            },
+            LogicalOutput {
+                role: OutputRole::DepInfo,
+                virtual_path: RawBytes::from("unit.d"),
+                object: put(dep_info),
+            },
+        ];
+        let contract = ExpectedOutputs::CanonicalCargo {
+            paths: BTreeSet::from(["libunit.rmeta".into(), "unit.d".into()]),
+            working_directory: b"/__rabs/workspace/member".to_vec(),
+            mappings: vec![
+                (
+                    b"/__rabs/workspace".to_vec(),
+                    workspace.as_os_str().as_bytes().to_vec(),
+                ),
+                (
+                    b"/__rabs/out/cargo".to_vec(),
+                    target.as_os_str().as_bytes().to_vec(),
+                ),
+            ],
+        };
+        let destination = target.join("debug/deps");
+        let plan = match prepare(
+            &mut *cas.store().lock().unwrap(),
+            &manifest,
+            &destination,
+            &contract,
+        )
+        .unwrap()
+        {
+            Ok(plan) => plan,
+            Err(refusal) => panic!("canonical output plan refused: {refusal:?}"),
+        };
+        assert!(
+            plan.dep_info.is_empty(),
+            "canonical bytes must not be replaced by a backing-path derivation"
+        );
+        let selected = select_for_install(&mut *cas.store().lock().unwrap(), &plan).unwrap();
+        let prepared = stage_for_install(selected, &plan).unwrap();
+        let files = install_prepared(&mut *cas.store().lock().unwrap(), &plan, prepared).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(std::fs::read(destination.join("unit.d")).unwrap(), dep_info);
+        assert_eq!(
+            std::fs::read(destination.join("libunit.rmeta")).unwrap(),
+            metadata
+        );
+        verify_installed_dep_info(&plan, &files).unwrap();
+        for file in &files {
+            assert!(std::fs::metadata(file).unwrap().modified().unwrap() >= future);
+        }
+        std::fs::write(destination.join("unit.d"), b"changed canonical dep-info\n").unwrap();
+        assert!(verify_installed_dep_info(&plan, &files).is_err());
+    }
+
+    #[test]
+    fn phased_install_derives_and_verifies_dep_info_before_metadata_notification() {
+        use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, put_if_absent};
+        use rabs_cas::digest_set::{DigestRequest, digest_set};
+        use rabs_protocol::raw_bytes::RawBytes;
+        use rabs_protocol::result_identity::{LogicalOutput, ObjectId};
+
+        let directory = crate::test_util::private_tempdir();
+        let cas =
+            crate::janitor::store::mount_and_reconcile(&directory.path().join("cas")).unwrap();
+        let source = directory.path().join("source");
+        let destination = directory.path().join("target");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("lib.rs"), b"pub fn unit() {}\n").unwrap();
+        let future = SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::open(source.join("lib.rs"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(future))
+            .unwrap();
+        let canonical = b"/__rabs/out/libunit.rmeta: /__rabs/source/lib.rs\n";
+        let put = |bytes: &[u8]| {
+            let id = digest_set(bytes, DigestRequest::default(), None)
+                .unwrap()
+                .atp_content_id;
+            put_if_absent(
+                cas.layout(),
+                &mut *cas.store().lock().unwrap(),
+                &id,
+                &mut &bytes[..],
+                PutLimits::default(),
+                DurabilityPolicy::FULL,
+            )
+            .unwrap();
+            ObjectId(id)
+        };
+        let mut manifest = rabs_cas::test_support::sample_manifest();
+        manifest.result_kind = ResultKind::Success;
+        manifest.artifact_bundle_root = None;
+        let archive = crate::test_util::closed_rlib_fixture(b"archive");
+        manifest.logical_outputs = vec![
+            LogicalOutput {
+                role: OutputRole::ProvisionalMetadata,
+                virtual_path: RawBytes::from("libunit.rmeta"),
+                object: put(b"metadata"),
+            },
+            LogicalOutput {
+                role: OutputRole::Materializable,
+                virtual_path: RawBytes::from("libunit.rlib"),
+                object: put(&archive),
+            },
+            LogicalOutput {
+                role: OutputRole::DepInfo,
+                virtual_path: RawBytes::from("unit.d"),
+                object: put(canonical),
+            },
+        ];
+        let contract = ExpectedOutputs::WithDepInfo {
+            paths: BTreeSet::from([
+                "libunit.rmeta".into(),
+                "libunit.rlib".into(),
+                "unit.d".into(),
+            ]),
+            mappings: vec![
+                (
+                    b"/__rabs/source".to_vec(),
+                    source.as_os_str().as_bytes().to_vec(),
+                ),
+                (
+                    b"/__rabs/out".to_vec(),
+                    destination.as_os_str().as_bytes().to_vec(),
+                ),
+            ],
+        };
+        let plan = match prepare(
+            &mut *cas.store().lock().unwrap(),
+            &manifest,
+            &destination,
+            &contract,
+        )
+        .unwrap()
+        {
+            Ok(plan) => plan,
+            Err(refusal) => panic!("output plan refused: {refusal:?}"),
+        };
+        assert_eq!(plan.dep_info.len(), 1);
+        let expected_dep_info = plan.dep_info[&destination.join("unit.d")].bytes.clone();
+        let (head, tail) = select_for_install(&mut *cas.store().lock().unwrap(), &plan)
+            .unwrap()
+            .split_metadata();
+        let mut log = Vec::new();
+        let prepared_head = stage_for_install(head.unwrap(), &plan).unwrap();
+        let files = install_prepared_observed(
+            &mut *cas.store().lock().unwrap(),
+            &plan,
+            prepared_head,
+            &mut |notice| writeln!(&mut log, "{notice}").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            files,
+            vec![
+                destination.join("libunit.rmeta"),
+                destination.join("unit.d")
+            ]
+        );
+        assert_eq!(std::fs::read(&files[0]).unwrap(), b"metadata");
+        for file in &files {
+            assert!(std::fs::metadata(file).unwrap().modified().unwrap() >= future);
+        }
+        assert_ne!(expected_dep_info, canonical);
+        assert_eq!(
+            std::fs::read(destination.join("unit.d")).unwrap(),
+            expected_dep_info
+        );
+        verify_installed_dep_info(&plan, &files).unwrap();
+        assert!(verify_installed_dep_info(&plan, &files[..1]).is_err());
+        assert_eq!(String::from_utf8(log.clone()).unwrap().lines().count(), 1);
+        assert!(!destination.join("libunit.rlib").exists());
+        let head_files = files;
+        let prepared_tail = stage_for_install(tail, &plan).unwrap();
+        let files = install_prepared_observed(
+            &mut *cas.store().lock().unwrap(),
+            &plan,
+            prepared_tail,
+            &mut |notice| writeln!(&mut log, "{notice}").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(files, vec![destination.join("libunit.rlib")]);
+        assert_eq!(
+            std::fs::read(destination.join("libunit.rlib")).unwrap(),
+            archive
+        );
+        assert_eq!(
+            std::fs::read(destination.join("unit.d")).unwrap(),
+            expected_dep_info
+        );
+        for file in files {
+            assert!(std::fs::metadata(file).unwrap().modified().unwrap() >= future);
+        }
+        let text = String::from_utf8(log).unwrap();
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "rabs-dep-info-installed");
+        assert_eq!(
+            events[0]["destination_bytes"],
+            serde_json::json!(destination.join("unit.d").as_os_str().as_bytes())
+        );
+        // Canonical bytes are valid CAS content but not valid subscriber bytes.
+        // A post-install replacement must be refused before forwarding events.
+        std::fs::write(destination.join("unit.d"), canonical).unwrap();
+        assert!(verify_installed_dep_info(&plan, &head_files).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stalled_diagnostics_do_not_hold_installed_metadata_or_the_cas_lock() {
+        crate::controlled_output::with_stalled_stderr(
+            concat!(
+                module_path!(),
+                "::stalled_diagnostics_do_not_hold_installed_metadata_or_the_cas_lock"
+            ),
+            || {
+                use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, put_if_absent};
+                use rabs_cas::digest_set::{DigestRequest, digest_set};
+                use rabs_protocol::raw_bytes::RawBytes;
+                use rabs_protocol::result_identity::{LogicalOutput, ObjectId};
+
+                let directory = crate::test_util::private_tempdir();
+                let cas = crate::janitor::store::mount_and_reconcile(&directory.path().join("cas"))
+                    .unwrap();
+                let source = directory.path().join("source");
+                let destination = directory.path().join("target");
+                std::fs::create_dir(&source).unwrap();
+                std::fs::write(source.join("lib.rs"), b"pub fn unit() {}\n").unwrap();
+                let put = |bytes: &[u8]| {
+                    let object = digest_set(bytes, DigestRequest::default(), None)
+                        .unwrap()
+                        .atp_content_id;
+                    put_if_absent(
+                        cas.layout(),
+                        &mut *cas.store().lock().unwrap(),
+                        &object,
+                        &mut &bytes[..],
+                        PutLimits::default(),
+                        DurabilityPolicy::FULL,
+                    )
+                    .unwrap();
+                    ObjectId(object)
+                };
+                let canonical = b"/__rabs/out/libunit.rmeta: /__rabs/source/lib.rs\n";
+                let mut manifest = rabs_cas::test_support::sample_manifest();
+                manifest.result_kind = ResultKind::Success;
+                manifest.artifact_bundle_root = None;
+                manifest.logical_outputs = vec![
+                    LogicalOutput {
+                        role: OutputRole::ProvisionalMetadata,
+                        virtual_path: RawBytes::from("libunit.rmeta"),
+                        object: put(b"metadata"),
+                    },
+                    LogicalOutput {
+                        role: OutputRole::DepInfo,
+                        virtual_path: RawBytes::from("unit.d"),
+                        object: put(canonical),
+                    },
+                ];
+                let contract = ExpectedOutputs::WithDepInfo {
+                    paths: BTreeSet::from(["libunit.rmeta".into(), "unit.d".into()]),
+                    mappings: vec![
+                        (
+                            b"/__rabs/source".to_vec(),
+                            source.as_os_str().as_bytes().to_vec(),
+                        ),
+                        (
+                            b"/__rabs/out".to_vec(),
+                            destination.as_os_str().as_bytes().to_vec(),
+                        ),
+                    ],
+                };
+                let plan = prepare(
+                    &mut *cas.store().lock().unwrap(),
+                    &manifest,
+                    &destination,
+                    &contract,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(plan.dep_info.len(), 1, "must exercise the notice path");
+                let expected = plan.dep_info[&destination.join("unit.d")].bytes.clone();
+                let selected =
+                    select_for_install(&mut *cas.store().lock().unwrap(), &plan).unwrap();
+                let prepared = stage_for_install(selected, &plan).unwrap();
+                let installed = {
+                    let mut store = cas.store().lock().unwrap();
+                    install_prepared(&mut *store, &plan, prepared).unwrap()
+                };
+                assert!(
+                    cas.store().try_lock().is_ok(),
+                    "metadata owner must be released"
+                );
+                assert_eq!(
+                    installed,
+                    vec![
+                        destination.join("libunit.rmeta"),
+                        destination.join("unit.d")
+                    ]
+                );
+                assert_eq!(std::fs::read(&installed[0]).unwrap(), b"metadata");
+                assert_ne!(expected, canonical);
+                assert_eq!(std::fs::read(&installed[1]).unwrap(), expected);
+                verify_installed_dep_info(&plan, &installed).unwrap();
+                std::fs::write(&installed[1], canonical).unwrap();
+                assert!(verify_installed_dep_info(&plan, &installed).is_err());
+            },
+        );
     }
 }

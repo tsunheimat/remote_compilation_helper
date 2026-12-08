@@ -8,10 +8,12 @@ cross-worker cache sharing, or automatic `rabs-wkr` action dispatch.
 
 ## Enable for a build
 
-Use a rebuilt RCH containing this adapter, and install the complete matching
-RABS toolset on each selected Linux worker. The worker's execution PATH must
-resolve `cargo-rabs`; that installed launcher must advertise preparation API
-version 1. Python 3.9+ is required. Existing installation instructions are in
+Use matching rebuilt `rch` and `rch-wkr` binaries, and install `rabs-wrap` and
+`rabsd` on each selected Linux worker. Preparation runs entirely in the native
+`rch-wkr worker-cache` command; it does not load the `cargo-rabs` script or an
+interpreter. The RABS binaries are located beside the deployed worker or on
+its execution PATH, with explicit `CARGO_RABS_WRAP` and `CARGO_RABS_DAEMON`
+overrides available. Existing installation instructions are in
 [rabs-ssh-deployment.md](rabs-ssh-deployment.md).
 
 ```sh
@@ -38,8 +40,30 @@ loading the Linux-only preparation path.
 
 ### Direct Cargo entry point
 
-The launcher can select this remote profile directly, without preparing RABS
-or starting a local build on the dispatcher:
+The native frontend selects this remote profile directly, without a JSON
+profile, an interpreter, local RABS preparation or a local build:
+
+```sh
+rabs-cargo --rch build --release
+rabs-cargo --rch +nightly check
+RCH_WORKER=worker-a rabs-cargo --rch test --no-run
+```
+
+`--rch` must be the first frontend option. No Cargo arguments means `build`.
+An optional `--` separates this mode from the Cargo argument list, and Cargo's
+own later `--` preserves literal program, test or lint arguments, including
+arguments named like frontend controls. Before that runtime separator,
+canonical-profile options and `--rabs-*` launcher controls refuse instead of
+being passed to Cargo. `rabs-cargo --rch --help` needs no installed backend.
+
+`CARGO_RABS_RCH` selects an explicit executable path. Without that override,
+the native frontend checks for `rch` beside its physical installed executable,
+then on PATH. An invalid explicit override refuses; it never selects another
+backend. Symlink aliases retain their invocation spelling, while aliases or
+hardlinks to the frontend itself refuse. Linux and macOS dispatchers are
+supported. Canonical profiles remain a separate, explicit execution mode.
+
+The existing script launcher also selects the remote profile:
 
 ```sh
 cargo rabs --rabs-remote build --release
@@ -47,13 +71,12 @@ cargo +nightly rabs --rabs-remote check
 RCH_WORKER=worker-a cargo rabs --rabs-remote test --no-run
 ```
 
-This requires the updated `cargo-rabs` launcher, a matching rebuilt RCH client,
-and the worker installation described above. `CARGO_RABS_RCH` selects an explicit
-RCH executable; otherwise the launcher uses its normal sibling/PATH/release
-search. Linux and macOS dispatchers are supported. It does not need a local
-RABS installation. RCH may still perform its own metadata and toolchain probes.
+Both entry points require a matching rebuilt RCH client and the worker
+installation described above. The script retains its sibling/PATH/release
+search. Neither remote entry point needs a local RABS daemon or wrapper.
+RCH may still perform its own metadata and toolchain probes.
 
-The launcher execs `rch exec --source-content-receipt -- cargo ...` with
+Each frontend execs `rch exec --source-content-receipt -- cargo ...` with
 `RCH_REQUIRE_REMOTE=1` and `RCH_RABS_WORKER_CACHE=1`. Source receipts request
 RCH's existing owned source/target path. They do not authorize caching an
 arbitrary whole-Cargo result. RCH retains source-policy enforcement, worker
@@ -81,19 +104,22 @@ first Cargo argument or an explicit `--` are never interpreted by the launcher.
 `CARGO_RABS_REMOTE_ACTIVE=1` marks the RCH process tree so re-entering remote mode
 refuses; an existing `RCH_RABS_WORKER_ACTIVE=1` similarly prevents second-hop
 dispatch. These are recursion controls, not authentication or publication rights.
+The native frontend also refuses remote entry from an active canonical build
+or while local Cargo root-admission settings are present. It preserves the
+caller's cwd, stdin, stdout/stderr and inherited jobserver descriptors across
+the exec, including downstream exit codes and signals. It performs no local
+toolchain discovery and never replaces the selected `RUSTUP_TOOLCHAIN` value.
 Normal local mode and the version-1 imported `prepare()` API are unchanged.
 
 ### Worker-side preparation
 
-RCH's existing environment controls run before preparation. The adapter then
-loads the worker-installed launcher's versioned `prepare` API without running
-its CLI, and finally execs the unchanged `rustup run <toolchain> cargo ...`
-(or original unpinned Cargo) argv. This ordering preserves Rustup's direct
-Cargo selection and custom-toolchain fallback; resolving Cargo from PATH after
-running Python inside `rustup run` would not be equivalent.
+RCH's existing environment controls run before native preparation. The worker
+then execs the unchanged `rustup run <toolchain> cargo ...` (or original
+unpinned Cargo) argv. This preserves Rustup's direct Cargo selection and
+custom-toolchain fallback.
 
-The launcher remains the only owner of bounded daemon startup, dual lifetime
-locks, ownership checks and crash recovery. It resolves its existing
+The native preparer owns bounded daemon startup, dual lifetime locks,
+ownership checks and crash recovery. It resolves the existing
 `RABS_CONFIG`, `RABS_SOCKET_PATH`, `RABS_STATE_DIR`, `CARGO_RABS_DAEMON`,
 `CARGO_RABS_WRAP` and `CARGO_RABS_STARTUP_MS` settings in the worker environment.
 A running daemon is neither reconfigured nor stopped. Explicit custom or
@@ -101,17 +127,24 @@ disabled wrapper environment settings retain the launcher's stock-Cargo
 fallback. As with direct `cargo rabs`, successful setup explicitly selects
 `rabs-wrap`, overriding Cargo's `build.rustc-wrapper` configuration.
 
-Missing Python/launcher, unsupported preparation API or a setup failure does
-not fail or repeat the compilation: the original command runs once. Setup
-failures emit a worker-stderr explanation. After exec there is no retry branch.
+Missing RABS binaries or a confirmed setup failure uses the original command
+once, with a worker-stderr explanation. A missing or outdated native worker
+refuses the native protocol and needs an installation update. After Cargo
+exec there is no retry branch.
 Arguments, cwd, target directory, selected toolchain, inherited jobserver
 handles and the command's exit status remain under their existing owners.
 `RCH_RABS_WORKER_ACTIVE=1` prevents repeated preparation in an already-prepared
 process tree; it is not cache-hit or compiler-skip authority.
 
-Preparation runs in an owned helper under `RCH_RABS_PREPARE_TIMEOUT_MS`
+Preparation runs in a private session with an independent guardian under
+`RCH_RABS_PREPARE_TIMEOUT_MS`
 (0 skips setup, maximum 35000 ms; default `CARGO_RABS_STARTUP_MS` plus 2000 ms,
-or 7000 ms without that override). Cargo retains its original descriptors.
+or 7000 ms without that override). The guardian watches both the original
+deadline and the adapter's private owner connection, including when the
+adapter is stopped or killed. The adapter retains its guardian as an unreaped
+child until an independent process-and-thread census confirms settlement.
+Unconfirmed cleanup returns 255 and does not run Cargo, even after a setup
+failure that would otherwise allow fallback. Cargo retains its original descriptors.
 Captured setup diagnostics are replayed by a separate, short-lived process
 with only stderr, not by a potentially blocking write in the Cargo parent.
 Replay has a 100 ms delivery budget and up to 250 ms of cooperative cleanup;
@@ -124,7 +157,7 @@ Readable setup logs retain their raw bytes up to the existing 16 KiB capture
 bound. Slow, closed or unavailable diagnostic sinks can lose a suffix or the
 whole setup diagnostic; this is not a durable logging contract. Cancellation
 during replay terminates the owned relay and does not start Cargo. SIGCHLD
-auto-reap or a custom child reaper bypasses setup before any helper is forked,
+auto-reap bypasses setup before any helper is started,
 because those contexts cannot provide the retained PID ownership required for
 safe cleanup. The original child-reaping disposition is not overwritten.
 Kernel-blocked operations can outlive cooperative deadlines with SIGKILL
@@ -132,21 +165,43 @@ pending; this does not assert a hard wall-clock filesystem or process bound.
 
 RABS still checks exact input keys, output custody, publication, trust,
 sampling and materialization. Readiness is not a hit. Unsupported units and
-required verification executions compile normally. No serving policy, default
-projection, target ownership rule or RCH artifact-delivery path is relaxed.
-Separate workers retain separate caches; reuse is limited by the existing
-live dependency class and its path/input contracts.
+required verification executions compile normally. The worker-cache profile
+defaults a newly started daemon to `RABS_REUSE_CARGO_LAYOUT=1`, using the
+existing tracked-read-safe projection for `CARGO_TARGET_DIR`,
+`CARGO_BUILD_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR`. An explicit
+`RABS_REUSE_CARGO_LAYOUT` value is preserved instead. When the adapter supplies
+the default itself, it removes that variable again before Cargo is execed, so
+the optimization does not create a new Cargo/build-script environment input.
+An already-running daemon is never reconfigured. The projection keeps Cargo's
+real paths and retains its policy identity and tracked-read publication veto.
+
+No serving policy, target ownership rule or RCH artifact-delivery path is
+relaxed. Separate workers retain separate caches; reuse is limited by the
+existing live dependency class and its path/input contracts.
 
 ## Validation boundaries
 
-`tests/test_rabs_worker_cache.py` executes the exact embedded shell and Python
-adapter with the real launcher and real Linux processes, Unix sockets, locks
-and jobserver pipes. Its 23 tests include concurrent startup, managed crash
-recovery, refusal of incompatible launchers before source execution, opaque
-argv, exec-once exit/signal behavior and a PATH-shim sensitivity control.
-Cargo, Rustup and the daemon in these tests are fixture executables. The
-original launcher behavior remains covered by its 50 regressions. Five additional
-Rust unit tests exercise command construction and opt-out parity.
+`rabs-cli/tests/cargo.rs` exercises the native `--rch` frontend with actual
+frontend processes and an execed Rust RCH fixture. Tests cover literal argument
+and raw stdin/output preservation, toolchain and routing environment, exact
+process identity, exit and signal propagation, a live FIFO-backed jobserver
+token round trip, sibling/PATH/explicit selection, recursive executable and
+context refusal, and invalid frontend/argument rejection before backend entry.
+The RCH executable in these tests is a fixture; these are native handoff tests,
+not SSH, compiler-cache, macOS or live-fleet qualification.
+
+`rch-wkr/tests/worker_cache.rs` exercises the production native worker with
+real Linux processes, Unix sockets, inherited descriptors and cancellation.
+The native preparation module also tests authenticated readiness, worker
+configuration, startup-lock ownership and process-bound recovery receipts.
+The Cargo/daemon programs used for isolated protocol tests are explicit fixture
+executables; those tests do not establish compiler cache hits or fleet speedups.
+The shared command-builder tests cover toolchain selection, quoting and opt-out
+parity. The workspace's no-interpreter guard includes the native worker path.
+
+The remaining results below describe historical scripted-launcher and fleet
+qualification. They do not qualify the new native worker adapter; the retained
+script fixtures are not executed by its Rust test suite.
 
 Eighteen additional tests in `scripts/tests/test_cargo_rabs.py` exercise the
 remote entry point with real exec, signals, streams, cwd and jobserver handles.
@@ -157,9 +212,8 @@ RCH program in these tests is an explicit fixture. Three tests continue through
 the production `worker_cache.py` and imported preparation API, proving
 shared fixture-daemon setup, worker-side cache refusal and jobserver custody.
 They still do not run the Rust RCH backend, SSH, real remote Cargo, source receipts
-or cache hits. The existing workflow already executes this whole test file;
-no permission changes are needed. Native macOS and full fleet acceptance remain
-separate checks.
+or cache hits. Run this whole test file through DSR with the other native suites.
+Native macOS and full fleet acceptance remain separate checks.
 
 `tests/test_rabs_worker_cache_diagnostics.py` adds sixteen adapter regressions
 with real filled/broken pipes, raw diagnostic bytes, regular-file offsets,
@@ -170,12 +224,39 @@ timed-out setup both wedge against the exact prior adapter when stderr is full;
 the repaired adapter passes the same tests without draining that pipe. All 68
 launcher tests and all 16 diagnostic tests passed during this integration.
 
-Both native suites passed during implementation. Rust compilation, those Rust
-unit tests, Clippy, formatting, real Cargo cache-hit parity and fleet acceptance
-were not run in the implementation environment because Cargo/Rust tooling was
-unavailable. The RABS Binaries workflow now includes the native suites on its
-x86-64 and AArch64 runners and the Rust assembly tests, retaining all previous
-runtime gates. Workflow configuration is not a passing CI result.
+CI and release qualification use DSR exclusively. The original fixture-suite
+results above establish their stated process and adapter behavior.
+
+Real Linux qualification on November 5, 2026 also passed the original four-round
+public cache ladder through RCH/SSH: execute and commit, two verification
+executions, then a served hit with no compiler execution for that dependency.
+A full `cargo check --locked -j1 -p rabs-key` run repeated this for all eight
+eligible registry dependencies. Every invocation used a fresh Cargo target;
+all eleven Cargo compiler units reported `fresh=false`, all eight registry
+metadata outputs matched stock bytes, and all six remote jobs had terminal
+acknowledgements and complete source/target release records.
+
+That full-project test was functionally correct but slower: ordinary RCH took
+22.75 and 22.80 seconds, while the warm RABS run took 27.98 seconds. Cache
+population and the two verification runs took 96.80, 121.28 and 105.63 seconds.
+These results use the qualified e019 Rust build and 3f launcher identified in
+[the execution plan](../RABS_BRIDGE_PLAN.md). Their qualification includes
+751 Rust tests and 340 launcher/adapter tests, zero ignored/skipped, formatting,
+full workspace checks and strict Clippy. A newly built metadata installation
+optimization is still being qualified; these older results do not establish its
+performance.
+
+The metadata installation build also passed all four original native Linux
+scenarios: CHECK with replay, edits, relocation and an expected compiler failure;
+BUILD with archive replay and a working delivered binary; three fresh requests
+through a persistent worker across coordinator restart; and the same service
+with an explicitly prewarmed, complete SDK. These are real compiler runs over
+authenticated loopback TLS on one host. Source, tool and full SDK byte audits
+matched afterward, with no observed owned test processes remaining. The
+source-bound receipts are in [the execution plan](../RABS_BRIDGE_PLAN.md).
+This functional result does not establish a speed benefit. A subsequent worker
+reconnect repair still requires its own build and native qualification.
+Multi-host acceleration and native macOS dispatch remain open.
 
 Before claiming fleet acceleration, qualify rebuilt binaries with actual Cargo
 and daemon execution: confirm served decisions correspond to skipped compilers,

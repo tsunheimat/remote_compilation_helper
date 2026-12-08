@@ -6,6 +6,8 @@
 //! - `/ready` - Readiness probe (workers available)
 //! - `/budget` - AGENTS.md budget compliance status
 
+pub(crate) mod admission_preview;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -45,8 +47,8 @@ pub fn create_router(state: HttpState) -> Router {
 }
 
 /// Handler for `/metrics` - Prometheus metrics export.
-async fn metrics_handler() -> impl IntoResponse {
-    match metrics::encode_metrics() {
+async fn metrics_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
+    match metrics::encode_scrape(&state.pool, state.started_at).await {
         Ok(output) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
@@ -390,7 +392,7 @@ async fn api_status_handler(State(state): State<Arc<ApiState>>) -> Response {
     }
 }
 
-/// `GET /workers/capabilities[?refresh=1]` — the same body as the socket's
+/// `GET /workers/capabilities[?refresh=1&worker=ID]` — the same body as the socket's
 /// `/workers/capabilities`.
 async fn api_capabilities_handler(
     State(state): State<Arc<ApiState>>,
@@ -400,7 +402,12 @@ async fn api_capabilities_handler(
         .get("refresh")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
         .unwrap_or(false);
-    Json(crate::workers::get_workers_capabilities(&state.ctx, refresh).await).into_response()
+    let worker_id = q.get("worker").map(rch_common::WorkerId::new);
+    if worker_id.as_ref().is_some_and(|id| id.as_str().is_empty()) {
+        return (StatusCode::BAD_REQUEST, "worker filter cannot be empty\n").into_response();
+    }
+    Json(crate::workers::get_workers_capabilities(&state.ctx, refresh, worker_id.as_ref()).await)
+        .into_response()
 }
 
 /// `GET /workers/config` — the static half of the worker view (tags, priority,
@@ -450,6 +457,7 @@ pub fn create_api_router(api_state: ApiState, http_state: HttpState) -> Router {
         .route("/workers/capabilities", get(api_capabilities_handler))
         .route("/workers/config", get(api_workers_config_handler))
         .route("/repo-convergence/status", get(api_convergence_handler))
+        .merge(admission_preview::router())
         .route_layer(middleware::from_fn_with_state(
             shared.clone(),
             require_token,
@@ -719,6 +727,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(worker_config).await;
 
@@ -771,6 +780,7 @@ mod tests {
                 priority: 100 - i as u32,
                 tags: vec![format!("tag-{}", i)],
                 tools: Vec::new(),
+                remote_base: None,
             };
             pool.add_worker(worker_config).await;
         }
@@ -934,6 +944,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(worker_config.clone()).await;
 
@@ -987,6 +998,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(worker_config.clone()).await;
 
@@ -1041,6 +1053,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(healthy_config).await;
 
@@ -1054,6 +1067,7 @@ mod tests {
             priority: 50,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(unreachable_config.clone()).await;
 
@@ -1108,6 +1122,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(worker_config.clone()).await;
 
@@ -1194,6 +1209,90 @@ mod tests {
             content_type.unwrap().contains("text/plain"),
             "Expected text/plain content type for metrics"
         );
+    }
+
+    async fn scrape(router: Router) -> String {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    /// The value of one exposed sample, e.g. `rch_circuit_trips_total{worker="w"}`.
+    fn sample(text: &str, series: &str) -> Option<f64> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+    }
+
+    /// bd-ejd3e: the uptime series sat at 0 on a daemon up for 20 hours.
+    #[tokio::test]
+    async fn test_metrics_endpoint_reports_daemon_uptime() {
+        use std::time::Duration;
+
+        let _ = metrics::register_metrics();
+        let state = HttpState {
+            started_at: Instant::now() - Duration::from_secs(100),
+            ..make_test_state()
+        };
+
+        let text = scrape(create_router(state)).await;
+        let uptime = sample(&text, "rch_daemon_uptime_seconds").expect("uptime sample");
+        assert!((100.0..106.0).contains(&uptime), "uptime {uptime}");
+    }
+
+    /// bd-ejd3e: circuit failures, trips and recoveries were registered but no
+    /// code recorded them, so the trip-rate alert could never fire.
+    #[tokio::test]
+    async fn test_metrics_endpoint_reports_circuit_failures_trips_and_recoveries() {
+        use rch_common::{CircuitBreakerConfig, CircuitState, WorkerConfig, WorkerId};
+
+        let _ = metrics::register_metrics();
+        let id = "metrics-circuit-events-worker";
+        let pool = WorkerPool::new();
+        pool.add_worker(WorkerConfig {
+            id: WorkerId::new(id),
+            host: "localhost".to_string(),
+            user: "u".to_string(),
+            identity_file: "~/.ssh/id_rsa".to_string(),
+            total_slots: 4,
+            priority: 100,
+            tags: vec![],
+            tools: Vec::new(),
+            remote_base: None,
+        })
+        .await;
+        let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+        let config = CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..CircuitBreakerConfig::default()
+        };
+        worker.record_health_check(false, false, &config).await;
+        let (_, tripped) = worker.record_health_check(false, false, &config).await;
+        assert_eq!(tripped, CircuitState::Open);
+        worker.close_circuit().await;
+
+        let router = create_router(HttpState {
+            pool,
+            ..make_test_state()
+        });
+        // A second scrape must not count the same events again.
+        for _ in 0..2 {
+            let text = scrape(router.clone()).await;
+            let series = |name: &str| sample(&text, &format!("{name}{{worker=\"{id}\"}}"));
+            assert_eq!(series("rch_circuit_failures_total"), Some(2.0), "{text}");
+            assert_eq!(series("rch_circuit_trips_total"), Some(1.0), "{text}");
+            assert_eq!(series("rch_circuit_recoveries_total"), Some(1.0), "{text}");
+        }
     }
 
     // ==================== Tailnet status API ====================
@@ -1408,6 +1507,7 @@ mod tests {
             priority: 100,
             tags: vec!["rust".to_string()],
             tools: Vec::new(),
+            remote_base: None,
         })
         .await;
         let ctx = crate::test_daemon_context(pool.clone());

@@ -13,7 +13,8 @@
 //!   content id is not the object's identity, and only then renames it
 //!   into place. Unverified bytes are never installed, and a partially
 //!   written file is never visible at the destination path. A corrupt
-//!   replica is durably quarantined without deleting its forensic bytes.
+//!   replica is durably quarantined without deleting its forensic bytes, then
+//!   other replicas are independently verified before one can be installed.
 //!
 //! [`MaterializationMode::VerifiedCowReflink`] attempts Linux FICLONE
 //! only after a private filesystem probe verifies content and metadata
@@ -163,7 +164,7 @@ pub enum MaterializeError {
         /// The error text.
         error: String,
     },
-    /// The metadata store refused a lookup.
+    /// A metadata lookup or mutation failed.
     Store(String),
     /// An action-level plan declared the same destination path twice
     /// (K004): refused before any installation begins, because two
@@ -227,8 +228,8 @@ fn io_err(step: &'static str) -> impl Fn(std::io::Error) -> MaterializeError {
 /// Materialize `object` at `destination`.
 ///
 /// The bytes are verified against the object's identity BEFORE the file
-/// becomes visible: a corrupt CAS copy is a typed refusal, never an
-/// installed artifact. The destination is replaced atomically (staging
+/// becomes visible. Corrupt replicas are quarantined and skipped; exhaustion
+/// returns a typed refusal. The destination is replaced atomically (staging
 /// file + rename), so a reader either sees the previous file or the
 /// complete new one.
 ///
@@ -295,6 +296,7 @@ fn materialize_object_prepared(
     std::fs::create_dir_all(&parent).map_err(io_err("create-destination-dir"))?;
 
     let mut last: Option<MaterializeError> = None;
+    let mut corruption = None;
     for source in raw {
         match copy_verified(
             &source,
@@ -306,20 +308,25 @@ fn materialize_object_prepared(
             &prepare_metadata,
         ) {
             Ok((bytes, _reflinked)) => return Ok(bytes),
-            // Preserve the immediate corruption refusal, but also persist
-            // containment so subsequent requests do not repeatedly select
-            // the same bad copy. A healthy replica becomes eligible on the
-            // next request; this request never silently hides corruption.
+            // A bad location does not invalidate the logical object. Persist
+            // containment BEFORE trying another independently verified copy;
+            // inability to record the corruption must still stop delivery.
             Err(error @ MaterializeError::ContentMismatch { .. }) => {
                 store
                     .set_location_quarantined(object, &source, true)
                     .map_err(|quarantine| MaterializeError::Store(format!("{quarantine:?}")))?;
-                return Err(error);
+                corruption.get_or_insert(error);
             }
-            Err(error) => last = Some(error),
+            Err(error @ MaterializeError::Unreadable { .. }) => last = Some(error),
+            // Destination writes and subscriber preparation are not replica
+            // failures. Retrying them against another copy cannot repair them
+            // and may repeat a fallible subscriber transformation.
+            Err(error) => return Err(error),
         }
     }
-    Err(last.unwrap_or(MaterializeError::NoUsableCopy { object: key }))
+    Err(corruption
+        .or(last)
+        .unwrap_or(MaterializeError::NoUsableCopy { object: key }))
 }
 
 /// A CAS copy must be an ordinary file, never a stream/device or a symlink.
@@ -375,6 +382,29 @@ fn copy_verified(
     mode: MaterializationMode,
     prepare_metadata: &impl Fn(&std::fs::File) -> std::io::Result<()>,
 ) -> Result<(u64, bool), MaterializeError> {
+    copy_verified_with_cloner(
+        source,
+        object,
+        key,
+        parent,
+        destination,
+        mode,
+        prepare_metadata,
+        try_verified_reflink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_verified_with_cloner(
+    source: &str,
+    object: &TypedDigest,
+    key: &str,
+    parent: &Path,
+    destination: &Path,
+    mode: MaterializationMode,
+    prepare_metadata: &impl Fn(&std::fs::File) -> std::io::Result<()>,
+    cloner: impl Fn(&std::fs::File, &std::fs::File, &Path) -> bool,
+) -> Result<(u64, bool), MaterializeError> {
     let mut input = open_cas_copy(source)?;
     let staging = staging_path(parent, destination);
     let mut output = std::fs::OpenOptions::new()
@@ -383,12 +413,13 @@ fn copy_verified(
         .create_new(true)
         .open(&staging)
         .map_err(io_err("create-staging"))?;
-    let reflinked = mode == MaterializationMode::VerifiedCowReflink
-        && try_verified_reflink(&input, &output, parent);
+    let reflinked =
+        mode == MaterializationMode::VerifiedCowReflink && cloner(&input, &output, parent);
     let prepare = if reflinked {
         // Hash the actual private clone, not a potentially changing source.
         output
-            .try_clone()
+            .rewind()
+            .and_then(|()| output.try_clone())
             .map(|clone| input = clone)
             .map_err(io_err("read-cloned-staging"))
     } else {
@@ -485,13 +516,23 @@ fn copy_verified(
     Ok((written, reflinked))
 }
 
-/// Only Linux's safe FICLONE binding is enabled. Other platforms retain the
-/// verified-copy backend until their clone API has equivalent isolation tests.
+/// Try to make a private copy-on-write clone into an already-created file.
+///
+/// Both files must be ordinary, distinct inodes on the same filesystem. The
+/// destination filesystem's content and metadata isolation are independently
+/// probed before cloning. Only Linux's safe FICLONE binding is enabled; other
+/// platforms return false until they have equivalent isolation tests.
+///
+/// This is a copy optimization, not content verification. Callers must hash the
+/// actual destination clone, revalidate their retained source, and apply the
+/// destination's private metadata before publishing it. A false return requires
+/// truncating and rewinding the destination before a normal copy: an unsuccessful
+/// clone attempt is not a promise that the destination stayed empty.
 #[cfg(all(
     target_os = "linux",
     not(any(target_arch = "sparc", target_arch = "sparc64"))
 ))]
-fn try_verified_reflink(input: &std::fs::File, output: &std::fs::File, parent: &Path) -> bool {
+pub fn try_verified_reflink(input: &std::fs::File, output: &std::fs::File, parent: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
     let (Ok(source), Ok(target)) = (input.metadata(), output.metadata()) else {
@@ -515,7 +556,11 @@ fn try_verified_reflink(input: &std::fs::File, output: &std::fs::File, parent: &
     target_os = "linux",
     not(any(target_arch = "sparc", target_arch = "sparc64"))
 )))]
-fn try_verified_reflink(_input: &std::fs::File, _output: &std::fs::File, _parent: &Path) -> bool {
+pub fn try_verified_reflink(
+    _input: &std::fs::File,
+    _output: &std::fs::File,
+    _parent: &Path,
+) -> bool {
     false
 }
 
@@ -812,10 +857,10 @@ fn validate_action_destinations(outputs: &[PlannedActionOutput]) -> Result<(), M
 /// freshness view (risk R6: incoherent hit mtimes cause rebuild storms
 /// or false freshness) and repeated hits stay storm-free.
 ///
-/// Fail-fast: the first refusal aborts the action and returns the
-/// installed prefix plus the error. A corrupt CAS copy refuses
-/// immediately (`ContentMismatch`) rather than trying another location
-/// — silently substituting a second copy would hide store corruption.
+/// An unmaterializable output aborts the action and returns the installed
+/// prefix plus the error. Corrupt locations are durably quarantined before
+/// another replica is independently verified; exhaustion preserves the
+/// `ContentMismatch` diagnostic. A destination/preparation failure is terminal.
 ///
 /// # Errors
 /// [`ActionMaterializeFailure`] with the installed prefix; duplicate,
@@ -1030,6 +1075,505 @@ pub fn plan_notification_replay(
         }
     }
     Ok(stream)
+}
+
+// ---------------------------------------------------------------------
+// H012 & H023: Scoped quarantine flows + periodic scrub & location repair
+// (invariants I15/I33; risk R51).
+// ---------------------------------------------------------------------
+
+use crate::metadata_store::QuarantineScope;
+
+/// Decision-receipt kind recorded when a location or logical object is
+/// verified-repaired (required before [`RabsMetadataStore::release_quarantine_with_receipt`]).
+pub const REPAIR_RECEIPT_KIND: &str = "rabs-quarantine-repair-v1";
+
+/// Decision-receipt kind recorded when a location or logical object enters
+/// quarantine or escalates during scrub/materialization.
+pub const QUARANTINE_RECEIPT_KIND: &str = "rabs-quarantine-v1";
+
+/// One durable row from the `quarantines` table (H012 / R004).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineRow {
+    /// Quarantine scope (`Location < LogicalObject < ActionEntry`).
+    pub scope: QuarantineScope,
+    /// Quarantined subject (store path, object digest key, or action digest key).
+    pub subject: String,
+    /// Recorded quarantine reason.
+    pub reason: String,
+}
+
+/// Outcome of quarantining a corrupt physical location (H012; risk R51).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuarantineEscalationOutcome {
+    /// At least one other healthy replica exists: only the bad physical location
+    /// is quarantined; the logical object and dependent action entries remain valid.
+    LocationIsolated {
+        /// Object digest key.
+        object_key: String,
+        /// The quarantined store path.
+        quarantined_path: String,
+        /// Number of remaining non-quarantined replicas for this object.
+        remaining_healthy_locations: usize,
+    },
+    /// Every replica is corrupt or no healthy replica remains: escalates to
+    /// [`QuarantineScope::LogicalObject`].
+    EscalatedToLogicalObject {
+        /// Object digest key.
+        object_key: String,
+        /// The quarantined store path that triggered escalation.
+        quarantined_path: String,
+    },
+}
+
+/// Report emitted by [`scrub_and_repair_locations`] (bead H023; R004 `verify`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScrubReport {
+    /// Total non-quarantined raw locations inspected.
+    pub scanned_locations: usize,
+    /// Locations whose on-disk bytes matched their declared object digest.
+    pub healthy_locations: usize,
+    /// Locations that failed scrub and were quarantined (`QuarantineScope::Location`).
+    pub quarantined_locations: Vec<String>,
+    /// Quarantined locations that were repaired from a verified alternate replica
+    /// and released with a durable repair receipt.
+    pub repaired_locations: Vec<String>,
+    /// Logical objects (`domain:hex`) escalated to `QuarantineScope::LogicalObject`
+    /// because all replicas failed verification.
+    pub escalated_logical_objects: Vec<String>,
+}
+
+/// List durable quarantine rows, optionally filtered by [`QuarantineScope`].
+///
+/// # Errors
+/// Store errors from querying `quarantines`.
+pub fn list_quarantines(
+    store: &mut dyn RabsMetadataStore,
+    scope_filter: Option<QuarantineScope>,
+) -> Result<Vec<QuarantineRow>, StoreError> {
+    let rows = match scope_filter {
+        Some(scope) => store.query(
+            "SELECT scope, subject, reason FROM quarantines \
+             WHERE scope = ?1 ORDER BY scope, subject",
+            &[SqlValue::Text(scope.as_str().to_owned())],
+        )?,
+        None => store.query(
+            "SELECT scope, subject, reason FROM quarantines ORDER BY scope, subject",
+            &[],
+        )?,
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let [
+            SqlValue::Text(scope_str),
+            SqlValue::Text(subject),
+            SqlValue::Text(reason),
+        ] = row.as_slice()
+        else {
+            return Err(StoreError::Corruption("quarantines row shape".to_owned()));
+        };
+        let scope = QuarantineScope::from_str_name(scope_str).ok_or_else(|| {
+            StoreError::Corruption(format!("unknown quarantine scope {scope_str}"))
+        })?;
+        out.push(QuarantineRow {
+            scope,
+            subject: subject.clone(),
+            reason: reason.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Inspect one quarantine entry by `(scope, subject)`.
+///
+/// # Errors
+/// Store errors from querying `quarantines`.
+pub fn inspect_quarantine(
+    store: &mut dyn RabsMetadataStore,
+    scope: QuarantineScope,
+    subject: &str,
+) -> Result<Option<QuarantineRow>, StoreError> {
+    let rows = store.query(
+        "SELECT reason FROM quarantines WHERE scope = ?1 AND subject = ?2 LIMIT 1",
+        &[
+            SqlValue::Text(scope.as_str().to_owned()),
+            SqlValue::Text(subject.to_owned()),
+        ],
+    )?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let [SqlValue::Text(reason)] = first.as_slice() else {
+        return Err(StoreError::Corruption(
+            "quarantines reason shape".to_owned(),
+        ));
+    };
+    Ok(Some(QuarantineRow {
+        scope,
+        subject: subject.to_owned(),
+        reason: reason.clone(),
+    }))
+}
+
+/// Record a verified repair receipt in `decision_receipts` authorizing subsequent
+/// quarantine release via [`RabsMetadataStore::release_quarantine_with_receipt`].
+///
+/// # Errors
+/// Store errors from persisting the receipt.
+pub fn record_verified_repair_receipt(
+    store: &mut dyn RabsMetadataStore,
+    subject: &str,
+    repair_receipt_id: &str,
+    detail: &str,
+    seq: u64,
+) -> Result<(), StoreError> {
+    if repair_receipt_id.trim().is_empty() {
+        return Err(StoreError::QuarantineRequiresRepair);
+    }
+    store.record_decision_receipt(REPAIR_RECEIPT_KIND, subject, seq, repair_receipt_id, detail)
+}
+
+/// Verify one recorded location (`raw-v1`, `pack-v1`, or an encoded H030
+/// representation such as `deflate-v1`/`zstd-3`) against its expected digest.
+fn verify_location_matches_object_key(
+    path: &str,
+    encoding: &str,
+    expected_object_key: &str,
+) -> bool {
+    if encoding == RAW_PROFILE_V1 {
+        return verify_file_matches_object_key(path, expected_object_key);
+    }
+    if encoding == crate::pack::PACK_PROFILE_V1 {
+        let Some((pack_path, offset_str)) = path.rsplit_once('#') else {
+            return false;
+        };
+        let Ok(declared_offset) = offset_str.parse::<u64>() else {
+            return false;
+        };
+        let Some(hex) = expected_object_key
+            .strip_prefix(crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN)
+            .and_then(|rest| rest.strip_prefix(':'))
+        else {
+            return false;
+        };
+        if hex.len() != 64 {
+            return false;
+        }
+        let mut digest_bytes = [0u8; 32];
+        for (i, slot) in digest_bytes.iter_mut().enumerate() {
+            let Ok(b) = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) else {
+                return false;
+            };
+            *slot = b;
+        }
+        let expected = TypedDigest {
+            algorithm: rabs_protocol::result_identity::DigestAlgorithm::Sha256V1,
+            domain: crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN,
+            bytes: digest_bytes,
+        };
+        let Ok(mut file) = open_cas_copy(pack_path) else {
+            return false;
+        };
+        let mut pack_bytes = Vec::new();
+        // Bound pack read against unbounded disk growth (128 MiB cap).
+        if file
+            .by_ref()
+            .take((128 << 20) + 1)
+            .read_to_end(&mut pack_bytes)
+            .is_err()
+            || pack_bytes.len() > (128 << 20)
+        {
+            return false;
+        }
+        let Ok(index) = crate::pack::PackIndex::parse(&pack_bytes) else {
+            return false;
+        };
+        let offset_matches = index
+            .members
+            .binary_search_by(|m| m.key.as_str().cmp(expected_object_key))
+            .ok()
+            .is_some_and(|i| index.members[i].offset == declared_offset);
+        if !offset_matches {
+            return false;
+        }
+        let Some(member) = index.member_bytes(&pack_bytes, &expected) else {
+            return false;
+        };
+        return crate::digest_set::digest_set(member, DigestRequest::default(), None)
+            .is_ok_and(|set| digest_key(&set.atp_content_id) == expected_object_key);
+    }
+    verify_encoded_file_matches_layout(path, encoding, expected_object_key)
+}
+
+/// Verify an H030 encoded representation file (`<logical_hex>.<profile>.<encoded_hex>`)
+/// against its own `ENCODED_REPRESENTATION_DOMAIN` digest so `scrub_and_repair_locations`
+/// detects on-disk bit-rot for compressed blobs without requiring codec dependencies
+/// or falsely quarantining healthy encoded replicas.
+fn verify_encoded_file_matches_layout(
+    path: &str,
+    encoding: &str,
+    expected_object_key: &str,
+) -> bool {
+    use sha2::{Digest as _, Sha256};
+
+    let Some(logical_hex) = expected_object_key
+        .strip_prefix(crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN)
+        .and_then(|rest| rest.strip_prefix(':'))
+    else {
+        return false;
+    };
+    if logical_hex.len() != 64 {
+        return false;
+    }
+    let Some(file_name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let expected_prefix = format!("{logical_hex}.{encoding}.");
+    let Some(expected_encoded_hex) = file_name.strip_prefix(&expected_prefix) else {
+        return false;
+    };
+    if expected_encoded_hex.len() != 64
+        || !expected_encoded_hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return false;
+    }
+    let Ok(mut file) = open_cas_copy(path) else {
+        return false;
+    };
+    let domain = crate::blob_store::ENCODED_REPRESENTATION_DOMAIN;
+    let mut hasher = Sha256::new();
+    hasher.update((domain.len() as u64).to_be_bytes());
+    hasher.update(domain.as_bytes());
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    let actual_bytes: [u8; 32] = hasher.finalize().into();
+    let actual_hex = rabs_protocol::raw_bytes::encode_hex(&actual_bytes);
+    actual_hex == expected_encoded_hex
+}
+
+/// Compute the `ATP_OBJECT_CONTENT_DOMAIN` digest key of an on-disk regular file.
+fn verify_file_matches_object_key(path: &str, expected_object_key: &str) -> bool {
+    let Ok(mut file) = open_cas_copy(path) else {
+        return false;
+    };
+    let mut writer = StreamingObjectWriter::new(DigestRequest::default(), None);
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if writer.write(&buf[..n]).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let Ok(set) = writer.finish() else {
+        return false;
+    };
+    digest_key(&set.atp_content_id) == expected_object_key
+}
+
+/// Quarantine a corrupt physical location (`QuarantineScope::Location`) and
+/// escalate to `QuarantineScope::LogicalObject` ONLY when no other verified
+/// replica of `object` remains (H012; risk R51).
+///
+/// # Errors
+/// Store errors from updating location/quarantine/receipt rows.
+pub fn quarantine_corrupt_location(
+    store: &mut dyn RabsMetadataStore,
+    object: &TypedDigest,
+    bad_path: &str,
+    reason: &str,
+    seq: u64,
+) -> Result<QuarantineEscalationOutcome, StoreError> {
+    let object_key = digest_key(object);
+    store.set_location_quarantined(object, bad_path, true)?;
+    store.add_quarantine(QuarantineScope::Location, bad_path, reason)?;
+    store.record_decision_receipt(
+        QUARANTINE_RECEIPT_KIND,
+        bad_path,
+        seq,
+        "quarantine-location",
+        reason,
+    )?;
+
+    // Check remaining non-quarantined locations (raw, pack, or encoded) and
+    // verify their bytes on disk before deciding whether to escalate.
+    let remaining_locations = store.object_locations(object)?;
+    let healthy_count = remaining_locations
+        .iter()
+        .filter(|(path, encoding, _)| {
+            path != bad_path && verify_location_matches_object_key(path, encoding, &object_key)
+        })
+        .count();
+
+    if healthy_count > 0 {
+        Ok(QuarantineEscalationOutcome::LocationIsolated {
+            object_key,
+            quarantined_path: bad_path.to_owned(),
+            remaining_healthy_locations: healthy_count,
+        })
+    } else {
+        store.add_quarantine(QuarantineScope::LogicalObject, &object_key, reason)?;
+        store.record_decision_receipt(
+            QUARANTINE_RECEIPT_KIND,
+            &object_key,
+            seq,
+            "escalate-logical-object",
+            reason,
+        )?;
+        Ok(QuarantineEscalationOutcome::EscalatedToLogicalObject {
+            object_key,
+            quarantined_path: bad_path.to_owned(),
+        })
+    }
+}
+
+/// Periodic scrub and location-repair workflow (bead H023):
+///
+/// 1. Scans all recorded locations via `reconciliation_scan()`.
+/// 2. Verifies each non-quarantined `raw-v1` file against its `object_key`.
+/// 3. Any corrupt/unreadable location is quarantined under `QuarantineScope::Location`
+///    (and `object_locations.quarantined = 1`) with an incident receipt.
+/// 4. If a healthy verified replica exists for the same `object_key`, repairs the
+///    corrupt location atomically from the verified replica, records a
+///    [`REPAIR_RECEIPT_KIND`] receipt, and releases the location quarantine.
+/// 5. If no healthy replica exists, escalates to `QuarantineScope::LogicalObject`.
+///
+/// # Errors
+/// Store errors from scanning or updating metadata.
+pub fn scrub_and_repair_locations(
+    store: &mut dyn RabsMetadataStore,
+    seq: u64,
+) -> Result<ScrubReport, StoreError> {
+    let rows = store.reconciliation_scan()?;
+    let mut report = ScrubReport::default();
+
+    // Group non-quarantined locations by object_key so we can cross-check replicas.
+    let mut by_object: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        if !row.quarantined {
+            by_object
+                .entry(row.object_key)
+                .or_default()
+                .push((row.store_path, row.encoding));
+        }
+    }
+
+    let mut receipt_seq = seq.max(1);
+    for (object_key, entries) in by_object {
+        let mut healthy_raw_paths = Vec::new();
+        let mut healthy_any = false;
+        let mut corrupt_entries = Vec::new();
+        for (path, encoding) in &entries {
+            report.scanned_locations += 1;
+            if verify_location_matches_object_key(path, encoding, &object_key) {
+                report.healthy_locations += 1;
+                healthy_any = true;
+                if encoding == RAW_PROFILE_V1 {
+                    healthy_raw_paths.push(path.clone());
+                }
+            } else {
+                corrupt_entries.push((path.clone(), encoding.clone()));
+            }
+        }
+
+        if corrupt_entries.is_empty() {
+            continue;
+        }
+
+        for (bad_path, _) in &corrupt_entries {
+            store.query(
+                "UPDATE object_locations SET quarantined = 1 WHERE object_key = ?1 AND store_path = ?2",
+                &[
+                    SqlValue::Text(object_key.clone()),
+                    SqlValue::Text(bad_path.clone()),
+                ],
+            )?;
+            store.add_quarantine(
+                QuarantineScope::Location,
+                bad_path,
+                "scrub-checksum-mismatch",
+            )?;
+            store.record_decision_receipt(
+                QUARANTINE_RECEIPT_KIND,
+                bad_path,
+                receipt_seq,
+                "quarantine-location",
+                "scrub-checksum-mismatch",
+            )?;
+            receipt_seq = receipt_seq.saturating_add(1);
+            report.quarantined_locations.push(bad_path.clone());
+        }
+
+        if let Some(donor) = healthy_raw_paths.first() {
+            // Repair corrupt raw replicas from a verified raw donor replica.
+            // Never overwrite a shared pack file in place with a single member.
+            for (bad_path, bad_encoding) in &corrupt_entries {
+                if bad_encoding != RAW_PROFILE_V1 {
+                    continue;
+                }
+                let bad_dest = Path::new(bad_path);
+                let Some(parent) = bad_dest.parent() else {
+                    continue;
+                };
+                let staging = staging_path(parent, bad_dest);
+                if std::fs::copy(donor, &staging).is_ok()
+                    && verify_file_matches_object_key(&staging.to_string_lossy(), &object_key)
+                    && std::fs::rename(&staging, bad_dest).is_ok()
+                {
+                    let repair_id = format!("scrub-repair-{receipt_seq}");
+                    record_verified_repair_receipt(
+                        store,
+                        bad_path,
+                        &repair_id,
+                        &format!("repaired from verified replica {donor}"),
+                        receipt_seq,
+                    )?;
+                    receipt_seq = receipt_seq.saturating_add(1);
+                    store.release_quarantine_with_receipt(
+                        QuarantineScope::Location,
+                        bad_path,
+                        &repair_id,
+                        receipt_seq,
+                    )?;
+                    receipt_seq = receipt_seq.saturating_add(1);
+                    report.repaired_locations.push(bad_path.clone());
+                } else {
+                    let _ = std::fs::remove_file(&staging);
+                }
+            }
+        } else if !healthy_any {
+            // All replicas of this object are corrupt: escalate to LogicalObject.
+            store.add_quarantine(
+                QuarantineScope::LogicalObject,
+                &object_key,
+                "scrub-all-replicas-corrupt",
+            )?;
+            store.record_decision_receipt(
+                QUARANTINE_RECEIPT_KIND,
+                &object_key,
+                receipt_seq,
+                "escalate-logical-object",
+                "scrub-all-replicas-corrupt",
+            )?;
+            receipt_seq = receipt_seq.saturating_add(1);
+            report.escalated_logical_objects.push(object_key);
+        }
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1499,6 +2043,198 @@ mod tests {
             Err(MaterializeError::NoUsableCopy { .. })
         ));
         assert_eq!(fs::read(&destination).unwrap(), b"old output");
+    }
+
+    #[test]
+    fn corrupt_replicas_fail_over_to_verified_bytes_and_stay_quarantined_after_reopen() {
+        for mode in [
+            MaterializationMode::PrivateCopy,
+            MaterializationMode::VerifiedCowReflink,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let bytes = b"replicated artifact bytes";
+            let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+            let primary = store.object_locations(&object).unwrap()[0].0.clone();
+            let bad_replica = dir.path().join("replica-bad");
+            let good_replica = dir.path().join("replica-good");
+            fs::write(&primary, b"corrupt primary").unwrap();
+            fs::write(&bad_replica, b"corrupt replica").unwrap();
+            fs::write(&good_replica, bytes).unwrap();
+            for path in [&bad_replica, &good_replica] {
+                store
+                    .add_location(
+                        &object,
+                        path.to_str().unwrap(),
+                        Some(2),
+                        RAW_PROFILE_V1,
+                        true,
+                    )
+                    .unwrap();
+            }
+            let destination = dir.path().join("subscriber/artifact");
+            let preparations = std::cell::Cell::new(0);
+            let written =
+                materialize_object_prepared(&mut store, &object, &destination, mode, |_| {
+                    preparations.set(preparations.get() + 1);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(written, bytes.len() as u64);
+            assert_eq!(preparations.get(), 1, "only verified bytes may be prepared");
+            assert_eq!(fs::read(&destination).unwrap(), bytes);
+            assert_eq!(fs::read(&primary).unwrap(), b"corrupt primary");
+            assert_eq!(fs::read(&bad_replica).unwrap(), b"corrupt replica");
+            fs::write(&destination, b"subscriber mutation").unwrap();
+            assert_eq!(fs::read(&good_replica).unwrap(), bytes);
+
+            drop(store);
+            let engine = RusqliteEngine::open(&dir.path().join("meta.sqlite")).unwrap();
+            let mut reopened = SqlMetadataStore::open(engine).unwrap();
+            reopened.intern_domain(object.domain);
+            let locations = reopened.object_locations(&object).unwrap();
+            assert_eq!(locations.len(), 1);
+            assert_eq!(locations[0].0, good_replica.to_str().unwrap());
+            assert!(
+                inspect_quarantine(
+                    &mut reopened,
+                    crate::metadata_store::QuarantineScope::LogicalObject,
+                    &digest_key(&object),
+                )
+                .unwrap()
+                .is_none(),
+                "a corrupt location must not quarantine a healthy logical object"
+            );
+        }
+    }
+
+    #[test]
+    fn exhausted_replicas_preserve_corruption_error_and_previous_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _layout, object) = store_with_object(dir.path(), b"valid bytes");
+        let primary = store.object_locations(&object).unwrap()[0].0.clone();
+        let corrupt = dir.path().join("replica-corrupt");
+        let absent = dir.path().join("replica-missing");
+        fs::write(&primary, b"corrupt primary").unwrap();
+        fs::write(&corrupt, b"corrupt replica").unwrap();
+        for path in [&corrupt, &absent] {
+            store
+                .add_location(
+                    &object,
+                    path.to_str().unwrap(),
+                    Some(2),
+                    RAW_PROFILE_V1,
+                    true,
+                )
+                .unwrap();
+        }
+        let destination = dir.path().join("artifact");
+        fs::write(&destination, b"previous artifact").unwrap();
+        let failure = materialize_object(
+            &mut store,
+            &object,
+            &destination,
+            MaterializationMode::PrivateCopy,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            failure,
+            MaterializeError::ContentMismatch { path, .. } if path == primary
+        ));
+        assert_eq!(fs::read(destination).unwrap(), b"previous artifact");
+        let remaining = store.object_locations(&object).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, absent.to_str().unwrap());
+        assert_eq!(fs::read(corrupt).unwrap(), b"corrupt replica");
+    }
+
+    #[test]
+    fn failed_quarantine_write_stops_before_healthy_replica_preparation() {
+        use crate::metadata_store::SqlEngine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"valid bytes";
+        let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+        let primary = store.object_locations(&object).unwrap()[0].0.clone();
+        let healthy = dir.path().join("replica-healthy");
+        fs::write(&primary, b"corrupt primary").unwrap();
+        fs::write(&healthy, bytes).unwrap();
+        store
+            .add_location(
+                &object,
+                healthy.to_str().unwrap(),
+                Some(2),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        store
+            .engine_mut()
+            .execute(
+                "CREATE TRIGGER refuse_quarantine BEFORE UPDATE OF quarantined ON object_locations \
+                 WHEN NEW.quarantined = 1 BEGIN SELECT RAISE(ABORT, 'quarantine unavailable'); END",
+                &[],
+            )
+            .unwrap();
+        let destination = dir.path().join("artifact");
+        fs::write(&destination, b"previous artifact").unwrap();
+        let preparations = std::cell::Cell::new(0);
+        let failure = materialize_object_prepared(
+            &mut store,
+            &object,
+            &destination,
+            MaterializationMode::PrivateCopy,
+            |_| {
+                preparations.set(preparations.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(failure, MaterializeError::Store(_)));
+        assert_eq!(preparations.get(), 0);
+        assert_eq!(fs::read(destination).unwrap(), b"previous artifact");
+        assert_eq!(store.object_locations(&object).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn subscriber_preparation_failure_is_not_retried_on_another_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"valid bytes";
+        let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+        let replica = dir.path().join("replica-healthy");
+        fs::write(&replica, bytes).unwrap();
+        store
+            .add_location(
+                &object,
+                replica.to_str().unwrap(),
+                Some(2),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        let destination = dir.path().join("artifact");
+        fs::write(&destination, b"previous artifact").unwrap();
+        let preparations = std::cell::Cell::new(0);
+        let failure = materialize_object_prepared(
+            &mut store,
+            &object,
+            &destination,
+            MaterializationMode::PrivateCopy,
+            |_| {
+                preparations.set(preparations.get() + 1);
+                Err(std::io::Error::other("subscriber preparation failed"))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            failure,
+            MaterializeError::Io {
+                step: "prepare-staging-metadata",
+                ..
+            }
+        ));
+        assert_eq!(preparations.get(), 1);
+        assert_eq!(fs::read(destination).unwrap(), b"previous artifact");
+        assert_eq!(store.object_locations(&object).unwrap().len(), 2);
     }
 
     #[test]
@@ -2491,5 +3227,382 @@ mod tests {
             assert_eq!(emitted, stored);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h017_reflink_clone_branch_verifies_cloned_staging_and_isolates_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"cow-cloned-artifact-payload".repeat(256);
+        let source = dir.path().join("source.rlib");
+        let target = dir.path().join("target.rlib");
+        fs::write(&source, &bytes).unwrap();
+        let before = fs::metadata(&source).unwrap();
+        let object = crate::digest_set::digest_set(&bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+
+        // Exercise the `reflinked == true` branch deterministically via `copy_verified_with_cloner`.
+        let (written, reflinked) = copy_verified_with_cloner(
+            source.to_str().unwrap(),
+            &object,
+            &digest_key(&object),
+            dir.path(),
+            &target,
+            MaterializationMode::VerifiedCowReflink,
+            &|_| Ok(()),
+            |mut src_file, mut dst_file, _parent| {
+                src_file.rewind().unwrap();
+                std::io::copy(&mut src_file, &mut dst_file).unwrap() == bytes.len() as u64
+            },
+        )
+        .expect("verified CoW clone branch must succeed");
+        assert!(reflinked);
+        assert_eq!(written, bytes.len() as u64);
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+
+        // Mutating the materialized target never mutates the CAS source.
+        fs::write(&target, b"mutated target").unwrap();
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(
+            fs::metadata(&source).unwrap().modified().unwrap(),
+            before.modified().unwrap()
+        );
+
+        // If the clone produces corrupt bytes, the `reflinked == true` branch catches the digest mismatch
+        // and leaves the destination untouched.
+        let untouched = dir.path().join("untouched.rlib");
+        let mismatch = copy_verified_with_cloner(
+            source.to_str().unwrap(),
+            &object,
+            &digest_key(&object),
+            dir.path(),
+            &untouched,
+            MaterializationMode::VerifiedCowReflink,
+            &|_| Ok(()),
+            |_src_file, mut dst_file, _parent| {
+                std::io::Write::write_all(&mut dst_file, b"corrupt-cloned-bytes").is_ok()
+            },
+        );
+        assert!(matches!(
+            mismatch,
+            Err(MaterializeError::ContentMismatch { .. })
+        ));
+        assert!(!untouched.exists());
+    }
+
+    #[test]
+    fn h012_t017_location_quarantine_preserves_logical_and_action_validity_when_healthy_replica_exists()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"replicated cas artifact bytes";
+        let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+        let obj_key = digest_key(&object);
+        let primary_path = store.object_locations(&object).unwrap()[0].0.clone();
+
+        // Add a second verified replica on disk.
+        let replica_b = dir.path().join("replica-b.raw");
+        fs::write(&replica_b, bytes).unwrap();
+        let replica_b_str = replica_b.to_string_lossy().into_owned();
+        store
+            .add_location(&object, &replica_b_str, Some(2), RAW_PROFILE_V1, true)
+            .unwrap();
+
+        // Corrupt replica A on disk.
+        fs::write(&primary_path, b"corrupted replica A").unwrap();
+
+        // Quarantining corrupt replica A isolates the location without escalating to LogicalObject!
+        let outcome = quarantine_corrupt_location(
+            &mut store,
+            &object,
+            &primary_path,
+            "bit-rot-on-disk-a",
+            10,
+        )
+        .expect("quarantine_corrupt_location");
+        assert_eq!(
+            outcome,
+            QuarantineEscalationOutcome::LocationIsolated {
+                object_key: obj_key.clone(),
+                quarantined_path: primary_path.clone(),
+                remaining_healthy_locations: 1,
+            }
+        );
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::Location, &primary_path)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &obj_key)
+                .unwrap()
+                .is_none(),
+            "valid alternate replica must prevent logical-object over-quarantine (R51)"
+        );
+
+        // Materialization succeeds immediately from healthy replica B!
+        let dest = dir.path().join("materialized-from-b.rlib");
+        let written =
+            materialize_object(&mut store, &object, &dest, MaterializationMode::PrivateCopy)
+                .expect("must materialize from healthy replica B");
+        assert_eq!(written, bytes.len() as u64);
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+
+        // Release without a verified repair receipt is refused.
+        assert_eq!(
+            store.release_quarantine_with_receipt(
+                QuarantineScope::Location,
+                &primary_path,
+                "forged-receipt",
+                11,
+            ),
+            Err(StoreError::QuarantineRequiresRepair)
+        );
+
+        // Now corrupt replica B too: quarantining replica B escalates to LogicalObject!
+        fs::write(&replica_b, b"corrupted replica B").unwrap();
+        let escalated = quarantine_corrupt_location(
+            &mut store,
+            &object,
+            &replica_b_str,
+            "bit-rot-on-disk-b",
+            12,
+        )
+        .expect("escalate when all replicas corrupt");
+        assert_eq!(
+            escalated,
+            QuarantineEscalationOutcome::EscalatedToLogicalObject {
+                object_key: obj_key.clone(),
+                quarantined_path: replica_b_str,
+            }
+        );
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &obj_key)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn h023_periodic_scrub_detects_seeded_corruption_repairs_from_verified_replica_and_emits_receipt()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"scrubbable-and-repairable-artifact";
+        let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+        let obj_key = digest_key(&object);
+        let primary_path = store.object_locations(&object).unwrap()[0].0.clone();
+
+        // Add a second replica and corrupt the primary replica.
+        let replica_b = dir.path().join("healthy-donor.raw");
+        fs::write(&replica_b, bytes).unwrap();
+        let replica_b_str = replica_b.to_string_lossy().into_owned();
+        store
+            .add_location(&object, &replica_b_str, Some(1), RAW_PROFILE_V1, true)
+            .unwrap();
+        fs::write(&primary_path, b"corrupted-by-bit-rot").unwrap();
+
+        // Run H023 periodic scrub & location repair.
+        let report = scrub_and_repair_locations(&mut store, 100).expect("scrub");
+        assert_eq!(report.scanned_locations, 2);
+        assert_eq!(report.healthy_locations, 1);
+        assert_eq!(report.quarantined_locations, vec![primary_path.clone()]);
+        assert_eq!(report.repaired_locations, vec![primary_path.clone()]);
+        assert!(report.escalated_logical_objects.is_empty());
+
+        // Primary replica on disk is now repaired back to exact bytes and its quarantine is released!
+        assert_eq!(fs::read(&primary_path).unwrap(), bytes);
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::Location, &primary_path)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &obj_key)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn t006_disk_full_never_exposes_partial_result_and_preserves_committed_cas() {
+        use crate::blob_store::{DurabilityPolicy, PutError, PutLimits, put_if_absent};
+        use crate::gc::{ActiveProtections, GcMode, GcWorld, execute_gc, plan_gc};
+        use crate::serving_state::{
+            FailureRefusal, TerminalOutcome, classify_deterministic_failure,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, layout, committed_object) =
+            store_with_object(dir.path(), b"committed-baseline-bytes");
+        let committed_key = digest_key(&committed_object);
+
+        // 1. Simulate ENOSPC / disk full mid-stream during put_if_absent of a new object.
+        struct DiskFullReader {
+            emitted: usize,
+        }
+        impl std::io::Read for DiskFullReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.emitted == 0 {
+                    let prefix = b"partial-staging-bytes";
+                    buf[..prefix.len()].copy_from_slice(prefix);
+                    self.emitted += prefix.len();
+                    Ok(prefix.len())
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+                }
+            }
+        }
+
+        let failing_declared = crate::digest_set::digest_set(
+            b"intended-complete-object",
+            DigestRequest::default(),
+            None,
+        )
+        .unwrap()
+        .atp_content_id;
+        let mut reader = DiskFullReader { emitted: 0 };
+        let put_res = put_if_absent(
+            &layout,
+            &mut store,
+            &failing_declared,
+            &mut reader,
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        );
+        assert!(
+            matches!(
+                &put_res,
+                Err(PutError::Io {
+                    step: "read-source" | "stream-to-staging",
+                    error,
+                }) if error.contains("storage") || error.contains("space")
+            ),
+            "disk-full write must fail explicitly without publishing: {put_res:?}"
+        );
+
+        // 2. No partial object is published or indexed; staging directory has no leftover temp files.
+        assert!(
+            store
+                .object_locations(&failing_declared)
+                .unwrap()
+                .is_empty()
+        );
+        let staging_leftovers: Vec<_> = fs::read_dir(layout.root().join("staging"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            staging_leftovers.is_empty(),
+            "incomplete staging must be cleaned up on disk-full failure"
+        );
+
+        // 3. Committed CAS remains intact and materializable.
+        let dest = dir.path().join("recovered.rlib");
+        materialize_object(
+            &mut store,
+            &committed_object,
+            &dest,
+            MaterializationMode::PrivateCopy,
+        )
+        .expect("committed CAS must remain intact after disk-full write");
+        assert_eq!(fs::read(&dest).unwrap(), b"committed-baseline-bytes");
+
+        // 4. Safe GC reclaim under disk pressure preserves active-build objects while reclaiming cold ones.
+        let cold_bytes = b"cold-evictable-object";
+        let cold_obj = crate::digest_set::digest_set(cold_bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let mut cold_reader = &cold_bytes[..];
+        put_if_absent(
+            &layout,
+            &mut store,
+            &cold_obj,
+            &mut cold_reader,
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        let world = GcWorld {
+            protections: ActiveProtections {
+                active_builds: std::collections::BTreeSet::from([committed_key.clone()]),
+                ..ActiveProtections::default()
+            },
+            reclaim_budget: 16,
+            ..GcWorld::default()
+        };
+        let plan = plan_gc(&mut store, &world, GcMode::Emergency, 1).unwrap();
+        assert_eq!(plan.reclaim.len(), 1);
+        assert_eq!(plan.reclaim[0].object_key, digest_key(&cold_obj));
+        let receipt = execute_gc(&mut store, &plan).unwrap();
+        assert_eq!(receipt.reclaimed.len(), 1);
+        assert_eq!(store.object_locations(&committed_object).unwrap().len(), 1);
+
+        // 5. Disk-full / transport failure is NEVER misclassified as a deterministic compile failure (R28).
+        assert_eq!(
+            classify_deterministic_failure(
+                TerminalOutcome::TransportFailed,
+                true,
+                true,
+                true,
+                true,
+                true
+            ),
+            Err(FailureRefusal::NotDeterministic("transport-failure"))
+        );
+    }
+
+    #[test]
+    fn scrub_verifies_healthy_encoded_representation_and_catches_bitrot() {
+        use crate::blob_store::{
+            BlobStoreLayout, DurabilityPolicy, PutLimits, put_encoded_representation,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = BlobStoreLayout::open(&dir.path().join("blobs")).unwrap();
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+
+        let logical = b"encoded-scrub-payload-repeated-repeated-repeated";
+        let logical_id = crate::digest_set::digest_set(logical, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        // Invert every byte as a trivial deterministic encoding distinct from raw bytes.
+        let encoded: Vec<u8> = logical.iter().map(|b| !b).collect();
+        let decoder = |bytes: &[u8]| Ok::<Vec<u8>, String>(bytes.iter().map(|b| !b).collect());
+        let mut reader = encoded.as_slice();
+        let (rep, outcome) = put_encoded_representation(
+            &layout,
+            &mut store,
+            &logical_id,
+            "invert-test-v1",
+            &mut reader,
+            &decoder,
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        assert_eq!(rep.storage_profile, "invert-test-v1");
+        let path = match outcome {
+            crate::blob_store::PutOutcome::Stored { path }
+            | crate::blob_store::PutOutcome::IdempotentDuplicate { path } => path,
+        };
+
+        // Healthy encoded replica must pass scrub without false quarantine.
+        let clean = scrub_and_repair_locations(&mut store, 1).unwrap();
+        assert_eq!(clean.scanned_locations, 1);
+        assert_eq!(clean.healthy_locations, 1);
+        assert!(clean.quarantined_locations.is_empty());
+        assert!(clean.escalated_logical_objects.is_empty());
+
+        // Flip a byte on disk: scrub must detect bit-rot, quarantine, and escalate.
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 0x01;
+        fs::write(&path, &bytes).unwrap();
+        let corrupted = scrub_and_repair_locations(&mut store, 10).unwrap();
+        assert_eq!(corrupted.scanned_locations, 1);
+        assert_eq!(corrupted.healthy_locations, 0);
+        assert_eq!(corrupted.quarantined_locations, vec![path]);
+        assert_eq!(
+            corrupted.escalated_logical_objects,
+            vec![digest_key(&logical_id)]
+        );
     }
 }

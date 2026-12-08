@@ -214,6 +214,15 @@ fn follower_can_become_the_next_admitted_executor_and_reports_exact_completion()
 #[test]
 fn disabled_waiting_falls_back_without_acceptance_or_breaker_failure() {
     let fixture = Fixture::new();
+    std::fs::write(
+        fixture.root.path().join("breaker"),
+        rabs_protocol::wrapper_breaker::encode_state(
+            &rabs_protocol::wrapper_breaker::BreakerState::Closed {
+                consecutive_failures: 1,
+            },
+        ),
+    )
+    .unwrap();
     let daemon = fixture.daemon(|peer, _, _| {
         wait(peer);
         assert!(

@@ -32,6 +32,36 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ---
 
+## RULE 0.75 - RUST ONLY: NO PYTHON, EVER
+
+JE, 2026-11-10: **"this is supposed to be an exclusively RUST project, no python!!!!"**
+
+RCH is Rust. No `rch`, `rchd`, `rch-wkr` or shim code path may start a Python interpreter on
+ANY host (Mac, Linux workers, the Windows worker), in ANY form:
+
+- no `Command::new("python3")`, and no `python3 -c '<program>'` inside a shell snippet sent over SSH;
+- no `include_str!("something.py")`, base64/zlib-packed Python, heredoc Python, or generated
+  `#!/usr/bin/env python3` helper scripts;
+- no tests that shell out to Python. Write the test in Rust.
+
+Python is not on every worker (on Windows `python3` is the Microsoft Store stub), so every
+embedded Python program is a latent pool outage, and it puts load-bearing protocol logic outside
+the compiler, clippy and the Rust test suite.
+
+**Worker-side logic goes in an `rch-wkr` subcommand** (it is deployed to every worker), or in plain
+POSIX sh when it is trivial. Shell snippets locate the binary with
+`rch_common::wkr_locate::WKR_LOCATE_SHELL` and refuse with a clear marker when the deployed
+`rch-wkr` is too old. They never fall back to anything else.
+
+Enforced by `rch-common/tests/no_python_guard.rs`, which counts Python in every `.rs` and `.sh`
+file (the shell scripts are embedded with `include_str!`) and counts `.py` files. Its `PORT_DEBT`
+table and `PY_FILES_DEBT` record the Python that remains from before this rule. They may only
+shrink: a port lowers or removes its entry in the same commit. **Never add or raise an entry**, and
+never weaken the guard to land a change. A `.py` file that a port leaves unused is still a file:
+RULE 1 applies, so list it for JE with the exact `git rm` command instead of deleting it.
+
+---
+
 ## RULE NUMBER 1: NO FILE DELETION
 
 **YOU ARE NEVER ALLOWED TO DELETE A FILE WITHOUT EXPRESS PERMISSION.** Even a new file that you yourself created, such as a test code file. You have a horrible track record of deleting critically important files or otherwise throwing away tons of expensive work. As a result, you have permanently lost any and all rights to determine that a file or folder should be deleted.
@@ -151,6 +181,10 @@ We do not care about backwards compatibility—we're in early development with n
 ---
 
 ## Compiler Checks (CRITICAL)
+
+**CI and releases use DSR exclusively (user directive, November 1, 2026).**
+Never enable or dispatch GitHub Actions, including as a fallback for unavailable
+build capacity. This overrides the historical workflow and automerge descriptions below.
 
 **After any substantive code changes, you MUST verify no errors were introduced:**
 
@@ -551,12 +585,16 @@ Error codes follow the pattern `RCH-Ennn`:
 | Exit Code | Meaning |
 |-----------|---------|
 | 0 | Success |
-| 1 | General error (configuration, etc.) |
-| 2 | Command usage error |
-| 100 | Network/SSH error |
-| 101 | Worker error |
-| 102 | Build failed (remote compilation) |
+| 1 | General error; for `rch exec`, a build error or a permanent fail-closed refusal (e.g. `RCH-E301`) |
+| 2 | Command usage error, `rch check` not ready, or (`rch exec`) an invalid `--result-dir` |
+| 101 | `rch exec`: the command's own failure passed through (cargo exits 101 when compilation or tests fail) |
+| 102 | `rch exec`: the remote build succeeded but artifacts/result dirs did not come back (`RCH-E309`); re-run |
+| 103 | `rch exec`: retryable strict-remote refusal (no slot, daemon briefly unavailable); nothing ran |
 | 128+N | Process killed by signal N |
+
+These are `rch/src/hook.rs`'s `EXIT_*` constants; `rch capabilities --json` publishes the same table (pinned by
+`capability_exit_codes_are_the_codes_rch_exits_with`). `rch/src/state/exit_codes.rs` defines 100-105 for
+setup/daemon/worker states, but no command exits with them today.
 
 #### UI Module Structure
 
@@ -1010,7 +1048,7 @@ git push                # Push to remote
 **MANDATORY WORKFLOW:**
 
 1. **File issues for remaining work** - Create issues for anything that needs follow-up
-2. **Run quality gates** (if code changed) - Tests, linters, builds
+2. **Run quality gates** (if code changed or after any git merge/rebase) - Tests, linters, and a workspace-wide `cargo check --workspace --all-targets` (`bd-44q54`; per-crate checks do not catch cross-crate or duplicate-symbol merge collisions)
 3. **Update issue status** - Close finished work, update in-progress items
 4. **Sync beads** - `br sync --flush-only` to export to JSONL
 5. **Hand off** - Provide context for next session

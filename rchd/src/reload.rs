@@ -1,10 +1,11 @@
-//! Hot-reload support for the daemon's worker configuration.
+//! Hot-reload support for worker inventory and the daemon's disk pressure policy.
 //!
 //! Watch the selected workers file (including custom filenames) without a
 //! daemon restart. Invalid or unavailable snapshots retain the current fleet;
 //! only an explicit `workers = []` requests an empty fleet.
 
 use crate::config::{self, WorkersConfig};
+use crate::disk_pressure::DiskPressurePolicyConfig;
 use crate::workers::WorkerPool;
 use anyhow::{Context, Result};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -45,6 +46,8 @@ pub struct ReloadResult {
     pub updated: usize,
     /// Number of workers removed.
     pub removed: usize,
+    /// Whether the shared disk pressure policy changed.
+    pub disk_policy_changed: bool,
     /// Any warnings generated during reload.
     pub warnings: Vec<String>,
 }
@@ -55,12 +58,13 @@ impl ReloadResult {
             added: 0,
             updated: 0,
             removed: 0,
+            disk_policy_changed: false,
             warnings: Vec::new(),
         }
     }
 
     pub fn has_changes(&self) -> bool {
-        self.added > 0 || self.updated > 0 || self.removed > 0
+        self.added > 0 || self.updated > 0 || self.removed > 0 || self.disk_policy_changed
     }
 }
 
@@ -75,7 +79,7 @@ impl Default for ReloadResult {
 pub struct ConfigDiff {
     /// Workers to add (new in config).
     pub to_add: Vec<WorkerConfig>,
-    /// Workers to update or reconcile after a drain.
+    /// Workers to update or reconcile after inventory reintroduction.
     pub to_update: Vec<WorkerConfig>,
     /// Worker IDs to remove (no longer in config).
     pub to_remove: Vec<WorkerId>,
@@ -94,7 +98,7 @@ pub async fn compute_worker_diff(
 ) -> Result<ConfigDiff> {
     let current_workers = pool.all_workers().await;
     let mut current_ids: HashSet<WorkerId> = HashSet::new();
-    let mut draining_ids: HashSet<WorkerId> = HashSet::new();
+    let mut pending_removal_ids: HashSet<WorkerId> = HashSet::new();
 
     // Build map of current workers
     let mut current_configs: std::collections::HashMap<WorkerId, WorkerConfig> =
@@ -102,8 +106,8 @@ pub async fn compute_worker_diff(
     for worker in &current_workers {
         let config = worker.config.read().await.clone();
         current_ids.insert(config.id.clone());
-        if worker.is_draining().await || worker.is_drained().await {
-            draining_ids.insert(config.id.clone());
+        if worker.remove_after_drain_pending().await {
+            pending_removal_ids.insert(config.id.clone());
         }
         current_configs.insert(config.id.clone(), config);
     }
@@ -122,7 +126,7 @@ pub async fn compute_worker_diff(
             // is still draining for removal. update_config cancels only that
             // removal intent; manual drains/disables and health remain intact.
             if worker_config_changed(current_config, new_config)
-                || draining_ids.contains(&new_config.id)
+                || pending_removal_ids.contains(&new_config.id)
             {
                 to_update.push(new_config.clone());
             }
@@ -151,9 +155,11 @@ fn worker_config_changed(old: &WorkerConfig, new: &WorkerConfig) -> bool {
     old.host != new.host
         || old.user != new.user
         || old.identity_file != new.identity_file
+        || old.remote_base != new.remote_base
         || old.total_slots != new.total_slots
         || old.priority != new.priority
         || old.tags != new.tags
+        || old.tools != new.tools
 }
 
 /// Validate a new workers configuration.
@@ -319,9 +325,12 @@ fn load_workers_reload_snapshot(config_path: Option<&Path>) -> Result<WorkersCon
             path.display()
         )
     })?;
-    Ok(WorkersConfig {
+    let config = WorkersConfig {
         workers: snapshot.workers,
-    })
+    };
+    config::validate_worker_tool_probes(&config, &path)?;
+    config::validate_worker_remote_bases(&config, &path)?;
+    Ok(config)
 }
 
 /// Reload workers configuration from disk and apply changes.
@@ -356,21 +365,36 @@ pub async fn reload_workers(
     // Compute diff
     let diff = compute_worker_diff(pool, &new_workers).await?;
 
-    if diff.is_empty() {
-        info!("No configuration changes detected");
-        return Ok(ReloadResult {
-            warnings,
-            ..ReloadResult::new()
-        });
-    }
+    // Read the launch-time main config too. Invalid disk settings retain the
+    // previous policy and abort before changing worker inventory. A missing
+    // optional config file retains the current policy.
+    let disk_policy_changed = DiskPressurePolicyConfig::reload_configured()?;
 
-    // Apply changes
-    let mut result = apply_worker_diff(pool, &diff).await?;
+    let mut result = if diff.is_empty() {
+        if !disk_policy_changed {
+            info!("No configuration changes detected");
+        }
+        ReloadResult::new()
+    } else {
+        apply_worker_diff(pool, &diff).await?
+    };
+    result.disk_policy_changed = disk_policy_changed;
+
+    // Reload is also the operator's request to reconsider repaired toolchains.
+    // Invalidate both verdicts and probes begun before this successful reload,
+    // even when workers.toml is unchanged. Neither an invalid snapshot nor an
+    // inventory removal can grant new execution evidence. Active reservations
+    // and independently measured capacity remain untouched.
+    for config in &new_workers {
+        if let Some(worker) = pool.get(&config.id).await {
+            worker.invalidate_toolchain_preflight().await;
+        }
+    }
     result.warnings.extend(warnings);
 
     info!(
-        "Reload complete: {} added, {} updated, {} removed",
-        result.added, result.updated, result.removed
+        "Reload complete: {} added, {} updated, {} removed; disk policy changed: {}",
+        result.added, result.updated, result.removed, result.disk_policy_changed
     );
 
     Ok(result)
@@ -458,13 +482,26 @@ impl ConfigWatcher {
         // a custom basename but then reread the default workers.toml instead.
         self.config.workers_config_path = Some(workers_path.clone());
 
+        // The disk policy lives in config.toml, independently of a custom
+        // workers filename or directory. Watch its parent for atomic edits.
+        let policy_path = DiskPressurePolicyConfig::configured_path().and_then(|path| {
+            let parent = path.parent()?.canonicalize().ok()?;
+            Some(parent.join(path.file_name()?))
+        });
+
         let watcher_tx = tx.clone();
         let watched_path = workers_path.clone();
+        let watched_policy = policy_path.clone();
         let debounce = Duration::from_millis(self.config.debounce_ms);
         let mut watcher =
             notify::recommended_watcher(move |res: Result<Event, notify::Error>| match res {
-                Ok(event) if event_requires_workers_reload(&event, &watched_path) => {
-                    debug!("Workers config changed: {:?}", watched_path);
+                Ok(event)
+                    if event_requires_workers_reload(&event, &watched_path)
+                        || watched_policy
+                            .as_deref()
+                            .is_some_and(|path| event_requires_workers_reload(&event, path)) =>
+                {
+                    debug!("Worker or disk policy configuration changed");
                     queue_workers_reload(&watcher_tx, &watched_path);
                 }
                 Ok(_) => {}
@@ -474,6 +511,11 @@ impl ConfigWatcher {
                 }
             })?;
         watcher.watch(&parent, RecursiveMode::NonRecursive)?;
+        if let Some(policy_parent) = policy_path.as_deref().and_then(Path::parent)
+            && policy_parent != parent
+        {
+            watcher.watch(policy_parent, RecursiveMode::NonRecursive)?;
+        }
         info!("Watching workers configuration {:?}", workers_path);
         self._watcher = Some(watcher);
 
@@ -540,15 +582,29 @@ impl ConfigWatcher {
             Ok(result) => {
                 if result.has_changes() {
                     info!(
-                        "Configuration reloaded: {} added, {} updated, {} removed",
-                        result.added, result.updated, result.removed
+                        "Configuration reloaded: {} added, {} updated, {} removed; disk policy changed: {}",
+                        result.added, result.updated, result.removed, result.disk_policy_changed
                     );
                 } else {
                     debug!("Configuration reload: no changes");
                 }
             }
             Err(e) => {
-                error!("Configuration reload failed: {}", e);
+                // A failed snapshot load retains the current fleet. When that
+                // fleet is already empty — e.g., a pure build worker whose
+                // workers.toml is intentionally comment-only, with no
+                // `[[workers]]` — retaining it loses nothing, so this is
+                // expected reconciliation rather than an operator-visible fault.
+                // A dispatcher with real workers still logs the failure, since
+                // it is retaining a fleet the new snapshot could not describe.
+                if self.pool.is_empty() {
+                    debug!(
+                        "Configuration reload retained an already-empty fleet: {}",
+                        e
+                    );
+                } else {
+                    error!("Configuration reload failed: {}", e);
+                }
                 // Keep serving the last successfully loaded worker configuration.
             }
         }
@@ -609,6 +665,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         }];
 
         let diff = compute_worker_diff(&pool, &new_workers).await.unwrap();
@@ -631,6 +688,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(initial_config).await;
 
@@ -644,6 +702,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let diff = compute_worker_diff(&pool, &[updated_config]).await.unwrap();
@@ -666,6 +725,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(config).await;
 
@@ -692,6 +752,7 @@ mod tests {
                     priority: 100,
                     tags: vec![],
                     tools: Vec::new(),
+                    remote_base: None,
                     os: None,
                     enabled: true,
                 },
@@ -704,6 +765,7 @@ mod tests {
                     priority: 50,
                     tags: vec![],
                     tools: Vec::new(),
+                    remote_base: None,
                     os: None,
                     enabled: true,
                 },
@@ -729,6 +791,7 @@ mod tests {
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
                 os: None,
                 enabled: true,
             }],
@@ -754,6 +817,7 @@ mod tests {
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
             }],
             to_update: vec![],
             to_remove: vec![],
@@ -793,6 +857,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(initial).await;
 
@@ -800,6 +865,322 @@ enabled = true
             .await
             .unwrap();
         assert!(!result.has_changes());
+    }
+
+    #[tokio::test]
+    async fn named_tool_reload_requires_evidence_for_the_current_declaration() {
+        use crate::admission::ExecutionRequirements;
+        use rch_common::{RequiredRuntime, SelectionRequest, WorkerCapabilities};
+
+        let _guard = test_guard!();
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("workers.toml");
+        let inventory = |tools: &str| {
+            format!(
+                "[[workers]]\nid = \"tool-reload\"\nhost = \"worker.example\"\ntotal_slots = 8\ntools = [{tools}]\n"
+            )
+        };
+        std::fs::write(
+            &path,
+            inventory(
+                r#"
+                { name = "clang", command = ["clang", "--version"] },
+                { name = "cmake", command = ["cmake", "--version"] },
+                { name = "ninja", command = ["ninja", "--version"] },
+                { name = "missing", command = ["missing", "--version"] },
+                { name = "unready", command = ["unready", "--version"] }
+                "#,
+            ),
+        )
+        .unwrap();
+        let pool = WorkerPool::new();
+        reload_workers(&pool, Some(&path), true).await.unwrap();
+        let worker = pool.get(&WorkerId::new("tool-reload")).await.unwrap();
+        let mut original = WorkerCapabilities::mock_with_rust();
+        original.tools_present = vec!["clang".into(), "cmake".into(), "ninja".into()];
+        original.tools_absent = vec!["missing".into()];
+        original.tools_pending = vec!["unready".into()];
+        original.node_version = Some("v26.7.0".into());
+        original.build_disk_free_gb = Some(1000.0);
+        original.build_disk_total_gb = Some(2000.0);
+        worker.set_capabilities(original.clone()).await;
+        assert!(worker.reserve_slots(2).await);
+        let selected = worker.endpoint_snapshot().await;
+        let before_reload = worker.capability_probe_context().await;
+        let mut request = SelectionRequest {
+            project: "named-tool-reload".into(),
+            command: None,
+            command_priority: rch_common::CommandPriority::Normal,
+            estimated_cores: 1,
+            disk_headroom_gib: 0,
+            disk_observation_version: 0,
+            preferred_workers: Vec::new(),
+            toolchain: None,
+            required_runtime: RequiredRuntime::Rust,
+            classification_duration_us: None,
+            job_mode: true,
+            required_tools: vec!["clang".into()],
+            source_topology: None,
+            isolated_source: false,
+            hook_pid: None,
+        };
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &ExecutionRequirements::new(&request))
+                .await
+                .is_some()
+        );
+        worker.release_slots(1).await;
+
+        // Change only tools: replace clang's argv, remove cmake, and add lld.
+        // Existing runtime, unchanged tools, and active ownership stay usable.
+        std::fs::write(
+            &path,
+            inventory(
+                r#"
+                { name = "clang", command = ["/opt/new/bin/clang", "--version"] },
+                { name = "lld", command = ["ld.lld", "--version"] },
+                { name = "ninja", command = ["ninja", "--version"] },
+                { name = "missing", command = ["missing", "--version"] },
+                { name = "unready", command = ["unready", "--version"] }
+                "#,
+            ),
+        )
+        .unwrap();
+        let result = reload_workers(&pool, Some(&path), true).await.unwrap();
+        assert_eq!(result.updated, 1);
+        assert_eq!(
+            worker.config.read().await.tools[0].command[0],
+            "/opt/new/bin/clang"
+        );
+        let pending = worker.capabilities().await;
+        assert_eq!(pending.tools_present, vec!["ninja"]);
+        assert_eq!(pending.tools_absent, vec!["missing"]);
+        assert_eq!(pending.tools_pending, vec!["unready", "clang", "lld"]);
+        assert_eq!(pending.rustc_version, original.rustc_version);
+        assert_eq!(pending.node_version, original.node_version);
+        assert_eq!(pending.build_disk_free_gb, original.build_disk_free_gb);
+        assert_eq!(worker.used_slots(), 2);
+
+        // A probe started before reload must not restore the obsolete proof.
+        assert!(!worker.publish_capabilities(before_reload, original).await);
+        for (tool, expected) in [
+            ("clang", false),
+            ("cmake", false),
+            ("lld", false),
+            ("ninja", true),
+            ("missing", false),
+            ("unready", false),
+            ("node@26.7.0", true),
+            ("node@22.0.0", false),
+        ] {
+            request.required_tools = vec![tool.into()];
+            let admitted = worker
+                .reserve_slots_for_endpoint(1, &selected, &ExecutionRequirements::new(&request))
+                .await
+                .is_some();
+            assert_eq!(admitted, expected, "admission for {tool} after reload");
+            if admitted {
+                worker.release_slots(1).await;
+            }
+            assert_eq!(worker.used_slots(), 2);
+        }
+
+        let mut refreshed = pending;
+        refreshed
+            .tools_present
+            .extend(["clang".into(), "lld".into()]);
+        refreshed.tools_pending = vec!["unready".into()];
+        let current = worker.capability_probe_context().await;
+        assert!(worker.publish_capabilities(current, refreshed).await);
+        for tool in ["clang", "lld", "ninja"] {
+            request.required_tools = vec![tool.into()];
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &selected, &ExecutionRequirements::new(&request))
+                    .await
+                    .is_some(),
+                "fresh evidence admits {tool}"
+            );
+            worker.release_slots(1).await;
+        }
+        worker.release_slots(2).await;
+        assert_eq!(worker.used_slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn named_tool_reload_rejects_invalid_declarations_before_changing_the_fleet() {
+        let _guard = test_guard!();
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("workers.toml");
+        let valid = r#"
+[[workers]]
+id = "tool-reload"
+host = "worker.example"
+total_slots = 8
+tools = [{ name = "clang", command = ["clang", "--version"] }]
+"#;
+        std::fs::write(&path, valid).unwrap();
+        let pool = WorkerPool::new();
+        reload_workers(&pool, Some(&path), true).await.unwrap();
+        let worker = pool.get(&WorkerId::new("tool-reload")).await.unwrap();
+        let mut capabilities = rch_common::WorkerCapabilities::mock_with_rust();
+        capabilities.tools_present = vec!["clang".into()];
+        worker.set_capabilities(capabilities.clone()).await;
+        assert!(worker.reserve_slots(2).await);
+
+        // Tool declarations are schema validation at both startup and reload,
+        // even when optional inventory warnings are disabled.
+        for validate in [true, false] {
+            for bad in [
+                r#"{ name = "cl ang", command = ["true"] }"#,
+                r#"{ name = "clang=1", command = ["true"] }"#,
+                r#"{ name = "", command = ["true"] }"#,
+                r#"{ name = "clang", command = [] }"#,
+            ] {
+                std::fs::write(
+                    &path,
+                    format!(
+                        "[[workers]]\nid = \"tool-reload\"\nhost = \"replacement.example\"\ntools = [{bad}]\n"
+                    ),
+                )
+                .unwrap();
+                let error = reload_workers(&pool, Some(&path), validate)
+                    .await
+                    .expect_err("an invalid probe must retain the previous inventory");
+                assert!(format!("{error:#}").contains("unusable tool probe"));
+                assert_eq!(worker.config.read().await.host, "worker.example");
+                assert_eq!(worker.capabilities().await.tools_present, vec!["clang"]);
+                assert_eq!(worker.used_slots(), 2);
+            }
+        }
+        worker.release_slots(2).await;
+    }
+
+    #[tokio::test]
+    async fn successful_reload_revokes_preflight_and_old_probes_without_losing_ownership() {
+        let _guard = test_guard!();
+        let temp_dir = TempDir::new().unwrap();
+        let workers_path = temp_dir.path().join("workers.toml");
+        let config_content = r#"
+[[workers]]
+id = "reload-toolchain"
+host = "worker.example"
+user = "builder"
+total_slots = 8
+enabled = true
+"#;
+        std::fs::write(&workers_path, config_content).unwrap();
+        let pool = WorkerPool::new();
+        reload_workers(&pool, Some(&workers_path), true)
+            .await
+            .unwrap();
+        let worker = pool.get(&WorkerId::new("reload-toolchain")).await.unwrap();
+        let mut capabilities = rch_common::WorkerCapabilities::mock_with_rust();
+        capabilities.build_disk_free_gb = Some(1000.0);
+        capabilities.build_disk_total_gb = Some(2000.0);
+        worker.set_capabilities(capabilities).await;
+        assert!(worker.reserve_slots(2).await);
+        let retained_capabilities = serde_json::to_value(worker.capabilities().await).unwrap();
+        let retained_disk = worker.disk_capacity_observation().await.unwrap();
+        assert_eq!(
+            retained_disk.current_free_gib("reload-toolchain"),
+            Some(1000)
+        );
+
+        for usable in [false, true] {
+            worker
+                .record_toolchain_preflight(
+                    "nightly-2026-11-11".into(),
+                    usable,
+                    (!usable).then(|| "toolchain_preflight_command_failed:1:missing".into()),
+                )
+                .await;
+            let old_capability_probe = worker.capability_probe_context().await;
+            let result = reload_workers(&pool, Some(&workers_path), true)
+                .await
+                .unwrap();
+            assert!(!result.has_changes());
+            assert!(
+                worker
+                    .toolchain_preflight_status("nightly-2026-11-11")
+                    .await
+                    .is_none()
+            );
+            assert!(
+                !worker
+                    .publish_capabilities(
+                        old_capability_probe,
+                        rch_common::WorkerCapabilities::default(),
+                    )
+                    .await
+            );
+            assert_eq!(worker.used_slots(), 2);
+            assert_eq!(
+                serde_json::to_value(worker.capabilities().await).unwrap(),
+                retained_capabilities
+            );
+            assert_eq!(
+                worker
+                    .disk_capacity_observation()
+                    .await
+                    .unwrap()
+                    .observed_at(),
+                retained_disk.observed_at(),
+            );
+            assert_eq!(
+                retained_disk.current_free_gib("reload-toolchain"),
+                Some(1000)
+            );
+        }
+        worker.release_slots(2).await;
+        assert_eq!(worker.used_slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_reload_preserves_current_toolchain_evidence() {
+        let _guard = test_guard!();
+        let temp_dir = TempDir::new().unwrap();
+        let workers_path = temp_dir.path().join("workers.toml");
+        std::fs::write(&workers_path, "[[workers]]\nid = ").unwrap();
+        let pool = WorkerPool::new();
+        let id = WorkerId::new("retained");
+        pool.add_worker(WorkerConfig {
+            id: id.clone(),
+            host: "worker.example".into(),
+            user: "builder".into(),
+            identity_file: "~/.ssh/id_rsa".into(),
+            total_slots: 8,
+            priority: 100,
+            tags: Vec::new(),
+            tools: Vec::new(),
+            remote_base: None,
+        })
+        .await;
+        let worker = pool.get(&id).await.unwrap();
+        for usable in [false, true] {
+            worker
+                .record_toolchain_preflight(
+                    "nightly-2026-11-11".into(),
+                    usable,
+                    (!usable).then(|| "toolchain_preflight_command_failed:1:missing".into()),
+                )
+                .await;
+            let before = worker
+                .toolchain_preflight_status("nightly-2026-11-11")
+                .await;
+            assert!(
+                reload_workers(&pool, Some(&workers_path), true)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                worker
+                    .toolchain_preflight_status("nightly-2026-11-11")
+                    .await,
+                before
+            );
+        }
     }
 
     #[tokio::test]
@@ -836,6 +1217,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(initial).await;
 
@@ -884,6 +1266,14 @@ enabled = true
     }
 
     #[test]
+    fn test_reload_result_has_changes_for_disk_policy_only() {
+        let mut result = ReloadResult::new();
+        result.disk_policy_changed = true;
+        assert!(result.has_changes());
+        assert_eq!(result.added + result.updated + result.removed, 0);
+    }
+
+    #[test]
     fn test_reload_config_default() {
         let _guard = test_guard!();
         let config = ReloadConfig::default();
@@ -916,6 +1306,7 @@ enabled = true
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
             }],
             to_update: vec![],
             to_remove: vec![],
@@ -937,6 +1328,7 @@ enabled = true
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
             }],
             to_remove: vec![],
         };
@@ -969,6 +1361,7 @@ enabled = true
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
                 os: None,
                 enabled: false,
             }],
@@ -994,6 +1387,7 @@ enabled = true
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
                 os: None,
                 enabled: true,
             }],
@@ -1073,6 +1467,7 @@ enabled = true
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
             }],
         };
 
@@ -1097,6 +1492,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(initial).await;
 
@@ -1109,6 +1505,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let diff = compute_worker_diff(&pool, &[updated]).await.unwrap();
@@ -1131,6 +1528,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(initial).await;
 
@@ -1143,6 +1541,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let diff = compute_worker_diff(&pool, &[updated]).await.unwrap();
@@ -1163,6 +1562,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(initial).await;
 
@@ -1175,6 +1575,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let diff = compute_worker_diff(&pool, &[updated]).await.unwrap();
@@ -1195,6 +1596,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(initial).await;
 
@@ -1207,6 +1609,7 @@ enabled = true
             priority: 50, // Changed priority
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let diff = compute_worker_diff(&pool, &[updated]).await.unwrap();
@@ -1227,6 +1630,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(initial).await;
 
@@ -1239,6 +1643,7 @@ enabled = true
             priority: 100,
             tags: vec!["gpu".to_string()], // Changed tags
             tools: Vec::new(),
+            remote_base: None,
         };
 
         let diff = compute_worker_diff(&pool, &[updated]).await.unwrap();
@@ -1259,6 +1664,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(config.clone()).await;
 
@@ -1280,6 +1686,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(initial).await;
 
@@ -1294,6 +1701,7 @@ enabled = true
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
             }],
             to_remove: vec![],
         };
@@ -1318,6 +1726,7 @@ enabled = true
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         pool.add_worker(config).await;
 
@@ -1465,6 +1874,7 @@ enabled = true
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
             };
             pool.add_worker(config).await;
         }
@@ -1480,6 +1890,7 @@ enabled = true
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
             },
             WorkerConfig {
                 id: WorkerId::new("worker3"),
@@ -1490,6 +1901,7 @@ enabled = true
                 priority: 100,
                 tags: vec![],
                 tools: Vec::new(),
+                remote_base: None,
             },
             WorkerConfig {
                 id: WorkerId::new("worker4"),
@@ -1500,6 +1912,7 @@ enabled = true
                 priority: 50,
                 tags: vec!["gpu".to_string()],
                 tools: Vec::new(),
+                remote_base: None,
             },
         ];
 
@@ -1570,6 +1983,93 @@ enabled = true
         assert!(busy.reserve_slots(1).await);
         busy.add_cached_project("retained-project".to_owned()).await;
         pool
+    }
+
+    #[tokio::test]
+    async fn worker_remote_base_reload_updates_only_new_placement_and_refuses_windows() {
+        let _guard = test_guard!();
+        let temporary = TempDir::new().unwrap();
+        let path = temporary.path().join("workers.toml");
+        let inventory = |base: Option<&str>, os: &str| {
+            let placement =
+                base.map_or_else(String::new, |base| format!("remote_base = {base:?}\n"));
+            format!(
+                "[[workers]]\nid = \"storage-worker\"\nhost = \"worker.example\"\ntotal_slots = 8\nos = {os:?}\n{placement}"
+            )
+        };
+        std::fs::write(&path, inventory(Some("/mnt/original/rch"), "linux")).unwrap();
+        let pool = WorkerPool::new();
+        assert_eq!(
+            reload_workers(&pool, Some(&path), true)
+                .await
+                .unwrap()
+                .added,
+            1
+        );
+        let worker = pool.get(&WorkerId::new("storage-worker")).await.unwrap();
+        let mut capabilities = worker.capabilities().await;
+        capabilities.build_disk_free_gb = Some(100.0);
+        capabilities.build_disk_total_gb = Some(200.0);
+        capabilities.staging_disk = Some(rch_common::types::StagingDiskProbe {
+            root: "/mnt/original/rch".into(),
+            free_gb: Some(100.0),
+            total_gb: Some(200.0),
+        });
+        worker.set_capabilities(capabilities).await;
+        assert!(worker.reserve_slots(1).await);
+        let original = worker.endpoint_snapshot().await;
+        std::fs::write(&path, inventory(Some("/mnt/replacement/rch///"), "linux")).unwrap();
+        let changed = reload_workers(&pool, Some(&path), true).await.unwrap();
+        assert_eq!(
+            changed.updated, 1,
+            "storage-only edits must not disappear from the diff"
+        );
+        assert_eq!(
+            worker.config.read().await.remote_base.as_deref(),
+            Some("/mnt/replacement/rch")
+        );
+        assert_eq!(
+            original.config.remote_base.as_deref(),
+            Some("/mnt/original/rch")
+        );
+        assert!(!original.source_was_retargeted());
+        assert_eq!(worker.used_slots(), 1);
+        assert!(worker.disk_capacity_observation().await.is_none());
+        assert_eq!(
+            worker.pressure_assessment().await.state,
+            crate::disk_pressure::PressureState::Critical
+        );
+        assert!(
+            !worker.reserve_slots(1).await,
+            "the replacement staging root needs its own capacity observation"
+        );
+        assert_eq!(worker.used_slots(), 1);
+
+        // Validation is mandatory even when the optional warning checks are
+        // disabled; a rejected snapshot must leave the active fleet untouched.
+        std::fs::write(&path, inventory(Some("/mnt/windows/rch"), "windows")).unwrap();
+        assert!(reload_workers(&pool, Some(&path), false).await.is_err());
+        assert_eq!(
+            worker.config.read().await.remote_base.as_deref(),
+            Some("/mnt/replacement/rch")
+        );
+        assert_eq!(worker.used_slots(), 1);
+
+        std::fs::write(&path, inventory(None, "linux")).unwrap();
+        assert_eq!(
+            reload_workers(&pool, Some(&path), true)
+                .await
+                .unwrap()
+                .updated,
+            1
+        );
+        assert!(worker.config.read().await.remote_base.is_none());
+        assert_eq!(
+            worker.used_slots(),
+            1,
+            "removing an override preserves existing ownership"
+        );
+        worker.release_slots(1).await;
     }
 
     #[tokio::test]
@@ -1904,6 +2404,129 @@ enabled = true
             assert_eq!(pool.prune_drained().await, 0);
             let retained = pool.get(&id).await.unwrap();
             assert!(std::sync::Arc::ptr_eq(&worker, &retained));
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_removal_preserves_durable_disable_and_owned_slots() {
+        use rch_common::CircuitBreakerConfig;
+        use rch_common::bypass_record::AdminDisableStore;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        for drain_first in [false, true] {
+            for restore_while_busy in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("workers.toml");
+                let admin_path = directory.path().join("admin.json");
+                let snapshot =
+                    "[[workers]]\nid = 'disabled'\nhost = 'localhost'\ntotal_slots = 8\n";
+                std::fs::write(&path, snapshot).unwrap();
+                let store = Arc::new(Mutex::new(AdminDisableStore::with_path(&admin_path)));
+                let pool = WorkerPool::new().with_admin_disable_store(store.clone());
+                reload_workers(&pool, Some(&path), true).await.unwrap();
+                let id = WorkerId::new("disabled");
+                let original = pool.get(&id).await.unwrap();
+                assert!(original.reserve_slots(3).await);
+                let mut context = crate::test_daemon_context(pool.clone());
+                context.admin_disable_store = Some(store.clone());
+                let response = crate::workers::handle_worker_disable(
+                    &context,
+                    &id,
+                    Some("maintenance".into()),
+                    drain_first,
+                    None,
+                )
+                .await;
+                assert_eq!(response.status, "ok");
+                let status = original.status().await;
+                let record = store.lock().await.get("disabled").cloned().unwrap();
+
+                std::fs::write(&path, "workers = []\n").unwrap();
+                let removed = reload_workers(&pool, Some(&path), true).await.unwrap();
+                assert_eq!(removed.removed, 0, "active builds must keep their owner");
+                assert_eq!(original.used_slots(), 3);
+                assert_eq!(original.status().await, status);
+                assert!(original.background_probe().await.is_none());
+                assert!(
+                    original
+                        .health_probe_permit(
+                            Duration::from_secs(30),
+                            &CircuitBreakerConfig::default()
+                        )
+                        .await
+                        .is_none(),
+                    "inventory removal cannot authorize a disabled worker's SSH"
+                );
+                assert_eq!(pool.prune_drained().await, 0);
+                assert_eq!(
+                    AdminDisableStore::try_load(&admin_path)
+                        .unwrap()
+                        .get("disabled"),
+                    Some(&record)
+                );
+
+                if !restore_while_busy {
+                    original.release_slots(3).await;
+                    assert!(original.is_disabled().await);
+                    assert_eq!(pool.prune_drained().await, 1);
+                    assert!(pool.get(&id).await.is_none());
+                    assert!(!original.reserve_slots(1).await);
+                }
+                std::fs::write(&path, snapshot).unwrap();
+                let restored = reload_workers(&pool, Some(&path), true).await.unwrap();
+                let current = pool.get(&id).await.unwrap();
+                assert_eq!(Arc::ptr_eq(&original, &current), restore_while_busy);
+                assert_eq!(current.used_slots(), if restore_while_busy { 3 } else { 0 });
+                if restore_while_busy {
+                    assert_eq!(restored.updated, 1);
+                    assert_eq!(current.status().await, status);
+                } else {
+                    assert_eq!(restored.added, 1);
+                    assert!(current.is_disabled().await);
+                }
+                assert!(current.background_probe().await.is_none());
+                assert!(current.next_health_probe_in().await.is_none());
+                assert!(!current.reserve_slots(1).await);
+                if restore_while_busy {
+                    current.release_slots(3).await;
+                }
+                assert!(current.is_disabled().await);
+                assert_eq!(
+                    current.disabled_reason().await.as_deref(),
+                    Some("maintenance")
+                );
+                assert_eq!(pool.prune_drained().await, 0);
+
+                let restarted_store = Arc::new(Mutex::new(
+                    AdminDisableStore::try_load(&admin_path).unwrap(),
+                ));
+                let restarted = WorkerPool::new().with_admin_disable_store(restarted_store.clone());
+                reload_workers(&restarted, Some(&path), true).await.unwrap();
+                let worker = restarted.get(&id).await.unwrap();
+                assert!(worker.is_disabled().await);
+                assert_eq!(
+                    worker.disabled_reason().await.as_deref(),
+                    Some("maintenance")
+                );
+                assert!(worker.next_health_probe_in().await.is_none());
+                assert_eq!(restarted_store.lock().await.get("disabled"), Some(&record));
+                let mut context = crate::test_daemon_context(restarted);
+                context.admin_disable_store = Some(restarted_store);
+                assert_eq!(
+                    crate::workers::handle_worker_enable(&context, &id)
+                        .await
+                        .status,
+                    "ok"
+                );
+                assert!(!worker.is_disabled().await);
+                assert!(
+                    AdminDisableStore::try_load(&admin_path)
+                        .unwrap()
+                        .get("disabled")
+                        .is_none()
+                );
+            }
         }
     }
 }

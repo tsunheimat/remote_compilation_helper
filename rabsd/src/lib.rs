@@ -14,42 +14,21 @@
 //!   scheduling decisions, and committed action-result pointers (I5/I10);
 //! - workers (`rabs-wkr`) prepare and offer results but never commit.
 
+// Local/remote callers and daemon notices share the same bounded Linux sink.
+// Keep the implementation and its native I/O regressions in their source file.
+#[cfg(target_os = "linux")]
+#[path = "coord/canonical_local/remote_service/client/output.rs"]
+pub(crate) mod controlled_output;
+// The binary's prepared-job readers use the same output deadline and retained
+// descriptors as the library clients. This is a presentation-only interface;
+// leaving a reader never cancels or reexecutes its daemon-owned operation.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use controlled_output::{ControlledOutput, OutputDeadline};
 pub mod coord;
 pub mod doctor;
 pub mod edge;
 pub mod janitor;
 
 #[cfg(test)]
-pub(crate) mod test_util {
-    /// A temporary directory that is private to its owner, whatever the
-    /// host's umask is.
-    ///
-    /// Unit tests that mount a temp root DIRECTLY need this. Under rch a
-    /// worker's TMPDIR points into the workspace, and on a host whose
-    /// default umask is group-writable — 0002, the Debian/Ubuntu default
-    /// for user-private groups — the directory comes out 0775.
-    /// `mount_and_reconcile` then refuses it, correctly: a CAS root that
-    /// anyone in the group can write is exactly what that check exists to
-    /// reject.
-    ///
-    /// The product is right and the fixture was wrong. Without this the
-    /// suite passes on fleet workers whose umask is 0022 and fails on the
-    /// ones whose umask is 0002, which is indistinguishable from a real
-    /// regression until you check the host.
-    pub fn private_tempdir() -> tempfile::TempDir {
-        // macOS commonly exposes its temporary directory through /var ->
-        // /private/var. Destination installation correctly refuses symlinked
-        // ancestors; create fixtures under the physical parent from the start.
-        let parent = std::env::temp_dir()
-            .canonicalize()
-            .expect("physical temp parent");
-        let dir = tempfile::tempdir_in(parent).expect("temp dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-                .expect("private temp dir");
-        }
-        dir
-    }
-}
+pub(crate) mod test_util;

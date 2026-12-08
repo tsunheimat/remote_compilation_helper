@@ -7,14 +7,14 @@ mod load;
 
 use crate::hook::{
     cargo_job_count_for_command, estimate_cores_for_command, extract_project_name_with_policy,
-    preferred_workers, query_daemon_dry_run, required_runtime_for_kind,
+    preferred_workers, query_admission_preview, query_daemon_dry_run, required_runtime_for_job,
+    required_runtime_for_kind, resolve_command_toolchain,
 };
 use crate::status_types::{
     DaemonFullStatusResponse, IssueFromApi, SelfTestHistoryResponseFromApi,
     SelfTestResultRecordFromApi, SelfTestRunResponseFromApi, SelfTestStatusResponseFromApi,
     WorkerStatusFromApi, extract_json_body,
 };
-use crate::toolchain::detect_toolchain;
 use crate::ui::context::OutputContext;
 use crate::ui::progress::Spinner;
 use crate::ui::theme::{StatusIndicator, Theme};
@@ -34,7 +34,7 @@ use self::load::run_load_storm;
 use super::config::collect_value_sources;
 use super::helpers::{humanize_duration, runtime_label, urlencoding_encode};
 use super::types::{
-    DiagnoseDaemonStatus, DiagnoseDecision, DiagnoseResponse, DiagnoseThreshold,
+    ConfiguredJobRule, DiagnoseDaemonStatus, DiagnoseDecision, DiagnoseResponse, DiagnoseThreshold,
     DiagnoseWorkerInventoryEntry, DiagnoseWorkerOutcome, DiagnoseWorkerSelection,
     DryRunPipelineStep, DryRunSummary,
 };
@@ -43,6 +43,116 @@ use super::workers::{
     query_workers_capabilities,
 };
 use super::{load_workers_from_config, query_daemon_health, send_daemon_command};
+
+// =============================================================================
+// Maintenance Admission Diagnostics
+// =============================================================================
+
+pub(crate) async fn query_restart_admission() -> Result<rch_common::RestartAdmissionResponse> {
+    admission_request("GET /restart-admission\n".into()).await
+}
+
+async fn admission_request(command: String) -> Result<rch_common::RestartAdmissionResponse> {
+    let response = send_daemon_command(&command).await?;
+    super::daemon::parse_admission_response(&response)
+}
+
+/// Querying status succeeds even if admission is closed: the returned snapshot
+/// is the evidence an operator needs, not a claim that builds can be admitted.
+pub async fn daemon_admission_status(ctx: &OutputContext) -> Result<()> {
+    let admission = query_restart_admission().await?;
+    render_admission_snapshot("daemon admission status", &admission, ctx)
+}
+
+fn render_admission_snapshot(
+    command: &str,
+    admission: &rch_common::RestartAdmissionResponse,
+    ctx: &OutputContext,
+) -> Result<()> {
+    if ctx.is_json() {
+        ctx.json(&ApiResponse::ok(command, admission))?;
+    } else {
+        for line in crate::status_types::admission_diagnostic_lines(admission) {
+            ctx.print(&line);
+        }
+    }
+    Ok(())
+}
+
+fn admission_recovery_error(
+    reason: &str,
+    admission: &rch_common::RestartAdmissionResponse,
+) -> anyhow::Error {
+    rch_common::ApiError::internal(format!(
+        "admission recovery is unconfirmed: {reason}; {}",
+        crate::status_types::admission_diagnostic_lines(admission).join("; ")
+    ))
+    .with_context(
+        "admission_state",
+        serde_json::to_string(admission).unwrap_or_else(|_| "unavailable".into()),
+    )
+    .with_remediation(["rch daemon admission status --json"])
+    .into()
+}
+
+fn verify_admission_open(admission: &rch_common::RestartAdmissionResponse) -> Result<()> {
+    if !admission.success
+        || uuid::Uuid::parse_str(&admission.daemon_incarnation).is_err()
+        || admission.admission_closed
+        || admission.maintenance_closed
+        || admission.maintenance_owner.is_some()
+        || admission.ownership_failed
+        || admission.shutdown_committed
+    {
+        return Err(admission_recovery_error(
+            "the daemon did not confirm that all admission barriers are open",
+            admission,
+        ));
+    }
+    Ok(())
+}
+
+/// Recover one observed owner only. The daemon independently proves absence or
+/// expiry and fences the request against its current incarnation and token.
+/// A second query is required after mutation; a concurrent owner's new barrier
+/// must never be presented as successfully released.
+async fn recover_admission_with(
+    mut request: impl AsyncFnMut(String) -> Result<rch_common::RestartAdmissionResponse>,
+) -> Result<rch_common::RestartAdmissionResponse> {
+    let observed = request("GET /restart-admission\n".into()).await?;
+    let Some(owner) = &observed.maintenance_owner else {
+        verify_admission_open(&observed)?;
+        return Ok(observed);
+    };
+    let command = format!(
+        "POST /restart-admission/recover?daemon_incarnation={}&token={}\n",
+        urlencoding_encode(&observed.daemon_incarnation),
+        urlencoding_encode(&owner.token)
+    );
+    let recovered = request(command).await.context(
+        "admission recovery was not acknowledged; inspect `rch daemon admission status --json`",
+    )?;
+    if recovered.daemon_incarnation != observed.daemon_incarnation {
+        return Err(admission_recovery_error(
+            "the recovery response belongs to a different daemon incarnation",
+            &recovered,
+        ));
+    }
+    verify_admission_open(&recovered)?;
+    let verified = request("GET /restart-admission\n".into()).await.context(
+        "admission recovery acknowledgement could not be verified; inspect `rch daemon admission status --json`",
+    )?;
+    verify_admission_open(&verified)?;
+    Ok(verified)
+}
+
+pub async fn daemon_admission_recover(ctx: &OutputContext) -> Result<()> {
+    let verified = recover_admission_with(async |command| admission_request(command).await).await?;
+    if !ctx.is_json() {
+        ctx.print("Admission verified open.");
+    }
+    render_admission_snapshot("daemon admission recover", &verified, ctx)
+}
 
 // =============================================================================
 // Diagnose Command
@@ -61,6 +171,8 @@ pub(super) fn build_diagnose_decision(
             "Confidence {:.2} below threshold {:.2}",
             classification.confidence, threshold
         )
+    } else if classification.kind == Some(rch_common::CompilationKind::Job) {
+        classification.reason.to_string()
     } else {
         format!(
             "Compilation command with confidence {:.2} >= threshold {:.2}",
@@ -100,6 +212,158 @@ pub(super) fn build_diagnose_decision_with_config(
         config.compilation.confidence_threshold
     };
     build_diagnose_decision(classification, threshold)
+}
+
+/// Rules supplement the compilation classifier; they cannot replace an
+/// existing compilation route or turn a shell expression into a simple job.
+fn configured_job_rule(
+    command: &str,
+    classification: &rch_common::Classification,
+    config: &rch_common::RchConfig,
+) -> Result<Option<ConfiguredJobRule>> {
+    if classification.is_compilation {
+        return Ok(None);
+    }
+    let Some(matched) =
+        rch_common::job_rules::match_command(&config.jobs, command).map_err(anyhow::Error::msg)?
+    else {
+        return Ok(None);
+    };
+    if matched.fresh_result_dirs
+        && crate::hook::config_local_policy(config, Some(rch_common::CompilationKind::Job))
+            .is_none()
+    {
+        rch_common::admit_preflight::validate_fresh_result_command(command)
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(Some(ConfiguredJobRule {
+        name: matched.rule.name.clone(),
+        result_dirs: matched.result_dirs,
+        fresh_result_dirs: matched.fresh_result_dirs,
+        required_tools: merge_job_required_tools(
+            matched.rule.require_tools.clone(),
+            &config.jobs.required_tools,
+            true,
+        ),
+    }))
+}
+
+fn classify_diagnostic_command(
+    command: &str,
+    config: &rch_common::RchConfig,
+) -> Result<(rch_common::ClassificationDetails, Option<ConfiguredJobRule>)> {
+    let mut details = rch_common::classify_command_detailed(command);
+    let rule = configured_job_rule(command, &details.classification, config)?;
+    if let Some(rule) = rule.as_ref() {
+        let reason = format!("Configured job rule '{}'", rule.name);
+        details.classification = rch_common::Classification::compilation(
+            rch_common::CompilationKind::Job,
+            1.0,
+            reason.clone(),
+        );
+        details.tiers.push(rch_common::ClassificationTier {
+            tier: 5,
+            name: "Configured jobs".into(),
+            decision: rch_common::TierDecision::Pass,
+            reason: reason.into(),
+        });
+    }
+    Ok((details, rule))
+}
+
+/// Match the strictness of the job rail before source-topology admission.
+/// FORCE_REMOTE requests offload but permits fallback; its presence (even
+/// falsy) also overrides the dispatcher's default. Named tool requirements
+/// and fresh-result preparation independently forbid local fallback.
+fn configured_job_requires_remote(
+    rule: &ConfiguredJobRule,
+    role: rch_common::BoxRole,
+    environment: impl Fn(&str) -> Option<String>,
+) -> bool {
+    rule.fresh_result_dirs
+        || !rule.required_tools.is_empty()
+        || rch_common::placement::resolve_placement_with_role(environment, role)
+            .strict_remote_policy
+            .fail_closed()
+}
+
+fn configured_job_topology_decision(
+    rule: &ConfiguredJobRule,
+    role: rch_common::BoxRole,
+    reason: &str,
+    environment: impl Fn(&str) -> Option<String>,
+) -> (rch_common::admit_preflight::AdmitRecommendation, String) {
+    use rch_common::admit_preflight::AdmitRecommendation;
+
+    if configured_job_requires_remote(rule, role, environment) {
+        (
+            AdmitRecommendation::Defer,
+            format!(
+                "Would refuse configured job rule '{}' before worker admission: {reason}; \
+                 local fallback is forbidden by job tool requirements or strict-remote policy",
+                rule.name
+            ),
+        )
+    } else {
+        (
+            AdmitRecommendation::Local,
+            format!(
+                "Would run configured job rule '{}' locally: {reason}",
+                rule.name
+            ),
+        )
+    }
+}
+
+fn configured_job_refusal_summary(reason: &str) -> DryRunSummary {
+    DryRunSummary {
+        would_offload: false,
+        reason: reason.to_string(),
+        pipeline_steps: vec![DryRunPipelineStep {
+            step: 1,
+            name: "Refused before execution".to_string(),
+            description: reason.to_string(),
+            skipped: true,
+            skip_reason: Some("Local fallback is forbidden".to_string()),
+            estimated_duration_ms: None,
+        }],
+        transfer_estimate: None,
+        total_estimated_ms: None,
+    }
+}
+
+fn print_configured_job_rule(style: &Theme, rule: &ConfiguredJobRule) {
+    println!("  {} {}", style.key("Job rule:"), style.value(&rule.name));
+    let directories = rule
+        .result_dirs
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "  {} {}",
+        style.key("Result directories:"),
+        style.value(if directories.is_empty() {
+            "none"
+        } else {
+            &directories
+        })
+    );
+    let tools = rule.required_tools.join(", ");
+    println!(
+        "  {} {}",
+        style.key("Fresh results:"),
+        style.value(if rule.fresh_result_dirs {
+            "retain previous directories before execution"
+        } else {
+            "disabled"
+        })
+    );
+    println!(
+        "  {} {}",
+        style.key("Required tools:"),
+        style.value(if tools.is_empty() { "none" } else { &tools })
+    );
 }
 
 pub(super) fn build_diagnose_slot_estimate(
@@ -450,8 +714,6 @@ fn print_worker_inventory(style: &Theme, selection: &DiagnoseWorkerSelection) {
 }
 
 pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Result<()> {
-    use rch_common::classify_command_detailed;
-
     let style = ctx.theme();
     let loaded = crate::config::load_config_with_sources()?;
     let config = loaded.config;
@@ -460,7 +722,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
     // the compiled-in `/data/projects` + `/dp` defaults. See GitHub #9.
     let topology_policy = config.path_topology.to_policy();
 
-    let details = classify_command_detailed(command);
+    let (details, job_rule) = classify_diagnostic_command(command, &config)?;
     let threshold = config.compilation.confidence_threshold;
 
     let value_sources = collect_value_sources(&config, &loaded.sources);
@@ -471,15 +733,27 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         .unwrap_or_else(|| "default".to_string());
 
     let mut decision = build_diagnose_decision_with_config(&details.classification, &config);
-    // bd-raobv: the execution path runs an off-root project locally before any
-    // worker is selected; report the same verdict here.
+    let mut configured_job_refused = false;
+    // Source topology is checked before any worker selection. Configured jobs
+    // take the exec job rail, which refuses local execution under strict policy.
     if decision.would_intercept
         && let Ok(cwd) = std::env::current_dir()
         && let Some(reason) = crate::hook::project_topology_local_reason(&topology_policy, &cwd)
     {
+        let reason = if let Some(rule) = job_rule.as_ref() {
+            let (recommendation, detail) =
+                configured_job_topology_decision(rule, config.general.role, &reason, |key| {
+                    std::env::var(key).ok()
+                });
+            configured_job_refused =
+                recommendation == rch_common::admit_preflight::AdmitRecommendation::Defer;
+            detail
+        } else {
+            format!("Would run locally: {reason}")
+        };
         decision = DiagnoseDecision {
             would_intercept: false,
-            reason: format!("Would run locally: {reason}"),
+            reason,
         };
     }
     let would_intercept = decision.would_intercept;
@@ -503,7 +777,11 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         );
     }
 
-    let required_runtime = required_runtime_for_kind(details.classification.kind);
+    let required_runtime = if job_rule.is_some() {
+        required_runtime_for_job(command)
+    } else {
+        required_runtime_for_kind(details.classification.kind)
+    };
     let socket_path = config.general.socket_path.clone();
     let socket_exists = Path::new(&socket_path).exists();
 
@@ -563,35 +841,81 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
                 .ok()
         });
         let project = extract_project_name_with_policy(&topology_policy);
-        let toolchain = project_root
-            .as_ref()
-            .or(normalized_project_root.as_ref())
-            .and_then(|root| detect_toolchain(root).ok());
+        let toolchain = resolve_command_toolchain(
+            command,
+            required_runtime,
+            project_root
+                .as_deref()
+                .or(normalized_project_root.as_deref()),
+            None,
+        )
+        .await?;
         let preferred_workers = preferred_workers(); // env + project .rch/config.toml [routing]
 
         // A dry run: a real selection opens a durable build, and releasing it
         // without its build_id is refused, so every diagnose leaked a ghost
         // build holding slots until the daemon restarted.
-        match query_daemon_dry_run(
-            &socket_path,
-            &project,
-            estimated_cores,
-            config.compilation.disk_headroom_gib,
-            command,
-            toolchain.as_ref(),
-            required_runtime,
-            &preferred_workers,
-            Some(
-                &rch_common::execution_storage::toolchain_environment(
-                    &config.environment,
-                    &config.execution.storage,
-                    |key| std::env::var(key).ok(),
-                )
-                .map_err(anyhow::Error::msg)?,
-            ),
+        let source_topology = rch_common::SourceTopology::for_worker_namespace(
+            &topology_policy,
+            false,
+            &config.transfer.remote_base,
         )
-        .await
-        {
+        .map_err(anyhow::Error::msg)?;
+        let selection = if let Some(rule) = job_rule.as_ref() {
+            let toolchain_environment = if toolchain.is_some() {
+                Some(
+                    rch_common::execution_storage::toolchain_environment(
+                        &config.environment,
+                        &config.execution.storage,
+                        |key| std::env::var(key).ok(),
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                )
+            } else {
+                None
+            };
+            let request = rch_common::admission_preview::PreviewRequest {
+                protocol_version: rch_common::admission_preview::PROTOCOL_VERSION,
+                project,
+                command: command.to_string(),
+                estimated_cores,
+                disk_headroom_gib: config.compilation.disk_headroom_gib,
+                preferred_workers,
+                toolchain,
+                toolchain_environment,
+                required_runtime,
+                job_mode: true,
+                required_tools: rule.required_tools.clone(),
+                source_topology: Some(source_topology),
+                isolated_source: topology_policy.is_off_root(),
+            };
+            query_admission_preview(&socket_path, &request)
+                .await
+                .map(|preview| preview.selection)
+        } else {
+            query_daemon_dry_run(
+                &socket_path,
+                &project,
+                estimated_cores,
+                config.compilation.disk_headroom_gib,
+                command,
+                toolchain.as_ref(),
+                required_runtime,
+                &preferred_workers,
+                Some(
+                    &rch_common::execution_storage::toolchain_environment(
+                        &config.environment,
+                        &config.execution.storage,
+                        |key| std::env::var(key).ok(),
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                ),
+                Some(&source_topology),
+                topology_policy.is_off_root(),
+            )
+            .await
+        };
+        match selection {
             Ok(response) => {
                 worker_selection = Some(DiagnoseWorkerSelection {
                     estimated_cores,
@@ -623,7 +947,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
 
     if details.classification.is_compilation {
         if daemon_status.reachable {
-            match query_workers_capabilities(false).await {
+            match query_workers_capabilities(false, None).await {
                 Ok(response) => {
                     if required_runtime != RequiredRuntime::None {
                         let missing: Vec<String> = response
@@ -676,12 +1000,49 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
 
     // Build dry-run summary if requested
     let dry_run_summary = if dry_run {
-        Some(build_dry_run_summary(
-            would_intercept,
-            &decision.reason,
-            &worker_selection,
-            daemon_status.reachable,
-        ))
+        let mut summary = if configured_job_refused {
+            configured_job_refusal_summary(&decision.reason)
+        } else {
+            build_dry_run_summary(
+                would_intercept,
+                &decision.reason,
+                &worker_selection,
+                daemon_status.reachable,
+            )
+        };
+        if let Some(rule) = job_rule.as_ref().filter(|_| would_intercept) {
+            summary.reason = if summary.would_offload {
+                format!("configured job rule '{}', worker available", rule.name)
+            } else if !daemon_status.reachable {
+                format!(
+                    "configured job rule '{}', but daemon is not reachable",
+                    rule.name
+                )
+            } else {
+                format!(
+                    "configured job rule '{}', but no worker selected: {}",
+                    rule.name,
+                    worker_selection
+                        .as_ref()
+                        .map(|selection| selection.reason.to_string())
+                        .unwrap_or_else(|| "No worker available".to_string())
+                )
+            };
+            for step in &mut summary.pipeline_steps {
+                match step.step {
+                    1 => step.description = format!("Matched configured job rule '{}'", rule.name),
+                    5 => {
+                        step.description = "Execute the original job command on worker".to_string();
+                    }
+                    6 => {
+                        step.description =
+                            "Return declared results on every completed exit".to_string();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(summary)
     } else {
         None
     };
@@ -689,7 +1050,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
     // bd-2spi4: what the speed gate would decide for this project and kind,
     // before its local-slot and free-memory checks.
     #[cfg(unix)]
-    let speed_gate = would_intercept.then(|| {
+    let speed_gate = (would_intercept && job_rule.is_none()).then(|| {
         crate::hook::diagnose_speed_gate(
             &config,
             &extract_project_name_with_policy(&topology_policy),
@@ -708,6 +1069,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
     if ctx.is_json() {
         let response = DiagnoseResponse {
             classification: details.classification.clone(),
+            job_rule: job_rule.clone(),
             tiers: details.tiers.clone(),
             command: details.original.clone(),
             normalized_command: details.normalized.clone(),
@@ -736,6 +1098,10 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
     if dry_run {
         println!("{}", style.format_header("RCH Dry Run"));
         println!();
+        if let Some(rule) = job_rule.as_ref() {
+            print_configured_job_rule(style, rule);
+            println!();
+        }
         if let Some(ref summary) = dry_run_summary {
             let offload_label = if summary.would_offload {
                 style.format_success("YES")
@@ -803,7 +1169,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         }
         println!();
         println!(
-            "  {} This is a dry run. Daemon state was queried when available; no workload or slot reservation was created.",
+            "  {} This is a read-only preview. No job was reserved or executed.",
             style.muted("ℹ")
         );
         return Ok(());
@@ -835,6 +1201,9 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         .map(|k| format!("{:?}", k))
         .unwrap_or_else(|| "none".to_string());
     println!("  {} {}", style.key("Kind:"), style.value(&kind_label));
+    if let Some(rule) = job_rule.as_ref() {
+        print_configured_job_rule(style, rule);
+    }
     println!(
         "  {} {} {}",
         style.key("Confidence:"),
@@ -1144,9 +1513,9 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
 /// `rch admit -- <command>`: a fast, read-only admission preflight. Classifies
 /// the command, derives the capabilities a worker must have, and returns a
 /// decisive Offload / Local / Queue / Defer recommendation before any expensive
-/// work starts. Pure classification — no network side effects; the daemon
-/// candidate/rejection query that further refines the recommendation lands with
-/// the selection-RPC work (bd-...12.3).
+/// work starts. Offload-eligible commands are refined through the daemon's
+/// versioned non-reserving admission-preview route; an unavailable observation
+/// is reported as unknown instead of fabricating execution permission.
 pub(super) fn merge_job_required_tools(
     mut tools: Vec<String>,
     config_tools: &[String],
@@ -1161,6 +1530,117 @@ pub(super) fn merge_job_required_tools(
         }
     }
     tools
+}
+
+/// Refine the classifier-only admit verdict with one non-owning daemon observation.
+/// Internal/protocol errors are not permission to execute or proof that the
+/// fleet is unavailable, so they remain explicitly unknown.
+fn no_admissible_rejection_summary(
+    encoded: &str,
+) -> Option<rch_common::admission_rejection::AdmissionRejectionSummary> {
+    use rch_common::admission_rejection::AdmissionRejectionCategory as C;
+    use std::collections::BTreeMap;
+
+    // The daemon's compact aggregate is a comma-separated set of stable
+    // category=count tokens. Never guess an unknown token into a weaker class:
+    // a mixed-version or malformed summary must leave admission unknown.
+    let mut by_category = BTreeMap::new();
+    let mut by_class = BTreeMap::new();
+    let mut rejected = 0usize;
+    for field in encoded.split(',') {
+        let (name, count) = field.trim().split_once('=')?;
+        let count = count.parse::<usize>().ok()?;
+        if count == 0 || count > 1_000_000 {
+            return None;
+        }
+        let category = match name {
+            "critical_pressure" | "admission_disk_floor" => C::CriticalPressure,
+            "insufficient_slots" | "insufficient_total_slots" => C::InsufficientSlots,
+            "circuit_open" | "quarantined" => C::CircuitOpen,
+            "telemetry_stale" => C::TelemetryStale,
+            "hard_preflight" | "preflight_blocked" => C::HardPreflight,
+            "missing_runtime" => C::MissingRuntime,
+            "missing_toolchain" => C::MissingToolchain,
+            "missing_rust_target" => C::MissingRustTarget,
+            "os_arch_mismatch" => C::OsArchMismatch,
+            "classifier_local_drift" => C::ClassifierLocalDrift,
+            "active_project_exclusion" | "convergence_failed" => C::ActiveProjectExclusion,
+            "project_excluded" => C::ProjectExcluded,
+            _ => return None,
+        };
+        rejected = rejected.checked_add(count)?;
+        *by_category
+            .entry(category.as_str().to_string())
+            .or_insert(0) += count;
+        *by_class
+            .entry(category.class().as_str().to_string())
+            .or_insert(0) += count;
+    }
+    if rejected == 0 {
+        return None;
+    }
+    Some(rch_common::admission_rejection::AdmissionRejectionSummary {
+        total_candidates: rejected,
+        rejected,
+        by_category,
+        by_class,
+    })
+}
+
+pub(super) fn refine_admit_from_selection(
+    base: rch_common::admit_preflight::AdmitRecommendation,
+    selection: &rch_common::SelectionResponse,
+) -> Option<rch_common::admit_preflight::AdmitRecommendation> {
+    use rch_common::SelectionReason as R;
+    use rch_common::admission_rejection::{
+        AdmissionRejectionCategory as C, CandidateRejection, aggregate_rejections,
+    };
+    use rch_common::admit_preflight::{AdmitRecommendation, refine_recommendation};
+
+    if base != AdmitRecommendation::Offload {
+        return Some(base);
+    }
+    if selection.worker.is_some() {
+        return Some(AdmitRecommendation::Offload);
+    }
+    if let R::NoAdmissibleWorkers(encoded) = &selection.reason {
+        let summary = no_admissible_rejection_summary(encoded)?;
+        return Some(refine_recommendation(base, &summary));
+    }
+    let category = match &selection.reason {
+        R::AllWorkersBusy => C::InsufficientSlots,
+        R::AllWorkersUnreachable | R::AllCircuitsOpen | R::NoWorkersPassedHealth => C::CircuitOpen,
+        R::AllWorkersFailedPreflight | R::SourceTopologyIncompatible => C::HardPreflight,
+        R::AllWorkersFailedConvergence => C::ActiveProjectExclusion,
+        R::NoMatchingWorkers | R::NoWorkersConfigured => C::ProjectExcluded,
+        R::NoWorkersWithRuntime(_) => C::MissingRuntime,
+        R::SelectionError(_) => return None,
+        R::NoAdmissibleWorkers(_) | R::Success | R::AffinityPinned | R::AffinityFallback => {
+            return None;
+        }
+    };
+    let summary = aggregate_rejections(
+        1,
+        &[CandidateRejection {
+            worker_id: "fleet".to_string(),
+            category,
+        }],
+    );
+    Some(refine_recommendation(base, &summary))
+}
+
+#[derive(serde::Serialize)]
+struct AdmitOutput<'a> {
+    #[serde(flatten)]
+    preflight: &'a rch_common::admit_preflight::AdmitPreflight,
+    recommendation: Option<rch_common::admit_preflight::AdmitRecommendation>,
+    observation: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection: Option<&'a rch_common::SelectionResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation_error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_rule: Option<&'a ConfiguredJobRule>,
 }
 
 pub(super) fn format_admit_required_capabilities(
@@ -1197,7 +1677,64 @@ pub(super) fn format_admit_required_capabilities(
     for tool in &req.needs_tools {
         needs.push(format!("tool:{tool}"));
     }
+    for tool in &req.needs_native_tools {
+        needs.push(format!("native-tool:{tool}"));
+    }
     needs
+}
+
+fn prepare_admit_preflight(
+    command: &str,
+    explicit_job: bool,
+    mut require_tool: Vec<String>,
+    config: Option<&rch_common::RchConfig>,
+    proof_policy: bool,
+) -> Result<(
+    rch_common::admit_preflight::AdmitPreflight,
+    Option<ConfiguredJobRule>,
+)> {
+    let classification = rch_common::classify_command_detailed(command).classification;
+    let mut job_rule = match config {
+        Some(config) if !explicit_job => configured_job_rule(command, &classification, config)?,
+        _ => None,
+    };
+    let job = explicit_job || job_rule.is_some();
+    if job && let Some(config) = config {
+        require_tool = merge_job_required_tools(require_tool, &config.jobs.required_tools, true);
+    }
+    if let Some(rule) = job_rule.as_ref() {
+        require_tool = merge_job_required_tools(require_tool, &rule.required_tools, true);
+    }
+
+    // An explicit job or configured rule uses the existing job admission rail.
+    // Preserve the original classification facts alongside the effective mode.
+    let preflight = rch_common::admit_preflight::preflight(
+        command,
+        proof_policy
+            || !require_tool.is_empty()
+            || job_rule.as_ref().is_some_and(|rule| rule.fresh_result_dirs),
+    );
+    let mut preflight = if job {
+        preflight.as_job(require_tool)
+    } else {
+        preflight.with_required_tools(require_tool)
+    };
+    if let Some(rule) = job_rule.as_mut() {
+        rule.required_tools = preflight.required.needs_tools.clone();
+        preflight.detail = format!("configured job rule '{}': {}", rule.name, preflight.detail);
+        if let Some(config) = config
+            && let Some(policy) =
+                crate::hook::config_local_policy(config, Some(rch_common::CompilationKind::Job))
+        {
+            preflight.base_recommendation = rch_common::admit_preflight::AdmitRecommendation::Local;
+            preflight.detail = format!(
+                "configured job rule '{}' would run locally: {}",
+                rule.name,
+                policy.reason()
+            );
+        }
+    }
+    Ok((preflight, job_rule))
 }
 
 pub async fn admit(
@@ -1206,40 +1743,147 @@ pub async fn admit(
     require_tool: Vec<String>,
     ctx: &OutputContext,
 ) -> Result<()> {
-    use rch_common::admit_preflight::preflight;
-
-    let require_tool = if job && let Ok(config) = crate::config::load_config() {
-        merge_job_required_tools(require_tool, &config.jobs.required_tools, true)
-    } else {
-        require_tool
-    };
+    let config = crate::config::load_config().ok();
 
     // Proof/strict-remote policy mirrors the ControlState surface
-    // (RCH_REQUIRE_REMOTE / RCH_FORCE_REMOTE).
-    let proof_policy = !require_tool.is_empty()
-        || ["RCH_REQUIRE_REMOTE", "RCH_FORCE_REMOTE"]
-            .iter()
-            .any(|key| {
-                std::env::var(key).is_ok_and(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                })
+    // (RCH_REQUIRE_REMOTE / RCH_FORCE_REMOTE); tool requirements add strictness.
+    let proof_policy = ["RCH_REQUIRE_REMOTE", "RCH_FORCE_REMOTE"]
+        .iter()
+        .any(|key| {
+            std::env::var(key).is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+        });
+    let (mut pf, job_rule) =
+        prepare_admit_preflight(command, job, require_tool, config.as_ref(), proof_policy)?;
+    let job = pf.job_mode;
+    if let Some(rule) = job_rule.as_ref()
+        && let Some(config) = config.as_ref()
+    {
+        pf.proof_policy = configured_job_requires_remote(rule, config.general.role, |key| {
+            std::env::var(key).ok()
+        });
+        // A config-local rule is never delegated by the hook, so its existing
+        // local decision takes precedence over the exec topology check.
+        if pf.base_recommendation == rch_common::admit_preflight::AdmitRecommendation::Offload
+            && let Ok(cwd) = std::env::current_dir()
+            && let Some(reason) =
+                crate::hook::project_topology_local_reason(&config.path_topology.to_policy(), &cwd)
+        {
+            let (recommendation, detail) =
+                configured_job_topology_decision(rule, config.general.role, &reason, |key| {
+                    std::env::var(key).ok()
+                });
+            pf.base_recommendation = recommendation;
+            pf.detail = detail;
+        }
+    }
+
+    let mut live_selection = None;
+    let mut observation_error = None;
+    let mut recommendation = Some(pf.base_recommendation);
+    let mut observation = "not_needed";
+    if pf.base_recommendation == rch_common::admit_preflight::AdmitRecommendation::Offload {
+        observation = "unknown";
+        if let Some(config) = config.as_ref() {
+            let details = rch_common::classify_command_detailed(command);
+            let kind = if job {
+                Some(rch_common::CompilationKind::Job)
+            } else {
+                details.classification.kind
+            };
+            let topology_policy = config.path_topology.to_policy();
+            let project = extract_project_name_with_policy(&topology_policy);
+            let estimated_cores = estimate_cores_for_command(kind, command, &config.compilation);
+            let project_root = std::env::current_dir().ok();
+            let normalized_project_root = project_root.as_ref().and_then(|path| {
+                normalize_project_path_with_policy(path, &topology_policy)
+                    .map(|normalized| normalized.canonical_path().to_path_buf())
+                    .ok()
             });
+            let required_runtime = if job {
+                required_runtime_for_job(command)
+            } else {
+                required_runtime_for_kind(kind)
+            };
+            let toolchain = resolve_command_toolchain(
+                command,
+                required_runtime,
+                project_root
+                    .as_deref()
+                    .or(normalized_project_root.as_deref()),
+                None,
+            )
+            .await?;
+            let toolchain_environment = if toolchain.is_some() {
+                Some(
+                    rch_common::execution_storage::toolchain_environment(
+                        &config.environment,
+                        &config.execution.storage,
+                        |key| std::env::var(key).ok(),
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                )
+            } else {
+                None
+            };
+            let request = rch_common::admission_preview::PreviewRequest {
+                protocol_version: rch_common::admission_preview::PROTOCOL_VERSION,
+                project,
+                command: command.to_string(),
+                estimated_cores,
+                disk_headroom_gib: config.compilation.disk_headroom_gib,
+                preferred_workers: preferred_workers(),
+                toolchain,
+                toolchain_environment,
+                required_runtime,
+                job_mode: job,
+                required_tools: pf.required.needs_tools.clone(),
+                source_topology: Some(
+                    rch_common::SourceTopology::for_worker_namespace(
+                        &topology_policy,
+                        false,
+                        &config.transfer.remote_base,
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                ),
+                isolated_source: topology_policy.is_off_root(),
+            };
+            match query_admission_preview(&config.general.socket_path, &request).await {
+                Ok(preview) => {
+                    recommendation =
+                        refine_admit_from_selection(pf.base_recommendation, &preview.selection);
+                    observation = if recommendation.is_some() {
+                        "observed"
+                    } else {
+                        "unknown"
+                    };
+                    live_selection = Some(preview.selection);
+                }
+                Err(error) => {
+                    recommendation = None;
+                    observation_error = Some(error.to_string());
+                }
+            }
+        } else {
+            recommendation = None;
+            observation_error = Some("configuration unavailable".to_string());
+        }
+    }
 
-    // Job mode bypasses the classifier rather than consulting it, so the
-    // preflight must say so too: a fuzz script is not a compilation and would
-    // otherwise be reported `local` — the opposite of what `exec --job` does.
-    let pf = preflight(command, proof_policy);
-    let pf = if job {
-        pf.as_job(require_tool)
-    } else {
-        pf.with_required_tools(require_tool)
+    let report = AdmitOutput {
+        preflight: &pf,
+        recommendation,
+        observation,
+        selection: live_selection.as_ref(),
+        observation_error: observation_error.as_deref(),
+        job_rule: job_rule.as_ref(),
     };
-
     if ctx.is_json() {
-        ctx.json(&ApiResponse::ok("admit", &pf))?;
+        ctx.json(&ApiResponse::ok("admit", &report))?;
         return Ok(());
     }
 
@@ -1247,11 +1891,20 @@ pub async fn admit(
     println!("{}", style.format_header("RCH Admit"));
     println!();
     println!("{} {}", style.key("Recommendation:"), {
-        let r = pf.base_recommendation.as_str();
-        match pf.base_recommendation {
-            rch_common::admit_preflight::AdmitRecommendation::Offload => style.format_success(r),
-            rch_common::admit_preflight::AdmitRecommendation::Local => style.format_warning(r),
-            _ => style.value(r).to_string(),
+        match recommendation {
+            Some(value) => {
+                let r = value.as_str();
+                match value {
+                    rch_common::admit_preflight::AdmitRecommendation::Offload => {
+                        style.format_success(r)
+                    }
+                    rch_common::admit_preflight::AdmitRecommendation::Local => {
+                        style.format_warning(r)
+                    }
+                    _ => style.value(r).to_string(),
+                }
+            }
+            None => style.format_warning("unknown"),
         }
     });
     if pf.job_mode {
@@ -1260,6 +1913,9 @@ pub async fn admit(
             style.key("Mode:"),
             style.value("job (classifier bypassed)")
         );
+    }
+    if let Some(rule) = job_rule.as_ref() {
+        print_configured_job_rule(style, rule);
     }
     println!("{} {}", style.key("Compilation:"), pf.is_compilation);
     if let Some(family) = &pf.family {
@@ -1284,6 +1940,28 @@ pub async fn admit(
     );
     if pf.proof_policy {
         println!("{} {}", style.key("Proof policy:"), style.value("strict"));
+    }
+    println!("{} {}", style.key("Observation:"), style.value(observation));
+    if let Some(selection) = live_selection.as_ref() {
+        println!(
+            "{} {}",
+            style.key("Daemon reason:"),
+            style.value(&selection.reason.to_string())
+        );
+        if let Some(worker) = selection.worker.as_ref() {
+            println!(
+                "{} {}",
+                style.key("Worker:"),
+                style.value(worker.id.as_str())
+            );
+        }
+    }
+    if let Some(error) = observation_error.as_deref() {
+        println!(
+            "{} {}",
+            style.key("Observation error:"),
+            style.warning(error)
+        );
     }
     println!();
     println!("{}", style.muted(&pf.detail));
@@ -1483,9 +2161,10 @@ async fn self_test_run(
         worker_ids.push(worker);
     } else {
         let workers = load_workers_from_config()?;
-        let disabled = rch_common::bypass_record::AdminDisableStore::load(
+        let disabled = rch_common::bypass_record::AdminDisableStore::try_load(
             rch_common::bypass_record::default_admin_disable_path(),
-        );
+        )
+        .context("Cannot read administrative worker disablement; refusing to select a worker")?;
         let first = default_self_test_worker(&workers, &disabled)
             .ok_or_else(|| anyhow::anyhow!("No workers configured"))?;
         worker_ids.push(first.id.to_string());
@@ -2463,6 +3142,7 @@ fn local_fallback_issue_from(
         remediation: Some(
             "Reasons are recorded as RCH-I011 in the incident ledger (~/.local/state/rch/incidents.jsonl); `rch diagnose -- <cmd>` explains a single decision".to_string(),
         ),
+        worker_id: None,
     })
 }
 
@@ -2609,6 +3289,36 @@ pub async fn status_overview(
 
     // Posture-level hints.
     match &posture {
+        SystemPosture::AdmissionClosed => {
+            if let Some(admission) = &status.admission {
+                remediation_hints.push(RemediationHint {
+                    reason_code: if admission.ownership_failed {
+                        "durable_ownership_failed"
+                    } else if admission.shutdown_committed {
+                        "daemon_shutdown_committed"
+                    } else {
+                        "maintenance_admission_closed"
+                    }
+                    .into(),
+                    severity: if admission.ownership_failed {
+                        "critical"
+                    } else {
+                        "warning"
+                    }
+                    .into(),
+                    message: crate::status_types::admission_diagnostic_lines(admission).join("; "),
+                    suggested_action: if admission.ownership_failed {
+                        "rch daemon logs; rch daemon admission status --json"
+                    } else if admission.shutdown_committed {
+                        "Wait for daemon exit/restart, then run rch daemon admission status --json"
+                    } else {
+                        "rch daemon admission status --json; rch daemon admission recover"
+                    }
+                    .into(),
+                    worker_id: None,
+                });
+            }
+        }
         SystemPosture::LocalOnly => {
             if status.daemon.workers_total == 0 {
                 remediation_hints.push(RemediationHint {
@@ -3033,9 +3743,28 @@ fn derive_check_outcome(
         ("not_ready".to_string(), 2)
     };
 
+    // An error about one worker (an open circuit, critical disk pressure) takes
+    // that worker out of rotation, not the daemon: while another healthy worker
+    // can still take builds, it degrades the fleet rather than making it not
+    // ready. Daemon-level errors, and worker errors that leave no usable
+    // worker, still mean not ready.
+    let impaired: std::collections::HashSet<&str> = daemon_issues
+        .iter()
+        .filter(|issue| check_issue_severity(&issue.severity) == CheckIssueSeverity::Error)
+        .filter_map(|issue| issue.worker_id.as_deref())
+        .collect();
+    let usable_workers = workers
+        .iter()
+        .filter(|worker| worker.status == "healthy" && !impaired.contains(worker.id.as_str()))
+        .count();
     match daemon_issues
         .iter()
-        .map(|issue| check_issue_severity(&issue.severity))
+        .map(|issue| match check_issue_severity(&issue.severity) {
+            CheckIssueSeverity::Error if issue.worker_id.is_some() && usable_workers > 0 => {
+                CheckIssueSeverity::Warning
+            }
+            severity => severity,
+        })
         .max()
     {
         Some(CheckIssueSeverity::Error) => {
@@ -3368,6 +4097,186 @@ mod tests {
     use crate::ui::context::OutputConfig;
     use crate::ui::writer::SharedOutputBuffer;
 
+    #[tokio::test]
+    async fn admission_recovery_fences_one_owner_and_requires_a_fresh_open_snapshot() {
+        use crate::status_types::admission_test_snapshot;
+        use std::collections::VecDeque;
+
+        let mut expired = admission_test_snapshot(true);
+        let owner = expired.maintenance_owner.as_mut().unwrap();
+        owner.remaining_ms = 0;
+        owner.owner_presence = "unknown".into();
+        let open = admission_test_snapshot(false);
+        let mut next_owner = admission_test_snapshot(true);
+        next_owner.maintenance_owner.as_mut().unwrap().token =
+            "3a4148fb-8d13-4435-92b0-b067d52deba7".into();
+        next_owner.maintenance_owner.as_mut().unwrap().generation = 4;
+        let mut refused = expired.clone();
+        refused.success = false;
+        refused.status = "maintenance_owned".into();
+
+        for (label, replies, expected_ok, expected_calls) in [
+            (
+                "verified",
+                vec![Ok(expired.clone()), Ok(open.clone()), Ok(open.clone())],
+                true,
+                3,
+            ),
+            (
+                "live owner",
+                vec![Ok(expired.clone()), Ok(refused)],
+                false,
+                2,
+            ),
+            (
+                "concurrent owner",
+                vec![Ok(expired.clone()), Ok(open.clone()), Ok(next_owner)],
+                false,
+                3,
+            ),
+            (
+                "lost verification",
+                vec![
+                    Ok(expired.clone()),
+                    Ok(open.clone()),
+                    Err(anyhow::anyhow!("daemon crashed before verification")),
+                ],
+                false,
+                3,
+            ),
+        ] {
+            let mut replies: VecDeque<Result<rch_common::RestartAdmissionResponse>> =
+                replies.into();
+            let mut requests = Vec::new();
+            let outcome = recover_admission_with(async |command| {
+                requests.push(command);
+                replies.pop_front().expect("unexpected recovery request")
+            })
+            .await;
+            assert_eq!(outcome.is_ok(), expected_ok, "{label}: {outcome:?}");
+            assert_eq!(requests.len(), expected_calls, "{label}");
+            assert_eq!(requests[0], "GET /restart-admission\n");
+            assert_eq!(
+                requests[1],
+                format!(
+                    "POST /restart-admission/recover?daemon_incarnation={}&token={}\n",
+                    expired.daemon_incarnation,
+                    expired.maintenance_owner.as_ref().unwrap().token
+                )
+            );
+            if requests.len() == 3 {
+                assert_eq!(requests[2], "GET /restart-admission\n");
+            }
+            if label == "concurrent owner" {
+                let error = outcome.unwrap_err();
+                let api = error.downcast_ref::<rch_common::ApiError>().unwrap();
+                let json = serde_json::to_value(api).unwrap();
+                assert!(
+                    json["context"]["admission_state"]
+                        .as_str()
+                        .unwrap()
+                        .contains("3a4148fb-8d13-4435-92b0-b067d52deba7")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_recovery_does_not_clear_storage_faults_or_assume_success() {
+        use crate::status_types::admission_test_snapshot;
+        let mut fault = admission_test_snapshot(false);
+        fault.admission_closed = true;
+        fault.ownership_failed = true;
+        fault.ownership_error = Some("ENOSPC ownership snapshot".into());
+        let mut requests = Vec::new();
+        let error = recover_admission_with(async |command| {
+            requests.push(command);
+            Ok(fault.clone())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(requests, ["GET /restart-admission\n"]);
+        assert!(error.to_string().contains("ENOSPC ownership snapshot"));
+        let mut falsely_open = admission_test_snapshot(false);
+        falsely_open.success = false;
+        assert!(verify_admission_open(&falsely_open).is_err());
+        falsely_open.success = true;
+        falsely_open.shutdown_committed = true;
+        assert!(verify_admission_open(&falsely_open).is_err());
+        falsely_open.shutdown_committed = false;
+        falsely_open.daemon_incarnation.clear();
+        assert!(verify_admission_open(&falsely_open).is_err());
+    }
+
+    #[test]
+    fn admission_responses_require_explicit_ownership_and_scan_evidence() {
+        let response = |body: &serde_json::Value| {
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}")
+        };
+        for closed in [false, true] {
+            let complete =
+                serde_json::to_value(crate::status_types::admission_test_snapshot(closed)).unwrap();
+            let parsed = super::super::daemon::parse_admission_response(&response(&complete))
+                .expect("complete snapshots include explicit null evidence");
+            assert_eq!(parsed.admission_closed, closed);
+            assert_eq!(verify_admission_open(&parsed).is_ok(), !closed);
+            for field in [
+                "success",
+                "daemon_incarnation",
+                "admission_closed",
+                "maintenance_closed",
+                "ownership_failed",
+                "shutdown_committed",
+                "maintenance_owner",
+                "restart_permitted",
+                "active_build_ids",
+                "queued_build_ids",
+                "client_lease_ids",
+                "client_lease_scan_error",
+            ] {
+                let mut partial = complete.clone();
+                partial.as_object_mut().unwrap().remove(field);
+                assert!(
+                    super::super::daemon::parse_admission_response(&response(&partial)).is_err(),
+                    "closed={closed}: missing {field} must not mean absent ownership or a clean scan"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn admission_status_machine_output_preserves_owner_and_recovery_evidence() {
+        use crate::ui::context::OutputMode;
+        let stdout = SharedOutputBuffer::new();
+        let ctx = OutputContext::with_writers(
+            OutputConfig {
+                force_mode: Some(OutputMode::Json),
+                ..Default::default()
+            },
+            stdout.as_writer(false),
+            SharedOutputBuffer::new().as_writer(false),
+        );
+        let admission = crate::status_types::admission_test_snapshot(true);
+        render_admission_snapshot("daemon admission status", &admission, &ctx).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout.to_string_lossy()).unwrap();
+        assert_eq!(json["success"], true, "the inspection succeeded");
+        assert_eq!(
+            json["data"]["admission_closed"], true,
+            "inspection must not claim open admission"
+        );
+        assert_eq!(json["data"]["maintenance_owner"]["pid"], 4242);
+        assert_eq!(json["data"]["maintenance_owner"]["generation"], 3);
+        assert_eq!(
+            json["data"]["maintenance_owner"]["process_identity"]["start"]["ticks"],
+            12345
+        );
+        assert_eq!(json["data"]["maintenance_owner"]["remaining_ms"], 20_000);
+        assert_eq!(
+            json["data"]["daemon_incarnation"],
+            admission.daemon_incarnation
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn admit_delivers_formats_and_propagates_real_output_failures() {
@@ -3405,7 +4314,7 @@ mod tests {
                     stdout,
                     OutputWriter::stderr(),
                 );
-                // Classification only: no compiler, daemon or worker is run.
+                // Read-only preview may contact rchd; no compiler, reservation, or worker is run.
                 let result = admit("cargo build --release", false, Vec::new(), &ctx).await;
                 if closed {
                     let error = result.unwrap_err();
@@ -3435,6 +4344,8 @@ mod tests {
                     assert_eq!(report["data"]["family"], "cargo_build");
                     assert_eq!(report["data"]["base_recommendation"], "offload");
                     assert_eq!(report["data"]["required"]["needs_cargo"], true);
+                    assert!(report["data"]["observation"].is_string());
+                    assert!(report["data"].get("recommendation").is_some());
                 }
             }
         }
@@ -3598,6 +4509,7 @@ mod tests {
             severity: severity.to_string(),
             summary: summary.to_string(),
             remediation: None,
+            worker_id: None,
         }
     }
 
@@ -3640,8 +4552,12 @@ mod tests {
                 user: "builder".to_string(),
                 identity_file: "~/.ssh/id_rsa".to_string(),
                 slots_available: 6,
+                reserved_slots: Some(2),
                 speed_score: 90.0,
                 declared_os: None,
+                remote_base: None,
+                project_lane: 0,
+                disk_budget: None,
             }),
             reason: rch_common::SelectionReason::Success,
             diagnostics: Some(diagnostics),
@@ -3875,6 +4791,50 @@ mod tests {
         assert_eq!(issues, vec!["daemon failed to clean up a build"]);
     }
 
+    fn worker_check_issue(severity: &str, summary: &str, worker_id: &str) -> IssueFromApi {
+        IssueFromApi {
+            worker_id: Some(worker_id.to_string()),
+            ..check_issue(severity, summary)
+        }
+    }
+
+    /// One worker's open circuit made `rch check` report the whole fleet not
+    /// ready (16 of 17 workers healthy, 2026-10-23). An open circuit can sit
+    /// on a worker whose status still reads healthy, so the counts alone say
+    /// ready; the worker-scoped error must degrade, not fail.
+    #[test]
+    fn test_check_outcome_one_worker_error_with_healthy_peers_is_degraded() {
+        let workers = vec![
+            mk_worker_status("w1", "healthy", "closed", 4, 1.0),
+            mk_worker_status("w2", "healthy", "open", 4, 1.0),
+        ];
+        let daemon_issues = vec![worker_check_issue(
+            "error",
+            "Circuit open for worker 'w2'",
+            "w2",
+        )];
+        let (status, exit_code, issues) =
+            derive_check_outcome(2, 2, &workers, &daemon_issues, true);
+
+        assert_eq!(status, "degraded");
+        assert_eq!(exit_code, 1);
+        assert_eq!(issues, vec!["Circuit open for worker 'w2'"]);
+    }
+
+    #[test]
+    fn test_check_outcome_worker_errors_leaving_no_usable_worker_is_not_ready() {
+        let workers = vec![mk_worker_status("w1", "healthy", "open", 4, 1.0)];
+        let daemon_issues = vec![worker_check_issue(
+            "error",
+            "Circuit open for worker 'w1'",
+            "w1",
+        )];
+        let (status, exit_code, _) = derive_check_outcome(1, 1, &workers, &daemon_issues, true);
+
+        assert_eq!(status, "not_ready");
+        assert_eq!(exit_code, 2);
+    }
+
     #[test]
     fn check_critical_cause_precedes_disabled_worker_warning() {
         let daemon_issues = vec![
@@ -4043,6 +5003,7 @@ mod tests {
             priority: 100,
             tags: vec![],
             tools: Vec::new(),
+            remote_base: None,
         };
         let workers = vec![worker("ovh-a"), worker("hz3"), worker("hz4")];
         let dir = tempfile::tempdir().unwrap();
@@ -4059,6 +5020,7 @@ mod tests {
                 worker_id: "ovh-a".into(),
                 reason: Some("maintenance".into()),
                 disabled_unix_ms: 1,
+                expires_unix_ms: None,
             })
             .unwrap();
         assert_eq!(
@@ -4075,6 +5037,7 @@ mod tests {
                     worker_id: id.into(),
                     reason: None,
                     disabled_unix_ms: 1,
+                    expires_unix_ms: None,
                 })
                 .unwrap();
         }
@@ -4393,6 +5356,453 @@ mod tests {
         .expect("worker status")
     }
 
+    fn configured_job_fixture() -> rch_common::RchConfig {
+        rch_common::RchConfig {
+            jobs: toml::from_str(
+                r#"
+intercept_enabled = true
+required_tools = ["cargo-mutants", "llvm-cov"]
+
+[[rules]]
+name = "mutants"
+argv_prefix = ["cargo", "mutants"]
+required_flags = ["--workspace"]
+result_dirs = ["mutants.out"]
+require_tools = ["cargo-mutants"]
+output_flag = "--output"
+"#,
+            )
+            .unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn configured_jobs_resolve_the_same_contract_for_diagnose_and_admit() {
+        let config = configured_job_fixture();
+        let command = "cargo mutants --workspace --output 'reports/current run'";
+        let (details, rule) = classify_diagnostic_command(command, &config).unwrap();
+        let rule = rule.expect("configured mutation command");
+        assert_eq!(
+            details.classification.kind,
+            Some(rch_common::CompilationKind::Job)
+        );
+        assert_eq!(details.original, command);
+        assert_eq!(rule.name, "mutants");
+        assert!(!rule.fresh_result_dirs);
+        assert_eq!(
+            rule.result_dirs,
+            vec![std::path::PathBuf::from("reports/current run")]
+        );
+        assert_eq!(rule.required_tools, vec!["cargo-mutants", "llvm-cov"]);
+        let decision = build_diagnose_decision_with_config(&details.classification, &config);
+        assert!(decision.would_intercept);
+        assert!(decision.reason.contains("mutants"));
+        assert!(details.tiers.iter().any(|tier| {
+            tier.name == "Configured jobs" && tier.decision == rch_common::TierDecision::Pass
+        }));
+
+        let (preflight, admitted) = prepare_admit_preflight(
+            command,
+            false,
+            vec!["llvm-cov".into(), "clang".into()],
+            Some(&config),
+            false,
+        )
+        .unwrap();
+        let admitted = admitted.unwrap();
+        assert!(preflight.job_mode);
+        assert!(
+            !preflight.is_compilation,
+            "retain the original classification fact"
+        );
+        assert!(preflight.proof_policy);
+        assert_eq!(
+            preflight.base_recommendation,
+            rch_common::admit_preflight::AdmitRecommendation::Offload
+        );
+        assert_eq!(admitted.result_dirs, rule.result_dirs);
+        assert!(!admitted.fresh_result_dirs);
+        assert_eq!(
+            admitted.required_tools,
+            vec!["cargo-mutants", "clang", "llvm-cov"]
+        );
+        assert_eq!(preflight.required.needs_tools, admitted.required_tools);
+        assert!(preflight.detail.contains("mutants"));
+
+        let report = AdmitOutput {
+            preflight: &preflight,
+            recommendation: None,
+            observation: "unknown",
+            selection: None,
+            observation_error: Some("fixture has no daemon observation"),
+            job_rule: Some(&admitted),
+        };
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["job_rule"]["name"], "mutants");
+        assert_eq!(json["job_rule"]["result_dirs"][0], "reports/current run");
+        assert_eq!(json["job_rule"]["fresh_result_dirs"], false);
+        assert_eq!(
+            json["job_rule"]["required_tools"],
+            serde_json::json!(["cargo-mutants", "clang", "llvm-cov"])
+        );
+        assert!(
+            json["recommendation"].is_null(),
+            "a match is not live admission"
+        );
+        assert!(json.get("selection").is_none());
+    }
+
+    #[test]
+    fn fresh_job_diagnostics_preserve_output_policy_and_require_remote_execution() {
+        use rch_common::BoxRole;
+        use rch_common::admit_preflight::AdmitRecommendation;
+
+        let mut config = configured_job_fixture();
+        config.jobs.required_tools.clear();
+        config.jobs.rules[0].require_tools.clear();
+        config.jobs.rules[0].fresh_result_dirs = true;
+        let command = "cargo mutants --workspace --output reports/current";
+        let (_, rule) = classify_diagnostic_command(command, &config).unwrap();
+        let rule = rule.unwrap();
+        assert!(rule.fresh_result_dirs);
+        assert!(rule.required_tools.is_empty());
+        assert_eq!(
+            rule.result_dirs,
+            [std::path::PathBuf::from("reports/current")]
+        );
+        assert!(configured_job_requires_remote(
+            &rule,
+            BoxRole::Hybrid,
+            |_| None
+        ));
+        // Falsy placement overrides cannot waive explicitly requested worker
+        // preparation or turn it into ordinary local command execution.
+        let (recommendation, detail) = configured_job_topology_decision(
+            &rule,
+            BoxRole::Dispatcher,
+            "source root is unavailable",
+            |_| Some("0".to_string()),
+        );
+        assert_eq!(recommendation, AdmitRecommendation::Defer);
+        assert!(detail.contains("Would refuse"));
+
+        let (preflight, admitted) =
+            prepare_admit_preflight(command, false, Vec::new(), Some(&config), false).unwrap();
+        let admitted = admitted.unwrap();
+        assert!(preflight.proof_policy);
+        assert!(preflight.job_mode);
+        assert!(admitted.fresh_result_dirs);
+        assert_eq!(admitted.result_dirs, rule.result_dirs);
+        let report = AdmitOutput {
+            preflight: &preflight,
+            recommendation: None,
+            observation: "unknown",
+            selection: None,
+            observation_error: None,
+            job_rule: Some(&admitted),
+        };
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["job_rule"]["fresh_result_dirs"], true);
+        assert_eq!(json["job_rule"]["result_dirs"][0], "reports/current");
+        assert!(
+            json["recommendation"].is_null(),
+            "static policy is not live admission"
+        );
+        for invalid in [
+            "cargo mutants --workspace --output=.git",
+            "cargo mutants --workspace --output=reports/.rch-cache",
+        ] {
+            assert!(classify_diagnostic_command(invalid, &config).is_err());
+            assert!(
+                prepare_admit_preflight(invalid, false, Vec::new(), Some(&config), false).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_job_diagnostics_refuse_impossible_hosts_before_live_admission() {
+        for executable in ["xcodebuild", "xcrun"] {
+            let mut config = configured_job_fixture();
+            let rule = &mut config.jobs.rules[0];
+            rule.argv_prefix = vec![executable.to_string()];
+            rule.required_flags.clear();
+            rule.require_tools.clear();
+            rule.fresh_result_dirs = true;
+            let command = format!("{executable} build");
+
+            let diagnostic = classify_diagnostic_command(&command, &config)
+                .unwrap_err()
+                .to_string();
+            assert!(diagnostic.contains("Linux worker"));
+            assert!(diagnostic.contains("darwin"));
+            let admission =
+                prepare_admit_preflight(&command, false, Vec::new(), Some(&config), false)
+                    .unwrap_err()
+                    .to_string();
+            assert_eq!(admission, diagnostic);
+
+            // Matching must still rewrite the passive hook to explicit exec,
+            // whose early refusal preserves the requested remote-only policy.
+            assert!(
+                rch_common::job_rules::match_command(&config.jobs, &command)
+                    .unwrap()
+                    .unwrap()
+                    .fresh_result_dirs
+            );
+            // A config-local rule is never rewritten by the hook, so its
+            // dormant remote preparation policy cannot reject a local command.
+            config.general.force_local = true;
+            let (local, _) =
+                prepare_admit_preflight(&command, false, Vec::new(), Some(&config), false).unwrap();
+            assert_eq!(
+                local.base_recommendation,
+                rch_common::admit_preflight::AdmitRecommendation::Local
+            );
+            config.general.force_local = false;
+            config.jobs.rules[0].fresh_result_dirs = false;
+            let (preflight, matched) =
+                prepare_admit_preflight(&command, false, Vec::new(), Some(&config), false).unwrap();
+            assert!(matched.is_some());
+            assert_eq!(preflight.required.needs_os.as_deref(), Some("darwin"));
+            assert_eq!(
+                preflight.base_recommendation,
+                rch_common::admit_preflight::AdmitRecommendation::Offload
+            );
+        }
+    }
+
+    #[test]
+    fn configured_job_diagnostics_preserve_disabled_unmatched_and_compilation_paths() {
+        let mut config = configured_job_fixture();
+        config.jobs.intercept_enabled = false;
+        let command = "cargo mutants --workspace";
+        let (details, rule) = classify_diagnostic_command(command, &config).unwrap();
+        assert!(rule.is_none());
+        assert!(!details.classification.is_compilation);
+        let (preflight, rule) =
+            prepare_admit_preflight(command, false, Vec::new(), Some(&config), false).unwrap();
+        assert!(!preflight.job_mode);
+        assert!(rule.is_none());
+        assert_eq!(
+            preflight.base_recommendation,
+            rch_common::admit_preflight::AdmitRecommendation::Local
+        );
+        assert!(preflight.required.needs_tools.is_empty());
+
+        config.jobs.intercept_enabled = true;
+        for command in [
+            "cargo mutants",
+            "cargo mutants -- --workspace",
+            "cargo mutants --workspace | cat",
+            "cargo mutants --workspace && echo finished",
+            "echo cargo mutants --workspace",
+        ] {
+            let (details, rule) = classify_diagnostic_command(command, &config).unwrap();
+            assert!(rule.is_none(), "{command}");
+            assert_ne!(
+                details.classification.kind,
+                Some(rch_common::CompilationKind::Job)
+            );
+            let (preflight, rule) =
+                prepare_admit_preflight(command, false, Vec::new(), Some(&config), false).unwrap();
+            assert!(!preflight.job_mode, "{command}");
+            assert!(rule.is_none(), "{command}");
+        }
+
+        // Even an explicitly broad prefix cannot hijack supported compilations.
+        config.jobs.rules[0].argv_prefix = vec!["cargo".into()];
+        config.jobs.rules[0].required_flags.clear();
+        let (details, rule) = classify_diagnostic_command("cargo check", &config).unwrap();
+        assert_eq!(
+            details.classification.kind,
+            Some(rch_common::CompilationKind::CargoCheck)
+        );
+        assert!(rule.is_none());
+        let (preflight, rule) =
+            prepare_admit_preflight("cargo check", false, Vec::new(), Some(&config), false)
+                .unwrap();
+        assert!(!preflight.job_mode);
+        assert!(preflight.required.needs_tools.is_empty());
+        assert!(rule.is_none());
+    }
+
+    #[test]
+    fn configured_job_admission_honors_local_policy_and_rejects_invalid_output_mapping() {
+        for disabled in [true, false] {
+            let mut config = configured_job_fixture();
+            config.general.enabled = !disabled;
+            config.general.force_local = !disabled;
+            let command = "cargo mutants --workspace";
+            let (details, rule) = classify_diagnostic_command(command, &config).unwrap();
+            assert!(rule.is_some());
+            let decision = build_diagnose_decision_with_config(&details.classification, &config);
+            assert!(!decision.would_intercept);
+            let (preflight, rule) =
+                prepare_admit_preflight(command, false, Vec::new(), Some(&config), true).unwrap();
+            assert!(rule.is_some());
+            assert_eq!(
+                preflight.base_recommendation,
+                rch_common::admit_preflight::AdmitRecommendation::Local
+            );
+            assert!(preflight.detail.contains("locally"));
+        }
+
+        let config = configured_job_fixture();
+        for command in [
+            "cargo mutants --workspace --output ../escape",
+            "cargo mutants --workspace --output",
+            "cargo mutants --workspace --output first --output second",
+        ] {
+            assert!(
+                classify_diagnostic_command(command, &config).is_err(),
+                "{command}"
+            );
+            assert!(
+                prepare_admit_preflight(command, false, Vec::new(), Some(&config), false).is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_job_topology_matches_exec_strictness_and_dispatcher_overrides() {
+        use rch_common::BoxRole;
+        use rch_common::admit_preflight::AdmitRecommendation::{Defer, Local};
+
+        let config = configured_job_fixture();
+        let (_, rule) = classify_diagnostic_command("cargo mutants --workspace", &config).unwrap();
+        let original = rule.unwrap();
+        let reason = "project /outside/repo is outside canonical root /projects";
+        for (label, tools, role, require, force, expected) in [
+            ("hybrid", false, BoxRole::Hybrid, None, None, Local),
+            ("worker", false, BoxRole::Worker, None, None, Local),
+            ("dispatcher", false, BoxRole::Dispatcher, None, None, Defer),
+            (
+                "dispatcher explicit local",
+                false,
+                BoxRole::Dispatcher,
+                Some("0"),
+                None,
+                Local,
+            ),
+            (
+                "dispatcher falsy force",
+                false,
+                BoxRole::Dispatcher,
+                None,
+                Some("false"),
+                Local,
+            ),
+            (
+                "dispatcher force is fail-open",
+                false,
+                BoxRole::Dispatcher,
+                None,
+                Some("1"),
+                Local,
+            ),
+            (
+                "hybrid force is fail-open",
+                false,
+                BoxRole::Hybrid,
+                None,
+                Some("true"),
+                Local,
+            ),
+            (
+                "explicit require",
+                false,
+                BoxRole::Hybrid,
+                Some(" TrUe "),
+                None,
+                Defer,
+            ),
+            (
+                "require wins over force",
+                false,
+                BoxRole::Hybrid,
+                Some("1"),
+                Some("1"),
+                Defer,
+            ),
+            (
+                "named tools require remote",
+                true,
+                BoxRole::Hybrid,
+                None,
+                None,
+                Defer,
+            ),
+            (
+                "named tools survive falsy overrides",
+                true,
+                BoxRole::Dispatcher,
+                Some("0"),
+                Some("0"),
+                Defer,
+            ),
+        ] {
+            let mut rule = original.clone();
+            if !tools {
+                rule.required_tools.clear();
+            }
+            let environment = |key: &str| match key {
+                "RCH_REQUIRE_REMOTE" => require.map(str::to_string),
+                "RCH_FORCE_REMOTE" => force.map(str::to_string),
+                _ => None,
+            };
+            let (recommendation, detail) =
+                configured_job_topology_decision(&rule, role, reason, environment);
+            assert_eq!(recommendation, expected, "{label}: {detail}");
+            assert!(detail.contains("mutants"), "{label}: {detail}");
+            assert!(detail.contains(reason), "{label}: {detail}");
+            assert_eq!(
+                configured_job_requires_remote(&rule, role, environment),
+                expected == Defer,
+                "{label}"
+            );
+            if expected == Defer {
+                assert!(detail.contains("Would refuse"), "{label}: {detail}");
+                let summary = configured_job_refusal_summary(&detail);
+                assert!(!summary.would_offload);
+                assert_eq!(summary.reason, detail);
+                assert!(summary.pipeline_steps.iter().all(|step| step.skipped));
+                assert!(
+                    summary
+                        .pipeline_steps
+                        .iter()
+                        .all(|step| !step.name.contains("Local execution"))
+                );
+                assert!(summary.transfer_estimate.is_none());
+            } else {
+                assert!(detail.contains("locally"), "{label}: {detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_jobs_keep_explicit_results_and_global_tool_policy() {
+        let config = configured_job_fixture();
+        let (preflight, rule) = prepare_admit_preflight(
+            "cargo mutants --workspace --output arbitrary",
+            true,
+            vec!["clang".into()],
+            Some(&config),
+            false,
+        )
+        .unwrap();
+        assert!(preflight.job_mode);
+        assert!(
+            rule.is_none(),
+            "explicit --job does not inherit rule result directories"
+        );
+        assert_eq!(
+            preflight.required.needs_tools,
+            vec!["cargo-mutants", "clang", "llvm-cov"]
+        );
+    }
+
     #[test]
     fn admit_job_required_tools_merges_config_only_in_job_mode() {
         let config_tools = vec![
@@ -4411,7 +5821,125 @@ mod tests {
     }
 
     #[test]
-    fn admit_human_capabilities_include_nix_go_node_and_os() {
+    fn admit_live_selection_refines_capacity_and_capability_denials() {
+        use rch_common::admit_preflight::AdmitRecommendation;
+        use rch_common::{SelectionReason, SelectionResponse};
+        let response = |reason| SelectionResponse {
+            worker: None,
+            reason,
+            build_id: None,
+            diagnostics: None,
+        };
+        assert_eq!(
+            refine_admit_from_selection(
+                AdmitRecommendation::Offload,
+                &response(SelectionReason::AllWorkersBusy),
+            ),
+            Some(AdmitRecommendation::Queue)
+        );
+        assert_eq!(
+            refine_admit_from_selection(
+                AdmitRecommendation::Offload,
+                &response(SelectionReason::NoWorkersWithRuntime("bun".into())),
+            ),
+            Some(AdmitRecommendation::Defer)
+        );
+        assert_eq!(
+            refine_admit_from_selection(
+                AdmitRecommendation::Offload,
+                &response(SelectionReason::AllWorkersFailedConvergence),
+            ),
+            Some(AdmitRecommendation::Defer)
+        );
+        assert_eq!(
+            refine_admit_from_selection(
+                AdmitRecommendation::Offload,
+                &response(SelectionReason::SelectionError("uncertain".into())),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn admit_no_admissible_summary_preserves_health_vs_structural_weighting() {
+        use rch_common::admit_preflight::AdmitRecommendation;
+        use rch_common::{SelectionReason, SelectionResponse};
+        let response = |summary: &str| SelectionResponse {
+            worker: None,
+            reason: SelectionReason::NoAdmissibleWorkers(summary.to_string()),
+            build_id: None,
+            diagnostics: None,
+        };
+        for transient in [
+            "critical_pressure=1",
+            "insufficient_slots=4",
+            "insufficient_total_slots=2",
+            "critical_pressure=2,insufficient_slots=3",
+        ] {
+            assert_eq!(
+                refine_admit_from_selection(AdmitRecommendation::Offload, &response(transient)),
+                Some(AdmitRecommendation::Queue),
+                "{transient}"
+            );
+        }
+        for structural in [
+            "hard_preflight=1",
+            "missing_runtime=2",
+            "active_project_exclusion=1",
+            "critical_pressure=1,missing_toolchain=2",
+        ] {
+            assert_eq!(
+                refine_admit_from_selection(AdmitRecommendation::Offload, &response(structural)),
+                Some(AdmitRecommendation::Defer),
+                "{structural}"
+            );
+        }
+    }
+
+    #[test]
+    fn admit_no_admissible_summary_fails_unknown_on_malformed_or_future_tokens() {
+        use rch_common::admit_preflight::AdmitRecommendation;
+        use rch_common::{SelectionReason, SelectionResponse};
+        for summary in [
+            "",
+            "critical_pressure",
+            "critical_pressure=0",
+            "critical_pressure=not-a-number",
+            "future_reason=1",
+            "critical_pressure=1,future_reason=1",
+        ] {
+            let response = SelectionResponse {
+                worker: None,
+                reason: SelectionReason::NoAdmissibleWorkers(summary.to_string()),
+                build_id: None,
+                diagnostics: None,
+            };
+            assert_eq!(
+                refine_admit_from_selection(AdmitRecommendation::Offload, &response),
+                None,
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn admit_local_preflight_never_becomes_remote_from_observation() {
+        use rch_common::admit_preflight::AdmitRecommendation;
+        use rch_common::{SelectionReason, SelectionResponse};
+        let response = SelectionResponse {
+            worker: None,
+            reason: SelectionReason::AllWorkersBusy,
+            build_id: None,
+            diagnostics: None,
+        };
+        assert_eq!(
+            refine_admit_from_selection(AdmitRecommendation::Local, &response),
+            Some(AdmitRecommendation::Local)
+        );
+    }
+
+    #[test]
+    fn admit_human_capabilities_include_runtimes_os_and_native_tools() {
         use rch_common::admit_preflight::RequiredCapabilities;
         let req = RequiredCapabilities {
             needs_cargo: true,
@@ -4424,6 +5952,7 @@ mod tests {
             needs_targets: vec!["aarch64-apple-darwin".to_string()],
             needs_toolchains: vec!["nightly".to_string()],
             needs_tools: vec!["clang".to_string()],
+            needs_native_tools: vec!["cc".to_string()],
         };
         assert_eq!(
             format_admit_required_capabilities(&req),
@@ -4438,6 +5967,7 @@ mod tests {
                 "target:aarch64-apple-darwin",
                 "toolchain:nightly",
                 "tool:clang",
+                "native-tool:cc",
             ]
         );
     }

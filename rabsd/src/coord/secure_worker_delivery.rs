@@ -16,23 +16,32 @@
 use super::delivery_ack::PendingAcknowledgment;
 use super::source_delivery::SourceUpload;
 use super::worker_delivery::{
-    Delivery, DeliveryFailure, DeliveryMode, ResumePeer, ResumeSource, WorkerAuthentication,
-    WorkerPeer, receive_operation, transport_interrupted, validate_request, worker_transport_error,
+    ArtifactByteCache, DEFAULT_ARTIFACT_CACHE_BYTES, DEFAULT_ARTIFACT_CACHE_ENTRIES, Delivery,
+    DeliveryFailure, DeliveryMode, EncodedWorkerFrame, MAX_ARTIFACT_CACHE_BYTES,
+    MAX_ARTIFACT_CACHE_ENTRIES, ResumePeer, ResumeSource, SealedResult, WorkerAuthentication,
+    WorkerPeer, negotiated_dependency_context, receive_operation, transport_interrupted,
+    validate_request, worker_transport_error,
 };
 use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use asupersync::runtime::Runtime;
-use rabs_asupersync::worker_transport::{AuthenticatedPeer, MAX_JSON_RECORD};
+use rabs_asupersync::worker_transport::{ATP_WIRE_VERSION, AuthenticatedPeer, MAX_JSON_RECORD};
 use rabs_protocol::capability_tokens::{CapabilityKind, mint};
 use rabs_protocol::envelope::DEFAULT_LIMITS;
 use rabs_protocol::identity_store::{IdentityStore, TransportIdentity, TrustScope};
 use rabs_protocol::version_negotiation::{VersionHello, VersionRange};
+use rabs_protocol::worker_fence::WorkerSessionOffer;
 use rabs_protocol::worker_session::{CoordinatorSession, SessionPolicy, WorkerHelloClaims};
+use rabs_protocol::worker_standby;
 use rabs_sandbox::toolchain_transfer::TOOLCHAIN_UPLOAD_BUDGET;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs::File;
+use std::future::{Future, poll_fn};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 mod admission;
@@ -43,12 +52,128 @@ mod preview;
 use admission::AdmittedWorkerSession;
 pub use admission::PinnedWorkerAdmission;
 pub use cancellation::OperationCancellation;
+pub use preview::WorkerOutputObserver;
+
+/// A caller may bind an authenticated worker to its own live coordinator before
+/// any source bytes or execution request leave this process. The durable pin
+/// admission below is transport fencing, not action or publication authority.
+/// Returning an error prevents the session grant, upload and dispatch entirely.
+pub type WorkerAdmissionHook =
+    Box<dyn FnOnce(&WorkerSessionOffer) -> io::Result<()> + Send + 'static>;
+
+/// Negotiation tag for the dependency execution extension. Keeping the
+/// transport selector here lets older workers refuse safely before upload.
+#[cfg(test)]
+use rabs_sandbox::dependency_context::DEPENDENCY_CONTEXT_VERSION;
 
 const ADMISSION_BUDGET: Duration = Duration::from_secs(10);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(5 * 60);
 const ACK_BUDGET: Duration = Duration::from_secs(10);
 const MAX_EXECUTION_MS: u64 = 30 * 60 * 1000;
 const RECORD_READ_BYTES: usize = 4096;
+
+#[derive(Debug)]
+struct ArtifactCacheConfiguration {
+    parent: PathBuf,
+    bytes: u64,
+    entries: usize,
+}
+
+/// Parse local policy without reading process state or touching storage. A
+/// supplied limit without a directory is a configuration error, not enablement.
+fn parse_artifact_cache_configuration(
+    directory: Option<&OsStr>,
+    bytes: Option<&OsStr>,
+    entries: Option<&OsStr>,
+) -> io::Result<Option<ArtifactCacheConfiguration>> {
+    let error = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let Some(directory) = directory else {
+        return if bytes.is_some() || entries.is_some() {
+            Err(error(
+                "RABS_ARTIFACT_CACHE_BYTES and RABS_ARTIFACT_CACHE_ENTRIES require RABS_ARTIFACT_CACHE_DIR",
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    let parent = Path::new(directory);
+    if directory.is_empty()
+        || directory.as_encoded_bytes().contains(&0)
+        || !parent.is_absolute()
+        || parent.file_name().is_none()
+        || !parent
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(error(
+            "RABS_ARTIFACT_CACHE_DIR must be a named absolute directory without parent traversal",
+        ));
+    }
+    let decimal = |name: &str, value: Option<&OsStr>, default: u64, maximum: u64| {
+        let Some(value) = value else {
+            return Ok(default);
+        };
+        value
+            .to_str()
+            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| (1..=maximum).contains(value))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name} must be a decimal integer between 1 and {maximum}"),
+                )
+            })
+    };
+    let bytes = decimal(
+        "RABS_ARTIFACT_CACHE_BYTES",
+        bytes,
+        DEFAULT_ARTIFACT_CACHE_BYTES,
+        MAX_ARTIFACT_CACHE_BYTES,
+    )?;
+    let entries = usize::try_from(decimal(
+        "RABS_ARTIFACT_CACHE_ENTRIES",
+        entries,
+        DEFAULT_ARTIFACT_CACHE_ENTRIES as u64,
+        MAX_ARTIFACT_CACHE_ENTRIES as u64,
+    )?)
+    .map_err(|_| error("RABS_ARTIFACT_CACHE_ENTRIES exceeds this platform's entry limit"))?;
+    Ok(Some(ArtifactCacheConfiguration {
+        parent: parent.to_path_buf(),
+        bytes,
+        entries,
+    }))
+}
+
+impl ArtifactCacheConfiguration {
+    fn open(&self) -> Option<Arc<ArtifactByteCache>> {
+        match ArtifactByteCache::open(&self.parent, self.bytes, self.entries) {
+            Ok(cache) => Some(Arc::new(cache)),
+            Err(error) => {
+                // One setup diagnostic per delivery. The existing parent is
+                // never created or chmodded; unavailable optional storage
+                // cannot prevent an otherwise valid verified transfer.
+                crate::edge::server::report_log_line(
+                    &json!({"kind":"artifact-byte-cache-unavailable", "disposition":"cold", "detail":error.to_string()})
+                        .to_string(),
+                );
+                None
+            }
+        }
+    }
+}
+
+fn configured_artifact_byte_cache() -> io::Result<Option<Arc<ArtifactByteCache>>> {
+    let directory = std::env::var_os("RABS_ARTIFACT_CACHE_DIR");
+    let bytes = std::env::var_os("RABS_ARTIFACT_CACHE_BYTES");
+    let entries = std::env::var_os("RABS_ARTIFACT_CACHE_ENTRIES");
+    Ok(parse_artifact_cache_configuration(
+        directory.as_deref(),
+        bytes.as_deref(),
+        entries.as_deref(),
+    )?
+    .and_then(|configuration| configuration.open()))
+}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -60,6 +185,47 @@ fn require(condition: bool, message: &str) -> io::Result<()> {
     } else {
         Err(invalid(message))
     }
+}
+
+/// Advisory compatibility for a TLS-authenticated idle worker. The caller must
+/// retain the original trusted hello; this pure check creates no session, lease
+/// or source authority. Actual execution repeats it before its challenge.
+pub(crate) fn validate_authenticated_worker_execution_capabilities(
+    hello: &Value,
+    request: &Value,
+) -> io::Result<()> {
+    super::worker_delivery::validate_worker_execution_capabilities(hello, request)?;
+    require(
+        hello
+            .get("slots")
+            .and_then(Value::as_u64)
+            .and_then(|slots| u32::try_from(slots).ok())
+            .is_some_and(|slots| slots > 0),
+        "invalid worker slots",
+    )?;
+    require(
+        hello["execution_leases"]
+            .as_array()
+            .is_some_and(|versions| {
+                versions.iter().any(|version| {
+                    version == rabs_protocol::lease_semantics::REQUEST_EXECUTION_LEASE_VERSION
+                })
+            }),
+        "authenticated execution requires renewable worker execution leases",
+    )?;
+    if request.get("source_manifest").is_some() {
+        require(
+            hello["source_transfers"]
+                .as_array()
+                .is_some_and(|versions| {
+                    versions
+                        .iter()
+                        .any(|version| version == rabs_sandbox::source_transfer::SOURCE_TRANSFER)
+                }),
+            "worker does not support source-files-v1",
+        )?;
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -92,14 +258,14 @@ pub fn parse_worker_pin(value: &str) -> io::Result<[u8; 32]> {
 }
 
 fn versions(hello: &Value) -> io::Result<VersionHello> {
-    let range = |field: &str| -> io::Result<VersionRange> {
+    let range = |field: &str, minimum: u32| -> io::Result<VersionRange> {
         let read = |key: &str| -> io::Result<u32> {
             hello
                 .get(field)
                 .and_then(|value| value.get(key))
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
-                .filter(|value| *value > 0)
+                .filter(|value| *value >= minimum)
                 .ok_or_else(|| invalid(format!("invalid {field}.{key}")))
         };
         let minimum_compatible = read("minimum_compatible")?;
@@ -111,8 +277,11 @@ fn versions(hello: &Value) -> io::Result<VersionHello> {
         })
     };
     Ok(VersionHello {
-        transport: range("transport")?,
-        application: range("application")?,
+        // ATP's concrete wire protocol starts at zero. RABS application
+        // versions start at one; their domains must not share a positivity
+        // check or the worker cannot truthfully negotiate RABS/1 over ATP/0.
+        transport: range("transport", 0)?,
+        application: range("application", 1)?,
     })
 }
 
@@ -143,7 +312,10 @@ struct AdmittedPeer<P> {
     negotiation_started: bool,
     proof: Option<WorkerAuthentication>,
     operation_sent: bool,
+    metadata_prefetch: bool,
     source: Option<SourceUpload>,
+    on_admitted: Option<WorkerAdmissionHook>,
+    live_continuation: Option<SealedResult>,
 }
 
 impl<P: WorkerPeer> AdmittedPeer<P> {
@@ -193,7 +365,10 @@ impl<P: WorkerPeer> AdmittedPeer<P> {
             negotiation_started: false,
             proof: None,
             operation_sent: false,
+            metadata_prefetch: false,
             source: None,
+            on_admitted: None,
+            live_continuation: None,
         })
     }
 
@@ -211,20 +386,53 @@ impl<P: WorkerPeer> AdmittedPeer<P> {
         self.source = Some(upload.clone());
         Ok(self)
     }
+
+    fn with_admission_hook(mut self, hook: Option<WorkerAdmissionHook>) -> Self {
+        self.on_admitted = hook;
+        self
+    }
+
+    fn with_live_continuation(mut self, continuation: Option<SealedResult>) -> Self {
+        self.live_continuation = continuation;
+        self
+    }
 }
 
 impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
+    fn checkpoint(&mut self) -> io::Result<()> {
+        self.inner.checkpoint()
+    }
+
+    fn artifact_byte_cache(&self) -> Option<&ArtifactByteCache> {
+        self.inner.artifact_byte_cache()
+    }
+
+    fn transfer_deadline(&self) -> Option<Instant> {
+        self.inner.transfer_deadline()
+    }
+
+    fn live_continuation(&self) -> Option<&SealedResult> {
+        self.live_continuation.as_ref()
+    }
+
     fn negotiate(&mut self, hello: &Value, grant: &Value) -> io::Result<()> {
         require(
             self.hello_read && !self.negotiation_started,
             "session admission cannot be repeated",
         )?;
         self.negotiation_started = true; // a failed exchange never retries admission
+        require(
+            self.mode == DeliveryMode::Execute || self.on_admitted.is_none(),
+            "live worker admission hook requires new execution",
+        )?;
         let peer = hex(&self.identity.peer_id);
         require(
             hello["kind"] == "worker-hello" && hello["peer_id"].as_str() == Some(peer.as_str()),
             "worker hello does not name the authenticated peer",
         )?;
+        if self.mode == DeliveryMode::Execute {
+            validate_authenticated_worker_execution_capabilities(hello, &self.expected_operation)?;
+        }
         let slots = hello
             .get("slots")
             .and_then(Value::as_u64)
@@ -237,6 +445,33 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
                 && grant["recovery_protocol"] == "request-journal-v1",
             "invalid delivery session selection",
         )?;
+        let metadata_prefetch = match grant.get("metadata_prefetch") {
+            None => false,
+            Some(version) => {
+                let artifacts = &self.expected_operation["artifacts"];
+                require(
+                    self.mode == DeliveryMode::Execute
+                        && version == rabs_protocol::metadata_prefetch::VERSION
+                        && grant["artifact_transfer"] == "files-v1"
+                        && hello["metadata_prefetches"]
+                            .as_array()
+                            .is_some_and(|versions| {
+                                versions.iter().any(|version| {
+                                    version == rabs_protocol::metadata_prefetch::VERSION
+                                })
+                            })
+                        && artifacts.get("tree").is_none()
+                        && artifacts["files"].as_array().is_some_and(|files| {
+                            rabs_protocol::metadata_prefetch::candidate(
+                                files.iter().filter_map(Value::as_str),
+                            )
+                            .is_some()
+                        }),
+                    "metadata prefetch was not authorized by this execution session",
+                )?;
+                true
+            }
+        };
         if self.mode == DeliveryMode::Resume {
             require(
                 grant["result_retention"] == "durable-result-v1"
@@ -246,6 +481,25 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
                 "resume requires negotiated durable result retention",
             )?;
         }
+        // Unknown request fields are compatible with older canonical workers.
+        // A dependency context changes mounts, argv and environment, so sending
+        // one without an explicit negotiated selection could execute different
+        // code. Refuse before the challenge, input upload or live action hook.
+        let dependency_context =
+            negotiated_dependency_context(hello, &self.expected_operation, self.mode)?;
+        require(
+            match (
+                grant.get("dependency_context"),
+                grant.get("dependency_execution_mode"),
+            ) {
+                (None, None) => true,
+                (Some(context), Some(mode)) => dependency_context.is_some_and(|selected| {
+                    context == selected.version && mode == selected.mode.as_str()
+                }),
+                _ => false,
+            },
+            "dependency context was not authorized by this execution session",
+        )?;
         // Refuse an old worker before challenge, source upload or dispatch.
         // The ephemeral grant binds the unchanged journal request and this boot.
         let execution_lease = if self.mode == DeliveryMode::Execute {
@@ -272,7 +526,9 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
             require(
                 grant.get("source_transfer").is_none()
                     && grant.get("toolchain_transfer").is_none()
-                    && grant.get("toolchain_reuse").is_none(),
+                    && grant.get("toolchain_reuse").is_none()
+                    && grant.get("toolchain_file_reuse").is_none()
+                    && grant.get("toolchain_prefix_reuse").is_none(),
                 "input transfer was not authorized by this operator session",
             )?;
             grant.clone()
@@ -303,8 +559,8 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
         };
         let ours = VersionHello {
             transport: VersionRange {
-                minimum_compatible: 1,
-                current: 1,
+                minimum_compatible: ATP_WIRE_VERSION,
+                current: ATP_WIRE_VERSION,
             },
             application: VersionRange {
                 minimum_compatible: 1,
@@ -320,7 +576,9 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
                 revoked_token_ids: &[],
                 current_seq: 1,
                 required_capability: CapabilityKind::ExecuteAction,
-                require_canonical: true,
+                require_canonical: self.mode == DeliveryMode::Execute
+                    && dependency_context
+                        .is_none_or(|selected| selected.mode.requires_canonical_namespace()),
                 limits: DEFAULT_LIMITS,
                 max_sequence_buffer: 1,
             },
@@ -344,7 +602,15 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
                 && response["token_id"].as_u64() == Some(token_id),
             "worker challenge response mismatch",
         )?;
-        self.session = Some(self.admission.admit(&self.identity, hello)?);
+        let session = self.admission.admit(&self.identity, hello)?;
+        if let Some(on_admitted) = self.on_admitted.take() {
+            // This is the only boundary that exposes the actual TLS-pinned,
+            // challenge-proven and durably fenced worker to a live action.
+            // On refusal, dropping the session releases transport admission;
+            // no grant, source upload or execution has been sent.
+            on_admitted(session.offer())?;
+        }
+        self.session = Some(session);
         grant["session_id"] = json!(session_id);
         grant["transport"] = json!(admitted.grant().transport_version);
         grant["application"] = json!(admitted.grant().application_version);
@@ -354,6 +620,10 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
         grant["resume"] = json!("unsupported");
         if let Some(lease) = execution_lease {
             grant["execution_lease"] = lease;
+        }
+        if let Some(selected) = dependency_context {
+            grant["dependency_context"] = json!(selected.version);
+            grant["dependency_execution_mode"] = json!(selected.mode.as_str());
         }
         if self.mode == DeliveryMode::Execute
             && hello["output_previews"]
@@ -367,11 +637,17 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
         // frames inside this negotiation frontier: the public adapter never
         // allows arbitrary source writes, and a failed seal cannot dispatch.
         if let Some(upload) = &self.source {
-            upload.transmit(
+            upload.transmit_with_prefix(
                 &mut self.inner,
                 &self.expected_operation,
                 grant.get("toolchain_reuse").is_some_and(|value| {
                     value == rabs_sandbox::toolchain_transfer::TOOLCHAIN_REUSE_VERSION
+                }),
+                grant.get("toolchain_file_reuse").is_some_and(|value| {
+                    value == rabs_sandbox::toolchain_transfer::TOOLCHAIN_FILE_REUSE_VERSION
+                }),
+                grant.get("toolchain_prefix_reuse").is_some_and(|value| {
+                    value == rabs_sandbox::toolchain_transfer::TOOLCHAIN_PREFIX_REUSE_VERSION
                 }),
             )?;
         }
@@ -380,6 +656,7 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
             session_id,
             identity_generation: admitted.grant().binding.generation,
         });
+        self.metadata_prefetch = metadata_prefetch;
         Ok(())
     }
 
@@ -440,6 +717,22 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
         }
         require(self.operation_sent, "unsolicited worker result")?;
         let frame = self.inner.receive()?;
+        if frame["kind"] == "metadata-prefetch" {
+            require(
+                self.metadata_prefetch
+                    && self.mode == DeliveryMode::Execute
+                    && frame["request_id"] == self.expected_operation["request_id"]
+                    && frame["version"] == rabs_protocol::metadata_prefetch::VERSION
+                    && frame["publication_authorized"] == false,
+                "metadata prefetch does not own this authenticated execution",
+            )?;
+            // This adapter proves only the operation boundary. The ordinary
+            // receiver still checks every bounded chunk and the final manifest.
+            return Ok(frame);
+        }
+        if frame["kind"] == "exec-result" {
+            self.metadata_prefetch = false;
+        }
         require(
             matches!(
                 frame["kind"].as_str(),
@@ -529,6 +822,422 @@ async fn read_record<S: AsyncRead + Unpin>(
     }
 }
 
+/// The original authenticated stream and its unconsumed bytes remain on the
+/// listener's runtime until an operation claims this connection. Preparing or
+/// heartbeating it never creates a session, boot fence, token or execution lease.
+pub(crate) struct StandbyPeer {
+    peer: AuthenticatedPeer,
+    state: StandbyState,
+}
+
+/// CPU pressure reported by one authenticated idle connection. Receipt time is
+/// coordinator-local; neither the sample nor its CPU count grants capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StandbyLoad {
+    load_x100: u64,
+    slots: u64,
+    received: Instant,
+}
+
+impl StandbyLoad {
+    pub(crate) fn observe(hello: &Value, value: &Value, received: Instant) -> Option<Self> {
+        let slots = hello["slots"].as_u64()?;
+        if slots == 0 || slots > u64::from(u32::MAX) {
+            return None;
+        }
+        Some(Self {
+            load_x100: value.as_u64()?,
+            slots,
+            received,
+        })
+    }
+
+    pub(crate) fn fresh_at(self, now: Instant) -> bool {
+        now.checked_duration_since(self.received)
+            .is_some_and(|age| age <= worker_standby::LOAD_MAX_AGE)
+    }
+
+    pub(crate) fn compare(self, other: Self) -> std::cmp::Ordering {
+        (u128::from(self.load_x100) * u128::from(other.slots))
+            .cmp(&(u128::from(other.load_x100) * u128::from(self.slots)))
+    }
+
+    /// Normalized CPU utilization in permille (`0..=1000`), derived from
+    /// `load_x100 / slots`.
+    pub(crate) fn cpu_utilization_permille(self) -> u16 {
+        let permille = u128::from(self.load_x100)
+            .saturating_mul(10)
+            .checked_div(u128::from(self.slots.max(1)))
+            .unwrap_or(1_000)
+            .min(1_000);
+        u16::try_from(permille).unwrap_or(1_000)
+    }
+
+    /// Normalized excess queue-depth proxy (tenths of a slot above 100%
+    /// capacity), invariant across heterogeneous workers with equal normalized
+    /// pressure (`load_x100 / slots`).
+    pub(crate) fn queue_depth_proxy(self) -> u32 {
+        let capacity_x100 = u128::from(self.slots.max(1)) * 100;
+        let excess = u128::from(self.load_x100).saturating_sub(capacity_x100);
+        let normalized = excess.saturating_mul(10) / capacity_x100;
+        u32::try_from(normalized).unwrap_or(u32::MAX)
+    }
+}
+
+/// One authenticated, coordinator-timestamped pressure sample. Every facet
+/// remains independently optional; a failed probe cannot erase another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StandbyPressure {
+    pub(crate) cpu: Option<StandbyLoad>,
+    pub(crate) free_disk_bytes: Option<u64>,
+    pub(crate) memory_available_bytes: Option<u64>,
+    pub(crate) memory_psi_permille: Option<u16>,
+    pub(crate) io_psi_permille: Option<u16>,
+    received: Instant,
+}
+
+impl StandbyPressure {
+    pub(crate) fn observe(hello: &Value, record: &Value, received: Instant) -> Option<Self> {
+        let cpu = StandbyLoad::observe(hello, &record["load_x100"], received);
+        let bytes = |name: &str| {
+            record[name]
+                .as_u64()
+                .and_then(|mib| mib.checked_mul(1 << 20))
+        };
+        let psi = |name: &str| {
+            record[name]
+                .as_u64()
+                .filter(|value| *value <= 1_000)
+                .and_then(|value| u16::try_from(value).ok())
+        };
+        let free_disk_bytes = bytes("free_disk_mib");
+        let memory_available_bytes = bytes("memory_available_mib");
+        let memory_psi_permille = psi("memory_psi_permille");
+        let io_psi_permille = psi("io_psi_permille");
+        (cpu.is_some()
+            || free_disk_bytes.is_some()
+            || memory_available_bytes.is_some()
+            || memory_psi_permille.is_some()
+            || io_psi_permille.is_some())
+        .then_some(Self {
+            cpu,
+            free_disk_bytes,
+            memory_available_bytes,
+            memory_psi_permille,
+            io_psi_permille,
+            received,
+        })
+    }
+
+    pub(crate) fn fresh_at(self, now: Instant) -> Option<Self> {
+        now.checked_duration_since(self.received)
+            .filter(|age| *age <= worker_standby::LOAD_MAX_AGE)
+            .map(|_| self)
+    }
+
+    pub(crate) fn fresh_disk_bytes(self, now: Instant) -> Option<u64> {
+        self.fresh_at(now).and_then(|sample| sample.free_disk_bytes)
+    }
+
+    pub(crate) fn fresh_memory_bytes(self, now: Instant) -> Option<u64> {
+        self.fresh_at(now)
+            .and_then(|sample| sample.memory_available_bytes)
+    }
+
+    /// The worst observed recent stall fraction; missing probes stay unknown.
+    pub(crate) fn stall_permille(self) -> Option<u16> {
+        self.memory_psi_permille.max(self.io_psi_permille)
+    }
+}
+
+struct StandbyState {
+    hello: Value,
+    buffered: Vec<u8>,
+    supported: bool,
+    load: Option<StandbyPressure>,
+    completed_heartbeats: u64,
+    next_ping: Instant,
+    failed: bool,
+}
+
+async fn write_standby_record<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    frame: &Value,
+) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(frame)?;
+    require(
+        bytes.len() <= MAX_JSON_RECORD,
+        "standby record exceeds ATP limit",
+    )?;
+    bytes.push(b'\n');
+    stream
+        .write_all(&bytes)
+        .await
+        .map_err(worker_transport_error)?;
+    stream.flush().await.map_err(worker_transport_error)
+}
+
+async fn prepare_standby_records<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    identity: TransportIdentity,
+    expected_worker: &str,
+    pin: [u8; 32],
+) -> io::Result<StandbyState> {
+    require(
+        pin != [0; 32] && identity.peer_id == pin && identity.fingerprint == pin,
+        "authenticated standby worker key does not match configured SPKI pin",
+    )?;
+    require(!expected_worker.is_empty(), "empty expected standby worker")?;
+    asupersync::time::timeout(asupersync::time::wall_now(), ADMISSION_BUDGET, async {
+        let mut buffered = Vec::new();
+        let hello = read_record(stream, &mut buffered).await?;
+        let received = Instant::now();
+        require(
+            hello["kind"] == "worker-hello"
+                && hello["worker_id"].as_str() == Some(expected_worker)
+                && hello["peer_id"].as_str() == Some(hex(&identity.peer_id).as_str()),
+            "standby hello does not name the configured authenticated worker",
+        )?;
+        let supported = match hello.get("standby_protocols") {
+            None => false,
+            Some(value) => {
+                let protocols = value
+                    .as_array()
+                    .ok_or_else(|| invalid("invalid standby protocols"))?;
+                require(
+                    protocols.iter().all(Value::is_string),
+                    "invalid standby protocols",
+                )?;
+                protocols
+                    .iter()
+                    .any(|value| value == worker_standby::VERSION)
+            }
+        };
+        if supported {
+            write_standby_record(
+                stream,
+                &json!({
+                    "kind":"standby-ready", "version":worker_standby::VERSION,
+                }),
+            )
+            .await?;
+        }
+        let load = if supported {
+            StandbyPressure::observe(&hello, &hello, received)
+        } else {
+            None
+        };
+        Ok(StandbyState {
+            hello,
+            buffered,
+            supported,
+            load,
+            completed_heartbeats: 0,
+            next_ping: Instant::now() + worker_standby::HEARTBEAT_INTERVAL,
+            failed: false,
+        })
+    })
+    .await
+    .map_err(|_| {
+        worker_transport_error(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "worker standby hello deadline",
+        ))
+    })?
+}
+
+/// Read the ordinary hello under a finite budget and select standby only when
+/// explicitly advertised. A legacy peer may be assigned immediately, but cannot
+/// be parked. The configured pin and TLS-derived peer identity precede any reply.
+pub(crate) async fn prepare_standby(
+    mut peer: AuthenticatedPeer,
+    expected_worker: &str,
+    pin: [u8; 32],
+) -> io::Result<StandbyPeer> {
+    let state =
+        prepare_standby_records(&mut peer.stream, peer.identity, expected_worker, pin).await?;
+    Ok(StandbyPeer { peer, state })
+}
+
+fn standby_cancelled() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "worker standby stopped before assignment",
+    )
+}
+
+impl StandbyState {
+    async fn wait_for_work<
+        S: AsyncRead + AsyncWrite + Unpin,
+        F: Future<Output = ()>,
+        U: FnMut(Option<StandbyPressure>),
+    >(
+        &mut self,
+        stream: &mut S,
+        work: F,
+        shutdown: OperationCancellation,
+        mut on_load: U,
+    ) -> io::Result<()> {
+        require(
+            self.supported && !self.failed,
+            "worker connection cannot enter standby",
+        )?;
+        let mut work = pin!(work);
+        let mut stopped = pin!(shutdown.cancelled());
+        loop {
+            enum Wake {
+                Work,
+                Ping,
+                Record(io::Result<Value>),
+            }
+            let wake = {
+                let mut reading = pin!(read_record(stream, &mut self.buffered));
+                let mut heartbeat = pin!(asupersync::time::sleep(
+                    asupersync::time::wall_now(),
+                    self.next_ping.saturating_duration_since(Instant::now()),
+                ));
+                poll_fn(|cx| {
+                    if stopped.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Err(standby_cancelled()));
+                    }
+                    // Assignment already ready must not incur another round
+                    // trip. Partial inbound bytes stay owned by the same stream
+                    // and reader, including their original ATP frame deadline.
+                    if work.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Ok(Wake::Work));
+                    }
+                    if let Poll::Ready(record) = reading.as_mut().poll(cx) {
+                        return Poll::Ready(Ok(Wake::Record(record)));
+                    }
+                    if heartbeat.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Ok(Wake::Ping));
+                    }
+                    Poll::Pending
+                })
+                .await?
+            };
+            match wake {
+                Wake::Work => return Ok(()),
+                Wake::Record(record) => {
+                    record?;
+                    return Err(invalid("unsolicited worker record during standby"));
+                }
+                Wake::Ping => {}
+            }
+            let sequence = self
+                .completed_heartbeats
+                .checked_add(1)
+                .ok_or_else(|| invalid("worker standby sequence exhausted"))?;
+            let next_ping = Instant::now() + worker_standby::HEARTBEAT_INTERVAL;
+            // Burning the exchange before the first possible write also fences
+            // callers that drop this future while a ping or pong is partial.
+            // Only a complete matching pong makes this peer promotable again.
+            self.failed = true;
+            let mut exchange = pin!(asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                worker_standby::PONG_TIMEOUT,
+                async {
+                    let disk_requested = self.hello["standby_disk_pressure_v1"] == true;
+                    let resources_requested = self.hello["standby_resource_pressure_v1"] == true;
+                    let mut ping = json!({
+                        "kind":"standby-ping", "version":worker_standby::VERSION,
+                        "sequence":sequence,
+                    });
+                    if disk_requested {
+                        ping["report_free_disk_mib"] = json!(true);
+                    }
+                    if resources_requested {
+                        ping["report_resource_pressure_v1"] = json!(true);
+                    }
+                    write_standby_record(stream, &ping).await?;
+                    let pong = read_record(stream, &mut self.buffered).await?;
+                    require(
+                        pong.as_object().is_some_and(|fields| {
+                            fields.len() >= 3
+                                && fields.keys().all(|key| {
+                                    matches!(
+                                        key.as_str(),
+                                        "kind" | "version" | "sequence" | "load_x100"
+                                    ) || (disk_requested && key == "free_disk_mib")
+                                        || (resources_requested
+                                            && matches!(
+                                                key.as_str(),
+                                                "memory_available_mib"
+                                                    | "memory_psi_permille"
+                                                    | "io_psi_permille"
+                                            ))
+                                })
+                        }) && pong["kind"] == "standby-pong"
+                            && pong["version"] == worker_standby::VERSION
+                            && pong["sequence"].as_u64() == Some(sequence),
+                        "invalid worker standby pong",
+                    )?;
+                    Ok(StandbyPressure::observe(&self.hello, &pong, Instant::now()))
+                },
+            ));
+            // After a ping starts, consume its exact pong before assignment.
+            // Dropping a partial write/read on shutdown only closes this peer;
+            // it can never hand an unfinished exchange to session admission.
+            let load = poll_fn(|cx| {
+                if stopped.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(standby_cancelled()));
+                }
+                exchange.as_mut().poll(cx).map(|result| {
+                    result.map_err(|_| {
+                        worker_transport_error(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "worker standby pong deadline",
+                        ))
+                    })?
+                })
+            })
+            .await?;
+            self.completed_heartbeats = sequence;
+            self.next_ping = next_ping;
+            self.failed = false;
+            self.load = load;
+            on_load(load);
+        }
+    }
+}
+
+impl StandbyPeer {
+    /// Original TLS-pinned hello for advisory placement only. It does not confer
+    /// durable worker admission, a request id, a session or execution authority.
+    pub(crate) fn scheduling_hello(&self) -> &Value {
+        &self.state.hello
+    }
+
+    pub(crate) fn scheduling_load(&self) -> Option<StandbyPressure> {
+        self.state.load
+    }
+
+    /// Whether the hello explicitly selected the optional idle exchange.
+    pub(crate) fn supported(&self) -> bool {
+        self.state.supported
+    }
+
+    /// Diagnostic evidence of complete round trips, never admission authority.
+    pub(crate) fn completed_heartbeats(&self) -> u64 {
+        self.state.completed_heartbeats
+    }
+
+    /// Await assignment with bounded heartbeats, peer EOF detection and shutdown.
+    pub(crate) async fn wait_for_work<F: Future<Output = ()>, U: FnMut(Option<StandbyPressure>)>(
+        &mut self,
+        work: F,
+        shutdown: OperationCancellation,
+        on_load: U,
+    ) -> io::Result<()> {
+        let result = self
+            .state
+            .wait_for_work(&mut self.peer.stream, work, shutdown, on_load)
+            .await;
+        self.state.failed |= result.is_err();
+        result
+    }
+}
+
 /// One operator owns this runtime and stream; block_on is never nested. Absolute
 /// phase deadlines survive fragmented reads, telemetry and repeated range reads.
 struct RecordPeer<'a, S> {
@@ -536,9 +1245,12 @@ struct RecordPeer<'a, S> {
     stream: S,
     buffered: Vec<u8>,
     until: Instant,
+    absolute_deadline: Option<Instant>,
     execution_budget: Duration,
     phase: Phase,
     failed: bool,
+    handshake_complete: bool,
+    artifact_byte_cache: Option<Arc<ArtifactByteCache>>,
 }
 
 impl<'a, S> RecordPeer<'a, S> {
@@ -553,10 +1265,57 @@ impl<'a, S> RecordPeer<'a, S> {
             stream,
             buffered: Vec::new(),
             until: Instant::now() + ADMISSION_BUDGET,
+            absolute_deadline: None,
             execution_budget: Duration::from_millis(millis) + Duration::from_secs(60),
             phase: Phase::Admission,
             failed: false,
+            handshake_complete: true,
+            artifact_byte_cache: None,
         }
+    }
+
+    fn with_handshake_complete(mut self, complete: bool) -> Self {
+        self.handshake_complete = complete;
+        self
+    }
+
+    fn with_artifact_byte_cache(mut self, cache: Option<Arc<ArtifactByteCache>>) -> Self {
+        self.artifact_byte_cache = cache;
+        self
+    }
+
+    /// Replay only the consumed hello into the ordinary admission reader. Its
+    /// unconsumed tail and the underlying ATP decoder stay on this connection.
+    /// Keeping the initial record in the existing buffer also preserves the
+    /// operator's cancellation-aware read path.
+    fn with_initial_record(mut self, hello: &Value, buffered: Vec<u8>) -> io::Result<Self> {
+        let mut initial = serde_json::to_vec(hello)?;
+        require(
+            initial.len() <= MAX_JSON_RECORD,
+            "worker hello exceeds ATP limit",
+        )?;
+        initial.push(b'\n');
+        initial.extend(buffered);
+        self.buffered = initial;
+        Ok(self)
+    }
+
+    /// A live continuation borrows the original execution's transfer budget.
+    /// Every later phase, including release ACKs, stays below that ceiling.
+    fn before(mut self, deadline: Instant) -> Self {
+        self.absolute_deadline = Some(deadline);
+        self.until = self.until.min(deadline);
+        self
+    }
+
+    fn deadline(&self) -> Instant {
+        self.absolute_deadline
+            .map_or(self.until, |deadline| self.until.min(deadline))
+    }
+
+    fn set_phase_deadline(&mut self, budget: Duration) {
+        self.until = Instant::now() + budget;
+        self.until = self.deadline();
     }
 
     fn remaining(&self) -> io::Result<Duration> {
@@ -571,7 +1330,7 @@ impl<'a, S> RecordPeer<'a, S> {
         if self.failed {
             return Err(invalid("worker connection failed; no retry"));
         }
-        self.until
+        self.deadline()
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
             .ok_or_else(|| {
@@ -586,7 +1345,7 @@ impl<'a, S> RecordPeer<'a, S> {
             Some("source-begin") => {
                 require(self.phase == Phase::Admission, "duplicate source upload")?;
                 self.phase = Phase::SourceUpload;
-                self.until = Instant::now() + TRANSFER_BUDGET;
+                self.set_phase_deadline(TRANSFER_BUDGET);
             }
             Some("source-chunk" | "source-seal") => {
                 require(
@@ -601,14 +1360,20 @@ impl<'a, S> RecordPeer<'a, S> {
                     "toolchain transfer requires prior source upload",
                 )?;
                 self.phase = Phase::ToolchainUpload;
-                self.until = Instant::now() + TOOLCHAIN_UPLOAD_BUDGET;
+                self.set_phase_deadline(TOOLCHAIN_UPLOAD_BUDGET);
             }
-            Some("toolchain-entry" | "toolchain-chunk" | "toolchain-seal") => {
+            Some(
+                "toolchain-file-manifest"
+                | "toolchain-file-manifest-seal"
+                | "toolchain-entry"
+                | "toolchain-chunk"
+                | "toolchain-seal",
+            ) => {
                 require(
                     self.phase == Phase::ToolchainUpload,
                     "toolchain frame outside upload",
                 )?;
-                // Directory declarations, all file chunks and final sealing
+                // File manifests, directory declarations, chunks and sealing
                 // share one absolute budget, independent of execution time.
             }
             Some("canonical-exec") => {
@@ -620,7 +1385,7 @@ impl<'a, S> RecordPeer<'a, S> {
                     "duplicate execution dispatch",
                 )?;
                 self.phase = Phase::Execution;
-                self.until = Instant::now() + self.execution_budget;
+                self.set_phase_deadline(self.execution_budget);
             }
             Some("result-resume") => {
                 require(
@@ -630,32 +1395,60 @@ impl<'a, S> RecordPeer<'a, S> {
                 // Restoring the spool and downloading it share one finite
                 // budget. Receiving exec-result must NOT restart that budget.
                 self.phase = Phase::Transfer;
-                self.until = Instant::now() + TRANSFER_BUDGET;
+                self.set_phase_deadline(TRANSFER_BUDGET);
             }
             Some("output-ack" | "artifact-ack") if self.phase == Phase::Transfer => {
                 self.phase = Phase::Acknowledgment;
-                self.until = Instant::now() + ACK_BUDGET;
+                self.set_phase_deadline(ACK_BUDGET);
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn outbound(&mut self, frame: &Value) -> io::Result<Vec<u8>> {
+    fn outbound(&mut self, frame: EncodedWorkerFrame<'_>) -> io::Result<Vec<u8>> {
         self.remaining()?;
-        let mut bytes = serde_json::to_vec(frame)?;
         require(
-            bytes.len() <= MAX_JSON_RECORD,
+            frame.encoded_len() <= MAX_JSON_RECORD + 1,
             "worker record exceeds ATP limit",
         )?;
-        self.begin_frame(frame["kind"].as_str())?;
-        bytes.push(b'\n');
-        Ok(bytes)
+        let kind = frame.value()["kind"].as_str();
+        let (class, operation) =
+            rabs_asupersync::worker_transport::classify_worker_record_for_zero_rtt(
+                kind.unwrap_or(""),
+            );
+        rabs_asupersync::worker_transport::enforce_zero_rtt_policy(
+            self.handshake_complete,
+            class,
+            operation,
+        )
+        .map_err(|refusal| invalid(refusal.to_string()))?;
+        self.begin_frame(kind)?;
+        Ok(frame.into_bytes())
     }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WorkerPeer for RecordPeer<'_, S> {
+    fn checkpoint(&mut self) -> io::Result<()> {
+        let result = self.remaining().map(|_| ());
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn artifact_byte_cache(&self) -> Option<&ArtifactByteCache> {
+        self.artifact_byte_cache.as_deref()
+    }
+
+    fn transfer_deadline(&self) -> Option<Instant> {
+        (self.phase == Phase::Transfer).then(|| self.deadline())
+    }
+
     fn send(&mut self, frame: &Value) -> io::Result<()> {
+        self.remaining()?;
+        self.send_encoded(EncodedWorkerFrame::new(frame)?)
+    }
+
+    fn send_encoded(&mut self, frame: EncodedWorkerFrame<'_>) -> io::Result<()> {
         let bytes = self.outbound(frame)?;
         let budget = self.remaining()?;
         let stream = &mut self.stream;
@@ -711,7 +1504,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WorkerPeer for RecordPeer<'_, S> {
             && value["kind"] == "exec-result"
         {
             self.phase = Phase::Transfer;
-            self.until = Instant::now() + TRANSFER_BUDGET;
+            self.set_phase_deadline(TRANSFER_BUDGET);
         }
         result
     }
@@ -758,6 +1551,7 @@ pub fn receive_authenticated_operation(
         directory: destination.to_path_buf(),
         execution_may_have_run: mode == DeliveryMode::Resume,
         transport_interrupted: transport_interrupted(&error),
+        sealed_result: None,
         detail: error.to_string(),
     };
     if asupersync::cx::Cx::current().is_some() {
@@ -775,10 +1569,16 @@ pub fn receive_authenticated_operation(
     }
     // Keep this private owner alive until the admitted peer and its transport
     // have both dropped. No caller can clone the consumed admission capability.
+    let cache = configured_artifact_byte_cache().map_err(&failure)?;
     let admission = Arc::new(admission);
     let expected_worker = admission.worker().to_owned();
-    let raw = interrupt::OperatorPeer::new(RecordPeer::new(runtime, peer.stream, request))
-        .map_err(&failure)?;
+    let handshake_complete = peer.stream.is_handshake_complete();
+    let raw = interrupt::OperatorPeer::new(
+        RecordPeer::new(runtime, peer.stream, request)
+            .with_handshake_complete(handshake_complete)
+            .with_artifact_byte_cache(cache),
+    )
+    .map_err(&failure)?;
     let mut admitted = AdmittedPeer::new(
         raw,
         peer.identity,
@@ -816,6 +1616,7 @@ pub fn acknowledge_authenticated(
         directory: directory.clone(),
         execution_may_have_run: true,
         transport_interrupted: transport_interrupted(&error),
+        sealed_result: None,
         detail: error.to_string(),
     };
     if asupersync::cx::Cx::current().is_some() {
@@ -824,9 +1625,12 @@ pub fn acknowledge_authenticated(
         )));
     }
     let admission = Arc::new(admission);
-    let raw =
-        interrupt::OperatorPeer::new(RecordPeer::new(runtime, peer.stream, pending.request()))
-            .map_err(&failure)?;
+    let handshake_complete = peer.stream.is_handshake_complete();
+    let raw = interrupt::OperatorPeer::new(
+        RecordPeer::new(runtime, peer.stream, pending.request())
+            .with_handshake_complete(handshake_complete),
+    )
+    .map_err(&failure)?;
     let mut admitted = AdmittedPeer::new(
         raw,
         peer.identity,
@@ -855,6 +1659,7 @@ pub fn acknowledge_authenticated_controlled(
         directory: directory.clone(),
         execution_may_have_run: true,
         transport_interrupted: transport_interrupted(&error),
+        sealed_result: None,
         detail: error.to_string(),
     };
     if asupersync::cx::Cx::current().is_some() {
@@ -863,8 +1668,10 @@ pub fn acknowledge_authenticated_controlled(
         )));
     }
     let admission = Arc::new(admission);
+    let handshake_complete = peer.stream.is_handshake_complete();
     let raw = interrupt::OperatorPeer::with_interrupts(
-        RecordPeer::new(runtime, peer.stream, pending.request()),
+        RecordPeer::new(runtime, peer.stream, pending.request())
+            .with_handshake_complete(handshake_complete),
         interrupt::OperationInterrupts::new(cancellation),
     );
     let mut admitted = AdmittedPeer::new(
@@ -896,6 +1703,7 @@ pub fn receive_authenticated_source(
         directory: destination.to_path_buf(),
         execution_may_have_run: false,
         transport_interrupted: transport_interrupted(&error),
+        sealed_result: None,
         detail: error.to_string(),
     };
     if asupersync::cx::Cx::current().is_some() {
@@ -904,10 +1712,16 @@ pub fn receive_authenticated_source(
         )));
     }
     upload.validate_request(request).map_err(&failure)?;
+    let cache = configured_artifact_byte_cache().map_err(&failure)?;
     let admission = Arc::new(admission);
     let expected_worker = admission.worker().to_owned();
-    let raw = interrupt::OperatorPeer::new(RecordPeer::new(runtime, peer.stream, request))
-        .map_err(&failure)?;
+    let handshake_complete = peer.stream.is_handshake_complete();
+    let raw = interrupt::OperatorPeer::new(
+        RecordPeer::new(runtime, peer.stream, request)
+            .with_handshake_complete(handshake_complete)
+            .with_artifact_byte_cache(cache),
+    )
+    .map_err(&failure)?;
     let mut admitted = AdmittedPeer::new(
         raw,
         peer.identity,
@@ -959,7 +1773,7 @@ pub fn receive_authenticated_controlled(
     )
 }
 
-/// The daemon's optional observer receives bounded live tails. It has no access
+/// The optional observer receives bounded live tails. It has no access
 /// to the transport, cancellation, result retention or verified delivery state.
 #[allow(clippy::too_many_arguments)]
 pub fn receive_authenticated_observed(
@@ -972,12 +1786,128 @@ pub fn receive_authenticated_observed(
     upload: Option<&SourceUpload>,
     resume_source: Option<&ResumeSource>,
     cancellation: OperationCancellation,
-    observer: Option<crate::coord::prepared_operation::PreviewObserver>,
+    observer: Option<WorkerOutputObserver>,
+) -> Result<Delivery, DeliveryFailure> {
+    receive_authenticated_with_admission(
+        runtime,
+        peer,
+        admission,
+        request,
+        destination,
+        mode,
+        upload,
+        resume_source,
+        cancellation,
+        observer,
+        None,
+    )
+}
+
+/// Extend authenticated delivery with the caller's live-action admission. The
+/// hook receives only authenticated identity evidence; it cannot write transport
+/// frames or grant publication. Existing operator delivery uses no hook.
+#[allow(clippy::too_many_arguments)]
+pub fn receive_authenticated_with_admission(
+    runtime: &Runtime,
+    peer: AuthenticatedPeer,
+    admission: PinnedWorkerAdmission,
+    request: &Value,
+    destination: &Path,
+    mode: DeliveryMode,
+    upload: Option<&SourceUpload>,
+    resume_source: Option<&ResumeSource>,
+    cancellation: OperationCancellation,
+    observer: Option<WorkerOutputObserver>,
+    on_admitted: Option<WorkerAdmissionHook>,
+) -> Result<Delivery, DeliveryFailure> {
+    receive_authenticated_inner(
+        runtime,
+        peer,
+        Arc::new(admission),
+        request,
+        destination,
+        mode,
+        upload,
+        resume_source,
+        cancellation,
+        observer,
+        on_admitted,
+        None,
+        None,
+    )
+}
+
+/// Promote an idle authenticated peer on its original owning runtime. The
+/// complete prefetched hello passes through the ordinary capability and session
+/// checks, under a fresh admission budget. Continuation remains result-only and
+/// retains the original sealed result's deadline and identity restrictions.
+/// The transport retains this owner between requests and serializes delivery
+/// through its exclusive reservation. Public operator APIs consume their owner.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn receive_standby_with_admission(
+    runtime: &Runtime,
+    peer: StandbyPeer,
+    admission: Arc<PinnedWorkerAdmission>,
+    request: &Value,
+    destination: &Path,
+    upload: Option<&SourceUpload>,
+    resume_source: Option<&ResumeSource>,
+    cancellation: OperationCancellation,
+    on_admitted: Option<WorkerAdmissionHook>,
+    continuation: Option<SealedResult>,
+) -> Result<Delivery, DeliveryFailure> {
+    let mode = if continuation.is_some() {
+        DeliveryMode::Resume
+    } else {
+        DeliveryMode::Execute
+    };
+    if peer.state.failed {
+        return Err(DeliveryFailure {
+            directory: destination.to_path_buf(),
+            execution_may_have_run: mode == DeliveryMode::Resume,
+            transport_interrupted: false,
+            sealed_result: None,
+            detail: "failed standby connection cannot enter session admission".into(),
+        });
+    }
+    receive_authenticated_inner(
+        runtime,
+        peer.peer,
+        admission,
+        request,
+        destination,
+        mode,
+        upload,
+        resume_source,
+        cancellation,
+        None,
+        on_admitted,
+        continuation,
+        Some((peer.state.hello, peer.state.buffered)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_authenticated_inner(
+    runtime: &Runtime,
+    peer: AuthenticatedPeer,
+    admission: Arc<PinnedWorkerAdmission>,
+    request: &Value,
+    destination: &Path,
+    mode: DeliveryMode,
+    upload: Option<&SourceUpload>,
+    resume_source: Option<&ResumeSource>,
+    cancellation: OperationCancellation,
+    observer: Option<WorkerOutputObserver>,
+    on_admitted: Option<WorkerAdmissionHook>,
+    live_continuation: Option<SealedResult>,
+    initial_record: Option<(Value, Vec<u8>)>,
 ) -> Result<Delivery, DeliveryFailure> {
     let failure = |error: io::Error| DeliveryFailure {
         directory: destination.to_path_buf(),
         execution_may_have_run: mode == DeliveryMode::Resume,
         transport_interrupted: transport_interrupted(&error),
+        sealed_result: None,
         detail: error.to_string(),
     };
     if asupersync::cx::Cx::current().is_some() {
@@ -986,10 +1916,32 @@ pub fn receive_authenticated_observed(
         )));
     }
     require(
+        mode == DeliveryMode::Execute || on_admitted.is_none(),
+        "live worker admission hook requires new execution",
+    )
+    .map_err(&failure)?;
+    require(
         upload.is_none() || (mode == DeliveryMode::Execute && resume_source.is_none()),
         "source upload cannot accompany result recovery",
     )
     .map_err(&failure)?;
+    if let Some(continuation) = &live_continuation {
+        require(
+            mode == DeliveryMode::Resume
+                && upload.is_none()
+                && on_admitted.is_none()
+                && observer.is_none(),
+            "live result continuation requires an isolated result-only transfer",
+        )
+        .map_err(&failure)?;
+        continuation.verify_request(request).map_err(&failure)?;
+        if Instant::now() >= continuation.deadline() {
+            return Err(failure(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "original live result transfer deadline exceeded",
+            )));
+        }
+    }
     if let Some(upload) = upload {
         upload.validate_request(request).map_err(&failure)?;
     }
@@ -1001,10 +1953,20 @@ pub fn receive_authenticated_observed(
         .map_err(&failure)?;
         source.validate_destination(destination).map_err(&failure)?;
     }
-    let admission = Arc::new(admission);
     let expected_worker = admission.worker().to_owned();
+    let cache = configured_artifact_byte_cache().map_err(&failure)?;
+    let mut records =
+        RecordPeer::new(runtime, peer.stream, request).with_artifact_byte_cache(cache);
+    if let Some((hello, buffered)) = initial_record {
+        records = records
+            .with_initial_record(&hello, buffered)
+            .map_err(&failure)?;
+    }
+    if let Some(continuation) = &live_continuation {
+        records = records.before(continuation.deadline());
+    }
     let raw = interrupt::OperatorPeer::with_interrupts(
-        RecordPeer::new(runtime, peer.stream, request),
+        records,
         interrupt::OperationInterrupts::new(cancellation),
     )
     .with_preview_observer(if mode == DeliveryMode::Execute {
@@ -1021,7 +1983,9 @@ pub fn receive_authenticated_observed(
         mode,
         Arc::clone(&admission),
     )
-    .map_err(&failure)?;
+    .map_err(&failure)?
+    .with_admission_hook(on_admitted)
+    .with_live_continuation(live_continuation);
     if let Some(upload) = upload {
         admitted = admitted.with_source(upload).map_err(&failure)?;
     }
@@ -1040,7 +2004,190 @@ pub fn receive_authenticated_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rabs_sandbox::dependency_context::DependencyExecutionHost;
     use std::collections::VecDeque;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stalled_cache_notice_preserves_cold_delivery_fallback() {
+        crate::controlled_output::with_stalled_stderr(
+            concat!(
+                module_path!(),
+                "::stalled_cache_notice_preserves_cold_delivery_fallback"
+            ),
+            || {
+                let root = crate::test_util::private_tempdir();
+                let unavailable = root.path().join("missing-cache-parent");
+                let sentinel = root.path().join("unrelated-result");
+                std::fs::write(&sentinel, b"untouched").unwrap();
+                let configuration = ArtifactCacheConfiguration {
+                    parent: unavailable.clone(),
+                    bytes: DEFAULT_ARTIFACT_CACHE_BYTES,
+                    entries: DEFAULT_ARTIFACT_CACHE_ENTRIES,
+                };
+                assert!(
+                    configuration.open().is_none(),
+                    "cold delivery remains available"
+                );
+                assert!(!unavailable.exists(), "optional parent is never created");
+                assert_eq!(std::fs::read(sentinel).unwrap(), b"untouched");
+            },
+        );
+    }
+
+    #[test]
+    fn artifact_cache_configuration_is_explicit_and_uses_shared_core_limits() {
+        assert!(
+            parse_artifact_cache_configuration(None, None, None)
+                .unwrap()
+                .is_none()
+        );
+        for (bytes, entries) in [(Some("1"), None), (None, Some("1")), (Some("1"), Some("1"))] {
+            let error = parse_artifact_cache_configuration(
+                None,
+                bytes.map(OsStr::new),
+                entries.map(OsStr::new),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                error
+                    .to_string()
+                    .contains("require RABS_ARTIFACT_CACHE_DIR")
+            );
+        }
+        let directory = OsStr::new("/private/rabs-artifacts");
+        let defaults = parse_artifact_cache_configuration(Some(directory), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(defaults.parent, Path::new(directory));
+        assert_eq!(defaults.bytes, DEFAULT_ARTIFACT_CACHE_BYTES);
+        assert_eq!(defaults.entries, DEFAULT_ARTIFACT_CACHE_ENTRIES);
+        for (bytes, entries) in [
+            (1, 1),
+            (MAX_ARTIFACT_CACHE_BYTES, MAX_ARTIFACT_CACHE_ENTRIES),
+        ] {
+            let bytes_value = bytes.to_string();
+            let entries_value = entries.to_string();
+            let parsed = parse_artifact_cache_configuration(
+                Some(directory),
+                Some(OsStr::new(&bytes_value)),
+                Some(OsStr::new(&entries_value)),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(parsed.bytes, bytes);
+            assert_eq!(parsed.entries, entries);
+        }
+    }
+
+    #[test]
+    fn artifact_cache_configuration_refuses_malformed_paths_and_numeric_policy() {
+        for directory in [
+            "",
+            "relative/cache",
+            "/",
+            "/tmp/../cache",
+            "/tmp/cache\0suffix",
+        ] {
+            let error = parse_artifact_cache_configuration(Some(OsStr::new(directory)), None, None)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("RABS_ARTIFACT_CACHE_DIR"));
+        }
+        let directory = Some(OsStr::new("/private/rabs-artifacts"));
+        for value in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "1GiB",
+            "1.5",
+            "18446744073709551616",
+        ] {
+            for (bytes, entries, name) in [
+                (Some(OsStr::new(value)), None, "RABS_ARTIFACT_CACHE_BYTES"),
+                (None, Some(OsStr::new(value)), "RABS_ARTIFACT_CACHE_ENTRIES"),
+            ] {
+                let error =
+                    parse_artifact_cache_configuration(directory, bytes, entries).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert!(error.to_string().contains(name), "{value:?}: {error}");
+            }
+        }
+        let too_many_bytes = (MAX_ARTIFACT_CACHE_BYTES + 1).to_string();
+        let too_many_entries = (MAX_ARTIFACT_CACHE_ENTRIES + 1).to_string();
+        assert!(
+            parse_artifact_cache_configuration(directory, Some(OsStr::new(&too_many_bytes)), None)
+                .is_err()
+        );
+        assert!(
+            parse_artifact_cache_configuration(
+                directory,
+                None,
+                Some(OsStr::new(&too_many_entries))
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_cache_configuration_refuses_non_utf8_limits_without_mutating_environment() {
+        use std::os::unix::ffi::OsStringExt;
+        let value = std::ffi::OsString::from_vec(vec![b'1', 0xff]);
+        let directory = Some(OsStr::new("/private/rabs-artifacts"));
+        assert!(parse_artifact_cache_configuration(directory, Some(&value), None).is_err());
+        assert!(parse_artifact_cache_configuration(directory, None, Some(&value)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_cache_storage_failure_is_cold_and_never_creates_or_chmods_a_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let missing = root.path().join("missing");
+        let missing_config =
+            parse_artifact_cache_configuration(Some(missing.as_os_str()), None, None)
+                .unwrap()
+                .unwrap();
+        assert!(missing_config.open().is_none());
+        assert!(!missing.exists());
+
+        let public = root.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let public_config =
+            parse_artifact_cache_configuration(Some(public.as_os_str()), None, None)
+                .unwrap()
+                .unwrap();
+        assert!(public_config.open().is_none());
+        assert_eq!(
+            std::fs::metadata(&public).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(std::fs::read_dir(&public).unwrap().count(), 0);
+
+        let configured =
+            parse_artifact_cache_configuration(Some(root.path().as_os_str()), None, None)
+                .unwrap()
+                .unwrap();
+        let cache = configured
+            .open()
+            .expect("ordinary private parent enables cache");
+        assert_eq!(cache.root(), root.path().join("artifact-bytes-v1"));
+        assert_eq!(
+            std::fs::metadata(cache.root())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
 
     #[derive(Default)]
     struct Script {
@@ -1049,9 +2196,18 @@ mod tests {
         sent: Vec<Value>,
         fail_execution: bool,
         interrupt_toolchain_ready: bool,
+        admission_observed: Option<Arc<std::sync::atomic::AtomicBool>>,
     }
     impl WorkerPeer for Script {
         fn send(&mut self, frame: &Value) -> io::Result<()> {
+            if frame["kind"] != "session-challenge"
+                && let Some(observed) = &self.admission_observed
+            {
+                assert!(
+                    observed.load(std::sync::atomic::Ordering::SeqCst),
+                    "grant, input transfer or execution preceded live admission"
+                );
+            }
             self.sent.push(frame.clone());
             if self.fail_execution
                 && matches!(
@@ -1088,7 +2244,10 @@ mod tests {
         json!({"kind":"worker-hello", "worker_id":"worker", "peer_id":hex(&[1; 32]), "canonical":true, "slots":4,
             "boot_generation":1, "incarnation":"00000000000000000000000000000001",
             "execution_leases":["request-renewal-v1"],
-            "transport":{"minimum_compatible":1,"current":1},
+            "dependency_execution_hosts":[DependencyExecutionHost::LinuxX86_64.as_str()],
+            "recovery_protocols":["request-journal-v1"], "output_transfers":["ranges-v1"],
+            "artifact_transfers":["files-v1"],
+            "transport":{"minimum_compatible":0,"current":0},
             "application":{"minimum_compatible":1,"current":1}})
     }
     fn response() -> Value {
@@ -1130,6 +2289,147 @@ mod tests {
     }
     fn peer(hello: Value, response: Value) -> AdmittedPeer<Script> {
         peer_with_mode(hello, response, DeliveryMode::Execute)
+    }
+
+    #[test]
+    fn authenticated_capability_projection_requires_source_and_lease_protocols() {
+        let projection = json!({
+            "source_manifest":null,
+            "artifacts":{"files":["libdep.rmeta"]}
+        });
+        let mut offered = hello();
+        offered["source_transfers"] = json!([rabs_sandbox::source_transfer::SOURCE_TRANSFER]);
+        validate_authenticated_worker_execution_capabilities(&offered, &projection).unwrap();
+        for (field, incompatible) in [
+            ("execution_leases", json!(["request-renewal-v0"])),
+            ("execution_leases", Value::Null),
+            ("source_transfers", json!(["source-files-v0"])),
+            ("source_transfers", json!("source-files-v1")),
+            ("slots", json!(u64::from(u32::MAX) + 1)),
+        ] {
+            let mut alternative = offered.clone();
+            alternative[field] = incompatible;
+            assert!(
+                validate_authenticated_worker_execution_capabilities(&alternative, &projection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        // Only a source-backed execution requires source upload support.
+        offered.as_object_mut().unwrap().remove("source_transfers");
+        validate_authenticated_worker_execution_capabilities(&offered, &json!({})).unwrap();
+        assert!(
+            validate_authenticated_worker_execution_capabilities(&offered, &projection).is_err()
+        );
+    }
+
+    #[test]
+    fn authenticated_capability_match_does_not_complete_session_admission() {
+        let offered = hello();
+        validate_authenticated_worker_execution_capabilities(&offered, &request()).unwrap();
+        let mut wrong_response = response();
+        wrong_response["session_id"] = json!(999);
+        let mut candidate = peer(offered, wrong_response);
+        let offered = candidate.receive().unwrap();
+        assert!(candidate.negotiate(&offered, &grant()).is_err());
+        assert!(candidate.authentication().is_none());
+        assert_eq!(candidate.inner.sent.len(), 1);
+        assert_eq!(candidate.inner.sent[0]["kind"], "session-challenge");
+        assert!(candidate.send(&request()).is_err());
+    }
+
+    #[test]
+    fn metadata_prefetch_passes_authenticated_admission_only_during_its_selected_execution() {
+        for variant in ["selected", "unselected", "wrong-request", "terminal"] {
+            let mut request = request();
+            request["artifacts"]["files"] = json!(["libdep.rmeta"]);
+            let mut offered = hello();
+            offered["metadata_prefetches"] = json!([rabs_protocol::metadata_prefetch::VERSION]);
+            let (inner, admission) = with_admission(Script {
+                replies: VecDeque::from([offered, response()]),
+                ..Script::default()
+            });
+            let mut peer = AdmittedPeer::new(
+                inner,
+                TransportIdentity {
+                    peer_id: [1; 32],
+                    fingerprint: [1; 32],
+                },
+                [1; 32],
+                &request,
+                [10, 20, 30],
+                DeliveryMode::Execute,
+                admission,
+            )
+            .unwrap();
+            let hello = peer.receive().unwrap();
+            let mut grant = grant();
+            if variant != "unselected" {
+                grant["metadata_prefetch"] = json!(rabs_protocol::metadata_prefetch::VERSION);
+            }
+            peer.negotiate(&hello, &grant).unwrap();
+            assert_eq!(
+                peer.inner.sent[1].get("metadata_prefetch"),
+                grant.get("metadata_prefetch")
+            );
+            peer.send(&request).unwrap();
+            if variant == "terminal" {
+                peer.inner
+                    .replies
+                    .push_back(json!({"kind":"exec-result", "request_id":7}));
+                assert_eq!(peer.receive().unwrap()["kind"], "exec-result");
+            }
+            peer.inner
+                .replies
+                .push_back(json!({"kind":"metadata-prefetch",
+                "version":rabs_protocol::metadata_prefetch::VERSION,
+                "request_id":if variant == "wrong-request" { 8 } else { 7 },
+                "publication_authorized":false}));
+            assert_eq!(peer.receive().is_ok(), variant == "selected", "{variant}");
+        }
+    }
+
+    #[test]
+    fn metadata_prefetch_selection_refuses_unadvertised_or_ineligible_execution_before_challenge() {
+        for variant in ["unadvertised", "wrong-version", "no-metadata", "tree"] {
+            let mut request = request();
+            if variant != "no-metadata" {
+                request["artifacts"]["files"] = json!(["libdep.rmeta"]);
+            }
+            if variant == "tree" {
+                request["artifacts"]["tree"] = json!("tree-files-v1");
+            }
+            let mut offered = hello();
+            if variant != "unadvertised" {
+                offered["metadata_prefetches"] = json!([rabs_protocol::metadata_prefetch::VERSION]);
+            }
+            let (inner, admission) = with_admission(Script {
+                replies: VecDeque::from([offered, response()]),
+                ..Script::default()
+            });
+            let mut peer = AdmittedPeer::new(
+                inner,
+                TransportIdentity {
+                    peer_id: [1; 32],
+                    fingerprint: [1; 32],
+                },
+                [1; 32],
+                &request,
+                [10, 20, 30],
+                DeliveryMode::Execute,
+                admission,
+            )
+            .unwrap();
+            let hello = peer.receive().unwrap();
+            let mut grant = grant();
+            grant["metadata_prefetch"] = json!(if variant == "wrong-version" {
+                "rmeta-prefetch-v2"
+            } else {
+                rabs_protocol::metadata_prefetch::VERSION
+            });
+            assert!(peer.negotiate(&hello, &grant).is_err(), "{variant}");
+            assert!(peer.inner.sent.is_empty(), "{variant}");
+        }
     }
 
     #[test]
@@ -1176,6 +2476,40 @@ mod tests {
         assert!(peer.inner.sent.is_empty());
         assert!(peer.authentication().is_none());
         assert!(peer.send(&request()).is_err());
+    }
+
+    #[test]
+    fn native_worker_negotiates_actual_atp_zero_with_rabs_one() {
+        let mut peer = peer(hello(), response());
+        let offered = peer.receive().unwrap();
+        peer.negotiate(&offered, &grant()).unwrap();
+        assert!(peer.authentication().is_some());
+        assert_eq!(peer.inner.sent.len(), 2);
+        assert_eq!(peer.inner.sent[0]["kind"], "session-challenge");
+        assert_eq!(peer.inner.sent[1]["kind"], "session-ok");
+        assert_eq!(peer.inner.sent[1]["transport"], 0);
+        assert_eq!(peer.inner.sent[1]["application"], 1);
+    }
+
+    #[test]
+    fn malformed_or_unsupported_atp_versions_refuse_before_challenge() {
+        for range in [
+            json!({"minimum_compatible":1,"current":1}),
+            json!({"minimum_compatible":1,"current":0}),
+            json!({"minimum_compatible":0,"current":4294967296_u64}),
+            json!({"minimum_compatible":-1,"current":0}),
+            json!({"minimum_compatible":0,"current":0.5}),
+            json!({"minimum_compatible":0}),
+            Value::Null,
+        ] {
+            let mut offered = hello();
+            offered["transport"] = range;
+            let mut peer = peer(offered, response());
+            let offered = peer.receive().unwrap();
+            assert!(peer.negotiate(&offered, &grant()).is_err());
+            assert!(peer.inner.sent.is_empty());
+            assert!(peer.authentication().is_none());
+        }
     }
 
     #[test]
@@ -1265,6 +2599,11 @@ mod tests {
             let mut changed = selected.clone();
             changed["extension"]["preserve"] = json!(["changed", 17]);
             assert!(peer.send(&changed).is_err());
+            assert!(
+                peer.send_encoded(EncodedWorkerFrame::new(&changed).unwrap())
+                    .is_err(),
+                "pre-encoding cannot bypass the selected-operation binding"
+            );
             peer.send(&selected).unwrap();
             assert_eq!(peer.inner.sent[2], selected);
             assert_eq!(
@@ -1274,6 +2613,11 @@ mod tests {
             assert_eq!(serde_json::to_vec(&selected).unwrap(), original_bytes);
             assert!(peer.inner.sent[2].get("execution_lease").is_none());
             assert!(peer.send(&selected).is_err());
+            assert!(
+                peer.send_encoded(EncodedWorkerFrame::new(&selected).unwrap())
+                    .is_err(),
+                "pre-encoding cannot dispatch the selected operation twice"
+            );
         }
     }
 
@@ -1368,6 +2712,30 @@ mod tests {
     }
 
     #[test]
+    fn result_recovery_cannot_mint_live_action_admission() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        let mut peer = peer_with_mode(recovery_hello(), response(), DeliveryMode::Resume)
+            .with_admission_hook(Some(Box::new(move |_| {
+                callback_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })));
+        let offered = peer.receive().unwrap();
+        let mut selected = grant();
+        selected["result_retention"] = json!("durable-result-v1");
+        let error = peer.negotiate(&offered, &selected).unwrap_err();
+        assert!(error.to_string().contains("requires new execution"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(peer.inner.sent.is_empty());
+        assert!(peer.authentication().is_none());
+        assert!(peer.send(&DeliveryMode::Resume.frame(&request())).is_err());
+        assert!(peer.send(&request()).is_err());
+        assert!(peer.inner.sent.is_empty());
+    }
+
+    #[test]
     fn resume_requires_retention_before_challenge_and_never_downgrades() {
         for missing_hello in [false, true] {
             let mut hello = recovery_hello();
@@ -1387,12 +2755,20 @@ mod tests {
 
     #[test]
     fn resume_binds_complete_request_and_burns_dispatch_before_partial_write() {
-        let mut peer = peer_with_mode(recovery_hello(), response(), DeliveryMode::Resume);
+        let mut offered = recovery_hello();
+        offered["canonical"] = json!(false);
+        offered["dependency_execution_modes"] = json!([]);
+        let mut peer = peer_with_mode(offered, response(), DeliveryMode::Resume);
         let hello = peer.receive().unwrap();
         let mut grant = grant();
         grant["result_retention"] = json!("durable-result-v1");
         peer.negotiate(&hello, &grant).unwrap();
         assert!(peer.inner.sent[1].get("execution_lease").is_none());
+        assert!(
+            peer.inner.sent[1]
+                .get("dependency_execution_mode")
+                .is_none()
+        );
         assert!(peer.send(&request()).is_err());
         let dispatch = DeliveryMode::Resume.frame(&request());
         for field in [
@@ -1617,6 +2993,152 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn live_admission_observes_the_actual_worker_before_grant_or_source_bytes() {
+        use rabs_protocol::generation::{WorkerBootGeneration, WorkerIncarnationId};
+        use rabs_protocol::wire_time::PeerId;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let source = tempfile::tempdir().unwrap();
+        let (upload, request, mut script, _) = source_fixture(source.path());
+        let observed = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let actual = Arc::new(Mutex::new(None));
+        script.admission_observed = Some(Arc::clone(&observed));
+        let callback_observed = Arc::clone(&observed);
+        let callback_calls = Arc::clone(&calls);
+        let callback_actual = Arc::clone(&actual);
+        let mut peer = source_admission(script, &request)
+            .with_source(&upload)
+            .unwrap()
+            .with_admission_hook(Some(Box::new(move |offer| {
+                *callback_actual.lock().unwrap() = Some(offer.clone());
+                callback_calls.fetch_add(1, Ordering::SeqCst);
+                callback_observed.store(true, Ordering::SeqCst);
+                Ok(())
+            })));
+        let offered = peer.receive().unwrap();
+        peer.negotiate(&offered, &grant()).unwrap();
+        assert_eq!(
+            *actual.lock().unwrap(),
+            Some(WorkerSessionOffer {
+                worker_peer_id: PeerId(hex(&[1; 32])),
+                boot_generation: WorkerBootGeneration(2),
+                incarnation: WorkerIncarnationId(2),
+                reenrollment_proof: None,
+            })
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(peer.authentication().is_some());
+        assert!(
+            peer.inner
+                .sent
+                .iter()
+                .any(|frame| frame["kind"] == "source-begin")
+        );
+        assert!(
+            !peer
+                .inner
+                .sent
+                .iter()
+                .any(|frame| frame["kind"] == "canonical-exec")
+        );
+        assert!(peer.negotiate(&offered, &grant()).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        peer.send(&request).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_admission_refusal_never_uploads_or_dispatches_and_releases_transport_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let source = tempfile::tempdir().unwrap();
+        let (upload, request, script, _) = source_fixture(source.path());
+        let offered = script.replies[0].clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        let mut peer = source_admission(script, &request)
+            .with_source(&upload)
+            .unwrap()
+            .with_admission_hook(Some(Box::new(move |_| {
+                callback_calls.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::other("live action lease was superseded"))
+            })));
+        let delivery = tempfile::tempdir().unwrap();
+        let error = receive_operation(
+            &mut peer,
+            &request,
+            "worker",
+            &delivery.path().join("private-delivery"),
+            DeliveryMode::Execute,
+        )
+        .unwrap_err();
+        assert!(!error.execution_may_have_run);
+        assert!(!error.transport_interrupted);
+        assert!(error.detail.contains("live action lease was superseded"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(peer.authentication().is_none());
+        assert!(peer.send(&request).is_err());
+        assert_eq!(
+            peer.inner
+                .sent
+                .iter()
+                .map(|frame| frame["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["session-challenge"]
+        );
+        assert!(peer.negotiate(&offered, &grant()).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The failed live action must not strand a durable transport session
+        // that prevents the next request from using this worker incarnation.
+        drop(peer.admission.admit(&peer.identity, &offered).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unproven_or_stale_worker_never_reaches_the_live_admission_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for case in 0..4 {
+            let source = tempfile::tempdir().unwrap();
+            let (upload, request, mut script, _) = source_fixture(source.path());
+            match case {
+                0 => script.replies[0]["peer_id"] = json!(hex(&[2; 32])),
+                1 => script.replies[1]["token_id"] = json!(999),
+                2 => script.replies[0]["source_transfers"] = json!([]),
+                _ => {}
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let callback_calls = Arc::clone(&calls);
+            let mut peer = source_admission(script, &request)
+                .with_source(&upload)
+                .unwrap()
+                .with_admission_hook(Some(Box::new(move |_| {
+                    callback_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })));
+            if case == 3 {
+                let mut newer = recovery_hello();
+                newer["boot_generation"] = json!(4);
+                newer["incarnation"] = json!("00000000000000000000000000000004");
+                drop(peer.admission.admit(&peer.identity, &newer).unwrap());
+            }
+            let offered = peer.receive().unwrap();
+            assert!(peer.negotiate(&offered, &grant()).is_err(), "case {case}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "case {case}");
+            assert!(
+                peer.inner
+                    .sent
+                    .iter()
+                    .all(|frame| frame["kind"] == "session-challenge")
+            );
+            assert!(peer.send(&request).is_err());
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn toolchain_fixture(root: &Path, warm: bool) -> (SourceUpload, Value, Script) {
         use super::super::worker_delivery::toolchain_identity_value;
@@ -1682,6 +3204,299 @@ mod tests {
             request,
             script,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn file_reuse_toolchain_fixture(
+        root: &Path,
+        whole_warm: bool,
+        files_warm: bool,
+    ) -> (SourceUpload, Value, Script) {
+        use rabs_sandbox::toolchain_transfer::{
+            TOOLCHAIN_FILE_REUSE_VERSION, TOOLCHAIN_REUSE_VERSION,
+        };
+        let (upload, request, mut script) = toolchain_fixture(root, whole_warm);
+        script.replies[0]["toolchain_file_reuses"] = json!([TOOLCHAIN_FILE_REUSE_VERSION]);
+        if whole_warm {
+            script.replies[0]["toolchain_reuses"] = json!([TOOLCHAIN_REUSE_VERSION]);
+        } else {
+            if files_warm {
+                script
+                    .replies
+                    .retain(|reply| reply["kind"] != "toolchain-chunk-accepted");
+            }
+            let identity = &request["toolchain_identity"];
+            script.replies.insert(
+                7,
+                json!({"kind":"toolchain-file-manifest-accepted", "request_id":7,
+                "sha256":identity["sha256"], "next_offset":1,
+                "missing":if files_warm {json!([])} else {json!(["rustc"])}}),
+            );
+            script.replies.insert(
+                8,
+                json!({"kind":"toolchain-file-manifest-ready", "request_id":7,
+                "sha256":identity["sha256"], "files":identity["files"], "bytes":identity["bytes"]}),
+            );
+        }
+        (upload, request, script)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dependency_execution_requires_explicit_selection_before_live_admission_or_upload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for case in 0..4 {
+            let root = tempfile::tempdir().unwrap();
+            let (upload, mut request, mut script) = toolchain_fixture(root.path(), false);
+            request["dependency_context"] = json!({
+                "version": DEPENDENCY_CONTEXT_VERSION,
+                "execution_mode":"metadata",
+                "source_root":"/ws", "cwd":"/ws", "toolchain_root":"/tc",
+                "compiler":"/tc/rustc", "out_dir":"/out", "env":[], "dependency_dirs":[],
+                "runtime_cohort_sha256":"ab".repeat(32)
+            });
+            request["dependency_execution_host"] =
+                json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            request["program"] = json!("/tc/rustc");
+            request["artifacts"] = json!({"unit":"dep", "files":["a"]});
+            match case {
+                0 => {}
+                1 => script.replies[0]["dependency_contexts"] = json!(["dependency-exec-v0"]),
+                2 => {
+                    script.replies[0]["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
+                    request["dependency_context"]["version"] = json!("dependency-exec-v999");
+                }
+                _ => {
+                    script.replies[0]["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
+                    script.replies[0]["dependency_execution_modes"] = json!(["metadata"]);
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let callback_calls = Arc::clone(&calls);
+            let mut peer = source_admission(script, &request)
+                .with_source(&upload)
+                .unwrap()
+                .with_admission_hook(Some(Box::new(move |_| {
+                    callback_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })));
+            let offered = peer.receive().unwrap();
+            let outcome = peer.negotiate(&offered, &grant());
+            if case < 3 {
+                assert!(outcome.is_err(), "case {case}");
+                assert!(peer.inner.sent.is_empty(), "case {case}");
+                assert_eq!(calls.load(Ordering::SeqCst), 0, "case {case}");
+                assert!(peer.send(&request).is_err());
+            } else {
+                outcome.unwrap();
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(peer.inner.sent[1]["kind"], "session-ok");
+                assert_eq!(
+                    peer.inner.sent[1]["dependency_context"],
+                    DEPENDENCY_CONTEXT_VERSION
+                );
+                assert_eq!(peer.inner.sent[1]["dependency_execution_mode"], "metadata");
+                assert!(
+                    peer.inner
+                        .sent
+                        .iter()
+                        .any(|frame| frame["kind"] == "source-begin")
+                );
+                peer.send(&request).unwrap();
+                assert_eq!(peer.inner.sent.last().unwrap(), &request);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archive_only_worker_admission_requires_the_exact_measured_profile() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (requested, advertised, canonical, accepted) in [
+            ("rlib", json!(["rlib"]), false, true),
+            ("metadata", json!(["metadata"]), false, false),
+            ("rlib", json!(["metadata"]), true, false),
+            ("metadata", json!(["rlib"]), true, false),
+            ("future", json!(["future"]), true, false),
+            ("rlib", Value::Null, false, false),
+            ("rlib", json!("rlib"), false, false),
+            ("rlib", json!(["metadata", "rlib"]), true, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (upload, mut request, mut script) = toolchain_fixture(root.path(), false);
+            request["dependency_context"] = json!({
+                "version":DEPENDENCY_CONTEXT_VERSION, "execution_mode":requested,
+                "source_root":"/ws", "cwd":"/ws", "toolchain_root":"/tc",
+                "compiler":"/tc/rustc", "out_dir":"/out", "env":[], "dependency_dirs":[],
+                "runtime_cohort_sha256":"ab".repeat(32)
+            });
+            request["dependency_execution_host"] =
+                json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            request["program"] = json!("/tc/rustc");
+            request["artifacts"] = json!({"unit":"dep", "files":["a"]});
+            script.replies[0]["canonical"] = json!(canonical);
+            script.replies[0]["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
+            script.replies[0]["dependency_execution_modes"] = advertised.clone();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let callback_calls = Arc::clone(&calls);
+            let mut peer = source_admission(script, &request)
+                .with_source(&upload)
+                .unwrap()
+                .with_admission_hook(Some(Box::new(move |_| {
+                    callback_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })));
+            let offered = peer.receive().unwrap();
+            let outcome = peer.negotiate(&offered, &grant());
+            assert_eq!(
+                outcome.is_ok(),
+                accepted,
+                "requested={requested}, advertised={advertised}, canonical={canonical}: {outcome:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(accepted));
+            if accepted {
+                assert_eq!(peer.inner.sent[1]["dependency_execution_mode"], requested);
+                assert_eq!(
+                    peer.inner.sent[1]["dependency_context"],
+                    DEPENDENCY_CONTEXT_VERSION
+                );
+                peer.send(&request).unwrap();
+                assert_eq!(peer.inner.sent.last().unwrap(), &request);
+            } else {
+                assert!(
+                    peer.inner.sent.is_empty(),
+                    "refusal must precede challenge and upload"
+                );
+                assert!(peer.send(&request).is_err());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_dependency_authenticated_grant_retains_the_requested_path_policy() {
+        use rabs_sandbox::dependency_context::CANONICAL_DEPENDENCY_CONTEXT_VERSION;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (offered_version, grant_version, accepted) in [
+            (CANONICAL_DEPENDENCY_CONTEXT_VERSION, None, true),
+            (
+                CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+                Some(CANONICAL_DEPENDENCY_CONTEXT_VERSION),
+                true,
+            ),
+            (DEPENDENCY_CONTEXT_VERSION, None, false),
+            (
+                CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+                Some(DEPENDENCY_CONTEXT_VERSION),
+                false,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (upload, mut request, mut script) = toolchain_fixture(root.path(), false);
+            request["dependency_context"] = json!({
+                "version":CANONICAL_DEPENDENCY_CONTEXT_VERSION, "execution_mode":"metadata"
+            });
+            request["dependency_execution_host"] =
+                json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            request["artifacts"] = json!({"unit":"dep", "files":["a"]});
+            script.replies[0]["dependency_contexts"] = json!([offered_version]);
+            script.replies[0]["dependency_execution_modes"] = json!(["metadata"]);
+            let mut grant = grant();
+            if let Some(version) = grant_version {
+                grant["dependency_context"] = json!(version);
+                grant["dependency_execution_mode"] = json!("metadata");
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed_calls = Arc::clone(&calls);
+            let mut peer = source_admission(script, &request)
+                .with_source(&upload)
+                .unwrap()
+                .with_admission_hook(Some(Box::new(move |_| {
+                    observed_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })));
+            let hello = peer.receive().unwrap();
+            let result = peer.negotiate(&hello, &grant);
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "offered={offered_version} selected={grant_version:?}: {result:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(accepted));
+            if accepted {
+                assert_eq!(
+                    peer.inner.sent[1]["dependency_context"],
+                    CANONICAL_DEPENDENCY_CONTEXT_VERSION
+                );
+                assert_eq!(peer.inner.sent[1]["dependency_execution_mode"], "metadata");
+                assert!(
+                    peer.inner
+                        .sent
+                        .iter()
+                        .any(|frame| frame["kind"] == "source-begin")
+                );
+                peer.send(&request).unwrap();
+                assert_eq!(peer.inner.sent.last().unwrap(), &request);
+            } else {
+                assert!(
+                    peer.inner.sent.is_empty(),
+                    "refuse before challenge or upload"
+                );
+                assert!(peer.send(&request).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn unsolicited_dependency_mode_grants_cannot_relax_canonical_admission() {
+        for selection in [
+            json!({"dependency_execution_mode":"rlib"}),
+            json!({"dependency_context":DEPENDENCY_CONTEXT_VERSION}),
+            json!({"dependency_context":DEPENDENCY_CONTEXT_VERSION,
+                   "dependency_execution_mode":"rlib"}),
+        ] {
+            let mut peer = peer(hello(), response());
+            let offered = peer.receive().unwrap();
+            let mut selected = grant();
+            selected
+                .as_object_mut()
+                .unwrap()
+                .extend(selection.as_object().unwrap().clone());
+            assert!(peer.negotiate(&offered, &selected).is_err());
+            assert!(peer.inner.sent.is_empty());
+            assert!(peer.send(&request()).is_err());
+        }
+    }
+
+    #[test]
+    fn unsolicited_toolchain_reuse_grants_require_retained_input_ownership_before_challenge() {
+        use rabs_sandbox::toolchain_transfer::{
+            TOOLCHAIN_FILE_REUSE_VERSION, TOOLCHAIN_PREFIX_REUSE_VERSION, TOOLCHAIN_REUSE_VERSION,
+            TOOLCHAIN_TRANSFER_VERSION,
+        };
+        for (field, version) in [
+            ("toolchain_transfer", TOOLCHAIN_TRANSFER_VERSION),
+            ("toolchain_reuse", TOOLCHAIN_REUSE_VERSION),
+            ("toolchain_file_reuse", TOOLCHAIN_FILE_REUSE_VERSION),
+            ("toolchain_prefix_reuse", TOOLCHAIN_PREFIX_REUSE_VERSION),
+        ] {
+            let mut offered = hello();
+            offered["toolchain_transfers"] = json!([TOOLCHAIN_TRANSFER_VERSION]);
+            offered["toolchain_reuses"] = json!([TOOLCHAIN_REUSE_VERSION]);
+            offered["toolchain_file_reuses"] = json!([TOOLCHAIN_FILE_REUSE_VERSION]);
+            offered["toolchain_prefix_reuses"] = json!([TOOLCHAIN_PREFIX_REUSE_VERSION]);
+            let mut peer = peer(offered, response());
+            let offered = peer.receive().unwrap();
+            let mut selected = grant();
+            selected[field] = json!(version);
+            assert!(peer.negotiate(&offered, &selected).is_err(), "{field}");
+            assert!(peer.inner.sent.is_empty());
+            assert!(peer.authentication().is_none());
+            assert!(peer.send(&request()).is_err());
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1753,6 +3568,124 @@ mod tests {
             changed["toolchain_identity"]["sha256"] = json!("ab".repeat(32));
             assert!(peer.send(&changed).is_err());
             assert_eq!(delivery.receipt["publication_authorized"], false);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn authenticated_file_reuse_keeps_manifest_exchange_inside_admission_and_exact_execution() {
+        use rabs_sandbox::toolchain_transfer::TOOLCHAIN_FILE_REUSE_VERSION;
+        use sha2::{Digest, Sha256};
+
+        // The trusted-transport fixture scripts worker ACKs; the sender tests
+        // separately exercise actual receiver checkpoint/import and final hash.
+        for (whole_warm, files_warm) in [(false, false), (false, true), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let (upload, request, script) =
+                file_reuse_toolchain_fixture(root.path(), whole_warm, files_warm);
+            let original = serde_json::to_vec(&request).unwrap();
+            let mut canonical_request = request.clone();
+            canonical_request.sort_all_objects();
+            let mut peer = source_admission(script, &request)
+                .with_source(&upload)
+                .unwrap();
+            let delivery = receive_operation(
+                &mut peer,
+                &request,
+                "worker",
+                &root.path().join("delivery"),
+                DeliveryMode::Execute,
+            )
+            .unwrap();
+            assert!(delivery.acknowledgments_confirmed);
+            assert!(peer.inner.replies.is_empty());
+            let sent = &peer.inner.sent;
+            assert_eq!(
+                sent[1]["toolchain_file_reuse"],
+                TOOLCHAIN_FILE_REUSE_VERSION
+            );
+            assert_eq!(
+                sent[1]["execution_lease"]["request_sha256"],
+                hex(&Sha256::digest(
+                    serde_json::to_vec(&canonical_request).unwrap()
+                ))
+            );
+            assert_eq!(sent[6]["kind"], "toolchain-begin");
+            let manifests = sent
+                .iter()
+                .filter(|frame| frame["kind"] == "toolchain-file-manifest")
+                .collect::<Vec<_>>();
+            if whole_warm {
+                assert!(manifests.is_empty());
+                assert_eq!(sent[7], request);
+            } else {
+                assert_eq!(manifests.len(), 1);
+                assert_eq!(manifests[0]["offset"], 0);
+                assert_eq!(
+                    manifests[0]["sha256"],
+                    request["toolchain_identity"]["sha256"]
+                );
+                assert_eq!(
+                    manifests[0]["files"],
+                    json!([{"path":"rustc", "bytes":23,
+                    "executable":true, "sha256":hex(&Sha256::digest(b"transport fixture bytes"))}])
+                );
+                assert_eq!(sent[8]["kind"], "toolchain-file-manifest-seal");
+                let execution = sent
+                    .iter()
+                    .position(|frame| frame["kind"] == "canonical-exec")
+                    .unwrap();
+                assert_eq!(sent[execution - 1]["kind"], "toolchain-seal");
+                assert_eq!(
+                    sent.iter().any(|frame| frame["kind"] == "toolchain-chunk"),
+                    !files_warm
+                );
+            }
+            assert_eq!(
+                sent.iter()
+                    .filter(|frame| frame["kind"] == "canonical-exec")
+                    .collect::<Vec<_>>(),
+                vec![&request]
+            );
+            assert_eq!(serde_json::to_vec(&request).unwrap(), original);
+            assert!(peer.send(&request).is_err());
+            assert_eq!(delivery.receipt["publication_authorized"], false);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_authenticated_file_manifest_exchange_never_dispatches_or_retries() {
+        for case in 0..6 {
+            let root = tempfile::tempdir().unwrap();
+            let (upload, request, mut script) =
+                file_reuse_toolchain_fixture(root.path(), false, false);
+            match case {
+                0 => script.replies[7]["sha256"] = json!("ab".repeat(32)),
+                1 => script.replies[7]["next_offset"] = json!(0),
+                2 => script.replies[7]["missing"] = json!(["foreign"]),
+                3 => script.replies[8]["files"] = json!(2),
+                4 => script.replies[8]["bytes"] = json!(0),
+                _ => script.replies.truncate(7),
+            }
+            let mut peer = source_admission(script, &request)
+                .with_source(&upload)
+                .unwrap();
+            let failure = receive_operation(
+                &mut peer,
+                &request,
+                "worker",
+                &root.path().join("delivery"),
+                DeliveryMode::Execute,
+            )
+            .unwrap_err();
+            assert!(!failure.execution_may_have_run, "case {case}: {failure}");
+            assert!(peer.authentication().is_none());
+            assert!(peer.inner.sent.iter().all(|frame| !matches!(
+                frame["kind"].as_str(),
+                Some("toolchain-entry" | "toolchain-chunk" | "toolchain-seal" | "canonical-exec")
+            )));
+            assert!(peer.send(&request).is_err());
         }
     }
 
@@ -2039,13 +3972,24 @@ mod tests {
         let mut peer = RecordPeer::new(&runtime, (), &request());
         let execution_budget = peer.execution_budget;
         assert!(peer.begin_frame(Some("toolchain-begin")).is_err());
+        assert!(peer.begin_frame(Some("toolchain-file-manifest")).is_err());
+        assert!(
+            peer.begin_frame(Some("toolchain-file-manifest-seal"))
+                .is_err()
+        );
         peer.begin_frame(Some("source-begin")).unwrap();
         peer.begin_frame(Some("source-seal")).unwrap();
         let before = Instant::now();
         peer.begin_frame(Some("toolchain-begin")).unwrap();
         let until = peer.until;
         assert!(until >= before + TOOLCHAIN_UPLOAD_BUDGET);
-        for kind in ["toolchain-entry", "toolchain-chunk", "toolchain-seal"] {
+        for kind in [
+            "toolchain-file-manifest",
+            "toolchain-file-manifest-seal",
+            "toolchain-entry",
+            "toolchain-chunk",
+            "toolchain-seal",
+        ] {
             peer.begin_frame(Some(kind)).unwrap();
             assert_eq!(peer.until, until);
         }
@@ -2061,6 +4005,8 @@ mod tests {
         assert_eq!(peer.execution_budget, execution_budget);
         peer.until = Instant::now() - Duration::from_millis(1);
         for kind in [
+            "toolchain-file-manifest",
+            "toolchain-file-manifest-seal",
             "toolchain-entry",
             "toolchain-chunk",
             "toolchain-seal",
@@ -2158,6 +4104,495 @@ mod tests {
                 })
                 .await;
         });
+    }
+
+    fn standby_hello() -> Value {
+        let mut hello = hello();
+        hello["standby_protocols"] = json!([worker_standby::VERSION]);
+        hello
+    }
+
+    fn standby_identity() -> TransportIdentity {
+        TransportIdentity {
+            peer_id: [1; 32],
+            fingerprint: [1; 32],
+        }
+    }
+
+    #[test]
+    fn standby_load_uses_receipt_age_exact_ratios_and_unknown_data() {
+        let now = Instant::now();
+        let observed = StandbyLoad::observe(&json!({"slots":4}), &json!(200), now).unwrap();
+        let equal = StandbyLoad::observe(&json!({"slots":1}), &json!(50), now).unwrap();
+        assert_eq!(observed.compare(equal), std::cmp::Ordering::Equal);
+        let enormous =
+            StandbyLoad::observe(&json!({"slots":u32::MAX}), &json!(u64::MAX), now).unwrap();
+        assert_eq!(observed.compare(enormous), std::cmp::Ordering::Less);
+        assert_eq!(enormous.compare(observed), std::cmp::Ordering::Greater);
+        assert!(observed.fresh_at(now + worker_standby::LOAD_MAX_AGE));
+        assert!(!observed.fresh_at(now + worker_standby::LOAD_MAX_AGE + Duration::from_nanos(1)));
+        assert!(!observed.fresh_at(now - Duration::from_nanos(1)));
+        for slots in [Value::Null, json!(0), json!(-1), json!(u64::MAX)] {
+            assert!(StandbyLoad::observe(&json!({"slots":slots}), &json!(0), now).is_none());
+        }
+        for sample in [Value::Null, json!(-1), json!("unknown"), json!(0.5)] {
+            assert!(StandbyLoad::observe(&json!({"slots":4}), &sample, now).is_none());
+        }
+    }
+
+    #[test]
+    fn standby_negotiation_checks_transport_identity_and_claims_before_any_reply() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for case in [
+            "zero-pin",
+            "peer-id",
+            "fingerprint",
+            "worker-name",
+            "hello-peer",
+            "protocol-type",
+        ] {
+            let mut identity = standby_identity();
+            let mut pin = [1; 32];
+            let mut offered = standby_hello();
+            match case {
+                "zero-pin" => pin = [0; 32],
+                "peer-id" => identity.peer_id = [2; 32],
+                "fingerprint" => identity.fingerprint = [2; 32],
+                "worker-name" => offered["worker_id"] = json!("other-worker"),
+                "hello-peer" => offered["peer_id"] = json!(hex(&[2; 32])),
+                _ => offered["standby_protocols"] = json!(worker_standby::VERSION),
+            }
+            let mut wire = RecordWire::new(format!("{offered}\n").into_bytes(), RECORD_READ_BYTES);
+            let result = rabs_asupersync::daemon_runtime::block_on_top_level(
+                &runtime,
+                prepare_standby_records(&mut wire, identity, "worker", pin),
+            );
+            assert!(result.is_err(), "{case}");
+            assert!(wire.written.is_empty(), "{case}");
+            if matches!(case, "zero-pin" | "peer-id" | "fingerprint") {
+                assert_eq!(wire.reads, 0, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn standby_prepare_preserves_legacy_hello_and_coalesced_admission_bytes() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let mut earlier = hello();
+        earlier["standby_protocols"] = json!(["worker-standby-v1"]);
+        earlier["load_x100"] = json!(0);
+        for offered in [hello(), earlier, standby_hello()] {
+            let supported = offered["standby_protocols"]
+                .as_array()
+                .is_some_and(|versions| {
+                    versions
+                        .iter()
+                        .any(|version| version == worker_standby::VERSION)
+                });
+            let tail = format!("{}\n", response());
+            let mut wire =
+                RecordWire::new(format!("{offered}\n{tail}").into_bytes(), RECORD_READ_BYTES);
+            let prepared = rabs_asupersync::daemon_runtime::block_on_top_level(
+                &runtime,
+                prepare_standby_records(&mut wire, standby_identity(), "worker", [1; 32]),
+            )
+            .unwrap();
+            assert_eq!(prepared.hello, offered);
+            assert_eq!(prepared.supported, supported);
+            assert_eq!(prepared.completed_heartbeats, 0);
+            assert_eq!(prepared.buffered, tail.as_bytes());
+            if supported {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&wire.written).unwrap(),
+                    json!({"kind":"standby-ready", "version":worker_standby::VERSION})
+                );
+            } else {
+                assert!(wire.written.is_empty());
+                assert!(prepared.load.is_none());
+            }
+        }
+    }
+
+    /// A worker becomes assignable during the ping write, before its pong has
+    /// been read. This exercises the promotion race without wall-clock sleeps.
+    struct StandbyWire {
+        wire: RecordWire,
+        after_ping: Option<Vec<u8>>,
+        assignment: OperationCancellation,
+        sent: Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    impl AsyncRead for StandbyWire {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buffer: &mut asupersync::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.wire.input.is_empty() {
+                return Poll::Pending;
+            }
+            std::pin::Pin::new(&mut this.wire).poll_read(cx, buffer)
+        }
+    }
+
+    impl AsyncWrite for StandbyWire {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let frame = serde_json::from_slice::<Value>(bytes).unwrap();
+            if frame["kind"] == "standby-ping" {
+                this.wire.input.extend(this.after_ping.take().unwrap());
+                this.assignment.cancel();
+            }
+            this.sent.lock().unwrap().push(frame);
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn standby_assignment_finishes_pong_and_preserves_the_original_admission_path() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let mut offered = standby_hello();
+        offered["load_x100"] = json!(1200);
+        offered["free_disk_mib"] = json!(2048);
+        offered["memory_available_mib"] = json!(8192);
+        offered["memory_psi_permille"] = json!(0);
+        offered["standby_disk_pressure_v1"] = json!(true);
+        offered["standby_resource_pressure_v1"] = json!(true);
+        let pong = json!({
+            "kind":"standby-pong", "version":worker_standby::VERSION,
+            "sequence":1, "load_x100":125, "free_disk_mib":16,
+            "memory_available_mib":2048, "memory_psi_permille":125,
+            "io_psi_permille":30,
+        });
+        let assignment = OperationCancellation::new();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut wire = StandbyWire {
+            wire: RecordWire::new(format!("{offered}\n").into_bytes(), RECORD_READ_BYTES),
+            after_ping: Some(format!("{pong}\n{}\n", response()).into_bytes()),
+            assignment: assignment.clone(),
+            sent: Arc::clone(&sent),
+        };
+        let mut prepared = rabs_asupersync::daemon_runtime::block_on_top_level(
+            &runtime,
+            prepare_standby_records(&mut wire, standby_identity(), "worker", [1; 32]),
+        )
+        .unwrap();
+        assert_eq!(prepared.load.unwrap().cpu.unwrap().load_x100, 1200);
+        let mut observed_loads = Vec::new();
+        prepared.next_ping = Instant::now();
+        rabs_asupersync::daemon_runtime::block_on_top_level(
+            &runtime,
+            prepared.wait_for_work(
+                &mut wire,
+                assignment.cancelled(),
+                OperationCancellation::new(),
+                |load| observed_loads.push(load),
+            ),
+        )
+        .unwrap();
+        assert_eq!(prepared.completed_heartbeats, 1);
+        assert_eq!(observed_loads, vec![prepared.load]);
+        assert_eq!(prepared.load.unwrap().cpu.unwrap().load_x100, 125);
+        assert_eq!(
+            prepared.load.unwrap().fresh_disk_bytes(Instant::now()),
+            Some(16 << 20)
+        );
+        assert_eq!(sent.lock().unwrap()[1]["report_free_disk_mib"], true);
+        assert_eq!(sent.lock().unwrap()[1]["report_resource_pressure_v1"], true);
+        assert_eq!(
+            prepared.load.unwrap().fresh_memory_bytes(Instant::now()),
+            Some(2048 << 20)
+        );
+        assert_eq!(prepared.load.unwrap().memory_psi_permille, Some(125));
+        assert_eq!(prepared.load.unwrap().io_psi_permille, Some(30));
+        assert!(prepared.load.unwrap().cpu.unwrap().fresh_at(Instant::now()));
+        assert_eq!(prepared.buffered, format!("{}\n", response()).as_bytes());
+        assert_eq!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .map(|frame| frame["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["standby-ready", "standby-ping"]
+        );
+
+        let request = request();
+        let raw = RecordPeer::new(&runtime, wire, &request)
+            .with_initial_record(&prepared.hello, prepared.buffered)
+            .unwrap();
+        let raw = interrupt::OperatorPeer::with_interrupts(
+            raw,
+            interrupt::OperationInterrupts::new(OperationCancellation::new()),
+        );
+        let (_owner, admission) = with_admission(Script::default());
+        let mut peer = AdmittedPeer::new(
+            raw,
+            standby_identity(),
+            [1; 32],
+            &request,
+            [10, 20, 30],
+            DeliveryMode::Execute,
+            admission,
+        )
+        .unwrap();
+        assert!(peer.authentication().is_none());
+        assert!(peer.send(&request).is_err());
+        let consumed = peer.receive().unwrap();
+        assert_eq!(consumed, offered);
+        peer.negotiate(&consumed, &grant()).unwrap();
+        assert_eq!(peer.authentication().unwrap().session_id, 10);
+        peer.send(&request).unwrap();
+        assert!(peer.send(&request).is_err());
+        assert_eq!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .map(|frame| frame["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "standby-ready",
+                "standby-ping",
+                "session-challenge",
+                "session-ok",
+                "canonical-exec"
+            ]
+        );
+    }
+
+    #[test]
+    fn standby_resource_observations_validate_and_expire_independently() {
+        let now = Instant::now();
+        let hello = json!({"slots":4});
+        let sample = StandbyPressure::observe(
+            &hello,
+            &json!({
+                "load_x100":"unavailable", "free_disk_mib":16,
+                "memory_available_mib":4096, "memory_psi_permille":1001,
+                "io_psi_permille":30,
+            }),
+            now,
+        )
+        .unwrap();
+        assert!(sample.cpu.is_none());
+        assert_eq!(sample.free_disk_bytes, Some(16 << 20));
+        assert_eq!(sample.memory_available_bytes, Some(4096 << 20));
+        assert_eq!(sample.memory_psi_permille, None);
+        assert_eq!(sample.io_psi_permille, Some(30));
+        assert_eq!(sample.stall_permille(), Some(30));
+        let expires = now + worker_standby::LOAD_MAX_AGE;
+        assert!(sample.fresh_at(expires).is_some());
+        assert!(sample.fresh_at(now - Duration::from_nanos(1)).is_none());
+        assert!(sample.fresh_at(expires + Duration::from_nanos(1)).is_none());
+        assert_eq!(sample.fresh_memory_bytes(expires), Some(4096 << 20));
+        assert_eq!(
+            sample.fresh_memory_bytes(expires + Duration::from_nanos(1)),
+            None
+        );
+        for invalid in [Value::Null, json!("unknown"), json!(-1), json!(u64::MAX)] {
+            let partial = StandbyPressure::observe(
+                &hello,
+                &json!({
+                    "memory_available_mib":invalid, "memory_psi_permille":125,
+                    "io_psi_permille":invalid,
+                }),
+                now,
+            )
+            .unwrap();
+            assert_eq!(partial.memory_available_bytes, None);
+            assert_eq!(partial.memory_psi_permille, Some(125));
+            assert_eq!(partial.io_psi_permille, None);
+            assert_eq!(partial.stall_permille(), Some(125));
+        }
+        assert!(StandbyPressure::observe(&hello, &json!({}), now).is_none());
+        let idle = StandbyPressure::observe(
+            &hello,
+            &json!({"memory_available_mib":0, "memory_psi_permille":0}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(idle.fresh_memory_bytes(now), Some(0));
+        assert_eq!(idle.stall_permille(), Some(0));
+    }
+
+    #[test]
+    fn standby_unknown_pressure_clears_previous_load_without_blocking_assignment() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for sample in [
+            None,
+            Some(Value::Null),
+            Some(json!("unknown")),
+            Some(json!(-1)),
+        ] {
+            let mut offered = standby_hello();
+            offered["load_x100"] = json!(500);
+            offered["memory_available_mib"] = json!(4096);
+            offered["memory_psi_permille"] = json!(125);
+            offered["standby_resource_pressure_v1"] = json!(true);
+            let mut pong = json!({
+                "kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1,
+            });
+            if let Some(sample) = sample {
+                pong["load_x100"] = sample;
+            }
+            let assignment = OperationCancellation::new();
+            let mut wire = StandbyWire {
+                wire: RecordWire::new(format!("{offered}\n").into_bytes(), RECORD_READ_BYTES),
+                after_ping: Some(format!("{pong}\n").into_bytes()),
+                assignment: assignment.clone(),
+                sent: Arc::new(std::sync::Mutex::new(Vec::new())),
+            };
+            let mut prepared = rabs_asupersync::daemon_runtime::block_on_top_level(
+                &runtime,
+                prepare_standby_records(&mut wire, standby_identity(), "worker", [1; 32]),
+            )
+            .unwrap();
+            assert!(prepared.load.is_some());
+            prepared.next_ping = Instant::now();
+            let mut observed = Vec::new();
+            rabs_asupersync::daemon_runtime::block_on_top_level(
+                &runtime,
+                prepared.wait_for_work(
+                    &mut wire,
+                    assignment.cancelled(),
+                    OperationCancellation::new(),
+                    |load| observed.push(load),
+                ),
+            )
+            .unwrap();
+            assert_eq!(prepared.completed_heartbeats, 1);
+            assert!(prepared.load.is_none());
+            assert_eq!(observed, vec![None]);
+            assert!(!prepared.failed);
+        }
+    }
+
+    #[test]
+    fn standby_assignment_cannot_skip_an_invalid_pong() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for pong in [
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":0}),
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":2}),
+            json!({"kind":"standby-pong", "version":"other", "sequence":1}),
+            json!({"kind":"worker-auth", "version":worker_standby::VERSION, "sequence":1}),
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "request_id":7}),
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "free_disk_mib":0}),
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "memory_available_mib":4096}),
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "memory_psi_permille":0}),
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "io_psi_permille":0}),
+        ] {
+            let assignment = OperationCancellation::new();
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut wire = StandbyWire {
+                wire: RecordWire::new(
+                    format!("{}\n", standby_hello()).into_bytes(),
+                    RECORD_READ_BYTES,
+                ),
+                after_ping: Some(format!("{pong}\n").into_bytes()),
+                assignment: assignment.clone(),
+                sent: Arc::clone(&sent),
+            };
+            let mut prepared = rabs_asupersync::daemon_runtime::block_on_top_level(
+                &runtime,
+                prepare_standby_records(&mut wire, standby_identity(), "worker", [1; 32]),
+            )
+            .unwrap();
+            prepared.next_ping = Instant::now();
+            let failure = rabs_asupersync::daemon_runtime::block_on_top_level(
+                &runtime,
+                prepared.wait_for_work(
+                    &mut wire,
+                    assignment.cancelled(),
+                    OperationCancellation::new(),
+                    |_| panic!("an invalid pong must not publish pressure"),
+                ),
+            )
+            .unwrap_err();
+            assert_eq!(failure.kind(), io::ErrorKind::InvalidData, "{pong}");
+            assert_eq!(prepared.completed_heartbeats, 0);
+            assert_eq!(sent.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn standby_idle_detects_eof_and_unsolicited_records_and_stop_precedes_assignment() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for (tail, kind) in [
+            ("", io::ErrorKind::UnexpectedEof),
+            ("{}\n", io::ErrorKind::InvalidData),
+        ] {
+            let mut wire = RecordWire::new(
+                format!("{}\n{tail}", standby_hello()).into_bytes(),
+                RECORD_READ_BYTES,
+            );
+            let mut prepared = rabs_asupersync::daemon_runtime::block_on_top_level(
+                &runtime,
+                prepare_standby_records(&mut wire, standby_identity(), "worker", [1; 32]),
+            )
+            .unwrap();
+            let failure = rabs_asupersync::daemon_runtime::block_on_top_level(
+                &runtime,
+                prepared.wait_for_work(
+                    &mut wire,
+                    std::future::pending(),
+                    OperationCancellation::new(),
+                    |_| panic!("an unsolicited record must not publish pressure"),
+                ),
+            )
+            .unwrap_err();
+            assert_eq!(failure.kind(), kind);
+            assert_eq!(prepared.completed_heartbeats, 0);
+        }
+        let mut wire = RecordWire::new(
+            format!("{}\n", standby_hello()).into_bytes(),
+            RECORD_READ_BYTES,
+        );
+        let mut prepared = rabs_asupersync::daemon_runtime::block_on_top_level(
+            &runtime,
+            prepare_standby_records(&mut wire, standby_identity(), "worker", [1; 32]),
+        )
+        .unwrap();
+        let reads = wire.reads;
+        let stop = OperationCancellation::new();
+        stop.cancel();
+        let failure = rabs_asupersync::daemon_runtime::block_on_top_level(
+            &runtime,
+            prepared.wait_for_work(&mut wire, std::future::ready(()), stop, |_| {
+                panic!("stopped standby must not publish pressure")
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(wire.reads, reads);
+        assert_eq!(prepared.completed_heartbeats, 0);
     }
 
     #[cfg(unix)]
@@ -2381,6 +4816,74 @@ mod tests {
     }
 
     #[test]
+    fn encoded_upload_records_keep_exact_wire_bytes_phase_limits_and_deadlines() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let mut peer = RecordPeer::new(&runtime, RecordWire::new(Vec::new(), 97), &request());
+        let chunk = json!({"kind":"toolchain-chunk", "request_id":7,
+            "path":"lib/quoted\"雪", "data_hex":"00ff".repeat(32_768)});
+        assert!(
+            peer.send_encoded(EncodedWorkerFrame::new(&chunk).unwrap())
+                .is_err(),
+            "encoded payloads still require their upload phase"
+        );
+        assert!(peer.stream.written.is_empty());
+
+        let source = json!({"kind":"source-begin", "request_id":7});
+        let toolchain = json!({"kind":"toolchain-begin", "request_id":7});
+        for frame in [&source, &toolchain] {
+            peer.send_encoded(EncodedWorkerFrame::new(frame).unwrap())
+                .unwrap();
+        }
+        let until = peer.until;
+        peer.send_encoded(EncodedWorkerFrame::new(&chunk).unwrap())
+            .unwrap();
+        assert_eq!(
+            peer.until, until,
+            "an encoded chunk cannot renew its budget"
+        );
+        assert_eq!(
+            peer.stream.written,
+            format!("{source}\n{toolchain}\n{chunk}\n").into_bytes()
+        );
+
+        let mut exact = json!({"kind":"toolchain-chunk", "data_hex":""});
+        let overhead = serde_json::to_vec(&exact).unwrap().len();
+        exact["data_hex"] = json!("0".repeat(MAX_JSON_RECORD - overhead));
+        let encoded = EncodedWorkerFrame::new(&exact).unwrap();
+        assert_eq!(encoded.encoded_len(), MAX_JSON_RECORD + 1);
+        let before_exact = peer.stream.written.len();
+        peer.send_encoded(encoded).unwrap();
+        assert_eq!(
+            peer.stream.written.len() - before_exact,
+            MAX_JSON_RECORD + 1
+        );
+        assert_eq!(peer.until, until);
+
+        let written = peer.stream.written.len();
+        let oversized = json!({"kind":"toolchain-chunk", "data_hex":"0".repeat(MAX_JSON_RECORD)});
+        assert!(
+            peer.send_encoded(EncodedWorkerFrame::new(&oversized).unwrap())
+                .is_err()
+        );
+        assert_eq!(peer.stream.written.len(), written);
+        assert!(peer.phase == Phase::ToolchainUpload);
+        assert_eq!(peer.until, until);
+
+        peer.until = Instant::now() - Duration::from_secs(1);
+        let expired = peer.until;
+        assert!(
+            peer.send_encoded(EncodedWorkerFrame::new(&request()).unwrap())
+                .is_err(),
+            "expired upload cannot obtain execution time through an encoded record"
+        );
+        assert_eq!(peer.stream.written.len(), written);
+        assert!(peer.phase == Phase::ToolchainUpload);
+        assert_eq!(peer.until, expired);
+    }
+
+    #[test]
     fn large_native_records_use_bounded_chunk_reads_not_one_poll_per_byte() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -2546,6 +5049,63 @@ mod tests {
         assert_eq!(peer.until, ack_until);
         assert!(peer.phase == Phase::Acknowledgment);
         assert_eq!(peer.stream.reads, 1);
+    }
+
+    #[test]
+    fn live_continuation_cannot_refresh_the_original_transfer_deadline() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let bytes =
+            b"{\"kind\":\"exec-result\",\"resumed\":true}\n{\"kind\":\"output-acknowledged\"}\n"
+                .to_vec();
+        let original = Instant::now() + Duration::from_secs(5);
+        let mut peer = RecordPeer::new(
+            &runtime,
+            RecordWire::new(bytes, RECORD_READ_BYTES),
+            &request(),
+        )
+        .before(original);
+        assert_eq!(peer.until, original);
+        assert!(peer.transfer_deadline().is_none());
+        peer.begin_frame(Some("result-resume")).unwrap();
+        assert_eq!(peer.transfer_deadline(), Some(original));
+        assert_eq!(peer.receive().unwrap()["kind"], "exec-result");
+        assert_eq!(peer.until, original);
+        peer.begin_frame(Some("output-ack")).unwrap();
+        assert_eq!(peer.until, original);
+        assert_eq!(peer.receive().unwrap()["kind"], "output-acknowledged");
+        peer.begin_frame(Some("artifact-ack")).unwrap();
+        assert_eq!(peer.until, original);
+        assert_eq!(peer.stream.reads, 1);
+    }
+
+    #[test]
+    fn expired_live_continuation_refuses_buffered_results_and_release_frames() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let bytes =
+            b"{\"kind\":\"heartbeat\"}\n{\"kind\":\"exec-result\",\"resumed\":true}\n".to_vec();
+        let mut peer = RecordPeer::new(
+            &runtime,
+            RecordWire::new(bytes, RECORD_READ_BYTES),
+            &request(),
+        )
+        .before(Instant::now() + Duration::from_secs(30));
+        peer.begin_frame(Some("result-resume")).unwrap();
+        assert_eq!(peer.receive().unwrap()["kind"], "heartbeat");
+        assert!(!peer.buffered.is_empty());
+        let reads = peer.stream.reads;
+        // Advancing the phase budget cannot outlive the original execution's
+        // independent ceiling. The coalesced result is already in memory.
+        peer.until = Instant::now() + TRANSFER_BUDGET;
+        peer.absolute_deadline = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(peer.receive().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(peer.stream.reads, reads);
+        assert!(peer.begin_frame(Some("output-ack")).is_err());
+        assert!(peer.phase == Phase::Transfer);
+        assert!(peer.stream.written.is_empty());
     }
 
     #[cfg(unix)]

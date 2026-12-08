@@ -670,6 +670,8 @@ mod tests {
                             cpu_microarch_level: None,
                             tools_present: Vec::new(),
                             tools_absent: Vec::new(),
+                            tools_pending: Vec::new(),
+                            native_tools: Default::default(),
                             num_cpus,
                             load_avg_1,
                             load_avg_5,
@@ -678,7 +680,11 @@ mod tests {
                             disk_total_gb,
                             build_disk_free_gb: disk_free_gb,
                             build_disk_total_gb: disk_total_gb,
+                            staging_disk: None,
+                            tmp_disk_free_gb: None,
+                            tmp_disk_total_gb: None,
                             projects_root_ok,
+                            projects_root_topology: None,
                             projects_root_issue,
                             projects_root_checked_at_unix_ms,
                         }
@@ -707,6 +713,7 @@ mod tests {
                         priority,
                         tags,
                         tools: Vec::new(),
+                        remote_base: None,
                     },
                 )
         }
@@ -941,6 +948,7 @@ mod tests {
                 priority: 200,
                 tags: vec!["gpu".to_string(), "high-memory".to_string()],
                 tools: Vec::new(),
+                remote_base: None,
             };
 
             let json = serde_json::to_string(&config).unwrap();

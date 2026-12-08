@@ -722,11 +722,10 @@ fn family(words: &[Word], depth: usize) -> bool {
                 || (exe == "timeout" && matches!(value, "-s" | "--signal" | "-k" | "--kill-after"))
             {
                 i += 2;
-            } else if exe == "env"
-                && (value.starts_with("--chdir=") || value.starts_with("--unset="))
+            } else if (exe == "env"
+                && (value.starts_with("--chdir=") || value.starts_with("--unset=")))
+                || (matches!(exe, "nice" | "timeout") && value.starts_with('-'))
             {
-                i += 1;
-            } else if matches!(exe, "nice" | "timeout") && value.starts_with('-') {
                 i += 1;
             } else {
                 break;
@@ -1254,7 +1253,10 @@ pub(crate) fn plan_hook_insertions(source: &str) -> Vec<HookInsertion> {
                 break;
             }
         }
-        let verification = i < words.len() && family(&words[i..], 0);
+        // Cargo's classifier owns its output and source-editing contracts. A
+        // declined Cargo operation must not re-enter through general verification.
+        let verification =
+            i < words.len() && posix_basename(&words[i].value) != "cargo" && family(&words[i..], 0);
         let hook_candidate = i < words.len()
             && literal(&words[i])
             && !is_assignment(&words[i].raw)
@@ -1375,6 +1377,9 @@ fn apply_hook_insertions(
             .collect::<Vec<_>>()
             .join(" ");
         let native = super::classify_command(&component);
+        if !native.is_compilation && super::hook_requires_remote_build(&component) {
+            continue;
+        }
         if native.is_compilation
             && (native.confidence < threshold
                 || native

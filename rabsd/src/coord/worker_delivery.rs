@@ -9,12 +9,29 @@
 //! again. Failed directories are retained, never repaired in place or deleted.
 //! Explicit resume may copy local prefixes, but verifies the complete new files.
 
+mod byte_cache;
+mod metadata_prefetch;
+mod ranges;
 mod reuse;
+mod sealed_result;
+pub use byte_cache::{
+    ArtifactByteCache, ArtifactCachePeer, DEFAULT_ARTIFACT_CACHE_BYTES,
+    DEFAULT_ARTIFACT_CACHE_ENTRIES, MAX_ARTIFACT_CACHE_BYTES, MAX_ARTIFACT_CACHE_ENTRIES,
+};
+use ranges::download;
 pub use reuse::{ResumePeer, ResumeSource};
+pub use sealed_result::SealedResult;
 
 use rabs_sandbox::artifact_tree::{
     MAX_TREE_ENTRIES, MAX_TREE_FILES, MAX_TREE_MANIFEST_BYTES, TREE_FILES_VERSION,
     validate_tree_names,
+};
+use rabs_sandbox::cargo_artifacts::{self, CargoArtifactReport};
+use rabs_sandbox::dependency_context::{
+    CANONICAL_DEPENDENCY_CONTEXT_VERSION, CANONICAL_NATIVE_METADATA_CAPABILITY,
+    CANONICAL_NATIVE_MODIFIERS_CAPABILITY, CANONICAL_NATIVE_ROOTS_CAPABILITY,
+    CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION, CANONICAL_WORKSPACE_CONTEXT_VERSION,
+    DEPENDENCY_CONTEXT_VERSION, DependencyExecutionHost, DependencyExecutionMode,
 };
 use rabs_sandbox::process_context::{
     COMMAND_CONTEXT_VERSION, CommandContext, MAX_COMMAND_ENV_ENTRIES,
@@ -34,6 +51,13 @@ pub const CHUNK_BYTES: usize = 65_536;
 pub const MAX_DELIVERY_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum UTF-8 JSON frame before parsing or allocating its decoded payload.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Local canonical intent carries the complete source declaration, which the
+/// edge/coordinator protocol transfers in bounded pages. This is never a worker
+/// frame allowance: retain one frame for command fields and at most 4096 source
+/// rows, each with a 1024-byte path (at most doubled by JSON escaping) and fixed
+/// metadata. SourceManifest independently enforces the file/path/data limits.
+pub(crate) const MAX_LOCAL_CANONICAL_REQUEST_BYTES: usize =
+    MAX_FRAME_BYTES + rabs_sandbox::source_transfer::MAX_SOURCE_FILES * (2 * 1024 + 160);
 
 /// Local operator intent, never inferred from a peer response or a failed run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +79,280 @@ impl DeliveryMode {
     }
 }
 
+/// A dependency profile changes the worker's filesystem authority. Select it
+/// only from this exact request and an explicit worker advertisement, before
+/// disk creation, authentication grants or input upload. Recovery retrieves a
+/// sealed result and must not require the restarted worker to execute it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NegotiatedDependencyContext {
+    pub(crate) version: &'static str,
+    pub(crate) mode: DependencyExecutionMode,
+}
+
+pub(crate) fn negotiated_dependency_context(
+    hello: &Value,
+    request: &Value,
+    mode: DeliveryMode,
+) -> io::Result<Option<NegotiatedDependencyContext>> {
+    if mode == DeliveryMode::Resume {
+        return Ok(None);
+    }
+    let Some(context) = request.get("dependency_context") else {
+        return Ok(None);
+    };
+    let version = match context.get("version").and_then(Value::as_str) {
+        Some(DEPENDENCY_CONTEXT_VERSION) => DEPENDENCY_CONTEXT_VERSION,
+        Some(CANONICAL_DEPENDENCY_CONTEXT_VERSION) => CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+        Some(CANONICAL_WORKSPACE_CONTEXT_VERSION) => CANONICAL_WORKSPACE_CONTEXT_VERSION,
+        Some(CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION) => {
+            CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION
+        }
+        _ => return Err(invalid("unsupported dependency execution context")),
+    };
+    require(
+        hello["dependency_contexts"]
+            .as_array()
+            .is_some_and(|versions| versions.iter().any(|offered| offered == version)),
+        "worker lacks the required dependency execution context",
+    )?;
+    let selected = match context.get("execution_mode").and_then(Value::as_str) {
+        Some("metadata") => DependencyExecutionMode::Metadata,
+        Some("rlib") => DependencyExecutionMode::Rlib,
+        Some("closed-metadata") => DependencyExecutionMode::ClosedMetadata,
+        _ => return Err(invalid("unsupported dependency execution mode")),
+    };
+    require(
+        (selected == DependencyExecutionMode::ClosedMetadata)
+            == (version == CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION),
+        "closed metadata requires its exact workspace context and mode",
+    )?;
+    require(
+        hello["dependency_execution_modes"]
+            .as_array()
+            .is_some_and(|modes| modes.iter().any(|mode| mode == selected.as_str())),
+        "worker lacks the required measured dependency execution mode",
+    )?;
+    if let Some(roots) = context.get("native_roots") {
+        let roots = roots
+            .as_array()
+            .ok_or_else(|| invalid("native roots must be an array"))?;
+        if !roots.is_empty() {
+            require(
+                version != DEPENDENCY_CONTEXT_VERSION,
+                "propagated native roots require canonical execution",
+            )?;
+            require(
+                hello["dependency_native_inputs"]
+                    .as_array()
+                    .is_some_and(|profiles| {
+                        profiles
+                            .iter()
+                            .any(|profile| profile == CANONICAL_NATIVE_ROOTS_CAPABILITY)
+                    }),
+                "worker lacks the required canonical propagated native roots capability",
+            )?;
+        }
+    }
+    if version != DEPENDENCY_CONTEXT_VERSION
+        && let Some(arguments) = request.get("args")
+    {
+        let mut argv = vec![
+            request["program"]
+                .as_str()
+                .ok_or_else(|| invalid("dependency execution program must be a string"))?
+                .to_owned(),
+        ];
+        for argument in arguments
+            .as_array()
+            .ok_or_else(|| invalid("dependency execution args must be an array"))?
+        {
+            argv.push(
+                argument
+                    .as_str()
+                    .ok_or_else(|| invalid("dependency execution args must be strings"))?
+                    .to_owned(),
+            );
+        }
+        let invocation = rabs_key::invocation::parse(&argv, None)
+            .map_err(|error| invalid(&format!("dependency execution invocation: {error:?}")))?;
+        if matches!(
+            selected,
+            DependencyExecutionMode::Metadata | DependencyExecutionMode::ClosedMetadata
+        ) && (!invocation.native_libs.is_empty()
+            || invocation
+                .lib_search
+                .iter()
+                .any(|search| search.starts_with("native=")))
+        {
+            // Use the same argv parser as planning and worker validation.
+            // Neither metadata execution capability implies this newer input
+            // class; fail before source/toolchain upload or execution ownership.
+            require(
+                hello["dependency_native_inputs"]
+                    .as_array()
+                    .is_some_and(|profiles| {
+                        profiles
+                            .iter()
+                            .any(|profile| profile == CANONICAL_NATIVE_METADATA_CAPABILITY)
+                    }),
+                "worker lacks the required canonical static native metadata capability",
+            )?;
+        }
+        if rabs_key::live_dependency::remote::requires_generated_native_archive_modifiers(
+            &invocation,
+        ) {
+            // Native modifiers change archive selection and bundling. Older
+            // workers accept bare static libraries but do not model these
+            // spellings. Require the extension in every canonical mode before
+            // upload or admission; the selected worker still validates the
+            // complete modifier grammar and retained archive closure.
+            require(
+                supports(
+                    hello,
+                    "dependency_native_inputs",
+                    CANONICAL_NATIVE_MODIFIERS_CAPABILITY,
+                ),
+                "worker lacks the required canonical static native modifiers capability",
+            )?;
+        }
+    }
+    Ok(Some(NegotiatedDependencyContext {
+        version,
+        mode: selected,
+    }))
+}
+
+/// Check an execution's required protocols against one immutable worker hello.
+/// Placement may supply the request's capability-bearing fields before it owns
+/// a request id, captured source or artifact unit. This grants no admission and
+/// does not replace full request, transport or durable high-water validation.
+pub(crate) fn validate_worker_execution_capabilities(
+    hello: &Value,
+    request: &Value,
+) -> io::Result<()> {
+    execution_capabilities(hello, request).map(|_| ())
+}
+
+fn supports(hello: &Value, field: &str, version: &str) -> bool {
+    hello
+        .get(field)
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(version)))
+}
+
+fn delivery_capabilities(hello: &Value, require_canonical: bool) -> io::Result<()> {
+    require(
+        (!require_canonical || hello.get("canonical").and_then(Value::as_bool) == Some(true))
+            && number(hello, "slots")? > 0
+            && number(hello, "boot_generation")? > 0
+            && supports(hello, "recovery_protocols", "request-journal-v1")
+            && supports(hello, "output_transfers", "ranges-v1"),
+        "worker lacks required delivery/recovery capabilities",
+    )?;
+    let incarnation = text(hello, "incarnation")?;
+    require(
+        is_hex(incarnation, 32) && incarnation.bytes().any(|byte| byte != b'0'),
+        "invalid worker incarnation",
+    )
+}
+
+fn execution_capabilities(
+    hello: &Value,
+    request: &Value,
+) -> io::Result<Option<NegotiatedDependencyContext>> {
+    let context = negotiated_dependency_context(hello, request, DeliveryMode::Execute)?;
+    delivery_capabilities(
+        hello,
+        context.is_none_or(|selected| selected.mode.requires_canonical_namespace()),
+    )?;
+    if let Some(slots) = rabs_sandbox::cargo_artifacts::nextest::fresh_execution_slots(request)? {
+        require(
+            supports(
+                hello,
+                "nextest_admission_versions",
+                rabs_sandbox::cargo_artifacts::nextest::RUNTIME_ADMISSION_VERSION,
+            ),
+            "worker lacks nextest-runtime-admission-v1 execution accounting",
+        )?;
+        require(
+            u64::from(slots) <= number(hello, "slots")?,
+            "nextest build or test execution slots exceed worker capacity",
+        )?;
+    }
+    if let Some(execution) = rabs_sandbox::cargo_artifacts::test_threads::requested(request)? {
+        require(
+            supports(
+                hello,
+                "cargo_test_admission_versions",
+                rabs_sandbox::cargo_artifacts::test_threads::RUNTIME_ADMISSION_VERSION,
+            ),
+            "worker lacks cargo-test-runtime-admission-v1 execution accounting",
+        )?;
+        let slots = u32::try_from(number(hello, "slots")?)
+            .map_err(|_| invalid("worker slot capacity exceeds its supported bound"))?;
+        execution.execution_slots(slots)?;
+    }
+    if context.is_some() {
+        let host = request
+            .get("dependency_execution_host")
+            .and_then(Value::as_str)
+            .and_then(DependencyExecutionHost::parse)
+            .ok_or_else(|| {
+                invalid("dependency execution requires a supported compiler host capability")
+            })?;
+        require(
+            supports(hello, "dependency_execution_hosts", host.as_str()),
+            "worker cannot execute the required compiler host ISA",
+        )?;
+    } else {
+        require(
+            request.get("dependency_execution_host").is_none(),
+            "compiler host capability requires a dependency execution context",
+        )?;
+    }
+    // Presence selects the protocol requirement; only the later request and
+    // upload owners validate the complete payload and its execution authority.
+    if request.get("command_context").is_some() {
+        require(
+            supports(hello, "command_contexts", COMMAND_CONTEXT_VERSION),
+            "worker lacks required env-cwd-v1 command context capability",
+        )?;
+    }
+    if request.get("captured_stdin").is_some() {
+        require(
+            supports(
+                hello,
+                "captured_stdin_versions",
+                rabs_sandbox::captured_stdin::CAPTURED_STDIN_VERSION,
+            ),
+            "worker lacks required source-file-stdin-v1 execution input capability",
+        )?;
+    }
+    if request.get("toolchain_identity").is_some() {
+        require(
+            supports(hello, "toolchain_datasets", TOOLCHAIN_DATASET_VERSION),
+            "worker lacks required toolchain-dataset-v1 execution binding",
+        )?;
+    }
+    if toolchain_transfer(request)? {
+        require(
+            supports(
+                hello,
+                "toolchain_transfers",
+                rabs_sandbox::toolchain_transfer::TOOLCHAIN_TRANSFER_VERSION,
+            ),
+            "worker lacks required toolchain-tree-v1 transfer capability",
+        )?;
+    }
+    if request.get("artifacts").is_some() {
+        require(
+            supports(hello, "artifact_transfers", "files-v1"),
+            "worker lacks files-v1",
+        )?;
+    }
+    Ok(context)
+}
+
 const RESULT_RETENTION: &str = "durable-result-v1";
 
 /// Evidence supplied by a trusted transport adapter AFTER session admission.
@@ -72,6 +370,13 @@ pub struct WorkerAuthentication {
 pub trait WorkerPeer {
     fn send(&mut self, frame: &Value) -> io::Result<()>;
     fn receive(&mut self) -> io::Result<Value>;
+
+    /// Send a record already encoded for transfer accounting. The default
+    /// deliberately calls this adapter's normal send path: an optimization
+    /// must never bypass its admission, ownership or cancellation checks.
+    fn send_encoded(&mut self, frame: EncodedWorkerFrame<'_>) -> io::Result<()> {
+        self.send(frame.value())
+    }
 
     /// Complete transport-specific admission before the first execution write.
     /// The default is the explicitly unauthenticated loopback protocol. Secure
@@ -91,6 +396,63 @@ pub trait WorkerPeer {
     /// accepted only for result resume and still require complete-file hashing.
     fn resume_source(&self) -> Option<&ResumeSource> {
         None
+    }
+
+    /// Optional local byte reuse after the current authenticated result and
+    /// diagnostics pass validation. This never supplies an execution result.
+    fn artifact_byte_cache(&self) -> Option<&ArtifactByteCache> {
+        None
+    }
+
+    /// The trusted transport's original absolute result-transfer deadline.
+    /// A peer without this bound cannot create live continuation evidence.
+    fn transfer_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    /// A still-owned execution's already observed sealed result. Only the
+    /// bounded live continuation path supplies this; ordinary operator resume
+    /// remains result delivery without live execution authority.
+    fn live_continuation(&self) -> Option<&SealedResult> {
+        None
+    }
+
+    /// Honor absolute transfer deadlines and operator cancellation during local
+    /// work too. Cache copies must not bypass a transport's send/receive checks.
+    fn checkpoint(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One immutable message and the exact JSON record encoded from it.
+///
+/// Private fields prevent pairing validated semantics with different wire
+/// bytes. Holding the borrow also prevents changing the Value after encoding.
+/// This is byte preparation only; every send still requires the transport's
+/// ordinary authentication, phase, deadline and cancellation checks.
+pub struct EncodedWorkerFrame<'a> {
+    value: &'a Value,
+    bytes: Vec<u8>,
+}
+
+impl<'a> EncodedWorkerFrame<'a> {
+    pub fn new(value: &'a Value) -> io::Result<Self> {
+        let mut bytes = serde_json::to_vec(value)?;
+        bytes.push(b'\n');
+        Ok(Self { value, bytes })
+    }
+
+    pub fn value(&self) -> &'a Value {
+        self.value
+    }
+
+    /// Exact byte charge, including JSON escaping and the record delimiter.
+    pub fn encoded_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 }
 
@@ -125,6 +487,11 @@ pub struct DeliveryFailure {
     /// from the error kind of a mixed filesystem/protocol operation.
     pub transport_interrupted: bool,
     pub detail: String,
+    /// Authenticated successful terminal metadata observed before transfer
+    /// failed. This is not verified output or permission to reexecute. Only a
+    /// typed transport interruption with the original live owner may use it to
+    /// request the exact same sealed result before its original deadline.
+    pub sealed_result: Option<Box<SealedResult>>,
 }
 
 #[derive(Debug)]
@@ -240,6 +607,7 @@ struct Declaration {
     unit: String,
     names: BTreeSet<String>,
     tree: bool,
+    private_incremental: Option<Vec<String>>,
 }
 
 fn declaration(request: &Value) -> io::Result<Option<Declaration>> {
@@ -251,10 +619,12 @@ fn declaration(request: &Value) -> io::Result<Option<Declaration>> {
         Some(value) if value.as_str() == Some(TREE_FILES_VERSION) => true,
         Some(_) => return Err(invalid("unsupported artifact tree declaration")),
     };
+    let cargo = cargo_artifacts::requested(request)?;
+    let private_incremental = cargo_artifacts::private_incremental_roots(request)?;
     require(
         value
             .as_object()
-            .is_some_and(|v| v.len() == if tree { 3 } else { 2 }),
+            .is_some_and(|v| v.len() == 2 + usize::from(tree) + usize::from(cargo.is_some())),
         "invalid artifact declaration",
     )?;
     let unit = text(value, "unit")?;
@@ -272,7 +642,10 @@ fn declaration(request: &Value) -> io::Result<Option<Declaration>> {
         .get("files")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("artifact files"))?;
-    require(!files.is_empty() && files.len() <= 128, "artifact count")?;
+    require(
+        (cargo.is_some() || !files.is_empty()) && files.len() <= 128,
+        "artifact count",
+    )?;
     let mut names = BTreeSet::new();
     for file in files {
         let name = file.as_str().ok_or_else(|| invalid("artifact name"))?;
@@ -290,13 +663,14 @@ fn declaration(request: &Value) -> io::Result<Option<Declaration>> {
             parent = path.parent();
         }
     }
-    if tree {
+    if tree && !names.is_empty() {
         validate_tree_names(names.iter().map(String::as_str))?;
     }
     Ok(Some(Declaration {
         unit: unit.to_owned(),
         names,
         tree,
+        private_incremental,
     }))
 }
 
@@ -339,6 +713,55 @@ fn command_context(request: &Value) -> io::Result<Option<CommandContext>> {
 /// Validate before listening, reserving disk, or sending execution. Unknown
 /// top-level extensions remain in the exact request sent and fingerprinted.
 pub fn validate_request(request: &Value) -> io::Result<()> {
+    validate_request_fields(request)?;
+    require(
+        serde_json::to_vec(request)?.len() <= MAX_FRAME_BYTES,
+        "request frame too large",
+    )
+}
+
+/// Validate private canonical-driver intent without treating its complete
+/// source manifest as one worker frame. Only this closed local shape may use
+/// the larger metadata budget; actual worker dispatch still calls
+/// [`validate_request`] and retains its original frame limit.
+pub(crate) fn validate_local_canonical_request(request: &Value) -> io::Result<()> {
+    let allowed = [
+        "kind",
+        "request_id",
+        "program",
+        "args",
+        "command_context",
+        "source_manifest",
+        "toolchain_transfer",
+        "toolchain_identity",
+        "cargo_home",
+    ];
+    let fields = request
+        .as_object()
+        .filter(|fields| fields.keys().all(|field| allowed.contains(&field.as_str())))
+        .ok_or_else(|| invalid("local canonical request contains unsupported fields"))?;
+    require(
+        serde_json::to_vec(request)?.len() <= MAX_LOCAL_CANONICAL_REQUEST_BYTES,
+        "local canonical request exceeds its source metadata bound",
+    )?;
+    let command: std::collections::BTreeMap<_, _> = fields
+        .iter()
+        .filter(|(name, _)| name.as_str() != "source_manifest")
+        .collect();
+    require(
+        serde_json::to_vec(&command)?.len() <= MAX_FRAME_BYTES,
+        "local canonical command exceeds its frame bound",
+    )?;
+    validate_request_fields(request)?;
+    require(
+        number(request, "request_id")? != 0
+            && toolchain_transfer(request)?
+            && request.get("command_context").is_some(),
+        "local canonical request requires explicit command and source/compiler custody",
+    )
+}
+
+fn validate_request_fields(request: &Value) -> io::Result<()> {
     require(
         request.get("kind").and_then(Value::as_str) == Some("canonical-exec"),
         "expected canonical-exec",
@@ -377,13 +800,15 @@ pub fn validate_request(request: &Value) -> io::Result<()> {
     // The worker owns the backing directory for a transferred projection.
     // Validate its canonical manifest here, including the mutually exclusive
     // workspace_backing rule. Recovery validates identity without source bytes.
-    if super::source_delivery::request_manifest(request)?.is_none() {
+    let source_manifest = super::source_manifest::request_manifest(request)?;
+    if source_manifest.is_none() {
         let backing = text(request, "workspace_backing")?;
         require(
             !backing.is_empty() && !backing.contains('\0'),
             "invalid workspace backing",
         )?;
     }
+    rabs_sandbox::captured_stdin::validate_request(request, source_manifest.as_ref())?;
     if let Some(args) = request.get("args") {
         require(
             args.as_array().is_some_and(|args| {
@@ -401,10 +826,7 @@ pub fn validate_request(request: &Value) -> io::Result<()> {
     }
     command_context(request)?;
     declaration(request)?;
-    require(
-        serde_json::to_vec(request)?.len() <= MAX_FRAME_BYTES,
-        "request frame too large",
-    )
+    Ok(())
 }
 
 /// A transferred compiler is selected explicitly and never by a worker hint.
@@ -504,6 +926,14 @@ fn manifest(value: &Value, expected: &Declaration) -> io::Result<Manifest> {
         require(rows.len() == expected.names.len(), "artifact set mismatch")?;
         expected.names.clone()
     };
+    if let Some(roots) = &expected.private_incremental {
+        require(
+            names
+                .iter()
+                .all(|name| !cargo_artifacts::is_private_incremental_file(roots, name)),
+            "worker offered private incremental state as a Cargo artifact",
+        )?;
+    }
     let mut files = Vec::new();
     let mut total = 0_u64;
     let mut hasher = Sha256::new();
@@ -566,6 +996,49 @@ pub(crate) fn verified_artifact_names(
         .into_iter()
         .map(|file| file.name)
         .collect())
+}
+
+/// Check Cargo's independently delivered stdout against the verified complete
+/// artifact manifest before accepting live delivery or restoring a retained one.
+/// A build-finished record alone never substitutes for actual compiler outputs.
+pub(crate) fn verify_cargo_artifacts(
+    request: &Value,
+    artifacts: &Value,
+    stdout: impl std::io::Read,
+) -> io::Result<()> {
+    let Some(mode) = cargo_artifacts::requested(request)? else {
+        return Ok(());
+    };
+    verified_artifact_names(request, artifacts)?;
+    if mode.is_nextest() {
+        // Every delivered file still passes the ordinary complete-manifest,
+        // chunk digest, mode and destination-custody checks. Runner output has
+        // no Cargo artifact authority, even if it looks like Cargo JSON.
+        return Ok(());
+    }
+    let report = CargoArtifactReport::read(stdout, "/__rabs/out/cargo", mode)?;
+    if let Some(roots) = cargo_artifacts::private_incremental_roots(request)? {
+        require(
+            report
+                .files()
+                .all(|name| !cargo_artifacts::is_private_incremental_file(&roots, name)),
+            "Cargo reported an output inside private incremental state",
+        )?;
+    }
+    let files = artifacts["files"]
+        .as_array()
+        .ok_or_else(|| invalid("Cargo artifact manifest"))?
+        .iter()
+        .map(|row| {
+            Ok((
+                text(row, "name")?,
+                row["executable"]
+                    .as_bool()
+                    .ok_or_else(|| invalid("Cargo artifact executable mode"))?,
+            ))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    report.validate_outputs(files)
 }
 
 /// Create each implied directory exactly once in a new, caller-owned output
@@ -635,7 +1108,9 @@ fn receive_with_clock(
 }
 fn create_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    // Retain this original inode for optional artifact-byte cache seeding after
+    // verification; no pathname reopen or hardlink may substitute its contents.
+    options.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -660,121 +1135,6 @@ fn sync_tree_directories(root: &Path) -> io::Result<()> {
         }
     }
     File::open(root)?.sync_all()
-}
-
-fn download(
-    peer: &mut impl WorkerPeer,
-    worker: &str,
-    id: u64,
-    item: &Item,
-    manifest_hash: Option<&str>,
-    path: &Path,
-) -> io::Result<()> {
-    const RANGE_WINDOW: usize = 4;
-    let artifact = manifest_hash.is_some();
-    let mut file = create_file(path)?;
-    let mut hasher = Sha256::new();
-    let mut offset = match peer.resume_source() {
-        Some(source) => source.copy_prefix(
-            if artifact { "artifacts" } else { "diagnostics" },
-            &item.name,
-            item.len,
-            &mut file,
-            &mut hasher,
-        )?,
-        None => 0,
-    };
-    // Empty files retain the ordinary zero-length range check. A complete
-    // nonempty prefix skips range I/O, never the complete-file hash below.
-    // Keep at most four ordinary range requests in flight. The worker serves
-    // ordered immutable ranges; no new wire operation or speculative bytes are
-    // needed. Drain each batch before writing more requests, and retain the
-    // existing transport's one absolute transfer deadline throughout.
-    let mut requested = offset;
-    let mut outstanding = 0_usize;
-    while offset < item.len || item.len == 0 {
-        if outstanding == 0 {
-            for _ in 0..RANGE_WINDOW {
-                let mut request = json!({"kind":if artifact {"artifact-read"} else {"output-read"},
-                    "request_id":id,"offset":requested,"max_bytes":CHUNK_BYTES});
-                request[if artifact { "name" } else { "stream" }] = json!(item.name);
-                // A partial write aborts the whole operation. Never retry the
-                // batch or fall back to execution when its outcome is unknown.
-                peer.send(&request)?;
-                outstanding += 1;
-                requested += (item.len - requested).min(CHUNK_BYTES as u64);
-                if requested == item.len {
-                    break;
-                }
-            }
-        }
-        let chunk = receive(peer, worker)?;
-        require(
-            text(&chunk, "kind")?
-                == if artifact {
-                    "artifact-chunk"
-                } else {
-                    "output-chunk"
-                },
-            "expected byte chunk",
-        )?;
-        require(
-            number(&chunk, "request_id")? == id
-                && text(&chunk, if artifact { "name" } else { "stream" })? == item.name
-                && number(&chunk, "offset")? == offset
-                && number(&chunk, "total_bytes")? == item.len
-                && digest(&chunk, "sha256")? == item.sha256,
-            "chunk identity mismatch",
-        )?;
-        if let Some(hash) = manifest_hash {
-            require(
-                digest(&chunk, "manifest_sha256")? == hash
-                    && chunk.get("executable").and_then(Value::as_bool) == Some(item.executable),
-                "chunk manifest/mode mismatch",
-            )?;
-        }
-        let count = (item.len - offset).min(CHUNK_BYTES as u64) as usize;
-        let encoded = text(&chunk, "data_hex")?;
-        require(
-            is_hex(encoded, count * 2),
-            "chunk encoding or length mismatch",
-        )?;
-        let mut bytes = Vec::with_capacity(count);
-        for pair in encoded.as_bytes().as_chunks::<2>().0 {
-            let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
-            bytes.push(digit(pair[0]) * 16 + digit(pair[1]));
-        }
-        let next = offset + count as u64; // bounded by declared length, never unchecked peer arithmetic
-        require(
-            number(&chunk, "next_offset")? == next
-                && chunk.get("eof").and_then(Value::as_bool) == Some(next == item.len)
-                && digest(&chunk, "chunk_sha256")? == hash(&bytes),
-            "chunk range or digest mismatch",
-        )?;
-        file.write_all(&bytes)?;
-        hasher.update(&bytes);
-        offset = next;
-        outstanding -= 1;
-        if offset == item.len {
-            break;
-        }
-    }
-    let actual: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    require(actual == item.sha256, "complete file digest mismatch")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(if item.executable {
-            0o700
-        } else {
-            0o600
-        }))?;
-    }
-    file.sync_all()
 }
 
 fn acknowledge(
@@ -832,8 +1192,17 @@ pub fn receive_operation(
     mode: DeliveryMode,
 ) -> Result<Delivery, DeliveryFailure> {
     let mut execution_may_have_run = mode == DeliveryMode::Resume;
+    let mut sealed_result = None;
+    let continuation = peer.live_continuation().cloned();
     let outcome = (|| -> io::Result<Delivery> {
         validate_request(request)?;
+        if let Some(continuation) = &continuation {
+            require(
+                mode == DeliveryMode::Resume,
+                "live result continuation cannot dispatch execution",
+            )?;
+            continuation.verify_request(request)?;
+        }
         if let Some(source) = peer.resume_source() {
             require(
                 mode == DeliveryMode::Resume,
@@ -862,51 +1231,17 @@ pub fn receive_operation(
                 && text(&hello, "worker_id")? == expected_worker,
             "unexpected worker (claimed identity is not authentication)",
         )?;
-        let supports = |field: &str, value: &str| {
-            hello
-                .get(field)
-                .and_then(Value::as_array)
-                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(value)))
+        // Placement uses these same checks as an advisory filter. Recheck the
+        // actual hello before disk creation, authentication grants or upload.
+        // Recovery retrieves a sealed result without requiring new execution.
+        let dependency_context = match mode {
+            DeliveryMode::Execute => execution_capabilities(&hello, request)?,
+            DeliveryMode::Resume => {
+                delivery_capabilities(&hello, false)?;
+                None
+            }
         };
-        require(
-            hello.get("canonical").and_then(Value::as_bool) == Some(true)
-                && number(&hello, "slots")? > 0
-                && number(&hello, "boot_generation")? > 0
-                && supports("recovery_protocols", "request-journal-v1")
-                && supports("output_transfers", "ranges-v1"),
-            "worker lacks required delivery/recovery capabilities",
-        )?;
-        // A context changes execution semantics. Older workers accept unknown
-        // request fields, so silently forwarding it could run a different build.
-        // Refuse before disk creation, authentication grants or source upload.
-        // Resume only retrieves a sealed exact-request result; it must not require
-        // the restarted worker to retain the capability to execute that request.
-        if mode == DeliveryMode::Execute && request.get("command_context").is_some() {
-            require(
-                supports("command_contexts", COMMAND_CONTEXT_VERSION),
-                "worker lacks required env-cwd-v1 command context capability",
-            )?;
-        }
-        if mode == DeliveryMode::Execute && request.get("toolchain_identity").is_some() {
-            require(
-                supports("toolchain_datasets", TOOLCHAIN_DATASET_VERSION),
-                "worker lacks required toolchain-dataset-v1 execution binding",
-            )?;
-        }
-        if mode == DeliveryMode::Execute && toolchain_transfer(request)? {
-            require(
-                supports(
-                    "toolchain_transfers",
-                    rabs_sandbox::toolchain_transfer::TOOLCHAIN_TRANSFER_VERSION,
-                ),
-                "worker lacks required toolchain-tree-v1 transfer capability",
-            )?;
-        }
         let incarnation = text(&hello, "incarnation")?;
-        require(
-            is_hex(incarnation, 32) && incarnation.bytes().any(|b| b != b'0'),
-            "invalid worker incarnation",
-        )?;
         if mode == DeliveryMode::Resume {
             require(
                 hello.get("request_high_water").and_then(Value::as_u64) == Some(id),
@@ -922,31 +1257,65 @@ pub fn receive_operation(
                 None => return Err(invalid("missing durable request high-water")),
             }
         }
-        let retention = supports("result_retentions", RESULT_RETENTION);
+        let retention = supports(&hello, "result_retentions", RESULT_RETENTION);
         require(
             mode != DeliveryMode::Resume || retention,
             "worker lacks durable result recovery",
         )?;
         if expected.is_some() {
             require(
-                supports("artifact_transfers", "files-v1"),
+                supports(&hello, "artifact_transfers", "files-v1"),
                 "worker lacks files-v1",
             )?;
         }
+        let prefetch_name = if mode == DeliveryMode::Execute
+            && supports(
+                &hello,
+                "metadata_prefetches",
+                rabs_protocol::metadata_prefetch::VERSION,
+            ) {
+            expected
+                .as_ref()
+                .filter(|declaration| !declaration.tree)
+                .and_then(|declaration| {
+                    rabs_protocol::metadata_prefetch::candidate(
+                        declaration.names.iter().map(String::as_str),
+                    )
+                    .map(str::to_owned)
+                })
+        } else {
+            None
+        };
+        let mut prefetched = metadata_prefetch::MetadataPrefetch::new(id, prefetch_name);
         // Atomic create, never exists-then-truncate. Everything written below is
         // in this caller-owned private tree; no peer controls a host root.
         create_directory(destination)?;
         create_directory(&destination.join("diagnostics"))?;
         create_directory(&destination.join("artifacts"))?;
         let mut ack = json!({"kind":"session-ok","output_transfer":"ranges-v1","recovery_protocol":"request-journal-v1"});
+        if let Some(selected) = dependency_context {
+            ack["dependency_context"] = json!(selected.version);
+            ack["dependency_execution_mode"] = json!(selected.mode.as_str());
+        }
         if expected.is_some() {
             ack["artifact_transfer"] = json!("files-v1");
+        }
+        if prefetched.selected() {
+            ack["metadata_prefetch"] = json!(rabs_protocol::metadata_prefetch::VERSION);
         }
         if retention {
             ack["result_retention"] = json!(RESULT_RETENTION);
         }
         peer.negotiate(&hello, &ack)?;
         let authentication = peer.authentication();
+        if let Some(continuation) = &continuation {
+            continuation.verify_peer(
+                &hello,
+                authentication.ok_or_else(|| {
+                    invalid("live result continuation requires authenticated delivery")
+                })?,
+            )?;
+        }
         require(
             mode != DeliveryMode::Execute
                 || !toolchain_transfer(request)?
@@ -955,7 +1324,14 @@ pub fn receive_operation(
         )?;
         execution_may_have_run = true; // before even a partially successful write
         peer.send(&dispatch)?;
-        let result = receive(peer, expected_worker)?;
+        let result = loop {
+            let frame = receive(peer, expected_worker)?;
+            if frame.get("kind").and_then(Value::as_str) != Some("metadata-prefetch") {
+                break frame;
+            }
+            peer.checkpoint()?;
+            prefetched.accept(&frame)?;
+        };
         require(
             text(&result, "kind")? == "exec-result" && number(&result, "request_id")? == id,
             "execution refused or returned an unexpected identity; do not resubmit",
@@ -1057,6 +1433,22 @@ pub fn receive_operation(
             total <= MAX_DELIVERY_BYTES,
             "aggregate delivery budget exceeded",
         )?;
+        if let Some(continuation) = &continuation {
+            // Check the complete sealed-result identity before requesting any
+            // range, creating output bytes or acknowledging remote custody.
+            continuation.verify_result(&result)?;
+        } else if mode == DeliveryMode::Execute && retention {
+            sealed_result = SealedResult::observe(
+                request,
+                expected_worker,
+                &hello,
+                authentication,
+                &result,
+                total,
+                peer.transfer_deadline(),
+            )?
+            .map(Box::new);
+        }
         download(
             peer,
             expected_worker,
@@ -1073,22 +1465,26 @@ pub fn receive_operation(
             None,
             &destination.join("diagnostics/stderr"),
         )?;
+        if artifacts.is_some() {
+            verify_cargo_artifacts(
+                request,
+                &result["artifact_manifest"],
+                File::open(destination.join("diagnostics/stdout"))?,
+            )?;
+        }
         if let Some(manifest) = &artifacts {
             create_artifact_directories(
                 &destination.join("artifacts"),
                 manifest.files.iter().map(|file| file.name.as_str()),
             )?;
-            for file in &manifest.files {
-                let path = destination.join("artifacts").join(&file.name);
-                download(
-                    peer,
-                    expected_worker,
-                    id,
-                    file,
-                    Some(&manifest.sha256),
-                    &path,
-                )?;
-            }
+            ranges::download_artifacts(
+                peer,
+                expected_worker,
+                id,
+                manifest,
+                &destination.join("artifacts"),
+                prefetched.complete(),
+            )?;
         }
         sync_tree_directories(destination)?;
         // Sync parent ancestry too: a power loss must not erase a newly linked
@@ -1170,21 +1566,131 @@ pub fn receive_operation(
         execution_may_have_run,
         transport_interrupted: transport_interrupted(&error),
         detail: error.to_string(),
+        sealed_result,
     })
 }
 
 #[cfg(all(test, unix))]
 mod tests {
+    mod byte_cache_tests;
+    mod cross_file_range_tests;
+    mod metadata_prefetch_tests;
+    mod range_pipeline_tests;
     mod tree_tests;
 
     use super::*;
     use std::collections::VecDeque;
+
+    fn local_canonical_request(files: usize) -> Value {
+        use rabs_sandbox::source_transfer::{SourceFile, SourceManifest};
+
+        let manifest = SourceManifest::new(
+            (0..files)
+                .map(|index| SourceFile {
+                    path: format!("{}/{index:04}.rs", "x".repeat(1000)),
+                    len: 0,
+                    sha256: Sha256::digest([]).into(),
+                    executable: false,
+                })
+                .collect(),
+        )
+        .unwrap();
+        json!({
+            "kind":"canonical-exec", "request_id":1,
+            "program":"/__rabs/toolchain/bin/cargo", "args":["check", "--locked", "--offline"],
+            "command_context":{"version":COMMAND_CONTEXT_VERSION,
+                "cwd":"/__rabs/workspace", "env":{}},
+            "toolchain_transfer":rabs_sandbox::toolchain_transfer::TOOLCHAIN_TRANSFER_VERSION,
+            "toolchain_identity":toolchain_identity_value(&ToolchainIdentity {
+                sha256:[0xab; 32], files:1, bytes:123,
+            }),
+            "source_manifest":{
+                "manifest_sha256":rabs_protocol::raw_bytes::encode_hex(&manifest.digest()),
+                "files":manifest.files().iter().map(|file| json!({
+                    "path":file.path, "bytes":file.len,
+                    "sha256":rabs_protocol::raw_bytes::encode_hex(&file.sha256),
+                    "executable":file.executable,
+                })).collect::<Vec<_>>(),
+            },
+        })
+    }
+
+    #[test]
+    fn local_canonical_manifest_capacity_never_expands_worker_frames() {
+        let request = local_canonical_request(rabs_sandbox::source_transfer::MAX_SOURCE_FILES);
+        let encoded = serde_json::to_vec(&request).unwrap();
+        assert!(encoded.len() > MAX_FRAME_BYTES);
+        assert!(encoded.len() <= MAX_LOCAL_CANONICAL_REQUEST_BYTES);
+        validate_local_canonical_request(&request).unwrap();
+        assert_eq!(
+            validate_request(&request).unwrap_err().to_string(),
+            "request frame too large"
+        );
+        assert_eq!(serde_json::to_vec(&request).unwrap(), encoded);
+
+        let parent = tempfile::tempdir().unwrap();
+        let destination = parent.path().join("refused");
+        let mut peer = fixture(&destination);
+        let replies = peer.replies.len();
+        let failure = receive_execution(&mut peer, &request, "worker", &destination).unwrap_err();
+        assert!(!failure.execution_may_have_run);
+        assert!(peer.sent.is_empty());
+        assert_eq!(peer.replies.len(), replies);
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn local_canonical_metadata_capacity_keeps_source_and_command_guards() {
+        let original = local_canonical_request(1);
+        validate_local_canonical_request(&original).unwrap();
+        for case in 0..11 {
+            let mut request = original.clone();
+            match case {
+                0 => request["source_manifest"]["manifest_sha256"] = json!("00".repeat(32)),
+                1 => request["source_manifest"]["files"][0]["path"] = json!("../escape"),
+                2 => request["source_manifest"]["files"][0]["bytes"] = json!(u64::MAX),
+                3 => request["toolchain_backing"] = json!("/unapproved/compiler"),
+                4 => request["workspace_backing"] = json!("/unapproved/source"),
+                5 => request["extension"] = json!({"unrecognized":true}),
+                6 => request["args"] = json!(["x".repeat(MAX_FRAME_BYTES)]),
+                7 => request["request_id"] = json!(0),
+                8 => request["command_context"]["cwd"] = json!("/etc"),
+                9 => {
+                    request.as_object_mut().unwrap().remove("command_context");
+                }
+                _ => {
+                    request
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("toolchain_identity");
+                }
+            }
+            assert!(
+                validate_local_canonical_request(&request).is_err(),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_worker_frame_charges_exact_escaped_bytes_and_one_delimiter() {
+        let value = json!("\"\\\n\r\t\u{1}雪");
+        let expected = "\"\\\"\\\\\\n\\r\\t\\u0001雪\"\n".as_bytes();
+        let encoded = EncodedWorkerFrame::new(&value).unwrap();
+        assert!(std::ptr::eq(encoded.value(), &value));
+        assert_eq!(encoded.encoded_len(), expected.len());
+        let bytes = encoded.into_bytes();
+        assert_eq!(bytes, expected);
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), value);
+        assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 1);
+    }
 
     struct Script {
         replies: VecDeque<Value>,
         sent: Vec<Value>,
         destination: PathBuf,
         fail_send: Option<&'static str>,
+        expected_stdout: Vec<u8>,
     }
     impl WorkerPeer for Script {
         fn send(&mut self, frame: &Value) -> io::Result<()> {
@@ -1196,7 +1702,7 @@ mod tests {
                 assert_eq!(receipt["kind"], "verified-worker-delivery");
                 assert_eq!(
                     std::fs::read(self.destination.join("diagnostics/stdout"))?,
-                    b"diagnostic\0\xff"
+                    self.expected_stdout
                 );
             }
             if frame["kind"].as_str() == self.fail_send {
@@ -1236,9 +1742,11 @@ mod tests {
             destination: destination.to_path_buf(),
             sent: vec![],
             fail_send: None,
+            expected_stdout: output.to_vec(),
             replies: VecDeque::from([
                 json!({"kind":"worker-hello","worker_id":"worker","canonical":true,"slots":4,
                 "boot_generation":1,"incarnation":"00000000000000000000000000000001","request_high_water":null,
+                "dependency_execution_hosts":[DependencyExecutionHost::LinuxX86_64.as_str()],
                 "recovery_protocols":["request-journal-v1"],"output_transfers":["ranges-v1"],"artifact_transfers":["files-v1"]}),
                 json!({"kind":"exec-result","request_id":7,"executed":true,"exit_code":0,
                 "residual_group_members":0,"stop_reason":null,"output_transfer":"ranges-v1","output_ack_required":true,
@@ -1259,6 +1767,331 @@ mod tests {
             .sent
             .iter()
             .any(|v| matches!(v["kind"].as_str(), Some("output-ack" | "artifact-ack")))
+    }
+
+    #[test]
+    fn nextest_capacity_and_version_are_required_before_dispatch_or_output_allocation() {
+        use rabs_sandbox::cargo_artifacts::nextest::{
+            NextestTree, PROGRAM, RUNTIME_ADMISSION_VERSION,
+        };
+        use rabs_sandbox::cargo_check::CompilationSelection;
+
+        let contract = NextestTree::new(
+            "Cargo.toml".into(),
+            CompilationSelection {
+                test_threads: Some(8),
+                ..Default::default()
+            },
+            2,
+        )
+        .unwrap();
+        let mut request = request();
+        request["program"] = json!(PROGRAM);
+        request["args"] = json!(contract.arguments().unwrap());
+        request["jobserver_grant"] = json!(contract.build_jobs);
+        request["command_context"] = json!({
+            "version":COMMAND_CONTEXT_VERSION, "cwd":"/__rabs/workspace",
+            "env":{"CARGO":"/__rabs/toolchain/bin/cargo",
+                "RUSTC":"/__rabs/toolchain/bin/rustc", "CARGO_INCREMENTAL":"0"},
+        });
+        request["artifacts"] = json!({
+            "unit":"cargo", "files":[], "tree":"tree-files-v1", "cargo":contract,
+        });
+        validate_request(&request).unwrap();
+
+        for (slots, version, expected) in [
+            (4, json!([RUNTIME_ADMISSION_VERSION]), "worker capacity"),
+            (8, Value::Null, "nextest-runtime-admission-v1"),
+            (
+                8,
+                json!(["nextest-runtime-admission-v0"]),
+                "nextest-runtime-admission-v1",
+            ),
+        ] {
+            let owner = tempfile::tempdir().unwrap();
+            let destination = owner.path().join("never-admitted");
+            let mut peer = fixture(&destination);
+            peer.replies[0]["command_contexts"] = json!([COMMAND_CONTEXT_VERSION]);
+            peer.replies[0]["slots"] = json!(slots);
+            peer.replies[0]["nextest_admission_versions"] = version;
+            let failure =
+                receive_execution(&mut peer, &request, "worker", &destination).unwrap_err();
+            assert!(failure.detail.contains(expected), "{}", failure.detail);
+            assert!(!failure.execution_may_have_run);
+            assert!(peer.sent.is_empty());
+            assert!(!destination.exists());
+        }
+
+        let mut supported = fixture(Path::new("/unused-nextest")).replies[0].clone();
+        supported["command_contexts"] = json!([COMMAND_CONTEXT_VERSION]);
+        supported["nextest_admission_versions"] = json!([RUNTIME_ADMISSION_VERSION]);
+        supported["slots"] = json!(8);
+        validate_worker_execution_capabilities(&supported, &request).unwrap();
+        // Admission must not rewrite the smaller compiler grant.
+        assert_eq!(request["jobserver_grant"], 2);
+        assert_eq!(request["artifacts"]["cargo"]["build_jobs"], 2);
+    }
+
+    #[test]
+    fn explicit_test_capacity_and_capability_are_required_only_for_fresh_execution() {
+        use rabs_sandbox::cargo_artifacts::test_threads::RUNTIME_ADMISSION_VERSION;
+
+        for command in ["test", "bench"] {
+            let request = json!({
+                "kind":"canonical-exec", "request_id":7,
+                "program":"/__rabs/toolchain/bin/cargo",
+                "args":[command, "--message-format=json", "--target-dir=/__rabs/out/cargo",
+                    "--", "--test-threads=8", "--test-threads", "1"],
+                "jobserver_grant":2, "toolchain_backing":"/tc", "workspace_backing":"/ws",
+                "artifacts":{"unit":"cargo", "tree":"tree-files-v1", "files":[],
+                    "cargo":format!("cargo-{command}-json-v1")},
+            });
+            for (slots, version, expected) in [
+                (4, json!([RUNTIME_ADMISSION_VERSION]), "worker capacity"),
+                (8, Value::Null, "cargo-test-runtime-admission-v1"),
+                (
+                    8,
+                    json!(["cargo-test-runtime-admission-v0"]),
+                    "cargo-test-runtime-admission-v1",
+                ),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let destination = root.path().join("unadmitted-test");
+                let mut peer = fixture(&destination);
+                peer.replies[0]["slots"] = json!(slots);
+                peer.replies[0]["cargo_test_admission_versions"] = version;
+                let failure =
+                    receive_execution(&mut peer, &request, "worker", &destination).unwrap_err();
+                assert!(failure.detail.contains(expected), "{}", failure.detail);
+                assert!(!failure.execution_may_have_run);
+                assert!(peer.sent.is_empty());
+                assert!(!destination.exists());
+            }
+            let legacy = fixture(Path::new("/unused-test-admission")).replies[0].clone();
+            let mut supported = legacy.clone();
+            supported["slots"] = json!(8);
+            supported["cargo_test_admission_versions"] = json!([RUNTIME_ADMISSION_VERSION]);
+            validate_worker_execution_capabilities(&supported, &request).unwrap();
+            assert_eq!(request["jobserver_grant"], 2);
+
+            let mut ordinary = request.clone();
+            ordinary["args"] = json!([
+                command,
+                "--message-format=json",
+                "--target-dir=/__rabs/out/cargo",
+                "--",
+                "--nocapture"
+            ]);
+            validate_worker_execution_capabilities(&legacy, &ordinary).unwrap();
+            ordinary["args"] = json!([
+                command,
+                "--message-format=json",
+                "--target-dir=/__rabs/out/cargo",
+                "--",
+                "--",
+                "--test-threads=8"
+            ]);
+            validate_worker_execution_capabilities(&legacy, &ordinary).unwrap();
+            ordinary["args"] = json!([
+                command,
+                "--no-run",
+                "--message-format=json",
+                "--target-dir=/__rabs/out/cargo"
+            ]);
+            ordinary["artifacts"]["cargo"] = json!("cargo-json-v1");
+            validate_worker_execution_capabilities(&legacy, &ordinary).unwrap();
+        }
+    }
+
+    #[test]
+    fn execution_capability_projection_requires_exact_profile_and_toolchain_protocols() {
+        let mut offered = fixture(Path::new("/unused-capability-projection")).replies[0].clone();
+        offered["dependency_contexts"] =
+            json!([CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION]);
+        offered["dependency_execution_modes"] = json!(["closed-metadata"]);
+        offered["dependency_execution_hosts"] = json!(["linux-x86_64-v1"]);
+        offered["toolchain_datasets"] = json!([TOOLCHAIN_DATASET_VERSION]);
+        offered["toolchain_transfers"] =
+            json!([rabs_sandbox::toolchain_transfer::TOOLCHAIN_TRANSFER_VERSION]);
+        let projection = json!({
+            "program":"rustc", "args":["lib.rs"],
+            "dependency_execution_host":"linux-x86_64-v1",
+            "dependency_context":{
+                "version":CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION,
+                "execution_mode":"closed-metadata"
+            },
+            "toolchain_identity":null,
+            "toolchain_transfer":rabs_sandbox::toolchain_transfer::TOOLCHAIN_TRANSFER_VERSION,
+            "artifacts":{"files":["libdep.rmeta"]}
+        });
+        validate_worker_execution_capabilities(&offered, &projection).unwrap();
+        // The closed metadata profile deliberately omits the broader procfs
+        // and device namespace. Its measured mode is sufficient on this host.
+        let mut restricted = offered.clone();
+        restricted["canonical"] = json!(false);
+        validate_worker_execution_capabilities(&restricted, &projection).unwrap();
+        for (field, incompatible) in [
+            (
+                "dependency_contexts",
+                json!([CANONICAL_WORKSPACE_CONTEXT_VERSION]),
+            ),
+            ("dependency_execution_modes", json!(["metadata", "rlib"])),
+            ("toolchain_datasets", json!(["toolchain-dataset-v0"])),
+            ("toolchain_transfers", json!(["toolchain-tree-v0"])),
+            ("slots", json!(0)),
+            ("boot_generation", json!(0)),
+            ("incarnation", json!("0".repeat(32))),
+            ("artifact_transfers", json!([])),
+        ] {
+            let mut alternative = offered.clone();
+            alternative[field] = incompatible;
+            assert!(
+                validate_worker_execution_capabilities(&alternative, &projection).is_err(),
+                "{field} must not substitute for the exact execution requirement"
+            );
+        }
+        let mut wrong_mode = projection.clone();
+        wrong_mode["dependency_context"]["execution_mode"] = json!("metadata");
+        offered["dependency_execution_modes"] = json!(["metadata", "closed-metadata"]);
+        assert!(validate_worker_execution_capabilities(&offered, &wrong_mode).is_err());
+    }
+
+    #[test]
+    fn captured_stdin_requires_worker_capability_before_upload_or_execution() {
+        let source = tempfile::tempdir().unwrap();
+        let (_upload, mut request) = source_request(source.path());
+        request["program"] = json!("/__rabs/toolchain/bin/cargo");
+        request["args"] = json!([
+            "run",
+            "--message-format=json",
+            "--target-dir=/__rabs/out/cargo"
+        ]);
+        request["artifacts"] = json!({"unit":"cargo", "tree":"tree-files-v1", "files":[], "cargo":"cargo-run-json-v1"});
+        request["captured_stdin"] = json!({"version":"source-file-stdin-v1", "path":"lib.rs"});
+        validate_request(&request).unwrap();
+        for versions in [
+            Value::Null,
+            json!("source-file-stdin-v1"),
+            json!([]),
+            json!(["source-file-stdin-v0"]),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let destination = parent.path().join("refused");
+            let mut peer = fixture(&destination);
+            peer.replies[0]["captured_stdin_versions"] = versions;
+            let error = receive_execution(&mut peer, &request, "worker", &destination).unwrap_err();
+            assert!(!error.execution_may_have_run);
+            assert!(error.detail.contains("source-file-stdin-v1"));
+            assert!(
+                peer.sent.is_empty(),
+                "no admission, source upload or execution"
+            );
+            assert!(!destination.exists());
+        }
+        let mut hello = fixture(Path::new("/unused-stdin-capability")).replies[0].clone();
+        hello["captured_stdin_versions"] = json!(["source-file-stdin-v1"]);
+        validate_worker_execution_capabilities(&hello, &request).unwrap();
+        // Retrieval remains possible without reasserting execution capability.
+        hello
+            .as_object_mut()
+            .unwrap()
+            .remove("captured_stdin_versions");
+        delivery_capabilities(&hello, false).unwrap();
+        request["captured_stdin"]["path"] = json!("absent.bin");
+        assert!(validate_request(&request).is_err());
+    }
+
+    #[test]
+    fn execution_capability_projection_keeps_native_input_requirements() {
+        let mut offered = fixture(Path::new("/unused-native-projection")).replies[0].clone();
+        offered["dependency_contexts"] = json!([CANONICAL_WORKSPACE_CONTEXT_VERSION]);
+        offered["dependency_execution_modes"] = json!(["metadata"]);
+        offered["dependency_execution_hosts"] = json!(["linux-x86_64-v1"]);
+        let projection = json!({
+            "program":"rustc",
+            "args":["-Lnative=/__rabs/out/cargo/debug/build/provider/out", "-lstatic=provider", "lib.rs"],
+            "dependency_execution_host":"linux-x86_64-v1",
+            "dependency_context":{
+                "version":CANONICAL_WORKSPACE_CONTEXT_VERSION, "execution_mode":"metadata",
+                "native_roots":[{"path":"/__rabs/out/cargo/debug/build/provider/out", "prefix":"native/0000", "directories":[]}]
+            }
+        });
+        for capabilities in [
+            json!([]),
+            json!([CANONICAL_NATIVE_METADATA_CAPABILITY]),
+            json!([CANONICAL_NATIVE_ROOTS_CAPABILITY]),
+        ] {
+            offered["dependency_native_inputs"] = capabilities;
+            assert!(validate_worker_execution_capabilities(&offered, &projection).is_err());
+        }
+        offered["dependency_native_inputs"] = json!([
+            CANONICAL_NATIVE_METADATA_CAPABILITY,
+            CANONICAL_NATIVE_ROOTS_CAPABILITY
+        ]);
+        validate_worker_execution_capabilities(&offered, &projection).unwrap();
+    }
+
+    #[test]
+    fn execution_capability_projection_requires_a_known_compiler_host_requirement() {
+        let mut offered = fixture(Path::new("/unused-host-projection")).replies[0].clone();
+        offered["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
+        offered["dependency_execution_modes"] = json!(["metadata"]);
+        offered["dependency_execution_hosts"] = json!(["linux-x86_64-v1"]);
+        let mut projection = json!({
+            "program":"rustc", "args":["lib.rs"],
+            "dependency_context":{
+                "version":DEPENDENCY_CONTEXT_VERSION, "execution_mode":"metadata"
+            }
+        });
+        assert!(
+            validate_worker_execution_capabilities(&offered, &projection)
+                .unwrap_err()
+                .to_string()
+                .contains("supported compiler host capability")
+        );
+        for host in [
+            Value::Null,
+            json!(1),
+            json!(["linux-x86_64-v1"]),
+            json!({"arch":"x86_64"}),
+            json!("linux-x86_64-v2"),
+            json!("x86_64-unknown-linux-gnu"),
+        ] {
+            projection["dependency_execution_host"] = host;
+            assert!(
+                validate_worker_execution_capabilities(&offered, &projection)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("supported compiler host capability")
+            );
+        }
+        projection["dependency_execution_host"] = json!("linux-x86_64-v1");
+        validate_worker_execution_capabilities(&offered, &projection).unwrap();
+        assert!(
+            validate_worker_execution_capabilities(
+                &offered,
+                &json!({"dependency_execution_host":"linux-x86_64-v1"}),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("requires a dependency execution context")
+        );
+    }
+
+    #[test]
+    fn capability_match_cannot_reexecute_a_retired_request() {
+        let parent = tempfile::tempdir().unwrap();
+        let destination = parent.path().join("retired-after-placement");
+        let mut peer = fixture(&destination);
+        validate_worker_execution_capabilities(&peer.replies[0], &request()).unwrap();
+        // The same compatible worker has consumed this request before actual
+        // delivery. Placement evidence never replaces the durable admission.
+        peer.replies[0]["request_high_water"] = request()["request_id"].clone();
+        let failure = receive_execution(&mut peer, &request(), "worker", &destination).unwrap_err();
+        assert!(!failure.execution_may_have_run);
+        assert!(failure.detail.contains("already admitted or retired"));
+        assert!(peer.sent.is_empty());
+        assert!(!destination.exists());
     }
 
     #[test]
@@ -1607,6 +2440,8 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let dest = parent.path().join("resumed");
         let mut peer = resumable(&dest);
+        peer.replies[0]["canonical"] = json!(false);
+        peer.replies[0]["dependency_execution_modes"] = json!([]);
         let delivery =
             receive_operation(&mut peer, &request(), "worker", &dest, DeliveryMode::Resume)
                 .unwrap();
@@ -2036,6 +2871,944 @@ mod tests {
     }
 
     #[test]
+    fn archive_delivery_negotiates_its_profile_without_requiring_proc_mounts() {
+        let parent = tempfile::tempdir().unwrap();
+        let destination = parent.path().join("delivery");
+        let mut request = request();
+        request["dependency_context"] = json!({
+            "version":DEPENDENCY_CONTEXT_VERSION, "execution_mode":"rlib"
+        });
+        request["dependency_execution_host"] = json!(DependencyExecutionHost::LinuxX86_64.as_str());
+        let mut peer = fixture(&destination);
+        peer.replies[0]["canonical"] = json!(false);
+        peer.replies[0]["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
+        peer.replies[0]["dependency_execution_modes"] = json!(["rlib"]);
+        let delivery = receive_execution(&mut peer, &request, "worker", &destination).unwrap();
+        assert!(delivery.acknowledgments_confirmed);
+        assert_eq!(
+            peer.sent[0]["dependency_context"],
+            DEPENDENCY_CONTEXT_VERSION
+        );
+        assert_eq!(peer.sent[0]["dependency_execution_mode"], "rlib");
+        assert_eq!(peer.sent[1], request);
+    }
+
+    #[test]
+    fn closed_metadata_delivery_requires_its_exact_context_and_independent_capability() {
+        let version = CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION;
+        for (requested_version, requested_mode, offered_versions, offered_modes, accepted) in [
+            (
+                version,
+                "closed-metadata",
+                json!([version]),
+                json!(["closed-metadata"]),
+                true,
+            ),
+            (
+                version,
+                "closed-metadata",
+                json!([version]),
+                json!(["metadata", "rlib"]),
+                false,
+            ),
+            (
+                version,
+                "closed-metadata",
+                json!([CANONICAL_WORKSPACE_CONTEXT_VERSION]),
+                json!(["closed-metadata"]),
+                false,
+            ),
+            (
+                CANONICAL_WORKSPACE_CONTEXT_VERSION,
+                "closed-metadata",
+                json!([CANONICAL_WORKSPACE_CONTEXT_VERSION]),
+                json!(["closed-metadata"]),
+                false,
+            ),
+            (
+                CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+                "closed-metadata",
+                json!([CANONICAL_DEPENDENCY_CONTEXT_VERSION]),
+                json!(["closed-metadata"]),
+                false,
+            ),
+            (
+                DEPENDENCY_CONTEXT_VERSION,
+                "closed-metadata",
+                json!([DEPENDENCY_CONTEXT_VERSION]),
+                json!(["closed-metadata"]),
+                false,
+            ),
+            (
+                version,
+                "metadata",
+                json!([version]),
+                json!(["metadata"]),
+                false,
+            ),
+            (version, "rlib", json!([version]), json!(["rlib"]), false),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let destination = parent.path().join("delivery");
+            let mut request = request();
+            request["dependency_context"] = json!({
+                "version":requested_version, "execution_mode":requested_mode,
+            });
+            request["dependency_execution_host"] =
+                json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            let mut peer = fixture(&destination);
+            peer.replies[0]["canonical"] = json!(false);
+            peer.replies[0]["dependency_contexts"] = offered_versions;
+            peer.replies[0]["dependency_execution_modes"] = offered_modes;
+            let result = receive_execution(&mut peer, &request, "worker", &destination);
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "{requested_version}/{requested_mode}: {result:?}"
+            );
+            if accepted {
+                assert_eq!(peer.sent[0]["dependency_context"], version);
+                assert_eq!(peer.sent[0]["dependency_execution_mode"], "closed-metadata");
+                assert_eq!(peer.sent[1], request);
+            } else {
+                assert!(
+                    peer.sent.is_empty(),
+                    "unsupported profile must not dispatch"
+                );
+                assert!(!destination.exists());
+                assert!(!result.unwrap_err().execution_may_have_run);
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_dependency_delivery_selects_the_exact_version_before_dispatch() {
+        for (version, offered, execution_mode, accepted) in [
+            (
+                CANONICAL_WORKSPACE_CONTEXT_VERSION,
+                json!([CANONICAL_WORKSPACE_CONTEXT_VERSION]),
+                "metadata",
+                true,
+            ),
+            (
+                CANONICAL_WORKSPACE_CONTEXT_VERSION,
+                json!([CANONICAL_WORKSPACE_CONTEXT_VERSION]),
+                "rlib",
+                true,
+            ),
+            (
+                CANONICAL_WORKSPACE_CONTEXT_VERSION,
+                json!([
+                    DEPENDENCY_CONTEXT_VERSION,
+                    CANONICAL_DEPENDENCY_CONTEXT_VERSION
+                ]),
+                "metadata",
+                false,
+            ),
+            (
+                CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+                json!([CANONICAL_DEPENDENCY_CONTEXT_VERSION]),
+                "metadata",
+                true,
+            ),
+            (
+                CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+                json!([DEPENDENCY_CONTEXT_VERSION]),
+                "metadata",
+                false,
+            ),
+            (
+                DEPENDENCY_CONTEXT_VERSION,
+                json!([CANONICAL_DEPENDENCY_CONTEXT_VERSION]),
+                "metadata",
+                false,
+            ),
+            (
+                CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+                json!([
+                    DEPENDENCY_CONTEXT_VERSION,
+                    CANONICAL_DEPENDENCY_CONTEXT_VERSION
+                ]),
+                "rlib",
+                true,
+            ),
+            (
+                "canonical-dependency-exec-v1",
+                json!(["canonical-dependency-exec-v1"]),
+                "rlib",
+                false,
+            ),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let destination = parent.path().join("delivery");
+            let mut request = request();
+            request["dependency_context"] =
+                json!({"version":version,"execution_mode":execution_mode});
+            request["dependency_execution_host"] =
+                json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            let mut peer = fixture(&destination);
+            peer.replies[0]["dependency_contexts"] = offered;
+            peer.replies[0]["dependency_execution_modes"] = json!(["metadata", "rlib"]);
+            let result = receive_execution(&mut peer, &request, "worker", &destination);
+            if accepted {
+                let delivery = result.unwrap();
+                assert!(delivery.acknowledgments_confirmed);
+                assert_eq!(peer.sent[0]["dependency_context"], version);
+                assert_eq!(peer.sent[0]["dependency_execution_mode"], execution_mode);
+                assert_eq!(peer.sent[1], request);
+            } else {
+                assert!(!result.unwrap_err().execution_may_have_run);
+                assert!(peer.sent.is_empty());
+                assert!(!destination.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_dependency_recovery_does_not_reauthorize_execution() {
+        let no_execution = json!({"dependency_contexts":[],"dependency_execution_modes":[]});
+        for execution_mode in ["metadata", "rlib"] {
+            let request = json!({"dependency_context":{
+                "version":CANONICAL_DEPENDENCY_CONTEXT_VERSION,"execution_mode":execution_mode
+            }});
+            assert_eq!(
+                negotiated_dependency_context(&no_execution, &request, DeliveryMode::Resume)
+                    .unwrap(),
+                None
+            );
+            assert!(
+                negotiated_dependency_context(&no_execution, &request, DeliveryMode::Execute)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn compiler_host_delivery_matches_the_compiler_without_rewriting_cross_target_args() {
+        for (host, target) in [
+            (
+                DependencyExecutionHost::LinuxX86_64,
+                "aarch64-unknown-linux-gnu",
+            ),
+            (
+                DependencyExecutionHost::LinuxAarch64,
+                "x86_64-unknown-linux-gnu",
+            ),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let destination = parent.path().join("cross-target");
+            let mut request = request();
+            request["dependency_context"] = json!({
+                "version":DEPENDENCY_CONTEXT_VERSION, "execution_mode":"metadata"
+            });
+            request["dependency_execution_host"] = json!(host.as_str());
+            request["args"] = json!([format!("--target={target}"), "lib.rs"]);
+            let mut peer = fixture(&destination);
+            peer.replies[0]["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
+            peer.replies[0]["dependency_execution_modes"] = json!(["metadata"]);
+            peer.replies[0]["dependency_execution_hosts"] = json!([host.as_str()]);
+            let delivery = receive_execution(&mut peer, &request, "worker", &destination).unwrap();
+            assert!(delivery.acknowledgments_confirmed);
+            assert_eq!(peer.sent[1], request);
+            assert_eq!(
+                std::fs::read(destination.join("artifacts/a")).unwrap(),
+                b"A\0\xffB"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_foreign_or_malformed_compiler_host_refuses_before_any_delivery_effect() {
+        for advertised in [
+            None,
+            Some(Value::Null),
+            Some(json!(DependencyExecutionHost::LinuxX86_64.as_str())),
+            Some(json!([])),
+            Some(json!([DependencyExecutionHost::LinuxAarch64.as_str()])),
+            Some(json!(["linux-x86_64-v0"])),
+            Some(json!([{"host":DependencyExecutionHost::LinuxX86_64.as_str()}])),
+            Some(json!([17])),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let destination = parent.path().join("host-refused");
+            let mut request = request();
+            request["dependency_context"] = json!({
+                "version":DEPENDENCY_CONTEXT_VERSION, "execution_mode":"metadata"
+            });
+            request["dependency_execution_host"] =
+                json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            request["args"] = json!(["--target=aarch64-unknown-linux-gnu", "lib.rs"]);
+            let mut peer = fixture(&destination);
+            peer.replies[0]["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
+            peer.replies[0]["dependency_execution_modes"] = json!(["metadata"]);
+            if let Some(advertised) = advertised {
+                peer.replies[0]["dependency_execution_hosts"] = advertised;
+            } else {
+                peer.replies[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("dependency_execution_hosts");
+            }
+            let failure =
+                receive_execution(&mut peer, &request, "worker", &destination).unwrap_err();
+            assert!(!failure.execution_may_have_run);
+            assert!(
+                failure.detail.contains("required compiler host ISA"),
+                "{failure:?}"
+            );
+            assert!(
+                peer.sent.is_empty(),
+                "host refusal must precede grants, input upload and execution"
+            );
+            assert_eq!(
+                peer.replies.len(),
+                6,
+                "only the worker hello may be consumed"
+            );
+            assert!(!destination.exists());
+        }
+    }
+
+    #[test]
+    fn retained_dependency_recovery_does_not_require_current_compiler_host_compatibility() {
+        use super::super::delivery_recovery::{DeliveryTrust, recover_existing_delivery};
+
+        for declared in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let destination = parent.path().join("host-independent-resume");
+            let mut request = request();
+            request["dependency_context"] = json!({
+                "version":DEPENDENCY_CONTEXT_VERSION, "execution_mode":"metadata"
+            });
+            if declared {
+                request["dependency_execution_host"] =
+                    json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            }
+            let mut peer = resumable(&destination);
+            peer.replies[0]["canonical"] = json!(false);
+            peer.replies[0]["dependency_execution_hosts"] =
+                json!([DependencyExecutionHost::LinuxAarch64.as_str()]);
+            let delivery = receive_operation(
+                &mut peer,
+                &request,
+                "worker",
+                &destination,
+                DeliveryMode::Resume,
+            )
+            .unwrap();
+            assert!(delivery.acknowledgments_confirmed);
+            assert_eq!(peer.sent[1], DeliveryMode::Resume.frame(&request));
+            assert!(
+                !peer
+                    .sent
+                    .iter()
+                    .any(|frame| frame["kind"] == "canonical-exec")
+            );
+            recover_existing_delivery(&request, "worker", &destination, DeliveryTrust::Loopback)
+                .unwrap()
+                .unwrap();
+            request["dependency_execution_host"] =
+                json!(DependencyExecutionHost::LinuxAarch64.as_str());
+            assert!(
+                recover_existing_delivery(
+                    &request,
+                    "worker",
+                    &destination,
+                    DeliveryTrust::Loopback,
+                )
+                .is_err(),
+                "recovery must preserve the originally dispatched host identity"
+            );
+        }
+    }
+
+    #[test]
+    fn native_metadata_negotiates_its_input_extension_without_changing_other_modes() {
+        for version in [
+            CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+            CANONICAL_WORKSPACE_CONTEXT_VERSION,
+        ] {
+            for arguments in [
+                json!(["-Lnative=/__rabs/out/cargo/debug/build/leaf/out", "lib.rs"]),
+                json!([
+                    "-L",
+                    "native=/__rabs/out/cargo/debug/build/leaf/out",
+                    "-l",
+                    "static=leaf",
+                    "lib.rs"
+                ]),
+                json!([
+                    "-Lnative=/__rabs/out/cargo/debug/build/leaf/out",
+                    "-lstatic=leaf",
+                    "lib.rs"
+                ]),
+            ] {
+                let mut request = request();
+                request["args"] = arguments;
+                request["dependency_context"] =
+                    json!({"version":version,"execution_mode":"metadata"});
+                let mut hello = json!({
+                    "dependency_contexts":[version],
+                    "dependency_execution_modes":["metadata", "rlib"],
+                });
+                assert!(
+                    negotiated_dependency_context(&hello, &request, DeliveryMode::Execute).is_err()
+                );
+                assert_eq!(
+                    negotiated_dependency_context(&hello, &request, DeliveryMode::Resume).unwrap(),
+                    None
+                );
+                hello["dependency_native_inputs"] = json!([CANONICAL_NATIVE_METADATA_CAPABILITY]);
+                assert_eq!(
+                    negotiated_dependency_context(&hello, &request, DeliveryMode::Execute).unwrap(),
+                    Some(NegotiatedDependencyContext {
+                        version,
+                        mode: DependencyExecutionMode::Metadata
+                    })
+                );
+                hello
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("dependency_native_inputs");
+                request["dependency_context"]["execution_mode"] = json!("rlib");
+                assert!(
+                    negotiated_dependency_context(&hello, &request, DeliveryMode::Execute).is_ok()
+                );
+                request["dependency_context"]["execution_mode"] = json!("metadata");
+                request["args"] = json!(["-Ldependency=/__rabs/out/cargo/debug/deps", "lib.rs"]);
+                assert!(
+                    negotiated_dependency_context(&hello, &request, DeliveryMode::Execute).is_ok()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn closed_native_metadata_capability_precedes_grant_upload_and_dispatch() {
+        use super::super::source_delivery::SourcePeer;
+
+        let version = CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION;
+        for arguments in [
+            json!(["-Lnative=/__rabs/out/cargo/debug/build/leaf/out", "lib.rs"]),
+            json!(["-l", "static=leaf", "lib.rs"]),
+            json!([
+                "-L",
+                "native=/__rabs/out/cargo/debug/build/leaf/out",
+                "-lstatic=leaf",
+                "lib.rs"
+            ]),
+        ] {
+            let source = tempfile::tempdir().unwrap();
+            let (upload, mut request) = source_request(source.path());
+            request["args"] = arguments;
+            request["dependency_context"] =
+                json!({"version":version, "execution_mode":"closed-metadata"});
+            request["dependency_execution_host"] =
+                json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            for (offered, accepted) in [
+                (None, false),
+                (Some(Value::Null), false),
+                (Some(json!([])), false),
+                (Some(json!(CANONICAL_NATIVE_METADATA_CAPABILITY)), false),
+                (
+                    Some(json!(["canonical-generated-static-metadata-v0"])),
+                    false,
+                ),
+                (
+                    Some(json!([
+                        CANONICAL_NATIVE_ROOTS_CAPABILITY,
+                        CANONICAL_NATIVE_MODIFIERS_CAPABILITY
+                    ])),
+                    false,
+                ),
+                (Some(json!([CANONICAL_NATIVE_METADATA_CAPABILITY])), true),
+            ] {
+                let parent = tempfile::tempdir().unwrap();
+                let destination = parent.path().join("delivery");
+                let mut peer = fixture(&destination);
+                source_replies(&mut peer, &request);
+                peer.replies[0]["canonical"] = json!(false);
+                peer.replies[0]["dependency_contexts"] = json!([version]);
+                peer.replies[0]["dependency_execution_modes"] = json!(["closed-metadata"]);
+                if let Some(offered) = offered {
+                    peer.replies[0]["dependency_native_inputs"] = offered;
+                }
+                let result = receive_execution(
+                    &mut SourcePeer::new(&mut peer, &upload, &request).unwrap(),
+                    &request,
+                    "worker",
+                    &destination,
+                );
+                if accepted {
+                    let delivery = result.unwrap();
+                    assert!(delivery.acknowledgments_confirmed);
+                    assert_eq!(peer.sent[0]["dependency_context"], version);
+                    assert_eq!(peer.sent[0]["dependency_execution_mode"], "closed-metadata");
+                    assert_eq!(peer.sent[4], request);
+                } else {
+                    let failure = result.unwrap_err();
+                    assert!(!failure.execution_may_have_run);
+                    assert!(failure.detail.contains("static native metadata capability"));
+                    assert!(peer.sent.is_empty());
+                    assert!(!destination.exists());
+                    assert_eq!(peer.replies.len(), 9, "only the hello may have been read");
+                }
+            }
+            assert_eq!(
+                negotiated_dependency_context(&json!({}), &request, DeliveryMode::Resume).unwrap(),
+                None,
+                "sealed-result recovery must not acquire new execution authority"
+            );
+        }
+    }
+
+    const CANONICAL_NATIVE_MODIFIER_PROFILES: [(&str, &str); 5] = [
+        (CANONICAL_DEPENDENCY_CONTEXT_VERSION, "metadata"),
+        (CANONICAL_DEPENDENCY_CONTEXT_VERSION, "rlib"),
+        (CANONICAL_WORKSPACE_CONTEXT_VERSION, "metadata"),
+        (CANONICAL_WORKSPACE_CONTEXT_VERSION, "rlib"),
+        (
+            CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION,
+            "closed-metadata",
+        ),
+    ];
+
+    #[test]
+    fn static_native_modifier_projection_requires_its_own_capability_in_every_mode() {
+        for (version, mode) in CANONICAL_NATIVE_MODIFIER_PROFILES {
+            for (roots, arguments) in [
+                (
+                    json!([]),
+                    json!([
+                        "-Lnative=/__rabs/out/cargo/debug/build/consumer/out",
+                        "-lstatic:+bundle=own",
+                        "lib.rs"
+                    ]),
+                ),
+                (
+                    json!([{"path":"/__rabs/out/cargo/debug/build/provider/out",
+                        "prefix":"native/0000", "directories":[]}]),
+                    json!([
+                        "-L",
+                        "native=/__rabs/out/cargo/debug/build/provider/out",
+                        "-l",
+                        "static:+bundle,+verbatim,+whole-archive=vendor-native.a",
+                        "lib.rs"
+                    ]),
+                ),
+                (
+                    json!([{"path":"/__rabs/out/cargo/debug/build/provider/out",
+                        "prefix":"native/0000", "directories":[]}]),
+                    json!([
+                        "-Lnative=/__rabs/out/cargo/debug/build/consumer/out",
+                        "-lstatic:+bundle=own",
+                        "-Lnative=/__rabs/out/cargo/debug/build/provider/out",
+                        "-l",
+                        "static:+verbatim,-whole-archive=vendor-native.a",
+                        "lib.rs"
+                    ]),
+                ),
+            ] {
+                // Placement has no source bytes or request ID yet. The same
+                // required capability must follow generated, foreign and mixed
+                // roots, including attached and separate native-library flags.
+                let projection = json!({
+                    "program":"rustc", "args":arguments,
+                    "dependency_execution_host":"linux-x86_64-v1",
+                    "dependency_context":{
+                        "version":version, "execution_mode":mode, "native_roots":roots,
+                    },
+                });
+                let mut hello =
+                    fixture(Path::new("/unused-native-modifier-projection")).replies[0].clone();
+                hello["dependency_contexts"] = json!([version]);
+                hello["dependency_execution_modes"] = json!([mode]);
+                for unsupported in [
+                    json!([
+                        CANONICAL_NATIVE_METADATA_CAPABILITY,
+                        CANONICAL_NATIVE_ROOTS_CAPABILITY
+                    ]),
+                    json!([
+                        CANONICAL_NATIVE_METADATA_CAPABILITY,
+                        CANONICAL_NATIVE_ROOTS_CAPABILITY,
+                        "canonical-generated-static-modifiers-v0"
+                    ]),
+                    json!([
+                        CANONICAL_NATIVE_METADATA_CAPABILITY,
+                        CANONICAL_NATIVE_ROOTS_CAPABILITY,
+                        {"profile":CANONICAL_NATIVE_MODIFIERS_CAPABILITY}
+                    ]),
+                ] {
+                    hello["dependency_native_inputs"] = unsupported;
+                    let error =
+                        validate_worker_execution_capabilities(&hello, &projection).unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("static native modifiers capability"),
+                        "{version}/{mode}: {error}"
+                    );
+                }
+                hello["dependency_native_inputs"] = json!([
+                    CANONICAL_NATIVE_METADATA_CAPABILITY,
+                    CANONICAL_NATIVE_ROOTS_CAPABILITY,
+                    CANONICAL_NATIVE_MODIFIERS_CAPABILITY
+                ]);
+                validate_worker_execution_capabilities(&hello, &projection).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn static_native_modifiers_preserve_native_requirements_and_bare_static_compatibility() {
+        for (version, mode) in CANONICAL_NATIVE_MODIFIER_PROFILES {
+            let mut projection = json!({
+                "program":"rustc",
+                "args":["-Lnative=/__rabs/out/cargo/debug/build/provider/out",
+                    "-lstatic:+bundle=provider", "lib.rs"],
+                "dependency_execution_host":"linux-x86_64-v1",
+                "dependency_context":{
+                    "version":version, "execution_mode":mode,
+                    "native_roots":[{"path":"/__rabs/out/cargo/debug/build/provider/out",
+                        "prefix":"native/0000", "directories":[]}]
+                }
+            });
+            let mut hello =
+                fixture(Path::new("/unused-native-modifier-requirements")).replies[0].clone();
+            hello["dependency_contexts"] = json!([version]);
+            hello["dependency_execution_modes"] = json!([mode]);
+            hello["dependency_native_inputs"] = json!([
+                CANONICAL_NATIVE_METADATA_CAPABILITY,
+                CANONICAL_NATIVE_MODIFIERS_CAPABILITY
+            ]);
+            assert!(
+                validate_worker_execution_capabilities(&hello, &projection)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("propagated native roots capability")
+            );
+            hello["dependency_native_inputs"] = json!([
+                CANONICAL_NATIVE_ROOTS_CAPABILITY,
+                CANONICAL_NATIVE_MODIFIERS_CAPABILITY
+            ]);
+            let result = validate_worker_execution_capabilities(&hello, &projection);
+            if matches!(mode, "metadata" | "closed-metadata") {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("static native metadata capability")
+                );
+            } else {
+                result.unwrap();
+            }
+
+            hello["dependency_native_inputs"] = json!([
+                CANONICAL_NATIVE_METADATA_CAPABILITY,
+                CANONICAL_NATIVE_ROOTS_CAPABILITY
+            ]);
+            projection["args"] = json!([
+                "-Lnative=/__rabs/out/cargo/debug/build/provider/out",
+                "-l",
+                "static=provider",
+                "lib.rs"
+            ]);
+            validate_worker_execution_capabilities(&hello, &projection).unwrap();
+            // A literal cfg value resembling -l is not a native-library flag.
+            // Capability projection must use the invocation parser, not scan
+            // arbitrary arguments for a native modifier substring.
+            projection["args"] = json!([
+                "--cfg",
+                "native_hint=\"-lstatic:+verbatim=vendor-native.a\"",
+                "lib.rs"
+            ]);
+            projection["dependency_context"]["native_roots"] = json!([]);
+            hello
+                .as_object_mut()
+                .unwrap()
+                .remove("dependency_native_inputs");
+            validate_worker_execution_capabilities(&hello, &projection).unwrap();
+        }
+    }
+
+    #[test]
+    fn static_native_modifier_handshake_precedes_upload_and_preserves_raw_argv() {
+        use super::super::source_delivery::SourcePeer;
+
+        for (version, mode) in CANONICAL_NATIVE_MODIFIER_PROFILES {
+            let source = tempfile::tempdir().unwrap();
+            let (upload, mut request) = source_request(source.path());
+            request["dependency_context"] = json!({"version":version,"execution_mode":mode});
+            request["dependency_execution_host"] =
+                json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            request["args"] = json!([
+                "-L",
+                "native=/__rabs/out/cargo/debug/build/consumer/out",
+                "-l",
+                "static:+bundle,+verbatim,-whole-archive=vendor-native.a",
+                "-lstatic:-verbatim,+whole-archive=other",
+                "lib.rs"
+            ]);
+            for supported in [false, true] {
+                let parent = tempfile::tempdir().unwrap();
+                let destination = parent.path().join("delivery");
+                let mut peer = fixture(&destination);
+                source_replies(&mut peer, &request);
+                peer.replies[0]["dependency_contexts"] = json!([version]);
+                peer.replies[0]["dependency_execution_modes"] = json!([mode]);
+                peer.replies[0]["dependency_native_inputs"] = json!([
+                    CANONICAL_NATIVE_METADATA_CAPABILITY,
+                    if supported {
+                        CANONICAL_NATIVE_MODIFIERS_CAPABILITY
+                    } else {
+                        "canonical-generated-static-modifiers-v0"
+                    }
+                ]);
+                let result = receive_execution(
+                    &mut SourcePeer::new(&mut peer, &upload, &request).unwrap(),
+                    &request,
+                    "worker",
+                    &destination,
+                );
+                if supported {
+                    let delivered = result.unwrap();
+                    assert!(delivered.acknowledgments_confirmed);
+                    assert_eq!(peer.sent[0]["dependency_context"], version);
+                    assert_eq!(peer.sent[0]["dependency_execution_mode"], mode);
+                    assert_eq!(peer.sent[4], request);
+                    let mut canonical_request = request.clone();
+                    canonical_request.sort_all_objects();
+                    assert_eq!(
+                        delivered.receipt["request_sha256"],
+                        hash(&serde_json::to_vec(&canonical_request).unwrap())
+                    );
+                } else {
+                    let failure = result.unwrap_err();
+                    assert!(!failure.execution_may_have_run);
+                    assert!(
+                        failure
+                            .detail
+                            .contains("static native modifiers capability")
+                    );
+                    assert!(!destination.exists());
+                    assert!(
+                        peer.sent.is_empty(),
+                        "no grant, upload or execution before negotiation"
+                    );
+                    assert_eq!(peer.replies.len(), 9, "only the hello may have been read");
+                }
+            }
+
+            // Reconciliation retrieves the previously sealed request; it must
+            // not demand a restarted worker's current execution capabilities.
+            let parent = tempfile::tempdir().unwrap();
+            let destination = parent.path().join("resumed");
+            let mut peer = resumable(&destination);
+            peer.replies[0]["canonical"] = json!(false);
+            let delivered = receive_operation(
+                &mut peer,
+                &request,
+                "worker",
+                &destination,
+                DeliveryMode::Resume,
+            )
+            .unwrap();
+            assert!(delivered.acknowledgments_confirmed);
+            assert_eq!(peer.sent[1], DeliveryMode::Resume.frame(&request));
+            assert!(peer.sent[0].get("dependency_context").is_none());
+            assert!(
+                !peer
+                    .sent
+                    .iter()
+                    .any(|frame| frame["kind"] == "canonical-exec")
+            );
+        }
+    }
+
+    #[test]
+    fn propagated_native_roots_require_explicit_capability_before_any_effect() {
+        for version in [
+            CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+            CANONICAL_WORKSPACE_CONTEXT_VERSION,
+        ] {
+            for mode in ["metadata", "rlib"] {
+                let parent = tempfile::tempdir().unwrap();
+                let destination = parent.path().join("refused-native-roots");
+                let mut request = request();
+                request["dependency_context"] = json!({
+                    "version":version, "execution_mode":mode,
+                    "native_roots":[{"path":"/__rabs/out/cargo/debug/build/provider/out", "prefix":"native/0000", "directories":[]}]
+                });
+                request["dependency_execution_host"] =
+                    json!(DependencyExecutionHost::LinuxX86_64.as_str());
+                request["args"] = json!([
+                    "-Lnative=/__rabs/out/cargo/debug/build/provider/out",
+                    "lib.rs"
+                ]);
+                let mut peer = fixture(&destination);
+                peer.replies[0]["dependency_contexts"] = json!([version]);
+                peer.replies[0]["dependency_execution_modes"] = json!(["metadata", "rlib"]);
+                peer.replies[0]["dependency_native_inputs"] =
+                    json!([CANONICAL_NATIVE_METADATA_CAPABILITY]);
+                let mut hello = peer.replies[0].clone();
+                let failure =
+                    receive_execution(&mut peer, &request, "worker", &destination).unwrap_err();
+                assert!(!failure.execution_may_have_run);
+                assert!(
+                    failure
+                        .detail
+                        .contains("propagated native roots capability")
+                );
+                assert!(peer.sent.is_empty());
+                assert!(!destination.exists());
+
+                hello["dependency_native_inputs"] = json!([
+                    CANONICAL_NATIVE_METADATA_CAPABILITY,
+                    CANONICAL_NATIVE_ROOTS_CAPABILITY
+                ]);
+                assert!(
+                    negotiated_dependency_context(&hello, &request, DeliveryMode::Execute).is_ok()
+                );
+                assert_eq!(
+                    negotiated_dependency_context(&json!({}), &request, DeliveryMode::Resume)
+                        .unwrap(),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_native_metadata_capability_refuses_before_disk_upload_or_dispatch() {
+        for version in [
+            CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+            CANONICAL_WORKSPACE_CONTEXT_VERSION,
+        ] {
+            for offered in [
+                Value::Null,
+                json!(CANONICAL_NATIVE_METADATA_CAPABILITY),
+                json!([]),
+                json!(["canonical-generated-static-rlib-v1"]),
+                json!([{"profile":CANONICAL_NATIVE_METADATA_CAPABILITY}]),
+            ] {
+                let parent = tempfile::tempdir().unwrap();
+                let destination = parent.path().join("refused-native-metadata");
+                let mut request = request();
+                request["dependency_context"] =
+                    json!({"version":version,"execution_mode":"metadata"});
+                request["dependency_execution_host"] =
+                    json!(DependencyExecutionHost::LinuxX86_64.as_str());
+                request["args"] = json!([
+                    "-Lnative=/__rabs/out/cargo/debug/build/leaf/out",
+                    "-lstatic=leaf",
+                    "lib.rs"
+                ]);
+                let mut peer = fixture(&destination);
+                peer.replies[0]["dependency_contexts"] = json!([version]);
+                peer.replies[0]["dependency_execution_modes"] = json!(["metadata", "rlib"]);
+                peer.replies[0]["dependency_native_inputs"] = offered;
+                let failure =
+                    receive_execution(&mut peer, &request, "worker", &destination).unwrap_err();
+                assert!(!failure.execution_may_have_run);
+                assert!(failure.detail.contains("static native metadata capability"));
+                assert!(
+                    peer.sent.is_empty(),
+                    "no grant, input transfer or execution may precede negotiation"
+                );
+                assert!(!destination.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_archive_requires_both_the_version_and_measured_archive_capability() {
+        let request = json!({"dependency_context":{
+            "version":CANONICAL_DEPENDENCY_CONTEXT_VERSION,"execution_mode":"rlib"
+        }});
+        for hello in [
+            json!({"dependency_contexts":[CANONICAL_DEPENDENCY_CONTEXT_VERSION],
+                "dependency_execution_modes":["metadata"]}),
+            json!({"dependency_contexts":["canonical-dependency-exec-v1"],
+                "dependency_execution_modes":["metadata","rlib"]}),
+        ] {
+            assert!(
+                negotiated_dependency_context(&hello, &request, DeliveryMode::Execute).is_err()
+            );
+        }
+        let hello = json!({"canonical":false,
+            "dependency_contexts":[CANONICAL_DEPENDENCY_CONTEXT_VERSION],
+            "dependency_execution_modes":["rlib"]});
+        assert_eq!(
+            negotiated_dependency_context(&hello, &request, DeliveryMode::Execute).unwrap(),
+            Some(NegotiatedDependencyContext {
+                version: CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+                mode: DependencyExecutionMode::Rlib,
+            })
+        );
+    }
+
+    #[test]
+    fn missing_or_wrong_archive_capability_refuses_before_disk_or_dispatch() {
+        for advertised in [
+            None,
+            Some(Value::Null),
+            Some(json!("rlib")),
+            Some(json!([])),
+            Some(json!(["metadata"])),
+            Some(json!([{"mode":"rlib"}])),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let destination = parent.path().join("refused");
+            let mut request = request();
+            request["dependency_context"] = json!({
+                "version":DEPENDENCY_CONTEXT_VERSION, "execution_mode":"rlib"
+            });
+            request["dependency_execution_host"] =
+                json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            let mut peer = fixture(&destination);
+            peer.replies[0]["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
+            if let Some(value) = advertised {
+                peer.replies[0]["dependency_execution_modes"] = value;
+            }
+            let failure =
+                receive_execution(&mut peer, &request, "worker", &destination).unwrap_err();
+            assert!(!failure.execution_may_have_run);
+            assert!(
+                failure
+                    .detail
+                    .contains("measured dependency execution mode")
+            );
+            assert!(peer.sent.is_empty());
+            assert!(!destination.exists());
+        }
+    }
+
+    #[test]
+    fn archive_capability_cannot_authorize_metadata_or_whole_command_execution() {
+        for dependency in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let destination = parent.path().join("refused");
+            let mut request = request();
+            if dependency {
+                request["dependency_context"] = json!({
+                    "version":DEPENDENCY_CONTEXT_VERSION, "execution_mode":"metadata"
+                });
+                request["dependency_execution_host"] =
+                    json!(DependencyExecutionHost::LinuxX86_64.as_str());
+            }
+            let mut peer = fixture(&destination);
+            peer.replies[0]["canonical"] = json!(false);
+            peer.replies[0]["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
+            peer.replies[0]["dependency_execution_modes"] = json!(["metadata", "rlib"]);
+            let failure =
+                receive_execution(&mut peer, &request, "worker", &destination).unwrap_err();
+            assert!(!failure.execution_may_have_run);
+            assert!(peer.sent.is_empty());
+            assert!(!destination.exists());
+        }
+    }
+
+    #[test]
     fn toolchain_binding_requires_worker_support_before_any_upload_or_dispatch() {
         use super::super::source_delivery::SourcePeer;
         let source = tempfile::tempdir().unwrap();
@@ -2193,7 +3966,8 @@ mod tests {
         use super::super::source_delivery::SourcePeer;
 
         let source = tempfile::tempdir().unwrap();
-        let (upload, mut request) = source_request(source.path());
+        let (upload, request) = source_request(source.path());
+        let mut request = request;
         request["command_context"] = explicit_context();
         for supported in [false, true] {
             let parent = tempfile::tempdir().unwrap();
@@ -2222,8 +3996,8 @@ mod tests {
                 );
             } else {
                 assert!(!result.unwrap_err().execution_may_have_run);
-                assert!(peer.sent.is_empty());
                 assert!(!destination.exists());
+                assert!(peer.sent.is_empty());
             }
         }
     }
@@ -2237,6 +4011,7 @@ mod tests {
         let mut request = request();
         request["command_context"] = explicit_context();
         let mut peer = resumable(&destination);
+        peer.replies[0]["canonical"] = json!(false);
         assert!(peer.replies[0].get("command_contexts").is_none());
         let delivery = receive_operation(
             &mut peer,
@@ -2277,7 +4052,7 @@ mod tests {
     }
 
     fn heartbeat() -> Value {
-        json!({"kind":"heartbeat", "worker_id":"worker", "active_request_id":7})
+        json!({"kind":"heartbeat", "worker_id":"worker","active_request_id":7})
     }
 
     #[test]

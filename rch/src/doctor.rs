@@ -7,6 +7,7 @@ use crate::commands::{
     DoctorCheck, DoctorCheckStatus, DoctorFixApplied, DoctorResponse, DoctorSummary, config_dir,
     load_workers_from_config, send_daemon_command,
 };
+use crate::source_topology_probe::{self, SourceTopologyOutcome, SourceTopologyProbe};
 use crate::state::primitives::IdempotentResult;
 use crate::status_display::query_daemon_full_status;
 use crate::status_types::{
@@ -249,8 +250,8 @@ pub struct DoctorOptions {
 // how to consume, not against aliases of those same live constants.
 const RELIABILITY_DOCTOR_SCHEMA_VERSION: &str =
     rch_common::schema_version(rch_common::SchemaComponent::DoctorReliability);
-const EXPECTED_RELIABILITY_DOCTOR_SCHEMA_VERSION: &str = "1.0.0";
-const EXPECTED_STATUS_SCHEMA_VERSION: &str = "1.0.0";
+const EXPECTED_RELIABILITY_DOCTOR_SCHEMA_VERSION: &str = "1.1.0";
+const EXPECTED_STATUS_SCHEMA_VERSION: &str = "1.1.0";
 const EXPECTED_REPO_UPDATER_CONTRACT_SCHEMA_VERSION: &str = "1.0.0";
 const EXPECTED_PROCESS_TRIAGE_CONTRACT_SCHEMA_VERSION: &str = "1.0.0";
 
@@ -398,10 +399,9 @@ impl ReliabilityCategory {
 /// Each named variant maps to one of the `reliability_*_diagnostics`
 /// probes in `run_reliability_doctor`. Operators triaging a known
 /// symptom can pass `--scope=pressure` (or any subset, comma-separated)
-/// to skip the irrelevant probes — typical 8-probe sweep takes ~2s
-/// against an 8-worker fleet (the ownership fan-out adds one bounded
-/// SSH round-trip per worker, run concurrently), scope=topology is
-/// still ~50ms.
+/// to skip the irrelevant probes. Topology includes a read-only check of the
+/// dispatcher's canonical/alias roots on each worker, with eight concurrent
+/// SSH probes and a nine-second fleet deadline. Ownership also probes workers.
 ///
 /// Naming uses the operator-facing labels per the bead: `convergence`
 /// (not `repo_presence`), `triage` (not `process_debt`), `helpers`
@@ -761,6 +761,8 @@ struct ReliabilityDoctorResponse {
     /// consumers can attribute the unreachability to a specific probe
     /// (e.g., "process_debt: daemon status unavailable"). (t05)
     daemon_unreachable_reasons: Vec<String>,
+    /// Fenced admission state from the same status snapshot used by diagnostics.
+    admission: Option<rch_common::RestartAdmissionResponse>,
     diagnostics: Vec<ReliabilityDiagnostic>,
     summary: ReliabilityDoctorSummary,
     remediation_plan: Vec<ReliabilityRemediationStep>,
@@ -954,6 +956,7 @@ pub async fn run_doctor(ctx: &OutputContext, options: DoctorOptions) -> Result<(
     check_ssh_keys(&mut checks, ctx, &options, &mut fixes_applied);
     check_hooks(&mut checks, ctx, &options, &mut fixes_applied);
     check_daemon(&mut checks, ctx, &options, &mut fixes_applied);
+    let admission = check_admission_health(&mut checks, ctx).await;
     check_cancellation_health(&mut checks, ctx).await;
     check_workers(&mut checks, ctx, &options).await;
     check_telemetry_database(&mut checks, ctx, &options);
@@ -1000,6 +1003,7 @@ pub async fn run_doctor(ctx: &OutputContext, options: DoctorOptions) -> Result<(
                 checks,
                 summary,
                 fixes_applied,
+                admission: admission.as_ref().map(serde_json::to_value).transpose()?,
             },
         ));
     } else {
@@ -1243,6 +1247,7 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
     // Phase 2 — sync file I/O. These are microseconds each and can run
     // on the current thread while the spawned probes are in flight.
     let config_result = if scope.needs_rollout_config()
+        || scope.matches(ReliabilityScope::Topology)
         || scope.matches(ReliabilityScope::Ownership)
         || scope.matches(ReliabilityScope::Triage)
     {
@@ -1253,7 +1258,8 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
     tracing::debug!(
         target: "rch::doctor::config_loads",
         loaded = matches!(config_result.as_ref(), Some(Ok(_))),
-        skipped = !(scope.needs_rollout_config() || scope.matches(ReliabilityScope::Ownership)
+        skipped = !(scope.needs_rollout_config() || scope.matches(ReliabilityScope::Topology)
+            || scope.matches(ReliabilityScope::Ownership)
             || scope.matches(ReliabilityScope::Triage)),
         "doctor.config.load",
     );
@@ -1293,6 +1299,32 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
         }
     } else {
         (None, None)
+    };
+    let requested_source_topology = match config_result.as_ref() {
+        Some(Ok(config)) => source_topology_probe::requested_topology(config),
+        Some(Err(error)) => Err(format!(
+            "cannot load dispatcher topology configuration: {error}"
+        )),
+        None => Err("topology scope not selected".to_string()),
+    };
+    let source_topology_handle = if scope.matches(ReliabilityScope::Topology) {
+        workers
+            .as_ref()
+            .filter(|workers| !workers.is_empty())
+            .map(|workers| {
+                let workers = workers.clone();
+                let requested = requested_source_topology.clone();
+                tokio::spawn(async move {
+                    timed_async_probe("source_topology", async {
+                        Ok::<_, String>(
+                            source_topology_probe::probe_fleet(&workers, &requested).await,
+                        )
+                    })
+                    .await
+                })
+            })
+    } else {
+        None
     };
     // Phase 2.5 — bd-kugfc: the ownership probe needs the loaded worker
     // list, so it spawns after Phase 2 and joins with everything else in
@@ -1351,6 +1383,8 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
         join_isolated_async_probe("repo_convergence", convergence_handle).await;
     let (helper_diags_override, helpers_outcome) =
         join_isolated_blocking_probe("helper_compatibility", helpers_handle).await;
+    let (source_topology_results, source_topology_outcome) =
+        join_isolated_async_probe("source_topology", source_topology_handle).await;
     let (ownership_results, ownership_outcome) = join_ownership_probe(ownership_handle).await;
     let join_elapsed_ms = join_start.elapsed().as_millis() as u64;
     tracing::info!(
@@ -1358,6 +1392,7 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
         daemon = %daemon_outcome.label(),
         repo_convergence = %convergence_outcome.label(),
         helpers = %helpers_outcome.label(),
+        source_topology = %source_topology_outcome.label(),
         join_elapsed_ms,
         "doctor.probes.joined",
     );
@@ -1376,6 +1411,12 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
             workers.as_deref(),
             daemon_status.as_ref(),
             worker_config_error.clone(),
+        ));
+        diagnostics.extend(reliability_source_topology_diagnostics(
+            workers.as_deref(),
+            source_topology_results.as_deref(),
+            &requested_source_topology,
+            source_topology_outcome,
         ));
     }
     if scope.matches(ReliabilityScope::Ownership) {
@@ -1432,6 +1473,15 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
     if scope.runs_schema_probe(options.check_schemas) {
         diagnostics.extend(reliability_schema_compatibility_diagnostics());
     }
+    let admission = daemon_status
+        .as_ref()
+        .and_then(|status| status.admission.clone());
+    if let Some(diagnostic) = admission
+        .as_ref()
+        .and_then(reliability_admission_diagnostic)
+    {
+        diagnostics.push(diagnostic);
+    }
 
     let mode = if options.dry_run {
         ReliabilityDoctorMode::DryRun
@@ -1445,6 +1495,7 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
     // the operator's intent so the executor previews instead of staying inert,
     // and JSON consumers can tell a fix-preview from a plain dry run.
     response.fix_requested = options.fix;
+    response.admission = admission;
     response
 }
 
@@ -2392,6 +2443,61 @@ fn reliability_topology_diagnostics(
     diagnostics
 }
 
+fn reliability_source_topology_diagnostics(
+    workers: Option<&[rch_common::WorkerConfig]>,
+    results: Option<&[SourceTopologyProbe]>,
+    requested: &Result<rch_common::SourceTopology, String>,
+    outcome: ProbeOutcome,
+) -> Vec<ReliabilityDiagnostic> {
+    let Some(workers) = workers else {
+        // The existing workers-config diagnostic reports this failure.
+        return Vec::new();
+    };
+    let fallback = SourceTopologyProbe::unavailable(
+        requested.as_ref().ok(),
+        &format!("namespace probe did not report ({})", outcome.label()),
+    );
+    workers
+        .iter()
+        .enumerate()
+        .map(|(index, worker)| {
+            let probe = results
+                .and_then(|results| results.get(index))
+                .unwrap_or(&fallback);
+            let (severity, code) = match probe.outcome {
+                SourceTopologyOutcome::Compatible => (
+                    ReliabilitySeverity::Pass,
+                    ReliabilityReasonCode::WorkerReady,
+                ),
+                SourceTopologyOutcome::Skipped => (
+                    ReliabilitySeverity::Info,
+                    ReliabilityReasonCode::WorkersConfigured,
+                ),
+                _ => (
+                    ReliabilitySeverity::Warning,
+                    ReliabilityReasonCode::WorkerDegraded,
+                ),
+            };
+            let mut diagnostic = ReliabilityDiagnostic::new(
+                ReliabilityCategory::Topology,
+                "worker_source_topology",
+                severity,
+                format!("Worker {}: {}", worker.id, probe.outcome.summary()),
+                code,
+            )
+            .with_worker(worker.id.to_string())
+            .with_details(probe.describe());
+            if severity == ReliabilitySeverity::Warning {
+                diagnostic = diagnostic.with_remediation(
+                    "rch config show --sources",
+                    format!("rch workers probe {} --json", worker.id),
+                );
+            }
+            diagnostic
+        })
+        .collect()
+}
+
 /// bd-kugfc: build mirror-ownership diagnostics from the per-worker
 /// detection-only probe results.
 ///
@@ -2691,7 +2797,7 @@ fn worker_topology_diagnostic(worker: &WorkerStatusFromApi) -> ReliabilityDiagno
 
     if severity != ReliabilitySeverity::Pass {
         diagnostic = diagnostic.with_remediation(
-            format!("rch workers probe {} --force", worker.id),
+            format!("rch workers probe {}", worker.id),
             "rch status --workers --json",
         );
     }
@@ -3000,6 +3106,35 @@ fn push_opt_display<T: std::fmt::Display>(buf: &mut String, value: Option<T>) {
         }
         None => buf.push_str("unknown"),
     }
+}
+
+fn reliability_admission_diagnostic(
+    admission: &rch_common::RestartAdmissionResponse,
+) -> Option<ReliabilityDiagnostic> {
+    admission.admission_closed.then(|| {
+        ReliabilityDiagnostic::new(
+            ReliabilityCategory::Topology,
+            "daemon_admission",
+            if admission.ownership_failed {
+                ReliabilitySeverity::Critical
+            } else {
+                ReliabilitySeverity::Warning
+            },
+            "Daemon admission is closed; new remote builds cannot start",
+            ReliabilityReasonCode::DaemonAdmissionClosed,
+        )
+        .with_details(crate::status_types::admission_diagnostic_lines(admission).join("; "))
+        .with_remediation(
+            if admission.ownership_failed {
+                "rch daemon logs"
+            } else if admission.shutdown_committed {
+                "rch daemon admission status --json"
+            } else {
+                "rch daemon admission recover"
+            },
+            "rch daemon admission status --json",
+        )
+    })
 }
 
 fn reliability_process_debt_diagnostics(
@@ -3452,6 +3587,7 @@ fn build_reliability_doctor_response(
         scope: scope.as_strings(),
         daemon_unreachable,
         daemon_unreachable_reasons,
+        admission: None,
         diagnostics,
         summary,
         remediation_plan,
@@ -4292,8 +4428,56 @@ fn check_configuration(
         checks.push(result);
     }
 
+    if let Ok(config) = crate::config::load_config() {
+        let result = transfer_exclude_defaults_result(&config.transfer);
+        print_check_result(&result, ctx);
+        checks.push(result);
+    }
+
     if !ctx.is_json() {
         println!();
+    }
+}
+
+/// A configured `[transfer] exclude_patterns` list replaces rch's built-in
+/// defaults, so defaults added later (agent session state in #109, secret
+/// files) never reach a host whose list predates them, and its uploads ship
+/// them to workers (bd-rqjaj). Warn with the omitted defaults by name, except
+/// those listed in `exclude_defaults_acknowledged`.
+fn transfer_exclude_defaults_result(transfer: &rch_common::TransferConfig) -> CheckResult {
+    let missing = transfer.unacknowledged_omitted_default_excludes();
+    if missing.is_empty() {
+        return CheckResult {
+            category: "configuration".to_string(),
+            name: "transfer_excludes".to_string(),
+            status: CheckStatus::Pass,
+            message: "Transfer excludes include every built-in default".to_string(),
+            details: None,
+            suggestion: None,
+            fixable: false,
+            fix_applied: false,
+            fix_message: None,
+        };
+    }
+    CheckResult {
+        category: "configuration".to_string(),
+        name: "transfer_excludes".to_string(),
+        status: CheckStatus::Warning,
+        message: format!(
+            "Custom [transfer] exclude_patterns omits {} built-in default(s)",
+            missing.len()
+        ),
+        details: Some(missing.join(", ")),
+        suggestion: Some(
+            "A configured exclude_patterns list replaces rch's defaults, so these paths are \
+             uploaded to workers (agent state such as .ntm/, secrets such as .env). Add the \
+             ones you do not deliberately sync, remove the list to use the defaults, or list \
+             deliberate omissions in [transfer] exclude_defaults_acknowledged."
+                .to_string(),
+        ),
+        fixable: false,
+        fix_applied: false,
+        fix_message: None,
     }
 }
 
@@ -5594,6 +5778,86 @@ fn evaluate_cancellation_health(
     }
 }
 
+fn evaluate_admission_health(admission: &rch_common::RestartAdmissionResponse) -> CheckResult {
+    CheckResult {
+        category: "daemon".into(),
+        name: "daemon_admission".into(),
+        status: if admission.ownership_failed {
+            CheckStatus::Fail
+        } else if admission.admission_closed {
+            CheckStatus::Warning
+        } else {
+            CheckStatus::Pass
+        },
+        message: if admission.ownership_failed {
+            "Build admission closed by a durable ownership failure".into()
+        } else if admission.shutdown_committed {
+            "Build admission closed for committed daemon shutdown".into()
+        } else if admission.admission_closed {
+            "Build admission paused by maintenance".into()
+        } else {
+            "Daemon confirms build admission is open".into()
+        },
+        details: Some(crate::status_types::admission_diagnostic_lines(admission).join("\n")),
+        suggestion: admission.admission_closed.then(|| {
+            if admission.ownership_failed {
+                "Repair the reported durable ownership storage error. The fault stays latched until process restart; verify automatic shutdown and recovery through the matching supervisor, then check the new daemon incarnation with `rch daemon admission status --json`.".into()
+            } else if admission.shutdown_committed {
+                "Wait for daemon exit/restart, then verify admission on the new daemon incarnation with `rch daemon admission status --json`.".into()
+            } else {
+                "Inspect `rch daemon admission status --json`; use `rch daemon admission recover` after the owner exits or its deadline expires.".into()
+            }
+        }),
+        fixable: false,
+        fix_applied: false,
+        fix_message: None,
+    }
+}
+
+async fn check_admission_health(
+    checks: &mut Vec<CheckResult>,
+    ctx: &OutputContext,
+) -> Option<rch_common::RestartAdmissionResponse> {
+    let socket_path = configured_or_default_socket_path();
+    let (check, admission) = if !socket_path.exists() {
+        (
+            CheckResult {
+                category: "daemon".into(),
+                name: "daemon_admission".into(),
+                status: CheckStatus::Skipped,
+                message: "Daemon socket not present; admission state is unknown".into(),
+                details: Some(socket_path.display().to_string()),
+                suggestion: Some("Start daemon with: rch daemon start".into()),
+                fixable: false,
+                fix_applied: false,
+                fix_message: None,
+            },
+            None,
+        )
+    } else {
+        match crate::commands::query_restart_admission().await {
+            Ok(admission) => (evaluate_admission_health(&admission), Some(admission)),
+            Err(error) => (
+                CheckResult {
+                    category: "daemon".into(),
+                    name: "daemon_admission".into(),
+                    status: CheckStatus::Warning,
+                    message: "Unable to verify daemon admission state".into(),
+                    details: Some(format!("{error:#}")),
+                    suggestion: Some("rch daemon admission status --json".into()),
+                    fixable: false,
+                    fix_applied: false,
+                    fix_message: None,
+                },
+                None,
+            ),
+        }
+    };
+    print_check_result(&check, ctx);
+    checks.push(check);
+    admission
+}
+
 async fn check_cancellation_health(checks: &mut Vec<CheckResult>, ctx: &OutputContext) {
     let style = ctx.theme();
     if !ctx.is_json() {
@@ -5833,10 +6097,49 @@ fn check_claude_code_hook() -> CheckResult {
 // Worker Checks
 // =============================================================================
 
+fn worker_source_topology_check(worker_id: &str, probe: &SourceTopologyProbe) -> CheckResult {
+    let status = match probe.outcome {
+        SourceTopologyOutcome::Compatible => CheckStatus::Pass,
+        SourceTopologyOutcome::Unavailable => CheckStatus::Warning,
+        SourceTopologyOutcome::Skipped => CheckStatus::Skipped,
+        _ => CheckStatus::Fail,
+    };
+    let suggestion = if probe.outcome.is_defect() {
+        Some(format!(
+            "Ask the worker's directory owner to verify the configured canonical/alias mapping; \
+             recheck with 'rch workers probe {worker_id}'. Existing directories are never repaired by this check."
+        ))
+    } else if probe.outcome == SourceTopologyOutcome::Unavailable {
+        Some(format!(
+            "Review dispatcher configuration and SSH access, then run 'rch workers probe {worker_id}'"
+        ))
+    } else {
+        None
+    };
+    CheckResult {
+        category: "workers".to_string(),
+        name: format!("source_topology:{worker_id}"),
+        status,
+        message: format!(
+            "Worker {worker_id}: {}",
+            if probe.outcome.is_defect() {
+                probe.describe()
+            } else {
+                probe.outcome.summary().to_string()
+            }
+        ),
+        details: Some(probe.describe()),
+        suggestion,
+        fixable: false,
+        fix_applied: false,
+        fix_message: None,
+    }
+}
+
 async fn check_workers(
     checks: &mut Vec<CheckResult>,
     ctx: &OutputContext,
-    options: &DoctorOptions,
+    _options: &DoctorOptions,
 ) {
     let style = ctx.theme();
 
@@ -5845,7 +6148,6 @@ async fn check_workers(
         println!();
     }
 
-    // Only check connectivity if verbose mode or explicitly requested
     let workers = match load_workers_from_config() {
         Ok(w) => w,
         Err(_) => {
@@ -5904,12 +6206,12 @@ async fn check_workers(
     print_check_result(&count_result, ctx);
     checks.push(count_result);
 
-    // Only probe workers in verbose mode
-    if options.verbose && !ctx.is_json() {
-        println!(
-            "  {}",
-            style.muted("(use --verbose to probe worker connectivity)")
-        );
+    let requested = source_topology_probe::load_requested_topology();
+    let probes = source_topology_probe::probe_fleet(&workers, &requested).await;
+    for (worker, probe) in workers.iter().zip(&probes) {
+        let result = worker_source_topology_check(worker.id.as_str(), probe);
+        print_check_result(&result, ctx);
+        checks.push(result);
     }
 
     if !ctx.is_json() {
@@ -6100,6 +6402,66 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    /// bd-rqjaj: a custom exclude list that predates newer defaults is named,
+    /// with the omitted patterns; the defaults themselves (or a superset) pass.
+    #[test]
+    fn transfer_exclude_defaults_check_names_omitted_defaults() {
+        let with_patterns = |patterns: Vec<String>| rch_common::TransferConfig {
+            exclude_patterns: patterns,
+            ..Default::default()
+        };
+        let defaults = rch_common::TransferConfig::default().exclude_patterns;
+        assert_eq!(
+            transfer_exclude_defaults_result(&with_patterns(defaults.clone())).status,
+            CheckStatus::Pass
+        );
+        let mut superset = defaults.clone();
+        superset.push("scratch/".to_string());
+        assert_eq!(
+            transfer_exclude_defaults_result(&with_patterns(superset)).status,
+            CheckStatus::Pass
+        );
+
+        // A pre-#109 fleet list: no agent-state or secret excludes.
+        let stale: Vec<String> = ["target/", "*.rlib", "node_modules/", ".beads/"]
+            .iter()
+            .map(|pattern| pattern.to_string())
+            .collect();
+        let result = transfer_exclude_defaults_result(&with_patterns(stale));
+        assert_eq!(result.status, CheckStatus::Warning);
+        let details = result.details.unwrap();
+        for omitted in [".ntm/", ".beads-recovery/", ".env", "credentials.json"] {
+            assert!(
+                details.contains(omitted),
+                "{omitted} missing from {details}"
+            );
+        }
+        for present in ["target/", "node_modules/"] {
+            assert!(
+                !details.split(", ").any(|pattern| pattern == present),
+                "{present} is configured but reported: {details}"
+            );
+        }
+
+        // A deliberate omission (e.g. *.pem/*.key kept syncing for TLS test
+        // fixtures) is acknowledged and stays quiet; anything else still warns.
+        let mut acknowledged = with_patterns(defaults);
+        acknowledged
+            .exclude_patterns
+            .retain(|pattern| pattern != "*.pem" && pattern != "*.key");
+        acknowledged.exclude_defaults_acknowledged = vec!["*.pem".into(), "*.key".into()];
+        assert_eq!(
+            transfer_exclude_defaults_result(&acknowledged).status,
+            CheckStatus::Pass
+        );
+        acknowledged
+            .exclude_patterns
+            .retain(|pattern| pattern != ".env");
+        let result = transfer_exclude_defaults_result(&acknowledged);
+        assert_eq!(result.status, CheckStatus::Warning);
+        assert_eq!(result.details.as_deref(), Some(".env"));
+    }
+
     /// #69: the remedy names the daemon's real socket, shell-quoted.
     #[test]
     fn pin_socket_command_quotes_the_daemon_socket() {
@@ -6275,6 +6637,89 @@ mod tests {
         .expect("daemon status fixture should parse")
     }
 
+    #[test]
+    fn doctor_distinguishes_maintenance_pause_from_a_durable_ownership_fault() {
+        let mut admission = crate::status_types::admission_test_snapshot(true);
+        let check = evaluate_admission_health(&admission);
+        assert_eq!(check.status, CheckStatus::Warning);
+        assert!(check.details.as_ref().unwrap().contains("PID 4242"));
+        assert!(
+            check
+                .details
+                .as_ref()
+                .unwrap()
+                .contains("20000 ms remaining")
+        );
+        assert!(
+            !check.fixable,
+            "doctor must not steal an active maintenance lease"
+        );
+        let diagnostic = reliability_admission_diagnostic(&admission).unwrap();
+        assert_eq!(
+            diagnostic.code,
+            ReliabilityReasonCode::DaemonAdmissionClosed
+        );
+        assert_eq!(diagnostic.severity, ReliabilitySeverity::Warning);
+        assert!(auto_config_flip(diagnostic.code).is_none());
+
+        admission.shutdown_committed = true;
+        let check = evaluate_admission_health(&admission);
+        assert!(check.message.contains("committed daemon shutdown"));
+        assert!(
+            check
+                .suggestion
+                .as_ref()
+                .unwrap()
+                .contains("new daemon incarnation")
+        );
+        assert!(
+            !check
+                .suggestion
+                .as_ref()
+                .unwrap()
+                .contains("admission recover")
+        );
+        let diagnostic = reliability_admission_diagnostic(&admission).unwrap();
+        assert_eq!(
+            diagnostic.remediation_command.as_deref(),
+            Some("rch daemon admission status --json")
+        );
+        admission.shutdown_committed = false;
+
+        admission.maintenance_closed = false;
+        admission.maintenance_owner = None;
+        admission.ownership_failed = true;
+        admission.ownership_error = Some("ENOSPC: failed to persist durable owners".into());
+        let check = evaluate_admission_health(&admission);
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert!(check.message.contains("durable ownership failure"));
+        assert!(check.details.as_ref().unwrap().contains("ENOSPC"));
+        assert!(
+            check
+                .suggestion
+                .as_ref()
+                .unwrap()
+                .contains("latched until process restart")
+        );
+        assert!(
+            check
+                .suggestion
+                .as_ref()
+                .unwrap()
+                .contains("matching supervisor")
+        );
+        let diagnostic = reliability_admission_diagnostic(&admission).unwrap();
+        assert_eq!(diagnostic.severity, ReliabilitySeverity::Critical);
+        assert_eq!(
+            diagnostic.remediation_command.as_deref(),
+            Some("rch daemon logs")
+        );
+
+        let open = crate::status_types::admission_test_snapshot(false);
+        assert_eq!(evaluate_admission_health(&open).status, CheckStatus::Pass);
+        assert!(reliability_admission_diagnostic(&open).is_none());
+    }
+
     // ========================
     // Mirror-ownership diagnostics (bd-kugfc)
     // ========================
@@ -6288,6 +6733,87 @@ mod tests {
             "total_slots": 8
         }))
         .expect("worker config fixture should parse")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_topology_actual_conflict_reaches_both_doctor_reports_without_repair() {
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir().unwrap();
+        let canonical = fixture.path().join("dispatcher-projects");
+        let physical = fixture.path().join("worker-projects");
+        let alias = fixture.path().join("alias");
+        std::fs::create_dir(&canonical).unwrap();
+        std::fs::create_dir(&physical).unwrap();
+        symlink(&physical, &alias).unwrap();
+        let physical_resolved = std::fs::canonicalize(&physical).unwrap();
+        let requested = rch_common::SourceTopology {
+            canonical_root: canonical.to_str().unwrap().to_string(),
+            alias_root: alias.to_str().unwrap().to_string(),
+        };
+        let probe = source_topology_probe::probe_local_for_test(&requested, fixture.path());
+        let normal = worker_source_topology_check("fixture", &probe);
+        assert_eq!(normal.status, CheckStatus::Fail);
+        assert!(normal.message.contains(canonical.to_str().unwrap()));
+        assert!(normal.message.contains(physical_resolved.to_str().unwrap()));
+        assert!(!normal.fixable);
+        assert!(!normal.fix_applied);
+        let diagnostics = reliability_source_topology_diagnostics(
+            Some(&[ownership_worker("fixture")]),
+            Some(&[probe]),
+            &Ok(requested),
+            ProbeOutcome::Ok,
+        );
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].check_name, "worker_source_topology");
+        assert_eq!(diagnostics[0].severity, ReliabilitySeverity::Warning);
+        assert_eq!(diagnostics[0].worker_id.as_deref(), Some("fixture"));
+        assert!(
+            diagnostics[0]
+                .details
+                .as_ref()
+                .unwrap()
+                .contains(physical_resolved.to_str().unwrap())
+        );
+        assert!(auto_config_flip(diagnostics[0].code).is_none());
+        assert_eq!(std::fs::read_link(&alias).unwrap(), physical);
+    }
+
+    #[test]
+    fn source_topology_missing_probe_and_skipped_probe_never_become_passes() {
+        let workers = [ownership_worker("unavailable"), ownership_worker("skipped")];
+        let unavailable = SourceTopologyProbe::unavailable(None, "configuration unavailable");
+        let mut skipped =
+            SourceTopologyProbe::unavailable(None, "Windows namespace does not apply");
+        skipped.outcome = SourceTopologyOutcome::Skipped;
+        assert_eq!(
+            worker_source_topology_check("unavailable", &unavailable).status,
+            CheckStatus::Warning
+        );
+        assert_eq!(
+            worker_source_topology_check("skipped", &skipped).status,
+            CheckStatus::Skipped
+        );
+        let diagnostics = reliability_source_topology_diagnostics(
+            Some(&workers),
+            Some(&[unavailable, skipped]),
+            &Err("invalid config".to_string()),
+            ProbeOutcome::Ok,
+        );
+        assert_eq!(diagnostics[0].severity, ReliabilitySeverity::Warning);
+        assert_eq!(diagnostics[1].severity, ReliabilitySeverity::Info);
+        let timed_out = reliability_source_topology_diagnostics(
+            Some(&workers),
+            None,
+            &Err("invalid config".to_string()),
+            ProbeOutcome::Timeout,
+        );
+        assert_eq!(timed_out.len(), 2);
+        assert!(
+            timed_out
+                .iter()
+                .all(|diagnostic| diagnostic.severity == ReliabilitySeverity::Warning)
+        );
     }
 
     #[test]
@@ -7251,11 +7777,23 @@ mod tests {
         let diagnostics = reliability_schema_compatibility_diagnostics();
 
         assert_eq!(diagnostics.len(), 4);
-        for check_name in [
-            "doctor_reliability",
-            "status",
-            "repo_updater_contract",
-            "process_triage_contract",
+        // Each component has its own pin (#118 moved the reliability doctor
+        // and status schemas to 1.1.0); compare against that pin, not a
+        // shared literal.
+        for (check_name, expected) in [
+            (
+                "doctor_reliability",
+                EXPECTED_RELIABILITY_DOCTOR_SCHEMA_VERSION,
+            ),
+            ("status", EXPECTED_STATUS_SCHEMA_VERSION),
+            (
+                "repo_updater_contract",
+                EXPECTED_REPO_UPDATER_CONTRACT_SCHEMA_VERSION,
+            ),
+            (
+                "process_triage_contract",
+                EXPECTED_PROCESS_TRIAGE_CONTRACT_SCHEMA_VERSION,
+            ),
         ] {
             let diagnostic = diagnostics
                 .iter()
@@ -7270,12 +7808,14 @@ mod tests {
 
             assert_eq!(diagnostic.severity, ReliabilitySeverity::Pass);
             assert_eq!(diagnostic.code, ReliabilityReasonCode::SchemaCompatible);
+            let suffix = format!(" expected={expected}");
             assert!(
                 diagnostic
                     .details
                     .as_deref()
-                    .is_some_and(|details| details.ends_with(" expected=1.0.0")),
-                "{check_name} should compare against this doctor's pinned expected schema version"
+                    .is_some_and(|details| details.ends_with(&suffix)),
+                "{check_name} should compare against this doctor's pinned expected schema version {expected}: {:?}",
+                diagnostic.details
             );
         }
     }
@@ -8037,7 +8577,8 @@ mod tests {
     fn test_doctor_response_serialization() {
         // TEST START: DoctorResponse full serialization
         let response = DoctorResponse {
-            schema_version: "1.0.0".to_string(),
+            schema_version: RELIABILITY_DOCTOR_SCHEMA_VERSION.to_string(),
+            admission: None,
             checks: vec![
                 CheckResult {
                     category: "prerequisites".to_string(),
@@ -8084,7 +8625,8 @@ mod tests {
     fn test_doctor_response_with_fixes() {
         // TEST START: DoctorResponse with applied fixes
         let response = DoctorResponse {
-            schema_version: "1.0.0".to_string(),
+            schema_version: RELIABILITY_DOCTOR_SCHEMA_VERSION.to_string(),
+            admission: None,
             checks: vec![],
             summary: DoctorSummary {
                 total: 1,
