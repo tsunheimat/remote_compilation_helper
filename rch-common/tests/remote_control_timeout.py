@@ -23,6 +23,7 @@ CORE = ((ROOT / "rch-common/src/wkr_locate.sh").read_text() + "\n"
         + Path(os.environ.get("RCH_CONTROL_TEST_PROTOCOL",
                               str(ROOT / "rch-common/src/remote_process.sh"))).read_text())
 SHELL = os.environ.get("RCH_TEST_SHELL", "/bin/sh")
+PRINTF = shutil.which("printf") or "/usr/bin/printf"
 WORKER = os.environ.get("RCH_WKR_BIN", str(ROOT / "target/debug/rch-wkr"))
 # Explicit file loading also works under -I and never writes source bytecode.
 PROTOCOL = runpy.run_path(str(Path(__file__).with_name("remote_process_platform.py")))["PROTOCOL"]
@@ -109,7 +110,7 @@ class ControlTimeout(WithoutTimeout):
             if tool.name != "python3":
                 (native_bin / tool.name).symlink_to(tool)
         self.env["PATH"] = str(native_bin)
-        result = self.run_protocol("rch_control_capture 1s /bin/printf native")
+        result = self.run_protocol(f"rch_control_capture 1s {shlex.quote(PRINTF)} native")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "native")
         self.assert_no_capture_files()
@@ -416,7 +417,7 @@ class DisklessControlCapture(ControlTimeout):
         # rather than only evaluating the standalone function definitions.
         result = self.run_complete_protocol(
             "rch_control_diskless=1\n"
-            "rch_control_capture 2s /bin/printf 'complete protocol\\n\\n'"
+            f"rch_control_capture 2s {shlex.quote(PRINTF)} 'complete protocol\\n\\n'"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "complete protocol\n\n")
@@ -468,7 +469,7 @@ rch_control_diskless=0
 rch_group_state() {
     observed=$(/bin/sh -c '
         command eval "$1" || exit 125
-        rch_control_capture 2s /bin/printf nested-capture
+        rch_control_capture 2s ''' + shlex.quote(PRINTF) + r''' nested-capture
     ' rch-nested "$rch_launch_source") || return 99
     [ "$observed" = nested-capture ] || return 99
     printf 'nested capture completed\n' >&2
@@ -495,7 +496,7 @@ rch_control_diskless=0
 rch_check_procfs_namespace() {
     observed=$(/bin/sh -c '
         command eval "$1" || exit 125
-        rch_control_capture 2s /bin/printf nested-capture
+        rch_control_capture 2s ''' + shlex.quote(PRINTF) + r''' nested-capture
     ' rch-nested "$rch_launch_source") || return 1
     [ "$observed" = nested-capture ] || return 1
     printf 'nested capture completed\n' >&2

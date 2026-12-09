@@ -10506,12 +10506,9 @@ fn test_worker_cache_preparation_survives_cargo_isolation_and_config_guards() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let command = "cargo check --locked";
-    let clean = cargo_target_dir::guard_clean_overlay_cargo_config(
-        command,
-        source.to_str().unwrap(),
-        None,
-    )
-    .unwrap();
+    let clean =
+        cargo_target_dir::guard_clean_overlay_cargo_config(command, source.to_str().unwrap(), None)
+            .unwrap();
     let owned =
         source_fidelity::guard_owned_source_content_cargo_config(command, &[], None).unwrap();
     for command in [command, &clean, &owned] {
