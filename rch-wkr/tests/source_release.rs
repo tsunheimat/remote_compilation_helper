@@ -378,10 +378,11 @@ fn cleanup_pair_ignores_even_valid_cancellation_until_exact_explicit_release() {
 fn unread_diagnostics_cannot_delay_cancellation_lock_yield() {
     let fixture = Fixture::new();
     fixture.record("cancelled", "claim");
-    let (reader, writer) = rustix::pipe::pipe_with(
-        rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-    )
-    .unwrap();
+    let (reader, writer) = rustix::pipe::pipe().unwrap();
+    rustix::io::fcntl_setfd(&reader, rustix::io::FdFlags::CLOEXEC).unwrap();
+    rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::CLOEXEC).unwrap();
+    let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
+    rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
     let block = [b'x'; 4096];
     loop {
         match rustix::io::write(&writer, &block) {

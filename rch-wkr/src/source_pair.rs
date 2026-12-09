@@ -911,14 +911,25 @@ mod unix {
                         .unwrap();
                     }
                     "directory" => std::fs::create_dir(&fixture.owner).unwrap(),
-                    "fifo" => rustix::fs::mknodat(
-                        CWD,
-                        &fixture.owner,
-                        FileType::Fifo,
-                        Mode::from_raw_mode(0o600),
-                        0,
-                    )
-                    .unwrap(),
+                    "fifo" => {
+                        #[cfg(not(target_vendor = "apple"))]
+                        rustix::fs::mknodat(
+                            CWD,
+                            &fixture.owner,
+                            FileType::Fifo,
+                            Mode::from_raw_mode(0o600),
+                            0,
+                        )
+                        .unwrap();
+                        #[cfg(target_vendor = "apple")]
+                        assert!(
+                            std::process::Command::new("/usr/bin/mkfifo")
+                                .arg(&fixture.owner)
+                                .status()
+                                .unwrap()
+                                .success()
+                        );
+                    }
                     _ => unreachable!(),
                 }
                 assert!(fixture.execute("claim", "aaa").is_err(), "{kind}");

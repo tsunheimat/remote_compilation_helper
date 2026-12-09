@@ -252,23 +252,20 @@ done
 [[ "$(cat "$fixture/generic-calls")" == xxx ]]
 printf 'PASS: real Python planning preserves ordinary interpreter argv and exactly-once execution\n'
 
-# Negative control: a genuinely broken interpreter is not an ordinary-tool
+# Negative control: a semantic planner fault is not an ordinary-tool
 # classification under the dispatcher's strict policy. Do not disable the
 # policy just to let a malformed planner fixture pass.
-mkdir -p "$fixture/broken-python"
-printf '#!/bin/sh\n/bin/cat >/dev/null\nexit 19\n' > "$fixture/broken-python/python3"
-chmod +x "$fixture/broken-python/python3"
 before_calls=$(sha256sum "$fixture/generic-calls")
 failed_status=0
-HOME="$generic_home" RCH_FIXTURE_EXECUTIONS="$fixture/generic-calls" \
-    PATH="$generic_home/.rch/shims:$fixture/generic-rch:$fixture/broken-python:$fixture/generic-real:/usr/bin:/bin" \
+HOME="$generic_home" PATH="$runtime_path" RCH_FIXTURE_EXECUTIONS="$fixture/generic-calls" \
+    RCH_INTERNAL_TEST_PLANNER_FAULT="simulated-shim-fault" \
     "$generic_home/.rch/shims/node" "$ordinary_script" 'two words' '' '$(false)' \
     > "$fixture/planner-failure.stdout" 2> "$fixture/planner-failure.stderr" || failed_status=$?
 [[ "$failed_status" -ne 0 && ! -s "$fixture/planner-failure.stdout" ]]
 grep -F 'refusing local execution' "$fixture/planner-failure.stderr"
-grep -F 'semantic planner exited' "$fixture/planner-failure.stderr"
+grep -F 'injected semantic planner fault' "$fixture/planner-failure.stderr"
 [[ "$(sha256sum "$fixture/generic-calls")" == "$before_calls" ]]
-# Restoring the real interpreter must restore the exact ordinary-tool result,
+# Clearing the planner fault must restore the exact ordinary-tool result,
 # not leave a bypass or refusal cached from the previous failed request.
 HOME="$generic_home" PATH="$runtime_path" RCH_FIXTURE_EXECUTIONS="$fixture/generic-calls" \
     "$generic_home/.rch/shims/node" "$ordinary_script" 'two words' '' '$(false)' > "$fixture/planner-recovered.stdout"

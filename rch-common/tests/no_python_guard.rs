@@ -233,8 +233,8 @@ const RETAINED_FORK_SOURCES: &[RetainedForkSource] = &[
     },
     RetainedForkSource {
         path: "scripts/install_shim_unit_test.sh",
-        extra: 16,
-        sha256: "7ad29d23ee2be6b5c84163378b6e0ff8fa431bbd7a0a2a652b935487bbac1a23",
+        extra: 12,
+        sha256: "86f3cc359959d18ca1698b0f5ec980e9e5a47d8749245495533dc86ac57c0f65",
     },
     RetainedForkSource {
         path: "scripts/lib/e2e_common.sh",

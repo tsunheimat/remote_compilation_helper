@@ -5076,14 +5076,18 @@ printf 'legacy identity escaped its fence\n' > "$marker"
         // Reserve setup may contend before the metadata lock is acquired.
         // Once the winner releases that lease, its claim must still exclude the loser.
         if failure.status.code() == Some(74) {
-            let busy = format!(
+            let lease_busy = format!(
                 "RCH_RECOVERY_RESERVE_UNSAFE {}: recovery lease busy",
+                registry.display()
+            );
+            let init_busy = format!(
+                "RCH_RECOVERY_RESERVE_UNSAFE {}: reserve initialization busy",
                 registry.display()
             );
             assert!(
                 String::from_utf8_lossy(&failure.stderr)
                     .lines()
-                    .any(|line| line == busy),
+                    .any(|line| line == lease_busy || line == init_busy),
                 "{failure:?}"
             );
             failure = test_source_intent(&registry, &roots, loser, "acquire").await;

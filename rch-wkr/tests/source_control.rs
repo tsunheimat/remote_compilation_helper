@@ -432,11 +432,18 @@ fn ignored_and_blocked_sigchld_do_not_auto_reap_guardian() {
     assert_eq!(running.out, b"owned");
 }
 
+fn cloexec_pipe() -> (rustix::fd::OwnedFd, rustix::fd::OwnedFd) {
+    let (read, write) = rustix::pipe::pipe().unwrap();
+    rustix::io::fcntl_setfd(&read, rustix::io::FdFlags::CLOEXEC).unwrap();
+    rustix::io::fcntl_setfd(&write, rustix::io::FdFlags::CLOEXEC).unwrap();
+    (read, write)
+}
+
 #[test]
 fn stalled_diagnostic_delivery_never_releases_readiness() {
     // Pipe capacities differ by host. Fill this actual stderr description to
     // EAGAIN first, so even a small diagnostic must encounter backpressure.
-    let (_read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+    let (_read, write) = cloexec_pipe();
     let original = rustix::fs::fcntl_getfl(&write).unwrap();
     nonblocking(&write);
     loop {
@@ -489,10 +496,8 @@ fn stalled_diagnostic_delivery_never_releases_readiness() {
 #[test]
 fn delivery_restores_callers_shared_output_flags_on_success_and_refusal() {
     for program in ["printf owned\n", "printf invalid\n"] {
-        let (_stdout_read, stdout_write) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
-        let (_stderr_read, stderr_write) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let (_stdout_read, stdout_write) = cloexec_pipe();
+        let (_stderr_read, stderr_write) = cloexec_pipe();
         let out_flags = rustix::fs::fcntl_getfl(&stdout_write).unwrap();
         let err_flags = rustix::fs::fcntl_getfl(&stderr_write).unwrap();
         let child = Command::new(worker())
@@ -531,7 +536,7 @@ fn delivery_restores_callers_shared_output_flags_on_success_and_refusal() {
 
 #[test]
 fn stalled_readiness_delivery_is_bounded_and_restores_flags() {
-    let (_read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+    let (_read, write) = cloexec_pipe();
     let original = rustix::fs::fcntl_getfl(&write).unwrap();
     nonblocking(&write);
     loop {

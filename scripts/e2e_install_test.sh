@@ -171,8 +171,9 @@ if [[ -n "${LAUNCHCTL_LOG:-}" ]]; then
 fi
 
 if [[ "${1:-}" == "list" ]]; then
+    printf 'PID\tStatus\tLabel\n'
     if [[ -n "${LAUNCHCTL_LIST_OUTPUT:-}" ]]; then
-        echo "${LAUNCHCTL_LIST_OUTPUT}"
+        printf '%s\n' "${LAUNCHCTL_LIST_OUTPUT}"
     fi
     exit 0
 fi
@@ -1153,7 +1154,7 @@ test_launchd_unit_generation() {
     mkdir -p "$install_dir" "$config_dir"
 
     local output
-    output=$(LAUNCHCTL_LOG="$launchctl_log" LAUNCHCTL_LIST_OUTPUT="com.rch.daemon" run_install_case "$install_dir" "$config_dir" "$tarball" "--install-service" "" "false" "$stub_bin" "" "ok" "$home_dir") || true
+    output=$(LAUNCHCTL_LOG="$launchctl_log" run_install_case "$install_dir" "$config_dir" "$tarball" "--install-service" "" "false" "$stub_bin" "" "ok" "$home_dir") || true
 
     if [[ -f "$plist_file" ]]; then
         pass "Launchd plist created"
@@ -1218,12 +1219,23 @@ test_launchd_unit_generation() {
         fail "Expected launchctl load call"
     fi
 
-    if [[ -f "$launchctl_log" ]] && grep -q "launchctl unload" "$launchctl_log"; then
-        pass "launchctl unload called when existing service present"
+    # Existing loaded launchd service must be retained without unloading or overwriting.
+    local existing_home="$TEST_DIR/launchd_existing_home"
+    local existing_install="$TEST_DIR/launchd_existing_install/bin"
+    local existing_config="$existing_home/.config/rch"
+    local existing_plist="$existing_home/Library/LaunchAgents/com.rch.daemon.plist"
+    local existing_launchctl_log="$TEST_DIR/launchctl_existing.log"
+
+    mkdir -p "$existing_install" "$existing_config" "$(dirname "$existing_plist")"
+    printf '%s\n' "EXISTING PLIST" > "$existing_plist"
+    output=$(LAUNCHCTL_LOG="$existing_launchctl_log" LAUNCHCTL_LIST_OUTPUT=$'4242\t0\tcom.rch.daemon' run_install_case "$existing_install" "$existing_config" "$tarball" "--install-service" "" "false" "$stub_bin" "" "ok" "$existing_home") || true
+
+    if grep -Fxq "EXISTING PLIST" "$existing_plist" && [[ -f "$existing_launchctl_log" ]] && ! grep -q "launchctl unload" "$existing_launchctl_log" && ! grep -q "launchctl load" "$existing_launchctl_log"; then
+        pass "Existing launchd service retained without unload or overwrite"
     else
         log "  launchctl log:"
-        [[ -f "$launchctl_log" ]] && sed -n '1,200p' "$launchctl_log" || true
-        fail "Expected launchctl unload call (existing service simulated)"
+        [[ -f "$existing_launchctl_log" ]] && sed -n '1,200p' "$existing_launchctl_log" || true
+        fail "Expected existing launchd service to be retained without unload/load"
     fi
 
     # Negative path: --no-service should not create plist

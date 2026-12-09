@@ -1675,14 +1675,25 @@ mod tests {
                 match kind {
                     "symlink" => symlink(&victim, &path).unwrap(),
                     "hardlink" => fs::hard_link(&victim, &path).unwrap(),
-                    "fifo" => rustix::fs::mknodat(
-                        rustix::fs::CWD,
-                        &path,
-                        FileType::Fifo,
-                        Mode::from_raw_mode(0o600),
-                        0,
-                    )
-                    .unwrap(),
+                    "fifo" => {
+                        #[cfg(not(target_vendor = "apple"))]
+                        rustix::fs::mknodat(
+                            rustix::fs::CWD,
+                            &path,
+                            FileType::Fifo,
+                            Mode::from_raw_mode(0o600),
+                            0,
+                        )
+                        .unwrap();
+                        #[cfg(target_vendor = "apple")]
+                        assert!(
+                            std::process::Command::new("/usr/bin/mkfifo")
+                                .arg(&path)
+                                .status()
+                                .unwrap()
+                                .success()
+                        );
+                    }
                     _ => {
                         fs::write(&path, b"private protocol is unavailable").unwrap();
                         fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();

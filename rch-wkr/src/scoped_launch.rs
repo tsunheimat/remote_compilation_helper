@@ -330,8 +330,17 @@ mod unix {
 
     fn kill_owned_session() -> ! {
         let pid = rustix::process::getpid();
-        if pid.as_raw_nonzero().get() > 1 && rustix::process::getpgrp() == pid {
-            let _ = rustix::process::kill_process_group(pid, Signal::KILL);
+        if pid.as_raw_nonzero().get() > 1
+            && rustix::process::getpgrp() == pid
+            && rustix::process::kill_process_group(pid, Signal::KILL).is_ok()
+        {
+            // On Darwin, `kill(-pgid, SIGKILL)` from a worker thread can return
+            // before asynchronous signal delivery terminates the process. Do
+            // not race into `exit(REFUSED)` after a successful group SIGKILL.
+            let _ = rustix::process::kill_process(pid, Signal::KILL);
+            for _ in 0..10 {
+                thread::sleep(Duration::from_millis(50));
+            }
         }
         // A failed signal is an unavailable cleanup proof, never success.
         std::process::exit(REFUSED);

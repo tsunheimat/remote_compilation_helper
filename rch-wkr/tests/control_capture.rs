@@ -1444,7 +1444,9 @@ fn refused_operations_do_not_wait_for_inherited_diagnostic_pipe_capacity() {
                 .arg(&release);
             command
         };
-        let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        rustix::io::fcntl_setfd(&reader, rustix::io::FdFlags::CLOEXEC).unwrap();
+        rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::CLOEXEC).unwrap();
         let original_flags = rustix::fs::fcntl_getfl(&writer).unwrap();
         rustix::fs::fcntl_setfl(&writer, original_flags | rustix::fs::OFlags::NONBLOCK).unwrap();
         let mut filled = 0;

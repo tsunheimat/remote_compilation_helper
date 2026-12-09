@@ -711,8 +711,9 @@ fn already_expired_absolute_rpc_deadline_prevents_even_workload_shell_exec() {
     let owner = tempfile::tempdir().unwrap();
     let input = owner.path().join("expired.program");
     std::fs::write(&input, b"exit 0\n").unwrap();
-    let (receipt_read, receipt_write) =
-        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+    let (receipt_read, receipt_write) = rustix::pipe::pipe().unwrap();
+    rustix::io::fcntl_setfd(&receipt_read, rustix::io::FdFlags::CLOEXEC).unwrap();
+    rustix::io::fcntl_setfd(&receipt_write, rustix::io::FdFlags::CLOEXEC).unwrap();
     let inherited = rustix::io::fcntl_dupfd_cloexec(&receipt_write, 64).unwrap();
     rustix::io::fcntl_setfd(&inherited, rustix::io::FdFlags::empty()).unwrap();
     let mut child = Command::new("/bin/sh")
