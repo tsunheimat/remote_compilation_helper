@@ -635,6 +635,7 @@ mod tests {
             .arg("-c")
             .arg(cmd)
             .env("TMPDIR", &private_tmp)
+            .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
             .output()
             .expect("run sweep script under sh")
     }

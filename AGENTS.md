@@ -48,15 +48,27 @@ Python is not on every worker (on Windows `python3` is the Microsoft Store stub)
 embedded Python program is a latent pool outage, and it puts load-bearing protocol logic outside
 the compiler, clippy and the Rust test suite.
 
+**Owner decision, 2026-12-09:** "Preserve existing fork integrations with exact, frozen
+exceptions and reject new Python use." The sole exceptions are the explicit retained-fork
+tables in `rch-common/tests/no_python_guard.rs`, reconciled against fork `083f244b` and merge
+`e949dcd0`: existing classifier/test references, host integration and local packaging/E2E
+entry points. The three retained host assets are bound to exact paths and complete file
+hashes. Rust/shell exceptions bind the complete ordered interpreter-bearing line sequence.
+These exceptions do not authorize new paths, new interpreter calls, changed interpreter
+arguments or additions to an existing snapshot. Do not refresh a hash to admit such growth.
+Porting or removing old use must lower or remove its exception; retaining an unused `.py`
+file still requires RULE 1 permission before deletion.
+
 **Worker-side logic goes in an `rch-wkr` subcommand** (it is deployed to every worker), or in plain
 POSIX sh when it is trivial. Shell snippets locate the binary with
 `rch_common::wkr_locate::WKR_LOCATE_SHELL` and refuse with a clear marker when the deployed
 `rch-wkr` is too old. They never fall back to anything else.
 
-Enforced by `rch-common/tests/no_python_guard.rs`, which counts Python in every `.rs` and `.sh`
-file (the shell scripts are embedded with `include_str!`) and counts `.py` files. Its `PORT_DEBT`
-table and `PY_FILES_DEBT` record the Python that remains from before this rule. They may only
-shrink: a port lowers or removes its entry in the same commit. **Never add or raise an entry**, and
+Enforced by `rch-common/tests/no_python_guard.rs`, which scans every `.rs` and `.sh` file
+(the shell scripts are embedded with `include_str!`) and inventories exact `.py` paths. Its
+`PORT_DEBT` table and `PY_FILES_DEBT` record upstream debt separately from the owner's frozen
+fork exceptions. Upstream debt limits are unchanged or lower. Both sets may only shrink:
+a port lowers or removes its entry in the same commit. **Never add or raise an entry**, and
 never weaken the guard to land a change. A `.py` file that a port leaves unused is still a file:
 RULE 1 applies, so list it for JE with the exact `git rm` command instead of deleting it.
 

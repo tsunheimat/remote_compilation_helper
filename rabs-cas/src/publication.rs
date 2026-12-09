@@ -751,7 +751,7 @@ pub fn process_offer_resolving(
     if let Some(snapshot) = &offer.evidence.incremental_snapshot {
         closure.push(&snapshot.0);
     }
-    for object in closure {
+    for &object in &closure {
         if !store.object_located(object)? {
             return Err(OfferRefusal::IncompleteObjectClosure {
                 missing: digest_key(object),
@@ -798,6 +798,18 @@ pub fn process_offer_resolving(
             }
         })?;
 
+    // The manifest itself is the pin root. The canonical observation stream
+    // can be a stored transcript or just a projection digest. Protect its
+    // bytes when stored, without requiring synthetic streams to have a blob.
+    let mut retained_objects: Vec<_> = closure
+        .into_iter()
+        .filter(|object| *object != &offer.manifest_id.0)
+        .cloned()
+        .collect();
+    if store.object_located(&offer.canonical_observations)? {
+        retained_objects.push(offer.canonical_observations.clone());
+    }
+
     // 8. Same-key candidates: divergence taxonomy, never overwrite.
     if let Some(committed_key) = store.published_manifest_key(&offer.manifest.action_key)? {
         store
@@ -812,6 +824,7 @@ pub fn process_offer_resolving(
                     &offer.authority,
                     &committed_key,
                     &offer.evidence_id.0,
+                    &retained_objects,
                     &own_monotonic_now_ms,
                 )
                 .map_err(lease_refusal)?;
@@ -843,6 +856,7 @@ pub fn process_offer_resolving(
             attempt_id,
             pin_id,
             seq,
+            &retained_objects,
             &own_monotonic_now_ms,
         )?;
         return Ok(PublicationOutcome::Quarantined(quarantine));
@@ -855,6 +869,7 @@ pub fn process_offer_resolving(
         descriptor_digest: offer.manifest.canonical_descriptor_digest.clone(),
         manifest_digest: offer.manifest_id.0.clone(),
         evidence_digest: offer.evidence_id.0.clone(),
+        retained_objects,
         winner_generation: generation_id,
         winner_attempt: attempt_id,
         result_kind: result_kind_to_tag(offer.manifest.result_kind),
@@ -1235,6 +1250,7 @@ fn quarantine_divergence(
     attempt_id: u128,
     pin_id: u128,
     seq: u64,
+    retained_objects: &[TypedDigest],
     own_monotonic_now_ms: &dyn Fn() -> u64,
 ) -> Result<DivergenceQuarantine, OfferRefusal> {
     let action_key = digest_key(&offer.manifest.action_key);
@@ -1267,20 +1283,8 @@ fn quarantine_divergence(
     // 3. Preserve the losing candidate: reachability edges from its
     // manifest to everything it references, then a durable pin rooted at
     // the manifest so GC preserves the whole candidate closure.
-    store.add_object_edge(
-        &offer.manifest_id.0,
-        &offer.evidence_id.0,
-        "divergence-candidate",
-    )?;
-    if let Some(root) = &offer.manifest.artifact_bundle_root {
-        store.add_object_edge(&offer.manifest_id.0, &root.0, "divergence-candidate")?;
-    }
-    for output in &offer.manifest.logical_outputs {
-        store.add_object_edge(
-            &offer.manifest_id.0,
-            &output.object.0,
-            "divergence-candidate",
-        )?;
+    for object in retained_objects {
+        store.add_object_edge(&offer.manifest_id.0, object, "divergence-candidate")?;
     }
     store.create_pin(
         pin_id,
@@ -1691,6 +1695,7 @@ mod tests {
                         result_kind: ResultKindTag::Success,
                         pin_id: pin,
                         pin_owner: "coordinator".to_owned(),
+                        retained_objects: Vec::new(),
                         provisional_ancestors: ancestors,
                     },
                 )
@@ -3677,6 +3682,7 @@ mod tests {
                 result_kind: ResultKindTag::Success,
                 pin_id: 900,
                 pin_owner: "coordinator".to_owned(),
+                retained_objects: Vec::new(),
                 provisional_ancestors: Vec::new(),
             };
             let before = store.differential_snapshot().unwrap();

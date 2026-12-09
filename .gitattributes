@@ -1,3 +1,9 @@
 
 # Use bd merge for beads JSONL files
 .beads/issues.jsonl merge=beads
+
+# The owner's retained host-asset exceptions bind the exact source bytes.
+# Keep those bytes stable when a Windows checkout otherwise enables CRLF.
+/rch/src/agent/hermes_plugin.py text eol=lf
+/scripts/package_ci_components.py text eol=lf
+/scripts/validate_remote_execution.py text eol=lf

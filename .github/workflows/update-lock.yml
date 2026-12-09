@@ -17,7 +17,7 @@ on:
       - 'rch-common/src/process_identity.rs'
       - '.github/workflows/update-lock.yml'
   # The copied stable manifest is a separate build graph from workspace CI.
-  # Exercise relevant changes before merge, not only after main is updated.
+  # Exercise relevant ownership changes before merge.
   pull_request:
     paths:
       - 'rch/src/update/lock.rs'
@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, windows-latest, macos-14]
+        runner: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     defaults:
@@ -62,11 +62,10 @@ jobs:
           persist-credentials: false
       - name: Install Rust tools
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      # Copy exact production code, including the real process observer and
-      # UpdateError types. No simulated PID/lock implementation is substituted.
-      # Unix additionally exercises the actual shutdown client against owned
-      # Unix-socket fixtures. This is not full installation/fleet qualification.
-      - name: Compile and exercise real cross-process ownership and shutdown
+      # Copy the production lock, process observer and UpdateError types.
+      # Unix daemon-shutdown tests run through the actual rch crate in ci.yml,
+      # where their daemon admission and maintenance-fence dependencies exist.
+      - name: Compile and exercise real cross-process ownership
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/update-lock-tests"
@@ -76,18 +75,6 @@ jobs:
           cp rch-common/src/process_identity.rs "$work/src/"
           printf 'extern crate self as rch_common;\npub mod process_identity;\npub mod update;\n' > "$work/src/lib.rs"
           printf 'pub mod types;\npub mod lock;\n' > "$work/src/update/mod.rs"
-          if [ "$RUNNER_OS" != Windows ]; then
-            cp rch/src/update/install/daemon_shutdown.rs "$work/src/daemon_shutdown.rs"
-            cat >> "$work/src/lib.rs" <<'RS'
-          mod daemon_shutdown;
-          pub async fn stop_daemon(path: &std::path::Path, drain_timeout: std::time::Duration) -> Result<bool, String> {
-              daemon_shutdown::stop(path, drain_timeout).await
-          }
-          pub async fn start_daemon(command: std::process::Command, path: &std::path::Path, version: Option<&str>) -> Result<(), String> {
-              daemon_shutdown::start(command, path, version).await
-          }
-          RS
-          fi
           cat > "$work/Cargo.toml" <<'TOML'
           [package]
           name = "rch-update-lock-validation"
@@ -100,7 +87,6 @@ jobs:
           thiserror = "2"
           tempfile = "3.25"
           uuid = { version = "1", features = ["v4"] }
-          tokio = { version = "1.49.0", features = ["full"] }
           # Linux process-identity observation also calls rustix. A transitive
           # copy of rustix in another dependency cannot satisfy this import.
           [target.'cfg(unix)'.dependencies]
@@ -115,14 +101,13 @@ jobs:
           cd "$work"
           cargo test -- --nocapture 2>&1 | tee "$evidence/tests.log"
           cargo clippy --all-targets -- -D warnings 2>&1 | tee "$evidence/clippy.log"
-      - name: Check update-lock and shutdown formatting
+      - name: Check update-lock formatting
         if: success() || failure()
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/update-lock-evidence"
           rustfmt --edition 2024 --emit stdout < rch/src/update/lock.rs > "$RUNNER_TEMP/update-lock-evidence/lock.formatted.rs"
-          rustfmt --edition 2024 --emit stdout < rch/src/update/install/daemon_shutdown.rs > "$RUNNER_TEMP/update-lock-evidence/shutdown.formatted.rs"
-          rustfmt --edition 2024 --check rch/src/update/lock.rs rch/src/update/install/daemon_shutdown.rs
+          rustfmt --edition 2024 --check rch/src/update/lock.rs
       - uses: actions/upload-artifact@v4
         if: always()
         with:

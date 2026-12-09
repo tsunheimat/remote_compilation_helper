@@ -40,10 +40,11 @@ fn namespace_supported() -> bool {
     ok
 }
 
-fn link_or_copy(src: &std::path::Path, dst: &std::path::Path) {
-    if std::fs::hard_link(src, dst).is_err() {
-        std::fs::copy(src, dst).unwrap();
-    }
+fn copy_toolchain_file(src: &std::path::Path, dst: &std::path::Path) {
+    // Other fixtures can prepare and release the same host toolchain while a
+    // capture retains its inode stamps. Hard links would change those stamps
+    // in every fixture when another link is created or removed.
+    std::fs::copy(src, dst).unwrap();
 }
 
 fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
@@ -57,7 +58,7 @@ fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
     std::fs::create_dir_all(root.join("bin")).unwrap();
     std::fs::create_dir_all(root.join("lib")).unwrap();
     let rustc_src = host_toolchain.join("bin/rustc");
-    link_or_copy(&rustc_src, &root.join("bin/rustc"));
+    copy_toolchain_file(&rustc_src, &root.join("bin/rustc"));
 
     let vv = std::process::Command::new(&rustc_src)
         .arg("-vV")
@@ -77,7 +78,7 @@ fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
         if (name_str.starts_with("librustc_driver-") || name_str.starts_with("libLLVM"))
             && entry.file_type().unwrap().is_file()
         {
-            link_or_copy(&entry.path(), &root.join("lib").join(&name));
+            copy_toolchain_file(&entry.path(), &root.join("lib").join(&name));
         }
     }
 
@@ -92,7 +93,7 @@ fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
             && !name_str.starts_with("libproc_macro-")
             && entry.file_type().unwrap().is_file()
         {
-            link_or_copy(&entry.path(), &root.join(&rel_target_lib).join(&name));
+            copy_toolchain_file(&entry.path(), &root.join(&rel_target_lib).join(&name));
         }
     }
     let rel_target_bin = format!("lib/rustlib/{host_triple}/bin");
@@ -101,10 +102,60 @@ fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
         if src_tool.is_file() {
             let dst_tool = root.join(&rel_target_bin).join(rel_tool);
             std::fs::create_dir_all(dst_tool.parent().unwrap()).unwrap();
-            link_or_copy(&src_tool, &dst_tool);
+            copy_toolchain_file(&src_tool, &dst_tool);
         }
     }
     staged
+}
+
+#[test]
+fn later_fixture_preparation_does_not_mutate_a_retained_toolchain() {
+    use rabs_sandbox::toolchain_dataset::{ToolchainLimits, fingerprint_toolchain, open_toolchain};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let host = tempfile::tempdir().unwrap();
+    let target_lib = "lib/rustlib/x86_64-fixture-linux-gnu/lib/libstd-fixture.rlib";
+    let files = ["bin/rustc", "lib/librustc_driver-fixture.so", target_lib];
+    for relative in files {
+        let path = host.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"fixture library").unwrap();
+    }
+    std::fs::write(
+        host.path().join("bin/rustc"),
+        "#!/bin/sh\nprintf 'host: x86_64-fixture-linux-gnu\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        host.path().join("bin/rustc"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let first = stage_minimal_rustc(host.path());
+    let limits = ToolchainLimits::default();
+    let identity = fingerprint_toolchain(first.path(), &limits, || false).unwrap();
+    let retained = open_toolchain(first.path(), &identity, &limits, || false).unwrap();
+    let second = stage_minimal_rustc(host.path());
+    retained.verify(|| false).unwrap();
+    for relative in files {
+        let metadata = |root: &std::path::Path| {
+            let metadata = std::fs::metadata(root.join(relative)).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        assert_ne!(metadata(host.path()), metadata(first.path()));
+        assert_ne!(metadata(first.path()), metadata(second.path()));
+        assert_eq!(
+            std::fs::read(first.path().join(relative)).unwrap(),
+            std::fs::read(second.path().join(relative)).unwrap(),
+        );
+    }
+    std::fs::write(second.path().join(target_lib), b"different fixture bytes").unwrap();
+    retained.verify(|| false).unwrap();
+    assert_eq!(
+        std::fs::read(first.path().join(target_lib)).unwrap(),
+        b"fixture library"
+    );
 }
 
 #[test]

@@ -12,7 +12,8 @@
         "--json",
         "--out-dir",
         "-C embed-bitcode",
-        "-C metadata"
+        "-C metadata",
+        "-C strip"
       ],
       "error_format": "json",
       "json": ["artifacts", "diagnostic-rendered-ansi", "future-incompat", "unused-externs-silent"]

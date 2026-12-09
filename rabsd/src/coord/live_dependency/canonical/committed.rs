@@ -8,6 +8,7 @@
 //! Their empty or nonempty metadata never becomes a dependency witness.
 
 use super::{CanonicalPaths, ordinary_absolute};
+#[cfg(target_os = "linux")]
 use crate::coord::canonical_local::RestoredTargetProvenance;
 use crate::coord::live::CoordLive;
 use crate::coord::live_dependency::remote::{QualifiedImmutableDependencyLeaf, RemoteValidation};
@@ -966,6 +967,7 @@ impl CanonicalPaths {
     /// Only a completely restored private target can re-establish installation
     /// witnesses. Historical rows never supply a file generation or authority:
     /// both are acquired now, before Cargo can use any restored output.
+    #[cfg(target_os = "linux")]
     pub(crate) fn rehydrate_committed_outputs(
         &self,
         coordinator: &Arc<CoordLive>,
@@ -1732,6 +1734,7 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
     fn restored_owner(
         paths: &CanonicalPaths,
         seeds: CommittedOutputSeeds,
@@ -1803,6 +1806,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn restored_terminal_completions_never_grant_dependency_producer_authority() {
         for policy in [
             TerminalCompletionPolicy::Leaf,
@@ -1892,6 +1896,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn terminal_completion_restore_and_final_barriers_recheck_every_revocation_scope() {
         for policy in [
             TerminalCompletionPolicy::Leaf,
@@ -2056,6 +2061,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn revoked_terminal_restore_never_partially_admits_the_valid_producer_inventory() {
         let fixture = WorkspaceLineageFixture::new();
         let producer = fixture.commit_metadata_leaf(
@@ -2162,12 +2168,17 @@ mod tests {
             error.contains(&digest_key(&before.manifest.action_key)),
             "{error}"
         );
-        let next = paths();
-        install_bytes(&next, &after, "libupstream.rmeta", b"");
-        next.rehydrate_committed_outputs(&fixture.coord, restored_owner(&next, seeds), &|| false)
+        #[cfg(target_os = "linux")]
+        {
+            let next = paths();
+            install_bytes(&next, &after, "libupstream.rmeta", b"");
+            next.rehydrate_committed_outputs(&fixture.coord, restored_owner(&next, seeds), &|| {
+                false
+            })
             .unwrap();
-        next.verify_completed_producers(&fixture.coord, &|| false)
-            .unwrap();
+            next.verify_completed_producers(&fixture.coord, &|| false)
+                .unwrap();
+        }
     }
 
     #[test]
@@ -2406,6 +2417,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn restored_committed_parents_reestablish_consumer_witnesses_under_new_authority() {
         for immutable in [false, true] {
             for archive in [false, true] {
@@ -2526,6 +2538,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn empty_search_metadata_keeps_exact_observation_across_restoration_without_a_producer() {
         let fixture = WorkspaceLineageFixture::new();
         let offer = fixture.commit_leaf(
@@ -2665,6 +2678,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn restored_committed_output_failure_never_partially_registers_the_seed() {
         for fault in [
             "changed",
@@ -2734,6 +2748,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn restored_committed_output_rechecks_transitive_ancestor_revocation() {
         let fixture = WorkspaceLineageFixture::new();
         let ancestor = fixture.commit_metadata_leaf(
@@ -2782,6 +2797,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn restored_dependency_dags_keep_their_policy_and_recheck_transitive_quarantine() {
         for policy in [
             CommittedDependencyPolicy::ImmutableDagMetadata,
@@ -3160,27 +3176,30 @@ mod tests {
             seeds.is_empty(),
             "matching a published CAS object must not discover installation authority"
         );
-        let restored = paths();
-        install_bytes(&restored, &offer, "libupstream.rmeta", METADATA);
-        assert_eq!(
-            restored
-                .rehydrate_committed_outputs(
-                    &fixture.coord,
-                    restored_owner(&restored, seeds),
-                    &|| false,
-                )
-                .unwrap(),
-            0
-        );
-        assert!(
-            restored
-                .capture_committed_inputs(
-                    &fixture.coord,
-                    observed(&restored, false),
-                    CommittedDependencyPolicy::WorkspaceMetadata,
-                )
-                .is_err()
-        );
+        #[cfg(target_os = "linux")]
+        {
+            let restored = paths();
+            install_bytes(&restored, &offer, "libupstream.rmeta", METADATA);
+            assert_eq!(
+                restored
+                    .rehydrate_committed_outputs(
+                        &fixture.coord,
+                        restored_owner(&restored, seeds),
+                        &|| false,
+                    )
+                    .unwrap(),
+                0
+            );
+            assert!(
+                restored
+                    .capture_committed_inputs(
+                        &fixture.coord,
+                        observed(&restored, false),
+                        CommittedDependencyPolicy::WorkspaceMetadata,
+                    )
+                    .is_err()
+            );
+        }
         let metadata = installed.path.clone();
         register(&original, &fixture, &offer, &[installed]).unwrap();
         let replacement = metadata.with_extension("replacement");

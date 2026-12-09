@@ -291,6 +291,7 @@ fn raw_capture_preserves_contract_drift() {
             "diagnostic-rendered-ansi",
         ),
         log.replace("--json=", "--rabs-contract-probe\u{1f}--json="),
+        log.replace("--json=", "-C\u{1f}strip=debuginfo\u{1f}--json="),
     ] {
         assert_ne!(baseline, parse_contract(&changed, env));
     }
@@ -303,6 +304,48 @@ fn raw_capture_preserves_contract_drift() {
         format!("{env}CARGO_NET_RETRY\n"),
     ] {
         assert_ne!(baseline, parse_contract(log, &changed));
+    }
+}
+
+#[test]
+fn cargo_lint_and_strip_options_preserve_their_action_identity() {
+    // Cargo 1.100 emits the unused-crate lint and its JSON mode. Newer
+    // nightlies also strip build-script debuginfo. The accepted fingerprints
+    // must retain these semantics through the production invocation parser.
+    let args = [
+        "rustc",
+        "--crate-name",
+        "build_script_build",
+        "--crate-type=bin",
+        "--force-warn=unused_crate_dependencies",
+        "--json=artifacts,diagnostic-rendered-ansi,future-incompat,unused-externs-silent",
+        "--error-format=json",
+        "-Cstrip=debuginfo",
+        "build.rs",
+    ]
+    .map(str::to_string);
+    let observed = rabs_key::invocation::parse(&args, None).unwrap();
+    assert_eq!(observed.lints.len(), 1);
+    assert_eq!(observed.lints[0].level, "force-warn");
+    assert_eq!(observed.lints[0].name, "unused_crate_dependencies");
+    assert_eq!(
+        observed.codegen,
+        [("strip".to_string(), Some("debuginfo".to_string()))]
+    );
+    assert!(observed.passthrough.contains(&args[5]));
+    assert!(observed.passthrough.contains(&args[6]));
+    for (index, replacement) in [
+        (4, "--force-warn=dead_code"),
+        (
+            5,
+            "--json=artifacts,diagnostic-rendered-ansi,future-incompat",
+        ),
+        (7, "-Cstrip=none"),
+    ] {
+        let mut changed = args.clone();
+        changed[index] = replacement.to_string();
+        let changed = rabs_key::invocation::parse(&changed, None).unwrap();
+        assert_ne!(observed.canonical_bytes(), changed.canonical_bytes());
     }
 }
 

@@ -217,6 +217,7 @@ fn make_servable(st: &mut SqlMetadataStore<RusqliteEngine>, key: &TypedDigest) {
                 result_kind: ResultKindTag::Success,
                 pin_id: 40,
                 pin_owner: "coordinator".to_owned(),
+                retained_objects: Vec::new(),
                 provisional_ancestors: Vec::new(),
             },
         )
@@ -662,6 +663,7 @@ fn l009_cross_worker_sampling_promotes_and_failure_demotes() {
                 result_kind: ResultKindTag::Success,
                 pin_id: 40,
                 pin_owner: "coordinator".to_owned(),
+                retained_objects: Vec::new(),
                 provisional_ancestors: Vec::new(),
             },
         )

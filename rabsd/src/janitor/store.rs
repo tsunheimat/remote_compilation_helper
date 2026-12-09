@@ -467,6 +467,8 @@ pub fn mount_and_reconcile(cas_root: &Path) -> Result<LiveCas, String> {
     let filesystem = OsFilesystem::new(vec![layout.root().to_path_buf()], &claimed)?;
     let report =
         reconcile_startup(&mut store, &filesystem).map_err(|e| format!("reconcile: {e:?}"))?;
+    crate::coord::live::recover_publication_edges(&mut store)
+        .map_err(|e| format!("publication reachability: {e:?}"))?;
 
     Ok(LiveCas {
         store: Mutex::new(store),

@@ -341,6 +341,7 @@ fn producer_publication_must_bind_the_loaded_manifests_action_identity() {
                         result_kind: ResultKindTag::Success,
                         pin_id: 987_654,
                         pin_owner: "corrupt-pointer-fixture".into(),
+                        retained_objects: Vec::new(),
                         provisional_ancestors: Vec::new(),
                     },
                 )
@@ -407,6 +408,7 @@ fn already_visited_producer_does_not_hide_a_different_consumption_edge() {
                         result_kind: ResultKindTag::Success,
                         pin_id: 987_655,
                         pin_owner: "inconsistent-lineage-fixture".into(),
+                        retained_objects: Vec::new(),
                         provisional_ancestors: vec![ProvisionalAncestorRow {
                             producer_action_key: digest_key(&a.manifest.action_key),
                             role: "materializable".into(),

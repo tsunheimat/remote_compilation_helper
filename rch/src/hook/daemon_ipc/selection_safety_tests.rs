@@ -136,9 +136,15 @@ async fn failures_before_connect_do_not_invent_unconfirmed_ownership() {
     // another test can fork between creation and drop, retaining a connectable
     // socket until exec despite CLOEXEC. Publish the closed socket from a
     // dedicated child, and wait for that sole owner to exit before querying it.
-    let output = std::process::Command::new("python3")
-        .args(["-I", "-S", "-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); s.close()"])
-        .arg(&refused).output().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "hook::daemon_ipc::selection_safety_tests::closed_socket_fixture_child",
+            "--test-threads=1",
+        ])
+        .env("RCH_SELECTION_CLOSED_SOCKET_FIXTURE", &refused)
+        .output()
+        .unwrap();
     assert!(output.status.success(), "closed-socket fixture: {output:?}");
     assert!(refused.exists());
     for path in [&missing, &refused] {
@@ -181,6 +187,15 @@ async fn failures_before_connect_do_not_invent_unconfirmed_ownership() {
             }
         }
     }
+}
+
+#[test]
+fn closed_socket_fixture_child() {
+    let Some(path) = std::env::var_os("RCH_SELECTION_CLOSED_SOCKET_FIXTURE") else {
+        return;
+    };
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    drop(listener);
 }
 
 #[tokio::test]

@@ -730,6 +730,8 @@ pub struct PublicationRow {
     /// Winning attempt's evidence-bundle digest (recorded in the SAME
     /// transaction as the publication pointer; H011).
     pub evidence_digest: TypedDigest,
+    /// Objects in the validated offer that the publication pin must retain.
+    pub retained_objects: Vec<TypedDigest>,
     /// Winning generation id.
     pub winner_generation: u128,
     /// Winning attempt id.
@@ -1377,6 +1379,7 @@ pub trait RabsMetadataStore {
         authority: &AttemptAuthority,
         manifest_key: &str,
         evidence: &TypedDigest,
+        retained_objects: &[TypedDigest],
         own_monotonic_now_ms: &dyn Fn() -> u64,
     ) -> Result<(), StoreError>;
 
@@ -2816,6 +2819,24 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
         Ok(())
     }
 
+    fn retain_publication_objects(
+        engine: &mut E,
+        manifest_key: &str,
+        objects: &[TypedDigest],
+    ) -> Result<(), StoreError> {
+        for object in objects {
+            engine.execute(
+                "INSERT OR IGNORE INTO object_edges (parent_key, child_key, kind) \
+                 VALUES (?1, ?2, 'publication')",
+                &[
+                    SqlValue::Text(manifest_key.to_owned()),
+                    SqlValue::Text(digest_key(object)),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     fn append_evidence_row(
         engine: &mut E,
         action: &TypedDigest,
@@ -3984,6 +4005,11 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                     SqlValue::Text(digest_key(&row.action_key)),
                 ],
             )?;
+            Self::retain_publication_objects(
+                engine,
+                &digest_key(&row.manifest_digest),
+                &row.retained_objects,
+            )?;
             // The verified provisional-ancestor lineage, SAME transaction
             // (H028; I32): a dependent's later commit walks these rows as
             // durable truth.
@@ -4028,6 +4054,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         authority: &AttemptAuthority,
         manifest_key: &str,
         evidence: &TypedDigest,
+        retained_objects: &[TypedDigest],
         own_monotonic_now_ms: &dyn Fn() -> u64,
     ) -> Result<(), StoreError> {
         self.intern(evidence.domain);
@@ -4041,6 +4068,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                 authority.action_generation.generation_id.0,
                 authority.attempt_id.0,
             )?;
+            Self::retain_publication_objects(engine, manifest_key, retained_objects)?;
             Self::require_live_attempt(engine, authority, own_monotonic_now_ms)
         })
     }
@@ -8402,6 +8430,7 @@ mod tests {
             result_kind: ResultKindTag::Success,
             pin_id: pin,
             pin_owner: "coordinator".to_owned(),
+            retained_objects: Vec::new(),
             provisional_ancestors: Vec::new(),
         }
     }

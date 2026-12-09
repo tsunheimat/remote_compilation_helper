@@ -10,7 +10,11 @@ on:
       - 'rch-common/tests/remote_supervised_platform.py'
       - 'rch-common/tests/remote_process_platform.py'
       - 'rch-common/tests/remote_control_timeout.py'
-      - 'rch-wkr/src/main.rs'
+      - 'rch-common/src/wkr_locate*'
+      - 'rch-wkr/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
       - 'rch/src/transfer.rs'
       - '.github/workflows/remote-process-platform.yml'
   push:
@@ -23,7 +27,11 @@ on:
       - 'rch-common/tests/remote_supervised_platform.py'
       - 'rch-common/tests/remote_process_platform.py'
       - 'rch-common/tests/remote_control_timeout.py'
-      - 'rch-wkr/src/main.rs'
+      - 'rch-common/src/wkr_locate*'
+      - 'rch-wkr/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
       - 'rch/src/transfer.rs'
       - '.github/workflows/remote-process-platform.yml'
   workflow_dispatch:
@@ -48,6 +56,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      RCH_WKR_BIN: ${{ github.workspace }}/target/debug/rch-wkr
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,7 +67,10 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - name: Compile native worker identity helper
-        run: cargo build --locked -p rch-wkr
+        run: |
+          cargo build --locked -p rch-wkr --bin rch-wkr --target-dir "$GITHUB_WORKSPACE/target"
+          test -x "$RCH_WKR_BIN"
+          "$RCH_WKR_BIN" --version
       - name: Exercise actual identity and full shell lifecycle
         run: |
           export PATH="$PWD/target/debug:$PATH"

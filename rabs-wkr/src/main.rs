@@ -2559,22 +2559,8 @@ where
                             }
                         }
                         Some("canonical-exec") => {
-                            let parsed = (|| {
-                                let request = parse_exec_request(&value)?;
-                                validate_execution_selection(&request, report, dependency_mode)?;
-                                if let Some(slots) = rabs_sandbox::cargo_artifacts::nextest::fresh_execution_slots(&value)
-                                    .map_err(|error| error.to_string())?
-                                    && slots > report.slots
-                                {
-                                    return Err(format!("nextest execution requires {slots} slots but worker capacity is {}", report.slots));
-                                }
-                                if let Some(execution) = rabs_sandbox::cargo_artifacts::test_threads::requested(&value)
-                                    .map_err(|error| error.to_string())?
-                                {
-                                    execution.execution_slots(report.slots).map_err(|error| error.to_string())?;
-                                }
-                                Ok(request)
-                            })().and_then(|mut request| {
+                            let parsed = parse_exec_request(&value).and_then(|mut request| {
+                                validate_negotiated_selection(&request, report, dependency_mode)?;
                                 // A different request or a worker-local execute
                                 // cannot orphan the staged owner and its clock.
                                 input_deadline.execution_request(&value, toolchain_transfer_enabled)?;
@@ -2607,43 +2593,58 @@ where
                                 Ok((request, timeout, artifacts, lease)) => {
                                     let id = request.request_id;
                                     input_deadline.check()?;
-                                    let refusal = match journal.as_deref_mut() {
-                                        // Fingerprint the ORIGINAL request, not the
-                                        // execution projection's private staging path.
-                                        Some(journal) => journal.admit(&value, timeout)
-                                            .map_err(|error| format!("persist execution admission: {error}"))?,
+                                    // Durable ownership still fences retries on a
+                                    // recovery-only host. This check never grants
+                                    // admission; execution capability checks and
+                                    // the mutating admit call both remain below.
+                                    let refusal = match journal.as_deref() {
+                                        Some(journal) => journal.admission_refusal(&value, timeout)
+                                            .map_err(|error| format!("inspect execution admission: {error}"))?,
                                         None => None,
                                     };
                                     if let Some(reason) = refusal {
                                         request_error(Some(id), reason)
+                                    } else if let Err(reason) = validate_execution_requirements(&request, &value, report, dependency_mode) {
+                                        request_error(Some(id), &reason)
                                     } else {
-                                        let (source, toolchain) = take_execution_inputs(&value,
-                                            &mut source_transfer, &mut toolchain_transfer, &input_deadline,
-                                            journal.as_deref_mut())?;
-                                        match launch(request, timeout, artifacts, source, toolchain, lease) {
-                                            Ok(task) => {
-                                                // Both input owners now belong to
-                                                // process/drain lifetime. Only the
-                                                // execution timeout/lease applies.
-                                                input_deadline.execution_inputs_consumed();
-                                                last_admitted = Some(id); active = Some(task); continue;
-                                            }
-                                            Err(error) => {
-                                                let proven_unstarted = unstarted_launch_proof(&error)
-                                                    .is_some_and(|proof| proof.matches(id));
-                                                if let Some(journal) = journal.as_deref_mut() {
-                                                    journal.finish(id, &serde_json::json!({
-                                                        "kind": "error", "request_id": id,
-                                                        "reason": "execution-start-failed", "execution_may_have_run": !proven_unstarted,
-                                                    }), proven_unstarted).map_err(|error| format!("persist launch failure: {error}"))?;
-                                                }
-                                                if proven_unstarted {
-                                                    // The constructor consumed and dropped both
-                                                    // staged owners without starting an executor.
-                                                    // Do not keep their old upload clock armed.
+                                        let refusal = match journal.as_deref_mut() {
+                                            // Fingerprint the ORIGINAL request, not the
+                                            // execution projection's private staging path.
+                                            Some(journal) => journal.admit(&value, timeout)
+                                                .map_err(|error| format!("persist execution admission: {error}"))?,
+                                            None => None,
+                                        };
+                                        if let Some(reason) = refusal {
+                                            request_error(Some(id), reason)
+                                        } else {
+                                            let (source, toolchain) = take_execution_inputs(&value,
+                                                &mut source_transfer, &mut toolchain_transfer, &input_deadline,
+                                                journal.as_deref_mut())?;
+                                            match launch(request, timeout, artifacts, source, toolchain, lease) {
+                                                Ok(task) => {
+                                                    // Both input owners now belong to
+                                                    // process/drain lifetime. Only the
+                                                    // execution timeout/lease applies.
                                                     input_deadline.execution_inputs_consumed();
+                                                    last_admitted = Some(id); active = Some(task); continue;
                                                 }
-                                                request_error(Some(id), &format!("execution start: {error}"))
+                                                Err(error) => {
+                                                    let proven_unstarted = unstarted_launch_proof(&error)
+                                                        .is_some_and(|proof| proof.matches(id));
+                                                    if let Some(journal) = journal.as_deref_mut() {
+                                                        journal.finish(id, &serde_json::json!({
+                                                            "kind": "error", "request_id": id,
+                                                            "reason": "execution-start-failed", "execution_may_have_run": !proven_unstarted,
+                                                        }), proven_unstarted).map_err(|error| format!("persist launch failure: {error}"))?;
+                                                    }
+                                                    if proven_unstarted {
+                                                        // The constructor consumed and dropped both
+                                                        // staged owners without starting an executor.
+                                                        // Do not keep their old upload clock armed.
+                                                        input_deadline.execution_inputs_consumed();
+                                                    }
+                                                    request_error(Some(id), &format!("execution start: {error}"))
+                                                }
                                             }
                                         }
                                     }
@@ -3303,10 +3304,7 @@ fn dependency_context_selection(
     }
 }
 
-/// Bind every new execution to its selected and measured namespace before
-/// durable admission. A recovery session may retrieve sealed results without
-/// selecting any execution profile; it cannot use that to launch a command.
-fn validate_execution_selection(
+fn validate_negotiated_selection(
     request: &CanonicalExecRequest,
     report: &rabs_wkr::session::CapabilityReport,
     selected: Option<DependencySelection>,
@@ -3334,9 +3332,49 @@ fn validate_execution_selection(
         (None, Some(_)) => {
             Err("dependency session requires its negotiated execution context".to_owned())
         }
-        (None, None) if report.canonical_namespace => Ok(()),
-        (None, None) => Err("canonical namespace unavailable".to_owned()),
+        (None, None) => Ok(()),
     }
+}
+
+/// Bind every new execution to its selected and measured namespace before
+/// durable admission. A recovery session may retrieve sealed results without
+/// selecting any execution profile; it cannot use that to launch a command.
+fn validate_execution_selection(
+    request: &CanonicalExecRequest,
+    report: &rabs_wkr::session::CapabilityReport,
+    selected: Option<DependencySelection>,
+) -> Result<(), String> {
+    validate_negotiated_selection(request, report, selected)?;
+    if request.dependency_context.is_none() && !report.canonical_namespace {
+        return Err("canonical namespace unavailable".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_execution_requirements(
+    request: &CanonicalExecRequest,
+    original: &serde_json::Value,
+    report: &rabs_wkr::session::CapabilityReport,
+    selected: Option<DependencySelection>,
+) -> Result<(), String> {
+    validate_execution_selection(request, report, selected)?;
+    if let Some(slots) = rabs_sandbox::cargo_artifacts::nextest::fresh_execution_slots(original)
+        .map_err(|error| error.to_string())?
+        && slots > report.slots
+    {
+        return Err(format!(
+            "nextest execution requires {slots} slots but worker capacity is {}",
+            report.slots
+        ));
+    }
+    if let Some(execution) = rabs_sandbox::cargo_artifacts::test_threads::requested(original)
+        .map_err(|error| error.to_string())?
+    {
+        execution
+            .execution_slots(report.slots)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn parse_timeout(value: &serde_json::Value) -> Result<Duration, String> {
@@ -6392,9 +6430,11 @@ mod tests {
         wire.frame(artifact_request(90));
         wire.frame(serde_json::json!({"kind": "request-status", "request_id": 90}));
         wire.close();
+        let mut unavailable = report();
+        unavailable.canonical_namespace = false;
         wait(drive_session(
             &mut wire,
-            &report(),
+            &unavailable,
             false,
             Some(&mut journal),
             false,
@@ -6408,6 +6448,94 @@ mod tests {
         );
         assert_eq!(peer.replies()[1]["status"], "unknown");
         assert_eq!(journal.high_water(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_namespace_keeps_durable_refusals_and_never_admits_fresh_work() {
+        for retained in [false, true] {
+            let root = private_root();
+            if retained {
+                leave_retained_result(root.path(), 100);
+            } else {
+                let mut journal =
+                    WorkerJournal::open(root.path(), "session-test", "coord").unwrap();
+                journal
+                    .admit(&request(100), DEFAULT_EXECUTION_TIMEOUT)
+                    .unwrap();
+            }
+            let mut journal = WorkerJournal::open(root.path(), "session-test", "coord").unwrap();
+            let before = std::fs::read(root.path().join("requests.json")).unwrap();
+            let original = if retained {
+                artifact_request(100)
+            } else {
+                request(100)
+            };
+            let mut changed = original.clone();
+            changed["args"] = serde_json::json!(["different"]);
+            let mut wire = Wire::default();
+            let peer = wire.clone();
+            wire.frame(original);
+            wire.frame(changed);
+            wire.frame(request(101));
+            wire.close();
+            let mut unavailable = report();
+            unavailable.canonical_namespace = false;
+            wait(drive_session(
+                &mut wire,
+                &unavailable,
+                false,
+                Some(&mut journal),
+                true,
+                |_, _, _| panic!("unavailable execution must not launch"),
+                pressure,
+            ))
+            .unwrap();
+            let replies = peer.replies();
+            assert_eq!(replies[0]["reason"], "durable-request-already-admitted");
+            assert_eq!(replies[1]["reason"], "durable-request-conflict");
+            assert_eq!(
+                replies[2]["reason"],
+                if retained {
+                    "retained-result-unacknowledged"
+                } else {
+                    "prior-execution-uncertain"
+                }
+            );
+            assert_eq!(
+                std::fs::read(root.path().join("requests.json")).unwrap(),
+                before
+            );
+        }
+
+        let root = private_root();
+        let mut journal = WorkerJournal::open(root.path(), "session-test", "coord").unwrap();
+        let before = std::fs::read(root.path().join("requests.json")).unwrap();
+        let mut wire = Wire::default();
+        let peer = wire.clone();
+        wire.frame(request(101));
+        wire.close();
+        let mut unavailable = report();
+        unavailable.canonical_namespace = false;
+        wait(drive_session(
+            &mut wire,
+            &unavailable,
+            false,
+            Some(&mut journal),
+            true,
+            |_, _, _| panic!("unavailable execution must not launch"),
+            pressure,
+        ))
+        .unwrap();
+        assert_eq!(
+            peer.replies()[0]["reason"],
+            "canonical namespace unavailable"
+        );
+        assert_eq!(journal.high_water(), None);
+        assert_eq!(
+            std::fs::read(root.path().join("requests.json")).unwrap(),
+            before
+        );
     }
 
     #[cfg(unix)]

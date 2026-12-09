@@ -314,7 +314,6 @@ fn snapshot_writer(arguments: &[OsString]) -> std::io::Result<i32> {
 
 #[cfg(unix)]
 fn capture(arguments: &[OsString]) -> std::io::Result<i32> {
-    use std::fs::File;
     use std::io::{self, Read as _, Write as _};
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Command, Stdio};
@@ -372,14 +371,13 @@ fn capture(arguments: &[OsString]) -> std::io::Result<i32> {
     // closes only our private descriptors; inherited witnesses such as fd 8
     // retain their original open descriptions in the command. No process_group
     // or setsid call may move either process outside the enclosing timeout.
-    let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+    let (mut reader, writer) = io::pipe()?;
     let mut child = Command::new(program)
         .args(&arguments[2..])
         .stdin(Stdio::null())
         .stdout(Stdio::from(writer.try_clone()?))
         .stderr(Stdio::from(writer))
         .spawn()?;
-    let mut reader = File::from(reader);
     let mut output = Vec::with_capacity(limit.min(8192));
     let mut invalid_output = false;
     let mut buffer = [0_u8; 8192];

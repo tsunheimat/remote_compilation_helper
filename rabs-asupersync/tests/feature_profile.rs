@@ -62,7 +62,7 @@ fn asupersync_uses_the_minimal_profile() {
          is a reviewed rabs-profile change (bead A004); line: {dep_line}"
     );
     assert!(
-        dep_line.contains("rev = \"78b64636e99fea4ea2d868096576021dd3b8e519\""),
+        dep_line.contains("rev = \"17f7bed01973e5f1df1db10d978d21f04f5bfd0b\""),
         "pin drift: the revision must match ADR 007's current pin; \
          line: {dep_line}"
     );
@@ -85,8 +85,8 @@ fn check_consumer_pin(consumer: &str, source: &str) -> Result<usize, String> {
             continue;
         }
         edges += 1;
-        if !(line.contains("version = \"=0.5.0\"")
-            && line.contains("rev = \"78b64636e99fea4ea2d868096576021dd3b8e519\"")
+        if !(line.contains("version = \"=0.7.0\"")
+            && line.contains("rev = \"17f7bed01973e5f1df1db10d978d21f04f5bfd0b\"")
             && line.contains("git = \"https://github.com/Dicklesworthstone/asupersync.git\""))
         {
             return Err(format!(
@@ -123,9 +123,9 @@ fn pin_guard_rejects_drift_in_production_and_optional_dev_edges() {
         .find(|line| line.starts_with("asupersync ="))
         .unwrap();
     for (original, changed) in [
-        ("=0.5.0", "=0.5.1"),
+        ("=0.7.0", "=0.7.1"),
         (
-            "78b64636e99fea4ea2d868096576021dd3b8e519",
+            "17f7bed01973e5f1df1db10d978d21f04f5bfd0b",
             "0000000000000000000000000000000000000000",
         ),
         (

@@ -394,6 +394,45 @@ impl Fixture {
         }
     }
 
+    fn wait_for_restart_recovery(&self, job: &Job, previous: &Value) -> Value {
+        let original_attempt = previous["attempt"].as_u64().unwrap();
+        self.wait_for(job, Duration::from_secs(15), |status| {
+            for field in [
+                "worker",
+                "worker_spki_sha256",
+                "address",
+                "request_id",
+                "request_sha256",
+                "bundle",
+                "delivery",
+                "output",
+                "automatic_recoveries",
+            ] {
+                assert_eq!(status[field], previous[field], "{field}: {status}");
+            }
+            assert_eq!(status["execution_may_have_run"], true);
+            assert!(status["listen_address"].is_null(), "{status}");
+            assert_eq!(status["recovery_pending"], false);
+            if status["mode"] == "execute" {
+                assert_eq!(status["state"], "uncertain");
+                assert_eq!(status["attempt"], original_attempt);
+                return false;
+            }
+            // Startup gives the retained result a new local recovery owner.
+            // That owner temporarily publishes Running while checking receipts,
+            // and cannot dispatch a worker. Observe its terminal state before
+            // testing that clients leave the settled record unchanged.
+            assert_eq!(status["mode"], "recover-local");
+            assert_eq!(status["attempt"], original_attempt + 1);
+            assert_eq!(status["recovery_origin_attempt"], original_attempt);
+            assert!(matches!(
+                status["state"].as_str(),
+                Some("running" | "uncertain")
+            ));
+            status["state"] == "uncertain"
+        })
+    }
+
     fn prepare(&self, number: u64, native: bool) -> Job {
         self.prepare_with_allocation(number, native, false)
     }
@@ -687,7 +726,7 @@ fn pooled_cli_builds_use_idle_workers_and_keep_placement_after_client_and_daemon
     daemon.crash();
     assert!(!second_client.wait(Duration::from_secs(15)).success());
     let mut restarted = fixture.daemon();
-    let uncertain = fixture.status(&second);
+    let uncertain = fixture.wait_for_restart_recovery(&second, &running);
     assert_eq!(uncertain["state"], "uncertain");
     for field in [
         "worker",
@@ -695,7 +734,6 @@ fn pooled_cli_builds_use_idle_workers_and_keep_placement_after_client_and_daemon
         "address",
         "request_id",
         "request_sha256",
-        "attempt",
     ] {
         assert_eq!(uncertain[field], running[field], "{field}");
     }
@@ -784,12 +822,15 @@ fn allocated_cli_job_keeps_its_bound_request_after_daemon_restart() {
     assert!(read_log(&client.stdout).is_empty());
 
     let mut restarted = fixture.daemon();
-    let recovered = fixture.status(&job);
+    let recovered = fixture.wait_for_restart_recovery(&job, &running);
     assert_eq!(recovered["state"], "uncertain");
     assert_eq!(recovered["execution_may_have_run"], true);
     assert_eq!(recovered["request_id"], running["request_id"]);
     assert_eq!(recovered["request_sha256"], running["request_sha256"]);
-    assert_eq!(recovered["attempt"], running["attempt"]);
+    assert_eq!(
+        recovered["attempt"],
+        running["attempt"].as_u64().unwrap() + 1
+    );
     assert_eq!(fs::read(job.bundle.join("request.json")).unwrap(), template);
     let mut command = fixture.command();
     command.args(["--job-wait", &job.id, "5"]);
@@ -884,7 +925,7 @@ fn killed_daemon_preserves_uncertainty_and_never_redispatches_on_restart() {
     assert_ne!(original_address.port(), 0);
     daemon.crash();
     let mut restarted = fixture.daemon();
-    let recovered = fixture.status(&job);
+    let recovered = fixture.wait_for_restart_recovery(&job, &before);
     assert_eq!(recovered["state"], "uncertain");
     assert_eq!(recovered["execution_may_have_run"], true);
     assert_eq!(recovered["request_sha256"], before["request_sha256"]);
@@ -897,6 +938,8 @@ fn killed_daemon_preserves_uncertainty_and_never_redispatches_on_restart() {
         let status = fixture.status(&job);
         assert_eq!(status["state"], "uncertain");
         assert_eq!(status["request_sha256"], before["request_sha256"]);
+        assert_eq!(status["attempt"], recovered["attempt"]);
+        assert_eq!(status["mode"], "recover-local");
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!job.delivery.exists());

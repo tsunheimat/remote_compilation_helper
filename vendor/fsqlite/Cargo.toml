@@ -1,0 +1,78 @@
+# Local source patch of the published fsqlite 0.6.0 facade.
+# Package/dependency/feature metadata comes from its normalized manifest;
+# standalone integration-test and benchmark targets are not vendored.
+# See PATCHES.md for provenance, changes, and retirement requirements.
+[package]
+name = "fsqlite"
+version = "0.6.0"
+edition = "2024"
+description = "Public API facade"
+license-file = "LICENSE"
+readme = "README.md"
+repository = "https://github.com/Dicklesworthstone/frankensqlite"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+resolver = "2"
+
+[lib]
+name = "fsqlite"
+path = "src/lib.rs"
+
+[features]
+default = ["native", "linux-asupersync-uring", "json", "fts5", "rtree", "icu", "misc"]
+native = ["dep:asupersync", "asupersync?/full-runtime", "dep:stacker", "fsqlite-types/native", "fsqlite-core/native", "fsqlite-vfs/native", "dep:fsqlite-wal", "fsqlite-wal/native"]
+wasm = ["fsqlite-types/wasm", "fsqlite-core/wasm", "fsqlite-vfs/wasm"]
+linux-asupersync-uring = ["native", "fsqlite-core/linux-asupersync-uring", "fsqlite-vfs/linux-asupersync-uring"]
+json = ["dep:fsqlite-ext-json", "fsqlite-core/ext-json"]
+fts5 = ["dep:fsqlite-ext-fts5", "fsqlite-core/ext-fts5"]
+fts3 = ["dep:fsqlite-ext-fts3"]
+rtree = ["dep:fsqlite-ext-rtree", "fsqlite-core/ext-rtree"]
+session = ["dep:fsqlite-ext-session"]
+icu = ["dep:fsqlite-ext-icu", "fsqlite-core/ext-icu"]
+misc = ["dep:fsqlite-ext-misc", "fsqlite-core/ext-misc"]
+async-api = ["native", "dep:asupersync", "dep:futures-lite"]
+raptorq = []
+mvcc = []
+bench-internals = ["fsqlite-core/bench-internals", "fsqlite-pager/bench-internals"]
+
+[dependencies]
+asupersync = { version = "0.7.0", optional = true, default-features = false }
+bitflags = { version = "2.13", features = ["serde"] }
+futures-lite = { version = "2.6.1", optional = true }
+fsqlite-types = { version = "0.6.0", default-features = false }
+fsqlite-error = "0.6.0"
+fsqlite-core = { version = "0.6.0", default-features = false }
+fsqlite-func = "0.6.0"
+fsqlite-vfs = { version = "0.6.0", default-features = false }
+fsqlite-wal = { version = "0.6.0", default-features = false, optional = true }
+fsqlite-ext-json = { version = "0.6.0", optional = true }
+fsqlite-ext-fts5 = { version = "0.6.0", optional = true }
+fsqlite-ext-fts3 = { version = "0.6.0", optional = true }
+fsqlite-ext-rtree = { version = "0.6.0", optional = true }
+fsqlite-ext-session = { version = "0.6.0", optional = true }
+fsqlite-ext-icu = { version = "0.6.0", optional = true }
+fsqlite-ext-misc = { version = "0.6.0", optional = true }
+fsqlite-parser = "0.6.0"
+fsqlite-ast = "0.6.0"
+tracing = "0.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+stacker = { version = "0.1", optional = true }
+
+[dev-dependencies]
+asupersync = { version = "0.7.0", default-features = false, features = ["test-internals"] }
+fsqlite-ast = "0.6.0"
+fsqlite-func = "0.6.0"
+fsqlite-pager = { version = "0.6.0", default-features = false }
+fsqlite-wal = { version = "0.6.0", default-features = false }
+rand = "0.10"
+rusqlite = { version = "0.41.1", features = ["bundled", "backup", "functions", "collation", "window"] }
+sha2 = "0.11"
+tempfile = "3.27"
+
+[lints.rust]
+unsafe_code = "forbid"

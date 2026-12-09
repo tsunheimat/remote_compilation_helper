@@ -190,6 +190,54 @@ fn dependency_update_proposals_remain_without_automatic_merging() {
     }
 }
 
+#[test]
+fn native_protocol_jobs_build_and_bind_the_candidate_worker() {
+    let root = repo_root().join(".github/workflows");
+    for (file, job, first_test) in [
+        ("ci.yml", "test", "Run tests"),
+        (
+            "durable-execution.yml",
+            "supervisor-recovery",
+            "Compile the actual formatter and exercise owned processes",
+        ),
+        (
+            "remote-process-platform.yml",
+            "native-identity",
+            "Exercise actual identity and full shell lifecycle",
+        ),
+    ] {
+        let workflow = document(&root.join(file));
+        let job = &workflow["jobs"][job];
+        assert_eq!(
+            job["env"]["RCH_WKR_BIN"].as_str(),
+            Some("${{ github.workspace }}/target/debug/rch-wkr"),
+            "{file} must bind an absolute worker path from this checkout"
+        );
+        let steps = job["steps"].as_sequence().unwrap();
+        let build = steps
+            .iter()
+            .position(|step| {
+                step["run"].as_str().is_some_and(|run| {
+                    run.lines()
+                        .any(|line| line.trim().starts_with("cargo build --locked -p rch-wkr "))
+                })
+            })
+            .unwrap_or_else(|| panic!("{file} must build the current worker"));
+        let first_test = steps
+            .iter()
+            .position(|step| step["name"].as_str() == Some(first_test))
+            .unwrap();
+        assert!(
+            build < first_test,
+            "{file} must build before native fixtures"
+        );
+        let build = steps[build]["run"].as_str().unwrap();
+        assert!(build.contains("--bin rch-wkr"));
+        assert!(build.contains("--target-dir \"$GITHUB_WORKSPACE/target\""));
+        assert!(build.contains("test -x \"$RCH_WKR_BIN\""));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn actual_ci_aggregate_rejects_failed_cancelled_skipped_and_missing_required_results() {

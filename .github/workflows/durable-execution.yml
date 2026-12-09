@@ -9,6 +9,10 @@ on:
       - 'rch/src/transfer.rs'
       - 'rch/src/hook/source_claim_registry.sh'
       - 'rch-common/src/stale_target_reap.rs'
+      - 'rch-common/src/wkr_locate*'
+      - 'rch-wkr/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'scripts/tests/test_durable_execution.py'
       - 'scripts/test_source_claim_registry.py'
       - 'scripts/tests/test_source_claim_registry.py'
@@ -20,6 +24,10 @@ on:
       - 'rch/src/transfer.rs'
       - 'rch/src/hook/source_claim_registry.sh'
       - 'rch-common/src/stale_target_reap.rs'
+      - 'rch-common/src/wkr_locate*'
+      - 'rch-wkr/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'scripts/tests/test_durable_execution.py'
       - 'scripts/test_source_claim_registry.py'
       - 'scripts/tests/test_source_claim_registry.py'
@@ -42,6 +50,8 @@ jobs:
   supervisor-recovery:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      RCH_WKR_BIN: ${{ github.workspace }}/target/debug/rch-wkr
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,6 +59,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the candidate worker for native recovery fixtures
+        run: |
+          cargo build --locked -p rch-wkr --bin rch-wkr --target-dir "$GITHUB_WORKSPACE/target"
+          test -x "$RCH_WKR_BIN"
+          "$RCH_WKR_BIN" --version
       - name: Compile the actual formatter and exercise owned processes
         run: python3 scripts/tests/test_durable_execution.py --native
       - name: Exercise source registry exclusion and recovery on committed HEAD

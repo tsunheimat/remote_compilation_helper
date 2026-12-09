@@ -1997,6 +1997,42 @@ mod tests {
             }
         ));
 
+        // Start the control measurement only after the sender has used its
+        // first full credit window. Reaching the next window proves that bulk
+        // bytes crossed the connection and their durable ACK returned.
+        struct ProbeStartProvider {
+            inner: MemoryObjectProvider,
+            started: Option<mpsc::Sender<()>>,
+        }
+
+        impl ObjectProvider for ProbeStartProvider {
+            fn has_object(&mut self, digest: &[u8; 32]) -> Result<bool, String> {
+                self.inner.has_object(digest)
+            }
+
+            fn object_size(&mut self, digest: &[u8; 32]) -> Result<Option<u64>, String> {
+                self.inner.object_size(digest)
+            }
+
+            fn read_object_range(
+                &mut self,
+                digest: &[u8; 32],
+                offset: u64,
+                len: usize,
+            ) -> Result<Vec<u8>, String> {
+                let bytes = self.inner.read_object_range(digest, offset, len)?;
+                if offset >= 64 * u64::from(DEFAULT_CHUNK_BYTES)
+                    && let Some(started) = self.started.take()
+                {
+                    started
+                        .send(())
+                        .expect("dedicated control probe is waiting");
+                }
+                Ok(bytes)
+            }
+        }
+
+        let (bulk_started_tx, bulk_started_rx) = mpsc::channel();
         // Spawn dual-connection mTLS server accepting both dedicated control + bulk connections!
         // Also accept one extra pair first to verify connect_dedicated_control_plus_bulk_session.
         let (dual_addr, dual_server_handle) = {
@@ -2014,7 +2050,10 @@ mod tests {
                     for _ in 0..4 {
                         let (stream, _) = listener.accept().await.unwrap();
                         let acc = acceptor.clone();
-                        let mut p = prov.clone();
+                        let mut p = ProbeStartProvider {
+                            inner: prov.clone(),
+                            started: Some(bulk_started_tx.clone()),
+                        };
                         workers.push(std::thread::spawn(move || {
                             let rt = RuntimeBuilder::current_thread().build().unwrap();
                             block_on_top_level(&rt, async move {
@@ -2077,7 +2116,6 @@ mod tests {
         let bulk_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let bulk_active_probe = Arc::clone(&bulk_active);
         let (ctrl_id_tx, ctrl_id_rx) = mpsc::channel();
-        let (go_tx, go_rx) = mpsc::channel();
         let probe_addr = dual_addr.clone();
         let probe_tls = client_tls.clone();
         let probe_thread = std::thread::spawn(move || {
@@ -2093,7 +2131,9 @@ mod tests {
                 .await
                 .unwrap();
                 ctrl_id_tx.send(control_peer.identity.peer_id).unwrap();
-                go_rx.recv().unwrap();
+                bulk_started_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("bulk transfer reached its second credit window");
                 let mut rtts = Vec::with_capacity(100);
                 for probe_id in 1..=100_u64 {
                     if !bulk_active_probe.load(std::sync::atomic::Ordering::Acquire) {
@@ -2102,8 +2142,11 @@ mod tests {
                     let rtt_us = probe_control_rtt_us(&mut control_peer.mux, 902, probe_id)
                         .await
                         .unwrap();
+                    assert!(
+                        bulk_active_probe.load(std::sync::atomic::Ordering::Acquire),
+                        "dedicated control probe must complete during bulk transfer"
+                    );
                     rtts.push(rtt_us);
-                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 rtts
             })
@@ -2128,8 +2171,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(isolated_binding_digest, expected_binding_digest);
-        go_tx.send(()).unwrap();
-
         let dual_options = ObjectFetchOptions {
             transfer_id: 902,
             operation_id: 902,

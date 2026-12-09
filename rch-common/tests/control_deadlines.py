@@ -35,6 +35,9 @@ def checked_out_protocol() -> str:
 PROTOCOL = (Path(os.environ["RCH_CONTROL_TEST_PROTOCOL"]).read_text()
             if "RCH_CONTROL_TEST_PROTOCOL" in os.environ else checked_out_protocol())
 SHELL = os.environ.get("RCH_CONTROL_TEST_SHELL", "/bin/sh")
+WORKER = os.environ.get(
+    "RCH_WKR_BIN", str(Path(__file__).resolve().parents[2] / "target/debug/rch-wkr")
+)
 SNAPSHOT = "LoadState=loaded\nActiveState=active\nInvocationID=1234567890abcdef1234567890abcdef\nControlGroup=/jobs.slice/test.scope\n"
 SNAPSHOT_CALL = 'rch_scope_manager=user; rch_scope_unit=test.scope; rch_scope_snapshot'
 
@@ -47,7 +50,8 @@ class ControlDeadlines(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.env = {**os.environ, "PATH": f"{self.root}:/usr/bin:/bin",
-                    "RCH_CONTROL_TEST_ROOT": str(self.root), "TMPDIR": str(self.root)}
+                    "RCH_CONTROL_TEST_ROOT": str(self.root), "TMPDIR": str(self.root),
+                    "RCH_WKR_BIN": WORKER}
 
     def helper(self, name: str, body: str) -> None:
         path = self.root / name
@@ -380,7 +384,8 @@ class ProcessCensusRecovery(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="rch-census-recovery-"))
         self.env = {**os.environ, "PATH": f"{self.root}:/usr/bin:/bin",
-                    "RCH_CENSUS_ROOT": str(self.root), "LC_ALL": "C"}
+                    "RCH_CENSUS_ROOT": str(self.root), "LC_ALL": "C",
+                    "RCH_WKR_BIN": WORKER}
         self.children = []
         self.handles = []
         self.addCleanup(self.stop_owned)

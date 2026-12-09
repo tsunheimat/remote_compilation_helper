@@ -453,6 +453,20 @@ mod unix {
         Ok(inherited)
     }
 
+    fn nonblocking_pipe() -> Result<(OwnedFd, OwnedFd)> {
+        // std creates close-on-exec pipes on every Unix target, including
+        // Darwin where rustix's pipe2-based pipe_with is unavailable. This
+        // entry point runs before runtime threads or child reapers exist.
+        let (reader, writer) = io::pipe()?;
+        let reader = OwnedFd::from(reader);
+        let writer = OwnedFd::from(writer);
+        for descriptor in [&reader, &writer] {
+            let flags = rustix::fs::fcntl_getfl(descriptor)?;
+            rustix::fs::fcntl_setfl(descriptor, flags | OFlags::NONBLOCK)?;
+        }
+        Ok((reader, writer))
+    }
+
     fn guardian(invocation: &Invocation, original: &[OsString], timing: Timing) -> Result<i32> {
         if invocation.script_descriptor {
             require_script_descriptor()?;
@@ -463,12 +477,8 @@ mod unix {
         let group = own_group()?;
         let parent = rustix::process::getppid();
         let signals = SignalState::new()?;
-        let (progress_read, progress_write) = rustix::pipe::pipe_with(
-            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-        )?;
-        let (owner_read, owner_write) = rustix::pipe::pipe_with(
-            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-        )?;
+        let (progress_read, progress_write) = nonblocking_pipe()?;
+        let (owner_read, owner_write) = nonblocking_pipe()?;
         let inherited_progress = inherit(&progress_write)?;
         let inherited_owner = inherit(&owner_read)?;
         let mut child = Command::new(crate::native_worker_executable()?)
@@ -1296,6 +1306,52 @@ mod unix {
 
         fn plan() -> Value {
             json!({"probe": ["/outputs"], "output": ["/outputs"], "receipt": null})
+        }
+
+        #[test]
+        fn guardian_pipes_are_nonblocking_and_only_explicit_copies_inherit() {
+            let (reader, writer) = nonblocking_pipe().unwrap();
+            for descriptor in [&reader, &writer] {
+                assert!(
+                    rustix::io::fcntl_getfd(descriptor)
+                        .unwrap()
+                        .contains(rustix::io::FdFlags::CLOEXEC)
+                );
+                assert!(
+                    rustix::fs::fcntl_getfl(descriptor)
+                        .unwrap()
+                        .contains(OFlags::NONBLOCK)
+                );
+            }
+            let mut bytes = [0; 32];
+            assert_eq!(
+                rustix::io::read(&reader, &mut bytes),
+                Err(rustix::io::Errno::AGAIN)
+            );
+            let inherited = inherit(&writer).unwrap();
+            assert!(
+                !rustix::io::fcntl_getfd(&inherited)
+                    .unwrap()
+                    .contains(rustix::io::FdFlags::CLOEXEC)
+            );
+            assert!(
+                rustix::io::fcntl_getfd(&writer)
+                    .unwrap()
+                    .contains(rustix::io::FdFlags::CLOEXEC)
+            );
+            let heartbeat = b"heartbeat\n";
+            assert_eq!(
+                rustix::io::write(&inherited, heartbeat).unwrap(),
+                heartbeat.len()
+            );
+            assert_eq!(
+                rustix::io::read(&reader, &mut bytes).unwrap(),
+                heartbeat.len()
+            );
+            assert_eq!(&bytes[..heartbeat.len()], heartbeat);
+            drop(writer);
+            drop(inherited);
+            assert_eq!(rustix::io::read(&reader, &mut bytes).unwrap(), 0);
         }
 
         #[test]

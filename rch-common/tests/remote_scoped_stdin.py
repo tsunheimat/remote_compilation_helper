@@ -31,6 +31,7 @@ replace_protocol_source = _protocol_support["replace_protocol_source"]
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 SHELL = os.environ.get("RCH_TEST_SHELL", "/bin/sh")
+WORKER = os.environ.get("RCH_WKR_BIN", str(SOURCE.parents[1] / "target/debug/rch-wkr"))
 
 
 def _neutral_scheduling():
@@ -84,7 +85,8 @@ class WorkloadStdin(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(prefix="rch-workload-stdin-"))
         self.record = self.root / "42.pgid"
         self.children = []
-        self.env = {**os.environ, "RCH_STDIN_POLICY": "", "RCH_STDIN_ROOT": str(self.root)}
+        self.env = {**os.environ, "RCH_STDIN_POLICY": "", "RCH_STDIN_ROOT": str(self.root),
+                    "RCH_WKR_BIN": WORKER}
 
     def tearDown(self):
         # A failed assertion must not leave the fixture's watchdog running.

@@ -1250,6 +1250,40 @@ fn gc_candidates(fixture: &Fixture) -> Vec<String> {
 }
 
 #[test]
+fn reopening_a_legacy_capture_restores_the_publication_closure() {
+    if run_with_fixed_sampling("reopening_a_legacy_capture_restores_the_publication_closure") {
+        return;
+    }
+    let (fixture, _, transcript) = Fixture::replayable();
+    let published = fixture
+        .published(&fixture.request().key.action_key)
+        .unwrap();
+    let expected = fixture.cas.store().lock().unwrap().gc_snapshot(1).unwrap();
+    assert!(
+        expected
+            .reachable_from_pins
+            .contains(&digest_key(&transcript))
+    );
+    assert!(
+        fixture.inject_metadata_fault(
+            "UPDATE object_edges SET parent_key = 'legacy-unreachable' \
+         WHERE parent_key = ?1 AND kind = 'publication'",
+            &[SqlValue::Text(published)],
+        ) > 0
+    );
+    assert!(gc_candidates(&fixture).contains(&digest_key(&transcript)));
+    let Fixture {
+        _dir: directory, ..
+    } = fixture;
+    drop(fixture.lane);
+    drop(fixture.coord);
+    drop(fixture.cas);
+    let reopened = mount_and_reconcile(&directory.path().join("cas")).unwrap();
+    let recovered = reopened.store().lock().unwrap().gc_snapshot(2).unwrap();
+    assert_eq!(recovered.reachable_from_pins, expected.reachable_from_pins);
+}
+
+#[test]
 fn streamed_multiple_outputs_publish_only_as_one_complete_immutable_result() {
     let fixture = Fixture::new();
     let attempt = fixture.begin();

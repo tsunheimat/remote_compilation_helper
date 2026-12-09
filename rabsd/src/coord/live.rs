@@ -5608,6 +5608,86 @@ pub fn load_manifest(
     None
 }
 
+/// Restore the missing edges on live dependency results produced before
+/// publication retained its object closure. Only immutable, digest-verified
+/// manifests and evidence are decoded. Mount ownership excludes new writers.
+pub(crate) fn recover_publication_edges(
+    store: &mut dyn RabsMetadataStore,
+) -> Result<(), StoreError> {
+    let rows = store.query(
+        "SELECT p.root_key, e.action_key, e.evidence_domain || ':' || lower(hex(e.evidence_bytes)), \
+                coalesce(t.decision, '') \
+         FROM pins p JOIN action_evidence_index e ON e.manifest_key = p.root_key \
+         LEFT JOIN decision_receipts t ON t.subject = e.action_key AND t.kind = ?1 AND t.seq = 0 \
+         WHERE p.class = 'action-publication' AND p.released = 0 AND NOT EXISTS \
+         (SELECT 1 FROM object_edges o WHERE o.parent_key = p.root_key \
+          AND o.child_key = e.evidence_domain || ':' || lower(hex(e.evidence_bytes)) \
+          AND o.kind = 'publication')",
+        &[SqlValue::Text(super::live_dependency::LIVE_TRANSCRIPT_RECEIPT.to_owned())],
+    )?;
+    for row in rows {
+        let [
+            SqlValue::Text(root),
+            SqlValue::Text(action),
+            SqlValue::Text(evidence_key),
+            SqlValue::Text(transcript_key),
+        ] = row.as_slice()
+        else {
+            return Err(StoreError::Corruption(
+                "publication recovery row shape".into(),
+            ));
+        };
+        let (Some(manifest_id), Some(manifest), Some(evidence_id)) = (
+            object_id_from_key(root),
+            load_manifest(store, root),
+            object_id_from_key(evidence_key),
+        ) else {
+            continue;
+        };
+        if digest_key(&manifest.action_key) != *action {
+            continue;
+        }
+        for output in &manifest.logical_outputs {
+            store.add_object_edge(&manifest_id, &output.object.0, "publication")?;
+        }
+        if let Some(bundle) = &manifest.artifact_bundle_root {
+            store.add_object_edge(&manifest_id, &bundle.0, "publication")?;
+        }
+        if let Some(transcript) = object_id_from_key(transcript_key)
+            && rabs_cas::publication::observable_result_digest_v1(&manifest, &transcript)
+                == manifest.observable_result_digest
+        {
+            store.add_object_edge(&manifest_id, &transcript, "publication")?;
+        }
+        let Some(bytes) = read_live_object(store, &evidence_id, MAX_LIVE_MANIFEST_BYTES)? else {
+            continue;
+        };
+        let Ok(evidence) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        if evidence["kind"] != "rabs-attempt-evidence-bundle-v1"
+            || evidence["manifest"].as_str() != Some(root.as_str())
+            || evidence["action_key"].as_str() != Some(action.as_str())
+        {
+            continue;
+        }
+        for field in [
+            "snapshot",
+            "observed_inputs",
+            "process",
+            "provenance",
+            "incremental_snapshot",
+        ] {
+            if let Some(object) = evidence[field].as_str().and_then(object_id_from_key) {
+                store.add_object_edge(&manifest_id, &object, "publication")?;
+            }
+        }
+        // Write the completion edge last so an interrupted mount retries.
+        store.add_object_edge(&manifest_id, &evidence_id, "publication")?;
+    }
+    Ok(())
+}
+
 /// Parse a `rabs.object.sha256.v1:<64 hex>` digest key back into a typed
 /// digest. The domain is this build's `'static` constant — a key naming
 /// any other domain is refused, never re-typed (R121).

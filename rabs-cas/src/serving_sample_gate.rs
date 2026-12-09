@@ -650,6 +650,7 @@ mod tests {
             result_kind: ResultKindTag::Success,
             pin_id: generation * 10 + 2,
             pin_owner: "coordinator".to_owned(),
+            retained_objects: Vec::new(),
             provisional_ancestors: Vec::new(),
         };
         assert_eq!(

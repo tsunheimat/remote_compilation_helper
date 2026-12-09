@@ -1864,7 +1864,7 @@ mod tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
-        use std::process::{Command, Output};
+        use std::process::{Command, Output, Stdio};
 
         const OLD_BINARY: &[u8] = b"previously installed worker bytes\n";
         const GOOD_BACKUP: &str = "#!/bin/sh\nprintf 'rch-wkr 0.9.0 (fixture)\\n'\n";
@@ -2146,24 +2146,42 @@ mod tests {
         #[test]
         fn rollback_replaces_a_running_executable_without_terminating_its_process() {
             let fixture = Fixture::new(GOOD_BACKUP);
-            std::fs::copy(which::which("sleep").unwrap(), &fixture.destination).unwrap();
+            // A separate writer cannot leak its writable executable descriptor
+            // into a concurrently spawned test process. Publish only after it exits.
+            let installed = fixture.root.path().join("running-worker");
+            let copied = Command::new(which::which("cp").unwrap())
+                .arg(which::which("cat").unwrap())
+                .arg(&installed)
+                .output()
+                .unwrap();
+            assert!(copied.status.success(), "{copied:?}");
+            std::fs::rename(installed, &fixture.destination).unwrap();
             let mut helper = RunningHelper(
                 Command::new(&fixture.destination)
-                    .arg("30")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
                     .spawn()
                     .unwrap(),
             );
-            assert!(helper.0.try_wait().unwrap().is_none());
+            // Keep the original executable waiting for EOF throughout rollback.
+            let input = helper.0.stdin.take().unwrap();
+            let before = helper.0.try_wait().unwrap();
+            assert!(
+                before.is_none(),
+                "worker exited before rollback: {before:?}"
+            );
             let output = fixture.run(true, None);
             assert!(output.status.success(), "{output:?}");
+            let after = helper.0.try_wait().unwrap();
             assert!(
-                helper.0.try_wait().unwrap().is_none(),
-                "active worker was stopped"
+                after.is_none(),
+                "active worker exited during rollback: {after:?}"
             );
             assert_eq!(
                 std::fs::read(&fixture.destination).unwrap(),
                 fixture.source_bytes
             );
+            drop(input);
         }
     }
 

@@ -32,7 +32,7 @@ members = [
 # workspace-inheritance cross-repo e2e both broke that way on workers.
 # Excluding the scratch root makes such packages their own roots, exactly as
 # they are when TMPDIR is /tmp.
-exclude = [".rch-tmp"]
+exclude = [".rch-tmp", "vendor/fsqlite"]
 
 [workspace.package]
 version = "2.1.36"
@@ -49,7 +49,7 @@ categories = ["development-tools", "command-line-utilities"]
 [workspace.dependencies]
 # Serialization
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 toon-rust = { package = "tru", version = "0.2.4" }
 schemars = "1.2.2"
 
@@ -96,7 +96,7 @@ rand = "0.10.1"
 zstd = "0.14.0"
 flate2 = "1.1.10"
 tar = { version = "0.4.45", default-features = false }
-zip = { version = "9.0.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 
 # Time formatting for mock transport logging
 chrono = { version = "0.4.43", features = ["serde"] }
@@ -183,10 +183,12 @@ opt-level = 3
 # crates. Both contain the same source; keep one runtime and one set of shared
 # kernel/evidence/decision types instead of compiling distinct source identities.
 [patch.crates-io]
-asupersync = { version = "=0.5.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "78b64636e99fea4ea2d868096576021dd3b8e519" }
-franken-kernel = { version = "=0.5.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "78b64636e99fea4ea2d868096576021dd3b8e519" }
-franken-evidence = { version = "=0.5.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "78b64636e99fea4ea2d868096576021dd3b8e519" }
-franken-decision = { version = "=0.5.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "78b64636e99fea4ea2d868096576021dd3b8e519" }
+# Published 0.6.0 omits native runtime feature forwarding; see the patch record.
+fsqlite = { path = "vendor/fsqlite" }
+asupersync = { version = "=0.7.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "17f7bed01973e5f1df1db10d978d21f04f5bfd0b" }
+franken-kernel = { version = "=0.7.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "17f7bed01973e5f1df1db10d978d21f04f5bfd0b" }
+franken-evidence = { version = "=0.7.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "17f7bed01973e5f1df1db10d978d21f04f5bfd0b" }
+franken-decision = { version = "=0.7.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "17f7bed01973e5f1df1db10d978d21f04f5bfd0b" }
 
 [profile.release]
 opt-level = "z"

@@ -8731,6 +8731,7 @@ mod tests {
         assert!(response.build_id.is_none());
         assert_eq!(response.diagnostics.as_ref().unwrap().workers.len(), 5);
         assert_eq!(entry(&response, "chosen").final_decision, Decision::Allow);
+        assert_eq!(entry(&response, "busy").final_decision, Decision::Deny);
         assert_eq!(
             entry(&response, "busy").reason_codes,
             vec!["slots.insufficient"]

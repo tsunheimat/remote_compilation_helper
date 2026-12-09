@@ -19,9 +19,11 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-CORE = Path(os.environ.get("RCH_CONTROL_TEST_PROTOCOL",
-                           str(ROOT / "rch-common/src/remote_process.sh"))).read_text()
+CORE = ((ROOT / "rch-common/src/wkr_locate.sh").read_text() + "\n"
+        + Path(os.environ.get("RCH_CONTROL_TEST_PROTOCOL",
+                              str(ROOT / "rch-common/src/remote_process.sh"))).read_text())
 SHELL = os.environ.get("RCH_TEST_SHELL", "/bin/sh")
+WORKER = os.environ.get("RCH_WKR_BIN", str(ROOT / "target/debug/rch-wkr"))
 # Explicit file loading also works under -I and never writes source bytecode.
 PROTOCOL = runpy.run_path(str(Path(__file__).with_name("remote_process_platform.py")))["PROTOCOL"]
 # Deliberately exclude timeout, gtimeout and gnutimeout. Symlink real utilities;
@@ -41,10 +43,12 @@ class WithoutTimeout(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for name in TOOLS:
-            executable = shutil.which(name)
+            executable = (sys.executable if name == "python3" else
+                          WORKER if name == "rch-wkr" else shutil.which(name))
             if executable:
                 (self.bin / name).symlink_to(executable)
-        self.env = dict(os.environ, PATH=str(self.bin), TMPDIR=str(self.root))
+        self.env = dict(os.environ, PATH=str(self.bin), TMPDIR=str(self.root),
+                        RCH_WKR_BIN=WORKER)
 
     def run_protocol(self, body, timeout=8):
         return subprocess.run(
@@ -86,8 +90,8 @@ class ControlTimeout(WithoutTimeout):
         self.assertEqual(result.stdout, "")
         self.assert_no_capture_files()
 
-    def test_missing_python_fails_closed_before_execution(self):
-        (self.bin / "python3").unlink()
+    def test_missing_worker_fails_closed_before_execution(self):
+        self.env["RCH_WKR_BIN"] = str(self.root / "missing-worker")
         marker = self.root / "unsafe-launch"
         result = self.run_protocol(
             "rch_control_capture 1s /bin/sh -c "
@@ -96,6 +100,18 @@ class ControlTimeout(WithoutTimeout):
         self.assertEqual(result.returncode, 125, result.stderr)
         self.assertFalse(marker.exists())
         self.assertEqual(result.stdout, "")
+        self.assert_no_capture_files()
+
+    def test_native_capture_does_not_require_an_interpreter(self):
+        native_bin = self.root / "native-bin"
+        native_bin.mkdir()
+        for tool in self.bin.iterdir():
+            if tool.name != "python3":
+                (native_bin / tool.name).symlink_to(tool)
+        self.env["PATH"] = str(native_bin)
+        result = self.run_protocol("rch_control_capture 1s /bin/printf native")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "native")
         self.assert_no_capture_files()
 
     def test_invalid_timeout_arguments_cannot_spawn(self):
@@ -418,8 +434,8 @@ class DisklessControlCapture(ControlTimeout):
         )
 
     def test_complete_source_bootstraps_when_the_kernel_denies_regular_file_writes(self):
-        expected = (ROOT / "rch-common/src/remote_process.sh").read_text() + "\n" + (
-            ROOT / "rch-common/src/remote_scoped_launch.sh").read_text()
+        expected = "\n".join((ROOT / "rch-common/src" / source).read_text() for source in (
+            "wkr_locate.sh", "remote_process.sh", "remote_scoped_launch.sh"))
         for shell in dict.fromkeys((SHELL, shutil.which("bash"))):
             if shell is None:
                 continue

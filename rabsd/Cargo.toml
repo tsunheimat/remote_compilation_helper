@@ -36,7 +36,7 @@ rabs-scheduler = { path = "../rabs-scheduler" }
 rabs-asupersync = { path = "../rabs-asupersync" }
 # Direct runtime dependency (imports moved off the adapter re-export to
 # satisfy the I14 boundary test; pin matches rabs-asupersync's A003 rule).
-asupersync = { version = "=0.5.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "78b64636e99fea4ea2d868096576021dd3b8e519", default-features = false, features = ["proc-macros"] }
+asupersync = { version = "=0.7.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "17f7bed01973e5f1df1db10d978d21f04f5bfd0b", default-features = false, features = ["proc-macros"] }
 
 [target.'cfg(unix)'.dependencies]
 # Native Cargo clients retain cancellation signals through cleanup and relay

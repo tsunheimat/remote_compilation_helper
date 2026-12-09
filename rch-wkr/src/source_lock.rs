@@ -279,8 +279,7 @@ mod imp {
             Arc::new(AtomicBool::new(false)),
         )?;
 
-        let (receipt_read, receipt_write) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+        let (mut receipt, receipt_write) = io::pipe()?;
         let inherited_receipt = rustix::io::fcntl_dupfd_cloexec(&receipt_write, 64)?;
         rustix::io::fcntl_setfd(&inherited_receipt, FdFlags::empty())?;
         // Only this known anonymous pipe is reopened by the monitor. Inherited
@@ -303,7 +302,6 @@ mod imp {
             pid,
             reaped: false,
         };
-        let mut receipt = File::from(receipt_read);
         // This independent observer owns no source input or lock descriptors.
         // Keep stdio valid for Rust while relinquishing the SSH read endpoint.
         rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;

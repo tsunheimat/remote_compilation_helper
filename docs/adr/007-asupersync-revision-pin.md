@@ -59,12 +59,53 @@ series:
 
 ## Current pin
 
-Current admitted pin: `78b64636e99fea4ea2d868096576021dd3b8e519`
-(`asupersync 0.5.0`, the published v0.5.0 release). **Native Linux admission
-completed September 13, 2026**, using the independent evidence below.
-The preceding pin was `107adf1df8d274b37c6ed9a12471fe3da44429f2`
-(advanced via `94217a3`, bead `bd-x7y2r`); published RCH 2.0.0 retains that
-older pin and its separate release qualification.
+Current admitted pin: `17f7bed01973e5f1df1db10d978d21f04f5bfd0b`
+(`asupersync 0.7.0`). This is the upstream nkeys security migration commit;
+it is deliberately pinned after the published 0.7.0 release, whose nkeys
+dependency still resolves the vulnerable Curve25519 family. Native Linux
+qualification completed December 9, 2026 against the resolved lockfile
+(0 RustSec vulnerabilities), adapter contracts, isolated `rabs-cas --all-features`
+build and 496 CAS tests, owning daemon/worker suites, and workspace fmt/check/clippy.
+
+The preceding admitted pin was `78b64636e99fea4ea2d868096576021dd3b8e519`
+(`asupersync 0.5.0`, the published v0.5.0 release). Native Linux admission
+completed September 13, 2026 using the independent evidence below.
+Published RCH 2.0.0 retains `107adf1df8d274b37c6ed9a12471fe3da44429f2`
+and its separate release qualification.
+
+### 0.7.0 security migration review (2026-12-09)
+
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+affects `curve25519-dalek 4.1.3`, reached through the
+previous runtime's mandatory `nkeys 0.4.5` and `ed25519-dalek 2.x`.
+The [selected upstream commit](https://github.com/Dicklesworthstone/asupersync/commit/17f7bed01973e5f1df1db10d978d21f04f5bfd0b)
+changes nkeys to the published 0.5.0 family,
+which accepts `ed25519-dalek 3.0.0` and patched `curve25519-dalek 5.1.0`.
+The runtime upgrade also requires `fsqlite =0.6.0`: the former 0.4.x
+FrankenSQLite family requires Asupersync 0.5, whereas 0.6.0 requires 0.7.
+All four runtime/kernel/evidence/decision patches and all three direct
+runtime edges therefore use this same immutable revision.
+
+| Consumed surface | Review and required check |
+|---|---|
+| Runtime construction, task contexts, spawn/join, cancellation and virtual time | `RuntimeBuilder::current_thread/build`, `Cx::current/spawn/checkpoint/trace` and public `LabRuntime::state/scheduler` remain available. `TaskHandle::join` now accepts a generic capability-bearing `Cx`; existing full-context calls retain their shape. Spawn inherits its parent's budget through a revised internal path, so retained 0.5.0 behavior evidence does not qualify it. Run the `asupersync_contracts`, `g012_cancellation_every_await`, `feature_profile` and `nested_runtime_prohibition` targets against the candidate. |
+| Signals, native streams, asynchronous read/write and TLS | `tls` now enables `tls-ring`, `tls-core` and the `full-runtime` bundle. The explicit consumer feature list remains `proc-macros,tls`; runtime default features and `nightly-outcome-try` remain disabled. The connection adapter boxes its inner attempt to bound the Send-trait expansion of the larger TLS future; the same owning task polls cancellation and the same attempt. Run the daemon runtime and authenticated worker transport tests, including cancellation, framing, reconnect and output drain. |
+| Actor and ATP codec use in daemon/worker binaries | These modules are provided by the selected `full-runtime` feature. Keep a single Asupersync identity so contexts, frames and buffers cannot cross distinct runtime copies. Compile every target and run the owning daemon/worker tests. |
+| FrankenSQLite `AsyncConnection` and RABS-owned SQL value conversion | The async-api feature remains enabled. Preserve transaction rollback, immediate reopen, committed WAL, reference/candidate differential and schema migration behavior through the existing H009 and metadata-store tests. No RABS durable schema, wire field or key epoch is changed by the manifests. |
+| SQLite reference backend | All direct rusqlite edges move together to 0.41.1, selecting the patched 0.39.x libsqlite3-sys family for RUSTSEC-2026-0459. This avoids mixing incompatible `links = "sqlite3"` packages. Check any callers of the changed column metadata iterator APIs and run the history/telemetry/storage suites. |
+
+This review does not suppress advisory findings or qualify the candidate by
+version number alone. A fresh audit of the resolved lockfile, the adapter
+contracts, owning storage and transport tests, and workspace formatting,
+check and strict Clippy remain required before this candidate is admitted.
+
+The published FrankenSQLite facade does not request the new runtime's
+`full-runtime` feature for its native backend. The workspace therefore carries
+a [facade source patch](../../vendor/fsqlite/PATCHES.md) that forwards that
+feature through its existing optional runtime dependency. Its isolated
+`rabs-cas --all-features` build must pass; feature unification from a selected
+adapter/daemon package cannot stand in for that check. The domain crate keeps
+its original direct dependency surface and the A002 gate is unchanged.
 
 ### 0.5.0 consumer review (2026-09-12)
 

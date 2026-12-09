@@ -1180,6 +1180,12 @@ fn gc_abandoned_claims_keep_ownership_after_incomplete_or_unreadable_snapshots()
     const LEGACY: &str = "[ \"$*\" = 'control-capture proc-references-probe' ] && exit 1";
     const NATIVE_PARTIAL: &str = "if [ \"$*\" = 'control-capture proc-references' ]; then \
                                   printf '/partial\\n'; exit 1; fi";
+    // Non-root Linux test hosts (including CI runners) cannot scan root-owned
+    // `/proc/<pid>` entries. Keep the real snapshot writer and probe active,
+    // while stubbing only the census producer in subcases that exercise `ps`
+    // and `awk` failure paths downstream.
+    const NATIVE_OK: &str = "if [ \"$*\" = 'control-capture proc-references' ]; then \
+                             printf '/unrelated/file\\n'; exit 0; fi";
     for (worker, producers, setup, expected) in [
         (
             LEGACY,
@@ -1189,13 +1195,13 @@ fn gc_abandoned_claims_keep_ownership_after_incomplete_or_unreadable_snapshots()
         ),
         (NATIVE_PARTIAL, "", "", "RCH_GC_CLAIMS incomplete-handles"),
         (
-            "",
+            NATIVE_OK,
             "ps() { printf '999999 partial\\n'; return 1; };",
             "",
             "RCH_GC_CLAIMS incomplete-processes",
         ),
         (
-            "",
+            NATIVE_OK,
             "",
             "awk() { printf free; return 2; };",
             "keep unreadable-handles",
@@ -1238,9 +1244,29 @@ fn gc_abandoned_claims_keep_ownership_after_incomplete_or_unreadable_snapshots()
 #[cfg(target_os = "linux")]
 #[test]
 fn gc_abandoned_claims_keep_long_live_processes_and_release_the_metadata_witness() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let fixture = Fixture::new();
     let (registry, candidate, claim, payload) = gc_claim_fixture(&fixture);
     let child = live_long_command(&fixture, &candidate);
+    // Keep real snapshot capture and wide `/bin/ps` active; stub only the
+    // `/proc` census producer so non-root CI runners reach the `ps` check
+    // while still verifying that fd 8 (registry flock) is not leaked into it.
+    let wrapper = fixture.directory.path().join("rch-wkr");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$*\" = 'control-capture proc-references' ]; then\n\
+               if ( : <&8 ) 2>/dev/null; then exit 19; fi\n\
+               printf '/unrelated/file\\n'\n\
+               exit 0\n\
+             fi\n\
+             exec '{WORKER}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut command = gc_shell(
         &fixture,
         "if ( : <&8 ) 2>/dev/null; then exit 19; fi; ps() { /bin/ps \"$@\"; };",
@@ -1250,7 +1276,10 @@ fn gc_abandoned_claims_keep_long_live_processes_and_release_the_metadata_witness
         registry.to_str().unwrap(),
         0,
     );
-    command.env("COLUMNS", "80").args(["-c", &script]);
+    command
+        .env("RCH_WKR_BIN", &wrapper)
+        .env("COLUMNS", "80")
+        .args(["-c", &script]);
     let output = command.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(

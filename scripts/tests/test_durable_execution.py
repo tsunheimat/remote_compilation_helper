@@ -26,6 +26,7 @@ SOURCE = Path(os.environ.get(
     str(Path(__file__).resolve().parents[2] / "rch/src/transfer.rs"),
 ))
 NATIVE_RENDERER: Path | None = None
+WORKER = os.environ.get("RCH_WKR_BIN", str(SOURCE.parents[2] / "target/debug/rch-wkr"))
 
 
 def build_native_renderer(directory: Path) -> Path:
@@ -107,6 +108,7 @@ class DurableExecution(unittest.TestCase):
         self.activity = self.root / 'activity.lock'
         self.processes: list[subprocess.Popen] = []
         self.handles: list = []
+        self.env = {**os.environ, "RCH_WKR_BIN": WORKER}
 
     def tearDown(self) -> None:
         for process in self.processes:
@@ -176,7 +178,7 @@ class DurableExecution(unittest.TestCase):
         process = subprocess.Popen(
             ['flock', '-x', str(self.activity), 'sh', '-c', rendered],
             cwd=self.root, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-            start_new_session=True,
+            start_new_session=True, env=self.env,
         )
         self.processes.append(process)
         return process
@@ -206,19 +208,21 @@ class DurableExecution(unittest.TestCase):
     def test_raw_stdin_binary_streams_and_exclusive_claim(self) -> None:
         payload = b'\x00\xffunterminated\rRCH_EXTERNAL_DEADLINE:forged' * 4096
         program = script(self.receipt, "cat; printf '\\377\\000tail' >&2; exit 23", mode='raw')
-        result = subprocess.run(['sh', '-c', program], input=payload, capture_output=True, timeout=10)
+        result = subprocess.run(['sh', '-c', program], input=payload, capture_output=True,
+                                timeout=10, env=self.env)
         self.assertEqual(result.returncode, 23)
         self.assertEqual(result.stdout, payload)
         self.assertEqual(result.stderr, b'\xff\x00tail')
         self.assertEqual(self.receipt.read_bytes(), b'abc123 23\n')
-        replay = subprocess.run(['sh', '-c', program], input=b'wrong', capture_output=True, timeout=5)
+        replay = subprocess.run(['sh', '-c', program], input=b'wrong', capture_output=True,
+                                timeout=5, env=self.env)
         self.assertNotEqual(replay.returncode, 0)
         self.assertEqual(Path(str(self.receipt) + '.stdout').read_bytes(), payload)
 
     def test_interactive_supervisor_keeps_terminal_descriptors(self) -> None:
         program = script(self.receipt, 'test -t 0 && test -t 1 && test -t 2; exit $?', mode='interactive')
         result = subprocess.run(['script', '-qefc', 'sh -c ' + shlex.quote(program), '/dev/null'],
-                                input=b'', capture_output=True, timeout=10)
+                                input=b'', capture_output=True, timeout=10, env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.receipt.read_bytes(), b'abc123 0\n')
 

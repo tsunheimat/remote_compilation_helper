@@ -37,7 +37,7 @@ use std::future::{Future, poll_fn};
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -1364,7 +1364,12 @@ impl AsyncWrite for WorkerConnection {
 /// A supervisor cancelling the owning Cx can interrupt connection establishment
 /// before execution is admitted, as well as reads/writes on an established peer.
 pub async fn connect_worker(address: &str) -> Result<WorkerConnection, String> {
-    let mut connection = pin!(connect_worker_inner(address));
+    // Erase the deeply nested TLS future at the connection boundary so a
+    // Send worker session does not recursively expose the handshake's entire
+    // implementation. Cancellation still polls and drops this same attempt.
+    let mut connection: Pin<
+        Box<dyn Future<Output = Result<WorkerConnection, String>> + Send + '_>,
+    > = Box::pin(connect_worker_inner(address));
     poll_fn(|cx| {
         if let Err(error) = check_task_cancellation() {
             return Poll::Ready(Err(error.to_string()));
@@ -1856,7 +1861,7 @@ mod tests {
             certificate: PathBuf::from("/nonexistent-rabs-certificate"),
             private_key: PathBuf::from("/nonexistent-rabs-key"),
         };
-        let mut connect = pin!(connect_coordinator_peer(
+        let mut connect = std::pin::pin!(connect_coordinator_peer(
             "invalid-address",
             "",
             &files,

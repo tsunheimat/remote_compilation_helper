@@ -69,6 +69,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-08-31
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: rabs-native-install-${{ matrix.runner }}
@@ -91,6 +92,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}

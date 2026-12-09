@@ -182,7 +182,7 @@ jobs:
             # macOS: exclude rchd (daemon) tests due to CI environment issues with Unix sockets
             cargo_args: --workspace --exclude rchd
           - name: macos-arm64
-            os: macos-14
+            os: macos-15
             # macOS: exclude rchd (daemon) tests due to CI environment issues with Unix sockets
             cargo_args: --workspace --exclude rchd
           # Note: Windows tests disabled - rch-wkr tests use Unix shell commands (echo, /tmp paths)
@@ -200,6 +200,7 @@ jobs:
       # Apply equally to nested fixture builds so their graph stays consistent.
       CARGO_PROFILE_DEV_DEBUG: ${{ startsWith(matrix.name, 'linux-') && '1' || '2' }}
       CARGO_PROFILE_TEST_DEBUG: ${{ startsWith(matrix.name, 'linux-') && '1' || '2' }}
+      RCH_WKR_BIN: ${{ github.workspace }}/target/debug/rch-wkr
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -247,6 +248,13 @@ jobs:
           # Do not restore the old full-debug Linux target beside this graph.
           shared-key: test-${{ matrix.name }}${{ startsWith(matrix.name, 'linux-') && '-limited-debug-v1' || '' }}
           cache-on-failure: true
+      - name: Build the candidate worker for native protocol fixtures
+        env:
+          CARGO_BUILD_JOBS: ${{ runner.os == 'Linux' && '1' || '2' }}
+        run: |
+          cargo build --locked -p rch-wkr --bin rch-wkr --target-dir "$GITHUB_WORKSPACE/target"
+          test -x "$RCH_WKR_BIN"
+          "$RCH_WKR_BIN" --version
       - name: Run tests
         env:
           RCH_MOCK_SSH: '1'
@@ -318,6 +326,10 @@ jobs:
           # checks, including the Darwin peer-close assertion.
           rch_command_status=0
           cargo test --no-fail-fast ${{ matrix.cargo_args }} commands::helpers::daemon_command_tests -- --nocapture 2>&1 | tee target/test-logs/daemon-command.log || rch_command_status=$?
+          # Shutdown now depends on the real daemon admission and fence types.
+          # Exercise it through the production crate on both Unix platforms.
+          rch_shutdown_status=0
+          cargo test --locked -p rch --bin rch update::install::daemon_shutdown::tests -- --nocapture 2>&1 | tee target/test-logs/update-shutdown.log || rch_shutdown_status=$?
           rch_workspace_status=0
           cargo test --no-fail-fast ${{ matrix.cargo_args }} 2>&1 | tee target/test-logs/workspace-tests.log || rch_workspace_status=$?
           if (( rch_workspace_status != 0 )); then
@@ -325,6 +337,9 @@ jobs:
           fi
           if (( rch_command_status != 0 )); then
             exit "$rch_command_status"
+          fi
+          if (( rch_shutdown_status != 0 )); then
+            exit "$rch_shutdown_status"
           fi
           exit "$rch_fixture_status"
       - name: Upload test logs on failure or cancellation
@@ -335,6 +350,7 @@ jobs:
           path: |
             target/test-logs/snapshot-capture-realfs.log
             target/test-logs/daemon-command.log
+            target/test-logs/update-shutdown.log
             target/test-logs/workspace-tests.log
             target/debug/deps/*.log
             **/test-output.log
@@ -431,6 +447,8 @@ jobs:
           # Prepare the same test graph plus the standalone worker binary.
           # This avoids separate production/test dependency feature variants.
           cargo build --workspace --features rich-ui --bins --tests --profile test
+          test -x "$CARGO_TARGET_DIR/debug/rch-wkr"
+          printf 'RCH_WKR_BIN=%s/debug/rch-wkr\n' "$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
       - name: Generate LCOV coverage
         env:
           RCH_MOCK_SSH: '1'

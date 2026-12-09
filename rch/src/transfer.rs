@@ -18491,6 +18491,7 @@ Number of files transferred: 42
             .arg("-c")
             .arg(workload)
             .current_dir(&dir)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .unwrap();
         for output in [unavailable, unpublished] {
@@ -24474,6 +24475,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
             .unwrap();
         let output = std::process::Command::new("sh")
             .args(["-c", &pipeline.build_remote_command("sleep 20", None)])
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(137), "{:?}", output);
@@ -24529,6 +24531,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
             );
             let mut child = std::process::Command::new("sh")
                 .args(["-c", &pipeline.build_remote_command(&probe, None)])
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -24551,6 +24554,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
                             91338,
                         ),
                     ])
+                    .env("RCH_WKR_BIN", native_control_worker_for_test())
                     .output()
                     .unwrap();
                 let output = child.wait_with_output().unwrap();
@@ -24834,6 +24838,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         assert!(!Path::new(&pipeline.managed_job_tmp_dir().unwrap()).exists());
         let replay = std::process::Command::new("sh")
             .args(["-c", &command])
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .unwrap();
         assert!(!replay.status.success());
@@ -27558,6 +27563,7 @@ fn main() {
             .arg(remote_build_watchdog_script())
             .arg(pgf.to_str().unwrap())
             .arg("head -c 1048576 /dev/zero >&2; sleep 60")
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -27615,6 +27621,7 @@ fn main() {
             .arg("sh")
             .arg("-c")
             .arg("trap '' TERM; sleep 30 & wait")
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -27913,6 +27920,7 @@ fn main() {
             .arg("sh")
             .arg("-lc")
             .arg(&inner)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             // Detach all stdio: otherwise the forked grandchild inherits libtest's
             // captured stdout pipe and the harness blocks waiting for EOF.
             .stdin(std::process::Stdio::null())
@@ -27945,6 +27953,7 @@ fn main() {
             let _ = Command::new("sh") // ubs:ignore — production cleanup for the test-owned identity
                 .arg("-c")
                 .arg(remote_timeout_kill_script(pgf.to_str().unwrap(), 42))
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
                 .status();
         }
         let _ = child.wait();
@@ -27962,6 +27971,7 @@ fn main() {
                 "{}\nrch_pgid={pgid}; rch_group_state",
                 rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT
             ))
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .status()
             .unwrap();
         assert!(
@@ -27993,6 +28003,7 @@ fn main() {
             .arg("trap '' TERM; sleep 15 & printf '%s\\n' \"$!\" > \"$1\"; wait")
             .arg("rch-descendant")
             .arg(&descendant_file)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -28015,6 +28026,7 @@ fn main() {
             ))
             .arg("rch-cancel")
             .arg(&pgf)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .unwrap();
         let cancelled = output.status.success();
@@ -28022,6 +28034,7 @@ fn main() {
             let _ = Command::new("sh") // ubs:ignore — bounded cleanup of this test's owned group
                 .arg("-c")
                 .arg(remote_timeout_kill_script(pgf.to_str().unwrap(), 42))
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
                 .status();
         }
         let status = child.wait().unwrap();
@@ -28069,6 +28082,7 @@ fn main() {
             .arg("sh")
             .arg("-c")
             .arg("echo job-done")
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -28099,6 +28113,7 @@ fn main() {
                 "{}\nrch_pgid={pgid}; rch_group_state",
                 rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT
             ))
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .status()
             .unwrap();
         assert!(

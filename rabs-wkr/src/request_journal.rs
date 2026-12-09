@@ -451,13 +451,16 @@ impl WorkerJournal {
         result_spool::purge_accepted(&self.root, &digest)
     }
 
-    /// Durably reserve an execution before invoking any process-launch seam.
-    /// `Ok(Some(reason))` refuses without modifying state; `Ok(None)` admits.
+    /// Inspect durable ownership without reserving another execution. A
+    /// refusal remains meaningful even when this host cannot execute new work.
+    /// `Ok(None)` requires the caller to validate execution capabilities and
+    /// then call [`Self::admit`] before launching.
     ///
     /// # Errors
-    /// Any persistence failure poisons this owner: no later admission is safe.
-    pub fn admit(
-        &mut self,
+    /// Refuses invalid requests, a poisoned journal, or unreadable retained
+    /// result state without modifying the journal.
+    pub fn admission_refusal(
+        &self,
         request: &Value,
         timeout: Duration,
     ) -> io::Result<Option<&'static str>> {
@@ -468,14 +471,15 @@ impl WorkerJournal {
         let request_id = request["request_id"]
             .as_u64()
             .ok_or_else(|| invalid("request lacks an unsigned identity"))?;
-        let fingerprint = request_fingerprint(request, timeout);
         if let Some(last) = self.high_water() {
             if request_id == last {
-                return Ok(Some(if self.state["last"]["fingerprint"] == fingerprint {
-                    "durable-request-already-admitted"
-                } else {
-                    "durable-request-conflict"
-                }));
+                return Ok(Some(
+                    if self.state["last"]["fingerprint"] == request_fingerprint(request, timeout) {
+                        "durable-request-already-admitted"
+                    } else {
+                        "durable-request-conflict"
+                    },
+                ));
             }
             if request_id < last {
                 return Ok(Some("durable-request-retired"));
@@ -490,6 +494,26 @@ impl WorkerJournal {
         if result_spool::exists(&self.root)? {
             return Ok(Some("retained-result-needs-reconciliation"));
         }
+        Ok(None)
+    }
+
+    /// Durably reserve an execution before invoking any process-launch seam.
+    /// `Ok(Some(reason))` refuses without modifying state; `Ok(None)` admits.
+    ///
+    /// # Errors
+    /// Any persistence failure poisons this owner: no later admission is safe.
+    pub fn admit(
+        &mut self,
+        request: &Value,
+        timeout: Duration,
+    ) -> io::Result<Option<&'static str>> {
+        if let Some(reason) = self.admission_refusal(request, timeout)? {
+            return Ok(Some(reason));
+        }
+        let request_id = request["request_id"]
+            .as_u64()
+            .ok_or_else(|| invalid("request lacks an unsigned identity"))?;
+        let fingerprint = request_fingerprint(request, timeout);
         let mut next = self.state.clone();
         next["last"] = json!({
             "request_id": request_id, "fingerprint": fingerprint,

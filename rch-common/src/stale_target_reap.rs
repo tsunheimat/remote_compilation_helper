@@ -6045,8 +6045,12 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             }
             assert!(candidate.exists());
             let release_claims = || {
-                let script =
-                    abandoned_gc_claims_command_with_registry(true, registry.to_str().unwrap(), 0);
+                let script = abandoned_gc_claims_test_command(
+                    tmp.path(),
+                    true,
+                    registry.to_str().unwrap(),
+                    0,
+                );
                 // ubs:ignore[rust.security.shell-command] Execute the production quoting/ownership protocol against this test's private registry, not caller-supplied shell text.
                 let output = Command::new("sh").args(["-c", &script]).output().unwrap();
                 assert!(output.status.success(), "{output:?}");
@@ -6218,6 +6222,48 @@ esac
         assert_eq!(std::fs::read_to_string(calls).unwrap(), "legacy\nargs\n");
     }
 
+    /// On root hosts or workers with the setcap reader installed, return the
+    /// unmodified production abandoned-claim command. On unprivileged Linux
+    /// test hosts (such as CI runners), substitute a test-owned reader that
+    /// scans only the current UID's real `/proc/<pid>/{cwd,root,fd}` entries
+    /// so non-root tests still exercise real open-handle detection and snapshot
+    /// capture without tripping over root-owned `/proc/1` EACCES.
+    #[cfg(target_os = "linux")]
+    fn abandoned_gc_claims_test_command(
+        tmp: &std::path::Path,
+        apply: bool,
+        registry: &str,
+        min_age_minutes: u64,
+    ) -> String {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let script = abandoned_gc_claims_command_with_registry(apply, registry, min_age_minutes);
+        let is_root = std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0);
+        if is_root || std::path::Path::new("/usr/local/libexec/rch/gc-proc-references-v1").exists()
+        {
+            return script;
+        }
+        let helper = tmp.join("test-own-uid-proc-refs.sh");
+        if !helper.exists() {
+            std::fs::write(
+                &helper,
+                concat!(
+                    "#!/bin/sh\n",
+                    "uid=$(id -u)\n",
+                    "find /proc -maxdepth 1 -type d -name '[0-9]*' -user \"$uid\" ",
+                    "-exec sh -c 'for p; do find \"$p/cwd\" \"$p/root\" \"$p/fd\" ",
+                    "-maxdepth 1 -printf \"%l\\n\" 2>/dev/null; done' _ {} + 2>/dev/null || true\n",
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        script.replace(
+            "/usr/local/libexec/rch/gc-proc-references-v1",
+            &shell_escape::escape(helper.to_str().unwrap().into()),
+        )
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn abandoned_gc_claims_respect_age_integrity_and_live_references() {
@@ -6247,7 +6293,8 @@ esac
         let claim = registry.join(&name);
         std::fs::write(&claim, &record).unwrap();
         let scan = |apply: bool, min_age: u64| {
-            let script = abandoned_gc_claims_command_with_registry(
+            let script = abandoned_gc_claims_test_command(
+                tmp.path(),
                 apply,
                 registry.to_str().unwrap(),
                 min_age,
