@@ -176,7 +176,7 @@ class PlatformIdentity(unittest.TestCase):
         # Use a private session so a broken guard cannot reach the test runner.
         # Both publication and cancellation perform actual kernel observations.
         result = subprocess.run(
-            [SHELL, "-c", CORE + r'''
+            [SHELL, "-c", PROTOCOL + r'''
 rch_remote_record "$1" 115 || exit 90
 rch_remote_cancel "$1" 115 kill
 ''', "rch-self-cancel-test", str(self.receipt)],

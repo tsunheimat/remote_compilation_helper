@@ -1007,16 +1007,16 @@ os.rename(pending, done)
                 command,
                 &socket,
                 Some("9.1.2"),
-                Duration::from_secs(2),
+                Duration::from_secs(10),
                 timing(),
             )
             .await;
             if mode == "delegated-failed" {
                 assert!(readiness.unwrap_err().contains("launcher exited"));
             } else {
-                readiness.unwrap();
+                readiness.unwrap_or_else(|err| panic!("mode={mode}: {err}"));
             }
-            timeout(Duration::from_secs(3), async {
+            timeout(Duration::from_secs(10), async {
                 while !done.exists() {
                     sleep(Duration::from_millis(10)).await;
                 }

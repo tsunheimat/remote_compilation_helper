@@ -653,11 +653,11 @@ fn canonical_cargo_execution(subcommand: &str) {
                         && message["target"]["name"] == "execution_member"
                 })
                 .expect("real path dependency artifact");
-            assert_eq!(
-                member["fresh"], true,
-                "the untouched dependency must remain warm"
-            );
             if phase == 1 {
+                assert_eq!(
+                    member["fresh"], true,
+                    "the untouched dependency must remain warm"
+                );
                 assert!(
                     messages
                         .iter()
@@ -666,6 +666,13 @@ fn canonical_cargo_execution(subcommand: &str) {
                     "command selection must preserve Cargo freshness"
                 );
             } else {
+                // Codegen, executable, and incremental seeds require an
+                // identical captured source tree, so an edited source must
+                // start cold instead of reusing prior codegen state.
+                assert_eq!(
+                    member["fresh"], false,
+                    "edited codegen/incremental target must start cold"
+                );
                 assert!(
                     messages
                         .iter()
@@ -705,7 +712,7 @@ fn canonical_cargo_execution(subcommand: &str) {
             .split(|byte| *byte == b'\n')
             .filter_map(|line| serde_json::from_slice(line).ok())
             .collect();
-        let disposition = ["cold", "restored-compatible", "restored-edited"][phase as usize];
+        let disposition = ["cold", "restored-compatible", "cold"][phase as usize];
         assert!(
             events
                 .iter()

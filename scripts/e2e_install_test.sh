@@ -711,6 +711,7 @@ EOF
              RCH_CONFIG_DIR="$config_dir" \
              RCH_NO_HOOK=1 \
              RCH_NO_RC=1 \
+             RCH_SKIP_DAEMON_RESTART=1 \
              NO_GUM=1 \
              "$PROJECT_ROOT/install.sh" --offline "$TEST_DIR/rch-easymode.tar.gz" --version 0.1.0-test --easy-mode --yes 2>&1) || status=$?
     if [[ "$status" -ne 0 ]]; then

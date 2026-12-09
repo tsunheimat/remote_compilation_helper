@@ -2145,12 +2145,19 @@ mod tests {
 
         #[test]
         fn rollback_replaces_a_running_executable_without_terminating_its_process() {
+            use std::os::unix::process::CommandExt as _;
+
             let fixture = Fixture::new(GOOD_BACKUP);
             // A separate writer cannot leak its writable executable descriptor
             // into a concurrently spawned test process. Publish only after it exits.
+            // Copy `/bin/sh` (standalone binary, not a multicall coreutils
+            // symlink such as uutils `cat` on Ubuntu 26.04) and pass argv[0]="sh"
+            // so the running executable blocks on stdin EOF regardless of host
+            // coreutils packaging.
             let installed = fixture.root.path().join("running-worker");
             let copied = Command::new(which::which("cp").unwrap())
-                .arg(which::which("cat").unwrap())
+                .arg("-L")
+                .arg("/bin/sh")
                 .arg(&installed)
                 .output()
                 .unwrap();
@@ -2158,6 +2165,8 @@ mod tests {
             std::fs::rename(installed, &fixture.destination).unwrap();
             let mut helper = RunningHelper(
                 Command::new(&fixture.destination)
+                    .arg0("sh")
+                    .args(["-c", "read _"])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .spawn()

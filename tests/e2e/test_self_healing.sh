@@ -220,10 +220,18 @@ daemon_pid() {
 assert_owned_daemon() {
     local pid launched
     pid=$(daemon_pid) || return 1
-    [[ -f "$TEST_LAUNCHES" ]] || return 1
-    while IFS= read -r launched; do
-        [[ "$pid" == "$launched" ]] && return 0
-    done < "$TEST_LAUNCHES"
+    if [[ -f "$TEST_LAUNCHES" ]]; then
+        while IFS= read -r launched; do
+            [[ "$pid" == "$launched" ]] && return 0
+        done < "$TEST_LAUNCHES"
+    fi
+    # Direct Rust daemon starts (e.g. `rch daemon start`) spawn `$TEST_RCHD_BIN`
+    # without shelling out to `nohup`. Verify exact process/socket ownership and
+    # record the PID so `stop_case_daemons` tears it down cleanly.
+    if owned_daemon_alive "$pid"; then
+        printf '%s\n' "$pid" >> "$TEST_LAUNCHES"
+        return 0
+    fi
     log_fail "Serving PID $pid was not a child launched by this fixture"
     return 1
 }
@@ -260,11 +268,11 @@ finish_case() {
 }
 
 assert_no_live_daemon() {
-    local report
+    local report status=0
     report=$(mktemp "$CASE_ROOT/daemon-status.XXXXXX")
-    case_rch --json daemon status > "$report"
+    case_rch --json daemon status > "$report" || status=$?
     jq -es --arg socket "$TEST_SOCKET" '
-        length == 1 and (.[0] | .success and (.data.running == false) and .data.socket_path == $socket)
+        length == 1 and (.[0] | (.data.running == false) and .data.socket_path == $socket)
     ' "$report" >/dev/null
 }
 

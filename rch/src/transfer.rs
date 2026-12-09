@@ -7991,12 +7991,26 @@ mkdir -p {} && rm -f {} && {launch}",
             // The readers can spawn further shells, so this untracked path
             // lets timeout own their process group instead of killing only its
             // direct child. Tracked workloads use their existing group owner.
-            shell_command_with_literal_script(
-                &format!(
-                    "LC_ALL=C timeout --verbose --signal=KILL --preserve-status {timeout_secs} \
-sh -c 'exec \"$@\" 2>&3 3>&-' rch-timeout sh -c"
-                ),
-                command,
+            // On hosts with uutils coreutils (e.g. Ubuntu 26.04), `timeout
+            // --signal=KILL` short-circuits before `kill(0, SIGKILL)` and only
+            // terminates its direct child, leaving grandchildren alive in
+            // timeout's process group (`__tpid`). Follow exit 137 with an
+            // explicit group SIGKILL so nested descendants cannot escape.
+            let reader = escape(Cow::Borrowed(
+                r#"__rch_script=$(cat <&4 && printf .) || exit 125; exec 4<&-; eval "unset __rch_script;${__rch_script%.}""#,
+            ));
+            let mut delimiter = format!("RCH_EXECUTION_{}", uuid::Uuid::new_v4().simple());
+            while command.lines().any(|line| line == delimiter) {
+                delimiter.push('_');
+            }
+            format!(
+                "{{ LC_ALL=C timeout --verbose --signal=KILL --preserve-status {timeout_secs} \
+sh -c 'exec \"$@\" 2>&3 3>&- 5<&-' rch-timeout sh -c {reader} 0<&5 4<<'{delimiter}' &\n\
+{command}\n\
+{delimiter}\n\
+__tpid=$!; wait \"$__tpid\"; __trc=$?; \
+if [ \"$__trc\" -eq 137 ]; then kill -KILL -\"$__tpid\" 2>/dev/null || true; fi; \
+(exit \"$__trc\"); }} 5<&0"
             )
         } else {
             format!(

@@ -233,19 +233,33 @@ EOF
 }
 
 start_daemon() {
-    SOCKET_PATH="$RUNTIME_DIR/${1:-default}.sock"
-    DAEMON_LOG="$LOG_DIR/rchd_${1:-default}.log"
+    local scenario="${1:-default}"
+    local daemon_state="$LOG_DIR/daemon_state_${scenario}"
+    mkdir -p "$daemon_state/state" "$daemon_state/data" "$daemon_state/cache"
+    SOCKET_PATH="$RUNTIME_DIR/${scenario}.sock"
+    DAEMON_LOG="$LOG_DIR/rchd_${scenario}.log"
 
     log "INFO" "DAEMON" "Starting rchd (socket: $SOCKET_PATH)"
     if [[ "$MODE" == "mock" ]]; then
         env RCH_DAEMON_INSTALLS_HOOKS=0 RCH_MOCK_SSH=1 RCH_MOCK_SSH_STDOUT=health_check \
+            "RCH_CONFIG_DIR=$TEST_ROOT/config" \
+            "RCH_STATE_HOME=$daemon_state/state/rch" \
+            "XDG_STATE_HOME=$daemon_state/state" \
+            "XDG_DATA_HOME=$daemon_state/data" \
+            "XDG_CACHE_HOME=$daemon_state/cache" \
             "$RCH_TARGET_DIR/debug/rchd" \
             --socket "$SOCKET_PATH" \
             --workers-config "$WORKERS_FILE" \
             --foreground \
             >>"$DAEMON_LOG" 2>&1 &
     else
-        RCH_DAEMON_INSTALLS_HOOKS=0 "$RCH_TARGET_DIR/debug/rchd" \
+        env RCH_DAEMON_INSTALLS_HOOKS=0 \
+            "RCH_CONFIG_DIR=$TEST_ROOT/config" \
+            "RCH_STATE_HOME=$daemon_state/state/rch" \
+            "XDG_STATE_HOME=$daemon_state/state" \
+            "XDG_DATA_HOME=$daemon_state/data" \
+            "XDG_CACHE_HOME=$daemon_state/cache" \
+            "$RCH_TARGET_DIR/debug/rchd" \
             --socket "$SOCKET_PATH" \
             --workers-config "$WORKERS_FILE" \
             --foreground \

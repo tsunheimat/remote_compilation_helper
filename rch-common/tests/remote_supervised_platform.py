@@ -210,12 +210,15 @@ rch_control_capture() {
         trace = shlex.quote(str(self.root / "capture-exchanges"))
         core += '''
 rch_control_capture() {
-    if [ "${rch_fixture_capture_status+x}" = x ] &&
-        [ "${1-}:${2-}:${3-}:${5-}" = '5s:/bin/sh:-c:rch-witnesses' ]; then
-        printf '%s\\n' "$rch_fixture_capture_status" >> ''' + trace + '''
-        printf '%s\\n' "$rch_fixture_capture_output"
-        return "$rch_fixture_capture_status"
-    fi
+    case "${1-}" in
+    [1-8]s)
+        if [ "${rch_fixture_capture_status+x}" = x ] &&
+            [ "${2-}:${3-}:${5-}" = '/bin/sh:-c:rch-witnesses' ]; then
+            printf '%s\\n' "$rch_fixture_capture_status" >> ''' + trace + '''
+            printf '%s\\n' "$rch_fixture_capture_output"
+            return "$rch_fixture_capture_status"
+        fi ;;
+    esac
     rch_fixture_real_capture "$@"
 }
 '''

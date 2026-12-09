@@ -3657,21 +3657,31 @@ async fn execute_remote_compilation_inner(
         None
     })));
 
-    // Add per-worker CARGO_HOME isolation to prevent cache lock contention
+    // Add per-worker CARGO_HOME isolation to prevent cache lock contention.
+    // Bind explicit toolchain selection before config guards, source-alias
+    // wrappers, or CARGO_HOME isolation hide Cargo inside an opaque shell;
+    // `wrap_command_with_toolchain` refuses to reinterpret opaque shells.
+    let uses_managed_cargo_cache = pipeline.uses_managed_cargo_cache();
+    let mut toolchain_applied = false;
     let guarded_command = if owned_source_content_pair {
+        toolchain_applied = toolchain.is_some();
         Some(guard_owned_source_content_cargo_config(
             command,
             &prepared_source_roots,
+            toolchain,
         )?)
+    } else if clean_overlay_cargo {
+        toolchain_applied = toolchain.is_some();
+        Some(super::cargo_target_dir::guard_clean_overlay_cargo_config(
+            command,
+            &primary_remote_source_root,
+            toolchain,
+        )?)
+    } else if toolchain.is_some() && (build_source_aliases.is_some() || uses_managed_cargo_cache) {
+        toolchain_applied = true;
+        Some(rch_common::wrap_command_with_toolchain(command, toolchain))
     } else {
-        clean_overlay_cargo
-            .then(|| {
-                super::cargo_target_dir::guard_clean_overlay_cargo_config(
-                    command,
-                    &primary_remote_source_root,
-                )
-            })
-            .transpose()?
+        None
     };
     let guarded_command = guarded_command.as_deref().unwrap_or(command);
     let alias_bound_command = build_source_aliases
@@ -3681,7 +3691,7 @@ async fn execute_remote_compilation_inner(
     let isolated_command = add_cargo_isolation(
         command_to_isolate,
         &worker_config.id,
-        pipeline.uses_managed_cargo_cache(),
+        uses_managed_cargo_cache,
         execution_storage.cache_root().is_some() || environment.remote.contains_key("CARGO_HOME"),
         execution_storage.tmp_mode == rch_common::execution_storage::TmpMode::PrivateMount,
     );
@@ -3715,11 +3725,12 @@ async fn execute_remote_compilation_inner(
         session.verify_publication_suitability().await?;
         session.starting_execution()?;
     }
+    let transfer_toolchain = if toolchain_applied { None } else { toolchain };
     // Heap-pinned: the streaming execution future is large (bd-uz82c).
     let result = Box::pin(pipeline.execute_remote_streaming(
         &worker_config,
         &command_with_telemetry,
-        toolchain,
+        transfer_toolchain,
         move |line| {
             if suppress_telemetry {
                 return;

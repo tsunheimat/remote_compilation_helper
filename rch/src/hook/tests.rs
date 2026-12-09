@@ -1396,6 +1396,7 @@ async fn clean_overlay_subdirectory_real_git_archive_and_cargo_preserve_selected
         let guarded = cargo_target_dir::guard_clean_overlay_cargo_config(
             plan.execution_command(),
             selected_root.to_str().unwrap(),
+            None,
         )
         .unwrap();
         let output = std::process::Command::new("/usr/bin/timeout")
@@ -10505,10 +10506,14 @@ fn test_worker_cache_preparation_survives_cargo_isolation_and_config_guards() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let command = "cargo check --locked";
-    let clean =
-        cargo_target_dir::guard_clean_overlay_cargo_config(command, source.to_str().unwrap())
-            .unwrap();
-    let owned = source_fidelity::guard_owned_source_content_cargo_config(command, &[]).unwrap();
+    let clean = cargo_target_dir::guard_clean_overlay_cargo_config(
+        command,
+        source.to_str().unwrap(),
+        None,
+    )
+    .unwrap();
+    let owned =
+        source_fidelity::guard_owned_source_content_cargo_config(command, &[], None).unwrap();
     for command in [command, &clean, &owned] {
         let isolated =
             add_cargo_isolation(command, &WorkerId::new("routing-test"), true, false, false);

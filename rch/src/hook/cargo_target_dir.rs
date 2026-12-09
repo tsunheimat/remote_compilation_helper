@@ -1309,9 +1309,13 @@ fn cargo_subcommand_is_nextest(tokens: &[String], cargo_index: usize) -> bool {
 /// Bind opt-in preparation to Cargo before a configuration guard hides it
 /// inside an opaque shell. Prefix environment controls and the guard still
 /// execute before any installed launcher or Cargo code.
-pub(super) fn prepare_guarded_worker_cargo(tokens: &mut Vec<String>, cargo_index: usize) {
+pub(super) fn prepare_guarded_worker_cargo(
+    tokens: &mut Vec<String>,
+    cargo_index: usize,
+    toolchain: Option<&rch_common::ToolchainInfo>,
+) {
     let command = join_exec_command(&tokens[cargo_index..]);
-    let prepared = rch_common::wrap_command_with_toolchain(&command, None);
+    let prepared = rch_common::wrap_command_with_toolchain(&command, toolchain);
     if prepared != command {
         tokens.splice(
             cargo_index..,
@@ -1327,6 +1331,7 @@ pub(super) fn prepare_guarded_worker_cargo(tokens: &mut Vec<String>, cargo_index
 pub(super) fn guard_clean_overlay_cargo_config(
     command: &str,
     selected_repository_root: &str,
+    toolchain: Option<&rch_common::ToolchainInfo>,
 ) -> anyhow::Result<String> {
     anyhow::ensure!(
         selected_repository_root.starts_with('/')
@@ -1379,7 +1384,7 @@ while [ "$rch_config_parent" != / ]; do # ubs:ignore — compares a directory pa
     fi
 done
 exec "$@""#;
-    prepare_guarded_worker_cargo(&mut tokens, cargo_index);
+    prepare_guarded_worker_cargo(&mut tokens, cargo_index, toolchain);
     tokens.splice(
         cargo_index..cargo_index,
         [
@@ -1945,7 +1950,8 @@ mod managed_build_dir_tests {
             let stamped =
                 super::bind_build_source_stamp(plan.execution_command(), &"a".repeat(40)).unwrap();
             let guarded =
-                super::guard_clean_overlay_cargo_config(&stamped, root.to_str().unwrap()).unwrap();
+                super::guard_clean_overlay_cargo_config(&stamped, root.to_str().unwrap(), None)
+                    .unwrap();
             // Fixed, fixture-owned commands only. timeout also bounds compiler
             // descendants; no test relies on an indefinitely running child.
             let output = Command::new("/usr/bin/timeout") // ubs:ignore — native Cargo regression in an owned temporary project.
@@ -2471,9 +2477,12 @@ mod managed_build_dir_tests {
                 "{prefix} {} test -- 'literal $value; with spaces'",
                 shell_words::quote(self.cargo.to_str().unwrap())
             );
-            let guarded =
-                super::guard_clean_overlay_cargo_config(&command, self.project.to_str().unwrap())
-                    .unwrap();
+            let guarded = super::guard_clean_overlay_cargo_config(
+                &command,
+                self.project.to_str().unwrap(),
+                None,
+            )
+            .unwrap();
             std::process::Command::new("/bin/sh") // ubs:ignore — executes the quoted guard under test with owned fixture argv.
                 .args(["-c", &guarded])
                 .current_dir(directory)

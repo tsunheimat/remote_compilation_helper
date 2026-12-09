@@ -111,7 +111,7 @@ e2e_run_delegated() {
     # below may affect admission or formatting.
     while IFS= read -r variable; do
         case "$variable" in
-            RCH_*|TOON_DEFAULT_FORMAT|CARGO_TARGET_DIR) fixture_env+=(-u "$variable") ;;
+            RCH_*|TOON_DEFAULT_FORMAT|CARGO_TARGET_DIR|CARGO_INCREMENTAL) fixture_env+=(-u "$variable") ;;
         esac
     done < <(compgen -e)
     hook_input="$(jq -nc --arg command "$command" \

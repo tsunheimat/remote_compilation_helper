@@ -1711,6 +1711,7 @@ pub(super) fn validate_owned_source_content_closure(
 pub(super) fn guard_owned_source_content_cargo_config(
     command: &str,
     prepared: &[PreparedSourceContentRoot],
+    toolchain: Option<&rch_common::ToolchainInfo>,
 ) -> anyhow::Result<String> {
     let (mut tokens, cargo_index) = cargo_target_dir::managed_clean_overlay_cargo_tokens(command)?;
     let mut allowed = std::collections::BTreeSet::new();
@@ -1799,7 +1800,7 @@ while :; do
 done
 exec "$@""#
     );
-    cargo_target_dir::prepare_guarded_worker_cargo(&mut tokens, cargo_index);
+    cargo_target_dir::prepare_guarded_worker_cargo(&mut tokens, cargo_index, toolchain);
     tokens.splice(
         cargo_index..cargo_index,
         [
@@ -3546,7 +3547,8 @@ sys.exit(99)
             fs::write(&cargo, "#!/bin/sh\nprintf '%s\\n' cargo-entered\n").unwrap();
             fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
             let command = shell_words::join([cargo.to_str().unwrap(), "check"]);
-            let guarded = guard_owned_source_content_cargo_config(&command, &prepared).unwrap();
+            let guarded =
+                guard_owned_source_content_cargo_config(&command, &prepared, None).unwrap();
             let home = temp.path().join("cargo-home");
             fs::create_dir(&home).unwrap();
             let cwd = layout.plan.iter().find(|entry| entry.is_primary).unwrap();
@@ -3576,7 +3578,7 @@ sys.exit(99)
                 assert!(root.manifest.remote_root.contains("/alias/"));
             }
             let aliased_guard =
-                guard_owned_source_content_cargo_config(&command, &aliased).unwrap();
+                guard_owned_source_content_cargo_config(&command, &aliased, None).unwrap();
             let accepted = run_guard(&aliased_guard, &home);
             assert!(accepted.status.success(), "{accepted:?}");
             assert_eq!(accepted.stdout, b"cargo-entered\n");
