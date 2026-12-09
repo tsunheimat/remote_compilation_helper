@@ -1679,7 +1679,6 @@ mod tests {
         fn native_signals_release_full_direct_report_pipes_and_preserve_offline_recovery() {
             use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
             use rustix::io::Errno;
-            use rustix::pipe::{PipeFlags, pipe_with};
             use rustix::process::Signal;
 
             for signal in [Signal::INT, Signal::TERM] {
@@ -1690,7 +1689,9 @@ mod tests {
                     let retained = fs::read(root.join("delivery/delivery.json")).unwrap();
                     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                     let address = occupied.local_addr().unwrap().to_string();
-                    let (_reader, writer) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+                    let (_reader, writer) = rustix::pipe::pipe().unwrap();
+                    rustix::io::fcntl_setfd(&_reader, rustix::io::FdFlags::CLOEXEC).unwrap();
+                    rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::CLOEXEC).unwrap();
                     let writer = fs::File::from(writer);
                     let ordinary = tempfile::tempfile().unwrap();
                     let (stdout, stderr) = if stdout_stalls {

@@ -1016,9 +1016,26 @@ total_slots = 4
         vec![("phase".to_string(), "shutdown".to_string())],
     );
 
-    // The daemon accepts shutdown only after admission is closed and its
-    // build, queue, and durable client lease snapshot is idle.
-    let admission_response = send_request(&socket_path, "POST /restart-admission")?;
+    // The daemon accepts shutdown only after admission is closed with an
+    // incarnation- and owner-bound maintenance fence and an idle snapshot.
+    let status_response = send_request(&socket_path, "GET /restart-admission")?;
+    let observed: serde_json::Value =
+        serde_json::from_str(&status_response).map_err(std::io::Error::other)?;
+    let daemon_incarnation = observed["daemon_incarnation"]
+        .as_str()
+        .ok_or_else(|| {
+            std::io::Error::other(format!("missing daemon_incarnation: {status_response}"))
+        })?
+        .to_string();
+    let owner_identity = rch_common::process_identity::current_process_identity()
+        .and_then(|identity| identity.to_record())
+        .ok_or_else(|| std::io::Error::other("missing test process birth identity"))?;
+    let token = uuid::Uuid::new_v4().to_string();
+    let fence = format!("daemon_incarnation={daemon_incarnation}&token={token}");
+    let admission_response = send_request(
+        &socket_path,
+        &format!("POST /restart-admission?{fence}&purpose=test&owner_identity={owner_identity}"),
+    )?;
     let admission: serde_json::Value =
         serde_json::from_str(&admission_response).map_err(std::io::Error::other)?;
     harness.assert(
@@ -1031,7 +1048,7 @@ total_slots = 4
         &format!("Idle daemon should grant restart admission: {admission_response}"),
     )?;
 
-    let shutdown_response = send_request(&socket_path, "POST /shutdown")?;
+    let shutdown_response = send_request(&socket_path, &format!("POST /shutdown?{fence}"))?;
     logger.log_with_context(
         LogLevel::Info,
         LogSource::Custom("failopen".to_string()),

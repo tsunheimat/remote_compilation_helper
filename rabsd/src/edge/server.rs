@@ -1852,8 +1852,9 @@ mod edge_liveness_tests {
         fn collect(
             mut emit: impl FnMut(&mut File, &str) -> std::io::Result<()>,
         ) -> Vec<serde_json::Value> {
-            let (reader, writer) =
-                rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+            let (reader, writer) = rustix::pipe::pipe().unwrap();
+            rustix::io::fcntl_setfd(&reader, rustix::io::FdFlags::CLOEXEC).unwrap();
+            rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::CLOEXEC).unwrap();
             let mut events = File::from(writer);
             let mut compiler = events.try_clone().unwrap();
             let drain = std::thread::spawn(move || {

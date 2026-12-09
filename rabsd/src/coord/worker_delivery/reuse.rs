@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn a_member_changed_to_a_fifo_never_waits_for_a_writer() {
-        use rustix::fs::{Mode, OFlags, mkfifoat, openat};
+        use rustix::fs::{Mode, OFlags, openat};
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -467,7 +467,16 @@ mod tests {
         // Reproduce the lstat/open boundary using the same retained parent and
         // ordinary-file observation consumed by the production helper.
         fs::rename(&member, root.join("artifacts/original")).unwrap();
-        mkfifoat(&directory, "a", Mode::from_raw_mode(0o600)).unwrap();
+        #[cfg(not(target_vendor = "apple"))]
+        rustix::fs::mkfifoat(&directory, "a", Mode::from_raw_mode(0o600)).unwrap();
+        #[cfg(target_vendor = "apple")]
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&member)
+                .status()
+                .unwrap()
+                .success()
+        );
         let reader_directory = directory.try_clone().unwrap();
         let (sent, received) = mpsc::channel();
         let reader = std::thread::spawn(move || {

@@ -1777,7 +1777,16 @@ mod tests {
         use std::time::Duration;
         let owner = private();
         let held = File::open(owner.path()).unwrap();
+        #[cfg(not(target_vendor = "apple"))]
         rustix::fs::mkfifoat(&held, "fifo", Mode::RUSR | Mode::WUSR).unwrap();
+        #[cfg(target_vendor = "apple")]
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(owner.path().join("fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
         let (sender, receiver) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             sender

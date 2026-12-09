@@ -150,9 +150,13 @@ fn write_client_record_to(
     message: impl Display,
     budget: Duration,
 ) -> io::Result<()> {
+    // Format the single line before starting the write budget so one write()
+    // submits the whole JSON record instead of dozens of token-sized syscalls
+    // that a scheduling pause can truncate mid-record.
+    let record = format!("{message}\n");
     let stopped = AtomicBool::new(false);
     let mut output = rabsd::ControlledOutput::new(output, &stopped, Instant::now() + budget)?;
-    writeln!(output, "{message}")?;
+    output.write_all(record.as_bytes())?;
     output.flush()
 }
 

@@ -464,12 +464,21 @@ mod tests {
         symlink(root.path(), &alias).unwrap();
         assert!(pool_file(&alias.join("pool.json")).is_err());
         let fifo = root.path().join("fifo.json");
+        #[cfg(not(target_vendor = "apple"))]
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
             &fifo,
             rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
         )
         .unwrap();
+        #[cfg(target_vendor = "apple")]
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(pool_file(&fifo).is_err());
     }
 }

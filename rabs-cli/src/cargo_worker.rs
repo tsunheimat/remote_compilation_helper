@@ -1394,12 +1394,21 @@ mod tests {
         assert!(validate_profile(&profile, &options).is_err());
         symlink("input.bin", root.join("source/alias")).unwrap();
         fs::create_dir(root.join("source/directory")).unwrap();
+        #[cfg(not(target_vendor = "apple"))]
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
             root.join("source/fifo"),
             FileMode::RUSR | FileMode::WUSR,
         )
         .unwrap();
+        #[cfg(target_vendor = "apple")]
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(root.join("source/fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
         for path in ["alias", "directory", "fifo", "absent"] {
             options.input = Some(Input::File(path.into()));
             assert!(validate_profile(&profile, &options).is_err(), "{path}");
