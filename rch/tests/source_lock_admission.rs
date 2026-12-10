@@ -282,10 +282,21 @@ fn lock_file(path: &Path) -> File {
         .unwrap()
 }
 
-fn block(path: &Path) -> File {
+struct BusyLock(File);
+
+impl Drop for BusyLock {
+    fn drop(&mut self) {
+        // Explicit LOCK_UN releases the open file description immediately even
+        // if another parallel test thread momentarily duplicated this O_CLOEXEC
+        // descriptor across fork()..execve().
+        let _ = rustix::fs::flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+fn block(path: &Path) -> BusyLock {
     let file = lock_file(path);
     rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
-    file
+    BusyLock(file)
 }
 
 fn available(path: &Path, shared: bool) -> bool {

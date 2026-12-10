@@ -1312,6 +1312,7 @@ int main(void) {
         assert!(!members_from_proc(writer.pid).unwrap().is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn caller_configuration_cannot_override_fresh_process_group_formation() {
         let group = ManagedProcessGroup::spawn_with(&spec("sh", "printf contained"), |cmd| {
@@ -1430,6 +1431,7 @@ int main(void) {
         assert!(!std::path::Path::new(&format!("/proc/{pgid}")).exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn capture_budget_exact_boundary_keeps_both_binary_streams() {
         let dir = tempfile::tempdir().unwrap();
@@ -1643,6 +1645,7 @@ int main(void) {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn attribution_flows_into_group() {
         let mut group = ManagedProcessGroup::spawn(&spec("sh", "exit 0")).expect("spawn");
@@ -1677,6 +1680,7 @@ int main(void) {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn direct_group_signals_preserve_kernel_exit_status() {
         use std::os::unix::process::ExitStatusExt;
@@ -1925,6 +1929,7 @@ int main(void) {
         assert_eq!(count, 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn signaling_dead_group_reports_error() {
         // After the leader is reaped and its (empty) group is gone, a
@@ -2068,6 +2073,7 @@ int main(void) {
         assert!(members_from_proc(pgid).expect("complete census").is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn controlled_wait_preserves_natural_failure_and_output() {
         let dir = tempfile::tempdir().unwrap();
@@ -2097,6 +2103,7 @@ int main(void) {
         assert_eq!(output.stderr.resident(), b"ordinary-error");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn live_files_deliver_binary_output_before_exit_and_retain_complete_capture() {
         use crate::stream_drain::{DrainLimits, LiveOutputFiles};
@@ -2245,6 +2252,7 @@ int main(void) {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn inherited_streams_deliver_binary_prefixes_before_exit_without_replay() {
         use std::io::{Read, Write};

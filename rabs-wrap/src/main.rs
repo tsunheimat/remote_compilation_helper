@@ -3511,6 +3511,9 @@ mod tests {
                         Err(error) => panic!("fixture accept: {error}"),
                     }
                 };
+                // On BSD/macOS, accepted sockets inherit O_NONBLOCK from the
+                // nonblocking listener; restore blocking mode before read_line.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();

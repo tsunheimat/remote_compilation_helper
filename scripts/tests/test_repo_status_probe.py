@@ -9,6 +9,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -155,7 +156,9 @@ class RepoStatusProbeTests(unittest.TestCase):
 
     def test_opaque_paths_quotes_globs_and_trailing_newlines_roundtrip(self):
         root = self.repository("repo quote' [*]\\\n\n")
-        odd = os.fsencode(root) + b"/member-\xff-\n"
+        # APFS rejects non-UTF-8 filenames at creation (EILSEQ).
+        odd_leaf = b"/member-odd-\n" if sys.platform == "darwin" else b"/member-\xff-\n"
+        odd = os.fsencode(root) + odd_leaf
         os.mkdir(odd)
         roots = [root, odd]
         expected = self.reference(roots)

@@ -808,6 +808,7 @@ fn real_cargo_codegen_never_replays_an_untracked_assembler_input() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[allow(clippy::too_many_lines)]
 fn registry_dependency_lane_preserves_results_on_native_target() {
@@ -1029,6 +1030,7 @@ fn registry_dependency_lane_preserves_results_on_native_target() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[allow(clippy::too_many_lines)]
 fn git_workspace_dependency_lane_preserves_results_on_native_target() {

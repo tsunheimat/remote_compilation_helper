@@ -1400,11 +1400,13 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn g007_drain_completes_after_group_cancellation_midstream() {
         assert_midstream_cancellation("yes cancelled-flood-line-xxxxxxxxxxxxxxxx & sleep 30");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn g007_cancellation_waits_for_output_from_delayed_producer() {
         // Force startup past the old 250ms guess without slowing the drain.

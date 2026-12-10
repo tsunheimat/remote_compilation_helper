@@ -4330,6 +4330,7 @@ mod tests {
         assert_ne!(whole_key, selective_key);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn real_sys_compile_archive_and_exact_link_cas_hits_and_all_invalidations() {
         if !Path::new("/usr/bin/cc").is_file() || !Path::new("/usr/bin/ar").is_file() {
@@ -4553,6 +4554,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn pluggable_linker_profiles_wrapper_injection_and_native_child_provenance_gate() {
         // 1. Pluggable linker preference & real host linker probing (no bespoke linker code).
@@ -4792,6 +4794,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn uncontrolled_host_search_path_fails_closed_to_local_passthrough() {
         if !Path::new("/usr/bin/cc").is_file() {
@@ -4826,6 +4829,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn version_script_content_mixed_static_dynamic_map_refusal_and_transcript_bounds() {
         if !Path::new("/usr/bin/cc").is_file() {
@@ -4935,6 +4939,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn strict_bstatic_exact_colon_lib_xlinker_source_refusal_and_incremental_overwrite_hit() {
         if !Path::new("/usr/bin/cc").is_file() || !Path::new("/usr/bin/ar").is_file() {

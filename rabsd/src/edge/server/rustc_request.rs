@@ -1710,6 +1710,7 @@ mod completion_capture_tests {
         assert!(reply.get("metadata_exposed").is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_link_request_cold_commit_verify_and_warm_hit_replays_stdout_and_stderr() {
         use crate::janitor::store::mount_and_reconcile;

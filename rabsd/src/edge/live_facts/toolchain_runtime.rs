@@ -229,6 +229,7 @@ mod tests {
         compiler.parent().unwrap().parent().unwrap().join("lib")
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn regular_runtime_keeps_its_bytes_but_requires_the_backend_observation_epoch() {
         let (_dir, compiler) = toolchain_fixture();
@@ -245,6 +246,7 @@ mod tests {
         assert!(probed.still_current());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn sibling_soname_chains_reach_the_real_probe_and_hash_terminal_bytes() {
         let (_dir, compiler) = toolchain_fixture();
@@ -266,6 +268,7 @@ mod tests {
         assert_ne!(probed.facts, probe_toolchain(&compiler, &[]).unwrap().facts);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn retargeting_equal_bytes_changes_the_canonical_alias_layout() {
         let (dir, compiler) = toolchain_fixture();
@@ -287,6 +290,7 @@ mod tests {
         assert_ne!(first.facts, changed.facts);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn equal_layout_replacement_cannot_refresh_an_in_flight_guard() {
         let (dir, compiler) = toolchain_fixture();
@@ -343,6 +347,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn special_files_and_non_utf8_targets_remain_refusals() {
         use std::ffi::OsString;

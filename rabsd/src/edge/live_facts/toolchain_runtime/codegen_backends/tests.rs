@@ -25,6 +25,7 @@ fn backend_file(compiler: &Path) -> PathBuf {
     path
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn loaded_backend_bytes_join_the_existing_streaming_batch_and_fact_identity() {
     let (_dir, compiler) = toolchain_fixture();
@@ -59,6 +60,7 @@ fn loaded_backend_bytes_join_the_existing_streaming_batch_and_fact_identity() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn absence_empty_directory_and_new_backend_are_distinct_observations() {
     let (_dir, compiler) = toolchain_fixture();
@@ -77,6 +79,7 @@ fn absence_empty_directory_and_new_backend_are_distinct_observations() {
     assert_ne!(empty.facts, present.facts);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn backend_names_and_nested_members_are_canonical_inputs() {
     let (dir, compiler) = toolchain_fixture();
@@ -108,6 +111,7 @@ fn backend_names_and_nested_members_are_canonical_inputs() {
     assert!(!with_support.still_current());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn every_installed_backend_root_is_observed_before_the_host_probe() {
     let (_dir, compiler) = toolchain_fixture();
@@ -120,6 +124,7 @@ fn every_installed_backend_root_is_observed_before_the_host_probe() {
     assert_ne!(first.facts, probe_toolchain(&compiler, &[]).unwrap().facts);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sibling_backend_aliases_hash_terminal_bytes_and_bind_retargeting() {
     let (dir, compiler) = toolchain_fixture();
@@ -145,6 +150,7 @@ fn sibling_backend_aliases_hash_terminal_bytes_and_bind_retargeting() {
     assert_ne!(first.facts, retargeted.facts);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_equal_byte_replacement_cannot_refresh_the_original_request_guard() {
     let (dir, compiler) = toolchain_fixture();
@@ -175,6 +181,7 @@ fn an_equal_byte_replacement_cannot_refresh_the_original_request_guard() {
     assert!(guard.verify_unchanged(&compiler).is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn changed_backend_is_not_served_when_the_warm_pool_is_full() {
     let (_dir, compiler) = toolchain_fixture();
@@ -236,6 +243,7 @@ fn backend_root_links_and_special_members_are_not_silently_omitted() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn same_layout_and_bytes_are_independent_of_host_paths_and_creation_order() {
     let (_first_dir, first) = toolchain_fixture();

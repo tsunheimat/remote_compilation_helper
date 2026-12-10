@@ -233,9 +233,10 @@ fn rust_generated_workspace_wrapper_preserves_member_context_and_hoisted_tools()
                 .disable_cleanup(true)
                 .tempdir()
                 .unwrap();
-            let root = fixture.path().join("workspace with ' quotes and $value");
+            let fixture_root = fixture.path().canonicalize().unwrap();
+            let root = fixture_root.join("workspace with ' quotes and $value");
             let member = root.join("packages/member");
-            let tools = fixture.path().join("worker-tools");
+            let tools = fixture_root.join("worker-tools");
             let root_bin = root.join("node_modules/.bin");
             let member_bin = member.join("node_modules/.bin");
             for path in [&tools, &root_bin, &member_bin] {

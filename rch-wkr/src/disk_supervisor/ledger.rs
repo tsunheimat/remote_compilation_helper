@@ -232,6 +232,39 @@ fn private_directory(info: &Stat) -> Result<()> {
     Ok(())
 }
 
+/// Open or create the private `"lock"` file inside `dir`.
+///
+/// Splits `O_CREAT | O_EXCL` from opening an existing file so concurrent
+/// callers on Darwin/XNU do not hit the kernel `O_CREAT` non-exclusive race
+/// that can return a spurious `ENOENT`.
+fn open_or_create_lock(dir: &OwnedFd) -> Result<OwnedFd> {
+    let mut last_error = Errno::NOENT;
+    for _ in 0..8 {
+        match rustix::fs::openat(
+            dir,
+            "lock",
+            FILE_FLAGS | OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => return Ok(fd),
+            Err(Errno::EXIST) => {
+                match rustix::fs::openat(dir, "lock", FILE_FLAGS | OFlags::RDWR, Mode::empty()) {
+                    Ok(fd) => return Ok(fd),
+                    Err(Errno::NOENT) => {
+                        last_error = Errno::NOENT;
+                    }
+                    Err(error) => return Err(io::Error::from(error).into()),
+                }
+            }
+            Err(Errno::NOENT) => {
+                last_error = Errno::NOENT;
+            }
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+    }
+    Err(io::Error::from(last_error).into())
+}
+
 struct Lock {
     descriptor: OwnedFd,
     identity: Stat,
@@ -325,13 +358,7 @@ impl Registry {
             .checked_add(self.lock_timeout)
             .ok_or_else(|| Failure::unavailable("worker reservation lock deadline overflow"))?;
         self.check()?;
-        let descriptor = rustix::fs::openat(
-            &self.descriptor,
-            "lock",
-            FILE_FLAGS | OFlags::RDWR | OFlags::CREATE,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(io::Error::from)?;
+        let descriptor = open_or_create_lock(&self.descriptor)?;
         let identity = rustix::fs::fstat(&descriptor).map_err(io::Error::from)?;
         private_regular(&identity)?;
         let lock = Lock {
@@ -807,6 +834,9 @@ pub(super) fn process_snapshot(heartbeat: &mut impl FnMut() -> Result<()>) -> Re
         let mut result = Snapshot::new();
         for line in output.lines() {
             heartbeat()?;
+            if line.trim().is_empty() {
+                continue;
+            }
             let fields: Vec<_> = line.split_whitespace().collect();
             if fields.len() != 4 {
                 return Err(Failure::unavailable("invalid process census"));
@@ -822,8 +852,12 @@ pub(super) fn process_snapshot(heartbeat: &mut impl FnMut() -> Result<()>) -> Re
             let state = fields[3]
                 .chars()
                 .next()
-                .filter(|state| "RSDTIUZE".contains(*state))
+                .filter(|state| "RSDTIUZEW?".contains(*state))
                 .ok_or_else(|| Failure::unavailable("invalid process census"))?;
+            // Darwin ps includes PID 0 (kernel_task, ppid=0, pgid=0, stat=?).
+            if pid == 0 && parent == 0 && group == 0 {
+                continue;
+            }
             if pid == 0 || result.contains_key(&pid) {
                 return Err(Failure::unavailable("invalid process census"));
             }

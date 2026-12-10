@@ -1350,7 +1350,7 @@ fn module_cache_check(source_ancestors: usize) -> String {
          }}; \
          rch_go_capture sh -c 'CDPATH= cd -P \"$1\" && pwd -P' rch-go-source {source} || exit 113; \
          rch_go_read_path || exit 113; rch_go_source=$rch_go_path; \
-         GOTOOLCHAIN=local rch_go_capture \"$rch_go\" env GOMODCACHE || exit 113; \
+         rch_go_capture env GOTOOLCHAIN=local \"$rch_go\" env GOMODCACHE || exit 113; \
          rch_go_read_path || exit 113; rch_go_cache=$rch_go_path; \
          rch_go_check_cache_overlap || exit 113; \
          rch_go_cache_prefix=$rch_go_cache; rch_go_cache_missing=; rch_go_cache_steps=0; \
@@ -1420,9 +1420,9 @@ fn package_query_with_format(
         // GO111MODULE=auto is not an effective mode. GOMOD is empty only
         // when module mode is disabled; /dev/null still means enabled. The
         // absolute module filename is placement, not part of the witness.
-        let work = if workspace { "" } else { "GOWORK=off " };
+        let work = if workspace { "" } else { "env GOWORK=off " };
         format!(
-            "{work}rch_go_capture \"$rch_go\" env GOMOD || exit 113; \
+            "rch_go_capture {work}\"$rch_go\" env GOMOD || exit 113; \
              case \"$rch_go_capture_output\" in {empty}) \
                rch_go_module_mode={disabled}; rch_go_module_setting=off;; \
                *) rch_go_read_path || exit 113; \
@@ -1443,7 +1443,7 @@ fn package_query_with_format(
     };
     let work = if workspace { "" } else { "GOWORK=off " };
     format!(
-        "{module_mode}{module_environment}GOCACHE=off {work}rch_go_capture \"$rch_go\" {query} || exit 113; \
+        "{module_mode}rch_go_capture env {module_environment}GOCACHE=off {work}\"$rch_go\" {query} || exit 113; \
          rch_go_package=\"{record}\"; "
     )
 }

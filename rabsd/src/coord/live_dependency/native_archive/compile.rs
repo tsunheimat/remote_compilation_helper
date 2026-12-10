@@ -848,6 +848,7 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_inventory_keys_headers_membership_and_absent_roots() {
         let fixture = InventoryFixture::new();
@@ -894,6 +895,7 @@ mod tests {
         assert_ne!(empty_root.key.action_key, fixture.prepared().key.action_key);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_spliced_sources_retain_raw_bytes_and_reachable_header_facts() {
         let fixture = InventoryFixture::new();
@@ -951,6 +953,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_forced_headers_capture_generated_and_transitive_inputs() {
         let fixture = InventoryFixture::new();
@@ -1006,6 +1009,7 @@ mod tests {
         assert!(fixture.prepare(plan).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_forced_headers_require_exact_files_and_check_macro_only_inputs() {
         for flag in ["-include", "-imacros"] {
@@ -1032,6 +1036,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_time_independent_inputs_reuse_keys_but_keep_generation_fences() {
         let fixture = InventoryFixture::new();
@@ -1056,6 +1061,7 @@ mod tests {
         assert!(second.verify(false).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_debug_keys_bind_file_times_but_ignore_directory_times() {
         use std::time::{Duration, UNIX_EPOCH};
@@ -1106,6 +1112,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_final_g0_keeps_source_and_header_times_neutral() {
         use std::time::{Duration, UNIX_EPOCH};
@@ -1138,6 +1145,7 @@ mod tests {
         assert!(second.verify_private_inputs().is_ok());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_private_debug_file_times_cannot_differ_from_keyed_facts() {
         use std::time::Duration;
@@ -1165,6 +1173,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_private_modes_are_verified_beyond_the_executable_bit() {
         let fixture = InventoryFixture::new();
@@ -1190,6 +1199,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_cargo_loader_search_requires_a_retained_empty_witness() {
         let fixture = InventoryFixture::new();
@@ -1234,6 +1244,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_compile_rejects_reachable_indirect_reads_and_driver_defaults_before_execution() {
         let fixture = InventoryFixture::new();

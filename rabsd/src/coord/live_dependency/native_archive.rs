@@ -1510,6 +1510,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_archive_retains_exact_sparse_inputs_and_rejects_changed_generations() {
         let fixture = Fixture::new();

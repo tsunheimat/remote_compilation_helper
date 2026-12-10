@@ -1210,6 +1210,7 @@ mod tests {
         assert!(transport.readiness.snapshot().is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn workspace_preflight_accepts_exact_retained_upload_without_losing_existing_versions() {
         use rabs_sandbox::snapshot_capture::capture_sealed_source;

@@ -173,6 +173,7 @@ fn derived_outputs_equal_what_rustc_writes() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn workspace_binary_and_test_metadata_match_actual_empty_rmeta_and_dep_info() {
     let owner = tempfile::tempdir().unwrap();

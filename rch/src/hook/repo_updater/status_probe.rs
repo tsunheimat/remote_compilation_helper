@@ -298,7 +298,13 @@ mod tests {
         let retained = tempfile::tempdir().unwrap().keep();
         let home = retained.join("home");
         std::fs::create_dir(&home).unwrap();
-        let root = retained.join(std::ffi::OsString::from_vec(b"repo-'\xff\n".to_vec()));
+        // APFS rejects non-UTF-8 filenames (EILSEQ); keep quotes and newlines.
+        let root_name: &[u8] = if cfg!(target_vendor = "apple") {
+            b"repo-'\n"
+        } else {
+            b"repo-'\xff\n"
+        };
+        let root = retained.join(std::ffi::OsString::from_vec(root_name.to_vec()));
         std::fs::create_dir(&root).unwrap();
         let path = std::env::var_os("PATH").unwrap_or_default();
         let init = tokio::process::Command::new("git")

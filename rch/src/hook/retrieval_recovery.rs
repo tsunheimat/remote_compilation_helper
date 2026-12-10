@@ -8625,7 +8625,7 @@ mod tests {
 
     fn retained_preparation_fixture() -> (PathBuf, DurableLeaseWriter, WorkerConfig) {
         let (directory, writer, worker) = admitted_preparation_fixture();
-        let directory = directory.keep();
+        let directory = directory.keep().canonicalize().unwrap();
         let identity = "0123456789abcdef0123456789abcdef";
         let root = "/data/tmp/rch/source-content-pair-recovery";
         let retained = format!("{root}.retained-{identity}");

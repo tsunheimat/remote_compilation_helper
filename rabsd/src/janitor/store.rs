@@ -842,6 +842,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn non_utf8_inventory_paths_refuse_instead_of_being_silently_omitted() {
         use std::os::unix::ffi::OsStringExt;

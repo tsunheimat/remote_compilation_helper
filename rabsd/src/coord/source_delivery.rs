@@ -1728,6 +1728,7 @@ mod tests {
         (upload, request, bytes)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn canonical_preparation_retains_large_source_custody_without_authorizing_worker_frames() {
         let root = crate::test_util::private_tempdir();

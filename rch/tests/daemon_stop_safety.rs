@@ -108,7 +108,22 @@ impl Daemon {
                 };
                 stream.set_nonblocking(true).unwrap();
                 let asynchronous = tokio::net::UnixStream::from_std(stream).unwrap();
-                let peer_pid = asynchronous.peer_cred().unwrap().pid().unwrap() as u32;
+                let peer_pid = match asynchronous.peer_cred() {
+                    Ok(cred) => cred.pid().unwrap() as u32,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotConnected
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        // On Darwin, a peer that disconnects before peer_cred
+                        // (e.g., a liveness probe) yields ENOTCONN.
+                        continue;
+                    }
+                    Err(error) => panic!("scripted daemon peer_cred: {error}"),
+                };
                 stream = asynchronous.into_std().unwrap();
                 // Preserve already-read fragments under one absolute deadline.
                 let request =

@@ -1633,6 +1633,7 @@ pub mod journal {
             }
         }
 
+        #[cfg(not(target_vendor = "apple"))]
         #[test]
         fn prune_reports_non_utf8_journal_names_without_losing_the_exact_path() {
             use std::os::unix::ffi::OsStringExt;

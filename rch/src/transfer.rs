@@ -10454,12 +10454,25 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         destination: &Path,
     ) -> Command {
         let destination = format!("{}/", destination.display());
-        self.build_sync_command(
+        let planned = self.build_sync_command(
             worker,
             &destination,
             &escape(Cow::from(destination.clone())),
             &self.get_effective_excludes(),
-        )
+        );
+        let planned = planned.as_std();
+        let args: Vec<_> = planned.get_args().collect();
+        let mut command = Command::new(planned.get_program());
+        let mut index = 0;
+        while index < args.len() {
+            if matches!(args[index].to_str(), Some("-e" | "--rsync-path")) {
+                index += 2;
+            } else {
+                command.arg(args[index]);
+                index += 1;
+            }
+        }
+        command
     }
 
     /// Exercise the production retrieval arguments with an owned local worker

@@ -490,7 +490,16 @@ fn stalled_diagnostic_delivery_never_releases_readiness() {
         stdout.is_empty(),
         "readiness preceded full diagnostic delivery"
     );
-    assert_eq!(rustix::fs::fcntl_getfl(&write).unwrap(), original);
+    assert_eq!(comparable_fl(&write), original);
+}
+
+fn comparable_fl(fd: impl AsFd) -> OFlags {
+    let flags = rustix::fs::fcntl_getfl(fd).unwrap();
+    // Darwin/XNU sets the immutable kernel bit FWASWRITTEN (0x10000) once a
+    // descriptor has been written to; F_SETFL cannot clear it.
+    #[cfg(target_vendor = "apple")]
+    let flags = flags & !OFlags::from_bits_retain(0x10000);
+    flags
 }
 
 #[test]
@@ -529,8 +538,8 @@ fn delivery_restores_callers_shared_output_flags_on_success_and_refusal() {
             wait_child(&mut child.0, 5).code(),
             Some(if program.contains("invalid") { 73 } else { 0 })
         );
-        assert_eq!(rustix::fs::fcntl_getfl(&stdout_write).unwrap(), out_flags);
-        assert_eq!(rustix::fs::fcntl_getfl(&stderr_write).unwrap(), err_flags);
+        assert_eq!(comparable_fl(&stdout_write), out_flags);
+        assert_eq!(comparable_fl(&stderr_write), err_flags);
     }
 }
 
@@ -571,7 +580,7 @@ fn stalled_readiness_delivery_is_bounded_and_restores_flags() {
         .write_all(b"printf owned\n")
         .unwrap();
     assert_eq!(wait_child(&mut child.0, 5).code(), Some(73));
-    assert_eq!(rustix::fs::fcntl_getfl(&write).unwrap(), original);
+    assert_eq!(comparable_fl(&write), original);
 }
 
 #[test]

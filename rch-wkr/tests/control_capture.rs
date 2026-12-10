@@ -1497,9 +1497,16 @@ fn refused_operations_do_not_wait_for_inherited_diagnostic_pipe_capacity() {
         if cause != "invalid" {
             assert_snapshot_producers_stopped(&pids);
         }
+        let observed_flags = {
+            let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
+            // Darwin/XNU sets the immutable kernel bit FWASWRITTEN (0x10000)
+            // once a descriptor has been written to; F_SETFL cannot clear it.
+            #[cfg(target_vendor = "apple")]
+            let flags = flags & !rustix::fs::OFlags::from_bits_retain(0x10000);
+            flags
+        };
         assert_eq!(
-            rustix::fs::fcntl_getfl(&writer).unwrap(),
-            original_flags,
+            observed_flags, original_flags,
             "{cause}: the caller's stderr flags were not restored"
         );
         drop(writer);

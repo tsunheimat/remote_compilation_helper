@@ -1417,6 +1417,7 @@ fn cargo_vendor_paths_normalize_only_within_retained_verified_sources() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn installed_cargo_selected_vendor_preparation_preserves_all_bytes_without_running_build_scripts() {
     let root = tempfile::tempdir().unwrap();

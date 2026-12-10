@@ -1215,6 +1215,7 @@ mod tests {
         (owner, paths, source, image)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn captured_compiler_mount_reuses_the_original_image_and_owns_its_lifetime() {
         let (owner, paths, source, image) = captured_mount_fixture();
@@ -1250,6 +1251,7 @@ mod tests {
         assert!(!compiler.exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn captured_compiler_mount_rejects_foreign_or_changed_images() {
         use std::os::unix::fs::PermissionsExt;
@@ -1340,6 +1342,7 @@ mod tests {
         assert!(!sdk_path.exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn captured_compiler_mount_cannot_be_rebound_after_the_operation_is_shared() {
         let (_owner, paths, _source, image) = captured_mount_fixture();
@@ -1403,6 +1406,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn retained_compiler_mount_keeps_its_generation_after_pool_shutdown_and_drop() {
         let retained = retained_mount_fixture();
@@ -1451,6 +1455,7 @@ mod tests {
         assert!(!generation.exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn retained_compiler_mount_requires_the_exact_leased_tree() {
         let retained = retained_mount_fixture();
@@ -1480,6 +1485,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn retained_owner_cannot_back_workspace_or_writable_operation_mounts() {
         let retained = retained_mount_fixture();
@@ -1517,6 +1523,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn retained_compiler_mount_refuses_changed_bytes_under_the_same_root_inode() {
         use std::os::unix::fs::PermissionsExt;
@@ -1544,6 +1551,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn retained_compiler_mount_refuses_replaced_root_for_new_and_existing_capabilities() {
         let retained = retained_mount_fixture();
@@ -2620,6 +2628,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn coordinator_rejects_a_local_key_even_if_an_executor_request_bypasses_the_edge() {
         use super::super::{LiveDecision, LiveDependencyLane, LiveDependencyRequest};

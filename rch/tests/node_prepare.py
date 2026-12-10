@@ -71,7 +71,7 @@ def executable(path, body):
 
 class Fixture:
     def __init__(self, shell, runtime="node", package=True):
-        self.root = Path(tempfile.mkdtemp(prefix="rch-node-prepare-"))
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="rch-node-prepare-")))
         self.project = self.root / "project"
         self.tools = self.root / "tools"
         self.project.mkdir()

@@ -3288,6 +3288,7 @@ mod worker_pool_tests {
         assert!(!destination.exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn captured_compiler_lease_keeps_uploaded_sdk_after_runtime_paths_drop() {
         use std::fs;

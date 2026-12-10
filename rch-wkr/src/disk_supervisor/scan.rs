@@ -1187,6 +1187,7 @@ impl Accounting {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_vendor = "apple"))]
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::time::{Duration, SystemTime};
@@ -1430,8 +1431,13 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         let outside_bytes = write_output(&outside.join("artifact"), 128 * 1024);
         symlink(&outside, target.join("redirect")).unwrap();
-        let invalid_name = target.join(OsString::from_vec(b"artifact-\xff".to_vec()));
-        let inside_bytes = write_output(&invalid_name, 4096);
+        #[cfg(not(target_vendor = "apple"))]
+        let candidate_name = target.join(OsString::from_vec(b"artifact-\xff".to_vec()));
+        // APFS rejects non-UTF-8 filenames at creation (EILSEQ); keep the full
+        // symlink isolation coverage on macOS with a valid filename.
+        #[cfg(target_vendor = "apple")]
+        let candidate_name = target.join("artifact-utf8");
+        let inside_bytes = write_output(&candidate_name, 4096);
         let value = scanner(&target, &[]);
         let scan = value.scan().unwrap();
         assert!(scan.total >= inside_bytes);

@@ -914,9 +914,13 @@ fn finite_rpc_forwards_programs_above_holder_bootstrap_limit() {
 fn inherited_child_ignore_and_mask_do_not_disable_observer_or_child_waits() {
     let owner = tempfile::tempdir().unwrap();
     let input = owner.path().join("signals.program");
+    // Deliver SIGCHLD both directly (proving SIGCHLD is unblocked even on
+    // shells like macOS /bin/sh bash 3.2 that suppress non-interactive CHLD
+    // traps on background jobs) and via a real child wait (proving SIGCHLD is
+    // not SIG_IGN, which would cause auto-reap / status 127 instead of 17).
     std::fs::write(
         &input,
-        b"trap 'printf CHILD_EVENT\\n' CHLD; sleep 0.05 & wait \"$!\"; exit 43\n",
+        b"trap 'printf CHILD_EVENT\\n' CHLD; kill -CHLD \"$$\"; (sleep 0.05; exit 17) & wait \"$!\"; test \"$?\" -eq 17 || exit 99; exit 43\n",
     )
     .unwrap();
     let mut blocked = SigSet::empty();

@@ -508,6 +508,7 @@ mod tests {
         ManagedProcessGroup::spawn_command(cmd, Attribution::default()).expect("managed spawn")
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn g009_fixture_deterministic_exit_from_real_process() {
         let mut g = spawn_sh("exit 7");
@@ -518,6 +519,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn g009_fixture_self_termination_reads_signal_not_deterministic() {
         let mut g = spawn_sh("kill -TERM $$");
@@ -527,6 +529,7 @@ mod tests {
         assert!(!cls.publication_eligible());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn g009_fixture_unsolicited_sigkill_reads_oom() {
         // Stand-in for the kernel OOM killer: an unsolicited SIGKILL
@@ -540,6 +543,7 @@ mod tests {
         assert!(!cls.publication_eligible());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn g009_fixture_policy_teardown_reads_cancelled() {
         use crate::termination::{TerminationPolicy, graceful_shutdown};
@@ -581,6 +585,7 @@ mod tests {
         assert!(!cls.publication_eligible());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn caught_term_with_zero_exit_still_honors_cancellation_receipt() {
         // Deterministic fixture: install the handler before signalling the

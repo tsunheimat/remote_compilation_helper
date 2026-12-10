@@ -4288,7 +4288,9 @@ sys.exit(99)
             .prefix("rch-source-stamp-fixture-")
             .tempdir_in(scratch)
             .unwrap()
-            .keep();
+            .keep()
+            .canonicalize()
+            .unwrap();
         build_source_stamp_git(&root, &["init", "-q", "-b", "main"]);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(

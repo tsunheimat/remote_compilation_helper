@@ -1196,8 +1196,9 @@ mod tests {
     impl ConfigFixture {
         fn new() -> Self {
             let directory = tempfile::tempdir().unwrap();
-            let project = directory.path().join("project");
-            let home = directory.path().join("home");
+            let root = directory.path().canonicalize().unwrap();
+            let project = root.join("project");
+            let home = root.join("home");
             std::fs::create_dir(&project).unwrap();
             std::fs::create_dir(&home).unwrap();
             let values = vec![(OsString::from("HOME"), home.as_os_str().to_owned())];

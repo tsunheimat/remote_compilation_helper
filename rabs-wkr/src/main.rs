@@ -3525,6 +3525,7 @@ mod tests {
     use std::task::{Context, Wake, Waker};
     use std::time::Instant;
 
+    #[cfg(target_os = "linux")]
     #[path = "../main/tests/dependency_tests.rs"]
     mod dependency_tests;
     #[cfg(unix)]

@@ -2389,7 +2389,8 @@ mod tests {
     #[test]
     fn stage_launch_file_creates_private_hierarchy_and_refuses_overwrite() {
         let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("nested/dir/job.launch");
+        let root = tmp.path().canonicalize().unwrap();
+        let target = root.join("nested/dir/job.launch");
         let target_str = target.to_str().unwrap();
         stage_launch_file(target_str, &b"#!/bin/sh\necho ok\n"[..]).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"#!/bin/sh\necho ok\n");

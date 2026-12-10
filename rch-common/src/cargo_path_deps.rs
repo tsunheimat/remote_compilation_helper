@@ -5088,7 +5088,10 @@ mod tests {
     impl TopologyFixture {
         fn new(prefix: &str) -> Self {
             let id = FIXTURE_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let root = std::env::temp_dir().join(format!(
+            let temp_root = std::env::temp_dir()
+                .canonicalize()
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let root = temp_root.join(format!(
                 "rch-cargo-path-deps-{}-{}-{}",
                 prefix,
                 std::process::id(),

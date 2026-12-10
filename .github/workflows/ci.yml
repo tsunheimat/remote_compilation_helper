@@ -221,18 +221,23 @@ jobs:
           HOMEBREW_NO_INSTALL_UPGRADE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
-          brew install coreutils findutils flock
-          # Expose the real timeout/flock prerequisites, not replacements for
-          # host BSD utilities; the Cygwin inventory fixture selects gfind.
+          brew install coreutils findutils flock rsync openssl@3
+          # Expose the real timeout/flock/rsync/openssl prerequisites, not
+          # replacements for host BSD utilities; the Cygwin inventory fixture
+          # selects gfind. Stock macOS openrsync coverage remains pinned in
+          # rsync-paths.yml.
           rch_test_tools="$(mktemp -d "$RUNNER_TEMP/rch-test-tools.XXXXXX")"
           ln -s "$(brew --prefix coreutils)/bin/gtimeout" "$rch_test_tools/timeout"
           ln -s "$(brew --prefix flock)/bin/flock" "$rch_test_tools/flock"
+          ln -s "$(brew --prefix rsync)/bin/rsync" "$rch_test_tools/rsync"
+          ln -s "$(brew --prefix openssl@3)/bin/openssl" "$rch_test_tools/openssl"
           "$rch_test_tools/flock" --version
+          "$rch_test_tools/rsync" --version
+          "$rch_test_tools/openssl" version -a
           printf '%s\n' "$rch_test_tools" >> "$GITHUB_PATH"
           "$rch_test_tools/timeout" --version
           gfind --version
           go version
-          openssl version -a
       - name: Install wrapper contract toolchain prerequisites
         run: |
           set -euo pipefail
@@ -263,6 +268,11 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p target/test-logs
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            # macOS sets TMPDIR under /var/folders, where /var -> /private/var
+            # is a symlink that strict symlink-refusal fixtures reject.
+            export TMPDIR="$(cd -P "${TMPDIR:-/tmp}" && pwd -P)"
+          fi
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             # Two concurrent rustc processes consumed over 14 GiB before a
             # runner shutdown. Bound compilation, including nested Cargo builds.

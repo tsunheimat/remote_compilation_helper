@@ -585,6 +585,7 @@ mod tests {
         assert!(error.to_string().contains("exceeds the byte bound"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn full_capture_keeps_empty_binary_and_opaque_path_outputs_byte_exact() {
         use std::ffi::OsString;

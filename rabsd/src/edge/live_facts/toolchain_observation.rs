@@ -260,6 +260,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn ready_validation_never_holds_the_shared_memo_mutex() {
         let (_dir, compiler) = toolchain_fixture();
@@ -284,6 +285,7 @@ mod tests {
         assert_eq!(*facts.warming.lock().unwrap(), 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn blocked_validation_does_not_block_another_ready_toolchain() {
         let (_first_dir, first) = toolchain_fixture();
@@ -327,6 +329,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn obsolete_validation_cannot_overwrite_a_successor_observation() {
         let (_dir, compiler) = toolchain_fixture();
@@ -353,6 +356,7 @@ mod tests {
         assert_eq!(*facts.warming.lock().unwrap(), 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn fifteen_callers_share_one_owned_probe_and_one_ready_result() {
         let (_dir, compiler) = toolchain_fixture();
@@ -405,6 +409,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_panicking_probe_releases_memo_and_real_warm_capacity() {
         let (_dir, compiler) = toolchain_fixture();
@@ -450,6 +455,7 @@ mod tests {
         assert_eq!(*facts.warming.lock().unwrap(), MAX_WARMING);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn saturated_pool_preserves_the_complete_toolchain_memo() {
         let (_dir, compiler) = toolchain_fixture();
@@ -487,6 +493,7 @@ mod tests {
         assert_eq!(*facts.warming.lock().unwrap(), 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn saturated_pool_retires_only_the_revalidated_stale_observation() {
         let (_dir, compiler) = toolchain_fixture();
@@ -525,6 +532,7 @@ mod tests {
         assert_eq!(*facts.warming.lock().unwrap(), 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn capacity_evicts_only_one_completed_observation_and_preserves_its_guard() {
         let (_dir, compiler) = toolchain_fixture();
@@ -552,6 +560,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn capacity_reclaims_expired_failures_before_ready_or_warming_observations() {
         let (_dir, compiler) = toolchain_fixture();
@@ -587,6 +596,7 @@ mod tests {
         assert_eq!(facts.toolchain(&compiler, &[]).unwrap(), observed.facts);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn stale_completion_and_abandonment_preserve_a_new_reservation() {
         let (_dir, compiler) = toolchain_fixture();

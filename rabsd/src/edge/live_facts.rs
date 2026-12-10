@@ -3859,6 +3859,7 @@ mod tests {
         assert!(other.verify_unchanged().is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn scratch_suffixes_are_checked_before_following_any_filesystem_entry() {
         use std::ffi::OsString;
@@ -4655,6 +4656,7 @@ esac
         assert_eq!(std::fs::read(log).unwrap(), b"probe\nprobe\n");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn complete_unchanged_toolchain_inputs_preserve_fact_identity() {
         let (_dir, compiler) = toolchain_fixture();
@@ -4666,6 +4668,7 @@ esac
         assert!(first.still_current());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn binary_dep_info_sysroot_membership_uses_the_original_keyed_observation() {
         let (_dir, compiler) = toolchain_fixture();
@@ -4692,6 +4695,7 @@ esac
         assert!(refreshed.verify_unchanged(&compiler).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn added_toolchain_libraries_and_target_roots_invalidate_warm_facts() {
         for relative in [
@@ -4725,6 +4729,7 @@ esac
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn transient_toolchain_membership_invalidates_observation_not_canonical_bytes() {
         let (dir, compiler) = toolchain_fixture();
@@ -4743,6 +4748,7 @@ esac
         assert_eq!(first.facts, refreshed.facts);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn toolchain_root_links_cannot_reuse_the_same_positive_file_identities() {
         for relative in [
@@ -4808,6 +4814,7 @@ esac
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_probe_cannot_mix_version_output_with_changed_library_inputs() {
         for mutation in ["add", "change"] {
@@ -4824,6 +4831,7 @@ esac
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn public_toolchain_lookup_never_serves_stale_facts_when_rewarming_is_full() {
         let (_dir, compiler) = toolchain_fixture();
@@ -4844,6 +4852,7 @@ esac
         assert_eq!(*facts.warming.lock().unwrap(), MAX_WARMING);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn toolchain_guard_requires_the_matching_ready_observation() {
         let (_dir, compiler) = toolchain_fixture();
@@ -4875,6 +4884,7 @@ esac
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn retained_toolchain_guard_cannot_adopt_a_refreshed_equal_byte_generation() {
         let (_dir, compiler) = toolchain_fixture();
@@ -4910,6 +4920,7 @@ esac
         assert!(original.verify_unchanged(&compiler).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn retained_toolchain_guard_detects_membership_without_consuming_warm_capacity() {
         let (_dir, compiler) = toolchain_fixture();

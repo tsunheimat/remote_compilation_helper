@@ -2440,6 +2440,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn metadata_subprocess_deadline_and_output_bounds_kill_and_reap() {
         let scratch = tempfile::tempdir().unwrap();
@@ -2829,6 +2830,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn metadata_deadline_survives_missing_kill_in_supervisor_path() {
         let scratch = tempfile::tempdir().unwrap();

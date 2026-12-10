@@ -57,7 +57,7 @@ class SourceClaimRegistryTests(unittest.TestCase):
     shell = "/bin/sh"
 
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="rch-source-registry-"))
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="rch-source-registry-")))
         self.registry = self.root / "registry"
         self.registry.mkdir()
         for name in ("released", "cancelled", "quarantine"):
@@ -715,11 +715,13 @@ for path in args[2:]:
         self.assertEqual((source / "sentinel").read_bytes(), b"source remains unchanged\n")
 
     def test_large_held_inventory_streams_without_regular_file_writes(self):
-        legacy = self.root.joinpath(*("legacy-" + "x" * 200 for _ in range(6)))
+        # Keep the nested path under macOS PATH_MAX (1024) while still exceeding
+        # Bash's 64 KiB heredoc pipe buffer across the batch of absolute names.
+        legacy = self.root.joinpath(*("legacy-" + "x" * 200 for _ in range(3)))
         legacy.mkdir(parents=True)
         names, expected = [], b""
-        for index in range(64):
-            # Legacy inventory names are absolute. A full 64-record batch in
+        for index in range(96):
+            # Legacy inventory names are absolute. A full 96-record batch in
             # this valid nested registry exceeds Bash's heredoc pipe limit.
             token = f"bb{index:03d}" + "c" * 120
             held = [self.root / f"disjoint-{index:03d}"]

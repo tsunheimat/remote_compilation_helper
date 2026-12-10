@@ -227,6 +227,22 @@ mod imp {
         fn revoke(&mut self) -> Result<ExitStatus> {
             let child_kill = rustix::process::kill_process(self.pid, Signal::KILL);
             let group_kill = rustix::process::kill_process_group(self.pid, Signal::KILL);
+            // On Darwin/XNU, killpg1() skips newly-forked SIDL children; repeat
+            // group SIGKILL while self.pid remains pinned (unreaped) so any
+            // child forked immediately before leader death is caught once it
+            // leaves SIDL.
+            #[cfg(target_os = "macos")]
+            {
+                let sweep_deadline = std::time::Instant::now() + Duration::from_millis(250);
+                std::thread::sleep(Duration::from_millis(15));
+                while std::time::Instant::now() < sweep_deadline {
+                    if rustix::process::kill_process_group(self.pid, Signal::KILL).is_ok() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    } else {
+                        break;
+                    }
+                }
+            }
             // Always attempt both signals, and reap only after both attempts.
             // Darwin can report EPERM when a group contains only zombies.
             let status = self.child.wait()?;
@@ -352,6 +368,8 @@ mod imp {
                 && self.identity == rustix::process::getpgrp()
             {
                 let _ = rustix::process::kill_current_process_group(Signal::KILL);
+                #[cfg(target_os = "macos")]
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
 
