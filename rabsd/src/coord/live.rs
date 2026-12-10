@@ -5734,9 +5734,10 @@ pub fn coord_work(
     Box::new(move |cx, mut shutdown| {
         Box::pin(async move {
             if std::env::var("RABS_LAB_COORD_DOWN").is_ok() {
-                // Lab fault injection: the coord region dies at boot;
-                // edge consults must survive in degraded mode and the
-                // receipt must show this region abandoned.
+                // Lab fault injection: the coord region stays unavailable at
+                // boot while edge consults survive in typed degraded mode; at
+                // shutdown the receipt must still report this region abandoned.
+                shutdown.wait().await;
                 return Err("lab: coord region down (RABS_LAB_COORD_DOWN)".to_string());
             }
             coord.mark_up();

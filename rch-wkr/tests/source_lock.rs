@@ -912,17 +912,50 @@ fn finite_rpc_forwards_programs_above_holder_bootstrap_limit() {
 
 #[test]
 fn inherited_child_ignore_and_mask_do_not_disable_observer_or_child_waits() {
+    #[cfg(not(target_os = "linux"))]
+    {
+        const VERIFY_ENV: &str = "RCH_TEST_VERIFY_UNBLOCKED_SIGCHLD";
+        if std::env::var_os(VERIFY_ENV).is_some() {
+            let mask = SigSet::thread_get_mask().unwrap();
+            assert!(
+                !mask.contains(NixSignal::SIGCHLD),
+                "SIGCHLD remained masked in workload"
+            );
+            let child = Command::new("/bin/sh")
+                .args(["-c", "sleep 0.05; exit 17"])
+                .status()
+                .unwrap();
+            assert_eq!(child.code(), Some(17), "SIGCHLD remained SIG_IGN");
+            println!("CHILD_EVENT");
+            std::process::exit(43);
+        }
+    }
+
     let owner = tempfile::tempdir().unwrap();
     let input = owner.path().join("signals.program");
-    // Deliver SIGCHLD both directly (proving SIGCHLD is unblocked even on
-    // shells like macOS /bin/sh bash 3.2 that suppress non-interactive CHLD
-    // traps on background jobs) and via a real child wait (proving SIGCHLD is
-    // not SIG_IGN, which would cause auto-reap / status 127 instead of 17).
-    std::fs::write(
-        &input,
-        b"trap 'printf CHILD_EVENT\\n' CHLD; kill -CHLD \"$$\"; (sleep 0.05; exit 17) & wait \"$!\"; test \"$?\" -eq 17 || exit 99; exit 43\n",
+    #[cfg(target_os = "linux")]
+    let program = concat!(
+        "trap 'printf CHILD_EVENT\\n' CHLD; ",
+        "(sleep 0.05; exit 17) & wait \"$!\"; ",
+        "test \"$?\" -eq 17 || exit 99; exit 43\n",
     )
-    .unwrap();
+    .as_bytes()
+    .to_vec();
+    #[cfg(not(target_os = "linux"))]
+    let program = {
+        // macOS /bin/sh (bash 3.2) suppresses non-interactive CHLD traps even
+        // when SIGCHLD is unblocked and SIG_DFL. Verify shell child waiting
+        // directly, then re-exec this test binary to assert sigprocmask and
+        // waitpid status in Rust.
+        let exe = quote(std::env::current_exe().unwrap());
+        format!(
+            "(sleep 0.05; exit 17) & wait \"$!\"; test \"$?\" -eq 17 || exit 99; \
+             exec env RCH_TEST_VERIFY_UNBLOCKED_SIGCHLD=1 {exe} --exact \
+             inherited_child_ignore_and_mask_do_not_disable_observer_or_child_waits --quiet\n"
+        )
+        .into_bytes()
+    };
+    std::fs::write(&input, program).unwrap();
     let mut blocked = SigSet::empty();
     blocked.add(NixSignal::SIGCHLD);
     let previous = SigSet::thread_get_mask().unwrap();

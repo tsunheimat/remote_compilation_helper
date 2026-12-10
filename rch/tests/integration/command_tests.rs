@@ -103,6 +103,7 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                     }
                     Err(error) => panic!("accept fixture connection: {error}"),
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
@@ -462,6 +463,7 @@ mod source_topology_cli {
                         }
                         Err(error) => panic!("accept fixture connection: {error}"),
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(3)))
                         .unwrap();
@@ -3192,6 +3194,7 @@ impl FallbackDaemonServer {
                         }
                         Err(error) => panic!("accept fallback fixture connection: {error}"),
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();

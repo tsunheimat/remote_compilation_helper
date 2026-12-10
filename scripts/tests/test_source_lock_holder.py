@@ -76,7 +76,7 @@ GNU_CANCELLABLE = bool(GNU_FLOCK and BASH and subprocess.run(
 # production activity check. Deliberately retain a half-open pipe after client
 # failure: local timeout/SSH teardown alone must not make this test pass.
 RSYNC_ACTIVITY_PROXY = r'''
-import json, os, signal, subprocess, sys, threading, time
+import json, os, selectors, signal, subprocess, sys, threading, time
 from pathlib import Path
 
 config = json.loads(Path(sys.argv[1]).read_text())
@@ -130,7 +130,14 @@ def forward_output():
                 return  # Keep worker stdout OPEN, with no reader draining it.
             view = memoryview(data)
             while view:
-                view = view[os.write(1, view):]
+                try:
+                    view = view[os.write(1, view):]
+                except BlockingIOError:
+                    # rsync's piped_child sets the remote-shell stdout to
+                    # O_NONBLOCK; wait for writability on smaller BSD buffers.
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(1, selectors.EVENT_WRITE)
+                        selector.select()
     except (BrokenPipeError, OSError):
         pass
 

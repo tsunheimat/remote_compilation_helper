@@ -641,6 +641,13 @@ mod imp {
 
         fn kill(&self) -> ! {
             let _ = rustix::process::kill_process_group(self.0, Signal::KILL);
+            #[cfg(target_os = "macos")]
+            {
+                // On multithreaded Darwin processes, killpg(SIGKILL) delivers
+                // asynchronously; yield to the kernel so SIGKILL terminates us
+                // rather than racing ahead into std::process::exit(REFUSED).
+                std::thread::sleep(Duration::from_millis(50));
+            }
             std::process::exit(REFUSED);
         }
     }

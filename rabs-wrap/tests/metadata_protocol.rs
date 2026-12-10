@@ -760,9 +760,12 @@ fn a_blocked_cargo_stderr_pipe_cannot_ack_or_extend_the_install_deadline() {
 
 fn refuse_blocked_prefix(lane: Lane) {
     let fixture = Fixture::new();
+    // Fixture serialization is not part of the install budget. Pre-encode the
+    // 1 MiB notice frame before the wrapper connects and starts its deadline.
+    let notice = lane.notice(&vec![b'x'; 1024 * 1024]).to_string();
     let daemon = fixture.daemon(move |peer| {
         lane.accept(peer);
-        peer.send(&lane.notice(&vec![b'x'; 1024 * 1024]));
+        peer.raw(&notice);
         assert!(peer.read().is_none(), "an unflushed prefix cannot be ACKed");
     });
     let mut child = ChildGuard(
