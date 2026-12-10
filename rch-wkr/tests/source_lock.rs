@@ -926,7 +926,7 @@ fn inherited_child_ignore_and_mask_do_not_disable_observer_or_child_waits() {
                 .status()
                 .unwrap();
             assert_eq!(child.code(), Some(17), "SIGCHLD remained SIG_IGN");
-            println!("CHILD_EVENT");
+            std::io::stdout().write_all(b"CHILD_EVENT\n").unwrap();
             std::process::exit(43);
         }
     }
@@ -951,7 +951,7 @@ fn inherited_child_ignore_and_mask_do_not_disable_observer_or_child_waits() {
         format!(
             "(sleep 0.05; exit 17) & wait \"$!\"; test \"$?\" -eq 17 || exit 99; \
              exec env RCH_TEST_VERIFY_UNBLOCKED_SIGCHLD=1 {exe} --exact \
-             inherited_child_ignore_and_mask_do_not_disable_observer_or_child_waits --quiet\n"
+             inherited_child_ignore_and_mask_do_not_disable_observer_or_child_waits --nocapture\n"
         )
         .into_bytes()
     };

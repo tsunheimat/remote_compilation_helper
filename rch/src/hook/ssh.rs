@@ -6371,10 +6371,34 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     const TEST_LOCK_ACQUIRE_BUDGET: Duration = Duration::from_secs(60);
 
     #[cfg(target_os = "linux")]
+    fn ensure_test_source_claim_registry_initialized() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            // Multiple source_pair_* tests run concurrently against the shared
+            // REMOTE_SOURCE_CLAIM_REGISTRY. Initialize its recovery reserve
+            // once up front so parallel tests do not race on first creation.
+            let script = reserve_wrapper(rch_common::recovery_reserve::admission_command(
+                REMOTE_SOURCE_CLAIM_REGISTRY,
+                "true",
+            ));
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .expect("initialize test source claim registry");
+            assert!(
+                output.status.success(),
+                "initialize test source claim registry failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     async fn claim_test_source_pair(
         lock: &Path,
         root: &Path,
     ) -> anyhow::Result<RemoteSourceAuthorityLock> {
+        ensure_test_source_claim_registry_initialized();
         let token = uuid::Uuid::new_v4().to_string();
         let ready = format!("ready:{token}");
         let release = format!("RCH_SOURCE_PAIR_RELEASE:{token}");
@@ -6405,6 +6429,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_pair_claim_does_not_mutate_source_before_full_grant() {
+        ensure_test_source_claim_registry_initialized();
         let directory = source_lock_test_dir();
         let root = directory.join("not-yet-materialized");
         let lock = directory.join("pair.lock");
