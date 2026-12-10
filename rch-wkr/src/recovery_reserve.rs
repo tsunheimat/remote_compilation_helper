@@ -1193,9 +1193,8 @@ mod imp {
             // On Darwin fdescfs, stat("/dev/fd/8") returns the fdescfs node
             // rather than the underlying file; opening duplicates fd 8 so fstat
             // inspects the real file identity without unsafe borrow_raw.
-            let open_fd = |flags| {
-                rustix::fs::open("/dev/fd/8", flags | OFlags::CLOEXEC, Mode::empty())
-            };
+            let open_fd =
+                |flags| rustix::fs::open("/dev/fd/8", flags | OFlags::CLOEXEC, Mode::empty());
             let dup = open_fd(OFlags::RDONLY).or_else(|_| open_fd(OFlags::WRONLY))?;
             info(&rustix::fs::fstat(&dup)?)
         };
