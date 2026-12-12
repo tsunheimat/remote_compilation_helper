@@ -60,9 +60,9 @@ argv/shell, cwd, environment, timeout and native streams. Existing plain compile
 execution keeps its typed mirror/artifact policy. Shared invocations cannot use
 mirror clean overlays or source-content receipts.
 
-Configure a canonical enclosing shared volume (not the project directory) in
-`~/.config/rch/config.toml` or the project's `.rch/config.toml`, so RCH's private
-control state stays outside source inputs:
+Configure the canonical path of the enclosing shared volume in
+`~/.config/rch/config.toml` or the project's `.rch/config.toml`. This keeps
+`.rch-control` outside the project's source inputs.
 
 ```toml
 [jobs]
@@ -76,9 +76,13 @@ worker_root = "/mnt/vibe-coding-share"
 ```
 
 Use your actual worker ID and canonical mounted paths. Both endpoints must see
-the same backing tree; matching strings alone do not suffice. RCH verifies a
-fresh control nonce in both directions and rejects nested mounts beneath a
-mapping. `rtk_tee_root` is a private controller-side collection directory outside
+the same backing tree. RCH writes a fresh nonce under `.rch-control/<UUID>`,
+the worker reads it and writes a reply, and the controller verifies that reply.
+RCH accepts any reported owner and mode for these directories, including on
+NFS with UID mapping. The storage service controls access. Failed reads or
+writes, symlinked control directories and nested mounts still block execution.
+
+`rtk_tee_root` is a private controller-side collection directory outside
 source inputs; it does not have to be mounted on the worker. Worker output is
 retrieved over SSH as described below. Cache and registry credentials/toolchains
 must already be provisioned on the worker.

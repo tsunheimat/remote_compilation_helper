@@ -56,34 +56,33 @@ fn quote_path(path: &Path) -> anyhow::Result<String> {
     Ok(shell_escape::escape(value.into()).into_owned())
 }
 
-fn private_directory(path: &Path) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .context("private directory requires a parent")?;
+/// NFS can report a different owner and mode than the access granted by the
+/// server. Shared jobs rely on the probe exchange to establish actual access.
+fn ensure_directory(path: &Path) -> anyhow::Result<std::fs::Metadata> {
+    let parent = path.parent().context("directory requires a parent")?;
     anyhow::ensure!(
         path.is_absolute() && std::fs::canonicalize(parent)? == parent,
-        "shared control parent must already exist without symlinks"
+        "directory parent must already exist without symlinks: {}",
+        parent.display()
     );
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => validate_private_directory(path, &metadata)?,
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::DirBuilder::new().mode(0o700).create(path)?;
+            if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(path)
+                && error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(error.into());
+            }
+            std::fs::symlink_metadata(path)?
         }
         Err(error) => return Err(error.into()),
-    }
-    validate_private_directory(path, &std::fs::symlink_metadata(path)?)
-}
-
-fn validate_private_directory(path: &Path, metadata: &std::fs::Metadata) -> anyhow::Result<()> {
+    };
     anyhow::ensure!(
-        metadata.is_dir()
-            && !metadata.file_type().is_symlink()
-            && metadata.uid() == rustix::process::geteuid().as_raw()
-            && metadata.mode() & 0o077 == 0,
-        "shared control/tee directory must be owned, non-symlink and mode 0700: {}",
+        metadata.is_dir(),
+        "expected a non-symlink directory: {}",
         path.display()
     );
-    Ok(())
+    Ok(metadata)
 }
 
 pub(in crate::hook) fn uses_rtk(invocation: &InvocationOptions) -> anyhow::Result<bool> {
@@ -226,7 +225,12 @@ impl RtkOutput {
                 Err(error) => return Err(error.into()),
             }
         }
-        private_directory(&self.local)?;
+        let metadata = ensure_directory(&self.local)?;
+        anyhow::ensure!(
+            metadata.uid() == rustix::process::geteuid().as_raw() && metadata.mode() & 0o077 == 0,
+            "local RTK output directory must be owned and private: {}",
+            self.local.display()
+        );
         let output = super::super::ssh::run_offload_ssh_command(
             worker,
             &self.command(
@@ -729,14 +733,14 @@ async fn verify_mapping(
         std::str::from_utf8(&worker_mounts.stdout)?,
         &mapping.worker_root,
     )?;
-    private_directory(control)?;
+    let control_metadata = ensure_directory(control)?;
     anyhow::ensure!(
-        std::fs::metadata(cwd)?.dev() == std::fs::metadata(control)?.dev(),
+        std::fs::metadata(cwd)?.dev() == control_metadata.dev(),
         "shared cwd and nonce control differ in filesystem identity"
     );
     let nonce = uuid::Uuid::new_v4().to_string();
     let evidence = control.join(&nonce);
-    private_directory(&evidence)?;
+    ensure_directory(&evidence)?;
     let probe = evidence.join("controller");
     let reply = evidence.join("worker");
     let mut file = OpenOptions::new()
@@ -1454,19 +1458,37 @@ mod tests {
     }
 
     #[test]
-    fn private_control_rejects_permissive_and_symlink_directories() {
+    fn shared_control_and_evidence_accept_storage_modes_without_changing_them() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let private = root.join("private");
-        private_directory(&private).unwrap();
-        assert_eq!(std::fs::metadata(&private).unwrap().mode() & 0o777, 0o700);
-        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(private_directory(&private).is_err());
-        std::os::unix::fs::symlink(&private, root.join("alias")).unwrap();
-        assert!(private_directory(&root.join("alias")).is_err());
-        assert!(private_directory(&root.join("alias/new")).is_err());
-        assert!(!private.join("new").exists());
+        let control = root.join(".rch-control");
+        let evidence = control.join(uuid::Uuid::new_v4().to_string());
+        for (path, mode) in [(&control, 0o777), (&evidence, 0o770)] {
+            ensure_directory(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            ensure_directory(path).unwrap();
+            assert_eq!(
+                std::fs::symlink_metadata(path).unwrap().mode() & 0o777,
+                mode
+            );
+        }
+    }
+
+    #[test]
+    fn shared_control_rejects_files_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let control = root.join(".rch-control");
+        std::fs::create_dir(&control).unwrap();
+        let file = control.join("file");
+        std::fs::write(&file, b"existing").unwrap();
+        assert!(ensure_directory(&file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"existing");
+        std::os::unix::fs::symlink(&control, root.join("alias")).unwrap();
+        assert!(ensure_directory(&root.join("alias")).is_err());
+        assert!(ensure_directory(&root.join("alias/new")).is_err());
+        assert!(!control.join("new").exists());
     }
 
     #[test]
