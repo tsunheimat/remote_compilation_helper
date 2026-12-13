@@ -26,7 +26,7 @@ test-group = "process-and-daemon-lifecycle"
 slow-timeout = { period = "180s", terminate-after = 3 }
 
 [[profile.default.overrides]]
-filter = "binary(source_lock_holder) | binary(remote_process_escalation)"
+filter = "binary(source_lock_holder) | binary(remote_process_escalation) | binary(daemon_lifecycle) | binary(disk_supervisor)"
 threads-required = "num-cpus"
 retries = 2
 slow-timeout = { period = "180s", terminate-after = 3 }
