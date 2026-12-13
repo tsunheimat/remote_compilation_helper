@@ -26,6 +26,78 @@ pub(crate) use command_parsing::{
     project_topology_local_reason,
 };
 
+pub(crate) const EXIT_TEST_FAILURES: i32 = 101;
+pub(crate) const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
+pub(crate) const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
+
+/// Non-Unix placeholder for clean-overlay source policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CleanOverlaySpec;
+
+/// Re-quote command argv tokens for shell round-tripping, matching Unix `hook.rs`.
+pub(crate) fn join_exec_command(command_parts: &[String]) -> String {
+    let mut normalized_parts = if command_parts.len() == 1 {
+        match shell_words::split(&command_parts[0]) {
+            Ok(parts) if parts.len() > 1 => parts,
+            _ => command_parts.to_vec(),
+        }
+    } else {
+        command_parts.to_vec()
+    };
+    if normalized_parts
+        .first()
+        .is_some_and(|part| is_shell_assignment(part))
+    {
+        normalized_parts.insert(0, "env".to_string());
+    }
+    shell_words::join(normalized_parts)
+}
+
+fn is_shell_assignment(token: &str) -> bool {
+    token.split_once('=').is_some_and(|(key, _)| {
+        !key.is_empty()
+            && key.chars().enumerate().all(|(index, ch)| {
+                ch == '_' || ch.is_ascii_alphabetic() || index > 0 && ch.is_ascii_digit()
+            })
+    })
+}
+
+pub(crate) fn planner_failure_requires_refusal(config: &rch_common::RchConfig) -> bool {
+    let env_requires_remote = std::env::var("RCH_REQUIRE_REMOTE").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "enabled"
+        )
+    });
+    env_requires_remote
+        || matches!(config.general.role, rch_common::BoxRole::Dispatcher)
+        || !config.compilation.allow_local_fallback
+}
+
+pub(crate) fn required_runtime_for_job(command: &str) -> RequiredRuntime {
+    let classification = rch_common::classify_command(command);
+    if classification.command_prefix.is_some() {
+        return RequiredRuntime::None;
+    }
+    required_runtime_for_kind(classification.kind)
+}
+
+pub(crate) async fn resolve_command_toolchain(
+    command: &str,
+    required_runtime: RequiredRuntime,
+    project_root: Option<&std::path::Path>,
+    _clean_overlay: Option<&CleanOverlaySpec>,
+) -> anyhow::Result<Option<ToolchainInfo>> {
+    if !required_runtime.needs_rust_toolchain() {
+        return Ok(None);
+    }
+    match rch_common::rustup_toolchain_from_command(command) {
+        Ok(Some(name)) => Ok(crate::toolchain::parse_channel_string(&name).ok()),
+        Ok(None) => Ok(project_root.and_then(|root| crate::toolchain::detect_toolchain(root).ok())),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Let the normal non-Unix hook consume stdin and allow local execution.
 pub(crate) fn try_fast_passthrough() -> bool {
     false

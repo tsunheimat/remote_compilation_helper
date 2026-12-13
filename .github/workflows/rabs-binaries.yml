@@ -51,7 +51,7 @@ env:
   RUST_BACKTRACE: 1
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_BUILD_JOBS: 4
-  CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+  CARGO_BUILD_RUSTFLAGS: ""
   RCH_BUILD_SOURCE: ${{ github.sha }}
 
 jobs:
@@ -71,7 +71,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: rui314/setup-mold@v1
       - name: Install pinned test toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -102,7 +101,6 @@ jobs:
           persist-credentials: false
       - name: Reclaim unused hosted disk on Linux
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
-      - uses: rui314/setup-mold@v1
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -139,7 +137,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-          shared-key: rabs-release-gates-mold-v1
+          shared-key: rabs-release-gates-v2
           cache-on-failure: true
       - name: Release build or restore the three spine binaries
         id: spine
@@ -193,19 +191,41 @@ jobs:
           path: .rch-ci-cas/rabs-spine.tar.gz
           if-no-files-found: error
           retention-days: 3
-      - name: Pre-compile release test targets in one unified Cargo pass
+      - name: Pre-compile release test targets
         run: |
-          cargo test --release --locked --no-run \
-            -p rch-common --lib \
-            -p rabs-protocol --lib \
-            -p rabs-key --lib \
-            -p rabs-cas --lib \
-            -p rabs-sandbox --lib --test cargo_artifacts \
-            -p rabs-asupersync --lib \
-            -p rabs-replay --lib \
-            -p rabs-wkr --lib --bins --test process_tree_linux \
-            -p rabs-wrap --test live_dependency_e2e --test live_cargo_layout --test live_cargo_worktrees --test overhead_live \
-            -p rabsd --lib --bin rabsd --test prepared_job_wait --test prepared_live_status --test cargo_vendor_prepare --test live_replay --test live_class_safety --test live_sprt_budget --test complete_output_serving --test publication_lineage --test janitor_gc_live --test janitor_reclaim_live --test live_dependency_inventory --test canonical_check_local --test coord_commit_live --test doctor_live
+          set -euo pipefail
+          cargo test --release --locked --no-run --lib --bins \
+            -p rch-common \
+            -p rabs-protocol \
+            -p rabs-key \
+            -p rabs-cas \
+            -p rabs-sandbox \
+            -p rabs-asupersync \
+            -p rabs-replay \
+            -p rabs-wkr \
+            -p rabsd
+          cargo test --release --locked --no-run -p rabs-sandbox --test cargo_artifacts
+          cargo test --release --locked --no-run -p rabs-wkr --test process_tree_linux
+          cargo test --release --locked --no-run -p rabs-wrap \
+            --test live_dependency_e2e \
+            --test live_cargo_layout \
+            --test live_cargo_worktrees \
+            --test overhead_live
+          cargo test --release --locked --no-run -p rabsd \
+            --test prepared_job_wait \
+            --test prepared_live_status \
+            --test cargo_vendor_prepare \
+            --test live_replay \
+            --test live_class_safety \
+            --test live_sprt_budget \
+            --test complete_output_serving \
+            --test publication_lineage \
+            --test janitor_gc_live \
+            --test janitor_reclaim_live \
+            --test live_dependency_inventory \
+            --test canonical_check_local \
+            --test coord_commit_live \
+            --test doctor_live
       - name: Core library release gates (batched per crate)
         run: |
           set -euo pipefail
@@ -310,7 +330,6 @@ jobs:
           persist-credentials: false
       - name: Reclaim unused hosted disk on Linux
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
-      - uses: rui314/setup-mold@v1
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -319,7 +338,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-          shared-key: rabs-release-gates-mold-v1
+          shared-key: rabs-release-gates-v2
           cache-on-failure: true
       - uses: actions/download-artifact@v4
         with:

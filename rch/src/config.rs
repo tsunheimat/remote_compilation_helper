@@ -3997,6 +3997,9 @@ tools = [
     fn test_validate_valid_config() {
         let _guard = test_guard!();
         info!("TEST START: test_validate_valid_config");
+        if let Some(parent) = Path::new(&rch_common::default_socket_path()).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let mut file = NamedTempFile::new().expect("create temp file");
         std::io::Write::write_all(file.as_file_mut(), example_project_config().as_bytes())
             .expect("write config");
@@ -6919,6 +6922,9 @@ total_slots = 8
     fn test_empty_config_sections() {
         let _guard = test_guard!();
         info!("TEST: test_empty_config_sections");
+        if let Some(parent) = Path::new(&rch_common::default_socket_path()).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let mut file = NamedTempFile::new().expect("create temp file");
         // Empty sections should be valid
         let empty_sections = r#"
@@ -6946,6 +6952,9 @@ total_slots = 8
     fn test_unknown_toml_fields_ignored() {
         let _guard = test_guard!();
         info!("TEST: test_unknown_toml_fields_ignored");
+        if let Some(parent) = Path::new(&rch_common::default_socket_path()).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let mut file = NamedTempFile::new().expect("create temp file");
         // Unknown fields should be gracefully ignored (serde default behavior)
         let toml_with_extra = r#"

@@ -1078,20 +1078,37 @@ _rch_prepend_shims
   _rch_saved_prepend=$(declare -f _rch_prepend_shims 2>/dev/null) || _rch_saved_prepend=
   _rch_bash_activation_active=1
   {POSIX_PREPEND_FN}
-  if [[ $_rch_saved_prompt =~ ^declare\ -[^[:space:]]*a ]]; then
-    PROMPT_COMMAND=(_rch_prepend_shims "${{PROMPT_COMMAND[@]}}")
-  else
-    PROMPT_COMMAND="_rch_prepend_shims${{PROMPT_COMMAND:+; $PROMPT_COMMAND}}"
-  fi
+  case "$_rch_saved_prompt" in
+    "declare -"*a*" "*) PROMPT_COMMAND=(_rch_prepend_shims "${{PROMPT_COMMAND[@]}}") ;;
+    *) PROMPT_COMMAND="_rch_prepend_shims${{PROMPT_COMMAND:+; $PROMPT_COMMAND}}" ;;
+  esac
   if [ -z "${{BASH_ENV:-}}" ] && [ -f "$HOME/.rch/env" ]; then
     BASH_ENV="$HOME/.rch/env"
     export BASH_ENV
   fi
   rch_deactivate() {{
     unset PATH PROMPT_COMMAND BASH_ENV
-    [ -z "$_rch_saved_path" ] || eval "${{_rch_saved_path/declare /declare -g }}"
-    [ -z "$_rch_saved_prompt" ] || eval "${{_rch_saved_prompt/declare /declare -g }}"
-    [ -z "$_rch_saved_bash_env" ] || eval "${{_rch_saved_bash_env/declare /declare -g }}"
+    for _rch_saved in "$_rch_saved_path" "$_rch_saved_prompt" "$_rch_saved_bash_env"; do
+      [ -n "$_rch_saved" ] || continue
+      if [ "${{BASH_VERSINFO[0]:-0}}" -gt 4 ] || {{ [ "${{BASH_VERSINFO[0]:-0}}" -eq 4 ] && [ "${{BASH_VERSINFO[1]:-0}}" -ge 2 ]; }}; then
+        eval "${{_rch_saved/declare /declare -g }}"
+      else
+        _rch_flags="${{_rch_saved#declare }}"
+        _rch_flags="${{_rch_flags%% *}}"
+        _rch_assign="${{_rch_saved#declare * }}"
+        case "$_rch_flags" in
+          *a*)
+            case "${{_rch_assign#*=}}" in
+              \'*) eval "_rch_arr_lit=${{_rch_assign#*=}}"; eval "${{_rch_assign%%=*}}=$_rch_arr_lit" ;;
+              *) eval "$_rch_assign" ;;
+            esac
+            ;;
+          *) eval "$_rch_assign" ;;
+        esac
+        case "$_rch_flags" in *x*) export "${{_rch_assign%%=*}}" ;; esac
+      fi
+    done
+    unset _rch_saved _rch_flags _rch_assign _rch_arr_lit
     unset -f _rch_prepend_shims
     [ -z "$_rch_saved_prepend" ] || eval "$_rch_saved_prepend"
     unset _rch_saved_path _rch_saved_prompt _rch_saved_bash_env _rch_saved_prepend _rch_bash_activation_active

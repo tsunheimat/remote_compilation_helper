@@ -91,9 +91,10 @@ e2e_assert_native_rewrite() {
     fi
 }
 
-# Exercise the same two phases as the hook consumer: obtain updatedInput, then
-# execute its command. The child exit is data, not this helper's return status;
-# callers must assert E2E_EXEC_EXIT and the execution envelope separately.
+# Exercise retired PreToolUse passthrough (which must exit 0 with empty stdout)
+# followed by the execution-layer delegated `rch exec` invocation. The child exit
+# is data, not this helper's return status; callers assert E2E_EXEC_EXIT and the
+# execution envelope separately.
 e2e_run_delegated() {
     local rch_bin="$1" project_dir="$2" command="$3" log_prefix="$4"
     shift 4
@@ -111,7 +112,7 @@ e2e_run_delegated() {
     # below may affect admission or formatting.
     while IFS= read -r variable; do
         case "$variable" in
-            RCH_*|TOON_DEFAULT_FORMAT|CARGO_TARGET_DIR|CARGO_INCREMENTAL) fixture_env+=(-u "$variable") ;;
+            RCH_*|BASH_ENV|TOON_DEFAULT_FORMAT|CARGO_TARGET_DIR|CARGO_INCREMENTAL|CARGO_PROFILE_*) fixture_env+=(-u "$variable") ;;
         esac
     done < <(compgen -e)
     hook_input="$(jq -nc --arg command "$command" \
@@ -121,8 +122,15 @@ e2e_run_delegated() {
         printf '%s\n' "$hook_input" | "${fixture_env[@]}" "RCH_STATE_HOME=${log_prefix%/*}/state/rch" "$@" "$rch_bin" \
             >"$log_prefix.hook.json" 2>"$log_prefix.hook.err"
     ) || return 1
-    delegated="$(jq -er '.hookSpecificOutput.updatedInput.command | strings' \
-        "$log_prefix.hook.json")" || return 1
+    if [[ -s "$log_prefix.hook.json" ]]; then
+        printf 'Retired PreToolUse hook emitted unexpected stdout: %s\n' "$(cat "$log_prefix.hook.json")" >&2
+        return 1
+    fi
+    delegated="rch exec -- $command"
+    case "$strict" in
+        1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn])
+            delegated="rch exec --require-remote -- $command" ;;
+    esac
     e2e_assert_native_rewrite "$command" "$delegated" "$strict" || return 1
     E2E_EXEC_EXIT=0
     (

@@ -11,6 +11,7 @@
 # Output is logged in JSONL format.
 
 set -euo pipefail
+unset BASH_ENV RCH_REQUIRE_REMOTE RCH_FORCE_REMOTE RCH_FORCE_LOCAL
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -64,6 +65,17 @@ check_dependencies() {
 }
 
 build_binaries() {
+    if [[ -x "$RCH_TARGET_DIR/debug/rch" && -x "$RCH_TARGET_DIR/debug/rchd" ]]; then
+        log_json "build" "Reusing pre-built rch + rchd (debug)"
+        return 0
+    fi
+    if [[ -x "$RCH_TARGET_DIR/release/rch" && -x "$RCH_TARGET_DIR/release/rchd" ]]; then
+        log_json "build" "Staging pre-built release rch + rchd into debug path"
+        mkdir -p "$RCH_TARGET_DIR/debug"
+        cp "$RCH_TARGET_DIR/release/rch" "$RCH_TARGET_DIR/debug/rch"
+        cp "$RCH_TARGET_DIR/release/rchd" "$RCH_TARGET_DIR/debug/rchd"
+        return 0
+    fi
     log_json "build" "Building rch + rchd (debug)"
     (cd "$PROJECT_ROOT" && cargo build -p rch -p rchd >/dev/null 2>&1) || die "cargo build failed"
     [[ -x "$RCH_TARGET_DIR/debug/rch" ]] || die "rch binary missing after build"
@@ -177,6 +189,7 @@ run_hook() {
     local extra_env="${2:-}"
     local hook_out="$LOG_DIR/hook_${scenario}.out"
     local hook_err="$LOG_DIR/hook_${scenario}.err"
+    local diag_out="$LOG_DIR/diag_${scenario}.json"
 
     (
         cd "$PROJECT_DIR" || exit 1
@@ -186,16 +199,21 @@ run_hook() {
             $extra_env "$RCH_TARGET_DIR/debug/rch" \
             >"$hook_out" 2>"$hook_err"
     )
+    [[ ! -s "$hook_out" ]] || die "Retired PreToolUse hook emitted unexpected output for $scenario"
 
-    # Check for RCH interception:
-    # - "updatedInput" is an executable rewrite, not proof of remote execution
-    # - "permissionDecision":"deny" means blocked (legacy, still used for actual denials)
-    if command grep -q '"updatedInput"' "$hook_out"; then
+    (
+        cd "$PROJECT_DIR" || exit 1
+        # shellcheck disable=SC2086
+        env RCH_SOCKET_PATH="$SOCKET_PATH" RCH_MOCK_SSH=1 \
+            "RCH_CONFIG_DIR=$TEST_ROOT/config" "RCH_STATE_HOME=$LOG_DIR/state/rch" \
+            $extra_env "$RCH_TARGET_DIR/debug/rch" --json diagnose "cargo build" \
+            >"$diag_out" 2>>"$hook_err"
+    )
+
+    if jq -e '.data.decision.would_intercept == true' "$diag_out" >/dev/null 2>&1; then
         echo "intercepted"
-    elif command grep -q '"permissionDecision":"deny"' "$hook_out"; then
-        echo "deny"  # Blocked
     else
-        echo "allow"  # Pass-through to local
+        echo "allow"
     fi
 }
 
@@ -280,7 +298,7 @@ test_is_retryable_transport_error() {
     log_json "test" "Verifying is_retryable_transport_error classifications"
 
     # Run Rust unit tests for transport error classification
-    (cd "$PROJECT_ROOT" && e2e_cargo_test -p rch-common retryable_transport_error_text -- --nocapture) \
+    (cd "$PROJECT_ROOT" && e2e_cargo_test --locked -p rch-common --lib retryable_transport_error_text -- --nocapture) \
         || die "is_retryable_transport_error unit tests failed"
 
     log_json "verify" "Transport error classification tests passed"
@@ -290,7 +308,7 @@ test_retry_config_unit_tests() {
     log_json "test" "Running RetryConfig unit tests"
 
     # Run Rust unit tests for RetryConfig
-    (cd "$PROJECT_ROOT" && e2e_cargo_test -p rch-common retry_config -- --nocapture) \
+    (cd "$PROJECT_ROOT" && e2e_cargo_test --locked -p rch-common --lib retry_config -- --nocapture) \
         || die "RetryConfig unit tests failed"
 
     log_json "verify" "RetryConfig unit tests passed"

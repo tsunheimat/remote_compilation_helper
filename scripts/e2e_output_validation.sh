@@ -436,25 +436,27 @@ test_hook_json_pristine() {
     stdout_file=$(mktemp)
     stderr_file=$(mktemp)
 
-    # This is the ordinary-policy control. The executed remote cases above
-    # explicitly require and check the strict prefix through e2e_run_delegated.
+    local hook_exit=0
     echo "$hook_input" | RCH_SOCKET_PATH="$socket_path" RCH_TEST_MODE=1 RCH_REQUIRE_REMOTE=0 \
-        "$rch_bin" >"$stdout_file" 2>"$stderr_file" || true
+        "$rch_bin" >"$stdout_file" 2>"$stderr_file" || hook_exit=$?
 
-    local stdout_content
+    local stdout_content diag_content
     stdout_content=$(cat "$stdout_file")
+    diag_content=$(RCH_SOCKET_PATH="$socket_path" "$rch_bin" --json diagnose "cargo build" 2>/dev/null || true)
     local stderr_bytes
     stderr_bytes=$(wc -c < "$stderr_file")
 
-    # Check if stdout is valid JSON
+    # Retired PreToolUse passthrough must exit 0 with empty stdout, while
+    # `--json diagnose` emits pristine ANSI-free JSON.
     local json_valid=false
     local ansi_in_stdout=false
 
-    if echo "$stdout_content" | jq -e '.hookSpecificOutput.updatedInput.command == "rch exec -- cargo build"' >/dev/null 2>&1; then
+    if [[ "$hook_exit" -eq 0 && -z "$stdout_content" ]] \
+        && echo "$diag_content" | jq -e '.command == "diagnose" and .data.classification.is_compilation == true' >/dev/null 2>&1; then
         json_valid=true
     fi
 
-    if echo "$stdout_content" | grep -qE $'\033\['; then
+    if echo "$stdout_content$diag_content" | grep -qE $'\033\['; then
         ansi_in_stdout=true
     fi
 
@@ -462,9 +464,9 @@ test_hook_json_pristine() {
         "{\"json_valid\":$json_valid,\"ansi_in_stdout\":$ansi_in_stdout,\"stderr_bytes\":$stderr_bytes}"
 
     if [[ "$json_valid" == "true" && "$ansi_in_stdout" == "false" ]]; then
-        record_pass "$test_name" "Hook JSON response pristine"
+        record_pass "$test_name" "Retired hook passthrough and diagnose JSON pristine"
     else
-        record_fail "$test_name" "Hook did not return a pristine executable rewrite"
+        record_fail "$test_name" "Hook passthrough or diagnose JSON output was not pristine"
     fi
 }
 

@@ -11,6 +11,7 @@
 # Output is logged in JSONL format.
 
 set -euo pipefail
+unset BASH_ENV RCH_REQUIRE_REMOTE RCH_FORCE_REMOTE RCH_FORCE_LOCAL
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -60,6 +61,17 @@ check_dependencies() {
 }
 
 build_binaries() {
+    if [[ -x "$RCH_TARGET_DIR/debug/rch" && -x "$RCH_TARGET_DIR/debug/rchd" ]]; then
+        log_json "build" "Reusing pre-built rch + rchd (debug)"
+        return 0
+    fi
+    if [[ -x "$RCH_TARGET_DIR/release/rch" && -x "$RCH_TARGET_DIR/release/rchd" ]]; then
+        log_json "build" "Staging pre-built release rch + rchd into debug path"
+        mkdir -p "$RCH_TARGET_DIR/debug"
+        cp "$RCH_TARGET_DIR/release/rch" "$RCH_TARGET_DIR/debug/rch"
+        cp "$RCH_TARGET_DIR/release/rchd" "$RCH_TARGET_DIR/debug/rchd"
+        return 0
+    fi
     log_json "build" "Building rch + rchd (debug)"
     (cd "$PROJECT_ROOT" && cargo build -p rch -p rchd >/dev/null 2>&1) || die "cargo build failed"
     [[ -x "$RCH_TARGET_DIR/debug/rch" ]] || die "rch binary missing after build"
@@ -68,9 +80,16 @@ build_binaries() {
 
 make_test_project() {
     TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/rch-bd-1vzb-XXXXXX")"
+    TEST_ROOT="$(cd "$TEST_ROOT" && pwd -P)"
     PROJECT_DIR="$TEST_ROOT/project"
     LOG_DIR="$TEST_ROOT/logs"
-    mkdir -p "$PROJECT_DIR/src" "$LOG_DIR"
+    mkdir -p "$PROJECT_DIR/src" "$LOG_DIR" "$TEST_ROOT/config"
+
+    cat >"$TEST_ROOT/config/config.toml" <<EOF
+[path_topology]
+canonical_root = "$TEST_ROOT"
+alias_root = "${TEST_ROOT}__alias"
+EOF
 
     cat >"$PROJECT_DIR/Cargo.toml" <<'EOF'
 [package]
@@ -102,6 +121,7 @@ total_slots = 64
 priority = 100
 enabled = true
 EOF
+    cp "$WORKERS_FILE" "$TEST_ROOT/config/workers.toml"
 }
 
 start_daemon() {
@@ -157,22 +177,25 @@ run_hook() {
     local scenario="$1"
     local hook_out="$LOG_DIR/hook_${scenario}.out"
     local hook_err="$LOG_DIR/hook_${scenario}.err"
+    local diag_out="$LOG_DIR/diag_${scenario}.json"
 
     (
         cd "$PROJECT_DIR"
-        printf '%s\n' "$(hook_json)" | env RCH_SOCKET_PATH="$SOCKET_PATH" RCH_MOCK_SSH=1 "$RCH_TARGET_DIR/debug/rch" \
+        printf '%s\n' "$(hook_json)" | env RCH_SOCKET_PATH="$SOCKET_PATH" "RCH_CONFIG_DIR=$TEST_ROOT/config" RCH_MOCK_SSH=1 "$RCH_TARGET_DIR/debug/rch" \
             >"$hook_out" 2>"$hook_err"
     )
+    [[ ! -s "$hook_out" ]] || die "Retired PreToolUse hook emitted unexpected output for $scenario"
 
-    # Check for RCH interception:
-    # - "updatedInput" means RCH ran remotely and replaced the command (transparent interception)
-    # - "permissionDecision":"deny" means blocked (legacy, still used for actual denials)
-    if command grep -q '"updatedInput"' "$hook_out"; then
-        echo "intercepted"  # RCH handled it remotely
-    elif command grep -q '"permissionDecision":"deny"' "$hook_out"; then
-        echo "deny"  # Blocked
+    (
+        cd "$PROJECT_DIR"
+        env RCH_SOCKET_PATH="$SOCKET_PATH" "RCH_CONFIG_DIR=$TEST_ROOT/config" RCH_MOCK_SSH=1 \
+            "$RCH_TARGET_DIR/debug/rch" --json diagnose "cargo build" >"$diag_out" 2>>"$hook_err"
+    )
+
+    if jq -e '.data.decision.would_intercept == true' "$diag_out" >/dev/null 2>&1; then
+        echo "intercepted"
     else
-        echo "allow"  # Pass-through to local
+        echo "allow"
     fi
 }
 

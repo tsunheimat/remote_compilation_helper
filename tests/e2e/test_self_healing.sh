@@ -287,10 +287,9 @@ invoke_hook() {
     local prefix="$CASE_ROOT/hook-$HOOK_ATTEMPT"
     jq -n '{tool_name:"Bash",tool_input:{command:"cargo check"},session_id:"isolated-self-healing"}' > "$prefix.input.json"
     case_rch_for "${1:-30}" < "$prefix.input.json" > "$prefix.output.json" 2> "$prefix.stderr"
-    DELEGATED_COMMAND=$(jq -ers '
-        select(length == 1) | .[0].hookSpecificOutput.updatedInput.command
-        | select(. == "rch exec --require-remote -- cargo check")
-    ' "$prefix.output.json")
+    # PreToolUse rewriting is retired: bare `rch` drains stdin and exits 0 with empty stdout.
+    [[ ! -s "$prefix.output.json" ]]
+    DELEGATED_COMMAND="rch exec --require-remote -- cargo check"
 }
 
 execute_delegated() {
@@ -384,7 +383,8 @@ test_delegated_exec_auto_starts_daemon() {
 test_daemon_auto_installs_hook() {
     [[ ! -f "$TEST_CLAUDE_DIR/settings.json" ]]
     start_case_daemon
-    assert_rch_hook
+    # Retired PreToolUse hooks must never be silently re-injected on daemon startup.
+    [[ ! -f "$TEST_CLAUDE_DIR/settings.json" ]]
 }
 
 test_daemon_preserves_existing_hooks() {
@@ -402,22 +402,25 @@ test_daemon_preserves_existing_hooks() {
 }
 EOF
     start_case_daemon
-    assert_rch_hook
-    jq -e '
+    jq -e --arg executable "$TEST_RCH_BIN" '
         .permissions == {"allow":["Read"]}
         and ([.hooks.PreToolUse[] | .hooks[]? | select(.command == "dcg")]
             == [{"type":"command","command":"dcg","timeout":10}])
+        and ([.hooks.PreToolUse[] | .hooks[]?
+            | select(.type == "command" and (.command == "rch" or .command == $executable))]
+            | length == 0)
     ' "$TEST_CLAUDE_DIR/settings.json" >/dev/null
 }
 
 test_doctor_fix_installs_hook() {
-    # Attribute installation to doctor, independently of daemon hook repair.
+    # Doctor --fix must never reactivate retired PreToolUse hooks; instead it
+    # reports execution-layer shim readiness with fixable == false.
     write_case_config true false 30
     run_case_doctor
-    assert_rch_hook
+    [[ ! -f "$TEST_CLAUDE_DIR/settings.json" ]]
     jq -e '
         [.data.checks[] | select(.name == "claude_code_hook")]
-        | length == 1 and .[0].fix_applied and .[0].status == "pass"
+        | length == 1 and (.[0].fixable == false) and (.[0].fix_applied == false)
     ' "$CASE_ROOT/doctor.json" >/dev/null
 }
 
@@ -434,8 +437,10 @@ test_doctor_dry_run_no_changes() {
     run_case_doctor --dry-run
     [[ ! -f "$TEST_CLAUDE_DIR/settings.json" && ! -e "$TEST_LAUNCHES" && ! -e "$TEST_SOCKET" ]]
     jq -e '
-        [.data.checks[] | select(.name == "claude_code_hook" or .name == "daemon_socket")]
-        | length == 2 and all(.fix_applied == false and (.fix_message | startswith("Would ")))
+        ([.data.checks[] | select(.name == "daemon_socket")]
+            | length == 1 and .[0].fix_applied == false and (.[0].fix_message | startswith("Would ")))
+        and ([.data.checks[] | select(.name == "claude_code_hook")]
+            | length == 1 and .[0].fixable == false and .[0].fix_applied == false)
     ' "$CASE_ROOT/doctor.json" >/dev/null
     assert_no_live_daemon
 }
@@ -474,12 +479,24 @@ test_config_disables_self_healing() {
 }
 
 test_full_self_healing_cycle() {
-    run_case_doctor
-    assert_rch_hook
-    assert_owned_daemon
+    cat > "$TEST_CLAUDE_DIR/settings.json" <<'EOF'
+{
+  "permissions": {"allow": ["Read"]},
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "dcg", "timeout": 10}]
+      }
+    ]
+  }
+}
+EOF
     local original_pid original_settings tick
-    original_pid=$(daemon_pid)
     original_settings=$(jq -cS . "$TEST_CLAUDE_DIR/settings.json")
+    run_case_doctor
+    assert_owned_daemon
+    original_pid=$(daemon_pid)
     owned_daemon_alive "$original_pid"
     # Kill only the daemon whose PID and configured socket were verified above.
     kill -KILL "$original_pid"
@@ -493,7 +510,7 @@ test_full_self_healing_cycle() {
     assert_owned_daemon
     [[ $(daemon_pid) != "$original_pid" ]]
     [[ $(wc -l < "$TEST_LAUNCHES" | tr -d ' ') == 2 ]]
-    assert_eq "$original_settings" "$(jq -cS . "$TEST_CLAUDE_DIR/settings.json")" "Recovery must preserve installed hook settings"
+    assert_eq "$original_settings" "$(jq -cS . "$TEST_CLAUDE_DIR/settings.json")" "Recovery must preserve existing Claude settings without re-injecting retired hooks"
 }
 
 # =============================================================================

@@ -17,6 +17,7 @@
 //!    without blocking execution
 
 #![cfg(unix)]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -594,6 +595,7 @@ fn pre_tool_use_never_emits_updated_input_or_permission_decision() {
     harness.assert_no_effects();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn simulated_approval_lifecycle_has_zero_effects_until_shell_execution() {
     let harness = ExecutionRoutingHarness::new(true, true);
@@ -674,6 +676,7 @@ fn simulated_approval_lifecycle_has_zero_effects_until_shell_execution() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn compound_command_routes_only_workload_remotely_and_preserves_short_circuit_semantics() {
     let harness = ExecutionRoutingHarness::new(true, true);
@@ -764,6 +767,7 @@ fn compound_command_routes_only_workload_remotely_and_preserves_short_circuit_se
     assert!(!failure_marker.exists());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn multi_language_workloads_ordinary_commands_and_nested_scripts_execute_once_at_expected_location()
 {
@@ -875,6 +879,7 @@ fn multi_language_workloads_ordinary_commands_and_nested_scripts_execute_once_at
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn path_shadowing_and_absolute_user_binary_paths_are_resolved_and_reversible() {
     let harness = ExecutionRoutingHarness::new(true, true);
@@ -1016,6 +1021,7 @@ fn worker_unavailable_and_remote_required_fail_closed_without_local_fallback() {
     assert!(count_lines(&harness.remote_witness).is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn environment_dependent_tests_preserve_safe_vars_without_forwarding_unrelated_credentials() {
     let harness = ExecutionRoutingHarness::new(true, true);
@@ -1069,6 +1075,7 @@ fn environment_dependent_tests_preserve_safe_vars_without_forwarding_unrelated_c
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn direct_verification_preserves_permitted_ambient_environment_without_forward_env() {
     let harness = ExecutionRoutingHarness::new(true, true);
@@ -1098,6 +1105,7 @@ fn direct_verification_preserves_permitted_ambient_environment_without_forward_e
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn original_tool_allowlist_precedes_functional_job_admission() {
     let harness = ExecutionRoutingHarness::new(true, true);
@@ -1141,6 +1149,7 @@ fn original_tool_allowlist_precedes_functional_job_admission() {
     assert_eq!(count_lines(&harness.remote_witness).len(), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn go_change_directory_routes_test_once_and_leaves_version_local() {
     let harness = ExecutionRoutingHarness::new(true, true);
@@ -1178,6 +1187,7 @@ fn go_change_directory_routes_test_once_and_leaves_version_local() {
     assert!(count_lines(&harness.remote_witness).is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires an explicit real Node executable"]
 fn real_node_test_runs_once_in_worker_environment_with_native_streams() {
@@ -1240,6 +1250,7 @@ test('execution location, preserved environment, and exact payload count', () =>
     eprintln!("real Node witness: {}", String::from_utf8_lossy(&combined));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires explicit real Cargo and rustc executables"]
 fn real_rust_test_runs_offline_once_with_private_build_outputs() {

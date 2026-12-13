@@ -5,7 +5,33 @@
 //! need (project ID extraction, .rchignore parsing) without pulling in any
 //! Unix dependencies.
 
+use rch_common::WorkerConfig;
 use std::path::Path;
+
+/// Remote worker OS family, matching Unix `transfer::WorkerPlatform`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkerPlatform {
+    #[default]
+    Posix,
+    Windows,
+}
+
+impl WorkerPlatform {
+    #[must_use]
+    pub fn from_worker(worker: &WorkerConfig) -> Self {
+        match rch_common::declared_os(&worker.tags).as_deref() {
+            Some("windows") => Self::Windows,
+            _ => Self::Posix,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_windows(self) -> bool {
+        matches!(self, Self::Windows)
+    }
+}
+
+pub(crate) use rch_common::gc_roots::WINDOWS_REMOTE_BASE as WINDOWS_DEFAULT_REMOTE_BASE;
 
 /// Parse a `.rchignore` file into a list of exclude patterns.
 ///

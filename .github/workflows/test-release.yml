@@ -30,6 +30,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: 2
   CARGO_BUILD_JOBS: 4
+  CARGO_BUILD_RUSTFLAGS: ""
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   RUSTUP_TOOLCHAIN: nightly-2026-08-31
 
@@ -74,6 +75,8 @@ jobs:
 
       - uses: rui314/setup-mold@v1
         if: runner.os == 'Linux' && !contains(matrix.target, 'musl')
+        with:
+          override: false
 
       - uses: dtolnay/rust-toolchain@master
         with:

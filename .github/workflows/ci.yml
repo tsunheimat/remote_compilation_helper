@@ -34,6 +34,10 @@ env:
   # Hosted Ubuntu runners provide 4 vCPUs and 16 GiB RAM; paired with mold and
   # single-threaded rustc frontends below, all 4 cores compile without OOM.
   CARGO_BUILD_JOBS: 4
+  # Override .cargo/config.toml's 16-core workstation `-Z threads=4` default on
+  # 3-4 vCPU hosted Linux/macOS VMs, and keep test runtime RUSTFLAGS empty so
+  # GNU ld and live-dependency conformance fixtures observe clean rustc argv.
+  CARGO_BUILD_RUSTFLAGS: ""
   # Match the repository pin and the toolchain used by the worker fleet.
   RUSTUP_TOOLCHAIN: nightly-2026-08-31
   # Positive native cleanup fixtures re-exec inside a fresh PID/proc namespace.
@@ -111,6 +115,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: rui314/setup-mold@v1
+        with:
+          override: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -276,6 +282,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: rui314/setup-mold@v1
+        with:
+          override: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -306,14 +314,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Reclaim unused hosted SDK disk and configure mold on Linux
+      - name: Reclaim unused hosted SDK disk on Linux
         if: runner.os == 'Linux'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
           df -h . /tmp
-          echo 'CARGO_BUILD_RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
-      - uses: rui314/setup-mold@v1
-        if: runner.os == 'Linux'
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -333,7 +338,10 @@ jobs:
           HOMEBREW_NO_INSTALL_UPGRADE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
-          brew install coreutils findutils flock rsync openssl@3
+          mkdir -p "$HOME/Library/Caches/rch"
+          for pkg in coreutils findutils flock rsync openssl@3; do
+            brew list --versions "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
           rch_test_tools="$(mktemp -d "$RUNNER_TEMP/rch-test-tools.XXXXXX")"
           ln -s "$(brew --prefix coreutils)/bin/gtimeout" "$rch_test_tools/timeout"
           ln -s "$(brew --prefix flock)/bin/flock" "$rch_test_tools/flock"
@@ -362,7 +370,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-          shared-key: test-${{ matrix.name }}-mold-v1
+          shared-key: test-${{ matrix.name }}-v3
           cache-on-failure: true
       - name: Build the candidate worker for native protocol fixtures
         run: |
@@ -500,6 +508,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: rui314/setup-mold@v1
+        with:
+          override: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
