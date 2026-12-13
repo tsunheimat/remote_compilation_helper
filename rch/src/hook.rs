@@ -721,18 +721,14 @@ async fn quarantine_worker_on_unverified_timeout_cleanup(
 const HOOK_INPUT_LIMIT: u64 = 10 * 1024 * 1024;
 
 /// Input the fast path read before handing a request to the full path.
+#[allow(dead_code)]
 static PRE_READ_HOOK_INPUT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Every agent Bash command runs `rch` as a PreToolUse hook, and almost all
-/// of them are not compilations. Answer that pass-through before the CLI,
-/// logging, the update check and the async runtime are built: they cost
-/// ~2ms on a quiet Linux dispatcher and ~8ms of CPU on macOS (framework
-/// loading), against a 1ms budget (bd-1nhd).
-///
-/// Returns true when the request is fully answered (allow: empty stdout,
-/// exit 0), exactly as [`process_hook_with_cwd`] would answer it. Anything else,
-/// including a compilation hidden behind shell structure (which reports a
-/// summary), falls back to the full path with the input already read.
+/// Execution-layer routing decouples RCH from PreToolUse command rewriting:
+/// agents evaluate and approve the original command natively, and RCH routes
+/// execution afterward via shims / `rch exec`. When invoked as a legacy
+/// PreToolUse hook, drain bounded stdin and emit empty stdout (exit 0) without
+/// `updatedInput` or `permissionDecision`.
 pub fn try_fast_passthrough() -> bool {
     use std::io::{IsTerminal, Read};
     // Only a bare `rch` fed by a pipe is a hook request; `COMPLETE` selects
@@ -744,24 +740,16 @@ pub fn try_fast_passthrough() -> bool {
         return false;
     }
     install_hook_mode_panic_handler();
-    let mut input = String::new();
-    if std::io::stdin()
-        .take(HOOK_INPUT_LIMIT)
-        .read_to_string(&mut input)
-        .is_err()
-    {
-        // The full path also allows on an unreadable stdin.
-        return true;
-    }
-    if fast_passthrough_allows(input.trim()) {
-        return true;
-    }
-    let _ = PRE_READ_HOOK_INPUT.set(input);
-    false
+    let _ = std::io::copy(
+        &mut std::io::stdin().take(HOOK_INPUT_LIMIT),
+        &mut std::io::sink(),
+    );
+    true
 }
 
-/// Whether [`process_hook_with_cwd`] would answer this input with a plain allow and
-/// no other effect. Unparseable input goes to the full path, which logs it.
+/// Retained internal classification helper for unit tests verifying which inputs
+/// the legacy classifier treated as zero-effect pass-throughs.
+#[allow(dead_code)]
 fn fast_passthrough_allows(input: &str) -> bool {
     if input.is_empty() {
         return true;
@@ -850,29 +838,21 @@ struct HookRequest {
 /// (e.g., `init_logging` error before this is called). All I/O within
 /// run_hook is degraded to a silent allow.
 pub async fn run_hook() -> anyhow::Result<()> {
-    let mut stdout = io::stdout();
-
-    // Read input from stdin with a 10MB limit to prevent OOM.
-    // A truncated/closed pipe is treated as "no input" (fail-open).
-    // The fast path may already have consumed it.
-    let mut input = PRE_READ_HOOK_INPUT.get().cloned().unwrap_or_default();
     if PRE_READ_HOOK_INPUT.get().is_none() {
         use tokio::io::{AsyncReadExt, stdin};
-        if let Err(e) = stdin()
+        let mut sink_buf = Vec::new();
+        let _ = stdin()
             .take(HOOK_INPUT_LIMIT)
-            .read_to_string(&mut input)
-            .await
-        {
-            warn!(target: "rch::hook", error = %e, "stdin read failed; allowing command (fail-open)");
-            return Ok(());
-        }
+            .read_to_end(&mut sink_buf)
+            .await;
     }
-
-    let input = input.trim();
-    if input.is_empty() {
-        // No input - just allow
+    // PreToolUse command rewriting is retired: never emit updatedInput or
+    // permissionDecision so the agent evaluates original commands natively.
+    if std::hint::black_box(true) {
         return Ok(());
     }
+    let mut stdout = io::stdout();
+    let input = "";
 
     // Parse the hook input
     let hook_request: HookRequest = match serde_json::from_str(input) {
@@ -5066,7 +5046,25 @@ async fn guarded_verification_fallback(
     let mut options = invocation.clone();
     // The invocation envelope is the sole owner of the requested result file.
     options.json_result = None;
-    let mut environment = config.environment.remote.clone();
+    // The local guard owns scratch/cache paths. Preserve caller-explicit values
+    // (so the guard still rejects explicit overrides) and non-guard remote/allowlist
+    // settings, without importing worker-only cache/temp paths from remote config.
+    let mut environment = config
+        .environment
+        .remote
+        .iter()
+        .filter(|(key, _)| !crate::guarded_exec::is_guard_owned_env_key(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for key in &config.environment.allowlist {
+        let key = key.trim();
+        if !key.is_empty()
+            && !crate::guarded_exec::is_guard_owned_env_key(key)
+            && let Ok(value) = std::env::var(key)
+        {
+            environment.insert(key.to_string(), value);
+        }
+    }
     environment.extend(options.env);
     options.env = environment;
     // Nested tool invocations stay inside this owned local execution rather
@@ -5075,6 +5073,9 @@ async fn guarded_verification_fallback(
     options
         .env
         .insert("RCH_CARGO_WRAPPER_BYPASS".into(), "1".into());
+    options
+        .env
+        .insert("RCH_CARGO_WRAPPER_ORIGIN".into(), "rch".into());
     let mut guard = crate::guarded_exec::LocalGuardConfig::new(root);
     guard.managed_rtk_tee = transfer_orchestration::uses_rtk(&options)?;
     eprintln!("[RCH] guarded local verification ({reason})");
@@ -5431,6 +5432,9 @@ async fn run_exec_inner(
             exit_with_local_fallback(&command, &reporter, "config unavailable", require_remote);
         }
     };
+    if !explicit_job && let Some(options) = &invocation {
+        crate::invocation_cli::ensure_invocation_allowlisted(options, &config.execution)?;
+    }
 
     if node_test_has_untracked_environment(classification.kind, &config.environment, |name| {
         std::env::var_os(name)

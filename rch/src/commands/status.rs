@@ -3662,7 +3662,8 @@ fn render_status_verbose_detail_lines(
 // Check Command
 // =============================================================================
 
-const CHECK_HOOK_NOT_INSTALLED_ISSUE: &str = "Claude Code hook not installed";
+const CHECK_HOOK_NOT_INSTALLED_ISSUE: &str =
+    "Execution-layer routing unavailable or shadowed on this PATH; inspect routing.tools";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CheckIssueSeverity {
@@ -3686,7 +3687,7 @@ fn derive_check_outcome(
     healthy_count: usize,
     workers: &[WorkerStatusFromApi],
     daemon_issues: &[IssueFromApi],
-    hook_installed: bool,
+    routing_ready: bool,
 ) -> (String, i32, Vec<String>) {
     // Daemon issues carry the actual state and cause (including administrative
     // disables). Rank them with worker states so the most severe cause is first.
@@ -3778,7 +3779,7 @@ fn derive_check_outcome(
         _ => {}
     }
 
-    if !hook_installed {
+    if !routing_ready {
         ranked_issues.push((
             CheckIssueSeverity::Error,
             CHECK_HOOK_NOT_INSTALLED_ISSUE.to_string(),
@@ -3799,9 +3800,9 @@ fn derive_check_outcome(
 /// Quick health check: "Is RCH working right now?"
 ///
 /// Returns exit codes:
-/// - 0: Ready (daemon running, hook installed, all workers healthy)
+/// - 0: Ready for the reported PATH frontends (daemon running, all workers healthy)
 /// - 1: Degraded (daemon running, some workers not healthy or warning issues)
-/// - 2: Not ready (daemon/hook missing or fatal issues)
+/// - 2: Not ready (daemon/routing missing or fatal issues)
 pub async fn check(ctx: &OutputContext) -> Result<()> {
     #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
     struct CheckResponse {
@@ -3810,6 +3811,7 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
         daemon: Option<DaemonCheckInfo>,
         workers: WorkersCheckInfo,
         hook: HookCheckInfo,
+        routing: crate::commands::shim::ExecutionRoutingStatus,
         issues: Vec<String>,
     }
 
@@ -3835,8 +3837,7 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
     // Try to query daemon status
     let daemon_result = send_daemon_command("GET /status\n").await;
 
-    // Check if hook is installed. RCH is not "ready" for transparent
-    // Claude Code offload unless the hook is actually present.
+    // Legacy hook presence is diagnostic only: PreToolUse no longer routes.
     let hook_installed = {
         use crate::agent::{AgentKind, HookStatus, check_hook_status};
         matches!(
@@ -3844,6 +3845,7 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
             Ok(HookStatus::Installed)
         )
     };
+    let routing = crate::commands::shim::execution_routing_status();
 
     let (status, exit_code, daemon_info, workers_info, issues) = match daemon_result {
         Ok(response) => {
@@ -3878,7 +3880,7 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
                                 healthy_count,
                                 &daemon_status.workers,
                                 &daemon_status.issues,
-                                hook_installed,
+                                routing.ready,
                             );
                             (status, exit_code, daemon_info, workers_info, issues)
                         }
@@ -3956,6 +3958,7 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
         daemon: Some(daemon_info),
         workers: workers_info.clone(),
         hook: hook_info.clone(),
+        routing: routing.clone(),
         issues: issues.clone(),
     };
 
@@ -3974,7 +3977,7 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
     match status.as_str() {
         "ready" => {
             println!(
-                "{} RCH is ready ({}/{} workers healthy)",
+                "{} RCH is ready for the reported PATH frontends ({}/{} workers healthy)",
                 style.success("\u{2713}"),
                 workers_info.healthy,
                 workers_info.total
@@ -3995,6 +3998,22 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
             println!("{} RCH not ready: {}", style.error("\u{2717}"), issue);
         }
         _ => {}
+    }
+    println!("{}", routing.scope);
+    for tool in routing.tools.iter().filter(|tool| tool.installed) {
+        println!(
+            "  {}: {} ({})",
+            tool.tool,
+            tool.resolved_path.as_ref().map_or_else(
+                || "not found on PATH".to_string(),
+                |path| path.display().to_string()
+            ),
+            if tool.intercepted {
+                "routed"
+            } else {
+                "NOT routed"
+            }
+        );
     }
 
     // Verbose mode: show detailed breakdown
@@ -4048,15 +4067,15 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
             workers_status
         );
 
-        // Hook status
+        // Retired hook presence is not execution routing readiness.
         let hook_status = if hook_info.installed {
-            format!("{} installed", style.success("\u{2713}"))
+            "installed (retired; does not route)".to_string()
         } else {
-            format!("{} not installed", style.warning("\u{26A0}"))
+            "not installed (not required)".to_string()
         };
         println!(
             "  {} {} {}",
-            style.key("Hook"),
+            style.key("Legacy hook"),
             style.muted(":"),
             hook_status
         );

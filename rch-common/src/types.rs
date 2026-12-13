@@ -4431,7 +4431,8 @@ pub fn default_socket_path() -> String {
     // Fallback to ~/.cache/rch/rch.sock (persistent across reboots).
     if let Some(cache_dir) = dirs::cache_dir() {
         let rch_cache = cache_dir.join("rch");
-        let _ = std::fs::create_dir_all(&rch_cache);
+        // Computing defaults is read-only. The socket owner creates its parent
+        // when binding; configuration and decision queries must not do so.
         return rch_cache.join("rch.sock").to_string_lossy().to_string();
     }
 

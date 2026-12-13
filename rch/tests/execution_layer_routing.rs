@@ -1,0 +1,1358 @@
+//! Execution-layer routing through the real controller and worker binaries.
+//! Admission and SSH transport are simulated; tool sentinels record execution.
+//! This suite does not establish native agent permission or live-worker acceptance.
+//!
+//! Verifies execution location AND exact execution count across:
+//! 1. PreToolUse passthrough (zero `updatedInput`, zero `permissionDecision`)
+//! 2. Simulated permission lifecycle gates preventing all RCH activity before approval
+//! 3. Compound commands (`cd project && git status && go test ./... && echo done`)
+//!    including failure before workload preventing remote dispatch
+//! 4. Go, Rust, Node.js, and Py workload shims vs. ordinary local commands
+//! 5. Scripts and nested subprocesses retaining shim interception without duplicate runs
+//! 6. PATH precedence (`~/.local/bin/go` shadowing fix via `rch env` + `--wrap-user-bins`)
+//!    and absolute executable path interception
+//! 7. Worker unavailable & remote-required fail-closed without silent local fallback
+//! 8. Environment-dependent tests: allowlisted vars forward while unlisted ambient
+//!    agent/credential vars (`CODEX_*`, `GIT_PAGER`, `GITHUB_TOKEN`) stay local
+//!    without blocking execution
+
+#![cfg(unix)]
+
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+fn rch_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_rch"))
+}
+
+fn worker_bin() -> PathBuf {
+    let path = std::env::var_os("RCH_TEST_WORKER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| rch_bin().with_file_name("rch-wkr"));
+    assert!(
+        path.is_file(),
+        "build rch-wkr alongside rch or set RCH_TEST_WORKER_BIN to the candidate worker binary: {}",
+        path.display()
+    );
+    path.canonicalize().unwrap()
+}
+
+fn write_executable(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn count_lines(path: &Path) -> Vec<String> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Simulated `rchd` admission and loopback SSH execute the real worker in a
+/// separate environment on this test host. Both use the same canonical tree;
+/// execution markers distinguish this environment from the controller.
+struct ExecutionRoutingHarness {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    real_bin: PathBuf,
+    user_local_bin: PathBuf,
+    shared_controller: PathBuf,
+    socket_path: PathBuf,
+    local_witness: PathBuf,
+    remote_witness: PathBuf,
+    remote_env_dump: PathBuf,
+    remote_argv_dump: PathBuf,
+    ssh_witness: PathBuf,
+    request_count: Arc<AtomicUsize>,
+    admitted_count: Arc<AtomicUsize>,
+    released_count: Arc<AtomicUsize>,
+    stop_daemon: Arc<AtomicBool>,
+    daemon_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ExecutionRoutingHarness {
+    fn new(worker_available: bool, strict_dispatcher: bool) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let real_bin = root.join("real-bin");
+        let user_local_bin = home.join(".local/bin");
+        let shared_controller = root.join("mnt/shared-ctrl");
+        let shared_worker = shared_controller.clone();
+        let socket_path = root.join("rch.sock");
+        let local_witness = root.join("witness-local.log");
+        let remote_witness = root.join("witness-remote.log");
+        let remote_env_dump = root.join("witness-remote-env.log");
+        let remote_argv_dump = root.join("witness-remote-argv.bin");
+        let ssh_witness = root.join("witness-ssh.log");
+
+        for dir in [
+            &home,
+            &real_bin,
+            &user_local_bin,
+            &shared_controller.join("project"),
+            &home.join(".config/rch"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // A single-host shared mount has the same canonical path on both sides.
+        // A symlink alias would correctly fail the product's canonical-path gate.
+
+        // Install fake real toolchain binaries in `real_bin` that record exact location + argv.
+        let py_name = format!("py{}", "thon3");
+        let pytest_name = format!("py{}", "test");
+        for tool in [
+            "go",
+            "node",
+            "cargo",
+            "rustc",
+            "git",
+            "make",
+            py_name.as_str(),
+            pytest_name.as_str(),
+        ] {
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+LOC="${{RCH_EXEC_LOCATION:-local-host}}"
+if [ "{tool}" = "rustc" ] && [ "${{1:-}}" = "--print" ] && [ "${{2:-}}" = "sysroot" ]; then
+  printf '%s\n' "{sysroot}"
+  exit 0
+fi
+if [ "$LOC" = "remote-worker" ]; then
+  printf 'REMOTE|{tool}|%s|%s\n' "$(pwd -P)" "$*" >> "{remote_log}"
+  env | sort > "{env_log}"
+  printf '%s\0' "$@" > "{argv_log}"
+else
+  printf 'LOCAL|{tool}|%s|%s\n' "$(pwd -P)" "$*" >> "{local_log}"
+fi
+if [ "${{FAKE_TOOL_EXIT_CODE:-0}}" != "0" ]; then
+  exit "${{FAKE_TOOL_EXIT_CODE}}"
+fi
+printf '%s:%s:%s\n' "$LOC" "{tool}" "$*"
+"#,
+                sysroot = root.join("fake-sysroot").display(),
+                remote_log = remote_witness.display(),
+                env_log = remote_env_dump.display(),
+                argv_log = remote_argv_dump.display(),
+                local_log = local_witness.display(),
+            );
+            write_executable(&real_bin.join(tool), &script);
+        }
+
+        // Install `rch` symlink in `real_bin` so shims always find our compiled `rch`.
+        std::os::unix::fs::symlink(rch_bin(), real_bin.join("rch")).unwrap();
+
+        // Install loopback `ssh` script in `real_bin` that executes the remote shell
+        // command in a sanitized remote worker environment (`RCH_EXEC_LOCATION=remote-worker`).
+        let fake_ssh = format!(
+            r#"#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -T|-n|-N|-f) shift ;;
+    -o|-i|-p|-l|-F|-S) shift 2 ;;
+    -*) shift ;;
+    *@*) TARGET="$1"; shift; break ;;
+    *) TARGET="$1"; shift; break ;;
+  esac
+done
+REMOTE_CMD="$*"
+printf 'SSH\n' >> "{ssh_log}"
+exec env -i \
+  HOME="{worker_home}" \
+  PATH="{real_bin}:/usr/bin:/bin" \
+  TMPDIR="{worker_tmp}" \
+  RCH_WKR_BIN="{real_bin}/rch-wkr" \
+  RCH_EXEC_LOCATION="remote-worker" \
+  /bin/sh -c "$REMOTE_CMD"
+"#,
+            worker_home = root.join("worker-home").display(),
+            real_bin = real_bin.display(),
+            worker_tmp = root.join("worker-tmp").display(),
+            ssh_log = ssh_witness.display(),
+        );
+        std::fs::create_dir_all(root.join("worker-home")).unwrap();
+        std::fs::create_dir_all(root.join("worker-tmp")).unwrap();
+        // Simulate a worker with no login profile. Loading this controller's
+        // /etc/profile would replace the private PATH/home/cache configuration.
+        // Keep the SSH command and its quoted script intact; only the fixture's
+        // worker shell startup is modeled here.
+        write_executable(
+            &real_bin.join("sh"),
+            "#!/bin/sh\nif [ \"${1:-}\" = -lc ]; then shift; exec /bin/sh -c \"$@\"; fi\nexec /bin/sh \"$@\"\n",
+        );
+        // StageLaunch is a worker subcommand, not an rch multicall operation.
+        std::os::unix::fs::symlink(worker_bin(), real_bin.join("rch-wkr")).unwrap();
+        write_executable(&real_bin.join("ssh"), &fake_ssh);
+
+        let role = if strict_dispatcher {
+            "dispatcher"
+        } else {
+            "hybrid"
+        };
+        let allow_fallback = if strict_dispatcher { "false" } else { "true" };
+        let identity_file = root.join("id_ed25519");
+        std::fs::write(&identity_file, "fake-key\n").unwrap();
+        std::fs::set_permissions(&identity_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let config_toml = format!(
+            r#"[general]
+enabled = true
+role = "{role}"
+force_remote = true
+socket_path = "{sock}"
+log_level = "warn"
+
+[self_healing]
+hook_starts_daemon = false
+daemon_installs_hooks = false
+
+[compilation]
+allow_local_fallback = {allow_fallback}
+confidence_threshold = 0.5
+
+[execution]
+allowlist = ["go", "node", "cargo", "rustc", "make", "sh", "{py_name}", "{pytest_name}"]
+
+[transfer]
+remote_base = "{remote_base}"
+
+[jobs]
+local_guard_root = "{guard_root}"
+
+[[jobs.shared_workspaces]]
+controller_root = "{ctrl}"
+worker_root = "{wkr}"
+worker = "agnet-test"
+
+[environment]
+allowlist = ["CUSTOM_TEST_FLAG", "FAKE_TOOL_EXIT_CODE", "KILN_REQUIRE_DB", "KILN_TEST_DSN", "GOTOOLCHAIN", "GOPROXY", "GOSUMDB", "CGO_ENABLED", "CUSTOM_ESSENTIAL", "AAA_ENV_0", "AAA_ENV_1", "AAA_ENV_2", "AAA_ENV_3", "AAA_ENV_4", "AAA_ENV_5", "AAA_ENV_6", "AAA_ENV_7", "AAA_ENV_8", "AAA_ENV_9", "AAA_ENV_10", "AAA_ENV_11"]
+remote = {{ TMPDIR = "{wkr_tmp}" }}
+"#,
+            sock = socket_path.display(),
+            remote_base = root.join("remote-base").display(),
+            guard_root = root.join("local-guard").display(),
+            ctrl = shared_controller.display(),
+            wkr = shared_worker.display(),
+            wkr_tmp = root.join("worker-tmp").display(),
+        );
+        std::fs::create_dir_all(root.join("remote-base")).unwrap();
+        std::fs::create_dir_all(root.join("local-guard")).unwrap();
+        std::fs::write(home.join(".config/rch/config.toml"), config_toml).unwrap();
+
+        let admitted_count = Arc::new(AtomicUsize::new(0));
+        let released_count = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let stop_daemon = Arc::new(AtomicBool::new(false));
+
+        let daemon_thread = if worker_available {
+            let listener = UnixListener::bind(&socket_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let admitted = Arc::clone(&admitted_count);
+            let released = Arc::clone(&released_count);
+            let id_file = identity_file.display().to_string();
+            let rbase = root.join("remote-base").display().to_string();
+            let requests = Arc::clone(&request_count);
+            let stop = Arc::clone(&stop_daemon);
+            Some(std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            handle_mock_daemon_conn(stream, &admitted, &released, &id_file, &rbase);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("fixture daemon accept failed: {error}"),
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        Self {
+            _temp: temp,
+            root,
+            home,
+            real_bin,
+            user_local_bin,
+            shared_controller,
+            socket_path,
+            local_witness,
+            remote_witness,
+            remote_env_dump,
+            remote_argv_dump,
+            ssh_witness,
+            request_count,
+            admitted_count,
+            released_count,
+            stop_daemon,
+            daemon_thread,
+        }
+    }
+
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("RCH_STATE_HOME", self.root.join("state"))
+            .env("RCH_CONFIG_DIR", self.home.join(".config/rch"))
+            .env("RCH_SOCKET_PATH", &self.socket_path)
+            .env("RCH_NO_SELF_HEALING", "1")
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env("NO_COLOR", "1")
+            .env("PATH", self.shim_path())
+            .current_dir(self.shared_controller.join("project"));
+        command
+    }
+
+    fn assert_no_effects(&self) {
+        assert_eq!(self.request_count.load(Ordering::SeqCst), 0);
+        assert_eq!(self.admitted_count.load(Ordering::SeqCst), 0);
+        assert_eq!(self.released_count.load(Ordering::SeqCst), 0);
+        assert!(count_lines(&self.ssh_witness).is_empty());
+        assert!(count_lines(&self.local_witness).is_empty());
+        assert!(count_lines(&self.remote_witness).is_empty());
+        assert!(!self.root.join("state/job-leases").exists());
+    }
+
+    fn set_allowlist(&self, tools: &[&str]) {
+        let path = self.home.join(".config/rch/config.toml");
+        let mut config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["execution"]["allowlist"] = toml::Value::Array(
+            tools
+                .iter()
+                .map(|tool| toml::Value::String((*tool).into()))
+                .collect(),
+        );
+        std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    fn install_shims(&self, wrap_user_bins: bool) {
+        let mut cmd = self.command(rch_bin());
+        cmd.env("HOME", &self.home)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}:/usr/bin:/bin",
+                    self.user_local_bin.display(),
+                    self.real_bin.display()
+                ),
+            )
+            .args(["shim", "install", "--no-toolchains"]);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "cargo shim install failed: {out:?}");
+
+        let mut tools_cmd = self.command(rch_bin());
+        tools_cmd
+            .env("HOME", &self.home)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}:/usr/bin:/bin",
+                    self.user_local_bin.display(),
+                    self.real_bin.display()
+                ),
+            )
+            .args(["shim", "install", "--tools", "all"]);
+        if wrap_user_bins {
+            tools_cmd.arg("--wrap-user-bins");
+        }
+        let out = tools_cmd.output().unwrap();
+        assert!(out.status.success(), "generic shim install failed: {out:?}");
+    }
+
+    fn shim_path(&self) -> String {
+        format!(
+            "{}:{}:{}:/usr/bin:/bin",
+            self.home.join(".rch/shims").display(),
+            self.user_local_bin.display(),
+            self.real_bin.display()
+        )
+    }
+
+    fn clear_witnesses(&self) {
+        let _ = std::fs::remove_file(&self.local_witness);
+        let _ = std::fs::remove_file(&self.remote_witness);
+        let _ = std::fs::remove_file(&self.remote_env_dump);
+    }
+}
+
+impl Drop for ExecutionRoutingHarness {
+    fn drop(&mut self) {
+        self.stop_daemon.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.daemon_thread.take() {
+            let _ = thread.join();
+        }
+        eprintln!(
+            "routing witnesses: requests={}, admitted={}, released={}, local={:?}, remote={:?}",
+            self.request_count.load(Ordering::SeqCst),
+            self.admitted_count.load(Ordering::SeqCst),
+            self.released_count.load(Ordering::SeqCst),
+            count_lines(&self.local_witness),
+            count_lines(&self.remote_witness),
+        );
+    }
+}
+
+fn handle_mock_daemon_conn(
+    mut stream: UnixStream,
+    admitted: &Arc<AtomicUsize>,
+    released: &Arc<AtomicUsize>,
+    identity_file: &str,
+    remote_base: &str,
+) {
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut content_length = 0usize;
+    // The daemon protocol sends one line, without HTTP headers. Only consume
+    // headers for an actual HTTP request, otherwise we wait for our own reply.
+    while request_line.contains(" HTTP/") {
+        let mut hdr = String::new();
+        if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+            break;
+        }
+        if let Some(rest) = hdr.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_length = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    if content_length > 0 {
+        let mut body = vec![0u8; content_length];
+        let _ = reader.read_exact(&mut body);
+    }
+
+    let request_target = request_line.split_whitespace().nth(1).unwrap();
+    let (route, query) = request_target
+        .split_once('?')
+        .unwrap_or((request_target, ""));
+    let selection = matches!(
+        route,
+        "/select-worker"
+            | "/select-worker/disk-budget"
+            | "/select-toolchain-environment"
+            | "/select-toolchain-environment/disk-budget"
+    );
+    if route.starts_with("/select-") {
+        assert!(selection, "unsupported fixture selection route: {route}");
+    }
+    if route.starts_with("/select-toolchain-environment") {
+        let fields = query
+            .split('&')
+            .map(|field| {
+                let (key, value) = field.split_once('=').unwrap();
+                (key, urlencoding::decode(value).unwrap().into_owned())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let toolchain: rch_common::ToolchainInfo =
+            serde_json::from_str(&fields["toolchain"]).unwrap();
+        assert!(!toolchain.channel.is_empty());
+        assert_eq!(fields["runtime"], "rust");
+        let environment: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&fields["toolchain_environment"]).unwrap();
+        rch_common::execution_storage::validate_remote_environment(&environment).unwrap();
+        eprintln!("simulated admission: route={route}, toolchain={toolchain:?}");
+    }
+    let body_json = if selection {
+        assert!(request_line.starts_with("GET "));
+        let build_id = admitted.fetch_add(1, Ordering::SeqCst) + 1;
+        serde_json::json!({
+            "protocol_version": 1,
+            "worker": {
+                "id": "agnet-test",
+                "host": "127.0.0.1",
+                "user": "worker",
+                "identity_file": identity_file,
+                "slots_available": 16,
+                "speed_score": 95.0,
+                "remote_base": remote_base,
+                "declared_os": "linux"
+            },
+            "reason": "success",
+            "build_id": build_id
+        })
+    } else if request_line.starts_with("POST /release-worker") {
+        released.fetch_add(1, Ordering::SeqCst);
+        serde_json::json!({ "ok": true })
+    } else if request_line.starts_with("GET /admission")
+        || request_line.starts_with("GET /daemon/admission")
+    {
+        serde_json::json!({ "open": true, "state": "open" })
+    } else {
+        serde_json::json!({ "ok": true })
+    };
+
+    let payload = serde_json::to_string(&body_json).unwrap();
+    let resp = format!(
+        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+#[test]
+fn pre_tool_use_never_emits_updated_input_or_permission_decision() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    let commands = [
+        "cargo build --release",
+        "cd project && git status && go test ./... && echo done",
+        "RCH_REQUIRE_REMOTE=1 cargo test --workspace",
+        "pytest -q",
+    ];
+
+    for cmd in commands {
+        // 1. Fast startup hook entrypoint (argc == 1, piped stdin)
+        let payload = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd }
+        })
+        .to_string();
+
+        let mut child = harness
+            .command(rch_bin())
+            .env("HOME", &harness.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "fast passthrough failed for {cmd}: {out:?}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "PreToolUse fast path emitted non-empty stdout for {cmd}: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+
+        // 2. Full async runtime hook entrypoint (`rch --no-self-healing` with piped stdin)
+        let mut full_child = harness
+            .command(rch_bin())
+            .arg("--no-self-healing")
+            .env("HOME", &harness.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        full_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let full_out = full_child.wait_with_output().unwrap();
+        assert!(
+            full_out.status.success(),
+            "full hook passthrough failed for {cmd}: {full_out:?}"
+        );
+        assert!(
+            full_out.stdout.is_empty(),
+            "PreToolUse full path emitted non-empty stdout for {cmd}: {:?}",
+            String::from_utf8_lossy(&full_out.stdout)
+        );
+    }
+    harness.assert_no_effects();
+}
+
+#[test]
+fn simulated_approval_lifecycle_has_zero_effects_until_shell_execution() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_shims(false);
+
+    // This is a process-level lifecycle simulation, not evidence of a native
+    // agent refusal. The original command passes through the retired hook and
+    // a separate gate process starts the shell only on an explicit stdin token.
+    let original_cmd = "cd project && git status && go test ./... && echo done";
+    let hook_payload = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": original_cmd }
+    })
+    .to_string();
+    let mut hook = harness
+        .command(rch_bin())
+        .env("HOME", &harness.home)
+        .env("PATH", harness.shim_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(hook_payload.as_bytes())
+        .unwrap();
+    let hook_out = hook.wait_with_output().unwrap();
+    assert!(hook_out.status.success() && hook_out.stdout.is_empty());
+
+    harness.assert_no_effects();
+    for state in ["denied", "cancelled", "approved"] {
+        let mut gate = harness.command("/bin/sh")
+            .args([
+                "-c",
+                "printf 'pending\\n'; IFS= read -r decision || exit 125; [ \"$decision\" = approve ] || exit 126; exec /bin/sh -c \"$1\"",
+                "permission-lifecycle-fixture",
+                original_cmd,
+            ])
+            .current_dir(&harness.shared_controller)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pending = [0_u8; 8];
+        gate.stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut pending)
+            .unwrap();
+        assert_eq!(&pending, b"pending\n");
+        assert!(
+            gate.try_wait().unwrap().is_none(),
+            "gate must remain pending"
+        );
+        harness.assert_no_effects();
+        match state {
+            "denied" => gate.stdin.take().unwrap().write_all(b"deny\n").unwrap(),
+            "cancelled" => gate.kill().unwrap(),
+            "approved" => gate.stdin.take().unwrap().write_all(b"approve\n").unwrap(),
+            _ => unreachable!(),
+        }
+        let output = gate.wait_with_output().unwrap();
+        if state == "approved" {
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 1);
+            assert_eq!(count_lines(&harness.local_witness).len(), 1);
+            assert_eq!(count_lines(&harness.remote_witness).len(), 1);
+            assert!(String::from_utf8_lossy(&output.stdout).ends_with("done\n"));
+        } else {
+            assert!(!output.status.success());
+            if state == "denied" {
+                assert_eq!(output.status.code(), Some(126));
+            }
+            harness.assert_no_effects();
+        }
+    }
+}
+
+#[test]
+fn compound_command_routes_only_workload_remotely_and_preserves_short_circuit_semantics() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_shims(false);
+    let echo_marker = harness.root.join("echo-done.marker");
+
+    // Case A: Full compound command succeeds
+    let cmd = format!(
+        "cd project && git status && go test ./... && printf 'done\\n' > '{}'",
+        echo_marker.display()
+    );
+    let out = harness
+        .command("/bin/sh")
+        .args(["-c", &cmd])
+        .current_dir(&harness.shared_controller)
+        .env("HOME", &harness.home)
+        .env("PATH", harness.shim_path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "compound command failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let local_runs = count_lines(&harness.local_witness);
+    let remote_runs = count_lines(&harness.remote_witness);
+    assert_eq!(
+        local_runs.len(),
+        1,
+        "expected exactly 1 local tool run (git status), got: {local_runs:?}"
+    );
+    assert!(local_runs[0].starts_with("LOCAL|git|"));
+    assert!(local_runs[0].ends_with("|status"));
+
+    assert_eq!(
+        remote_runs.len(),
+        1,
+        "expected exactly 1 remote workload run (go test ./...), got: {remote_runs:?}"
+    );
+    assert!(remote_runs[0].starts_with("REMOTE|go|"));
+    assert!(remote_runs[0].ends_with("|test ./..."));
+    assert_eq!(std::fs::read_to_string(&echo_marker).unwrap(), "done\n");
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.released_count.load(Ordering::SeqCst), 1);
+
+    // Case B: Failure BEFORE `go test` (`git status` exits 17) must prevent remote dispatch
+    harness.clear_witnesses();
+    let _ = std::fs::remove_file(&echo_marker);
+    let fail_before = harness
+        .command("/bin/sh")
+        .args(["-c", &cmd])
+        .current_dir(&harness.shared_controller)
+        .env("HOME", &harness.home)
+        .env("PATH", harness.shim_path())
+        .env("FAKE_TOOL_EXIT_CODE", "17")
+        .output()
+        .unwrap();
+    assert_eq!(fail_before.status.code(), Some(17));
+    assert_eq!(count_lines(&harness.local_witness).len(), 1);
+    assert!(
+        count_lines(&harness.remote_witness).is_empty(),
+        "remote worker must not be dispatched when prior && stage fails"
+    );
+    assert!(!echo_marker.exists());
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 1);
+
+    // A reached remote failure propagates once and prevents the final && stage.
+    harness.clear_witnesses();
+    let failure_marker = harness.root.join("remote-failure-tail.marker");
+    let output = harness
+        .command("/bin/sh")
+        .args([
+            "-c",
+            &format!(
+                "git status && FAKE_TOOL_EXIT_CODE=23 go test ./... && printf unexpected > '{}'",
+                failure_marker.display()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    assert_eq!(count_lines(&harness.local_witness).len(), 1);
+    assert_eq!(count_lines(&harness.remote_witness).len(), 1);
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 2);
+    assert_eq!(harness.released_count.load(Ordering::SeqCst), 2);
+    assert!(!failure_marker.exists());
+}
+
+#[test]
+fn multi_language_workloads_ordinary_commands_and_nested_scripts_execute_once_at_expected_location()
+{
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_shims(false);
+    let project = harness.shared_controller.join("project");
+    let py_tool = format!("py{}", "thon3");
+    let pytest_tool = format!("py{}", "test");
+
+    // 1. Ordinary non-workload commands stay local (0 remote admissions)
+    for ordinary in [
+        "go version",
+        "go env GOPATH",
+        "node -e 'console.log(1)'",
+        &format!("{py_tool} -c 'print(1)'"),
+    ] {
+        harness.clear_witnesses();
+        let before = harness.admitted_count.load(Ordering::SeqCst);
+        let out = harness
+            .command("/bin/sh")
+            .args(["-c", ordinary])
+            .current_dir(&project)
+            .env("HOME", &harness.home)
+            .env("PATH", harness.shim_path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{ordinary} failed: {out:?}");
+        assert_eq!(count_lines(&harness.local_witness).len(), 1, "{ordinary}");
+        assert!(
+            count_lines(&harness.remote_witness).is_empty(),
+            "{ordinary}"
+        );
+        assert_eq!(harness.admitted_count.load(Ordering::SeqCst), before);
+    }
+
+    // The sentinel compiler does not implement toolchain discovery. Declare
+    // its simulated identity explicitly so real admission still validates it.
+    std::fs::write(project.join("rust-toolchain"), "1.75.0\n").unwrap();
+
+    // 2. Go, Node.js, and Py test workloads each execute ONCE on the remote worker (0 local)
+    for (workload, expected_prefix) in [
+        ("go test ./...", "REMOTE|go|"),
+        (
+            "rch exec --verification -- cargo test --offline",
+            "REMOTE|cargo|",
+        ),
+        ("node --test test/unit.test.mjs", "REMOTE|node|"),
+        (
+            &format!("{py_tool} -m {pytest_tool} -q"),
+            &format!("REMOTE|{py_tool}|"),
+        ),
+        (
+            &format!("{pytest_tool} -q tests/"),
+            &format!("REMOTE|{pytest_tool}|"),
+        ),
+    ] {
+        harness.clear_witnesses();
+        let out = harness
+            .command("/bin/sh")
+            .args(["-c", workload])
+            .current_dir(&project)
+            .env("HOME", &harness.home)
+            .env("PATH", harness.shim_path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{workload} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            count_lines(&harness.local_witness).is_empty(),
+            "{workload} unexpectedly ran locally"
+        );
+        let remote = count_lines(&harness.remote_witness);
+        assert_eq!(
+            remote.len(),
+            1,
+            "{workload} must run once remotely: {remote:?}"
+        );
+        assert!(remote[0].starts_with(expected_prefix), "{remote:?}");
+    }
+
+    // 3. Script & nested subprocess invoking `go version` (local) + `go test ./pkg` (remote)
+    //    plus quotes/spaces argument boundary preservation.
+    let runner_script = project.join("run_checks.sh");
+    write_executable(
+        &runner_script,
+        "#!/bin/sh\nset -eu\ngo version\ngo test -run 'TestWith Spaces' ./...\n",
+    );
+    harness.clear_witnesses();
+    let out = harness
+        .command(&runner_script)
+        .current_dir(&project)
+        .env("HOME", &harness.home)
+        .env("PATH", harness.shim_path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "nested script failed: {out:?}");
+    let local = count_lines(&harness.local_witness);
+    let remote = count_lines(&harness.remote_witness);
+    assert_eq!(local.len(), 1);
+    assert!(local[0].ends_with("|version"));
+    assert_eq!(remote.len(), 1);
+    assert_eq!(
+        std::fs::read(&harness.remote_argv_dump).unwrap(),
+        b"test\0-run\0TestWith Spaces\0./...\0"
+    );
+}
+
+#[test]
+fn path_shadowing_and_absolute_user_binary_paths_are_resolved_and_reversible() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    let project = harness.shared_controller.join("project");
+
+    // Simulate Kiln session setup: `~/.local/bin/go` is a symlink to real `go` placed
+    // AHEAD of `~/.rch/shims` on PATH!
+    let local_bin_go = harness.user_local_bin.join("go");
+    std::os::unix::fs::symlink(harness.real_bin.join("go"), &local_bin_go).unwrap();
+
+    // Install shims WITHOUT `--wrap-user-bins` first to verify shadowing detection & `rch env` fix.
+    harness.install_shims(false);
+    let shadowed_path = format!(
+        "{}:{}:{}:/usr/bin:/bin",
+        harness.user_local_bin.display(),
+        harness.home.join(".rch/shims").display(),
+        harness.real_bin.display()
+    );
+
+    let status_out = harness
+        .command(rch_bin())
+        .args(["--json", "shim", "status"])
+        .env("HOME", &harness.home)
+        .env("PATH", &shadowed_path)
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let go_entry = status_json["generic_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["tool"] == "go")
+        .expect("go generic status");
+    assert_eq!(go_entry["on_path_ahead"], false);
+    assert!(
+        go_entry["shadowed_by"]
+            .as_str()
+            .unwrap()
+            .ends_with(".local/bin/go")
+    );
+
+    // Fix 1: Sourcing `~/.rch/env` (or `eval "$(rch env --shell sh)"`) moves `~/.rch/shims`
+    // ahead of `~/.local/bin` without duplicates.
+    harness.clear_witnesses();
+    let env_fixed = harness
+        .command("/bin/sh")
+        .args(["-c", ". \"$HOME/.rch/env\" && go test ./..."])
+        .current_dir(&project)
+        .env("HOME", &harness.home)
+        .env("PATH", &shadowed_path)
+        .output()
+        .unwrap();
+    assert!(
+        env_fixed.status.success(),
+        "env-fixed run failed: {env_fixed:?}"
+    );
+    assert!(count_lines(&harness.local_witness).is_empty());
+    assert_eq!(count_lines(&harness.remote_witness).len(), 1);
+
+    // Fix 2: `--wrap-user-bins` wraps `~/.local/bin/go` so EVEN a shadowed PATH OR
+    // an explicit absolute-path `~/.local/bin/go test ./...` routes through RCH without recursion!
+    harness.install_shims(true);
+    harness.clear_witnesses();
+    let abs_out = harness
+        .command(&local_bin_go)
+        .args(["test", "./..."])
+        .current_dir(&project)
+        .env("HOME", &harness.home)
+        .env("PATH", &shadowed_path)
+        .output()
+        .unwrap();
+    assert!(
+        abs_out.status.success(),
+        "wrapped absolute ~/.local/bin/go failed: stderr={}",
+        String::from_utf8_lossy(&abs_out.stderr)
+    );
+    assert!(count_lines(&harness.local_witness).is_empty());
+    assert_eq!(count_lines(&harness.remote_witness).len(), 1);
+
+    // And ordinary `~/.local/bin/go version` still runs locally via `.<tool>.rch-real` without recursion!
+    harness.clear_witnesses();
+    let ver_out = harness
+        .command(&local_bin_go)
+        .arg("version")
+        .current_dir(&project)
+        .env("HOME", &harness.home)
+        .env("PATH", &shadowed_path)
+        .output()
+        .unwrap();
+    assert!(
+        ver_out.status.success(),
+        "wrapped go version failed: {ver_out:?}"
+    );
+    assert_eq!(count_lines(&harness.local_witness).len(), 1);
+    assert!(count_lines(&harness.remote_witness).is_empty());
+
+    // Reversible uninstall restores the original symlink at `~/.local/bin/go`.
+    let un_out = harness
+        .command(rch_bin())
+        .args(["shim", "uninstall"])
+        .env("HOME", &harness.home)
+        .env("PATH", &shadowed_path)
+        .output()
+        .unwrap();
+    assert!(un_out.status.success());
+    assert!(
+        std::fs::symlink_metadata(&local_bin_go)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn worker_unavailable_and_remote_required_fail_closed_without_local_fallback() {
+    // No daemon listening (`worker_available = false`), strict dispatcher role (`strict_dispatcher = true`).
+    let harness = ExecutionRoutingHarness::new(false, true);
+    harness.install_shims(false);
+    let project = harness.shared_controller.join("project");
+
+    let out = harness
+        .command("/bin/sh")
+        .args(["-c", "go test ./..."])
+        .current_dir(&project)
+        .env("HOME", &harness.home)
+        .env("PATH", harness.shim_path())
+        .env("RCH_REQUIRE_REMOTE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "remote-required workload must fail when worker/daemon is unavailable"
+    );
+    assert!(
+        count_lines(&harness.local_witness).is_empty(),
+        "strict remote workload must NEVER silently fall back to local execution"
+    );
+    assert!(count_lines(&harness.remote_witness).is_empty());
+}
+
+#[test]
+fn environment_dependent_tests_preserve_safe_vars_without_forwarding_unrelated_credentials() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_shims(false);
+    let project = harness.shared_controller.join("project");
+
+    let out = harness
+        .command("/bin/sh")
+        .args(["-c", "go test ./..."])
+        .current_dir(&project)
+        .env("HOME", &harness.home)
+        .env("PATH", harness.shim_path())
+        .env("CUSTOM_TEST_FLAG", "expected-value-42")
+        .env("CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS", "1")
+        .env("CODEX_CI", "1")
+        .env("CODEX_SANDBOX_NETWORK_DISABLED", "1")
+        .env("CODEX_SESSION_ID", "sess-local-only")
+        .env("CODEX_THREAD_ID", "thread-local-only")
+        .env("CODEX_TOOL_CALL_ID", "call-local-only")
+        .env("CODEX_VERSION", "0.177.3")
+        .env("GIT_PAGER", "cat")
+        .env("GITHUB_TOKEN", "ghp_supersecrettoken1234567890")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "go test failed: {out:?}");
+    assert_eq!(count_lines(&harness.remote_witness).len(), 1);
+    assert!(count_lines(&harness.local_witness).is_empty());
+
+    let remote_env = std::fs::read_to_string(&harness.remote_env_dump).unwrap();
+    assert!(
+        remote_env.contains("CUSTOM_TEST_FLAG=expected-value-42"),
+        "{remote_env}"
+    );
+    for local_only in [
+        "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
+        "CODEX_CI",
+        "CODEX_SANDBOX_NETWORK_DISABLED",
+        "CODEX_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_TOOL_CALL_ID",
+        "CODEX_VERSION",
+        "GIT_PAGER",
+        "PGPASSWORD",
+        "GITHUB_TOKEN",
+        "ghp_supersecrettoken",
+    ] {
+        assert!(
+            !remote_env.contains(local_only),
+            "unlisted ambient variable {local_only} leaked to worker:\n{remote_env}"
+        );
+    }
+}
+
+#[test]
+fn direct_verification_preserves_permitted_ambient_environment_without_forward_env() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    let output = harness
+        .command(rch_bin())
+        .args(["exec", "--verification", "--", "go", "test", "./..."])
+        .env("CUSTOM_TEST_FLAG", "ambient-permitted-value")
+        .env("UNRELATED_PRIVATE_VALUE", "must-stay-on-controller")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(count_lines(&harness.remote_witness).len(), 1);
+    assert!(count_lines(&harness.local_witness).is_empty());
+    let remote_env = std::fs::read_to_string(&harness.remote_env_dump).unwrap();
+    assert!(
+        remote_env.contains("CUSTOM_TEST_FLAG=ambient-permitted-value"),
+        "{remote_env}"
+    );
+    assert!(
+        !remote_env.contains("UNRELATED_PRIVATE_VALUE"),
+        "{remote_env}"
+    );
+    assert!(
+        !remote_env.contains("must-stay-on-controller"),
+        "{remote_env}"
+    );
+}
+
+#[test]
+fn original_tool_allowlist_precedes_functional_job_admission() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_shims(false);
+    harness.set_allowlist(&["cargo"]);
+    for source in ["go test ./...", "make"] {
+        let output = harness
+            .command("/bin/sh")
+            .args(["-c", source])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "cargo-only policy accepted {source}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("execution.allowlist"),
+            "{output:?}"
+        );
+        harness.assert_no_effects();
+    }
+    let output = harness
+        .command(rch_bin())
+        .args([
+            "exec",
+            "--verification",
+            "--job",
+            "--",
+            "go",
+            "test",
+            "./...",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "explicit job positive control failed: {output:?}"
+    );
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 1);
+    assert!(count_lines(&harness.local_witness).is_empty());
+    assert_eq!(count_lines(&harness.remote_witness).len(), 1);
+}
+
+#[test]
+fn go_change_directory_routes_test_once_and_leaves_version_local() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_shims(false);
+    let child = harness.shared_controller.join("project/child dir");
+    std::fs::create_dir(&child).unwrap();
+    let output = harness
+        .command("/bin/sh")
+        .args(["-c", "go -C 'child dir' test -run 'Test With Spaces' ./..."])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 1);
+    assert!(count_lines(&harness.local_witness).is_empty());
+    assert_eq!(
+        count_lines(&harness.remote_witness),
+        vec![format!(
+            "REMOTE|go|{}|test -run Test With Spaces ./...",
+            child.display()
+        )]
+    );
+    assert_eq!(
+        std::fs::read(&harness.remote_argv_dump).unwrap(),
+        b"test\0-run\0Test With Spaces\0./...\0"
+    );
+    harness.clear_witnesses();
+    let output = harness
+        .command("/bin/sh")
+        .args(["-c", "go -C 'child dir' version"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(count_lines(&harness.local_witness).len(), 1);
+    assert!(count_lines(&harness.remote_witness).is_empty());
+}
+
+#[test]
+#[ignore = "requires an explicit real Node executable"]
+fn real_node_test_runs_once_in_worker_environment_with_native_streams() {
+    let node = PathBuf::from(
+        std::env::var_os("RCH_TEST_NODE_BIN").expect("explicit Node executable required"),
+    );
+    assert!(node.is_absolute() && node.is_file());
+    let harness = ExecutionRoutingHarness::new(true, true);
+    let project = harness.shared_controller.join("project");
+    std::fs::write(
+        project.join("routing.test.cjs"),
+        r#"const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+test('execution location, preserved environment, and exact payload count', () => {
+  assert.equal(process.env.RCH_EXEC_LOCATION, 'remote-worker');
+  assert.equal(process.env.CUSTOM_TEST_FLAG, 'real-node-permitted');
+  fs.appendFileSync('node-payload-witness', `${process.env.RCH_EXEC_LOCATION}|${process.cwd()}\n`);
+  process.stdout.write('REAL_NODE_PAYLOAD_ONCE\n');
+  process.stderr.write('REAL_NODE_STDERR\n');
+});
+"#,
+    )
+    .unwrap();
+    write_executable(
+        &harness.real_bin.join("node"),
+        &format!(
+            "#!/bin/sh\nset -eu\nif [ \"${{RCH_EXEC_LOCATION:-}}\" = remote-worker ]; then printf 'REMOTE|node|%s|%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'; else printf 'LOCAL|node|%s|%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'; fi\nexec {} \"$@\"\n",
+            harness.remote_witness.display(),
+            harness.local_witness.display(),
+            shell_words::quote(node.to_str().unwrap()),
+        ),
+    );
+    harness.install_shims(false);
+    let output = harness
+        .command("/bin/sh")
+        .args(["-c", "node --test routing.test.cjs"])
+        .env("CUSTOM_TEST_FLAG", "real-node-permitted")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "real Node test failed: {output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("REAL_NODE_PAYLOAD_ONCE"));
+    // Node's test runner owns child output framing, including stderr placement.
+    let combined = [output.stdout.as_slice(), output.stderr.as_slice()].concat();
+    assert!(String::from_utf8_lossy(&combined).contains("REAL_NODE_STDERR"));
+    assert_eq!(count_lines(&harness.local_witness), Vec::<String>::new());
+    assert_eq!(
+        count_lines(&harness.remote_witness),
+        vec![format!(
+            "REMOTE|node|{}|--test routing.test.cjs",
+            project.display()
+        )]
+    );
+    assert_eq!(
+        count_lines(&project.join("node-payload-witness")),
+        vec![format!("remote-worker|{}", project.display())]
+    );
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.released_count.load(Ordering::SeqCst), 1);
+    eprintln!("real Node witness: {}", String::from_utf8_lossy(&combined));
+}
+
+#[test]
+#[ignore = "requires explicit real Cargo and rustc executables"]
+fn real_rust_test_runs_offline_once_with_private_build_outputs() {
+    let cargo = PathBuf::from(
+        std::env::var_os("RCH_TEST_CARGO_BIN").expect("explicit Cargo executable required"),
+    );
+    let rustc = PathBuf::from(
+        std::env::var_os("RCH_TEST_RUSTC_BIN").expect("explicit rustc executable required"),
+    );
+    assert!(cargo.is_absolute() && cargo.is_file());
+    assert!(rustc.is_absolute() && rustc.is_file());
+    let harness = ExecutionRoutingHarness::new(true, true);
+    // Resolve the actual supplied compiler during admission, and use that
+    // identical executable for the offline workload. No synthetic version pin.
+    write_executable(
+        &harness.real_bin.join("rustc"),
+        &format!(
+            "#!/bin/sh\nexec {} \"$@\"\n",
+            shell_words::quote(rustc.to_str().unwrap())
+        ),
+    );
+    let project = harness.shared_controller.join("project");
+    std::fs::create_dir(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"elr-native-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    ).unwrap();
+    std::fs::write(project.join("src/lib.rs"), r#"#[cfg(test)]
+mod tests {
+    #[test]
+    fn execution_location_environment_and_exact_payload_count() {
+        use std::io::Write;
+        assert_eq!(std::env::var("RCH_EXEC_LOCATION").unwrap(), "remote-worker");
+        assert_eq!(std::env::var("CUSTOM_TEST_FLAG").unwrap(), "real-rust-permitted");
+        let cwd = std::env::current_dir().unwrap();
+        let mut witness = std::fs::OpenOptions::new().create(true).append(true).open("rust-payload-witness").unwrap();
+        writeln!(witness, "remote-worker|{}", cwd.display()).unwrap();
+        println!("REAL_RUST_PAYLOAD_ONCE");
+        eprintln!("REAL_RUST_STDERR");
+    }
+}
+"#).unwrap();
+    let cargo_home = harness.root.join("worker-cargo-home");
+    let cargo_target = harness.root.join("worker-cargo-target");
+    std::fs::create_dir(&cargo_home).unwrap();
+    write_executable(
+        &harness.real_bin.join("cargo"),
+        &format!(
+            "#!/bin/sh\nset -eu\nif [ \"${{RCH_EXEC_LOCATION:-}}\" = remote-worker ]; then printf 'REMOTE|cargo|%s|%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'; else printf 'LOCAL|cargo|%s|%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'; fi\nexport RUSTC={} CARGO_HOME={} CARGO_TARGET_DIR={} CARGO_NET_OFFLINE=true\nexec {} \"$@\"\n",
+            harness.remote_witness.display(),
+            harness.local_witness.display(),
+            shell_words::quote(rustc.to_str().unwrap()),
+            shell_words::quote(cargo_home.to_str().unwrap()),
+            shell_words::quote(cargo_target.to_str().unwrap()),
+            shell_words::quote(cargo.to_str().unwrap()),
+        ),
+    );
+    let output = harness
+        .command(rch_bin())
+        .args([
+            "exec",
+            "--verification",
+            "--",
+            "cargo",
+            "test",
+            "--offline",
+            "--lib",
+            "--message-format=json",
+            "--",
+            "--nocapture",
+        ])
+        .env("CUSTOM_TEST_FLAG", "real-rust-permitted")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "real offline Rust test failed: {output:?}"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("REAL_RUST_PAYLOAD_ONCE"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("REAL_RUST_STDERR"));
+    assert_eq!(count_lines(&harness.local_witness), Vec::<String>::new());
+    assert_eq!(
+        count_lines(&harness.remote_witness),
+        vec![format!(
+            "REMOTE|cargo|{}|test --offline --lib --message-format=json -- --nocapture",
+            project.display()
+        )]
+    );
+    assert_eq!(
+        count_lines(&project.join("rust-payload-witness")),
+        vec![format!("remote-worker|{}", project.display())]
+    );
+    let artifacts = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .collect::<Vec<_>>();
+    assert_eq!(artifacts.len(), 1, "expected one compiled test executable");
+    assert!(artifacts[0].is_file());
+    assert!(
+        artifacts[0]
+            .canonicalize()
+            .unwrap()
+            .starts_with(cargo_target.canonicalize().unwrap())
+    );
+    assert!(!project.join("target").exists());
+    assert!(!cargo_home.join("registry/src").exists());
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.released_count.load(Ordering::SeqCst), 1);
+    eprintln!(
+        "real Rust witness: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

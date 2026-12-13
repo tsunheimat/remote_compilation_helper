@@ -16,6 +16,8 @@ pub enum AgentKind {
     GeminiCli,
     /// Codex CLI (OpenAI)
     CodexCli,
+    /// Antigravity CLI (`agy`)
+    Antigravity,
     /// Hermes terminal tool integration.
     Hermes,
     /// Cursor (AI-powered IDE)
@@ -36,6 +38,7 @@ impl AgentKind {
         AgentKind::ClaudeCode,
         AgentKind::GeminiCli,
         AgentKind::CodexCli,
+        AgentKind::Antigravity,
         AgentKind::Hermes,
         AgentKind::Cursor,
         AgentKind::ContinueDev,
@@ -50,6 +53,7 @@ impl AgentKind {
             AgentKind::ClaudeCode => "Claude Code",
             AgentKind::GeminiCli => "Gemini CLI",
             AgentKind::CodexCli => "Codex CLI",
+            AgentKind::Antigravity => "Antigravity",
             AgentKind::Hermes => "Hermes",
             AgentKind::Cursor => "Cursor",
             AgentKind::ContinueDev => "Continue.dev",
@@ -65,6 +69,7 @@ impl AgentKind {
             AgentKind::ClaudeCode => "claude-code",
             AgentKind::GeminiCli => "gemini-cli",
             AgentKind::CodexCli => "codex-cli",
+            AgentKind::Antigravity => "antigravity",
             AgentKind::Hermes => "hermes",
             AgentKind::Cursor => "cursor",
             AgentKind::ContinueDev => "continue-dev",
@@ -80,6 +85,7 @@ impl AgentKind {
             "claude-code" | "claude" => Some(AgentKind::ClaudeCode),
             "gemini-cli" | "gemini" => Some(AgentKind::GeminiCli),
             "codex-cli" | "codex" => Some(AgentKind::CodexCli),
+            "antigravity" | "agy" | "antigravity-cli" => Some(AgentKind::Antigravity),
             "hermes" => Some(AgentKind::Hermes),
             "cursor" => Some(AgentKind::Cursor),
             "continue-dev" | "continue" => Some(AgentKind::ContinueDev),
@@ -96,6 +102,7 @@ impl AgentKind {
             AgentKind::ClaudeCode => HookSupport::Full,
             AgentKind::GeminiCli => HookSupport::Full,
             AgentKind::CodexCli => HookSupport::Full,
+            AgentKind::Antigravity => HookSupport::None,
             AgentKind::Hermes => HookSupport::Full,
             AgentKind::ContinueDev => HookSupport::Partial,
             AgentKind::Cursor => HookSupport::DetectionOnly,
@@ -112,6 +119,11 @@ impl AgentKind {
             AgentKind::ClaudeCode => Some(home.join(".claude").join("settings.json")),
             AgentKind::GeminiCli => Some(home.join(".gemini").join("settings.json")),
             AgentKind::CodexCli => Some(home.join(".codex").join("hooks.json")),
+            AgentKind::Antigravity => Some(
+                home.join(".gemini")
+                    .join("antigravity-cli")
+                    .join("settings.json"),
+            ),
             AgentKind::Hermes => Some(home.join(".hermes").join("plugins").join("rch-rewrite")),
             AgentKind::ContinueDev => Some(home.join(".continue").join("config.json")),
             AgentKind::Cursor => Some(home.join(".cursor")),
@@ -245,10 +257,12 @@ mod tests {
     #[test]
     fn test_agent_kind_all() {
         eprintln!("TEST START: test_agent_kind_all");
-        assert_eq!(AgentKind::ALL.len(), 9);
+        assert_eq!(AgentKind::ALL.len(), 10);
         assert_eq!(AgentKind::from_id("hermes"), Some(AgentKind::Hermes));
+        assert_eq!(AgentKind::from_id("agy"), Some(AgentKind::Antigravity));
+        assert_eq!(AgentKind::Antigravity.hook_support(), HookSupport::None);
         assert_eq!(AgentKind::Hermes.hook_support(), HookSupport::Full);
-        eprintln!("TEST PASS: test_agent_kind_all - verified 9 agent kinds");
+        eprintln!("TEST PASS: test_agent_kind_all - verified 10 agent kinds");
     }
 
     #[test]
@@ -705,6 +719,9 @@ mod tests {
                             AgentKind::ClaudeCode => assert!(path_str.contains(".claude")),
                             AgentKind::GeminiCli => assert!(path_str.contains(".gemini")),
                             AgentKind::CodexCli => assert!(path_str.ends_with(".codex/hooks.json")),
+                            AgentKind::Antigravity => {
+                                assert!(path_str.ends_with(".gemini/antigravity-cli/settings.json"))
+                            }
                             AgentKind::Hermes => {
                                 assert!(path_str.ends_with(".hermes/plugins/rch-rewrite"))
                             }

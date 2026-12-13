@@ -1,9 +1,7 @@
 //! Cargo shim management (`rch shim install|status|uninstall`).
 //!
-//! rch auto-intercepts builds via the Claude Code PreToolUse hook, but that only
-//! covers Claude Code. Codex, plain shells, scripts, and CI invoke `cargo`
-//! directly — with no hook to catch them — so their builds run locally on the
-//! box, defeating the whole point of rch on an orchestrator/dispatcher.
+//! Agents evaluate the original command before execution. These frontends route
+//! tools only when the approved shell reaches them; PreToolUse rewriting is retired.
 //!
 //! rch already honors a cargo-wrapper contract: when it re-execs cargo on local
 //! fallback it sets `RCH_CARGO_WRAPPER_BYPASS=1` (see [`crate::hook`]). It just
@@ -666,7 +664,15 @@ pub const GENERIC_TOOLS: &[&str] = &[
     "playwright",
     "vite",
 ];
-const GENERIC_SHIM_VERSION: &str = "1";
+const GENERIC_SHIM_VERSION: &str = "2";
+const USER_TOOL_WRAP_VERSION: &str = "2";
+const USER_TOOL_WRAP_MARKER: &str = "# rch-user-tool-wrap-version:";
+
+/// Whether installed execution-layer frontends actually resolve on this PATH.
+/// A retired hook is not evidence of routing, nor is an installed but shadowed shim.
+pub fn has_active_execution_shims() -> bool {
+    execution_routing_status().ready
+}
 
 /// Render a PATH frontend. The real executable is passed out-of-band, keeping
 /// original argument boundaries (including non-UTF8 bytes) intact. The dispatcher
@@ -683,6 +689,13 @@ pub fn generic_shim_content(tool: &str) -> Result<String> {
 # Never invoke predecessor remote-test wrappers, including copies/symlinks in
 # otherwise ordinary PATH directories. Do not reconstruct argv or retry an exit.
 resolve_real() {{
+  if [ -n "${{RCH_SHIM_REAL_TOOL:-}}" ] && [ -f "$RCH_SHIM_REAL_TOOL" ] && [ -x "$RCH_SHIM_REAL_TOOL" ] \
+     && ! [ "$RCH_SHIM_REAL_TOOL" -ef "$0" ]; then
+    if ! command -p head -c 8192 "$RCH_SHIM_REAL_TOOL" | LC_ALL=C command -p grep -aEq '^# (rch-shim-version: [^[:space:]]+|rch-user-tool-wrap-version: [^[:space:]]+|Generic PATH shim for direct shell/CI entry points\.  The installer creates|PATH shim for direct shell/CI Go entry points\.  Install this file as `go`)$'; then
+      REAL=$RCH_SHIM_REAL_TOOL
+      return 0
+    fi
+  fi
   remaining=${{PATH:-}}
   while :; do
     entry=${{remaining%%:*}}
@@ -692,6 +705,10 @@ resolve_real() {{
     case "$directory/" in
       */.rch/shims/|*/remote-test/shims/|*/remote_test/shims/|*/remote-test-shims/|*/remote_test_shims/|*/remote-test-tool-bin/|*/remote-test-go-bin/) directory= ;;
     esac
+    if [ -n "$directory" ] && [ -f "$directory/.{tool}.rch-real" ] && [ -x "$directory/.{tool}.rch-real" ]; then
+      REAL="$directory/.{tool}.rch-real"
+      return 0
+    fi
     candidate="$directory/{tool}"
     if [ -n "$directory" ] && [ -f "$candidate" ] && [ -x "$candidate" ] \
        && ! [ "$candidate" -ef "$0" ]; then
@@ -704,7 +721,7 @@ resolve_real() {{
       # Match ownership/header lines, never incidental mentions in a real tool's
       # comments or data (e.g. TMPDIR under remote-test-local-fallback). These two
       # legacy headers identify copies of the shipped generic and Go wrappers.
-      if ! command -p head -c 8192 "$candidate" | LC_ALL=C command -p grep -aEq '^# (rch-shim-version: [^[:space:]]+|Generic PATH shim for direct shell/CI entry points\.  The installer creates|PATH shim for direct shell/CI Go entry points\.  Install this file as `go`)$'; then
+      if ! command -p head -c 8192 "$candidate" | LC_ALL=C command -p grep -aEq '^# (rch-shim-version: [^[:space:]]+|rch-user-tool-wrap-version: [^[:space:]]+|Generic PATH shim for direct shell/CI entry points\.  The installer creates|PATH shim for direct shell/CI Go entry points\.  Install this file as `go`)$'; then
         REAL=$candidate
         return 0
       fi
@@ -714,7 +731,11 @@ resolve_real() {{
   printf '%s\n' 'rch shim: no real {tool} executable found outside managed/legacy shim paths' >&2
   exit 127
 }}
-resolve_real
+resolve_real"##,
+        marker = SHIM_MARKER,
+        version = GENERIC_SHIM_VERSION,
+    ) + &format!(
+        r##"
 # A bypass is scoped to RCH's execution/fallback, not ordinary python/node
 # launchers: children of those launchers must still reach the dispatcher.
 if [ "${{RCH_SHIM_BYPASS:-}}" = 1 ]; then
@@ -727,9 +748,7 @@ fi
 RCH_SHIM_REAL_TOOL=$REAL
 export RCH_SHIM_REAL_TOOL
 exec rch shim dispatch --tool {tool} -- "$@"
-"##,
-        marker = SHIM_MARKER,
-        version = GENERIC_SHIM_VERSION,
+"##
     ))
 }
 
@@ -772,9 +791,194 @@ fn install_tools_in(tools: &[String], dry_run: bool, directory: &Path) -> Result
     Ok(planned.into_iter().map(|(path, _)| path).collect())
 }
 
-/// Install explicitly selected generic tools, or report the exact plan without
-/// touching the filesystem. Existing Cargo/clippy installation remains separate.
-pub fn install_tools(tools: &[String], dry_run: bool, ctx: &OutputContext) -> Result<()> {
+fn user_tool_wrap_body(tool: &str) -> String {
+    format!(
+        r##"#!/bin/sh
+# rch user tool wrapper — MANAGED FILE, restore via `rch shim uninstall`.
+{marker} {version}
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+REAL="$SELF_DIR/.{tool}.rch-real"
+SHIM="$HOME/.rch/shims/{tool}"
+if [ ! -f "$SHIM" ] || [ ! -x "$SHIM" ]; then
+  printf '%s\n' 'rch shim: canonical {tool} frontend unavailable; refusing unclassified local execution' >&2
+  exit 103
+fi
+if [ "${{RCH_SHIM_BYPASS:-}}" = 1 ]; then
+  exec "$REAL" "$@"
+fi
+RCH_SHIM_REAL_TOOL="$REAL"
+export RCH_SHIM_REAL_TOOL
+exec "$SHIM" "$@"
+"##,
+        marker = USER_TOOL_WRAP_MARKER,
+        version = USER_TOOL_WRAP_VERSION,
+    )
+}
+
+fn user_tool_wrap_version(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 8 * 1024 {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    content.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix(USER_TOOL_WRAP_MARKER)
+            .map(|v| v.trim().to_string())
+    })
+}
+
+/// Wrap one user-owned executable or symlink (such as `~/.local/bin/go`) so
+/// direct absolute-path calls and shadowing PATH entries route through RCH.
+#[cfg(unix)]
+pub fn wrap_user_tool_binary_at(tool: &str, target: &Path, dry_run: bool) -> Result<bool> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    anyhow::ensure!(
+        GENERIC_TOOLS.contains(&tool),
+        "unsupported shim tool: {tool}"
+    );
+    let dir = target
+        .parent()
+        .context("user tool path has no parent directory")?;
+    let real_backup = dir.join(format!(".{tool}.rch-real"));
+
+    if let Some(version) = user_tool_wrap_version(target) {
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&real_backup).is_ok(),
+            "{} is an RCH wrapper but backup {} is missing",
+            target.display(),
+            real_backup.display()
+        );
+        if version == USER_TOOL_WRAP_VERSION {
+            return Ok(false);
+        }
+        if !dry_run {
+            atomic_write(target, user_tool_wrap_body(tool).as_bytes())?;
+            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755))?;
+        }
+        return Ok(true);
+    }
+
+    let meta = std::fs::symlink_metadata(target)
+        .with_context(|| format!("inspect user tool {}", target.display()))?;
+    if file_has_managed_shim_header(target) {
+        return Ok(false);
+    }
+    if dry_run {
+        return Ok(true);
+    }
+
+    if std::fs::symlink_metadata(&real_backup).is_ok() {
+        std::fs::remove_file(&real_backup)
+            .with_context(|| format!("remove stale backup {}", real_backup.display()))?;
+    }
+
+    if meta.file_type().is_symlink() {
+        let link_dest = std::fs::read_link(target)
+            .with_context(|| format!("read symlink {}", target.display()))?;
+        symlink(&link_dest, &real_backup)
+            .with_context(|| format!("backup symlink {}", real_backup.display()))?;
+    } else if meta.is_file() {
+        std::fs::hard_link(target, &real_backup).with_context(|| {
+            format!("hardlink {} -> {}", target.display(), real_backup.display())
+        })?;
+        if user_tool_wrap_version(&real_backup).is_some() {
+            let _ = std::fs::remove_file(&real_backup);
+            anyhow::bail!("concurrent user tool wrap detected at {}", target.display());
+        }
+    } else {
+        anyhow::bail!("refusing to wrap non-regular path {}", target.display());
+    }
+
+    if let Err(err) = atomic_write(target, user_tool_wrap_body(tool).as_bytes()) {
+        let _ = std::fs::remove_file(&real_backup);
+        return Err(err).with_context(|| format!("write wrapper {}", target.display()));
+    }
+    std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755))?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+pub fn wrap_user_tool_binary_at(_tool: &str, _target: &Path, _dry_run: bool) -> Result<bool> {
+    anyhow::bail!("user binary wrapping is only supported on Unix")
+}
+
+/// Restore a wrapped user tool binary/symlink from its sibling `.<tool>.rch-real`.
+pub fn unwrap_user_tool_binary_at(tool: &str, target: &Path) -> Result<bool> {
+    if user_tool_wrap_version(target).is_none() {
+        return Ok(false);
+    }
+    let dir = target
+        .parent()
+        .context("user tool path has no parent directory")?;
+    let real_backup = dir.join(format!(".{tool}.rch-real"));
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&real_backup).is_ok(),
+        "refusing to unwrap {}: backup {} is missing",
+        target.display(),
+        real_backup.display()
+    );
+    std::fs::rename(&real_backup, target)
+        .with_context(|| format!("restore {}", target.display()))?;
+    Ok(true)
+}
+
+fn candidate_user_bin_dirs(home: &Path, path_var: &std::ffi::OsStr) -> Vec<PathBuf> {
+    let Ok(canon_home) = home.canonicalize() else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in std::env::split_paths(path_var) {
+        if entry.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(canon) = entry.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(&canon_home)
+            || is_managed_or_legacy_shim_path(&canon)
+            || canon.to_string_lossy().contains("/.rustup/toolchains/")
+        {
+            continue;
+        }
+        if !dirs.contains(&canon) {
+            dirs.push(canon);
+        }
+    }
+    for common in [".local/bin", ".local/go/bin", "go/bin", ".bun/bin"] {
+        if let Ok(canon) = home.join(common).canonicalize()
+            && !is_managed_or_legacy_shim_path(&canon)
+            && !dirs.contains(&canon)
+        {
+            dirs.push(canon);
+        }
+    }
+    dirs
+}
+
+fn write_managed_rch_env_file() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("Could not determine home directory")?;
+    let env_path = home.join(".rch").join("env");
+    if let Some(parent) = env_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = format!(
+        "# Managed by `rch shim install` — ensures ~/.rch/shims precedes shadowing PATH entries.\n{}",
+        activation_script("sh")?
+    );
+    atomic_write(&env_path, body.as_bytes())?;
+    Ok(env_path)
+}
+
+/// Install selected generic tools and optionally wrap shadowing user-owned
+/// binaries/symlinks under `$HOME` (such as `~/.local/bin/go`).
+pub fn install_tools_with_options(
+    tools: &[String],
+    wrap_user_bins: bool,
+    dry_run: bool,
+    ctx: &OutputContext,
+) -> Result<()> {
     if !dry_run
         && let Ok(config) = crate::config::load_config()
         && config.general.role == rch_common::BoxRole::Worker
@@ -793,8 +997,31 @@ pub fn install_tools(tools: &[String], dry_run: bool, ctx: &OutputContext) -> Re
     expanded.dedup();
     let tools = &expanded;
     let paths = install_tools_in(tools, dry_run, &shim_dir()?)?;
+    let mut wrapped_user_bins = Vec::new();
+    if wrap_user_bins && let Some(home) = dirs::home_dir() {
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        for dir in candidate_user_bin_dirs(&home, &path_var) {
+            for tool in tools {
+                let candidate = dir.join(tool);
+                if std::fs::symlink_metadata(&candidate).is_ok()
+                    && which::which(&candidate).is_ok()
+                    && wrap_user_tool_binary_at(tool, &candidate, dry_run)?
+                {
+                    wrapped_user_bins.push(candidate);
+                }
+            }
+        }
+    }
+    if !dry_run {
+        let _ = write_managed_rch_env_file();
+    }
     if ctx.is_json() {
-        ctx.json(&serde_json::json!({ "dry_run": dry_run, "tools": tools, "paths": paths }))?;
+        ctx.json(&serde_json::json!({
+            "dry_run": dry_run,
+            "tools": tools,
+            "paths": paths,
+            "wrapped_user_bins": wrapped_user_bins,
+        }))?;
     } else {
         for path in paths {
             println!(
@@ -807,6 +1034,13 @@ pub fn install_tools(tools: &[String], dry_run: bool, ctx: &OutputContext) -> Re
                 path.display()
             );
         }
+        for wrapped in wrapped_user_bins {
+            println!(
+                "{} user binary wrapper {}",
+                if dry_run { "Would wrap" } else { "Wrapped" },
+                wrapped.display()
+            );
+        }
     }
     Ok(())
 }
@@ -814,8 +1048,64 @@ pub fn install_tools(tools: &[String], dry_run: bool, ctx: &OutputContext) -> Re
 /// Print-only activation for an operator to evaluate explicitly. No installation,
 /// shell configuration writes, or process-global environment changes occur here.
 pub fn activation_script(shell: &str) -> Result<String> {
+    const POSIX_PREPEND_FN: &str = r#"_rch_prepend_shims() {
+  _rch_shim_dir="$HOME/.rch/shims"
+  _rch_rest="${PATH:-}"
+  _rch_new="$_rch_shim_dir"
+  while [ -n "$_rch_rest" ]; do
+    case "$_rch_rest" in
+      *:*) _rch_entry="${_rch_rest%%:*}"; _rch_rest="${_rch_rest#*:}" ;;
+      *) _rch_entry="$_rch_rest"; _rch_rest="" ;;
+    esac
+    if [ -n "$_rch_entry" ] && [ "$_rch_entry" != "$_rch_shim_dir" ] && [ "$_rch_entry" != "$_rch_shim_dir/" ]; then
+      _rch_new="$_rch_new:$_rch_entry"
+    fi
+  done
+  PATH="$_rch_new"
+  export PATH
+  unset _rch_shim_dir _rch_rest _rch_new _rch_entry
+  hash -r 2>/dev/null || :
+}
+_rch_prepend_shims
+"#;
     match shell {
-        "sh" | "bash" | "zsh" => Ok("export PATH=\"$HOME/.rch/shims:$PATH\"\n".to_owned()),
+        "sh" => Ok(POSIX_PREPEND_FN.to_owned()),
+        "bash" => Ok(format!(
+            r#"if [ "${{_rch_bash_activation_active:-}}" != 1 ]; then
+  _rch_saved_path=$(declare -p PATH 2>/dev/null) || _rch_saved_path=
+  _rch_saved_prompt=$(declare -p PROMPT_COMMAND 2>/dev/null) || _rch_saved_prompt=
+  _rch_saved_bash_env=$(declare -p BASH_ENV 2>/dev/null) || _rch_saved_bash_env=
+  _rch_saved_prepend=$(declare -f _rch_prepend_shims 2>/dev/null) || _rch_saved_prepend=
+  _rch_bash_activation_active=1
+  {POSIX_PREPEND_FN}
+  if [[ $_rch_saved_prompt =~ ^declare\ -[^[:space:]]*a ]]; then
+    PROMPT_COMMAND=(_rch_prepend_shims "${{PROMPT_COMMAND[@]}}")
+  else
+    PROMPT_COMMAND="_rch_prepend_shims${{PROMPT_COMMAND:+; $PROMPT_COMMAND}}"
+  fi
+  if [ -z "${{BASH_ENV:-}}" ] && [ -f "$HOME/.rch/env" ]; then
+    BASH_ENV="$HOME/.rch/env"
+    export BASH_ENV
+  fi
+  rch_deactivate() {{
+    unset PATH PROMPT_COMMAND BASH_ENV
+    [ -z "$_rch_saved_path" ] || eval "${{_rch_saved_path/declare /declare -g }}"
+    [ -z "$_rch_saved_prompt" ] || eval "${{_rch_saved_prompt/declare /declare -g }}"
+    [ -z "$_rch_saved_bash_env" ] || eval "${{_rch_saved_bash_env/declare /declare -g }}"
+    unset -f _rch_prepend_shims
+    [ -z "$_rch_saved_prepend" ] || eval "$_rch_saved_prepend"
+    unset _rch_saved_path _rch_saved_prompt _rch_saved_bash_env _rch_saved_prepend _rch_bash_activation_active
+    hash -r 2>/dev/null || :
+    unset -f rch_deactivate
+  }}
+else
+  _rch_prepend_shims
+fi
+"#
+        )),
+        "zsh" => Ok(format!(
+            "{POSIX_PREPEND_FN}typeset -ga precmd_functions\ncase \" ${{precmd_functions[*]:-}} \" in\n  *\" _rch_prepend_shims \"*) ;;\n  *) precmd_functions=(_rch_prepend_shims ${{precmd_functions[@]:-}}) ;;\nesac\nrehash 2>/dev/null || :\n"
+        )),
         "fish" => Ok("set -gx PATH \"$HOME/.rch/shims\" $PATH\n".to_owned()),
         _ => anyhow::bail!("unsupported activation shell {shell:?}; use sh, bash, zsh, or fish"),
     }
@@ -855,25 +1145,64 @@ impl Interception {
     }
 }
 
-/// True if `path` is a small text file that hands off to the rch shim.
-///
-/// Recognize legacy shim references and marked standalone copies. This small
-/// text-file heuristic does not interpret arbitrary shell control flow.
-fn delegates_to_shim(path: &Path, target_executable: bool) -> bool {
+fn delegates_to_tool_shim(path: &Path, tool: &str, target_executable: bool) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    // A real cargo is megabytes; a delegating shell wrapper is a few hundred
-    // bytes. Bail early so we never slurp a binary.
     if meta.len() > 8 * 1024 {
         return false;
     }
     let Ok(content) = std::fs::read_to_string(path) else {
         return false;
     };
-    // Marked standalone shim copies intercept themselves. Legacy delegators
-    // instead test the canonical target's executable bit before handing off.
-    (target_executable && content.contains(".rch/shims/cargo")) || content.contains(SHIM_MARKER)
+    let needle = format!(".rch/shims/{tool}");
+    (target_executable && content.contains(&needle))
+        || content.contains(SHIM_MARKER)
+        || (target_executable && content.contains(USER_TOOL_WRAP_MARKER))
+}
+
+/// True if `path` is a small text file that hands off to the rch shim.
+fn delegates_to_shim(path: &Path, target_executable: bool) -> bool {
+    delegates_to_tool_shim(path, "cargo", target_executable)
+}
+
+fn tool_interception_in(
+    tool: &str,
+    path: &std::ffi::OsStr,
+    shim: &Path,
+    cwd: &Path,
+) -> (Interception, Option<PathBuf>) {
+    if !cwd.is_absolute() {
+        return (Interception::None, None);
+    }
+    let Ok(shim) = cwd.join(shim).canonicalize() else {
+        return (Interception::None, None);
+    };
+    let shim_executable = which::which(&shim).is_ok();
+    for entry in std::env::split_paths(path) {
+        let candidate = cwd.join(entry).join(tool);
+        let Ok(candidate) = which::which(candidate) else {
+            continue;
+        };
+        if candidate.canonicalize().ok().as_ref() == Some(&shim) {
+            return (Interception::Direct, None);
+        }
+        if delegates_to_tool_shim(&candidate, tool, shim_executable) {
+            return (Interception::Delegated, None);
+        }
+        return (Interception::None, Some(candidate));
+    }
+    (Interception::None, None)
+}
+
+fn tool_interception(tool: &str, shim: &Path) -> (Interception, Option<PathBuf>) {
+    let Some(path) = std::env::var_os("PATH") else {
+        return (Interception::None, None);
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        return (Interception::None, None);
+    };
+    tool_interception_in(tool, &path, shim, &cwd)
 }
 
 /// Resolve the first `cargo` on this process's `PATH` and classify it.
@@ -891,33 +1220,8 @@ fn cargo_interception(shim: &Path) -> Interception {
 /// directory, without changing process-global environment or cwd. Normalize
 /// candidates before using `which` so a literal `~` in PATH stays literal.
 fn cargo_interception_in(path: &std::ffi::OsStr, shim: &Path, cwd: &Path) -> Interception {
-    if !cwd.is_absolute() {
-        return Interception::None;
-    }
-    let Ok(shim) = cwd.join(shim).canonicalize() else {
-        return Interception::None;
-    };
-    // Legacy delegators use `test -x` before handing off. An installed but
-    // non-executable target sends them to real cargo instead.
-    let shim_executable = which::which(&shim).is_ok();
-    for entry in std::env::split_paths(path) {
-        // Joining also maps empty entries to cwd, exactly where an external
-        // shell lookup searches. Non-executable files do not shadow later hits.
-        let candidate = cwd.join(entry).join("cargo");
-        let Ok(candidate) = which::which(candidate) else {
-            continue;
-        };
-        // Resolve symlink identity before applying the bounded legacy wrapper
-        // heuristic; a symlink to this shim is direct interception.
-        if candidate.canonicalize().ok().as_ref() == Some(&shim) {
-            return Interception::Direct;
-        }
-        if delegates_to_shim(&candidate, shim_executable) {
-            return Interception::Delegated;
-        }
-        return Interception::None;
-    }
-    Interception::None
+    let _ = delegates_to_shim;
+    tool_interception_in("cargo", path, shim, cwd).0
 }
 
 // ---------------------------------------------------------------------------
@@ -1228,6 +1532,10 @@ struct GenericShimStatus {
     path: PathBuf,
     installed: bool,
     up_to_date: bool,
+    interception: Interception,
+    on_path_ahead: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadowed_by: Option<PathBuf>,
 }
 
 fn generic_shim_statuses(directory: &Path) -> Vec<GenericShimStatus> {
@@ -1236,20 +1544,87 @@ fn generic_shim_statuses(directory: &Path) -> Vec<GenericShimStatus> {
         .map(|&tool| {
             let path = directory.join(tool);
             let expected = format!("generic-{GENERIC_SHIM_VERSION}");
+            let installed = installed_shim_version(&path).is_some();
+            let (interception, shadowed_by) = if installed {
+                tool_interception(tool, &path)
+            } else {
+                (Interception::None, None)
+            };
             GenericShimStatus {
                 tool,
-                installed: installed_shim_version(&path).is_some(),
+                installed,
                 up_to_date: installed_shim_version(&path).as_deref() == Some(expected.as_str())
                     && which::which(&path).is_ok(),
+                interception,
+                on_path_ahead: interception.intercepts(),
+                shadowed_by,
                 path,
             }
         })
         .collect()
 }
 
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub(crate) struct ExecutionToolResolution {
+    pub tool: String,
+    pub shim: PathBuf,
+    pub installed: bool,
+    pub executable: bool,
+    pub resolved_path: Option<PathBuf>,
+    pub intercepted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub(crate) struct ExecutionRoutingStatus {
+    pub ready: bool,
+    pub scope: String,
+    pub tools: Vec<ExecutionToolResolution>,
+}
+
+fn execution_routing_status_in(
+    directory: &Path,
+    path: &std::ffi::OsStr,
+    cwd: &Path,
+) -> ExecutionRoutingStatus {
+    let tools: Vec<_> = ["cargo", "cargo-clippy"]
+        .into_iter()
+        .chain(GENERIC_TOOLS.iter().copied())
+        .map(|tool| {
+            let shim = directory.join(tool);
+            let installed = installed_shim_version(&shim).is_some();
+            let executable = which::which(&shim).is_ok();
+            let resolved_path = std::env::split_paths(path)
+                .find_map(|entry| which::which(cwd.join(entry).join(tool)).ok());
+            ExecutionToolResolution {
+                tool: tool.to_string(),
+                intercepted: installed
+                    && tool_interception_in(tool, path, &shim, cwd).0.intercepts(),
+                shim,
+                installed,
+                executable,
+                resolved_path,
+            }
+        })
+        .collect();
+    let installed: Vec<_> = tools.iter().filter(|tool| tool.installed).collect();
+    ExecutionRoutingStatus {
+        ready: !installed.is_empty() && installed.iter().all(|tool| tool.intercepted),
+        scope: "Current process PATH only. Run this check in the actual agent or login shell after its startup files. Unwrapped absolute paths, shell aliases/functions and children replacing PATH are not covered; no login profile was executed by this check.".to_string(),
+        tools,
+    }
+}
+
+pub(crate) fn execution_routing_status() -> ExecutionRoutingStatus {
+    let directory = shim_dir().unwrap_or_default();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    execution_routing_status_in(&directory, &path, &cwd)
+}
+
 /// Machine-readable result for `--json`.
 #[derive(Debug, Serialize)]
 struct ShimStatus {
+    routing: ExecutionRoutingStatus,
     generic_tools: Vec<GenericShimStatus>,
     installed: bool,
     /// Whether the companion `cargo-clippy` shim is present. Without it, a
@@ -1330,6 +1705,7 @@ pub fn shim_install(
         perms.set_mode(0o755);
         std::fs::set_permissions(&clippy_path, perms)?;
     }
+    let _ = write_managed_rch_env_file();
 
     // Wrap the rustup toolchains too — the PATH shim alone cannot catch an
     // absolute-path `~/.rustup/toolchains/<tc>/bin/cargo` invocation, which is
@@ -1356,6 +1732,7 @@ pub fn shim_install(
 
     if ctx.is_json() {
         let status = ShimStatus {
+            routing: execution_routing_status(),
             generic_tools: generic_shim_statuses(&shim_dir()?),
             installed: true,
             clippy_shim_installed: cargo_clippy_shim_path()
@@ -1453,6 +1830,27 @@ pub(crate) fn dispatcher_shim_problems() -> Result<Vec<String>> {
     if !cargo_interception(&cargo).intercepts() {
         problems.push("PATH does not resolve Cargo through the RCH shim".to_string());
     }
+    for generic in generic_shim_statuses(&shim_dir()?) {
+        if !generic.installed {
+            continue;
+        }
+        if !generic.up_to_date {
+            problems.push(format!("{} shim is stale or not executable", generic.tool));
+        } else if !generic.on_path_ahead {
+            if let Some(shadow) = &generic.shadowed_by {
+                problems.push(format!(
+                    "{} shim is shadowed on PATH by {}",
+                    generic.tool,
+                    shadow.display()
+                ));
+            } else {
+                problems.push(format!(
+                    "PATH does not resolve {} through the RCH shim",
+                    generic.tool
+                ));
+            }
+        }
+    }
     let (wrapped, total) = toolchain_wrap_counts();
     if wrapped != total {
         problems.push(format!(
@@ -1495,6 +1893,7 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
 
     if ctx.is_json() {
         let status = ShimStatus {
+            routing: execution_routing_status(),
             generic_tools: generic_shim_statuses(&shim_dir()?),
             installed,
             clippy_shim_installed: clippy_installed,
@@ -1514,17 +1913,27 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
         return Ok(());
     }
 
+    println!("  {}", execution_routing_status().scope);
     for generic in generic_shim_statuses(&shim_dir()?) {
         if generic.installed {
+            let route_note = match (&generic.interception, &generic.shadowed_by) {
+                (Interception::Direct, _) => "PATH direct".to_string(),
+                (Interception::Delegated, _) => "PATH delegated wrapper".to_string(),
+                (Interception::None, Some(shadow)) => {
+                    format!("SHADOWED on PATH by {}", shadow.display())
+                }
+                (Interception::None, None) => "not on PATH".to_string(),
+            };
             println!(
-                "  {} shim: {} ({})",
+                "  {} shim: {} ({}, {})",
                 generic.tool,
                 generic.path.display(),
                 if generic.up_to_date {
                     "current"
                 } else {
                     "stale or not executable"
-                }
+                },
+                route_note
             );
         }
     }
@@ -1636,6 +2045,19 @@ pub fn shim_uninstall(ctx: &OutputContext) -> Result<()> {
             Err(e) => unwrap_errors.push(format!("{}: {e:#}", cargo.display())),
         }
     }
+    if let Some(home) = dirs::home_dir() {
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        for dir in candidate_user_bin_dirs(&home, &path_var) {
+            for &tool in GENERIC_TOOLS {
+                let candidate = dir.join(tool);
+                match unwrap_user_tool_binary_at(tool, &candidate) {
+                    Ok(true) => restored += 1,
+                    Ok(false) => {}
+                    Err(e) => unwrap_errors.push(format!("{}: {e:#}", candidate.display())),
+                }
+            }
+        }
+    }
 
     let had_shim = path.exists();
     if had_shim {
@@ -1658,6 +2080,7 @@ pub fn shim_uninstall(ctx: &OutputContext) -> Result<()> {
     if ctx.is_json() {
         let (tc_wrapped, tc_total) = toolchain_wrap_counts();
         let status = ShimStatus {
+            routing: execution_routing_status(),
             generic_tools: generic_shim_statuses(&shim_dir()?),
             installed: false,
             clippy_shim_installed: false,
@@ -1741,6 +2164,12 @@ fn file_has_managed_shim_header(path: &Path) -> bool {
         {
             return true;
         }
+        if let Some(rest) = line.strip_prefix(b"# rch-user-tool-wrap-version: ")
+            && !rest.is_empty()
+            && !rest.iter().any(|b| b.is_ascii_whitespace())
+        {
+            return true;
+        }
         if line == b"# Generic PATH shim for direct shell/CI entry points.  The installer creates"
             || line
                 == b"# PATH shim for direct shell/CI Go entry points.  Install this file as `go`"
@@ -1758,6 +2187,27 @@ pub(crate) fn resolve_real_generic_tool(tool: &str, invoked_as: Option<&Path>) -
         GENERIC_TOOLS.contains(&tool),
         "unsupported shim tool: {tool}"
     );
+    if let Some(explicit) = std::env::var_os("RCH_SHIM_REAL_TOOL").filter(|v| !v.is_empty()) {
+        let explicit_path = PathBuf::from(explicit);
+        if explicit_path.is_absolute()
+            && which::which(&explicit_path).is_ok()
+            && !is_managed_or_legacy_shim_path(&explicit_path)
+            && !file_has_managed_shim_header(&explicit_path)
+        {
+            return Ok(explicit_path);
+        }
+    }
+    if let Some(invoked) = invoked_as
+        && let Some(parent) = invoked.parent()
+    {
+        let sibling_backup = parent.join(format!(".{tool}.rch-real"));
+        if which::which(&sibling_backup).is_ok()
+            && !is_managed_or_legacy_shim_path(&sibling_backup)
+            && !file_has_managed_shim_header(&sibling_backup)
+        {
+            return Ok(sibling_backup);
+        }
+    }
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     #[cfg(unix)]
@@ -2493,6 +2943,178 @@ mod tests {
             activation_script("fish").unwrap(),
             "set -gx PATH \"$HOME/.rch/shims\" $PATH\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_wrapper_refuses_missing_or_nonexecutable_frontend_without_local_start() {
+        for nonexecutable in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let user_bin = root.path().join(".local/bin");
+            let shims = root.path().join(".rch/shims");
+            std::fs::create_dir_all(&user_bin).unwrap();
+            std::fs::create_dir_all(&shims).unwrap();
+            let witness = root.path().join("local-started");
+            write_exe(
+                &user_bin.join(".go.rch-real"),
+                "#!/bin/sh\nprintf '%s\\n' LOCAL >> \"$WITNESS\"\n",
+            );
+            write_exe(&user_bin.join("go"), &user_tool_wrap_body("go"));
+            if nonexecutable {
+                write_path_candidate(&shims.join("go"), b"#!/bin/sh\nexit 91\n", false);
+            }
+            for strict in ["1", "true", "YES", "on", "Enabled"] {
+                let output = output_retrying_text_busy(
+                    std::process::Command::new(user_bin.join("go"))
+                        .args(["test", "./...", "argument with spaces"])
+                        .env_clear()
+                        .env("HOME", root.path())
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("RCH_REQUIRE_REMOTE", strict)
+                        .env("WITNESS", &witness),
+                );
+                assert_eq!(output.status.code(), Some(103), "{output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("canonical go frontend unavailable")
+                );
+                assert!(
+                    !witness.exists(),
+                    "strict={strict}, nonexecutable={nonexecutable}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_activation_rollback_restores_state_and_survives_prompt_and_child() {
+        let root = tempfile::tempdir().unwrap();
+        let env_dir = root.path().join(".rch");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::write(env_dir.join("env"), activation_script("sh").unwrap()).unwrap();
+        std::fs::write(root.path().join("prior-env"), "export PRIOR_ENV_LOADED=1\n").unwrap();
+        for initial in [
+            "unset PROMPT_COMMAND BASH_ENV",
+            "PROMPT_COMMAND=\": 'prior prompt'\"; BASH_ENV=; export PROMPT_COMMAND BASH_ENV",
+            "PROMPT_COMMAND=(\": 'first'\" \": 'second'\"); BASH_ENV=\"$HOME/prior-env\"; export BASH_ENV",
+            "PROMPT_COMMAND=\": 'unexported'\"; BASH_ENV=\"$HOME/prior-env\"",
+        ] {
+            let activation = activation_script("bash").unwrap();
+            let source = format!(
+                r#"set -eu
+{initial}
+before=$(declare -p PATH PROMPT_COMMAND BASH_ENV 2>/dev/null || :)
+{activation}
+{activation}
+case "$PATH" in "$HOME/.rch/shims:"*) ;; *) exit 91 ;; esac
+rch_deactivate
+after=$(declare -p PATH PROMPT_COMMAND BASH_ENV 2>/dev/null || :)
+[ "$before" = "$after" ] || {{ printf 'before=%s\nafter=%s\n' "$before" "$after" >&2; exit 92; }}
+for prompt in "${{PROMPT_COMMAND[@]-}}"; do eval "$prompt"; done
+[ "$PATH" = /usr/bin:/bin ] || exit 93
+/bin/bash --noprofile --norc -c '[ "$PATH" = /usr/bin:/bin ] && ! declare -F _rch_prepend_shims >/dev/null'
+! declare -F rch_deactivate >/dev/null
+"#
+            );
+            let output = std::process::Command::new("/bin/bash")
+                .args(["--noprofile", "--norc", "-c", &source])
+                .env_clear()
+                .env("HOME", root.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{initial}: {output:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn routing_readiness_requires_effective_resolution_for_every_installed_tool() {
+        let root = tempfile::tempdir().unwrap();
+        let shims = root.path().join(".rch/shims");
+        let user_bin = root.path().join(".local/bin");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&user_bin).unwrap();
+        write_exe(&shims.join("go"), &generic_shim_content("go").unwrap());
+        write_exe(&shims.join("cargo"), &cargo_shim_body(true));
+        write_exe(&user_bin.join("go"), "#!/bin/sh\nexit 0\n");
+        let shadowed = std::env::join_paths([&user_bin, &shims]).unwrap();
+        let status = execution_routing_status_in(&shims, &shadowed, root.path());
+        assert!(
+            !status.ready,
+            "an active Cargo shim must not hide shadowed Go"
+        );
+        let go = status.tools.iter().find(|tool| tool.tool == "go").unwrap();
+        assert_eq!(go.resolved_path.as_ref(), Some(&user_bin.join("go")));
+        assert!(go.installed && go.executable && !go.intercepted);
+        let active = std::env::join_paths([&shims, &user_bin]).unwrap();
+        assert!(execution_routing_status_in(&shims, &active, root.path()).ready);
+        write_exe(&user_bin.join("go"), &user_tool_wrap_body("go"));
+        assert!(execution_routing_status_in(&shims, &shadowed, root.path()).ready);
+        write_path_candidate(
+            &shims.join("go"),
+            generic_shim_content("go").unwrap().as_bytes(),
+            false,
+        );
+        assert!(!execution_routing_status_in(&shims, &shadowed, root.path()).ready);
+        assert!(
+            !execution_routing_status_in(&root.path().join("absent"), &active, root.path()).ready
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_startup_path_is_measured_after_private_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let shims = root.path().join(".rch/shims");
+        let user_bin = root.path().join(".local/bin");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&user_bin).unwrap();
+        write_exe(&shims.join("go"), &generic_shim_content("go").unwrap());
+        write_exe(&user_bin.join("go"), "#!/bin/sh\nexit 0\n");
+        let inherited =
+            std::env::join_paths([&shims, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        for activated in [false, true] {
+            let activation = if activated {
+                activation_script("bash").unwrap()
+            } else {
+                String::new()
+            };
+            std::fs::write(
+                root.path().join(".bash_profile"),
+                format!("PATH=\"$HOME/.local/bin:$PATH\"\nexport PATH\n{activation}"),
+            )
+            .unwrap();
+            // Real login-mode Bash, with only this run-owned profile loaded.
+            // Never source the host's /etc/profile or the user's startup files.
+            let output = std::process::Command::new("/bin/bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "--login",
+                    "-c",
+                    ". \"$HOME/.bash_profile\"; printf '%s\\0' \"$PATH\"; command -v go",
+                ])
+                .env_clear()
+                .env("HOME", root.path())
+                .env("PATH", &inherited)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let (path, resolved) = output
+                .stdout
+                .split_at(output.stdout.iter().position(|b| *b == 0).unwrap());
+            let path = std::ffi::OsStr::new(std::str::from_utf8(path).unwrap());
+            let status = execution_routing_status_in(&shims, path, root.path());
+            let go = status.tools.iter().find(|tool| tool.tool == "go").unwrap();
+            assert_eq!(status.ready, activated);
+            assert_eq!(go.intercepted, activated);
+            assert_eq!(
+                go.resolved_path.as_ref().unwrap().to_str().unwrap(),
+                std::str::from_utf8(&resolved[1..]).unwrap().trim()
+            );
+        }
     }
 
     #[test]

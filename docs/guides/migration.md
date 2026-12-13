@@ -275,7 +275,6 @@ rch shim install --tools all
 rch ci -- ./scripts/test.sh
 
 # Or activate a Bash shell explicitly after reviewing `rch env --shell bash`:
-RCH_PATH_BEFORE_ACTIVATION=$PATH
 eval "$(rch env --shell bash)"
 hash -r
 ```
@@ -289,7 +288,7 @@ verification commands can still resolve through shims. Missing `rch` makes a
 generic shim refuse rather than run an unclassified, unguarded workload.
 
 A generic dispatch whose planner fails now resolves the same refusal policy as
-the agent hook. Explicit remote-only policy, dispatcher default strictness, or
+explicit execution. Explicit remote-only policy, dispatcher default strictness, or
 disabled local fallback refuses before the real tool starts; an unreadable
 policy also refuses. A successful classification that finds an ordinary
 interpreter command is different and still allows it locally. Non-strict
@@ -346,63 +345,99 @@ disables the legacy callback before installing RCH routing. Changed or ambiguous
 ownership is refused rather than overwritten. No recognized legacy installation
 means migration may report unchanged; it is not a fresh hook install.
 
+Mixed shell commands, handlers with additional arguments, and non-command
+handlers remain untouched and need explicit operator review. New migration
+journals use version 3 to preserve standalone entries and their positions. Run
+`rch agents rollback` with the repaired binary before downgrading to a binary
+that cannot read version 3. Keep the journal until restoration has been checked.
+Restoring a legacy handler does not make the current binary rewrite or approve
+PreToolUse requests.
+
 Codex trust approval and restarting/reloading agent sessions remain operator
 actions. Status checks inspect files, not whether a running agent loaded them.
-Do not run legacy and RCH rewrite handlers together. Rollback does not restore
-PATH or a prior binary release. For the Bash activation example above, return
-to its saved PATH with:
+RCH PreToolUse rewriting is retired: it neither rewrites input nor approves a
+permission decision. Disable legacy rewrite handlers through the applicable
+migration before enabling execution-layer routing. The agent must evaluate the
+original command; only a tool actually reached by the approved shell dispatches.
+
+Review `environment.allowlist` and `environment.remote` for projects whose
+remote tests depend on specific environment variables or worker-side services.
+Unlisted ambient agent/shell variables stay local and are not forwarded. Do not
+add credentials to the forwarded environment, or remove the canonical shim to
+bypass a refusal. A rollback requires an explicitly selected previously
+validated release and its matching configuration; this repair does not claim
+that an older release meets these execution-layer guarantees.
+
+Agent rollback does not restore a prior binary release or shell state. The Bash
+activation above saves the original PATH, PROMPT_COMMAND (including arrays and
+unset state), BASH_ENV and their export attributes once. To undo that activation:
 
 ```bash
-export PATH="$RCH_PATH_BEFORE_ACTIVATION"
-hash -r
-unset RCH_PATH_BEFORE_ACTIVATION
+rch_deactivate
 ```
+
+This restores all three variables and removes the prompt callback, so the next
+prompt and a new child Bash do not reactivate RCH. Repeated activation retains
+the first snapshot. It restores pre-activation values, including any older RCH
+activation that was already present. If the shell was activated by an older
+release without `rch_deactivate`, restore its original PROMPT_COMMAND and
+BASH_ENV as well as PATH from a saved snapshot, or start a fresh shell after
+removing its explicit activation from the startup configuration. Restoring PATH
+alone is insufficient. Other shells require their separately saved activation
+state to be restored explicitly.
 
 Restore any separately edited shell/CI activation explicitly and reload affected
 sessions; retained generic shim files are inert only when no active PATH or
-wrapper reaches them. `rch shim uninstall` is the separate Cargo/clippy and
-rustup-wrapper rollback, **not** a generic-shim uninstall; it removes those
-Cargo shim files and must be explicitly authorized. The current CLI has no
-per-tool generic uninstall. Preserve migration journals, legacy files and active
-jobs; select the retained known-good version separately rather than deleting
-state as a shortcut.
+wrapper reaches them. `rch shim install --tools ... --wrap-user-bins` additionally
+wraps discovered user executables with sibling `.<tool>.rch-real` backups; those
+absolute paths remain active after PATH rollback. Wrapper version 2 refuses
+with exit 103 if the canonical frontend is absent or not executable, rather than
+starting the backup without classification. Reinstall the selected tool wrappers
+to refresh version 1 installations; a missing frontend is not a rollback method.
+
+`rch shim uninstall` removes Cargo/clippy shims, restores rustup wrappers and
+restores managed generic user wrappers found in the current user-bin search.
+Preview and explicitly authorize that operation; generic canonical shim files
+are retained and there is no per-tool generic uninstall. Wrappers in directories
+no longer discoverable through the current PATH/common user-bin locations need
+explicit review and restoration from their recorded sibling backup. Preserve
+migration journals, legacy files and active jobs; select a retained known-good
+binary separately rather than deleting state.
+
+Run `rch --json shim status` and `rch --json check` from the actual agent or login
+shell after its startup files. Their `routing.tools` entries report each tool's
+resolved path and whether it reaches an installed frontend. Readiness requires
+every installed frontend to be effective on that PATH; a no-op hook or a
+shadowed `~/.rch/shims/go` is insufficient. These checks do not execute login
+profiles. Unwrapped absolute executable paths, shell aliases/functions and child
+processes that replace PATH are outside this coverage; no universal enforcement
+claim follows from a ready result.
 
 ### Mixed agent commands select a backend per component
 
-The agent continues to issue ordinary shell commands. For supported compound
-syntax the hook first parses the whole authored structure, then applies native
-compilation classification and policy to each component. Both orders below
-retain the same per-tool backend; pytest no longer stays bare merely because a
-later Cargo command matched the native classifier:
+The agent evaluates the original shell command. The shell retains control flow,
+directories and redirections; RCH only sees a tool invocation when its frontend
+is reached. Both orders below therefore route each reached tool independently:
 
 ```text
 pytest -q && cargo test
-  -> rch exec --verification -- pytest -q && rch exec -- cargo test
 cargo test && pytest -q
-  -> rch exec -- cargo test && rch exec --verification -- pytest -q
 ```
 
-A standalone native compiler command keeps the existing fast path. Compound
-planning uses the bounded in-process Rust parser; native configuration
-confidence/allowlist exclusions are not retried as verification bypasses.
-Ordinary local components, authored quoting, `cd`, conditional operators and
-redirections are retained. Agent permission checking remains required for the
-rewritten compound; the hook never auto-approves its unrelated prefix.
+The second command starts only if the first succeeds. Likewise,
+`cd project && git status && go test ./... && echo done` leaves `cd`, `git` and
+`echo` with the local shell; the reached Go test dispatches once from that cwd.
+A failed `cd` or `git status` prevents that dispatch. Permission denial, a pending
+approval or cancellation before the shell runs cannot trigger routing.
 
-Pipeline participants and redirected commands use the native-stream shared
-contract where supported. A subsequent independent Cargo stage after `;` can
-still use its native mirror path. Prefix/export environment forwarding, nested
-shell wrappers, groups and background scopes retain the conservative shared
-contract rather than silently changing stdin/stdout or environment semantics.
-A literal RTK shell remains one shared invocation, not independently scheduled
-inner commands. General shared-workspace configuration is still required.
-
-Unsupported control syntax or an unavailable/failed planner does not authorize
-a partial native rewrite of the rest of the command. The original command is
-left unchanged under the existing hook miss policy; that is not evidence of
-remote execution. Existing shim coverage and strict execution policies are not
-broadened by this structural fix. The generic-shim classifier and its wire
-schema remain separate and unchanged.
+Cargo retains its native frontend contract; generic verification uses the
+configured verification workspace. Native policy exclusions do not become
+automatic verification grants. The shell owns piping and redirection, while
+the reached frontend must preserve its inherited streams, argument boundaries
+and exit status. A failed remote-required execution does not retry locally.
+General shared-workspace configuration is still required where that backend is
+selected. Nested scripts are covered only while they resolve the installed
+frontends; no hook rewrite fills gaps from absolute paths or replaced PATH.
 
 ### Stability backports and upgrade observations
 
@@ -446,27 +481,24 @@ records that configuration cause, not a fabricated strict-remote flag, and emits
 an explicit refused result. Socket and requested-worker diagnostics cannot claim
 local fallback is allowed when the corresponding execution gate forbids it.
 
-Agents still issue ordinary tool commands. Once the hook resolves an existing
-strict policy (`RCH_REQUIRE_REMOTE=1` or the dispatcher default without an explicit
-opt-out), it includes `--require-remote` in each delegated native/shared prefix.
-Thus the execution step need not inherit the hook's entire environment to keep
-that requirement. The hook does not inject it into authored strings, ordinary
-local commands, unrecognized grammar, or commands explicitly excluded by project
-policy. This is propagation of a recognized delegation's policy, not a claim that
+Agents still issue ordinary tool commands. The reached frontend/controller
+resolves strict policy (`RCH_REQUIRE_REMOTE=1` or the dispatcher default without
+an explicit opt-out) at execution time. No PreToolUse rewrite transports that
+policy, and no automatic permission decision is emitted. Strict routing applies
+to recognized workloads while ordinary local commands retain their semantics;
+it is not a claim that
 every shell command has been intercepted. Mixed compounds retain permission
 checking and exact authored command bytes.
 
 Once a candidate request and its policy have been loaded, a planner startup,
 process, protocol, output-limit or timeout failure cannot silently remove a
-remote-only requirement. Strict policy or disabled local fallback returns a
-structured hook denial with no rewritten command. Under non-strict policy the
-original command remains unchanged, with a visible diagnostic. Use
-`RCH_LOG_TARGETS=rch::hook::planner_failure=debug` to distinguish operational
-failure from a supported analysis that found nothing to delegate. Successful
-hooks remain silent on stderr. The 750ms parser budget and output bounds are
-unchanged, and the owned parser child is stopped/reaped on timeout. Ordinary
-local commands, explicit project opt-outs, and unsupported grammar keep their
-existing classification policy; this is not broader command interception.
+remote-only requirement. Strict policy or disabled local fallback makes the
+execution frontend refuse before the real tool starts. Non-strict planner
+failure retains the documented local fallback diagnostic. This execution-time
+refusal is separate from the agent's permission decision; the retired hook
+cannot deny, rewrite or approve on RCH's behalf. Ordinary local commands,
+explicit project opt-outs and unsupported grammar keep their documented
+classification policy; this is not broader command interception.
 
 ### Worker selection inventory
 

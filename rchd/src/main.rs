@@ -1108,6 +1108,17 @@ async fn try_bind_daemon_socket(socket: &Path) -> Result<BindAttempt> {
         }
     }
 
+    if let Some(parent) = socket
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create daemon socket directory {}",
+                parent.display()
+            )
+        })?;
+    }
     let listener = UnixListener::bind(socket)
         .with_context(|| format!("failed to bind daemon socket {}", socket.display()))?;
 
@@ -1346,25 +1357,13 @@ async fn async_main() -> Result<()> {
         let _ = startup_consistency::gather_and_log(cli.socket.clone(), hook_config_socket);
     }
 
-    // Verify and install Claude Code hook if needed (self-healing)
+    // PreToolUse command rewriting is retired in favor of execution-layer shim
+    // routing so agents evaluate original commands natively before RCH routes
+    // execution. Never silently re-inject PreToolUse hooks on daemon startup.
     if rch_config.self_healing.daemon_installs_hooks {
-        match rch_common::verify_and_install_claude_code_hook() {
-            Ok(rch_common::HookResult::AlreadyInstalled) => {
-                tracing::debug!("Claude Code hook already installed");
-            }
-            Ok(rch_common::HookResult::Installed) => {
-                info!("Claude Code hook installed automatically");
-            }
-            Ok(rch_common::HookResult::NotApplicable) => {
-                tracing::debug!("Claude Code not detected, skipping hook installation");
-            }
-            Ok(rch_common::HookResult::Skipped(reason)) => {
-                tracing::debug!("Hook installation skipped: {}", reason);
-            }
-            Err(e) => {
-                warn!("Failed to verify/install Claude Code hook: {}", e);
-            }
-        }
+        tracing::debug!(
+            "Skipping automatic PreToolUse hook installation: RCH routes at the execution layer"
+        );
     } else {
         tracing::debug!("Hook auto-installation disabled via config");
     }
@@ -2878,7 +2877,7 @@ mod tests {
     async fn test_bind_daemon_socket_creates_listener() {
         let _guard = test_guard!();
         let temp_dir = socket_test_dir();
-        let socket_path = temp_dir.join("rch.sock");
+        let socket_path = temp_dir.join("new-parent/rch.sock");
 
         let listener = bind_daemon_socket(&socket_path, false).await.unwrap();
 

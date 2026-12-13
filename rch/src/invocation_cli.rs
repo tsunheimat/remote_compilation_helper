@@ -81,6 +81,7 @@ pub fn options(
         }
         None => CommandSpec::Argv(command.to_vec()),
     };
+    let (cwd, command) = normalize_go_cwd(cwd, command)?;
     let workspace = match workspace.as_deref() {
         Some("mirror") => WorkspaceMode::Mirror,
         Some("shared") => WorkspaceMode::Shared,
@@ -107,15 +108,89 @@ pub fn options(
     Ok(Some(request))
 }
 
+/// Go applies its leading `-C` before interpreting any remaining arguments.
+/// Resolve that directory on the controller, then let shared-workspace mapping
+/// translate it to the selected worker. In particular an absolute controller
+/// path must never be sent unchanged as a worker-side `-C` argument.
+fn normalize_go_cwd(cwd: PathBuf, command: CommandSpec) -> Result<(PathBuf, CommandSpec)> {
+    let CommandSpec::Argv(mut argv) = command else {
+        return Ok((cwd, command));
+    };
+    if argv
+        .first()
+        .and_then(|program| std::path::Path::new(program).file_name())
+        != Some(std::ffi::OsStr::new("go"))
+    {
+        return Ok((cwd, CommandSpec::Argv(argv)));
+    }
+    let arguments = argv.iter().skip(1).map(String::as_str).collect::<Vec<_>>();
+    let Some(index) = rch_common::patterns::go_subcommand_index(&arguments) else {
+        return Ok((cwd, CommandSpec::Argv(argv)));
+    };
+    if index == 0 || !matches!(arguments[index], "test" | "vet" | "build") {
+        return Ok((cwd, CommandSpec::Argv(argv)));
+    }
+    let directory = if index == 2 {
+        arguments[1]
+    } else {
+        arguments[0].strip_prefix("-C=").expect("validated Go -C")
+    };
+    let selected = cwd
+        .join(directory)
+        .canonicalize()
+        .context("go -C directory is unavailable; workload not started")?;
+    anyhow::ensure!(
+        selected.is_dir(),
+        "go -C must select a directory; workload not started"
+    );
+    argv.drain(1..=index);
+    Ok((selected, CommandSpec::Argv(argv)))
+}
+
+/// Shared transport is not an explicit arbitrary-job authorization. Keep the
+/// selected executable's policy identity before the transport becomes `Job`.
+pub(crate) fn ensure_invocation_allowlisted(
+    invocation: &InvocationOptions,
+    execution: &rch_common::ExecutionConfig,
+) -> Result<()> {
+    let base = match &invocation.command {
+        CommandSpec::Argv(argv) => argv
+            .first()
+            .and_then(|program| std::path::Path::new(program).file_name())
+            .and_then(|name| name.to_str())
+            .context("cannot resolve invocation tool for execution.allowlist")?,
+        CommandSpec::Shell(_) => "sh",
+    };
+    anyhow::ensure!(
+        execution.is_allowed(base),
+        "command '{base}' not in execution.allowlist; workload not started"
+    );
+    Ok(())
+}
+
+fn prepend_shim_dir_deduped(shim_dir: PathBuf) -> Result<OsString> {
+    let canon_shim = shim_dir.canonicalize().ok();
+    let mut paths = vec![shim_dir.clone()];
+    for entry in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        if entry == shim_dir {
+            continue;
+        }
+        if let (Some(cs), Ok(ce)) = (&canon_shim, entry.canonicalize())
+            && cs == &ce
+        {
+            continue;
+        }
+        paths.push(entry);
+    }
+    Ok(std::env::join_paths(paths)?)
+}
+
 pub fn run_ci(command: Vec<OsString>) -> Result<()> {
     let (program, args) = command.split_first().context("CI command is empty")?;
     let home = dirs::home_dir().context("cannot resolve shim home")?;
-    let mut paths = vec![home.join(".rch/shims")];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
+    let joined_path = prepend_shim_dir_deduped(home.join(".rch/shims"))?;
     let mut child = std::process::Command::new(program);
-    child.args(args).env("PATH", std::env::join_paths(paths)?);
+    child.args(args).env("PATH", joined_path);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -128,19 +203,128 @@ pub fn run_ci(command: Vec<OsString>) -> Result<()> {
     }
 }
 
-pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
+fn resolved_shim_tool(tool: &str) -> Result<PathBuf> {
     anyhow::ensure!(
-        crate::commands::shim::GENERIC_TOOLS.contains(&tool.as_str()),
+        crate::commands::shim::GENERIC_TOOLS.contains(&tool),
         "unsupported shim tool"
     );
     let real = match std::env::var_os("RCH_SHIM_REAL_TOOL").filter(|v| !v.is_empty()) {
         Some(path) => PathBuf::from(path),
-        None => crate::commands::shim::resolve_real_generic_tool(&tool, None)?,
+        None => crate::commands::shim::resolve_real_generic_tool(tool, None)?,
     };
     anyhow::ensure!(
         real.is_absolute() && real.is_file(),
         "shim real executable is unavailable"
     );
+    Ok(real)
+}
+
+/// Classify before applying placement policy: an excluded workload still needs
+/// controller admission. The hook's policy-filtered rewrite is not this decision.
+async fn shim_is_workload(tool: &str, args: &[OsString]) -> Result<bool> {
+    let utf8_args = args
+        .iter()
+        .map(|arg| arg.to_str())
+        .collect::<Option<Vec<_>>>();
+    if let Some(arguments) = &utf8_args {
+        let source = shell_words::join(std::iter::once(tool).chain(arguments.iter().copied()));
+        anyhow::ensure!(
+            source.len() <= 65_536 && !source.contains('\0'),
+            "RCH shim classification requires at most 65536 quoted UTF-8 bytes without NUL; workload not started"
+        );
+        #[cfg(unix)]
+        {
+            let plan = crate::hook::semantic_plan(&source).await?;
+            // The semantic planner selects verification stages; native builds
+            // such as bare make also remain owned by the controller.
+            Ok(plan.is_some() || rch_common::classify_command(&source).is_compilation)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = source;
+            Ok(false)
+        }
+    } else if args
+        .first()
+        .is_some_and(|arg| matches!(arg.to_str(), Some("--version" | "-V" | "--help" | "-h")))
+    {
+        // Only a leading informational option permits opaque trailing argv.
+        // The caller retains the original bytes; later help words cannot hide
+        // a workload that cannot be represented by the planner.
+        Ok(false)
+    } else {
+        anyhow::bail!(
+            "RCH shim cannot encode non-UTF-8 argv for classification; original argument bytes were not changed"
+        )
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ShimAction {
+    OrdinaryLocal,
+    Controller,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ShimDecision {
+    schema_version: u8,
+    action: ShimAction,
+    cwd: PathBuf,
+    effective_policy: ShimEffectivePolicy,
+}
+
+/// Diagnostic routing snapshot, never a placement or admission grant.
+#[derive(Debug, serde::Serialize)]
+struct ShimEffectivePolicy {
+    enabled: bool,
+    force_local: bool,
+    force_remote: bool,
+    execution_allowlist: Vec<String>,
+    allow_local_fallback: bool,
+}
+
+/// Query the actual invocation without executing it, contacting a daemon, or
+/// converting a classification/configuration failure into local permission.
+pub(crate) async fn decide_tool(tool: &str, args: &[OsString]) -> Result<ShimDecision> {
+    anyhow::ensure!(cfg!(unix), "shim decide requires Unix");
+    anyhow::ensure!(
+        std::env::var_os("RCH_SHIM_REAL_TOOL").is_some_and(|path| !path.is_empty()),
+        "shim did not provide resolved tool"
+    );
+    resolved_shim_tool(tool)?;
+    let workload = shim_is_workload(tool, args)
+        .await
+        .context("RCH shim decision unavailable; workload not started")?;
+    let mut cwd = std::env::current_dir()?;
+    if workload {
+        let argv = std::iter::once(tool.to_owned())
+            .chain(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
+            .collect();
+        cwd = normalize_go_cwd(cwd, CommandSpec::Argv(argv))?.0;
+    }
+    let config = crate::config::load_config_for_cwd(&cwd)
+        .context("RCH shim cannot resolve effective routing policy; workload not started")?;
+    Ok(ShimDecision {
+        schema_version: 1,
+        action: if workload {
+            ShimAction::Controller
+        } else {
+            ShimAction::OrdinaryLocal
+        },
+        cwd,
+        effective_policy: ShimEffectivePolicy {
+            enabled: config.general.enabled,
+            force_local: config.general.force_local,
+            force_remote: config.general.force_remote,
+            execution_allowlist: config.execution.allowlist,
+            allow_local_fallback: config.compilation.allow_local_fallback,
+        },
+    })
+}
+
+pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
+    let real = resolved_shim_tool(&tool)?;
     if std::env::var_os("RCH_SHIM_BYPASS").as_deref() == Some(std::ffi::OsStr::new("1")) {
         let mut process = std::process::Command::new(real);
         process.args(args).env_remove("RCH_SHIM_REAL_TOOL");
@@ -154,51 +338,49 @@ pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
             std::process::exit(process.status()?.code().unwrap_or(1));
         }
     }
-    // Non-UTF-8 arguments cannot be sent through the JSON planning protocol.
-    // They remain literal local argv instead of lossy replacement characters.
-    let utf8_args = args
-        .iter()
-        .map(|arg| arg.to_str())
-        .collect::<Option<Vec<_>>>();
-    let remote = if let Some(arguments) = &utf8_args {
-        let source =
-            shell_words::join(std::iter::once(tool.as_str()).chain(arguments.iter().copied()));
-        #[cfg(unix)]
-        {
-            match crate::hook::semantic_plan(&source).await {
-                Ok(plan) => plan.is_some(),
-                Err(error) => {
-                    // Failure to classify is not a successful ordinary-tool
-                    // decision. Resolve the same policy used by the agent hook
-                    // before allowing an unguarded interpreter/tool launch.
-                    let config = crate::config::load_config().context(
-                        "RCH shim cannot resolve fallback policy after planner failure; refusing local execution",
-                    )?;
-                    if crate::hook::planner_failure_requires_refusal(&config) {
-                        return Err(error).context(
-                            "RCH shim planner failed; refusing local execution under remote-only or no-local-fallback policy",
-                        );
-                    }
-                    eprintln!(
-                        "[RCH] semantic planning unavailable; preserving local argv under non-strict fallback policy: {error:#}"
-                    );
-                    false
-                }
+    let remote = match shim_is_workload(&tool, &args).await {
+        Ok(workload) => workload,
+        Err(error) => {
+            // Dispatch retains its fallback policy. The read-only decision
+            // above never grants this path, even under permissive policy.
+            let config = crate::config::load_config().context(
+                "RCH shim cannot resolve fallback policy after planner failure; refusing local execution",
+            )?;
+            if crate::hook::planner_failure_requires_refusal(&config) {
+                return Err(error).context(
+                    "RCH shim planner failed; refusing local execution under remote-only or no-local-fallback policy",
+                );
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = source;
+            eprintln!(
+                "[RCH] semantic planning unavailable; preserving local argv under non-strict fallback policy: {error:#}"
+            );
             false
         }
-    } else {
-        false
     };
     if remote {
+        let cwd = std::env::current_dir()?;
+        let argv = std::iter::once(tool.clone())
+            .chain(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
+            .collect();
+        let (cwd, _) = normalize_go_cwd(cwd, CommandSpec::Argv(argv))?;
+        let config = crate::config::load_config_for_cwd(&cwd)?;
+        anyhow::ensure!(
+            config.execution.is_allowed(&tool),
+            "command '{tool}' not in execution.allowlist; workload not started"
+        );
         let mut process = std::process::Command::new(std::env::current_exe()?);
+        process.args(["exec", "--verification"]);
+        if std::env::var("RCH_REQUIRE_REMOTE")
+            .is_ok_and(|value| rch_common::placement::env_truthy(&value))
+        {
+            process.arg("--require-remote");
+        }
         // Worker resolves its own native tool, not the controller's absolute path.
+        // TransferPipeline forwards only keys configured in `environment.allowlist`
+        // plus `environment.remote` defaults; unrelated ambient agent variables
+        // stay local and never block execution.
         process
-            .args(["exec", "--verification", "--", &tool])
+            .args(["--", &tool])
             .args(&args)
             .env("RCH_SHIM_REAL_TOOL", &real);
         #[cfg(unix)]
@@ -215,6 +397,14 @@ pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
     // not export a global bypass: its nested test commands still need shims.
     let mut process = std::process::Command::new(real);
     process.args(args).env_remove("RCH_SHIM_REAL_TOOL");
+    if let Some(home) = dirs::home_dir() {
+        let shim_dir = home.join(".rch/shims");
+        if shim_dir.is_dir()
+            && let Ok(joined) = prepend_shim_dir_deduped(shim_dir)
+        {
+            process.env("PATH", joined);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -229,6 +419,122 @@ pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn go_chdir_selects_real_directory_before_mapping_and_preserves_remaining_argv() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("child dir");
+        std::fs::create_dir(&child).unwrap();
+        let canonical = child.canonicalize().unwrap();
+        for prefix in [
+            vec!["-C".to_owned(), "child dir".to_owned()],
+            vec!["-C=child dir".to_owned()],
+            vec!["-C".to_owned(), canonical.display().to_string()],
+        ] {
+            let argv = std::iter::once("go".to_owned())
+                .chain(prefix)
+                .chain(["test", "-run", "literal ; $HOME", "./..."].map(str::to_owned))
+                .collect();
+            let (cwd, command) =
+                normalize_go_cwd(root.path().to_path_buf(), CommandSpec::Argv(argv)).unwrap();
+            assert_eq!(cwd, canonical);
+            assert_eq!(
+                command,
+                CommandSpec::Argv(
+                    ["go", "test", "-run", "literal ; $HOME", "./..."]
+                        .map(str::to_owned)
+                        .to_vec()
+                )
+            );
+        }
+        let version = CommandSpec::Argv(
+            ["go", "-C", "child dir", "version"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        assert_eq!(
+            normalize_go_cwd(root.path().to_path_buf(), version.clone()).unwrap(),
+            (root.path().to_path_buf(), version)
+        );
+        let missing = CommandSpec::Argv(["go", "-C", "absent", "test"].map(str::to_owned).to_vec());
+        assert!(normalize_go_cwd(root.path().to_path_buf(), missing).is_err());
+    }
+
+    #[test]
+    fn shared_transport_does_not_erase_original_tool_allowlist() {
+        let execution = rch_common::ExecutionConfig {
+            allowlist: vec!["cargo".into()],
+            ..Default::default()
+        };
+        let mut invocation = InvocationOptions {
+            command: CommandSpec::Argv(vec!["cargo".into(), "test".into()]),
+            cwd: PathBuf::from("/project"),
+            env: BTreeMap::new(),
+            timeout_seconds: None,
+            interactive: false,
+            workspace: WorkspaceMode::Shared,
+            verification: true,
+            json_result: None,
+        };
+        assert!(ensure_invocation_allowlisted(&invocation, &execution).is_ok());
+        for argv in [
+            vec!["go", "test", "./..."],
+            vec!["make"],
+            vec!["/tools/go", "test"],
+        ] {
+            invocation.command = CommandSpec::Argv(argv.into_iter().map(str::to_owned).collect());
+            let error = ensure_invocation_allowlisted(&invocation, &execution).unwrap_err();
+            assert!(error.to_string().contains("not in execution.allowlist"));
+        }
+        invocation.command = CommandSpec::Shell("go test ./...".into());
+        assert!(ensure_invocation_allowlisted(&invocation, &execution).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shim_go_chdir_workloads_stay_controller_owned_and_version_stays_local() {
+        for args in [
+            vec!["-C", "child dir", "test", "./..."],
+            vec!["-C=child dir", "vet", "./..."],
+        ] {
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            assert!(shim_is_workload("go", &args).await.unwrap());
+        }
+        for args in [
+            vec!["version"],
+            vec!["-C", "child dir", "version"],
+            vec!["-C=child dir", "env"],
+        ] {
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            assert!(!shim_is_workload("go", &args).await.unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shim_classification_enforces_the_quoted_byte_boundary() {
+        let mut args = vec![OsString::from("app.js"), OsString::from("x".repeat(65_524))];
+        assert!(!shim_is_workload("node", &args).await.unwrap());
+        args[1].push("x");
+        assert!(shim_is_workload("node", &args).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn shim_classification_rejects_nul_before_planner_miss() {
+        for args in [
+            vec!["--test", "bad\0argument"],
+            vec!["--help", "bad\0argument"],
+        ] {
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            assert!(
+                shim_is_workload("node", &args)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("without NUL")
+            );
+        }
+    }
+
     #[test]
     fn timeout_units_round_up_not_down() {
         assert_eq!(parse_timeout("1ms").unwrap(), 1);

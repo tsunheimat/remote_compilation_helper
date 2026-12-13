@@ -49,12 +49,26 @@ impl Fixture {
 
     fn configure(&self, role: &str, allow_fallback: bool) {
         let guard = toml::Value::String(self.root.join("guard").display().to_string());
+        // Explicit fixture authorization for the retained native parity cases.
+        // The new original-tool gate must not depend on a Job exception.
+        let mut allowed = rch_common::types::BUILTIN_EXECUTION_BASES
+            .iter()
+            .map(|tool| toml::Value::String((*tool).into()))
+            .collect::<Vec<_>>();
+        allowed.extend(
+            ["sh", "printf", "rtk", "pytest", "a tool with spaces"]
+                .map(|tool| toml::Value::String(tool.into())),
+        );
+        allowed.push(toml::Value::String(["py", "thon3"].concat()));
+        let allowed = toml::Value::Array(allowed);
         fs::write(
             self.root.join("config/config.toml"),
             format!(
                 "[general]\nenabled = true\nrole = {role:?}\n\
                  [compilation]\nallow_local_fallback = {allow_fallback}\n\
-                 [jobs]\nlocal_guard_root = {guard}\nshared_workspaces = []\n"
+                 [jobs]\nlocal_guard_root = {guard}\nshared_workspaces = []\n\
+                 [execution]\nallowlist = {allowed}\n\
+                 [environment]\nallowlist = ['RUN_RECORD', 'GUARD_RECORD']\n"
             ),
         )
         .unwrap();
@@ -200,7 +214,7 @@ impl Fixture {
     }
 }
 
-fn hook_rewrite(fixture: &Fixture, command: &str) -> String {
+fn assert_hook_inert(fixture: &Fixture, command: &str) {
     let request = serde_json::json!({
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
@@ -212,27 +226,17 @@ fn hook_rewrite(fixture: &Fixture, command: &str) -> String {
         &serde_json::to_vec(&request).unwrap(),
     );
     assert!(output.status.success(), "{:?}", output.stderr);
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "hook did not rewrite {command:?}: {error}; stderr={:?}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-    });
-    let rewritten = response["hookSpecificOutput"]["updatedInput"]["command"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let mut expected = request["tool_input"].clone();
-    expected["command"] = rewritten.clone().into();
-    assert_eq!(response["hookSpecificOutput"]["updatedInput"], expected);
-    // Compounds still require the agent's permission check for the authored
-    // prefix; interception must not auto-approve unrelated shell operations.
-    assert_ne!(
-        response["hookSpecificOutput"]["permissionDecision"],
-        "allow"
+    assert!(
+        output.stdout.is_empty(),
+        "retired hook emitted output for {command}: {:?}",
+        output.stdout
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "retired hook performed work for {command}: {:?}",
+        output.stderr
     );
     assert!(!fixture.root.join("state/job-leases").exists());
-    rewritten
 }
 
 #[test]
@@ -497,83 +501,47 @@ e2e_now_ms
 }
 
 #[test]
-fn mixed_agent_hook_covers_both_orders_and_preserves_native_backend() {
+fn retired_hook_leaves_mixed_commands_and_argument_literals_untouched() {
     let fixture = Fixture::new();
-    assert_eq!(
-        hook_rewrite(&fixture, "pytest -q | tee log; cargo test"),
-        "rch exec --verification -- pytest -q | tee log; rch exec -- cargo test"
-    );
-    for (command, expected) in [
-        (
-            "pytest -q && cargo test",
-            "rch exec --verification -- pytest -q && rch exec -- cargo test",
-        ),
-        (
-            "cargo test && pytest -q",
-            "rch exec -- cargo test && rch exec --verification -- pytest -q",
-        ),
-        (
-            "cd 'web dir' && pytest -q && cargo check",
-            "cd 'web dir' && rch exec --verification -- pytest -q && rch exec -- cargo check",
-        ),
-        (
-            "cargo check && cargo test",
-            "rch exec -- cargo check && rch exec -- cargo test",
-        ),
-        (
-            "pytest || node --import setup.mjs --test t.cjs",
-            "rch exec --verification -- pytest || rch exec -- node --import setup.mjs --test t.cjs",
-        ),
-        (
-            "rtk run 'pytest && cargo test' && cargo check",
-            "rch exec --verification -- rtk run 'pytest && cargo test' && rch exec -- cargo check",
-        ),
-        (
-            "X='literal ; $HOME' pytest && cargo test",
-            "X='literal ; $HOME' rch exec --verification --forward-env X -- pytest && rch exec -- cargo test",
-        ),
+    for command in [
+        "pytest -q | tee log; cargo test",
+        "pytest -q && cargo test",
+        "cargo test && pytest -q",
+        "cd 'web dir' && pytest -q && cargo check",
+        "cargo check && cargo test",
+        "pytest || node --import setup.mjs --test t.cjs",
+        "rtk run 'pytest && cargo test' && cargo check",
+        "X='literal ; $HOME' pytest && cargo test",
     ] {
-        assert_eq!(hook_rewrite(&fixture, command), expected, "{command}");
+        assert_hook_inert(&fixture, command);
     }
 }
 
 #[test]
-fn mixed_agent_hook_redirects_cannot_bypass_native_allowlist() {
+fn retired_hook_does_not_interpret_redirects_or_execution_allowlists() {
     let fixture = Fixture::new();
-    for (source, expected) in [
-        (
-            "cargo >log test && pytest",
-            "rch exec --verification -- cargo >log test && rch exec --verification -- pytest",
-        ),
-        (
-            "node --import setup.mjs --test t.cjs | tee log; cargo test",
-            "rch exec --verification -- node --import setup.mjs --test t.cjs | tee log; rch exec -- cargo test",
-        ),
+    for source in [
+        "cargo >log test && pytest",
+        "node --import setup.mjs --test t.cjs | tee log; cargo test",
     ] {
-        assert_eq!(hook_rewrite(&fixture, source), expected, "{source}");
+        assert_hook_inert(&fixture, source);
     }
     let config_path = fixture.root.join("config/config.toml");
-    let config = fs::read_to_string(&config_path).unwrap();
-    fs::write(
-        &config_path,
-        format!("{config}\n[execution]\nallowlist = [\"go\"]\n"),
-    )
-    .unwrap();
+    let mut config: toml::Value =
+        toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    config["execution"]["allowlist"] = toml::Value::Array(vec![toml::Value::String("go".into())]);
+    fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
     for source in [
         "cargo >log test && pytest",
         "cargo 2>errors test && pytest",
         "node --import setup.mjs --test t.cjs | tee log; pytest",
     ] {
-        assert_eq!(
-            hook_rewrite(&fixture, source),
-            source.replace("pytest", "rch exec --verification -- pytest"),
-            "{source}"
-        );
+        assert_hook_inert(&fixture, source);
     }
 }
 
 #[test]
-fn mixed_agent_hook_rewrite_keeps_shell_exit_argv_cwd_and_streams() {
+fn untouched_shell_controls_exit_argv_cwd_and_streams_after_retired_hook() {
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = Fixture::new();
@@ -581,7 +549,7 @@ fn mixed_agent_hook_rewrite_keeps_shell_exit_argv_cwd_and_streams() {
     fs::create_dir(&tools).unwrap();
     fs::create_dir(fixture.project.join("child dir")).unwrap();
     // Explicit executables are shell-semantics witnesses, not worker mocks
-    // presented as live remote execution. The rewrite itself comes from the
+    // presented as live remote execution. An empty response comes from the
     // real compiled RCH hook; no actual Cargo/Python workload is launched.
     let body = r#"#!/usr/bin/python3
 import json, os, sys
@@ -595,6 +563,8 @@ if Path(sys.argv[0]).name == 'rch':
         log.write(json.dumps({'options': options, 'argv': args}) + '\n')
 else:
     args = [Path(sys.argv[0]).name, *args]
+    with open(os.environ['CALLS'], 'a') as log:
+        log.write(json.dumps({'options': [], 'argv': args}) + '\n')
 report = {'argv': args, 'cwd': os.getcwd(), 'X': os.getenv('X')}
 sys.stdout.buffer.write(json.dumps(report, sort_keys=True).encode() + b'\x00\xff')
 sys.stderr.buffer.write(b'err\x00\xff')
@@ -617,7 +587,7 @@ sys.exit(23 if '--fail' in args else 0)
         ),
         ("pytest -q | /bin/cat; cargo test", 2),
     ] {
-        let rewritten = hook_rewrite(&fixture, source);
+        assert_hook_inert(&fixture, source);
         let run_shell = |command: &str| {
             Command::new("/bin/bash")
                 .args(["--noprofile", "--norc", "-c", command])
@@ -632,17 +602,44 @@ sys.exit(23 if '--fail' in args else 0)
             .unwrap_or_default()
             .lines()
             .count();
-        let original = run_shell(source);
-        let after = run_shell(&rewritten);
-        assert_eq!(after.status.code(), original.status.code(), "{source}");
-        assert_eq!(after.stdout, original.stdout, "{source}");
-        assert_eq!(after.stderr, original.stderr, "{source}");
+        let output = run_shell(source);
+        assert_eq!(
+            output.status.code(),
+            Some(if source.starts_with("pytest --fail") {
+                23
+            } else {
+                0
+            }),
+            "{source}"
+        );
+        assert_eq!(
+            output.stderr,
+            b"err\0\xff".repeat(expected_calls),
+            "{source}"
+        );
+        assert!(
+            output.stdout.ends_with(b"\0\xff"),
+            "binary stdout must pass through: {source}"
+        );
         let records: Vec<Value> = fs::read_to_string(&calls)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(records.len() - before, expected_calls, "{source}");
+        assert!(
+            records[before..]
+                .iter()
+                .all(|record| record["options"] == serde_json::json!([]))
+        );
+        if source.contains("child dir") {
+            assert_eq!(
+                records[before]["argv"],
+                serde_json::json!(["pytest", "", "two words"])
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("child dir") && stdout.contains("literal ; $HOME"));
+        }
     }
     assert!(!fixture.root.join("state/job-leases").exists());
 }
@@ -676,19 +673,10 @@ fn rtk_hook_preserves_exact_literal_export_event_and_controls() {
         let input = serde_json::to_vec(&request).unwrap();
         let output = fixture.run(fixture.command().env("RCH_REQUIRE_REMOTE", "1"), &input);
         assert!(output.status.success(), "{:?}", output.stderr);
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-            panic!(
-                "missing RTK hook rewrite for case {index}: {error}; stderr={:?}; fixture={}",
-                String::from_utf8_lossy(&output.stderr),
-                fixture.root.display()
-            )
-        });
-        let mut expected = request["tool_input"].clone();
-        // The hook was invoked under RCH_REQUIRE_REMOTE=1. Freeze that
-        // requirement into its own prefix while preserving the entire event.
-        expected["command"] =
-            format!("rch exec --verification --require-remote -- {command}").into();
-        assert_eq!(response["hookSpecificOutput"]["updatedInput"], expected);
+        assert!(
+            output.stdout.is_empty(),
+            "retired hook changed RTK event {index}"
+        );
         assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     }
     assert!(!fixture.root.join("state/job-leases").exists());
@@ -710,20 +698,10 @@ fn rtk_proxy_hook_preserves_exact_export_and_conditional_event() {
         &serde_json::to_vec(&request).unwrap(),
     );
     assert!(output.status.success(), "{:?}", output.stderr);
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "missing RTK proxy rewrite: {error}; stderr={:?}; fixture={}",
-            String::from_utf8_lossy(&output.stderr),
-            fixture.root.display()
-        )
-    });
-    let mut expected = original["tool_input"].clone();
-    expected["command"] = format!(
-        "rch exec --verification --require-remote -- {}",
-        original["tool_input"]["command"].as_str().unwrap()
-    )
-    .into();
-    assert_eq!(response["hookSpecificOutput"]["updatedInput"], expected);
+    assert!(
+        output.stdout.is_empty(),
+        "retired hook changed conditional RTK event"
+    );
     assert!(output.stderr.is_empty());
     assert!(!fixture.root.join("state/job-leases").exists());
 }
@@ -1153,28 +1131,20 @@ fn require_remote_flag_outranks_shared_project_local_policy() {
 }
 
 #[test]
-fn agent_hook_carries_strict_policy_only_for_delegated_components() {
+fn retired_hook_never_rewrites_or_grants_permission_under_any_strict_policy() {
     let fixture = Fixture::new();
-    for (role, value, strict) in [
-        ("hybrid", None, false),
-        ("hybrid", Some("1"), true),
-        ("dispatcher", None, true),
-        ("dispatcher", Some("0"), false),
+    for (role, value) in [
+        ("hybrid", None),
+        ("hybrid", Some("1")),
+        ("dispatcher", None),
+        ("dispatcher", Some("0")),
     ] {
         fixture.configure(role, true);
-        for (source, normal, count) in [
-            ("cargo test", "rch exec -- cargo test", 1),
-            ("pytest -q", "rch exec --verification -- pytest -q", 1),
-            (
-                "pytest -q && cargo test",
-                "rch exec --verification -- pytest -q && rch exec -- cargo test",
-                2,
-            ),
-            (
-                "printf 'rch exec -- literal'; cargo test",
-                "printf 'rch exec -- literal'; rch exec -- cargo test",
-                1,
-            ),
+        for source in [
+            "cargo test",
+            "pytest -q",
+            "pytest -q && cargo test",
+            "printf 'rch exec -- literal'; cargo test",
         ] {
             let event = serde_json::json!({"hook_event_name":"PreToolUse", "tool_name":"Bash",
                 "tool_input":{"command":source}, "cwd":fixture.project});
@@ -1184,26 +1154,9 @@ fn agent_hook_carries_strict_policy_only_for_delegated_components() {
             }
             let output = fixture.run(&mut hook, &serde_json::to_vec(&event).unwrap());
             assert!(output.status.success());
-            let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-            let rewritten = response["hookSpecificOutput"]["updatedInput"]["command"]
-                .as_str()
-                .unwrap();
-            assert_eq!(
-                rewritten.matches("--require-remote").count(),
-                if strict { count } else { 0 },
-                "{role} {value:?} {source}"
-            );
-            if strict {
-                assert_eq!(rewritten.replace(" --require-remote", ""), normal);
-            } else {
-                assert_eq!(rewritten, normal);
-            }
-            if source.contains(';') {
-                assert!(
-                    rewritten.starts_with("printf 'rch exec -- literal'; "),
-                    "authored strings must not be patched"
-                );
-            }
+            assert!(output.stdout.is_empty(), "{role} {value:?} {source}");
+            assert!(output.stderr.is_empty());
+            assert!(!fixture.root.join("state/job-leases").exists());
         }
         let ordinary = serde_json::json!({"tool_name":"Bash", "tool_input":{"command":"git status"}, "cwd":fixture.project});
         let mut hook = fixture.command();
@@ -1212,14 +1165,7 @@ fn agent_hook_carries_strict_policy_only_for_delegated_components() {
         }
         let result = fixture.run(&mut hook, &serde_json::to_vec(&ordinary).unwrap());
         assert!(result.status.success());
-        if !result.stdout.is_empty() {
-            let response: Value = serde_json::from_slice(&result.stdout).unwrap();
-            assert!(
-                response
-                    .pointer("/hookSpecificOutput/updatedInput")
-                    .is_none()
-            );
-        }
+        assert!(result.stdout.is_empty());
     }
 }
 
@@ -1272,22 +1218,18 @@ fn planner_runs_in_process_without_python_and_fault_preserves_strict_hook_policy
         std::fs::create_dir_all(tools).unwrap();
         let output = run_planner_hook(&fixture, tools, "pytest -q && cargo test", Some("1"));
         assert!(output.status.success());
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            response["hookSpecificOutput"]["updatedInput"]["command"],
-            "rch exec --verification --require-remote -- pytest -q && rch exec --require-remote -- cargo test"
-        );
+        assert!(output.stdout.is_empty());
         assert!(output.stderr.is_empty());
     }
 
-    // 2. Operational planner failures still obey strict/non-strict hook policy.
+    // 2. The retired hook never invokes the planner, including under a fault.
     let empty_tools = planner_fixture(&fixture, "fault", None);
-    for (role, policy, allow_fallback, strict) in [
-        ("hybrid", Some("1"), true, true),
-        ("dispatcher", None, true, true),
-        ("hybrid", None, false, true),
-        ("hybrid", None, true, false),
-        ("dispatcher", Some("0"), true, false),
+    for (role, policy, allow_fallback) in [
+        ("hybrid", Some("1"), true),
+        ("dispatcher", None, true),
+        ("hybrid", None, false),
+        ("hybrid", None, true),
+        ("dispatcher", Some("0"), true),
     ] {
         fixture.configure(role, allow_fallback);
         for source in ["pytest -q", "pytest -q && cargo test"] {
@@ -1302,29 +1244,12 @@ fn planner_runs_in_process_without_python_and_fault_preserves_strict_hook_policy
             }
             let output = fixture.run(&mut command, &serde_json::to_vec(&request).unwrap());
             assert!(output.status.success());
-            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                stderr.contains("injected semantic planner fault"),
-                "{role}/{policy:?}: {stderr}"
+                output.stderr.is_empty(),
+                "retired hook invoked planner: {:?}",
+                output.stderr
             );
-            if strict {
-                let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-                assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
-                let reason = response["hookSpecificOutput"]["permissionDecisionReason"]
-                    .as_str()
-                    .unwrap();
-                assert!(
-                    reason.contains("planner") && reason.contains("remote"),
-                    "{reason}"
-                );
-                assert!(
-                    response
-                        .pointer("/hookSpecificOutput/updatedInput")
-                        .is_none()
-                );
-            } else {
-                assert!(output.stdout.is_empty());
-            }
+            assert!(output.stdout.is_empty());
             assert!(!fixture.root.join("state/job-leases").exists());
         }
         let ordinary_req = serde_json::json!({"hook_event_name":"PreToolUse", "tool_name":"Bash",
@@ -1406,6 +1331,71 @@ fn explicit_job_does_not_gain_verification_fallback_permission() {
 }
 
 #[test]
+fn guarded_fallback_owns_cache_paths_without_worker_environment_leaking_in() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("config/config.toml");
+    let mut config: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    config["environment"].as_table_mut().unwrap().insert(
+        "remote".into(),
+        toml::Value::try_from(std::collections::BTreeMap::from([
+            ("TMPDIR", "/worker-only/tmp"),
+            ("GOCACHE", "/worker-only/go-cache"),
+            ("CUSTOM_TEST_FLAG", "preserved"),
+        ]))
+        .unwrap(),
+    );
+    fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    let marker = fixture.project.join("fallback-runs");
+    let script = r#"set -eu
+[ "$RCH_GUARDED_LOCAL" = 1 ]
+[ -d "$RCH_LOCAL_LEASE" ]
+[ "$CUSTOM_TEST_FLAG" = preserved ]
+case "$TMPDIR" in "$RCH_LOCAL_LEASE"/tmp) ;; *) exit 91 ;; esac
+case "$GOCACHE" in "$RCH_LOCAL_LEASE"/go-build) ;; *) exit 92 ;; esac
+printf x >> "$RUN_RECORD"
+"#;
+    let result = fixture.root.join("fallback.json");
+    let output = fixture.run(
+        fixture
+            .exec()
+            .arg("--json-result")
+            .arg(&result)
+            .args(["--shell", script])
+            .env("RUN_RECORD", &marker),
+        b"",
+    );
+    assert!(
+        output.status.success(),
+        "guarded local positive failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"x");
+    fixture.assert_local_result(&result, "completed", 0);
+    fixture.assert_guard_reclaimed();
+
+    for options in [
+        vec!["--require-remote"],
+        vec!["--env", "GOCACHE=/caller-override"],
+    ] {
+        let output = fixture.run(
+            fixture
+                .exec()
+                .args(&options)
+                .args(["--shell", script])
+                .env("RUN_RECORD", &marker),
+            b"",
+        );
+        assert!(!output.status.success(), "refusal lost for {options:?}");
+        assert_eq!(
+            fs::read(&marker).unwrap(),
+            b"x",
+            "refused call started workload"
+        );
+        fixture.assert_guard_reclaimed();
+    }
+}
+
+#[test]
 fn invocation_cwd_selects_project_configuration_before_fallback() {
     let fixture = Fixture::new();
     let cwd = fixture.project.join("restricted project");
@@ -1432,7 +1422,7 @@ fn invocation_cwd_selects_project_configuration_before_fallback() {
 }
 
 #[test]
-fn hook_payload_cwd_controls_project_policy_without_changing_process_cwd() {
+fn retired_hook_does_not_load_or_change_payload_cwd_policy() {
     let fixture = Fixture::new();
     let restricted = fixture.project.join("restricted");
     fs::create_dir_all(restricted.join(".rch")).unwrap();
@@ -1452,32 +1442,15 @@ fn hook_payload_cwd_controls_project_policy_without_changing_process_cwd() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    if !output.stdout.is_empty() {
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(
-            value.pointer("/hookSpecificOutput/updatedInput").is_none(),
-            "payload project forbids rewriting: {value}"
-        );
-    }
+    assert!(output.stdout.is_empty());
     let event = serde_json::json!({
         "hook_event_name": "PreToolUse", "tool_name": "Bash",
         "tool_input": {"command": command}, "cwd": fixture.project,
     });
     let output = fixture.run(&mut fixture.command(), &serde_json::to_vec(&event).unwrap());
     assert!(output.status.success());
-    let value: Value =
-        serde_json::from_slice(&output.stdout).expect("control case must actually plan a rewrite");
-    let rewritten = value
-        .pointer("/hookSpecificOutput/updatedInput/command")
-        .and_then(Value::as_str)
-        .unwrap();
-    assert!(rewritten.contains("rch exec --verification"));
-    assert!(
-        value
-            .pointer("/hookSpecificOutput/permissionDecision")
-            .is_none(),
-        "rewrite must not grant permission"
-    );
+    assert!(output.stdout.is_empty());
+    assert!(!fixture.root.join("state/job-leases").exists());
 }
 
 #[test]
@@ -1868,6 +1841,353 @@ fn generic_tool_witness(fixture: &Fixture) -> PathBuf {
     assert!(published.status.success(), "{published:?}");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_rch"), tools.join("rch")).unwrap();
     executable
+}
+
+#[test]
+fn shim_decision_preserves_policy_exclusions_and_nearer_overrides() {
+    let fixture = Fixture::new();
+    fixture.configure("dispatcher", false);
+    let executable = generic_tool_witness(&fixture);
+    fs::create_dir(fixture.project.join(".git")).unwrap();
+    let ancestor = fixture.project.join("ancestor");
+    let nested = ancestor.join("nested/deep");
+    let sibling = ancestor.join("sibling");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    let decide = |cwd: &Path, tool: &str, args: &[&str]| {
+        let response = run_shim_decision(
+            &fixture,
+            fixture
+                .command()
+                .current_dir(cwd)
+                .args(["--json", "shim", "decide", "--tool", tool, "--"])
+                .args(args)
+                .env("RCH_SHIM_REAL_TOOL", &executable),
+            true,
+        );
+        assert_eq!(response["command"], "shim decide");
+        assert_eq!(response["data"]["schema_version"], 1);
+        assert_eq!(response["data"]["cwd"], cwd.to_str().unwrap());
+        response["data"].clone()
+    };
+    let baseline = decide(&nested, "make", &["test"]);
+    assert_eq!(baseline["action"], "controller");
+    fs::create_dir(ancestor.join(".rch")).unwrap();
+    fs::write(
+        ancestor.join(".rch/config.toml"),
+        "[execution]\nallowlist = ['cargo']\n",
+    )
+    .unwrap();
+    for (tool, args, action) in [
+        ("make", vec![], "controller"),
+        ("make", vec!["test"], "controller"),
+        ("node", vec!["--test", "suite.js"], "controller"),
+        ("npm", vec!["test"], "controller"),
+        ("rtk", vec!["proxy", "make", "test"], "controller"),
+        ("make", vec!["--version"], "ordinary_local"),
+        ("node", vec!["app.js", "--test"], "ordinary_local"),
+        (
+            "node",
+            vec!["app.js", "literal ; make test", ""],
+            "ordinary_local",
+        ),
+    ] {
+        let decision = decide(&nested, tool, &args);
+        assert_eq!(decision["action"], action, "{tool} {args:?}");
+        assert_eq!(
+            decision["effective_policy"]["execution_allowlist"],
+            serde_json::json!(["cargo"])
+        );
+    }
+    // Follow the controller decision through the real dispatch entry. A bare
+    // native build must not fall back to the ordinary executable branch.
+    let selected_make = executable.with_file_name("make");
+    fs::copy(&executable, &selected_make).unwrap();
+    let calls = fixture.project.join("unexpected-execution");
+    let guard = fixture.root.join("guard/unexpected-guard");
+    for args in [vec![], vec!["test"]] {
+        let before = (fs::read(&calls).ok(), fs::read(&guard).ok());
+        let output = fixture.run(
+            fixture
+                .command()
+                .current_dir(&nested)
+                .args(["shim", "dispatch", "--tool", "make", "--"])
+                .args(args)
+                .env("RCH_SHIM_REAL_TOOL", &selected_make)
+                .env("RCH_REQUIRE_REMOTE", "1")
+                .env("RCH_SOCKET_PATH", fixture.root.join("absent-daemon.sock"))
+                .env("RUN_RECORD", &calls)
+                .env("GUARD_RECORD", &guard),
+            b"",
+        );
+        assert!(!output.status.success());
+        assert_ne!(output.status.code(), Some(17), "ordinary tool executed");
+        assert!(output.stdout.is_empty());
+        assert_eq!((fs::read(&calls).ok(), fs::read(&guard).ok()), before);
+    }
+    fs::create_dir(ancestor.join("nested/.rch")).unwrap();
+    fs::write(
+        ancestor.join("nested/.rch/config.toml"),
+        "[execution]\nallowlist = ['make']\n",
+    )
+    .unwrap();
+    assert_eq!(
+        decide(&nested, "make", &["test"])["effective_policy"]["execution_allowlist"],
+        serde_json::json!(["make"])
+    );
+    assert_eq!(
+        decide(&sibling, "make", &["test"])["effective_policy"]["execution_allowlist"],
+        serde_json::json!(["cargo"])
+    );
+    // A config outside the project Git root must not leak into this project.
+    fs::create_dir(fixture.root.join(".rch")).unwrap();
+    fs::write(
+        fixture.root.join(".rch/config.toml"),
+        "[execution]\nallowlist = []\n",
+    )
+    .unwrap();
+    assert_eq!(
+        decide(&fixture.project, "make", &["test"])["effective_policy"],
+        baseline["effective_policy"]
+    );
+    for policy in [
+        "[execution]\nallowlist = []\n",
+        "[general]\nforce_local = true\n",
+        "[general]\nenabled = false\n",
+    ] {
+        fs::write(ancestor.join("nested/.rch/config.toml"), policy).unwrap();
+        let decision = decide(&nested, "make", &["test"]);
+        assert_eq!(decision["action"], "controller");
+        assert_eq!(
+            decide(&nested, "node", &["app.js"])["action"],
+            "ordinary_local"
+        );
+        if policy.contains("force_local") {
+            assert_eq!(decision["effective_policy"]["force_local"], true);
+        } else if policy.contains("enabled") {
+            assert_eq!(decision["effective_policy"]["enabled"], false);
+        } else {
+            assert_eq!(
+                decision["effective_policy"]["execution_allowlist"],
+                serde_json::json!([])
+            );
+        }
+    }
+    fs::write(ancestor.join("nested/.rch/config.toml"), "[general\nbroken").unwrap();
+    for args in [vec!["--test"], vec!["app.js"]] {
+        run_shim_decision(
+            &fixture,
+            fixture
+                .command()
+                .current_dir(&nested)
+                .args(["--json", "shim", "decide", "--tool", "node", "--"])
+                .args(args)
+                .env("RCH_SHIM_REAL_TOOL", &executable),
+            false,
+        );
+    }
+}
+
+// Snapshot durable product state as well as the payload sentinel. A decision
+// must not create an admission/guard record even if it never starts the tool.
+fn decision_snapshot(fixture: &Fixture) -> Vec<(PathBuf, u32, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt;
+    fn walk(path: &Path, entries: &mut Vec<(PathBuf, u32, Vec<u8>)>) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        let bytes = if metadata.file_type().is_symlink() {
+            fs::read_link(path)
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec()
+        } else if metadata.is_file() {
+            fs::read(path).unwrap()
+        } else {
+            Vec::new()
+        };
+        entries.push((path.to_owned(), metadata.mode(), bytes));
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                walk(&entry.unwrap().path(), entries);
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    for path in ["home", "config", "state", "cache", "guard", "generic-tools"] {
+        walk(&fixture.root.join(path), &mut entries);
+    }
+    walk(&fixture.project, &mut entries);
+    entries.sort();
+    entries
+}
+
+fn run_shim_decision(fixture: &Fixture, command: &mut Command, success: bool) -> Value {
+    use std::os::unix::net::UnixListener;
+    let socket = fixture.root.join(format!(
+        "decision-{}.sock",
+        fixture.calls.load(Ordering::Relaxed)
+    ));
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    command
+        .env("RCH_SOCKET_PATH", &socket)
+        .env("RCH_LOG_FILE", fixture.root.join("cache/decision.log"))
+        .env("RUN_RECORD", fixture.project.join("unexpected-execution"))
+        .env("GUARD_RECORD", fixture.root.join("guard/unexpected-guard"));
+    let before = decision_snapshot(fixture);
+    let output = fixture.run(
+        command,
+        b"not a hook request; do not execute or consume as a command",
+    );
+    assert_eq!(
+        output.status.success(),
+        success,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "expected one JSON document: {error}; stdout={:?}; stderr={:?}",
+            output.stdout, output.stderr
+        )
+    });
+    assert_eq!(response["api_version"], "1.0");
+    assert_eq!(response["success"], success);
+    if !success {
+        assert!(
+            response.get("data").is_none_or(Value::is_null),
+            "{response}"
+        );
+        assert!(response["error"].is_object(), "{response}");
+    }
+    assert_eq!(
+        decision_snapshot(fixture),
+        before,
+        "decision modified durable state"
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "decision contacted daemon"
+    );
+    response
+}
+
+#[test]
+fn shim_decision_uses_native_planner_and_effective_environment_without_bypass() {
+    let fixture = Fixture::new();
+    let executable = generic_tool_witness(&fixture);
+    // No external tool is available on PATH; even the selected executable is
+    // just a sentinel, and must not run for either decision.
+    let empty_path = fixture.root.join("empty-path");
+    fs::create_dir(&empty_path).unwrap();
+    for (args, action) in [
+        (vec!["--test", "literal ; $HOME", ""], "controller"),
+        (vec!["app.js", "--test"], "ordinary_local"),
+    ] {
+        let response = run_shim_decision(
+            &fixture,
+            fixture
+                .command()
+                .args(["--json", "shim", "decide", "--tool", "node", "--"])
+                .args(args)
+                .env("PATH", &empty_path)
+                .env("RCH_SHIM_REAL_TOOL", &executable)
+                .env("RCH_SHIM_BYPASS", "1")
+                .env("RCH_FORCE_REMOTE", "1"),
+            true,
+        );
+        assert_eq!(response["data"]["action"], action);
+        assert_eq!(response["data"]["effective_policy"]["force_remote"], true);
+    }
+    // Decision failure cannot use dispatch's permissive fallback branch.
+    for (role, fallback) in [("hybrid", true), ("dispatcher", false)] {
+        fixture.configure(role, fallback);
+        let response = run_shim_decision(
+            &fixture,
+            fixture
+                .command()
+                .args(["--json", "shim", "decide", "--tool", "node", "--", "--test"])
+                .env("RCH_SHIM_REAL_TOOL", &executable)
+                .env("RCH_INTERNAL_TEST_PLANNER_FAULT", "decision-fault"),
+            false,
+        );
+        assert!(
+            response["error"]
+                .to_string()
+                .contains("injected semantic planner fault")
+        );
+    }
+}
+
+#[test]
+fn shim_decision_rejects_unrepresentable_argv_and_unresolved_tools() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let fixture = Fixture::new();
+    let executable = generic_tool_witness(&fixture);
+    for args in [
+        vec![
+            OsString::from("--test"),
+            OsString::from_vec(b"opaque-\xff".to_vec()),
+            OsString::from("--help"),
+        ],
+        vec![OsString::from("app.js"), OsString::from("x".repeat(65_536))],
+        // Quoting expansion, not raw argv length, owns the planner bound.
+        vec![
+            OsString::from("app.js"),
+            OsString::from("'\"\\$".repeat(14_000)),
+        ],
+    ] {
+        run_shim_decision(
+            &fixture,
+            fixture
+                .command()
+                .args(["--json", "shim", "decide", "--tool", "node", "--"])
+                .args(args)
+                .env("RCH_SHIM_REAL_TOOL", &executable),
+            false,
+        );
+    }
+    let response = run_shim_decision(
+        &fixture,
+        fixture
+            .command()
+            .args(["--json", "shim", "decide", "--tool", "node", "--", "--help"])
+            .arg(OsString::from_vec(b"opaque-\xff".to_vec()))
+            .env("RCH_SHIM_REAL_TOOL", &executable),
+        true,
+    );
+    assert_eq!(response["data"]["action"], "ordinary_local");
+    let missing_tool = fixture.root.join("missing-tool");
+    for selected in [
+        None,
+        Some(Path::new("")),
+        Some(Path::new("relative-tool")),
+        Some(fixture.project.as_path()),
+        Some(missing_tool.as_path()),
+    ] {
+        let mut command = fixture.command();
+        command.args(["--json", "shim", "decide", "--tool", "node", "--", "--test"]);
+        if let Some(selected) = selected {
+            command.env("RCH_SHIM_REAL_TOOL", selected);
+        }
+        run_shim_decision(&fixture, &mut command, false);
+    }
+    run_shim_decision(
+        &fixture,
+        fixture
+            .command()
+            .args([
+                "--json",
+                "shim",
+                "decide",
+                "--tool",
+                "unsupported-tool",
+                "--",
+            ])
+            .env("RCH_SHIM_REAL_TOOL", &executable),
+        false,
+    );
 }
 
 #[test]

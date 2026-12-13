@@ -19,29 +19,37 @@ use crate::ui::theme::StatusIndicator;
 use super::types::HookActionResponse;
 
 fn is_rch_hook_command(command: &str) -> bool {
-    let first_token = shell_words::split(command)
-        .ok()
-        .and_then(|tokens| tokens.into_iter().next())
-        .unwrap_or_else(|| {
-            command
-                .split_whitespace()
-                .next()
-                .unwrap_or(command)
-                .to_string()
-        });
-
-    let basename = std::path::Path::new(&first_token)
+    // Only a static, standalone executable is ours. shell_words is an argv
+    // tokenizer, not a shell parser: it cannot establish that substitutions,
+    // redirections or compound programs belong to RCH. Preserve those intact.
+    if command.contains([
+        '$', '`', ';', '&', '|', '<', '>', '(', ')', '{', '}', '[', ']', '*', '?', '#', '\n', '\r',
+    ]) {
+        return false;
+    }
+    let Ok(words) = shell_words::split(command) else {
+        return false;
+    };
+    let [executable] = words.as_slice() else {
+        return false;
+    };
+    let basename = std::path::Path::new(executable)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(&first_token);
+        .unwrap_or(executable);
 
-    matches!(basename, "rch")
+    matches!(
+        basename,
+        "rch" | "remote-test-codex-hook-bootstrap" | "remote-test-codex-hook"
+    )
 }
 
 fn hook_command_is_rch(hook: &Value) -> bool {
-    hook.get("command")
-        .and_then(|command| command.as_str())
-        .is_some_and(is_rch_hook_command)
+    hook.get("type").is_none_or(|kind| kind == "command")
+        && hook
+            .get("command")
+            .and_then(|command| command.as_str())
+            .is_some_and(is_rch_hook_command)
 }
 
 fn entry_has_nested_rch_hook(entry: &Value) -> bool {
@@ -133,26 +141,20 @@ fn uninstall_rch_hook_from_settings(settings: &mut Value) -> bool {
         pre_tool_use_arr.retain(|entry| !is_standalone_rch_hook_entry(entry));
         removed |= pre_tool_use_arr.len() != original_len;
 
-        for entry in pre_tool_use_arr.iter_mut() {
+        pre_tool_use_arr.retain_mut(|entry| {
             if let Some(hooks_arr) = entry
                 .get_mut("hooks")
                 .and_then(|hooks| hooks.as_array_mut())
             {
                 let original_len = hooks_arr.len();
                 hooks_arr.retain(|hook| !hook_command_is_rch(hook));
-                removed |= hooks_arr.len() != original_len;
+                let changed = hooks_arr.len() != original_len;
+                removed |= changed;
+                // Do not delete pre-existing empty/malformed entries that we
+                // did not change, or metadata for a group with other handlers.
+                return !changed || !hooks_arr.is_empty();
             }
-        }
-
-        pre_tool_use_arr.retain(|entry| {
-            if entry_is_bash_matcher(entry) {
-                entry
-                    .get("hooks")
-                    .and_then(|hooks| hooks.as_array())
-                    .is_some_and(|hooks| !hooks.is_empty())
-            } else {
-                true
-            }
+            true
         });
 
         pre_tool_use_arr.is_empty()
@@ -543,17 +545,17 @@ pub async fn hook_test(ctx: &OutputContext) -> Result<()> {
 
     // Display results in human-readable format
     if stdout.is_empty() {
-        // Empty stdout = allow (local execution)
+        // Empty stdout = allow unchanged (native agent permissions + execution-layer routing)
         println!(
-            "{} Hook decision: ALLOW (local execution)",
+            "{} Hook decision: PASSTHROUGH (no updatedInput, no permissionDecision)",
             StatusIndicator::Success.display(style)
         );
-        println!("\nThis means the command would run locally (not offloaded).");
-        println!("Reasons this might happen:");
-        println!("  - RCH is disabled in config");
-        println!("  - No daemon is running");
-        println!("  - No workers are available");
-        println!("  - The command wasn't classified as a compilation command");
+        println!(
+            "\nPreToolUse hook mode leaves the original command untouched so the agent evaluates"
+        );
+        println!(
+            "safety and permissions natively; RCH routes workloads at the execution layer via shims."
+        );
     } else {
         // Parse the hook output as JSON
         match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
@@ -636,7 +638,7 @@ mod tests {
     #[test]
     fn rch_hook_command_detection_rejects_substring_false_positives() {
         assert!(is_rch_hook_command("rch"));
-        assert!(is_rch_hook_command("/usr/local/bin/rch --hook"));
+        assert!(is_rch_hook_command("/usr/local/bin/rch"));
         assert!(is_rch_hook_command("'/Applications/RCH Tools/rch'"));
 
         assert!(!is_rch_hook_command("search"));
@@ -816,5 +818,55 @@ mod tests {
                 .any(|entry| entry["command"].as_str() == Some("rch-wkr"))
         );
         assert_eq!(settings["hooks"]["PostToolUse"][0]["command"], "rch");
+    }
+
+    #[test]
+    fn uninstall_preserves_mixed_shell_actions_and_unowned_entry_shapes() {
+        let preserved = [
+            "rch && audit",
+            "rch; audit",
+            "rch;touch /tmp/audit",
+            "rch\naudit",
+            "rch | audit",
+            "rch > audit.log",
+            "rch --unknown-option",
+            "remote-test-codex-hook-bootstrap && audit",
+            "remote-test-codex-hook; audit",
+            "$(audit)/rch",
+            "`audit`/rch",
+            "\"$(audit)/rch\"",
+            "'/broken path/rch",
+        ];
+        let mut handlers = preserved
+            .iter()
+            .map(|command| json!({"type": "command", "command": command}))
+            .collect::<Vec<_>>();
+        handlers.push(json!({"type": "prompt", "command": "rch", "prompt": "keep"}));
+        let retained = handlers.clone();
+        for command in [
+            "rch",
+            "'/opt/my tools/rch'",
+            "remote-test-codex-hook-bootstrap",
+            "'/opt/old tools/remote-test-codex-hook'",
+        ] {
+            handlers.push(json!({"type": "command", "command": command}));
+        }
+        let mut settings = json!({"hooks": {
+            "PreToolUse": [
+                {"matcher": "Bash", "custom": "keep", "hooks": handlers},
+                {"matcher": "Bash", "hooks": [], "custom": "empty"},
+                {"matcher": "Bash", "custom": "opaque"},
+                {"command": "rch && audit"},
+                "remote-test-codex-hook-bootstrap && audit"
+            ],
+            "Stop": [{"command": "rch"}]
+        }});
+        let mut expected = settings.clone();
+        expected["hooks"]["PreToolUse"][0]["hooks"] = json!(retained);
+
+        assert!(uninstall_rch_hook_from_settings(&mut settings));
+        assert_eq!(settings, expected);
+        assert!(!uninstall_rch_hook_from_settings(&mut settings));
+        assert_eq!(settings, expected);
     }
 }

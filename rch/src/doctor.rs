@@ -1457,15 +1457,16 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
         diagnostics.extend(reliability_rollout_posture_diagnostics(
             config_load.as_ref().map(|c| *c).map_err(|e| e.as_str()),
         ));
-        // Hook/socket drift diagnostics (bd-...-3.3): does the rch PreToolUse
-        // hook exist, and does the configured socket match the canonical
-        // daemon socket? Read-only probe of the real settings file.
+        // Probe effective execution frontends and socket drift without running
+        // shell startup files. Retired hook presence cannot establish routing.
         let config_socket = config_load
             .as_ref()
             .ok()
             .map(|cfg| cfg.general.socket_path.as_str());
+        let routing = crate::commands::shim::execution_routing_status();
+        let routing_details = serde_json::to_string(&routing).unwrap_or_default();
         diagnostics.extend(reliability_hook_consistency_diagnostics(
-            rch_common::hooks::installed_rch_hook_command().as_deref(),
+            routing.ready.then_some(routing_details.as_str()),
             config_socket,
             &rch_common::default_socket_path(),
         ));
@@ -3374,51 +3375,40 @@ fn reliability_rollout_posture_diagnostics(
     diagnostics
 }
 
-/// Hook/socket drift diagnostics (bd-session-history-remediation-ocv9i.3.3).
-///
-/// Detects the two silent-fallback drift modes from session history and emits
-/// remediation steps the `--fix` executor surfaces with machine-readable
-/// outcomes:
-/// - the Claude Code PreToolUse `rch` hook is missing (builds never offload);
-/// - the configured `general.socket_path` diverges from the canonical daemon
-///   socket (the hook cannot reach the daemon).
-///
-/// Pure over its inputs so it can be exercised against fixtures rather than the
-/// real `~/.claude/settings.json`. Both remediations are operator actions
-/// (hook install, socket realignment) — they are deliberately NOT auto-applied
-/// by `--fix`, which only flips idempotent self-healing config; they surface as
-/// `Manual` outcomes with the exact command.
+/// Effective execution-routing/socket diagnostics. The optional routing
+/// evidence is supplied only after PATH resolution; hook presence is ignored.
+/// Activation and socket realignment remain manual operator actions.
 fn reliability_hook_consistency_diagnostics(
-    installed_hook_command: Option<&str>,
+    effective_routing: Option<&str>,
     config_socket: Option<&str>,
     canonical_socket: &str,
 ) -> Vec<ReliabilityDiagnostic> {
     let mut diagnostics = Vec::new();
 
-    match installed_hook_command {
-        Some(cmd) => diagnostics.push(
+    match effective_routing {
+        Some(evidence) => diagnostics.push(
             ReliabilityDiagnostic::new(
                 ReliabilityCategory::RolloutPosture,
                 "hook_installed",
                 ReliabilitySeverity::Pass,
-                "Claude Code PreToolUse rch hook is installed",
+                "Installed execution frontends resolve on the current process PATH",
                 ReliabilityReasonCode::HookInstalled,
             )
-            .with_details(format!("hook command: {cmd}")),
+            .with_details(evidence.to_string()),
         ),
         None => diagnostics.push(
             ReliabilityDiagnostic::new(
                 ReliabilityCategory::RolloutPosture,
                 "hook_installed",
                 ReliabilitySeverity::Warning,
-                "Claude Code PreToolUse rch hook is missing; builds will not offload",
+                "Execution-layer routing is absent or shadowed on this PATH; retired hooks do not route",
                 ReliabilityReasonCode::HookNotInstalled,
             )
-            .with_remediation("rch hook install", "rch hook status --json"),
+            .with_remediation("rch --json shim status", "rch --json check"),
         ),
     }
 
-    // Socket consistency: the hook/CLI reaches the daemon at the configured
+    // Socket consistency: the execution controller reaches the daemon at the configured
     // socket; if that diverges from the canonical socket the daemon binds by
     // default, the hook silently misses the daemon. An explicitly-matching or
     // absent (=> canonical) config is consistent.
@@ -3442,7 +3432,7 @@ fn reliability_hook_consistency_diagnostics(
                 "socket_path",
                 ReliabilitySeverity::Warning,
                 "Configured socket path diverges from the canonical daemon socket; \
-                the hook may not reach the daemon",
+                the execution controller may not reach the daemon",
                 ReliabilityReasonCode::SocketPathMismatch,
             )
             .with_details(format!(
@@ -3891,6 +3881,8 @@ pub struct QuickCheckResult {
     /// `Some(n)` = `n` of the configured workers were probed and reported
     /// healthy.
     pub workers_healthy: Option<usize>,
+    /// Effective execution-layer routing on the current process PATH. Kept
+    /// under the historical field name for API compatibility.
     pub hook_installed: bool,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -3899,8 +3891,8 @@ pub struct QuickCheckResult {
 impl QuickCheckResult {
     /// Check if the system is fully operational.
     ///
-    /// **Contract:** returns `true` ONLY when daemon is running, hook is
-    /// installed, warnings/errors are empty, AND every configured worker
+    /// **Contract:** returns `true` ONLY when daemon is running, installed
+    /// frontends resolve on PATH, warnings/errors are empty, AND every configured worker
     /// has been probed and reported healthy. `workers_healthy == None`
     /// (unknown) is NEVER healthy — this is the default-to-degraded
     /// discipline per t03's bead body.
@@ -3943,25 +3935,7 @@ pub fn run_quick_check() -> QuickCheckResult {
         Err(_) => (0, None),
     };
 
-    // Check hook
-    let hook_installed = {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-        let settings_path = home.join(".claude").join("settings.json");
-        if settings_path.exists() {
-            read_config_capped(&settings_path)
-                .ok()
-                .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-                .map(|settings| {
-                    settings
-                        .get("hooks")
-                        .and_then(|h| h.get("PreToolUse"))
-                        .is_some()
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        }
-    };
+    let routing_ready = crate::commands::shim::has_active_execution_shims();
 
     // Collect warnings
     let mut warnings = Vec::new();
@@ -3981,8 +3955,8 @@ pub fn run_quick_check() -> QuickCheckResult {
     if worker_count == 0 {
         warnings.push("No workers configured".to_string());
     }
-    if !hook_installed {
-        errors.push("Hook not installed".to_string());
+    if !routing_ready {
+        errors.push("Execution-layer routing unavailable or shadowed on this PATH; inspect `rch --json shim status`".to_string());
     }
     // Honest signal that this is a fast-check, not a real probe.
     if worker_count > 0 && workers_healthy.is_none() {
@@ -3995,7 +3969,7 @@ pub fn run_quick_check() -> QuickCheckResult {
         daemon_running,
         worker_count,
         workers_healthy,
-        hook_installed,
+        hook_installed: routing_ready,
         warnings,
         errors,
     };
@@ -4005,7 +3979,7 @@ pub fn run_quick_check() -> QuickCheckResult {
         daemon_running,
         worker_count,
         workers_healthy = ?result.workers_healthy,
-        hook_installed,
+        routing_ready,
         is_healthy = result.is_healthy(),
         "doctor.quick_check.complete",
     );
@@ -4048,15 +4022,15 @@ pub fn print_quick_check_summary(result: &QuickCheckResult, ctx: &OutputContext)
         );
     }
 
-    // Hook status
+    // Execution-layer status, scoped to the current process PATH.
     if result.hook_installed {
         println!(
-            "  {} Hook installed",
+            "  {} Installed frontends resolve on the current PATH (absolute paths and child PATH replacements are not covered)",
             StatusIndicator::Success.display(style)
         );
     } else {
         println!(
-            "  {} Hook not installed",
+            "  {} Execution-layer routing unavailable or shadowed on this PATH",
             StatusIndicator::Error.display(style)
         );
     }
@@ -6016,80 +5990,25 @@ fn check_hooks(
 }
 
 fn check_claude_code_hook() -> CheckResult {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-    let settings_path = home.join(".claude").join("settings.json");
+    execution_routing_check(&crate::commands::shim::execution_routing_status())
+}
 
-    if !settings_path.exists() {
-        return CheckResult {
-            category: "hooks".to_string(),
-            name: "claude_code_hook".to_string(),
-            status: CheckStatus::Warning,
-            message: "Claude Code settings not found".to_string(),
-            details: Some(settings_path.display().to_string()),
-            suggestion: Some("Install hook with: rch hook install".to_string()),
-            fixable: true,
-            fix_applied: false,
-            fix_message: None,
-        };
-    }
-
-    match read_config_capped(&settings_path) {
-        Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-            Ok(settings) => {
-                let has_hook = settings
-                    .get("hooks")
-                    .and_then(|h| h.get("PreToolUse"))
-                    .is_some();
-
-                if has_hook {
-                    CheckResult {
-                        category: "hooks".to_string(),
-                        name: "claude_code_hook".to_string(),
-                        status: CheckStatus::Pass,
-                        message: "Claude Code PreToolUse hook is installed".to_string(),
-                        details: Some(settings_path.display().to_string()),
-                        suggestion: None,
-                        fixable: false,
-                        fix_applied: false,
-                        fix_message: None,
-                    }
-                } else {
-                    CheckResult {
-                        category: "hooks".to_string(),
-                        name: "claude_code_hook".to_string(),
-                        status: CheckStatus::Warning,
-                        message: "Claude Code PreToolUse hook not configured".to_string(),
-                        details: Some(settings_path.display().to_string()),
-                        suggestion: Some("Install hook with: rch hook install".to_string()),
-                        fixable: true,
-                        fix_applied: false,
-                        fix_message: None,
-                    }
-                }
-            }
-            Err(e) => CheckResult {
-                category: "hooks".to_string(),
-                name: "claude_code_hook".to_string(),
-                status: CheckStatus::Fail,
-                message: "Could not parse Claude Code settings".to_string(),
-                details: Some(e.to_string()),
-                suggestion: None,
-                fixable: false,
-                fix_applied: false,
-                fix_message: None,
-            },
-        },
-        Err(e) => CheckResult {
-            category: "hooks".to_string(),
-            name: "claude_code_hook".to_string(),
-            status: CheckStatus::Fail,
-            message: "Could not read Claude Code settings".to_string(),
-            details: Some(e.to_string()),
-            suggestion: None,
-            fixable: false,
-            fix_applied: false,
-            fix_message: None,
-        },
+fn execution_routing_check(routing: &crate::commands::shim::ExecutionRoutingStatus) -> CheckResult {
+    CheckResult {
+        category: "hooks".to_string(),
+        name: "claude_code_hook".to_string(),
+        status: if routing.ready { CheckStatus::Pass } else { CheckStatus::Warning },
+        message: if routing.ready {
+            "Installed execution frontends resolve on this PATH; PreToolUse routing is retired"
+        } else {
+            "Execution-layer routing unavailable or shadowed on this PATH; installing a retired hook cannot fix it"
+        }.to_string(),
+        details: serde_json::to_string(routing).ok(),
+        suggestion: (!routing.ready).then(|| "Inspect `rch --json shim status` in the actual agent/login shell before explicitly activating the selected frontends".to_string()),
+        // Never let doctor --fix reactivate retired PreToolUse routing.
+        fixable: false,
+        fix_applied: false,
+        fix_message: None,
     }
 }
 
@@ -7046,7 +6965,7 @@ mod tests {
         assert_eq!(hook.code, ReliabilityReasonCode::HookNotInstalled);
         assert_eq!(
             hook.remediation_command.as_deref(),
-            Some("rch hook install")
+            Some("rch --json shim status")
         );
         // Absent config socket defaults to canonical => consistent.
         let socket = diags
@@ -8292,6 +8211,52 @@ mod tests {
         // Should always have details pointing to settings path
         assert!(result.details.is_some() || result.status == CheckStatus::Fail);
         // TEST PASS: check_claude_code_hook
+    }
+
+    #[test]
+    fn doctor_routing_health_requires_effective_frontends_and_cannot_install_a_hook() {
+        for intercepted in [false, true] {
+            let routing = crate::commands::shim::ExecutionRoutingStatus {
+                ready: intercepted,
+                scope: "Current process PATH only; login startup files were not executed".into(),
+                tools: vec![crate::commands::shim::ExecutionToolResolution {
+                    tool: "go".into(),
+                    shim: PathBuf::from("/private/home/.rch/shims/go"),
+                    installed: true,
+                    executable: true,
+                    resolved_path: Some(PathBuf::from(if intercepted {
+                        "/private/home/.rch/shims/go"
+                    } else {
+                        "/private/home/.local/bin/go"
+                    })),
+                    intercepted,
+                }],
+            };
+            let result = execution_routing_check(&routing);
+            assert_eq!(
+                result.status,
+                if intercepted {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Warning
+                }
+            );
+            assert!(
+                !result.fixable,
+                "doctor --fix must never install a retired hook"
+            );
+            let details: serde_json::Value =
+                serde_json::from_str(result.details.as_deref().unwrap()).unwrap();
+            assert_eq!(details["tools"][0]["intercepted"], intercepted);
+            assert!(details["scope"].as_str().unwrap().contains("login startup"));
+            assert!(
+                !result
+                    .suggestion
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("hook install")
+            );
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub fn detect_single_agent(kind: AgentKind) -> Result<Option<DetectedAgent>> {
         AgentKind::ClaudeCode => detect_claude_code(),
         AgentKind::GeminiCli => detect_gemini_cli(),
         AgentKind::CodexCli => detect_codex_cli(),
+        AgentKind::Antigravity => detect_antigravity(),
         AgentKind::Hermes => detect_hermes(),
         AgentKind::Cursor => detect_cursor(),
         AgentKind::ContinueDev => detect_continue_dev(),
@@ -100,6 +101,30 @@ fn detect_codex_cli() -> Result<Option<DetectedAgent>> {
         let agent = DetectedAgent::new(AgentKind::CodexCli)
             .with_detection_method(DetectionMethod::ConfigFile);
         return Ok(Some(agent));
+    }
+
+    Ok(None)
+}
+
+/// Detect Antigravity CLI (`agy`) installation.
+fn detect_antigravity() -> Result<Option<DetectedAgent>> {
+    for bin in ["agy", "antigravity"] {
+        if let Some(version) = get_command_version(bin, &["--version"]) {
+            return Ok(Some(
+                DetectedAgent::new(AgentKind::Antigravity)
+                    .with_version(version)
+                    .with_detection_method(DetectionMethod::PathLookup),
+            ));
+        }
+    }
+
+    if let Some(config_path) = AgentKind::Antigravity.default_config_path()
+        && (config_path.exists() || config_path.parent().is_some_and(|p| p.is_dir()))
+    {
+        return Ok(Some(
+            DetectedAgent::new(AgentKind::Antigravity)
+                .with_detection_method(DetectionMethod::ConfigFile),
+        ));
     }
 
     Ok(None)

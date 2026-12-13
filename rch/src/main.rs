@@ -1943,6 +1943,13 @@ impl HookAction {
 
 #[derive(Subcommand)]
 enum ShimAction {
+    /// Report routing for the actual tool invocation without executing it.
+    Decide {
+        #[arg(long)]
+        tool: String,
+        #[arg(num_args = 0.., trailing_var_arg = true)]
+        args: Vec<OsString>,
+    },
     /// Install (or refresh) the canonical cargo shim
     Install {
         /// Offload but allow local fallback under load (default is fail-closed:
@@ -1958,6 +1965,9 @@ enum ShimAction {
         /// Additional tool shims, comma-separated; use all for the supported set.
         #[arg(long, value_delimiter = ',')]
         tools: Vec<String>,
+        /// Wrap shadowing user-owned tool binaries under $HOME (such as ~/.local/bin/go).
+        #[arg(long)]
+        wrap_user_bins: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -2268,7 +2278,21 @@ fn base_log_level_for_cli(cli: &Cli) -> String {
         // Config will be loaded later only if we intercept a compilation command.
         "info".to_string()
     } else {
-        match config::load_config() {
+        // A decision query must not populate the ambient configuration cache.
+        // Resolve its logging policy without writes, just like decide_tool.
+        let config = if matches!(
+            cli.command,
+            Some(Commands::Shim {
+                action: ShimAction::Decide { .. }
+            })
+        ) {
+            env::current_dir()
+                .map_err(anyhow::Error::from)
+                .and_then(|cwd| config::load_config_for_cwd(&cwd))
+        } else {
+            config::load_config()
+        };
+        match config {
             Ok(cfg) => cfg.general.log_level,
             Err(_) => "info".to_string(),
         }
@@ -2486,6 +2510,14 @@ async fn run(args: Vec<OsString>) -> Result<()> {
     // Initialize logging - ALWAYS use stderr to keep stdout clean for hook JSON
     let base_level = base_log_level_for_cli(&cli);
     let mut log_config = LogConfig::from_env(&base_level).with_stderr();
+    if matches!(
+        cli.command,
+        Some(Commands::Shim {
+            action: ShimAction::Decide { .. }
+        })
+    ) {
+        log_config.file_path = None;
+    }
     if cli.verbose {
         log_config = log_config.with_level("debug");
     } else if cli.quiet {
@@ -2558,7 +2590,14 @@ async fn run(args: Vec<OsString>) -> Result<()> {
     }
 
     // Spawn background update check to warm cache (non-blocking)
-    update::spawn_update_check_if_needed();
+    if !matches!(
+        cli.command,
+        Some(Commands::Shim {
+            action: ShimAction::Decide { .. }
+        })
+    ) {
+        update::spawn_update_check_if_needed();
+    }
 
     // Create output context from CLI flags
     let format = resolve_output_format(cli.format.as_deref(), cli.json);
@@ -6991,10 +7030,16 @@ async fn handle_hook(action: HookAction, ctx: &OutputContext) -> Result<()> {
 
 async fn handle_shim(action: ShimAction, ctx: &OutputContext) -> Result<()> {
     match action {
+        ShimAction::Decide { tool, args } => {
+            let decision = invocation_cli::decide_tool(&tool, &args).await?;
+            ctx.json(&ApiResponse::ok("shim decide", decision))?;
+            Ok(())
+        }
         ShimAction::Install {
             allow_local_fallback,
             no_toolchains,
             tools,
+            wrap_user_bins,
             dry_run,
         } => {
             if tools.is_empty() {
@@ -7005,10 +7050,15 @@ async fn handle_shim(action: ShimAction, ctx: &OutputContext) -> Result<()> {
                     );
                     Ok(())
                 } else {
-                    commands::shim_install(!allow_local_fallback, !no_toolchains, ctx)
+                    commands::shim_install(!allow_local_fallback, !no_toolchains, ctx)?;
+                    if wrap_user_bins {
+                        let all = vec!["all".to_string()];
+                        commands::shim::install_tools_with_options(&all, true, false, ctx)?;
+                    }
+                    Ok(())
                 }
             } else {
-                commands::shim::install_tools(&tools, dry_run, ctx)
+                commands::shim::install_tools_with_options(&tools, wrap_user_bins, dry_run, ctx)
             }
         }
         ShimAction::Dispatch { tool, args } => invocation_cli::dispatch_tool(tool, args).await,

@@ -3053,6 +3053,18 @@ pub fn go_build_output(command: &str) -> Option<GoBuildOutput> {
 /// commands. Other file-producing test modes remain local until they have an
 /// equivalent contract; arbitrary subcommands are never offloaded here.
 fn classify_go(cmd: &str) -> Classification {
+    if let Some(words) = literal_compiler_words(cmd) {
+        let arguments = words.iter().skip(1).map(String::as_str).collect::<Vec<_>>();
+        if go_subcommand_index(&arguments).is_some_and(|index| index != 0) {
+            // Native mirror/artifact paths are relative to the dispatcher's
+            // cwd. The execution-layer shim uses a typed shared invocation
+            // with the Go-selected cwd instead; never misroute this spelling
+            // through the native mirror path.
+            return Classification::not_compilation(
+                "go -C requires a directory-aware shared invocation",
+            );
+        }
+    }
     let mut tokens = cmd.split_whitespace();
     // Skip the leading "go".
     tokens.next();
@@ -3144,6 +3156,32 @@ fn classify_go(cmd: &str) -> Classification {
         "vet" => Classification::compilation(CompilationKind::GoVet, 0.95, "go vet command"),
         _ => Classification::not_compilation("go subcommand is not a compilation command"),
     }
+}
+
+/// Locate Go's subcommand after its optional leading global `-C` flag.
+/// The directory is an opaque argument, never a shell fragment. Only this
+/// leading flag changes Go's working directory; later flags belong to the
+/// selected subcommand.
+#[must_use]
+pub fn go_subcommand_index(arguments: &[&str]) -> Option<usize> {
+    let first = *arguments.first()?;
+    let index = if first == "-C" {
+        if arguments
+            .get(1)
+            .is_none_or(|directory| directory.is_empty())
+        {
+            return None;
+        }
+        2
+    } else if let Some(directory) = first.strip_prefix("-C=") {
+        if directory.is_empty() {
+            return None;
+        }
+        1
+    } else {
+        0
+    };
+    arguments.get(index).map(|_| index)
 }
 
 /// Whether Cargo will build and verify a package archive without publishing it.
@@ -9433,6 +9471,29 @@ mod tests_go_and_typescript {
             kind_of("go test ./internal/robot ./internal/cli -run TestExitCode"),
             Some(CompilationKind::GoTest)
         );
+    }
+
+    #[test]
+    fn go_chdir_requires_directory_aware_shared_routing() {
+        for (arguments, index) in [
+            (vec!["test", "./..."], Some(0)),
+            (vec!["-C", "child dir", "test", "./..."], Some(2)),
+            (vec!["-C=child dir", "test"], Some(1)),
+            (vec!["-C", "child dir", "version"], Some(2)),
+            (vec!["-C", "child dir"], None),
+            (vec!["-C=", "test"], None),
+        ] {
+            assert_eq!(go_subcommand_index(&arguments), index);
+        }
+        for command in ["go -C 'child dir' test ./...", "go -C=project build ./..."] {
+            let classification = classify_command(command);
+            assert!(!classification.is_compilation);
+            assert!(
+                classification
+                    .reason
+                    .contains("directory-aware shared invocation")
+            );
+        }
     }
 
     #[test]

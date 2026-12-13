@@ -10,11 +10,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
-/// Return true when the given command-line invokes the `rch` binary.
+/// Return true only for an exactly owned standalone RCH hook executable.
 ///
 /// Parse shell quoting so paths containing spaces are recognized without
 /// claiming unrelated commands that merely mention RCH in their arguments.
 fn is_rch_hook_command(cmd: &str) -> bool {
+    if !is_static_standalone_command(cmd) {
+        return false;
+    }
     let Ok(words) = shell_words::split(cmd) else {
         return false;
     };
@@ -23,6 +26,15 @@ fn is_rch_hook_command(cmd: &str) -> bool {
             .file_name()
             .is_some_and(|name| name == "rch")
     })
+}
+
+/// Argv tokenization alone does not validate shell syntax. Preserve any mixed
+/// command, substitution, redirection, glob, comment or unknown argument rather
+/// than deleting shell actions that happen to start with an owned executable.
+fn is_static_standalone_command(command: &str) -> bool {
+    !command.contains([
+        '$', '`', ';', '&', '|', '<', '>', '(', ')', '{', '}', '[', ']', '*', '?', '#', '\n', '\r',
+    ]) && shell_words::split(command).is_ok_and(|words| words.len() == 1)
 }
 
 /// Reject links (including dangling ones) and special files before reading or
@@ -104,12 +116,11 @@ fn validate_pre_tool_settings(settings: &Value) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("PreToolUse is not an array"))?;
             for group in groups {
                 anyhow::ensure!(group.is_object(), "PreToolUse entry is not an object");
-                // Accept the old RCH-owned entry only so it can be repaired.
+                // Preserve the old standalone command shape too. Ownership is
+                // checked separately; mixed and unrelated commands stay intact.
                 if group.get("matcher").is_none()
-                    && group
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_rch_hook_command)
+                    && group.get("hooks").is_none()
+                    && group.get("command").and_then(Value::as_str).is_some()
                 {
                     continue;
                 }
@@ -135,7 +146,36 @@ fn is_owned_handler(handler: &Value) -> bool {
             .is_some_and(is_rch_hook_command)
 }
 
-/// Remove only owned handlers, not their unrelated siblings or group metadata.
+fn is_retirable_pre_tool_handler(handler: &Value) -> bool {
+    is_owned_handler(handler) || is_legacy_handler(handler)
+}
+
+fn is_standalone_pre_tool_handler(group: &Value) -> bool {
+    group.get("matcher").is_none()
+        && group.get("hooks").is_none()
+        && group.get("type").is_none_or(|kind| kind == "command")
+        && group
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| is_rch_hook_command(command) || is_legacy_hook_command(command))
+}
+
+fn has_retirable_pre_tool_handlers(settings: &Value) -> bool {
+    settings
+        .pointer("/hooks/PreToolUse")
+        .and_then(Value::as_array)
+        .is_some_and(|groups| {
+            groups.iter().any(|group| {
+                group
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|handlers| handlers.iter().any(is_retirable_pre_tool_handler))
+                    || is_standalone_pre_tool_handler(group)
+            })
+        })
+}
+
+/// Remove only owned/legacy RCH handlers, not their unrelated siblings or group metadata.
 fn remove_pre_tool_handlers(settings: &mut Value) {
     if let Some(groups) = settings
         .pointer_mut("/hooks/PreToolUse")
@@ -144,14 +184,10 @@ fn remove_pre_tool_handlers(settings: &mut Value) {
         groups.retain_mut(|group| {
             if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
                 let before = handlers.len();
-                handlers.retain(|handler| !is_owned_handler(handler));
+                handlers.retain(|handler| !is_retirable_pre_tool_handler(handler));
                 return before == handlers.len() || !handlers.is_empty();
             }
-            !(group.get("matcher").is_none()
-                && group
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_rch_hook_command))
+            !is_standalone_pre_tool_handler(group)
         });
     }
 }
@@ -180,10 +216,11 @@ fn pre_tool_hook_status(settings: &Value) -> HookStatus {
                     valid += 1;
                 }
             }
-        } else if group
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(is_rch_hook_command)
+        } else if is_standalone_pre_tool_handler(group)
+            && group
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(is_rch_hook_command)
         {
             owned += 1;
         }
@@ -275,18 +312,17 @@ fn is_legacy_handler(handler: &Value) -> bool {
     handler
         .get("command")
         .and_then(Value::as_str)
-        .is_some_and(|command| {
-            shell_words::split(command).is_ok_and(|words| {
-                // Refuse shell programs/pipelines, env wrappers and extra arguments:
-                // the deployed adapter is invoked as one quoted executable path.
-                words.len() == 1
-                    && std::path::Path::new(&words[0])
-                        .file_name()
-                        .is_some_and(|name| {
-                            name == "remote-test-codex-hook-bootstrap"
-                                || name == "remote-test-codex-hook"
-                        })
-            })
+        .is_some_and(is_legacy_hook_command)
+}
+
+fn is_legacy_hook_command(command: &str) -> bool {
+    is_static_standalone_command(command)
+        && shell_words::split(command).is_ok_and(|words| {
+            std::path::Path::new(&words[0])
+                .file_name()
+                .is_some_and(|name| {
+                    name == "remote-test-codex-hook-bootstrap" || name == "remote-test-codex-hook"
+                })
         })
 }
 
@@ -300,6 +336,11 @@ fn has_legacy_handlers(settings: &Value) -> bool {
                     .get("hooks")
                     .and_then(Value::as_array)
                     .is_some_and(|handlers| handlers.iter().any(is_legacy_handler))
+                    || (is_standalone_pre_tool_handler(group)
+                        && group
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_legacy_hook_command))
             })
         })
 }
@@ -318,6 +359,8 @@ struct HookMigration {
     version: u32,
     rolled_back: bool,
     removed: Vec<RemovedHandlers>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    standalone: Vec<(usize, Value)>,
     added: Option<Value>,
 }
 
@@ -349,14 +392,20 @@ fn migration_settings_path(kind: AgentKind) -> Result<PathBuf> {
     match kind {
         AgentKind::ClaudeCode => claude_code_settings_path(),
         AgentKind::CodexCli => codex_cli_config_path(),
-        _ => anyhow::bail!("Legacy migration supports claude-code, codex-cli and hermes only"),
+        _ => anyhow::bail!(
+            "Hook migration supports claude-code, codex-cli, antigravity and hermes only"
+        ),
     }
     .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))
 }
 
-/// Preview or apply an explicitly requested legacy migration. No runtime restart
-/// or generic PATH activation is performed; the caller stages those separately.
+/// Preview or apply an explicitly requested PreToolUse hook retirement to
+/// execution-layer routing. No runtime restart or generic PATH activation is
+/// performed; the caller stages those separately.
 pub fn migrate_hook(kind: AgentKind, dry_run: bool) -> Result<IdempotentResult> {
+    if kind == AgentKind::Antigravity {
+        return Ok(IdempotentResult::Unchanged);
+    }
     if kind == AgentKind::Hermes {
         return migrate_hermes_at_path(&hermes_plugin_path()?, dry_run, false);
     }
@@ -365,6 +414,9 @@ pub fn migrate_hook(kind: AgentKind, dry_run: bool) -> Result<IdempotentResult> 
 
 /// Undo only this migration's owned changes, preserving subsequent user edits.
 pub fn rollback_hook(kind: AgentKind, dry_run: bool) -> Result<IdempotentResult> {
+    if kind == AgentKind::Antigravity {
+        return Ok(IdempotentResult::Unchanged);
+    }
     if kind == AgentKind::Hermes {
         return migrate_hermes_at_path(&hermes_plugin_path()?, dry_run, true);
     }
@@ -377,41 +429,46 @@ fn migrate_pre_tool_at_path(path: &std::path::Path, dry_run: bool) -> Result<Ide
     let journal_path = migration_journal(path)?;
     if settings_metadata(&journal_path)?.is_some() {
         let journal: HookMigration = serde_json::from_value(read_json_settings(&journal_path)?)?;
-        anyhow::ensure!(journal.version == 1, "Unknown migration journal version");
+        anyhow::ensure!(
+            matches!(journal.version, 1..=3),
+            "Unknown migration journal version"
+        );
         if !journal.rolled_back {
-            if !has_legacy_handlers(&before)
-                && pre_tool_hook_status(&before) == HookStatus::Installed
-            {
+            if matches!(journal.version, 2 | 3) && !has_retirable_pre_tool_handlers(&before) {
                 return Ok(IdempotentResult::Unchanged);
             }
             anyhow::bail!("Migration journal already exists; run agents rollback before retrying");
         }
     }
-    if !has_legacy_handlers(&before) {
+    if !has_retirable_pre_tool_handlers(&before) {
         return Ok(IdempotentResult::Unchanged);
     }
-    anyhow::ensure!(
-        pre_tool_hook_status(&before) == HookStatus::NotInstalled,
-        "Disable existing RCH hooks before migrating legacy routing (rollback must not restore duplicate routing)"
-    );
     let mut after = before.clone();
     let mut removed = Vec::new();
     let groups = after
         .pointer_mut("/hooks/PreToolUse")
         .and_then(Value::as_array_mut)
-        .expect("legacy handlers require groups");
+        .expect("retirable handlers require groups");
+    let standalone = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| is_standalone_pre_tool_handler(group))
+        .map(|(index, group)| (index, group.clone()))
+        .collect::<Vec<_>>();
     for (index, group) in groups.iter_mut().enumerate() {
         let metadata = group_metadata(group);
-        let handlers = group["hooks"].as_array_mut().expect("validated handlers");
+        let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            continue;
+        };
         let owned: Vec<_> = handlers
             .iter()
             .enumerate()
-            .filter(|(_, handler)| is_legacy_handler(handler))
+            .filter(|(_, handler)| is_retirable_pre_tool_handler(handler))
             .map(|(index, handler)| (index, handler.clone()))
             .collect();
         if !owned.is_empty() {
-            handlers.retain(|handler| !is_legacy_handler(handler));
-            // Keep even empty groups, so group metadata and positions survive.
+            handlers.retain(|handler| !is_retirable_pre_tool_handler(handler));
+            // Keep even empty groups, so group metadata and positions survive for rollback.
             removed.push(RemovedHandlers {
                 index,
                 metadata,
@@ -419,30 +476,27 @@ fn migrate_pre_tool_at_path(path: &std::path::Path, dry_run: bool) -> Result<Ide
             });
         }
     }
-    let added = if pre_tool_hook_status(&before) == HookStatus::NotInstalled {
-        let group = serde_json::json!({"matcher": "Bash", "hooks": [{"type": "command",
-            "command": installed_hook_command()}]});
-        groups.push(group.clone());
-        Some(group)
-    } else {
-        None
-    };
+    groups.retain(|group| !is_standalone_pre_tool_handler(group));
     if dry_run {
         return Ok(IdempotentResult::WouldChange(format!(
-            "Would replace {} exact legacy handler(s) in {}; journal {}; no restart or PATH change",
+            "Would retire {} RCH/legacy PreToolUse handler(s) in {}; journal {}; unrelated hooks preserved",
             removed
                 .iter()
                 .map(|group| group.handlers.len())
-                .sum::<usize>(),
+                .sum::<usize>()
+                + standalone.len(),
             path.display(),
             journal_path.display()
         )));
     }
     let journal = HookMigration {
-        version: 1,
+        // Version 3 includes obsolete standalone entries. Older binaries must
+        // refuse this journal rather than silently losing them on rollback.
+        version: 3,
         rolled_back: false,
         removed,
-        added,
+        standalone,
+        added: None,
     };
     // Persist recovery intent before the one atomic settings switch. A crash
     // before or after the switch is recoverable by the same rollback operation.
@@ -457,7 +511,10 @@ fn rollback_pre_tool_at_path(path: &std::path::Path, dry_run: bool) -> Result<Id
         return Ok(IdempotentResult::Unchanged);
     }
     let mut journal: HookMigration = serde_json::from_value(read_json_settings(&journal_path)?)?;
-    anyhow::ensure!(journal.version == 1, "Unknown migration journal version");
+    anyhow::ensure!(
+        matches!(journal.version, 1..=3),
+        "Unknown migration journal version"
+    );
     if journal.rolled_back {
         return Ok(IdempotentResult::Unchanged);
     }
@@ -506,15 +563,44 @@ fn rollback_pre_tool_at_path(path: &std::path::Path, dry_run: bool) -> Result<Id
             );
         }
     }
-    // A separately added RCH handler must not coexist with restored legacy
-    // routing, even if our exact handler was still present and removed above.
+    // A separately added RCH handler must not coexist with restored handlers.
+    let restored_set: Vec<&Value> = journal
+        .removed
+        .iter()
+        .flat_map(|g| g.handlers.iter().map(|(_, h)| h))
+        .collect();
     anyhow::ensure!(
-        groups.iter().all(|group| group
-            .get("hooks")
-            .and_then(Value::as_array)
-            .is_none_or(|handlers| !handlers.iter().any(is_owned_handler))),
+        groups.iter().all(
+            |group| group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .is_none_or(|handlers| {
+                    !handlers
+                        .iter()
+                        .any(|h| is_owned_handler(h) && !restored_set.contains(&h))
+                })
+        ),
         "Additional RCH handlers added after migration; refusing duplicate-routing rollback"
     );
+    // Nested groups were journaled in the original array. Put standalone
+    // entries back first so equal-metadata groups keep those original indices.
+    // Without this, a removed entry before A and B shifts A onto B's position
+    // and can restore A's handlers into B before the next match refuses.
+    if !journal.standalone.is_empty() {
+        let already_restored = journal
+            .standalone
+            .iter()
+            .all(|(index, entry)| groups.get(*index) == Some(entry));
+        if !already_restored {
+            anyhow::ensure!(
+                !groups.iter().any(is_standalone_pre_tool_handler),
+                "Standalone RCH handlers changed or moved; refusing ambiguous rollback"
+            );
+            for (index, entry) in &journal.standalone {
+                groups.insert((*index).min(groups.len()), entry.clone());
+            }
+        }
+    }
     for removed in &journal.removed {
         let matches: Vec<_> = groups
             .iter()
@@ -534,16 +620,14 @@ fn rollback_pre_tool_at_path(path: &std::path::Path, dry_run: bool) -> Result<Id
         let handlers = groups[index]["hooks"]
             .as_array_mut()
             .expect("validated handlers");
-        // Atomic publication means recovery sees either all the old handlers or
-        // none. Preserve their multiplicity (legacy installs may contain duplicates).
         let already_restored = removed
             .handlers
             .iter()
             .all(|(position, handler)| handlers.get(*position) == Some(handler));
         if !already_restored {
             anyhow::ensure!(
-                !handlers.iter().any(is_legacy_handler),
-                "Legacy handlers changed or moved; refusing ambiguous rollback"
+                !handlers.iter().any(is_retirable_pre_tool_handler),
+                "Owned/legacy handlers changed or moved; refusing ambiguous rollback"
             );
             for (position, handler) in &removed.handlers {
                 handlers.insert((*position).min(handlers.len()), handler.clone());
@@ -552,7 +636,7 @@ fn rollback_pre_tool_at_path(path: &std::path::Path, dry_run: bool) -> Result<Id
     }
     if dry_run {
         return Ok(IdempotentResult::WouldChange(format!(
-            "Would restore owned legacy handlers in {}; unrelated settings retained",
+            "Would restore retired PreToolUse handlers in {}; unrelated settings retained",
             path.display()
         )));
     }
@@ -1336,7 +1420,7 @@ mod tests {
         ));
         let mut current = read_json_settings(&path).unwrap();
         assert!(!has_legacy_handlers(&current));
-        assert_eq!(pre_tool_hook_status(&current), HookStatus::Installed);
+        assert_eq!(pre_tool_hook_status(&current), HookStatus::NotInstalled);
         assert!(matches!(
             migrate_pre_tool_at_path(&path, false).unwrap(),
             IdempotentResult::Unchanged
@@ -1345,7 +1429,7 @@ mod tests {
         current["hooks"]["PreToolUse"][0]["hooks"]
             .as_array_mut()
             .unwrap()
-            .push(serde_json::json!({"type": "command", "command": "later-audit"}));
+            .push(serde_json::json!({"type": "command", "command": "rtk hook claude"}));
         std::fs::write(&path, serde_json::to_vec(&current).unwrap()).unwrap();
         rollback_pre_tool_at_path(&path, true).unwrap();
         assert_eq!(read_json_settings(&path).unwrap(), current);
@@ -1369,14 +1453,218 @@ mod tests {
     }
 
     #[test]
-    fn rollback_refuses_changed_owned_handler_and_recovers_uncommitted_intent() {
+    fn migration_and_uninstall_preserve_mixed_commands_byte_for_byte() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hooks.json");
-        let original = legacy_fixture();
+        let mixed_commands = [
+            "rch && audit",
+            "rch;touch /tmp/audit",
+            "rch\naudit",
+            "rch | audit",
+            "rch > audit.log",
+            "rch --unowned-argument",
+            "remote-test-codex-hook-bootstrap && audit",
+            "remote-test-codex-hook; audit",
+            "$(audit)/rch",
+            "\"$(audit)/rch\"",
+            "`audit`/remote-test-codex-hook",
+            "'/broken path/rch",
+        ];
+        let preserved = mixed_commands
+            .iter()
+            .map(|command| serde_json::json!({"type": "command", "command": command}))
+            .collect::<Vec<_>>();
+        let mut handlers = preserved.clone();
+        for command in [
+            "'/opt/rch tools/rch'",
+            "remote-test-codex-hook-bootstrap",
+            "'/opt/old tools/remote-test-codex-hook'",
+        ] {
+            handlers.push(serde_json::json!({"type": "command", "command": command}));
+        }
+        let original = serde_json::json!({"unrelated": true, "hooks": {
+            "PreToolUse": [{"matcher": "Bash", "custom": 42, "hooks": handlers}],
+            "Stop": [{"type": "command", "command": "rch"}]
+        }});
+        let mut expected = original.clone();
+        expected["hooks"]["PreToolUse"][0]["hooks"] = serde_json::json!(preserved);
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let original_bytes = std::fs::read(&path).unwrap();
+
+        assert!(matches!(
+            migrate_pre_tool_at_path(&path, true).unwrap(),
+            IdempotentResult::WouldChange(_)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        assert!(matches!(
+            migrate_pre_tool_at_path(&path, false).unwrap(),
+            IdempotentResult::Changed
+        ));
+        assert_eq!(read_json_settings(&path).unwrap(), expected);
+        assert_eq!(pre_tool_hook_status(&expected), HookStatus::NotInstalled);
+        assert!(matches!(
+            rollback_pre_tool_at_path(&path, false).unwrap(),
+            IdempotentResult::Changed
+        ));
+        assert_eq!(read_json_settings(&path).unwrap(), original);
+        assert!(matches!(
+            uninstall_pre_tool_hook_at_path(&path, false).unwrap(),
+            IdempotentResult::Changed
+        ));
+        assert_eq!(read_json_settings(&path).unwrap(), expected);
+        assert!(matches!(
+            uninstall_pre_tool_hook_at_path(&path, false).unwrap(),
+            IdempotentResult::Unchanged
+        ));
+    }
+
+    #[test]
+    fn migration_journals_standalone_entries_without_losing_mixed_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        let original = serde_json::json!({"hooks": {"PreToolUse": [
+            {"command": "rch", "description": "old standalone"},
+            {"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "rch"},
+                {"type": "command", "command": "audit"}
+            ]},
+            {"command": "remote-test-codex-hook-bootstrap", "timeout": 20},
+            {"command": "rch && audit", "description": "preserve"},
+            {"type": "prompt", "command": "rch", "prompt": "preserve"}
+        ]}});
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        migrate_pre_tool_at_path(&path, false).unwrap();
+        let migrated = read_json_settings(&path).unwrap();
+        assert_eq!(pre_tool_hook_status(&migrated), HookStatus::NotInstalled);
+        assert_eq!(
+            migrated,
+            serde_json::json!({"hooks": {"PreToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "audit"}]},
+                {"command": "rch && audit", "description": "preserve"},
+                {"type": "prompt", "command": "rch", "prompt": "preserve"}
+            ]}})
+        );
+        assert!(matches!(
+            migrate_pre_tool_at_path(&path, false).unwrap(),
+            IdempotentResult::Unchanged
+        ));
+        rollback_pre_tool_at_path(&path, false).unwrap();
+        assert_eq!(read_json_settings(&path).unwrap(), original);
+        assert!(matches!(
+            rollback_pre_tool_at_path(&path, false).unwrap(),
+            IdempotentResult::Unchanged
+        ));
+    }
+
+    #[test]
+    fn rollback_restores_standalone_positions_before_equal_metadata_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        let original = serde_json::json!({"hooks": {"PreToolUse": [
+            {"command": "rch", "description": "preceding"},
+            {"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "/opt/a/rch"},
+                {"type": "command", "command": "audit-a"}
+            ]},
+            {"command": "remote-test-codex-hook-bootstrap", "description": "interspersed"},
+            {"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "audit-b"},
+                {"type": "command", "command": "/opt/b/rch"}
+            ]},
+            {"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "/opt/c/rch"},
+                {"type": "command", "command": "audit-c"}
+            ]}
+        ]}});
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        migrate_pre_tool_at_path(&path, false).unwrap();
+        let mut migrated = read_json_settings(&path).unwrap();
+        migrated["unrelated-later-setting"] = serde_json::json!({"retained": true});
+        let later_handler = serde_json::json!({"type": "command", "command": "audit-b-later"});
+        migrated["hooks"]["PreToolUse"][1]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(later_handler.clone());
+        std::fs::write(&path, serde_json::to_vec(&migrated).unwrap()).unwrap();
+        let migrated_bytes = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            rollback_pre_tool_at_path(&path, true).unwrap(),
+            IdempotentResult::WouldChange(_)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), migrated_bytes);
+        rollback_pre_tool_at_path(&path, false).unwrap();
+
+        let mut expected = original;
+        expected["unrelated-later-setting"] = serde_json::json!({"retained": true});
+        expected["hooks"]["PreToolUse"][3]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(later_handler);
+        assert_eq!(read_json_settings(&path).unwrap(), expected);
+        assert!(matches!(
+            rollback_pre_tool_at_path(&path, false).unwrap(),
+            IdempotentResult::Unchanged
+        ));
+    }
+
+    #[test]
+    fn rollback_refuses_moved_standalone_entries_without_writing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        let original = serde_json::json!({"hooks": {"PreToolUse": [
+            {"command": "rch", "description": "owned"},
+            {"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "/opt/a/rch"},
+                {"type": "command", "command": "audit"}
+            ]}
+        ]}});
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        migrate_pre_tool_at_path(&path, false).unwrap();
+        let mut changed = read_json_settings(&path).unwrap();
+        changed["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .push(original["hooks"]["PreToolUse"][0].clone());
+        std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        for dry_run in [true, false] {
+            let error = rollback_pre_tool_at_path(&path, dry_run).unwrap_err();
+            assert!(error.to_string().contains("changed or moved"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn rollback_refuses_additional_rch_handler_and_recovers_uncommitted_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        let original = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [
+                        {"type": "command", "command": "/opt/rch/bin/rch"},
+                        {"type": "command", "command": "rtk hook claude"}
+                    ]
+                }]
+            }
+        });
         std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
         migrate_pre_tool_at_path(&path, false).unwrap();
         let mut current = read_json_settings(&path).unwrap();
-        current["hooks"]["PreToolUse"][1]["hooks"][0]["timeout"] = serde_json::json!(999);
+        assert_eq!(pre_tool_hook_status(&current), HookStatus::NotInstalled);
+        assert_eq!(
+            current["hooks"]["PreToolUse"][0]["hooks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // Injecting another RCH handler after retirement blocks ambiguous rollback.
+        current["hooks"]["PreToolUse"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "command", "command": "rch"}));
         std::fs::write(&path, serde_json::to_vec(&current).unwrap()).unwrap();
         assert!(rollback_pre_tool_at_path(&path, false).is_err());
         assert_eq!(read_json_settings(&path).unwrap(), current);
@@ -1474,9 +1762,9 @@ mod tests {
     }
 
     #[test]
-    fn is_rch_hook_command_matches_with_args() {
-        assert!(is_rch_hook_command("rch --some-flag"));
-        assert!(is_rch_hook_command("/opt/rch/bin/rch --verbose arg"));
+    fn is_rch_hook_command_preserves_unknown_arguments() {
+        assert!(!is_rch_hook_command("rch --some-flag"));
+        assert!(!is_rch_hook_command("/opt/rch/bin/rch --verbose arg"));
     }
 
     #[test]
@@ -1504,7 +1792,8 @@ mod tests {
     #[test]
     fn quoted_hook_paths_and_unrelated_commands() {
         assert!(is_rch_hook_command("'/opt/my tools/rch'"));
-        assert!(is_rch_hook_command("\"/opt/my tools/rch\" --verbose"));
+        assert!(is_rch_hook_command("\"/opt/my tools/rch\""));
+        assert!(!is_rch_hook_command("\"/opt/my tools/rch\" --verbose"));
         assert!(!is_rch_hook_command("'/opt/my tools/rch"));
         assert!(!is_rch_hook_command("printf rch"));
         assert!(!is_rch_hook_command("remote-test-codex-hook-bootstrap"));

@@ -744,6 +744,12 @@ fn family(words: &[Word], depth: usize) -> bool {
         if exe == "cargo" && sub_values.first().is_some_and(|v| v.starts_with('+')) {
             sub_values = &sub_values[1..];
         }
+        if exe == "go" {
+            let Some(index) = rch_common::patterns::go_subcommand_index(sub_values) else {
+                return false;
+            };
+            sub_values = &sub_values[index..];
+        }
         let Some(&sub) = sub_values.first() else {
             return false;
         };

@@ -15,6 +15,37 @@ use std::time::Duration;
 const MONITOR_INTERVAL: Duration = Duration::from_millis(250);
 const TERMINATION_GRACE: Duration = Duration::from_secs(1);
 
+const CACHE_PATHS: &[(&str, &str)] = &[
+    ("HOME", "home"),
+    ("TMPDIR", "tmp"),
+    ("TMP", "tmp"),
+    ("TEMP", "tmp"),
+    ("GOTMPDIR", "tmp/go"),
+    ("GOCACHE", "go-build"),
+    ("GOMODCACHE", "go-mod"),
+    ("XDG_CACHE_HOME", "xdg"),
+    ("XDG_CONFIG_HOME", "config"),
+    ("XDG_DATA_HOME", "data"),
+    ("XDG_STATE_HOME", "state"),
+    ("NPM_CONFIG_CACHE", "npm"),
+    ("npm_config_cache", "npm"),
+    ("BUN_INSTALL_CACHE_DIR", "bun"),
+    ("UV_CACHE_DIR", "uv"),
+    ("PIP_CACHE_DIR", "pip"),
+    ("CARGO_HOME", "cargo"),
+    ("CARGO_TARGET_DIR", "cargo-target"),
+];
+
+/// Environment keys owned by the local fallback guard rather than imported from
+/// worker-side `[environment.remote]` defaults.
+pub(crate) fn is_guard_owned_env_key(key: &str) -> bool {
+    CACHE_PATHS.iter().any(|(owned, _)| *owned == key)
+        || matches!(
+            key,
+            "BASH_ENV" | "ENV" | "RCH_GUARDED_LOCAL" | "RCH_LOCAL_LEASE"
+        )
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalGuardConfig {
     pub root: PathBuf,
@@ -218,27 +249,6 @@ mod linux {
         descendants_quiesced: bool,
         detail: Option<String>,
     }
-
-    const CACHE_PATHS: &[(&str, &str)] = &[
-        ("HOME", "home"),
-        ("TMPDIR", "tmp"),
-        ("TMP", "tmp"),
-        ("TEMP", "tmp"),
-        ("GOTMPDIR", "tmp/go"),
-        ("GOCACHE", "go-build"),
-        ("GOMODCACHE", "go-mod"),
-        ("XDG_CACHE_HOME", "xdg"),
-        ("XDG_CONFIG_HOME", "config"),
-        ("XDG_DATA_HOME", "data"),
-        ("XDG_STATE_HOME", "state"),
-        ("NPM_CONFIG_CACHE", "npm"),
-        ("npm_config_cache", "npm"),
-        ("BUN_INSTALL_CACHE_DIR", "bun"),
-        ("UV_CACHE_DIR", "uv"),
-        ("PIP_CACHE_DIR", "pip"),
-        ("CARGO_HOME", "cargo"),
-        ("CARGO_TARGET_DIR", "cargo-target"),
-    ];
 
     struct OwnedSupervisor {
         child: Option<Child>,
@@ -639,12 +649,7 @@ mod linux {
 
     fn validate_environment(invocation: &InvocationOptions) -> Result<()> {
         for key in invocation.env.keys() {
-            if CACHE_PATHS.iter().any(|(owned, _)| key == owned)
-                || matches!(
-                    key.as_str(),
-                    "BASH_ENV" | "ENV" | "RCH_GUARDED_LOCAL" | "RCH_LOCAL_LEASE"
-                )
-            {
+            if super::is_guard_owned_env_key(key) {
                 bail!("guard owns environment variable {key}; command was not executed");
             }
         }
@@ -765,7 +770,7 @@ mod linux {
             // arrive over the dedicated pty-out.sock stream instead.
             command.stdout(Stdio::null()).stderr(Stdio::null());
         }
-        for (key, subdir) in CACHE_PATHS {
+        for (key, subdir) in super::CACHE_PATHS {
             let path = lease_path.join(subdir);
             std::fs::create_dir_all(&path)?;
             command.env(key, path);

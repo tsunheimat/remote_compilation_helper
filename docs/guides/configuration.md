@@ -30,6 +30,33 @@ profile presets (via `RCH_PROFILE`), but the current `rch` loader only applies
 user/project config + env overrides. Verify your effective values with
 `rch config show --sources`.
 
+## Shim bridge routing decisions
+
+An existing bridge can query the actual invocation with
+`rch --json shim decide --tool TOOL -- ORIGINAL_ARGV...`. Preserve the caller's
+cwd and environment, set `RCH_SHIM_REAL_TOOL` to the selected absolute tool path,
+and query as a child with stdin from `/dev/null`. This uses the Rust in-process planner
+and the product configuration loader, including the nearest ancestor project
+override through the Git root. It does not execute a workload or acquire a lease.
+
+Require exit zero and one JSON envelope with `api_version="1.0"`,
+`command="shim decide"`, `success=true`, and `data.schema_version=1`.
+`data.action="ordinary_local"` lets the original caller unset
+`RCH_SHIM_REAL_TOOL` and exec the selected tool with untouched argv.
+`data.action="controller"` routes the original shim dispatch through the
+controller. Recognized workloads remain controller-owned when excluded by an
+allowlist, disabled, or forced local. An empty hook rewrite is not an ordinary
+execution decision.
+
+The returned `cwd` and `effective_policy` fields (`enabled`, `force_local`,
+`force_remote`, `execution_allowlist`, `allow_local_fallback`) describe routing;
+they are not an admission grant. Reject failed, malformed, or unknown responses
+without a permissive fallback. Non-UTF-8 workload arguments, NUL, and commands
+over the 65,536-byte quoted UTF-8 bound cannot receive an ordinary decision.
+A leading informational option retains the opaque-argument exception. Do not
+export a global shim bypass to ordinary child processes. Restoring this interface
+does not require generating or installing a new host bridge script.
+
 ## Hook/CLI Config File (`config.toml`)
 
 Location:
