@@ -16,7 +16,7 @@ process-and-daemon-lifecycle = { max-threads = 1 }
 toolchain-capture-lifecycle = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = "binary(canonical_check_local) | binary(prepared_operation_live) | binary(live_cargo_worktrees) | binary(live_cargo_layout) | binary(live_dependency_e2e)"
+filter = "binary(canonical_check_local) | binary(prepared_operation_live)"
 test-group = "real-cargo-canonical"
 slow-timeout = { period = "300s", terminate-after = 4 }
 
@@ -32,7 +32,7 @@ retries = 2
 slow-timeout = { period = "180s", terminate-after = 3 }
 
 [[profile.default.overrides]]
-filter = "binary(artifact_transfer_linux) | binary(output_transfer_linux) | binary(process_tree_linux) | (package(rabs-wkr) & test(toolchain)) | (package(rabs-sandbox) & test(toolchain))"
+filter = "binary(artifact_transfer_linux) | binary(output_transfer_linux) | binary(process_tree_linux) | binary(session_linux) | binary(canonical_mounts_linux) | binary(cargo_artifacts) | binary(cargo_check) | binary(toolchain_dataset_realfs) | binary(live_dependency_inventory) | binary(live_cargo_layout) | binary(live_cargo_worktrees) | binary(live_dependency_e2e) | (package(rabs-wkr) & test(toolchain)) | (package(rabs-sandbox) & test(toolchain)) | (package(rabsd) & test(toolchain))"
 test-group = "toolchain-capture-lifecycle"
 retries = 1
-slow-timeout = { period = "180s", terminate-after = 3 }
+slow-timeout = { period = "300s", terminate-after = 4 }

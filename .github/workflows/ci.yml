@@ -325,7 +325,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
-      CARGO_BUILD_JOBS: ${{ runner.os == 'Linux' && '2' || '4' }}
+      CARGO_BUILD_JOBS: ${{ startsWith(matrix.name, 'linux-') && '2' || '4' }}
       CARGO_PROFILE_DEV_DEBUG: ${{ startsWith(matrix.name, 'linux-') && '0' || '1' }}
       CARGO_PROFILE_TEST_DEBUG: ${{ startsWith(matrix.name, 'linux-') && '0' || '1' }}
       RCH_WKR_BIN: ${{ github.workspace }}/target/debug/rch-wkr
@@ -478,7 +478,50 @@ jobs:
           fi
 
           rch_workspace_status=0
-          cargo nextest run --locked --no-fail-fast ${{ matrix.cargo_args }} 2>&1 | tee target/test-logs/workspace-tests.log || rch_workspace_status=$?
+          if [[ "$pkg_args" == *"--workspace"* || " $pkg_args " == *" -p rabs-wrap "* ]]; then
+            if [[ "$pkg_args" != *"--workspace"* && " $pkg_args " != *" -p rabsd "* ]]; then
+              cargo build --locked -p rabsd --bin rabsd --target-dir "$GITHUB_WORKSPACE/target" || rch_workspace_status=$?
+            fi
+          fi
+          binaries_meta="$RUNNER_TEMP/nextest-binaries-metadata.json"
+          if (( rch_workspace_status == 0 )); then
+            # shellcheck disable=SC2086
+            cargo nextest list --locked $pkg_args --list-type binaries-only --message-format json > "$binaries_meta" || rch_workspace_status=$?
+          fi
+          if (( rch_workspace_status == 0 )) && [[ "$pkg_args" == *"--workspace"* || " $pkg_args " == *" -p rabs-wrap "* ]]; then
+            for rabs_bin in rabs-wrap rabsd; do
+              if [[ ! -x "$GITHUB_WORKSPACE/target/debug/$rabs_bin" ]]; then
+                cargo build --locked -p "$rabs_bin" --bin "$rabs_bin" --target-dir "$GITHUB_WORKSPACE/target" || rch_workspace_status=$?
+              fi
+            done
+            if (( rch_workspace_status == 0 )); then
+              rabs_manifest="$RUNNER_TEMP/rabs-test-binaries.json"
+              python3 - "$GITHUB_WORKSPACE" "$rabs_manifest" <<'PY' || rch_workspace_status=$?
+          import hashlib, json, os, pathlib, sys
+          ws = pathlib.Path(sys.argv[1]).resolve()
+          out = pathlib.Path(sys.argv[2])
+          def entry(name):
+              p = (ws / 'target' / 'debug' / name).resolve()
+              data = p.read_bytes()
+              return {'path': str(p), 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}
+          manifest = {
+              'schema': 'rabs.test-binaries',
+              'version': 1,
+              'workspace_root': str(ws),
+              'rabs-wrap': entry('rabs-wrap'),
+              'rabsd': entry('rabsd'),
+          }
+          fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, 'w', encoding='utf-8') as f:
+              json.dump(manifest, f)
+          PY
+              export RABS_TEST_BINARIES="$rabs_manifest"
+            fi
+          fi
+          if (( rch_workspace_status == 0 )); then
+            cargo nextest run --binaries-metadata "$binaries_meta" --no-fail-fast 2>&1 | tee target/test-logs/workspace-tests.log || rch_workspace_status=$?
+          fi
+          unset RABS_TEST_BINARIES
           rch_doctest_status=0
           doc_args="${{ matrix.doc_args }}"
           if [[ -n "$doc_args" ]]; then
