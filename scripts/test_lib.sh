@@ -49,7 +49,7 @@ init_test_log() {
     local safe_name
     safe_name="$(echo "$TEST_LOG_NAME" | tr '/:' '_')"
 
-    local log_dir="${PROJECT_ROOT:-$(pwd)}/target/test-logs"
+    local log_dir="${RCH_TEST_LOGS_DIR:-${PROJECT_ROOT:-$(pwd)}/target/test-logs}"
     mkdir -p "$log_dir"
 
     TEST_LOG_FILE="$log_dir/${safe_name}.jsonl"

@@ -34,6 +34,10 @@ env:
   CARGO_TERM_COLOR: always
   # Reduce network retries for faster failure
   CARGO_NET_RETRY: 2
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_BUILD_JOBS: 4
+  # Override .cargo/config.toml 16-core workstation -Z threads=4 default on 3-4 vCPU hosted runners.
+  CARGO_BUILD_RUSTFLAGS: ""
   # Keep every `cargo` invocation and the explicit toolchain installations below
   # aligned with the repository's rust-toolchain.toml pin. Per-job `targets:`
   # install cross-target standard libraries for this same toolchain.
@@ -89,13 +93,13 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
         with:
-          # Include the virtual workspace root manifest omitted by rust-cache.
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          # Include workspace manifest, lockfile, and toolchain pin in cache prefix.
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: release-supply-chain-gate
       - name: Supply-chain gate — unsafe-boundary ledger currency (A011)
-        run: cargo test -p rabs-sandbox --test unsafe_boundary_ledger
+        run: cargo test --locked -p rabs-sandbox --test unsafe_boundary_ledger
       - name: Supply-chain gate — dependency budgets (A012)
-        run: cargo test -p rabs-protocol --test dependency_budget
+        run: cargo test --locked -p rabs-protocol --test dependency_budget
 
   # Build for Linux x86_64 (GNU libc)
   build-linux-x86_64:
@@ -104,26 +108,30 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: rui314/setup-mold@v1
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: release-linux-x86_64
       # A021 split profiles: the hook CLI ships from wrapper-release
       # (startup/footprint first); daemons/workers ship from daemon-release
       # (throughput, symbols retained for crashpacks).
       - name: Build (A021 split profiles)
+        env:
+          CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
-          cargo build --profile wrapper-release --target x86_64-unknown-linux-gnu -p rch
-          cargo build --profile daemon-release --target x86_64-unknown-linux-gnu -p rchd -p rch-wkr
+          cargo build --locked --profile wrapper-release --target x86_64-unknown-linux-gnu -p rch
+          cargo build --locked --profile daemon-release --target x86_64-unknown-linux-gnu -p rchd -p rch-wkr
       - name: Build complete opt-in RABS toolset (S7)
+        env:
+          CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
-          rustup toolchain install nightly-2026-08-31 --profile minimal --target x86_64-unknown-linux-gnu
-          cargo +nightly-2026-08-31 build --locked --profile wrapper-release --target x86_64-unknown-linux-gnu -p rabs-wrap -p rabs-cli --features rabs-cli/installer --bin rabs-wrap --bin cargo-rabs --bin rabs-cargo --bin rabs-recover --bin rabs-install
-          cargo +nightly-2026-08-31 build --locked --profile daemon-release --target x86_64-unknown-linux-gnu -p rabsd -p rabs-wkr --bin rabsd --bin rabs-wkr --bin rabs-cargo-root --bin rabs-delivery-cas
+          cargo build --locked --profile wrapper-release --target x86_64-unknown-linux-gnu -p rabs-wrap -p rabs-cli --features rabs-cli/installer --bin rabs-wrap --bin cargo-rabs --bin rabs-cargo --bin rabs-recover --bin rabs-install
+          cargo build --locked --profile daemon-release --target x86_64-unknown-linux-gnu -p rabsd -p rabs-wkr --bin rabsd --bin rabs-wkr --bin rabs-cargo-root --bin rabs-delivery-cas
       - name: Package
         run: |
           mkdir -p dist
@@ -175,13 +183,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: release-linux-musl
       # A021 split profiles (see build-linux-x86_64 for rationale).
       - name: Build (A021 split profiles)
         run: |
-          cargo build --profile wrapper-release --target x86_64-unknown-linux-musl -p rch
-          cargo build --profile daemon-release --target x86_64-unknown-linux-musl -p rchd -p rch-wkr
+          cargo build --locked --profile wrapper-release --target x86_64-unknown-linux-musl -p rch
+          cargo build --locked --profile daemon-release --target x86_64-unknown-linux-musl -p rchd -p rch-wkr
       - name: Package
         run: |
           mkdir -p dist
@@ -204,24 +212,28 @@ jobs:
     timeout-minutes: 30  # Faster with native compilation
     steps:
       - uses: actions/checkout@v4
+      - uses: rui314/setup-mold@v1
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           targets: aarch64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: release-linux-aarch64
       # A021 split profiles (see build-linux-x86_64 for rationale).
       - name: Build (A021 split profiles)
+        env:
+          CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
-          cargo build --profile wrapper-release --target aarch64-unknown-linux-gnu -p rch
-          cargo build --profile daemon-release --target aarch64-unknown-linux-gnu -p rchd -p rch-wkr
+          cargo build --locked --profile wrapper-release --target aarch64-unknown-linux-gnu -p rch
+          cargo build --locked --profile daemon-release --target aarch64-unknown-linux-gnu -p rchd -p rch-wkr
       - name: Build complete opt-in RABS toolset (S7)
+        env:
+          CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
-          rustup toolchain install nightly-2026-08-31 --profile minimal --target aarch64-unknown-linux-gnu
-          cargo +nightly-2026-08-31 build --locked --profile wrapper-release --target aarch64-unknown-linux-gnu -p rabs-wrap -p rabs-cli --features rabs-cli/installer --bin rabs-wrap --bin cargo-rabs --bin rabs-cargo --bin rabs-recover --bin rabs-install
-          cargo +nightly-2026-08-31 build --locked --profile daemon-release --target aarch64-unknown-linux-gnu -p rabsd -p rabs-wkr --bin rabsd --bin rabs-wkr --bin rabs-cargo-root --bin rabs-delivery-cas
+          cargo build --locked --profile wrapper-release --target aarch64-unknown-linux-gnu -p rabs-wrap -p rabs-cli --features rabs-cli/installer --bin rabs-wrap --bin cargo-rabs --bin rabs-cargo --bin rabs-recover --bin rabs-install
+          cargo build --locked --profile daemon-release --target aarch64-unknown-linux-gnu -p rabsd -p rabs-wkr --bin rabsd --bin rabs-wkr --bin rabs-cargo-root --bin rabs-delivery-cas
       - name: Package
         run: |
           mkdir -p dist
@@ -268,13 +280,13 @@ jobs:
           targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: release-macos-x86_64
       # A021 split profiles (see build-linux-x86_64 for rationale).
       - name: Build (A021 split profiles)
         run: |
-          cargo build --profile wrapper-release --target x86_64-apple-darwin -p rch
-          cargo build --profile daemon-release --target x86_64-apple-darwin -p rchd -p rch-wkr
+          cargo build --locked --profile wrapper-release --target x86_64-apple-darwin -p rch
+          cargo build --locked --profile daemon-release --target x86_64-apple-darwin -p rchd -p rch-wkr
       - name: Package
         run: |
           mkdir -p dist
@@ -302,13 +314,13 @@ jobs:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: release-macos-aarch64
       # A021 split profiles (see build-linux-x86_64 for rationale).
       - name: Build (A021 split profiles)
         run: |
-          cargo build --profile wrapper-release --target aarch64-apple-darwin -p rch
-          cargo build --profile daemon-release --target aarch64-apple-darwin -p rchd -p rch-wkr
+          cargo build --locked --profile wrapper-release --target aarch64-apple-darwin -p rch
+          cargo build --locked --profile daemon-release --target aarch64-apple-darwin -p rchd -p rch-wkr
       - name: Package
         run: |
           mkdir -p dist
@@ -336,15 +348,15 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: release-windows-x86_64
       # A021 split profiles (see build-linux-x86_64 for rationale).
       - name: Build (A021 split profiles)
         # Windows: skip rich-ui feature (rich_rust not available)
         # Note: rchd is not built on Windows (requires unix-sockets feature)
         run: |
-          cargo build --profile wrapper-release --no-default-features --target x86_64-pc-windows-msvc -p rch
-          cargo build --profile daemon-release --no-default-features --target x86_64-pc-windows-msvc -p rch-wkr
+          cargo build --locked --profile wrapper-release --no-default-features --target x86_64-pc-windows-msvc -p rch
+          cargo build --locked --profile daemon-release --no-default-features --target x86_64-pc-windows-msvc -p rch-wkr
       - name: Package
         shell: pwsh
         run: |

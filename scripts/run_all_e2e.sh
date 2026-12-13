@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# run_all_e2e.sh — local parity runner for the e2e suite
+# run_all_e2e.sh — local and sharded CI parity runner for the e2e suite
 # (remote_compilation_helper-62u24.15).
 #
 # Runs every scripts/e2e_*.sh with the SAME env and artifact layout CI uses, so
 # an operator can reproduce a CI e2e failure locally. CI invokes this script
-# (one job per OS, with optional --filter for a single script) so there is one
+# (sharded across parallel runners, with optional --filter) so there is one
 # code path for running an e2e, local or remote.
 #
 # Artifact layout (one set per script, in --out):
@@ -20,14 +20,15 @@
 #   anything else -> fail
 #
 # Usage:
-#   scripts/run_all_e2e.sh [--filter=<glob>] [--out=<dir>] [--list]
+#   scripts/run_all_e2e.sh [--filter=<glob[,glob...]>] [--shard=<K>/<N>] [--jobs=<J>] [--out=<dir>] [--list]
 #
 # Options:
-#   --filter=<glob>  Only run scripts whose basename matches <glob> (default '*').
-#                    Matched against the full basename, e.g. 'e2e_api_*.sh' or
-#                    'e2e_self_test_full.sh'.
+#   --filter=<list>  Only run scripts whose basename matches at least one comma-separated
+#                    glob (default '*'), e.g. 'e2e_api_*.sh' or 'e2e_foo.sh,e2e_bar.sh'.
+#   --shard=<K>/<N>  Deterministic 1-based modulo shard partition (1 <= K <= N).
+#   --jobs=<J>       Max concurrent scripts inside this invocation (default 1).
 #   --out=<dir>      Artifact output directory (default target/e2e-artifacts).
-#   --list           Print the scripts that would run, then exit.
+#   --list           Print the selected scripts (after --filter and --shard), then exit.
 #   --help           Show this help.
 #
 set -euo pipefail
@@ -42,14 +43,38 @@ source "$SCRIPT_DIR/lib/e2e_common.sh"
 FILTER='*'
 OUT_DIR="$PROJECT_ROOT/target/e2e-artifacts"
 LIST_ONLY=0
+SHARD_INDEX=1
+SHARD_TOTAL=1
+JOBS=1
 
 for arg in "$@"; do
     case "$arg" in
         --filter=*) FILTER="${arg#*=}" ;;
         --out=*)    OUT_DIR="${arg#*=}" ;;
+        --shard=*)
+            shard_spec="${arg#*=}"
+            if [[ ! "$shard_spec" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+                echo "run_all_e2e: invalid --shard='$shard_spec' (expected K/N with 1 <= K <= N)" >&2
+                exit 2
+            fi
+            SHARD_INDEX="${BASH_REMATCH[1]}"
+            SHARD_TOTAL="${BASH_REMATCH[2]}"
+            if (( SHARD_INDEX > SHARD_TOTAL )); then
+                echo "run_all_e2e: shard index $SHARD_INDEX exceeds total $SHARD_TOTAL" >&2
+                exit 2
+            fi
+            ;;
+        --jobs=*)
+            jobs_spec="${arg#*=}"
+            if [[ ! "$jobs_spec" =~ ^[1-9][0-9]*$ ]]; then
+                echo "run_all_e2e: invalid --jobs='$jobs_spec' (expected positive integer)" >&2
+                exit 2
+            fi
+            JOBS="$jobs_spec"
+            ;;
         --list)     LIST_ONLY=1 ;;
         --help|-h)
-            sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -70,26 +95,46 @@ for script in "$PROJECT_ROOT"/scripts/e2e_*.sh; do
     ALL_SCRIPTS+=("${script##*/}")
 done
 
-# Apply the filter (glob match on basename).
-SELECTED=()
+IFS=',' read -r -a FILTER_PATTERNS <<< "$FILTER"
+FILTERED=()
 for s in "${ALL_SCRIPTS[@]}"; do
-    # shellcheck disable=SC2053
-    if [[ "$s" == $FILTER ]]; then
-        SELECTED+=("$s")
-    fi
+    for pat in "${FILTER_PATTERNS[@]}"; do
+        [[ -n "$pat" ]] || continue
+        # shellcheck disable=SC2053
+        if [[ "$s" == $pat ]]; then
+            FILTERED+=("$s")
+            break
+        fi
+    done
 done
 
-if [[ ${#SELECTED[@]} -eq 0 ]]; then
+if [[ ${#FILTERED[@]} -eq 0 ]]; then
     echo "run_all_e2e: no e2e scripts match filter '$FILTER'" >&2
     exit 2
 fi
 
+SELECTED=()
+idx=0
+for s in "${FILTERED[@]}"; do
+    if (( (idx % SHARD_TOTAL) + 1 == SHARD_INDEX )); then
+        SELECTED+=("$s")
+    fi
+    idx=$(( idx + 1 ))
+done
+
 if [[ "$LIST_ONLY" -eq 1 ]]; then
-    printf '%s\n' "${SELECTED[@]}"
+    if [[ ${#SELECTED[@]} -gt 0 ]]; then
+        printf '%s\n' "${SELECTED[@]}"
+    fi
     exit 0
 fi
 
 mkdir -p "$OUT_DIR" "$TEST_LOGS_DIR"
+
+if [[ ${#SELECTED[@]} -eq 0 ]]; then
+    e2e_log "shard ${SHARD_INDEX}/${SHARD_TOTAL} has 0 assigned scripts for filter '${FILTER}'"
+    exit 0
+fi
 
 # JSON string escaper (small, dependency-free).
 json_str() {
@@ -99,27 +144,29 @@ json_str() {
     printf '%s' "$s"
 }
 
-fail_count=0
-pass_count=0
-skip_count=0
+run_one_script() {
+    local script="$1"
+    local slug="${script%.sh}"
+    local log_jsonl="$OUT_DIR/${slug}.jsonl"
+    local build_log="$OUT_DIR/${slug}.build.log"
+    local status_file="$OUT_DIR/${slug}.status"
+    local isolated_logs="$OUT_DIR/${slug}.test-logs"
+    mkdir -p "$isolated_logs"
 
-for script in "${SELECTED[@]}"; do
-    slug="${script%.sh}"
-    log_jsonl="$OUT_DIR/${slug}.jsonl"
-    build_log="$OUT_DIR/${slug}.build.log"
-    status_file="$OUT_DIR/${slug}.status"
+    e2e_log "running ${script} (os=${OS_LABEL}, shard=${SHARD_INDEX}/${SHARD_TOTAL})"
 
-    e2e_log "running ${script} (os=${OS_LABEL})"
+    local marker=""
+    if (( JOBS == 1 )); then
+        marker="$(mktemp)"
+    fi
 
-    # Marker so we can attribute target/test-logs JSONL produced by this run
-    # (scripts using test_lib.sh / remediation_e2e.sh write there, not RCH_E2E_LOG).
-    marker="$(mktemp)"
-
+    local start_ms end_ms duration_ms exit_code status
     start_ms="$(e2e_now_ms)"
     set +e
     (
         cd "$PROJECT_ROOT"
         RCH_E2E_LOG="$log_jsonl" RCH_E2E_VERBOSE="${RCH_E2E_VERBOSE:-0}" \
+            RCH_TEST_LOGS_DIR="$isolated_logs" \
             E2E_LOG_DIR="${E2E_LOG_DIR:-$OUT_DIR/${slug}.cases}" \
             bash "scripts/${script}"
     ) >"$build_log" 2>&1
@@ -128,29 +175,80 @@ for script in "${SELECTED[@]}"; do
     end_ms="$(e2e_now_ms)"
     duration_ms=$(( end_ms - start_ms ))
 
-    # Gather any target/test-logs JSONL written during this run.
+    # Collect per-script isolated JSONL logs first.
+    while IFS= read -r -d '' produced; do
+        cp -f "$produced" "$OUT_DIR/${slug}.$(basename "$produced")" 2>/dev/null || true
+    done < <(find "$isolated_logs" -name '*.jsonl' -print0 2>/dev/null)
+    rm -rf "$isolated_logs"
+
+    # In serial mode, also sweep shared target/test-logs by timestamp marker;
+    # in parallel mode, match slug-prefixed shared logs so workers never collide.
     if [[ -d "$TEST_LOGS_DIR" ]]; then
-        while IFS= read -r -d '' produced; do
-            cp -f "$produced" "$OUT_DIR/${slug}.$(basename "$produced")" 2>/dev/null || true
-        done < <(find "$TEST_LOGS_DIR" -name '*.jsonl' -newer "$marker" -print0 2>/dev/null)
+        if [[ -n "$marker" ]]; then
+            while IFS= read -r -d '' produced; do
+                cp -f "$produced" "$OUT_DIR/${slug}.$(basename "$produced")" 2>/dev/null || true
+            done < <(find "$TEST_LOGS_DIR" -name '*.jsonl' -newer "$marker" -print0 2>/dev/null)
+            rm -f "$marker"
+        else
+            while IFS= read -r -d '' produced; do
+                cp -f "$produced" "$OUT_DIR/${slug}.$(basename "$produced")" 2>/dev/null || true
+            done < <(find "$TEST_LOGS_DIR" -name "${slug}*.jsonl" -print0 2>/dev/null)
+        fi
     fi
-    rm -f "$marker"
 
     case "$exit_code" in
-        0) status="pass"; pass_count=$(( pass_count + 1 )) ;;
-        "$E2E_SKIP_EXIT") status="skip"; skip_count=$(( skip_count + 1 )) ;;
-        *) status="fail"; fail_count=$(( fail_count + 1 )) ;;
+        0) status="pass" ;;
+        "$E2E_SKIP_EXIT") status="skip" ;;
+        *) status="fail" ;;
     esac
 
     printf '{"script":"%s","os":"%s","exit_code":%d,"status":"%s","duration_ms":%d}\n' \
         "$(json_str "$script")" "$(json_str "$OS_LABEL")" "$exit_code" "$status" "$duration_ms" \
         >"$status_file"
 
-    e2e_log "  -> ${status} (exit=${exit_code}, ${duration_ms}ms)"
+    e2e_log "  -> ${script}: ${status} (exit=${exit_code}, ${duration_ms}ms)"
+}
+
+if (( JOBS == 1 )); then
+    for script in "${SELECTED[@]}"; do
+        run_one_script "$script"
+    done
+else
+    active_pids=()
+    for script in "${SELECTED[@]}"; do
+        run_one_script "$script" &
+        active_pids+=("$!")
+        if (( ${#active_pids[@]} >= JOBS )); then
+            wait "${active_pids[0]}" || true
+            active_pids=("${active_pids[@]:1}")
+        fi
+    done
+    for pid in "${active_pids[@]}"; do
+        wait "$pid" || true
+    done
+fi
+
+fail_count=0
+pass_count=0
+skip_count=0
+for script in "${SELECTED[@]}"; do
+    slug="${script%.sh}"
+    status_file="$OUT_DIR/${slug}.status"
+    if [[ ! -f "$status_file" ]]; then
+        fail_count=$(( fail_count + 1 ))
+        continue
+    fi
+    if grep -q '"status":"pass"' "$status_file"; then
+        pass_count=$(( pass_count + 1 ))
+    elif grep -q '"status":"skip"' "$status_file"; then
+        skip_count=$(( skip_count + 1 ))
+    else
+        fail_count=$(( fail_count + 1 ))
+    fi
 done
 
 echo
-e2e_log "summary: ${pass_count} pass, ${fail_count} fail, ${skip_count} skip  (artifacts: ${OUT_DIR})"
+e2e_log "summary (shard ${SHARD_INDEX}/${SHARD_TOTAL}): ${pass_count} pass, ${fail_count} fail, ${skip_count} skip  (artifacts: ${OUT_DIR})"
 
 # Non-zero exit iff a script genuinely failed (skips do not fail the suite).
 [[ "$fail_count" -eq 0 ]]

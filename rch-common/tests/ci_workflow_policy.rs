@@ -238,6 +238,41 @@ fn native_protocol_jobs_build_and_bind_the_candidate_worker() {
     }
 }
 
+#[test]
+fn ci_lanes_fan_out_in_parallel_from_impact_and_rabs_shards_canonical_gates() {
+    let root = repo_root();
+    let ci = document(&root.join(".github/workflows/ci.yml"));
+    assert!(
+        !ci["jobs"]["impact"].is_null(),
+        "ci.yml must define impact router job"
+    );
+    for lane in [
+        "check",
+        "manifest_sync",
+        "dashboard",
+        "site",
+        "test",
+        "e2e",
+        "build-release",
+    ] {
+        assert_eq!(
+            ci["jobs"][lane]["needs"].as_str(),
+            Some("impact"),
+            "lane {lane} must fan out directly from impact without serial check/test chaining"
+        );
+    }
+
+    let rabs = document(&root.join(".github/workflows/rabs-binaries.yml"));
+    assert_eq!(
+        rabs["jobs"]["canonical-gates"]["needs"].as_str(),
+        Some("build")
+    );
+    let shards = rabs["jobs"]["canonical-gates"]["strategy"]["matrix"]["shard"]
+        .as_sequence()
+        .expect("canonical-gates shard matrix");
+    assert_eq!(shards.len(), 4);
+}
+
 #[cfg(unix)]
 #[test]
 fn actual_ci_aggregate_rejects_failed_cancelled_skipped_and_missing_required_results() {
@@ -265,7 +300,7 @@ fn actual_ci_aggregate_rejects_failed_cancelled_skipped_and_missing_required_res
     assert!(output.status.success(), "aggregate regression: {output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        "93 aggregate cases passed"
+        "123 aggregate cases passed"
     );
 }
 
@@ -278,13 +313,13 @@ import sys
 
 script = sys.argv[1]
 assert sys.executable and os.path.isabs(sys.executable), 'Python executable identity is unavailable'
-core = {'check', 'manifest_sync', 'security', 'test', 'e2e', 'build-release'}
-extra = {'docs', 'benchmark', 'coverage'}
+core = {'impact', 'check', 'manifest_sync', 'security', 'test', 'e2e', 'build-release'}
+extra = {'dashboard', 'site', 'docs', 'benchmark', 'coverage'}
 all_jobs = core | extra
 cases = []
 for event in ('pull_request', 'push', 'workflow_dispatch'):
     normal = {j: {'result': 'success' if j in core else 'skipped'} for j in all_jobs}
-    cases.append((event, 'false', normal, core, 0))
+    cases.append((event, 'false', '', normal, core, 0))
     for job in core:
         for result in ('failure', 'cancelled', 'skipped', 'missing'):
             bad = dict(normal)
@@ -292,9 +327,9 @@ for event in ('pull_request', 'push', 'workflow_dispatch'):
                 bad.pop(job)
             else:
                 bad[job] = {'result': result}
-            cases.append((event, 'false', bad, core, 1))
+            cases.append((event, 'false', '', bad, core, 1))
 extended = {j: {'result': 'success'} for j in all_jobs}
-cases.append(('workflow_dispatch', 'true', extended, all_jobs, 0))
+cases.append(('workflow_dispatch', 'true', '', extended, all_jobs, 0))
 for job in extra:
     for result in ('failure', 'cancelled', 'skipped', 'missing'):
         bad = dict(extended)
@@ -302,22 +337,57 @@ for job in extra:
             bad.pop(job)
         else:
             bad[job] = {'result': result}
-        cases.append(('workflow_dispatch', 'true', bad, all_jobs, 1))
+        cases.append(('workflow_dispatch', 'true', '', bad, all_jobs, 1))
 for result in ('success', 'failure', 'cancelled', 'skipped', 'missing'):
     scheduled = {j: {'result': 'skipped'} for j in all_jobs}
     if result == 'missing':
         scheduled.pop('security')
     else:
         scheduled['security'] = {'result': result}
-    cases.append(('schedule', 'false', scheduled, {'security'}, int(result != 'success')))
-for event, flag, results, required, expected in cases:
-    env = dict(os.environ, JOB_RESULTS=json.dumps(results), EVENT_NAME=event, EXTENDED=flag)
+    cases.append(('schedule', 'false', '', scheduled, {'security'}, int(result != 'success')))
+
+docs_req = {'impact', 'manifest_sync', 'security'}
+docs_plan = json.dumps({'required': sorted(docs_req)})
+docs_ok = {j: {'result': 'success' if j in docs_req else 'skipped'} for j in all_jobs}
+cases.append(('pull_request', 'false', docs_plan, docs_ok, docs_req, 0))
+docs_opt_fail = dict(docs_ok, dashboard={'result': 'failure'})
+cases.append(('pull_request', 'false', docs_plan, docs_opt_fail, docs_req, 1))
+docs_req_fail = dict(docs_ok, manifest_sync={'result': 'failure'})
+cases.append(('pull_request', 'false', docs_plan, docs_req_fail, docs_req, 1))
+
+dash_req = {'impact', 'manifest_sync', 'security', 'dashboard'}
+dash_plan = json.dumps({'required': sorted(dash_req)})
+dash_ok = {j: {'result': 'success' if j in dash_req else 'skipped'} for j in all_jobs}
+cases.append(('pull_request', 'false', dash_plan, dash_ok, dash_req, 0))
+dash_skip = dict(dash_ok, dashboard={'result': 'skipped'})
+cases.append(('pull_request', 'false', dash_plan, dash_skip, dash_req, 1))
+
+cases.append(('pull_request', 'false', '{malformed', docs_ok, core, 1))
+unsafe_plan = json.dumps({'required': ['impact', 'manifest_sync']})
+cases.append(('pull_request', 'false', unsafe_plan, docs_ok, core, 1))
+cases.append(('push', 'false', docs_plan, docs_ok, core, 1))
+
+push_front_req = core | {'dashboard', 'site'}
+push_front_plan = json.dumps({'run_dashboard': True, 'run_site': True})
+push_front_ok = {j: {'result': 'success' if j in push_front_req else 'skipped'} for j in all_jobs}
+cases.append(('push', 'false', push_front_plan, push_front_ok, push_front_req, 0))
+push_front_skip = dict(push_front_ok, site={'result': 'skipped'})
+cases.append(('push', 'false', push_front_plan, push_front_skip, push_front_req, 1))
+
+for event, flag, impact_plan, results, required, expected in cases:
+    env = dict(os.environ, JOB_RESULTS=json.dumps(results), EVENT_NAME=event,
+               EXTENDED=flag, IMPACT_PLAN=impact_plan)
     run = subprocess.run([sys.executable, '-c', script], env=env, capture_output=True,
                          text=True, timeout=5)
-    assert run.returncode == expected, (event, flag, results, run.stdout, run.stderr)
+    assert run.returncode == expected, (event, flag, impact_plan, results, run.stdout, run.stderr)
     verdict = json.loads(run.stdout)
     assert set(verdict['required']) == required, (event, verdict)
-    assert verdict['failed'] == {j: results.get(j, {}).get('result', 'missing')
-                                for j in required if results.get(j, {}).get('result') != 'success'}
+    expected_failed = {j: results.get(j, {}).get('result', 'missing')
+                       for j in required if results.get(j, {}).get('result') != 'success'}
+    for j, info in results.items():
+        outcome = info.get('result', 'missing') if isinstance(info, dict) else 'missing'
+        if outcome not in ('success', 'skipped') and j not in expected_failed:
+            expected_failed[j] = outcome
+    assert verdict['failed'] == expected_failed
 print(f'{len(cases)} aggregate cases passed')
 "#;

@@ -1,0 +1,25 @@
+# cargo-nextest configuration for RCH + RABS workspace CI.
+#
+# Runs unit and integration tests in parallel across available vCPUs while
+# bounding process-group, daemon-socket, and real-Cargo subtrees so hosted
+# 4-vCPU runners never starve timers or exhaust 16 GiB RAM.
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "90s", terminate-after = 4 }
+status-level = "pass"
+final-status-level = "fail"
+
+[test-groups]
+real-cargo-canonical = { max-threads = 2 }
+process-and-daemon-lifecycle = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary(canonical_check_local) | binary(prepared_operation_live) | binary(live_cargo_worktrees) | binary(live_cargo_layout) | binary(live_dependency_e2e)"
+test-group = "real-cargo-canonical"
+slow-timeout = { period = "300s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = "test(offline_worker_process_recovery) | test(daemon_command_tests) | test(daemon_shutdown) | binary(daemon_lifecycle) | binary(daemon_stop_safety) | binary(daemon_force_stop) | binary(remote_process_escalation)"
+test-group = "process-and-daemon-lifecycle"
+slow-timeout = { period = "180s", terminate-after = 3 }

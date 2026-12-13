@@ -2,8 +2,9 @@
 # The tiny wrapper (rabs-wrap) and the daemons (rabsd, rabs-wkr) must
 # always build in release — the A021 split-profile discipline and the
 # C010 overhead gate both assume the shipped artifact is release-built.
-# This workflow proves they compile, and runs the doctor + wrapper
-# overhead gates that only mean anything in release.
+# This workflow proves they compile, runs fast release unit/integration gates
+# in batched passes, and shards the 29 heavy real-Cargo canonical gates across
+# 4 parallel free hosted runners.
 name: RABS Binaries
 
 on:
@@ -11,9 +12,11 @@ on:
     branches: [main]
     paths:
       - 'rabs*/**'
-      - 'rch*/**'
-      - 'scripts/**'
-      - 'tests/**'
+      - 'rch-common/Cargo.toml'
+      - 'rch-common/build.rs'
+      - 'rch-common/src/lib.rs'
+      - 'rch-common/src/toolchain/**'
+      - 'vendor/fsqlite/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -23,9 +26,11 @@ on:
   pull_request:
     paths:
       - 'rabs*/**'
-      - 'rch*/**'
-      - 'scripts/**'
-      - 'tests/**'
+      - 'rch-common/Cargo.toml'
+      - 'rch-common/build.rs'
+      - 'rch-common/src/lib.rs'
+      - 'rch-common/src/toolchain/**'
+      - 'vendor/fsqlite/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -35,8 +40,6 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Keep an explicitly requested source qualification alive when main advances.
-  # Ordinary push/PR runs retain their existing replacement behavior.
   group: rabs-binaries-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
@@ -47,7 +50,8 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-  CARGO_BUILD_JOBS: 2
+  CARGO_BUILD_JOBS: 4
+  CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
   RCH_BUILD_SOURCE: ${{ github.sha }}
 
 jobs:
@@ -65,6 +69,9 @@ jobs:
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: rui314/setup-mold@v1
       - name: Install pinned test toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -72,383 +79,190 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: rabs-native-install-${{ matrix.runner }}
       - name: Native operators, archive validation, recovery and launcher regressions
         run: cargo test --locked -p rabs-cli --features installer --all-targets
 
-  # Wrapper unit/live_protocol tests and their Clippy/fmt checks are already
-  # in ci.yml's full-workspace graph. Keep the distinct release-only gates here.
+  # Builds the 3 release spine binaries (with two-pass SHA-256 input-seal CAS),
+  # enforces the A021 wrapper binary size budget, runs all non-ignored release
+  # unit/integration gates in batched passes, and publishes the verified spine
+  # bundle to the 4 parallel canonical-Cargo shards below.
   build:
     name: release build + gates
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
-      # Two concurrent release rustc processes nearly exhausted RAM and swap
-      # before a shutdown. Serialize compilation; retain every gate.
-      CARGO_BUILD_JOBS: 1
+    outputs:
+      spine_seal: ${{ steps.seal.outputs.seal }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reclaim unused hosted disk on Linux
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+      - uses: rui314/setup-mold@v1
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
-          shared-key: rabs-release-gates
-          cache-on-failure: true
       - name: Install bubblewrap (worker capability + sandbox tests)
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
-      - name: Release build the three spine binaries
+      - name: Compute input-seal for RABS spine binaries
+        id: seal
         shell: bash
         run: |
           set -euo pipefail
-          # A runner shutdown can prevent even an always() follow-up step.
-          # Emit resource observations during the unchanged build command.
-          python3 -u - <<'PY' &
-          import datetime
-          import json
-          import pathlib
-          import time
+          rch_ci_bin="$RUNNER_TEMP/rch-ci"
+          rustc --edition 2024 -C opt-level=1 - -o "$rch_ci_bin" <<'RS'
+          #[path = "rch-common/src/ci_impact.rs"]
+          mod ci_impact;
+          fn main() {
+              std::process::exit(ci_impact::cli_main(std::env::args().skip(1)));
+          }
+          RS
+          seal="$("$rch_ci_bin" seal \
+            --repo-root . \
+            --lane rabs-spine-release \
+            --profile release \
+            --commit "$GITHUB_SHA" \
+            --crates rabsd,rabs-wrap,rabs-wkr)"
+          echo "rch_ci_bin=$rch_ci_bin" >> "$GITHUB_OUTPUT"
+          echo "seal=$seal" >> "$GITHUB_OUTPUT"
+      - name: Restore input-sealed RABS spine binaries from read-only CAS
+        id: cas-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .rch-ci-cas
+          key: rch-ci-cas-v1-${{ runner.os }}-rabs-spine-${{ steps.seal.outputs.seal }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: rabs-release-gates-mold-v1
+          cache-on-failure: true
+      - name: Release build or restore the three spine binaries
+        id: spine
+        shell: bash
+        run: |
+          set -euo pipefail
+          rch_ci_bin="${{ steps.seal.outputs.rch_ci_bin }}"
+          seal="${{ steps.seal.outputs.seal }}"
+          mkdir -p .rch-ci-cas target/release
 
-          def read(path):
-              try:
-                  return pathlib.Path(path).read_text()
-              except OSError:
-                  return None
+          cas_hit=false
+          set +e
+          "$rch_ci_bin" cas-restore \
+            --seal "$seal" \
+            --archive .rch-ci-cas/rabs-spine.tar.gz \
+            --out-dir target/release \
+            --expect rabsd,rabs-wrap,rabs-wkr
+          rc=$?
+          set -e
+          if [[ $rc -eq 0 ]]; then
+            cas_hit=true
+          elif [[ $rc -ne 10 ]]; then
+            exit "$rc"
+          fi
 
-          while True:
-              meminfo = read('/proc/meminfo') or ''
-              memory = {line.split(':', 1)[0]: line.split(':', 1)[1].strip()
-                        for line in meminfo.splitlines()
-                        if line.startswith(('MemTotal:', 'MemAvailable:', 'SwapTotal:', 'SwapFree:'))}
-              processes = []
-              for entry in pathlib.Path('/proc').iterdir():
-                  if not entry.name.isdecimal():
-                      continue
-                  fields = dict(line.split(':', 1) for line in (read(entry / 'status') or '').splitlines()
-                                if ':' in line)
-                  rss = int(fields.get('VmRSS', '0 kB').split()[0])
-                  if rss:
-                      processes.append({'pid': int(entry.name), 'name': fields.get('Name', '').strip(),
-                                        'rss_kib': rss, 'threads': fields.get('Threads', '').strip()})
-              cgroup = read('/proc/self/cgroup') or ''
-              relative = next((line.split('::', 1)[1] for line in cgroup.splitlines()
-                               if line.startswith('0::')), '/')
-              cgroup_root = pathlib.Path('/sys/fs/cgroup') / relative.lstrip('/')
-              print('RABS runner resources ' + json.dumps({
-                  'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                  'memory': memory, 'self_cgroup': cgroup,
-                  'cgroup': {name: read(cgroup_root / name) for name in
-                             ('memory.current', 'memory.max', 'memory.peak', 'memory.events', 'cpu.max')},
-                  'host_oom_kill': next((line for line in (read('/proc/vmstat') or '').splitlines()
-                                         if line.startswith('oom_kill ')), None),
-                  'largest_processes': sorted(processes, key=lambda row: row['rss_kib'], reverse=True)[:8]
-              }), flush=True)
-              time.sleep(30)
-          PY
-          rabs_sampler_pid=$!
-          trap 'rabs_build_status=$?; trap - EXIT; kill "$rabs_sampler_pid" 2>/dev/null || true; wait "$rabs_sampler_pid" 2>/dev/null || true; exit "$rabs_build_status"' EXIT
-          cargo build --locked --release -p rabsd -p rabs-wrap -p rabs-wkr
-      - name: Worker-cache command assembly and opt-out parity
-        run: cargo test --release -p rch-common --lib toolchain::worker_cache --locked
-      - name: Coherent preparation to native worker-build handoff
-        run: cargo test --release -p rabsd --bin rabsd worker_exec::prepared_build --locked
-      - name: Shared prepared inputs and durable job ownership
-        run: |
-          cargo test --release -p rabsd --lib coord::prepared_operation --locked
-          cargo test --release -p rabsd --test prepared_job_wait --test prepared_live_status --locked
-      - name: Locked registry capture and isolated Cargo workspace
-        run: |
-          cargo test --release -p rabsd --lib coord::source_delivery::preparation::cargo --locked
-          cargo test --release -p rabsd --lib coord::source_delivery::toolchain --locked
-          cargo test --release -p rabsd --test cargo_vendor_prepare --locked
-          cargo test --release -p rabs-sandbox --lib cargo_home --locked
-          cargo test --release -p rabs-wkr --lib cargo_home --locked
-      - name: Cargo workspace outputs and independent delivery verification
-        run: |
-          cargo test --release -p rabs-sandbox --lib canonical_namespace --locked
-          cargo test --release -p rabs-sandbox --lib cargo_artifacts --locked
-          cargo test --release -p rabs-sandbox --test cargo_artifacts --locked -- --nocapture
-          cargo test --release -p rabs-wkr --lib cargo_capture --locked
-          cargo test --release -p rabs-wkr --lib cargo_dynamic_outputs --locked
-          cargo test --release -p rabsd --lib coord::worker_delivery::tests --locked
-      - name: Private Cargo target reuse and concurrent seed lifetimes
-        run: cargo test --release -p rabs-wkr --lib target_cache --locked
+          if [[ "$cas_hit" != "true" ]]; then
+            cargo build --locked --release -p rabsd -p rabs-wrap -p rabs-wkr
+            "$rch_ci_bin" cas-pack \
+              --seal "$seal" \
+              --archive .rch-ci-cas/rabs-spine.tar.gz \
+              --bin rabsd=target/release/rabsd \
+              --bin rabs-wrap=target/release/rabs-wrap \
+              --bin rabs-wkr=target/release/rabs-wkr
+          fi
+          echo "cas_hit=$cas_hit" >> "$GITHUB_OUTPUT"
+      - name: Populate RABS spine CAS on miss
+        if: steps.spine.outputs.cas_hit == 'false' && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: .rch-ci-cas
+          key: rch-ci-cas-v1-${{ runner.os }}-rabs-spine-${{ steps.seal.outputs.seal }}
       - name: Binary size budget (rabs-wrap < 2 MiB, A021)
         run: |
           size=$(stat -c%s target/release/rabs-wrap)
           echo "rabs-wrap release size: $size bytes"
           test "$size" -lt 2097152
-      - name: Worker diagnostic custody through real pipes and retained readers
+      - name: Upload verified RABS spine bundle for parallel canonical shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: rabs-spine-${{ github.sha }}
+          path: .rch-ci-cas/rabs-spine.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+      - name: Pre-compile release test targets in one unified Cargo pass
         run: |
-          cargo test --release -p rabs-asupersync --lib process_groups --locked
-          cargo test --release -p rabs-asupersync --lib stream_drain --locked
-          cargo test --release -p rabs-wkr --lib output::tests --locked
-          cargo test --release -p rabs-wkr --lib session::tests --locked
-          cargo test --release -p rabs-wkr --lib source_transfer --locked
-          cargo test --release -p rabs-wkr --lib source_task --locked
-          cargo test --release -p rabs-wkr --lib host_budget --locked
-          cargo test --release -p rabs-wkr --lib root_admission --locked
-      - name: Durable replay allowance and real compiler verification
+          cargo test --release --locked --no-run \
+            -p rch-common --lib \
+            -p rabs-protocol --lib \
+            -p rabs-key --lib \
+            -p rabs-cas --lib \
+            -p rabs-sandbox --lib --test cargo_artifacts \
+            -p rabs-asupersync --lib \
+            -p rabs-replay --lib \
+            -p rabs-wkr --lib --bins --test process_tree_linux \
+            -p rabs-wrap --test live_dependency_e2e --test live_cargo_layout --test live_cargo_worktrees --test overhead_live \
+            -p rabsd --lib --bin rabsd --test prepared_job_wait --test prepared_live_status --test cargo_vendor_prepare --test live_replay --test live_class_safety --test live_sprt_budget --test complete_output_serving --test publication_lineage --test janitor_gc_live --test janitor_reclaim_live --test live_dependency_inventory --test canonical_check_local --test coord_commit_live --test doctor_live
+      - name: Core library release gates (batched per crate)
         run: |
-          cargo test --release -p rabs-cas --lib serving_sample_gate --locked
-          cargo test --release -p rabs-cas --lib materialization::staged --locked
-          cargo test --release -p rabs-cas --lib read_indexes --locked
-          cargo test --release -p rabs-cas --lib trust_evidence --locked
-          cargo test --release -p rabsd --lib coord::live:: --locked
-          cargo test --release -p rabsd --test live_replay --test live_class_safety --test live_sprt_budget --test complete_output_serving --no-fail-fast --locked
-          cargo test --release -p rabsd --test publication_lineage --locked
-          cargo test --release -p rabsd --lib edge::server --locked
-          cargo test --release -p rabs-wrap --test live_dependency_e2e --locked
-      - name: Shared endpoint ownership and restart fences
-        run: cargo test --release -p rabs-sandbox --lib socket_endpoint --locked
-      - name: Recurring CAS maintenance and physical reclaim
+          set -euo pipefail
+          cargo test --release --locked -p rch-common --lib toolchain::worker_cache
+          cargo test --release --locked -p rabs-protocol --lib -- canonical_service release_authorization
+          cargo test --release --locked -p rabs-key --lib live_dependency
+          cargo test --release --locked -p rabs-replay --lib release_gate
+          cargo test --release --locked -p rabs-asupersync --lib -- process_groups stream_drain
+          cargo test --release --locked -p rabs-cas --lib -- serving_sample_gate materialization::staged read_indexes trust_evidence blob_store
+          cargo test --release --locked -p rabs-sandbox --lib -- cargo_home canonical_namespace cargo_artifacts socket_endpoint toolchain_cache dependency_context
+          cargo test --release --locked -p rabs-sandbox --test cargo_artifacts -- --nocapture
+      - name: Worker and coordinator unit release gates (batched per binary)
         run: |
-          cargo test --release -p rabsd --lib janitor --locked
-          cargo test --release -p rabsd --test janitor_gc_live --test janitor_reclaim_live --locked
-      - name: Compiler capture custody and durable restart recovery
-        run: |
-          cargo test --release -p rabs-cas --lib blob_store --locked
-          cargo test --release -p rabsd --lib output_capture --locked
-          cargo test --release -p rabsd --lib capture_pins --locked
-          cargo test --release -p rabsd --lib coord::live_dependency::remote::recovery --locked
-          cargo test --release -p rabs-sandbox --lib toolchain_cache --locked
-          cargo test --release -p rabsd --lib coord::live_dependency::remote::worker_pool_tests --locked
-          cargo test --release -p rabsd --lib coord::live::tests::retry --locked
-          cargo test --release -p rabsd --lib coord::action_actor::tests::retry_budget_and_illegal_transitions_refuse --locked
-          cargo test --release -p rabsd --lib coord::live_dependency::remote::failover --locked
-          cargo test --release -p rabsd --lib coord::live_dependency::remote::session_release_tests --locked
-          cargo test --release -p rabsd --lib coord::live_dependency::remote::execution_resource_tests --locked
-          cargo test --release -p rabsd --lib coord::live_dependency::shared_work --locked
-          cargo test --release -p rabsd --lib coord::live_dependency::remote::shared --locked
-          cargo test --release -p rabsd --lib coord::live_dependency::remote::request_owned_tests --locked
-          cargo test --release -p rabsd --lib coord::remote_dependency_transport::tests --locked
-          cargo test --release -p rabsd --lib edge::live_facts::package_capture --locked
-      - name: Toolchain ownership and complete live input observations
-        run: |
-          cargo test --release -p rabs-key --lib live_dependency --locked
-          cargo test --release -p rabsd --lib edge::live_facts --locked
-          cargo test --release -p rabsd --test live_dependency_inventory --locked
-      - name: Canonical local Cargo ownership and path projection
-        run: |
-          cargo test --release -p rabs-protocol --lib canonical_service --locked
-          cargo test --release -p rabsd --lib coord::canonical_local --locked
-          cargo test --release -p rabsd --lib coord::live_dependency::canonical --locked
-          cargo test --release -p rabsd --test canonical_check_local --locked
-      - name: Actual canonical Cargo earns and replays dependency results across worktrees
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_earns_cross_worktree_dependency_hits_and_invalidates_changed_source \
-            -- --ignored --exact --nocapture
-      - name: Canonical Cargo reuses private targets and rebuilds edited workspace units
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_private_targets_reuse_relocated_builds_and_preserve_current_outputs \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_explicit_environment_rebuilds_private_targets_and_reaches_cargo_descendants \
-            -- --ignored --exact --nocapture
-      - name: Canonical shared service overlaps Cargo roots and isolates cancellation
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-          RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_shared_service_overlaps_builds_scopes_cancellation_and_reuses_private_targets \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_shared_environment_rebuilds_private_targets_without_ambient_service_inputs \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_shared_service_queues_before_capture_and_cancels_only_waiting_interest \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_shared_service_keeps_worker_ready_between_real_cargo_requests \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_shared_remote_flight_survives_origin_cancellation \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_shared_remote_queue_coalesces_and_survives_origin_cancellation \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_shared_remote_failover_preserves_generation_and_surviving_subscriber \
-            -- --ignored --exact --nocapture
-      - name: Canonical Cargo delivers no-run tests and always executes current harnesses
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_tests_deliver_no_run_artifacts_and_execute_each_current_run \
-            -- --ignored --exact --nocapture
-      - name: Canonical Cargo executes current documentation tests with captured rustdoc
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_doctests_execute_with_captured_rustdoc_and_preserve_failures \
-            -- --ignored --exact --nocapture
-      - name: Canonical Cargo sends real metadata work over authenticated worker transport
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-          RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_offloads_real_dependency_samples_then_replays_across_worktrees \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_workspace_leaf_metadata_earns_hits_and_typechecks_a_fresh_consumer \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_workspace_leaf_metadata_denied_input_falls_back_only_after_worker_settlement \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_workspace_committed_metadata_dag_earns_transitive_replay_across_worktrees \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_workspace_metadata_dag_refuses_cache_authority_from_a_local_fallback_producer \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_workspace_mixed_dependency_metadata_earns_transitive_replay_across_worktrees \
-            -- --ignored --exact --nocapture
-      - name: Canonical Cargo offloads archives, replays them and delivers a working binary
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-          RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_build_offloads_archives_replays_and_delivers_a_working_binary \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_workspace_committed_dag_earns_transitive_replay_across_worktrees \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_workspace_dag_refuses_cache_authority_from_a_local_fallback_producer \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_workspace_mixed_dependency_archives_earn_transitive_replay_across_worktrees \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_workspace_mixed_dependency_dag_refuses_cache_authority_from_a_local_fallback_producer \
-            -- --ignored --exact --nocapture
-      - name: Canonical Cargo captures generated metadata inputs and invalidates changed OUT_DIR
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-          RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_offloads_generated_metadata_replays_and_invalidates_changed_out_dir \
-            -- --ignored --exact --nocapture
-      - name: Canonical Cargo replays generated archives and delivers the changed linked result
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-          RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_build_offloads_generated_archives_and_delivers_changed_output \
-            -- --ignored --exact --nocapture
-      - name: Canonical generated leaf metadata invalidates its dependent
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-          RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_offloads_generated_dependency_metadata_and_invalidates_generated_bytes \
-            -- --ignored --exact --nocapture
-      - name: Canonical generated leaf archives deliver current transitive code
-        timeout-minutes: 30
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-          RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_build_offloads_generated_archives_and_delivers_current_generated_code \
-            -- --ignored --exact --nocapture
-      - name: Canonical Cargo offloads propagated native roots and invalidates transitive consumers
-        timeout-minutes: 45
-        env:
-          RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
-          RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
-        run: |
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_build_offloads_propagated_native_archives_and_invalidates_transitive_consumers \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_check_offloads_propagated_native_roots_and_invalidates_transitive_consumers \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_build_bundles_generated_native_archives_replays_and_invalidates_them \
-            -- --ignored --exact --nocapture
-          cargo test --release -p rabsd --test canonical_check_local --locked \
-            canonical_cargo_check_offloads_native_dependency_metadata_replays_and_invalidates_archives \
-            -- --ignored --exact --nocapture
-      - name: Closed archive isolation and authenticated mode selection
-        run: |
-          cargo test --release -p rabs-sandbox --lib dependency_context --locked
-          RABS_TEST_TOOLCHAIN_ROOT="$(rustc --print sysroot)" \
-            cargo test --release -p rabs-sandbox --lib \
-              real_rustc_archive_view_closes_assembler_inputs_missing_from_dep_info \
-              --locked -- --ignored --nocapture
-          RABS_TEST_TOOLCHAIN_ROOT="$(rustc --print sysroot)" \
-            cargo test --release -p rabs-sandbox --lib \
-              dependency_context::tests::real_canonical_rustc_archive_view_closes_assembler_inputs_missing_from_dep_info \
-              --locked -- --ignored --exact --nocapture
-          RABS_TEST_TOOLCHAIN_ROOT="$(rustc --print sysroot)" \
-            cargo test --release -p rabs-sandbox --lib \
-              real_canonical_archive_bundles_ \
-              --locked -- --ignored --nocapture
-          cargo test --release -p rabs-wkr --bin rabs-wkr dependency --locked
-          cargo test --release -p rabs-wkr --bin rabs-wkr archive --locked
-          cargo test --release -p rabs-wkr --lib canonical_generated_inputs --locked
-          cargo test --release -p rabsd --lib coord::secure_worker_delivery::tests --locked
-          cargo test --release -p rabs-wkr --test process_tree_linux \
-            real_dependency_rustc_builds_archive_with_generated_inputs_and_shared_dag \
-            --locked -- --nocapture
-          cargo test --release -p rabs-wkr --test process_tree_linux \
-            real_canonical_dependency_rustc_builds_archive_with_shared_dag_and_assembly_input \
-            --locked -- --exact --nocapture
-          cargo test --release -p rabs-wkr --test process_tree_linux \
-            real_canonical_dependency_rustc_reads_generated_out_dir_with_shared_metadata_dag \
-            --locked -- --exact --nocapture
-          cargo test --release -p rabs-wkr --test process_tree_linux \
-            real_canonical_dependency_rustc_builds_archive_with_generated_inputs_and_shared_dag \
-            --locked -- --exact --nocapture
-      - name: Actual offline Cargo builds, links and replays remote archives
-        timeout-minutes: 30
-        env:
-          RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
-          RABS_TEST_WRAP_BIN: ${{ github.workspace }}/target/release/rabs-wrap
-        run: |
-          cargo test --release -p rabsd --test prepared_operation_live \
-            actual_offline_cargo_build_uses_remote_archives_then_links_and_replays \
-            --locked -- --ignored --nocapture
-      - name: Actual canonical Cargo run and bench with persistent warm targets
-        timeout-minutes: 30
-        env:
-          RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
-        run: |
-          cargo test --release -p rabsd --test prepared_operation_live \
-            actual_canonical_cargo_ --locked -- --ignored --nocapture
-      - name: Cargo layout projection keys and real split-directory builds
+          set -euo pipefail
+          cargo test --release --locked -p rabs-wkr --lib -- cargo_home cargo_capture cargo_dynamic_outputs target_cache output::tests session::tests source_transfer source_task host_budget root_admission canonical_generated_inputs
+          cargo test --release --locked -p rabs-wkr --bin rabs-wkr -- dependency archive
+          cargo test --release --locked -p rabsd --bin rabsd worker_exec::prepared_build
+          cargo test --release --locked -p rabsd --lib -- coord::prepared_operation coord::source_delivery::preparation::cargo coord::source_delivery::toolchain coord::worker_delivery::tests coord::live:: edge::server janitor output_capture capture_pins coord::live_dependency::remote::recovery coord::live_dependency::remote::worker_pool_tests coord::action_actor::tests::retry_budget_and_illegal_transitions_refuse coord::live_dependency::remote::failover coord::live_dependency::remote::session_release_tests coord::live_dependency::remote::execution_resource_tests coord::live_dependency::shared_work coord::live_dependency::remote::shared coord::live_dependency::remote::request_owned_tests coord::remote_dependency_transport::tests edge::live_facts coord::canonical_local coord::live_dependency::canonical coord::secure_worker_delivery::tests
+      - name: Closed archive isolation, placement, and live integration release gates
         shell: bash
         run: |
           set -euo pipefail
+          sysroot="$(rustc --print sysroot)"
+          RABS_TEST_TOOLCHAIN_ROOT="$sysroot" \
+            cargo test --release --locked -p rabs-sandbox --lib \
+              real_rustc_archive_view_closes_assembler_inputs_missing_from_dep_info \
+              -- --ignored --nocapture
+          RABS_TEST_TOOLCHAIN_ROOT="$sysroot" \
+            cargo test --release --locked -p rabs-sandbox --lib \
+              dependency_context::tests::real_canonical_rustc_archive_view_closes_assembler_inputs_missing_from_dep_info \
+              -- --ignored --exact --nocapture
+          RABS_TEST_TOOLCHAIN_ROOT="$sysroot" \
+            cargo test --release --locked -p rabs-sandbox --lib \
+              real_canonical_archive_bundles_ \
+              -- --ignored --nocapture
+
+          cargo test --release --locked -p rabs-wkr --test process_tree_linux -- --nocapture \
+            real_dependency_rustc_builds_archive_with_generated_inputs_and_shared_dag \
+            real_canonical_dependency_rustc_builds_archive_with_shared_dag_and_assembly_input \
+            real_canonical_dependency_rustc_reads_generated_out_dir_with_shared_metadata_dag \
+            real_canonical_dependency_rustc_builds_archive_with_generated_inputs_and_shared_dag
+
+          cargo test --release --locked -p rabsd \
+            --test prepared_job_wait \
+            --test prepared_live_status \
+            --test cargo_vendor_prepare \
+            --test live_replay \
+            --test live_class_safety \
+            --test live_sprt_budget \
+            --test complete_output_serving \
+            --test publication_lineage \
+            --test janitor_gc_live \
+            --test janitor_reclaim_live \
+            --test live_dependency_inventory \
+            --test canonical_check_local \
+            --no-fail-fast
+
           placement_tests=(cargo test --release -p rabsd --lib cargo_placement::tests --locked)
           listed_tests=$("${placement_tests[@]}" -- --list)
           printf '%s\n' "$listed_tests"
@@ -457,25 +271,14 @@ jobs:
             exit 1
           fi
           "${placement_tests[@]}"
-          cargo test --release -p rabs-wrap --test live_cargo_layout --locked -- --nocapture
-      - name: Real Cargo worktrees receive served dependencies (M4)
-        shell: bash
-        run: |
-          set -euo pipefail
+
           mkdir -p target/test-logs/rabs-release
-          cargo test --release -p rabs-wrap --test live_cargo_worktrees --locked -- --nocapture 2>&1 | tee target/test-logs/rabs-release/live-cargo-worktrees.log
-      - name: Stock differential release gate and durable verdict authorization (T011 / bd-dockb)
-        run: |
-          cargo test --release -p rabs-protocol --lib release_authorization --locked
-          cargo test --release -p rabs-replay --lib release_gate --locked
-          cargo test --release -p rabsd --test coord_commit_live the_release_gate_governs_serving_promotion_for_the_whole_build --locked
-      - name: Doctor + wrapper overhead gate (release, enforcing)
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p target/test-logs/rabs-release
-          cargo test --release -p rabsd --test doctor_live 2>&1 | tee target/test-logs/rabs-release/doctor-live.log
-          cargo test --release -p rabs-wrap --test overhead_live -- --nocapture 2>&1 | tee target/test-logs/rabs-release/overhead-live.log
+          cargo test --release --locked -p rabs-wrap --test live_dependency_e2e
+          cargo test --release --locked -p rabs-wrap --test live_cargo_layout -- --nocapture
+          cargo test --release --locked -p rabs-wrap --test live_cargo_worktrees -- --nocapture 2>&1 | tee target/test-logs/rabs-release/live-cargo-worktrees.log
+          cargo test --release --locked -p rabsd --test coord_commit_live the_release_gate_governs_serving_promotion_for_the_whole_build
+          cargo test --release --locked -p rabsd --test doctor_live 2>&1 | tee target/test-logs/rabs-release/doctor-live.log
+          cargo test --release --locked -p rabs-wrap --test overhead_live -- --nocapture 2>&1 | tee target/test-logs/rabs-release/overhead-live.log
       - name: Retain the release-gate evidence independently of the full job log
         if: always()
         uses: actions/upload-artifact@v4
@@ -484,3 +287,123 @@ jobs:
           path: target/test-logs/rabs-release/
           if-no-files-found: warn
           retention-days: 7
+
+  # Runs all 29 heavy real-Cargo ignored canonical_check_local and
+  # prepared_operation_live tests across 4 parallel free Ubuntu VMs.
+  canonical-gates:
+    name: canonical Cargo release gates (shard ${{ matrix.shard }}/4)
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-08-31
+      RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
+      RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
+      RABS_TEST_WRAP_BIN: ${{ github.workspace }}/target/release/rabs-wrap
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reclaim unused hosted disk on Linux
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+      - uses: rui314/setup-mold@v1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: rabs-release-gates-mold-v1
+          cache-on-failure: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: rabs-spine-${{ github.sha }}
+          path: .rch-ci-cas
+      - name: Verify and restore exact input-sealed RABS spine binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          rch_ci_bin="$RUNNER_TEMP/rch-ci"
+          rustc --edition 2024 -C opt-level=1 - -o "$rch_ci_bin" <<'RS'
+          #[path = "rch-common/src/ci_impact.rs"]
+          mod ci_impact;
+          fn main() {
+              std::process::exit(ci_impact::cli_main(std::env::args().skip(1)));
+          }
+          RS
+          "$rch_ci_bin" cas-restore \
+            --seal "${{ needs.build.outputs.spine_seal }}" \
+            --archive .rch-ci-cas/rabs-spine.tar.gz \
+            --out-dir target/release \
+            --expect rabsd,rabs-wrap,rabs-wkr
+      - name: Execute assigned shard of real-Cargo canonical release gates
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          cargo test --release --locked --no-run -p rabsd --test canonical_check_local --test prepared_operation_live
+          case "$SHARD" in
+            1)
+              for case_name in \
+                canonical_cargo_earns_cross_worktree_dependency_hits_and_invalidates_changed_source \
+                canonical_private_targets_reuse_relocated_builds_and_preserve_current_outputs \
+                canonical_explicit_environment_rebuilds_private_targets_and_reaches_cargo_descendants \
+                canonical_shared_service_overlaps_builds_scopes_cancellation_and_reuses_private_targets \
+                canonical_shared_environment_rebuilds_private_targets_without_ambient_service_inputs \
+                canonical_shared_service_queues_before_capture_and_cancels_only_waiting_interest \
+                canonical_shared_service_keeps_worker_ready_between_real_cargo_requests \
+                canonical_shared_remote_flight_survives_origin_cancellation; do
+                cargo test --release -p rabsd --test canonical_check_local --locked "$case_name" -- --ignored --exact --nocapture
+              done
+              ;;
+            2)
+              for case_name in \
+                canonical_shared_remote_queue_coalesces_and_survives_origin_cancellation \
+                canonical_shared_remote_failover_preserves_generation_and_surviving_subscriber \
+                canonical_cargo_tests_deliver_no_run_artifacts_and_execute_each_current_run \
+                canonical_cargo_doctests_execute_with_captured_rustdoc_and_preserve_failures \
+                canonical_cargo_offloads_real_dependency_samples_then_replays_across_worktrees \
+                canonical_cargo_workspace_leaf_metadata_earns_hits_and_typechecks_a_fresh_consumer \
+                canonical_workspace_leaf_metadata_denied_input_falls_back_only_after_worker_settlement \
+                canonical_workspace_committed_metadata_dag_earns_transitive_replay_across_worktrees; do
+                cargo test --release -p rabsd --test canonical_check_local --locked "$case_name" -- --ignored --exact --nocapture
+              done
+              ;;
+            3)
+              for case_name in \
+                canonical_workspace_metadata_dag_refuses_cache_authority_from_a_local_fallback_producer \
+                canonical_workspace_mixed_dependency_metadata_earns_transitive_replay_across_worktrees \
+                canonical_cargo_build_offloads_archives_replays_and_delivers_a_working_binary \
+                canonical_workspace_committed_dag_earns_transitive_replay_across_worktrees \
+                canonical_workspace_dag_refuses_cache_authority_from_a_local_fallback_producer \
+                canonical_workspace_mixed_dependency_archives_earn_transitive_replay_across_worktrees \
+                canonical_workspace_mixed_dependency_dag_refuses_cache_authority_from_a_local_fallback_producer \
+                canonical_cargo_offloads_generated_metadata_replays_and_invalidates_changed_out_dir; do
+                cargo test --release -p rabsd --test canonical_check_local --locked "$case_name" -- --ignored --exact --nocapture
+              done
+              ;;
+            4)
+              for case_name in \
+                canonical_cargo_build_offloads_generated_archives_and_delivers_changed_output \
+                canonical_cargo_offloads_generated_dependency_metadata_and_invalidates_generated_bytes \
+                canonical_cargo_build_offloads_generated_archives_and_delivers_current_generated_code \
+                canonical_cargo_build_offloads_propagated_native_archives_and_invalidates_transitive_consumers \
+                canonical_cargo_check_offloads_propagated_native_roots_and_invalidates_transitive_consumers \
+                canonical_cargo_build_bundles_generated_native_archives_replays_and_invalidates_them \
+                canonical_cargo_check_offloads_native_dependency_metadata_replays_and_invalidates_archives; do
+                cargo test --release -p rabsd --test canonical_check_local --locked "$case_name" -- --ignored --exact --nocapture
+              done
+              cargo test --release -p rabsd --test prepared_operation_live \
+                actual_offline_cargo_build_uses_remote_archives_then_links_and_replays \
+                --locked -- --ignored --nocapture
+              cargo test --release -p rabsd --test prepared_operation_live \
+                actual_canonical_cargo_ --locked -- --ignored --nocapture
+              ;;
+          esac

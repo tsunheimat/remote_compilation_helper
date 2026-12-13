@@ -46,7 +46,8 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: nightly-2026-08-31
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-  CARGO_BUILD_JOBS: 2
+  CARGO_BUILD_JOBS: 4
+  CARGO_BUILD_RUSTFLAGS: ""
 
 jobs:
   native-identity:
@@ -62,10 +63,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - if: runner.os == 'Linux'
+        uses: rui314/setup-mold@v1
+      - name: Enable mold fast linker on Linux
+        if: runner.os == 'Linux'
+        run: echo "CARGO_BUILD_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: remote-process-${{ matrix.os }}
+          cache-on-failure: true
       - name: Compile native worker identity helper
         run: |
           cargo build --locked -p rch-wkr --bin rch-wkr --target-dir "$GITHUB_WORKSPACE/target"

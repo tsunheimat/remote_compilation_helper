@@ -1,11 +1,23 @@
 name: e2e
 
-# Called once by CI. Build the release applications separately from the native
-# scenarios: cold release + debug + test graphs exceeded the macOS job budget.
-# Both stages are required, use the same source/OS, and retain their old caps.
+# Called once by CI. Builds the shipped A021 split-profile applications once
+# (with two-pass SHA-256 input-seal CAS memoization), then fans out the Cargo
+# harness and 6 parallel shell scenario shards across free hosted runners.
 on:
   workflow_call:
+    inputs:
+      e2e_filter:
+        description: 'Comma-separated glob filter for scripts/run_all_e2e.sh'
+        required: false
+        type: string
+        default: '*'
   workflow_dispatch:
+    inputs:
+      e2e_filter:
+        description: 'Comma-separated glob filter for scripts/run_all_e2e.sh'
+        required: false
+        type: string
+        default: '*'
 
 permissions:
   contents: read
@@ -16,10 +28,8 @@ concurrency:
 
 env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-  CARGO_BUILD_JOBS: 2
+  CARGO_BUILD_JOBS: 4
   RUSTUP_TOOLCHAIN: nightly-2026-08-31
-  # Match native CI: positive cleanup tests own a complete PID/proc namespace.
-  # The opt-in permits scoped sudo-unshare on hosted Ubuntu, not weaker GC.
   RCH_TEST_ALLOW_SUDO_UNSHARE: "1"
 
 jobs:
@@ -30,9 +40,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            timeout: 120
+            timeout: 60
           - os: macos-latest
-            timeout: 90
+            timeout: 60
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     env:
@@ -41,29 +51,110 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Configure mold and reclaim unused hosted disk on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          echo 'CARGO_BUILD_RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+      - uses: rui314/setup-mold@v1
+        if: runner.os == 'Linux'
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
+      - name: Compute input-seal for A021 RCH applications
+        id: seal
+        shell: bash
+        run: |
+          set -euo pipefail
+          rch_ci_bin="$RUNNER_TEMP/rch-ci"
+          rustc --edition 2024 -C opt-level=1 - -o "$rch_ci_bin" <<'RS'
+          #[path = "rch-common/src/ci_impact.rs"]
+          mod ci_impact;
+          fn main() {
+              std::process::exit(ci_impact::cli_main(std::env::args().skip(1)));
+          }
+          RS
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          seal="$("$rch_ci_bin" seal \
+            --repo-root . \
+            --lane e2e-a021-apps \
+            --target "$host" \
+            --profile wrapper+daemon \
+            --commit "$GITHUB_SHA" \
+            --crates rch,rchd,rch-wkr)"
+          echo "rch_ci_bin=$rch_ci_bin" >> "$GITHUB_OUTPUT"
+          echo "host=$host" >> "$GITHUB_OUTPUT"
+          echo "seal=$seal" >> "$GITHUB_OUTPUT"
+      - name: Restore input-sealed application bundle from read-only CAS
+        id: cas-cache
+        uses: actions/cache/restore@v4
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          path: .rch-ci-cas
+          key: rch-ci-cas-v1-${{ runner.os }}-e2e-a021-${{ steps.seal.outputs.seal }}
+      - uses: Swatinem/rust-cache@v2
+        if: steps.cas-cache.outputs.cache-hit != 'true'
+        with:
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           cache-on-failure: true
-          shared-key: e2e-application-${{ matrix.os }}
-      - name: Build and stage unchanged native release applications
+          shared-key: e2e-application-a021-${{ matrix.os }}
+      - name: Restore or build A021 applications and stage verified component
+        id: build-apps
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          cargo build --release --locked -p rch -p rchd -p rch-wkr --bins
+          rch_ci_bin="${{ steps.seal.outputs.rch_ci_bin }}"
+          seal="${{ steps.seal.outputs.seal }}"
+          host="${{ steps.seal.outputs.host }}"
+          mkdir -p .rch-ci-cas target/release
+
+          cas_hit=false
+          set +e
+          "$rch_ci_bin" cas-restore \
+            --seal "$seal" \
+            --archive .rch-ci-cas/apps.tar.gz \
+            --out-dir target/release \
+            --expect rch,rchd,rch-wkr
+          rc=$?
+          set -e
+          if [[ $rc -eq 0 ]]; then
+            cas_hit=true
+          elif [[ $rc -ne 10 ]]; then
+            echo "CAS verification rejected corrupted bundle (exit $rc)" >&2
+            exit "$rc"
+          fi
+
+          if [[ "$cas_hit" != "true" ]]; then
+            # Build the actual shipped A021 split profiles (wrapper-release omits
+            # fat LTO; daemon-release uses thin LTO), avoiding a 48m fat-LTO build.
+            cargo build --profile wrapper-release --locked -p rch --bin rch
+            cargo build --profile daemon-release --locked -p rchd -p rch-wkr --bins
+            install -m 755 target/wrapper-release/rch target/release/rch
+            install -m 755 target/daemon-release/rchd target/release/rchd
+            install -m 755 target/daemon-release/rch-wkr target/release/rch-wkr
+            "$rch_ci_bin" cas-pack \
+              --seal "$seal" \
+              --archive .rch-ci-cas/apps.tar.gz \
+              --bin rch=target/release/rch \
+              --bin rchd=target/release/rchd \
+              --bin rch-wkr=target/release/rch-wkr
+          fi
+
+          echo "cas_hit=$cas_hit" >> "$GITHUB_OUTPUT"
           version="$(target/release/rch --version)"
           printf '%s\n' "$version"
           [[ "$version" == *"commit ${GITHUB_SHA:0:12}"* ]]
           target/release/rchd --version
           target/release/rch-wkr --version
-          host="$(rustc -vV | sed -n 's/^host: //p')"
           python3 -I scripts/package_ci_components.py stage \
             --source "$GITHUB_SHA" --target "$host" --profile release \
             --output e2e-application
+      - name: Populate input-sealed application CAS on miss
+        if: steps.build-apps.outputs.cas_hit == 'false' && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: .rch-ci-cas
+          key: rch-ci-cas-v1-${{ runner.os }}-e2e-a021-${{ steps.seal.outputs.seal }}
       - uses: actions/upload-artifact@v4
         with:
           name: application-${{ matrix.os }}
@@ -71,24 +162,132 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  cargo-harness:
+    name: Cargo true-e2e and mock-SSH harness
+    needs: application
+    if: (inputs.e2e_filter || '*') == '*'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reclaim unused hosted disk on Linux
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+      - uses: rui314/setup-mold@v1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+          cache-on-failure: true
+          shared-key: e2e-cargo-harness-ubuntu-latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: application-ubuntu-latest
+          path: e2e-application
+      - name: Verify and restore exact-source E2E applications
+        id: application
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          python3 -I scripts/package_ci_components.py restore-e2e \
+            --source "$GITHUB_SHA" --target "$host" \
+            --parts e2e-application --output target/release
+          version="$(target/release/rch --version)"
+          printf '%s\n' "$version"
+          [[ "$version" == *"commit ${GITHUB_SHA:0:12}"* ]]
+          target/release/rchd --version
+          target/release/rch-wkr --version
+          echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
+      - name: Verify installer and generic dispatch with the compiled client
+        run: bash scripts/install_shim_unit_test.sh "$GITHUB_WORKSPACE/target/release/rch"
+      - name: Build debug support for the feature-gated Cargo harness
+        run: cargo build --locked -p rch -p rchd -p rch-wkr --bin rchd --bin rch-wkr
+      - name: Run cargo-based E2E tests (feature-gated)
+        env:
+          RCH_MOCK_SSH: '1'
+          RCH_LOG_LEVEL: debug
+          RCH_E2E_SKIP_WORKER_CHECK: '1'
+          RCH_TEST_LOGGING: '1'
+        run: |
+          set -o pipefail
+          mkdir -p test-results/cargo-e2e
+          cargo test --locked --features true-e2e -p rch --test true_e2e -- --test-threads=1 2>&1 | tee test-results/cargo-e2e/output.log
+      - name: Run the explicit mock-SSH shell harness
+        if: (success() || failure()) && steps.application.outcome == 'success'
+        env:
+          RCH_MOCK_SSH: '1'
+          RCH_LOG_LEVEL: debug
+          RCH_TEST_LOGGING: '1'
+          E2E_LOG_DIR: test-results/e2e-logs
+          E2E_JUNIT_FILE: test-results/e2e-logs/junit.xml
+        run: |
+          set -o pipefail
+          bash scripts/e2e_test.sh 2>&1 | tee e2e-output.log
+      - name: Retain Cargo and explicit mock-SSH logs separately
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mock-cargo-logs-ubuntu-latest
+          path: |
+            test-results/
+            target/test-logs/
+            e2e-output.log
+          if-no-files-found: warn
+          retention-days: 14
+
   run:
+    name: E2E scenarios (${{ matrix.os }} shard ${{ matrix.shard }}/${{ matrix.total }})
     needs: application
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            timeout: 120
+            shard: 1
+            total: 4
+            timeout: 45
+          - os: ubuntu-latest
+            shard: 2
+            total: 4
+            timeout: 45
+          - os: ubuntu-latest
+            shard: 3
+            total: 4
+            timeout: 45
+          - os: ubuntu-latest
+            shard: 4
+            total: 4
+            timeout: 45
           - os: macos-latest
-            timeout: 90
+            shard: 1
+            total: 2
+            timeout: 60
+          - os: macos-latest
+            shard: 2
+            total: 2
+            timeout: 60
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: List E2E scenarios
-        run: scripts/run_all_e2e.sh --list
+      - name: List shard E2E scenarios
+        env:
+          E2E_FILTER: ${{ inputs.e2e_filter || '*' }}
+        run: scripts/run_all_e2e.sh --filter="$E2E_FILTER" --shard=${{ matrix.shard }}/${{ matrix.total }} --list
+      - name: Configure mold on Linux
+        if: runner.os == 'Linux'
+        run: echo 'CARGO_BUILD_RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+      - uses: rui314/setup-mold@v1
+        if: runner.os == 'Linux'
       - name: Install native macOS shell prerequisites
         if: runner.os == 'macOS'
         env:
@@ -108,13 +307,11 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           cache-on-failure: true
           shared-key: e2e-tests-${{ matrix.os }}
       - uses: actions/download-artifact@v4
         with:
-          # Only this workflow run can supply its build-stage artifact. Do not
-          # accept a previous run/release when one platform did not build.
           name: application-${{ matrix.os }}
           path: e2e-application
       - name: Verify and restore exact-source E2E applications
@@ -133,64 +330,21 @@ jobs:
           target/release/rchd --version
           target/release/rch-wkr --version
           echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
-      - name: Verify installer and generic dispatch with the compiled client
-        if: runner.os == 'Linux'
-        # The fixture owns an isolated HOME/configuration; no host activation.
-        run: bash scripts/install_shim_unit_test.sh "$GITHUB_WORKSPACE/target/release/rch"
-      - name: Build debug support for the feature-gated Cargo harness
-        if: runner.os == 'Linux'
-        # The integration-test target builds its own feature-enabled CLI.
-        run: cargo build --locked -p rch -p rchd -p rch-wkr --bin rchd --bin rch-wkr
-      - name: Run cargo-based E2E tests (feature-gated)
-        if: runner.os == 'Linux'
+      - name: Run assigned native shell E2E scenario shard
+        if: steps.application.outcome == 'success'
         env:
-          RCH_MOCK_SSH: '1'
-          RCH_LOG_LEVEL: debug
-          RCH_E2E_SKIP_WORKER_CHECK: '1'
-          RCH_TEST_LOGGING: '1'
-        run: |
-          set -o pipefail
-          mkdir -p test-results/cargo-e2e
-          cargo test --locked --features true-e2e -p rch --test true_e2e -- --test-threads=1 2>&1 | tee test-results/cargo-e2e/output.log
-      - name: Run the explicit mock-SSH shell harness
-        # Retain its different environment, not a second release compilation.
-        if: (success() || failure()) && runner.os == 'Linux' && steps.application.outcome == 'success'
-        env:
-          RCH_MOCK_SSH: '1'
-          RCH_LOG_LEVEL: debug
-          RCH_TEST_LOGGING: '1'
-          E2E_LOG_DIR: test-results/e2e-logs
-          E2E_JUNIT_FILE: test-results/e2e-logs/junit.xml
-        run: |
-          set -o pipefail
-          bash scripts/e2e_test.sh 2>&1 | tee e2e-output.log
-      - name: Run every native shell E2E scenario
-        # A failed Cargo fixture must not hide the shell suite. The failed step
-        # still fails the job and the reusable workflow; no continue-on-error.
-        if: (success() || failure()) && steps.application.outcome == 'success'
-        run: scripts/run_all_e2e.sh --out=target/e2e-artifacts
+          E2E_FILTER: ${{ inputs.e2e_filter || '*' }}
+        run: scripts/run_all_e2e.sh --filter="$E2E_FILTER" --shard=${{ matrix.shard }}/${{ matrix.total }} --out=target/e2e-artifacts
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: e2e-${{ matrix.os }}
+          name: e2e-${{ matrix.os }}-shard-${{ matrix.shard }}
           path: target/e2e-artifacts/
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Retain Cargo and explicit mock-SSH logs separately
-        # The native aggregator must not ingest a second environment's JSONL.
-        if: always() && runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: mock-cargo-logs-${{ matrix.os }}
-          path: |
-            test-results/
-            target/test-logs/
-            e2e-output.log
           if-no-files-found: warn
           retention-days: 14
 
   aggregate:
-    needs: run
+    needs: [cargo-harness, run]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -202,15 +356,34 @@ jobs:
         with:
           pattern: e2e-*
           path: e2e-artifacts
-      - name: Aggregate complete per-platform results
+          merge-multiple: true
+      - name: Aggregate complete per-platform results and require shard success
+        env:
+          E2E_FILTER: ${{ inputs.e2e_filter || '*' }}
+          RUN_RESULT: ${{ needs.run.result }}
+          CARGO_HARNESS_RESULT: ${{ needs.cargo-harness.result }}
         run: |
-          scripts/run_all_e2e.sh --list > expected-e2e-scripts.txt
-          python3 scripts/lib/aggregate_e2e.py \
+          set -euo pipefail
+          scripts/run_all_e2e.sh --filter="$E2E_FILTER" --list > expected-e2e-scripts.txt
+          summary_line="$(python3 scripts/lib/aggregate_e2e.py \
             --artifacts-dir e2e-artifacts \
             --expected-scripts expected-e2e-scripts.txt \
             --expected-os linux --expected-os macos \
-            --output e2e_summary.md
+            --output e2e_summary.md)"
+          printf '%s\n' "$summary_line"
           cat e2e_summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$RUN_RESULT" != "success" ]]; then
+            echo "E2E scenario shard matrix did not succeed: $RUN_RESULT" >&2
+            exit 1
+          fi
+          if [[ "$CARGO_HARNESS_RESULT" != "success" && "$CARGO_HARNESS_RESULT" != "skipped" ]]; then
+            echo "Cargo/mock-SSH E2E harness did not succeed: $CARGO_HARNESS_RESULT" >&2
+            exit 1
+          fi
+          if [[ "$summary_line" != *", 0 missing "* ]]; then
+            echo "Missing expected E2E shard outcomes: $summary_line" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

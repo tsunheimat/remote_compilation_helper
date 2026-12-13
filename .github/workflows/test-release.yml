@@ -4,7 +4,19 @@ name: Test Release
 # independent copy for the same pull request.
 on:
   workflow_call:
+    inputs:
+      include_intel_macos:
+        description: 'Run full native macos-15-intel split-profile packaging (true on main/packaging PRs; false cross-checks x86_64-apple-darwin on Apple Silicon)'
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
+    inputs:
+      include_intel_macos:
+        description: 'Run full native macos-15-intel split-profile packaging'
+        required: false
+        type: boolean
+        default: true
 
 # Cancel in-progress runs for the same branch/PR to save resources.
 concurrency:
@@ -17,7 +29,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: 2
-  CARGO_BUILD_JOBS: 2
+  CARGO_BUILD_JOBS: 4
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   RUSTUP_TOOLCHAIN: nightly-2026-08-31
 
@@ -49,26 +61,31 @@ jobs:
             target: x86_64-pc-windows-msvc
 
     runs-on: ${{ matrix.runs-on }}
-    # Intel's two independent profiles run below with their original flags.
-    # All other platforms retain their existing complete build/packaging job.
     timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure mold on GNU Linux targets
+        if: runner.os == 'Linux' && !contains(matrix.target, 'musl')
+        run: echo 'CARGO_BUILD_RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+
+      - uses: rui314/setup-mold@v1
+        if: runner.os == 'Linux' && !contains(matrix.target, 'musl')
 
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target == 'aarch64-apple-darwin' && !inputs.include_intel_macos && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: test-release-${{ matrix.target }}
           cache-on-failure: true
 
-      # musl is a fully static target; the linker needs musl-gcc. Only the
-      # musl matrix row hits this (no-op for every other target).
       - name: Install musl tools (musl targets)
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -80,6 +97,12 @@ jobs:
         run: |
           cargo build --profile wrapper-release --locked --target ${{ matrix.target }} -p rch
           cargo build --profile daemon-release --locked --target ${{ matrix.target }} -p rchd -p rch-wkr
+
+      - name: Cross-check Intel macOS target when scarce native Intel queue is skipped
+        if: matrix.target == 'aarch64-apple-darwin' && !inputs.include_intel_macos
+        run: |
+          cargo check --profile wrapper-release --locked --target x86_64-apple-darwin -p rch
+          cargo check --profile daemon-release --locked --target x86_64-apple-darwin -p rchd -p rch-wkr
 
       - name: Build (A021 split profiles) (windows)
         if: runner.os == 'Windows'
@@ -159,12 +182,9 @@ jobs:
           retention-days: 7
 
   intel-profile:
+    if: inputs.include_intel_macos
     name: Build Intel macOS (${{ matrix.profile }})
     runs-on: macos-15-intel
-    # The combined job exceeded 90m in run 40651533671. Keep each compiler
-    # profile intact and the per-job cap at 90m, but run the independent graphs
-    # on separate runners. This increases possible aggregate runner allocation;
-    # it does not relax a product SLO or turn a missing profile into success.
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -172,13 +192,15 @@ jobs:
         profile: [wrapper-release, daemon-release]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: test-release-x86_64-apple-darwin-${{ matrix.profile }}
           cache-on-failure: true
       - name: Build and smoke-test the unchanged shipping profile
@@ -216,14 +238,15 @@ jobs:
           retention-days: 7
 
   intel-package:
+    if: inputs.include_intel_macos
     name: Assemble and verify Intel macOS shipping archive
     needs: intel-profile
     runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      # Both named artifacts must come from this workflow run; no cross-run or
-      # latest-release download can satisfy a missing component.
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: intel-component-wrapper-release
@@ -259,10 +282,32 @@ jobs:
   verify:
     name: Verify packaged artifacts
     needs: [build, intel-package]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check upstream build job verdicts
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          INTEL_RESULT: ${{ needs.intel-package.result }}
+          INCLUDE_INTEL: ${{ inputs.include_intel_macos }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_RESULT" != "success" ]]; then
+            echo "Build matrix did not succeed: $BUILD_RESULT" >&2
+            exit 1
+          fi
+          if [[ "$INCLUDE_INTEL" == "true" && "$INTEL_RESULT" != "success" ]]; then
+            echo "Intel macOS packaging did not succeed: $INTEL_RESULT" >&2
+            exit 1
+          fi
+          if [[ "$INCLUDE_INTEL" != "true" && "$INTEL_RESULT" != "skipped" && "$INTEL_RESULT" != "success" ]]; then
+            echo "Unexpected Intel macOS result: $INTEL_RESULT" >&2
+            exit 1
+          fi
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -273,21 +318,21 @@ jobs:
       - name: List artifacts
         run: ls -la artifacts/
 
-      - name: Require every shipping target from the current revision
+      - name: Require every expected shipping target from the current revision
         shell: bash
         env:
           RUN_LABEL: ${{ github.event.pull_request.number || github.run_id }}
-          RCH_REQUIRED_PLATFORMS: >-
-            linux-x86_64|tar.gz|x86_64-unknown-linux-gnu
-            linux-musl|tar.gz|x86_64-unknown-linux-musl
-            linux-aarch64|tar.gz|aarch64-unknown-linux-gnu
-            macos-x86_64|tar.gz|x86_64-apple-darwin
-            macos-aarch64|tar.gz|aarch64-apple-darwin
-            windows-x86_64|zip|x86_64-pc-windows-msvc
-          RCH_OPTIONAL_PLATFORMS: ''
+          INCLUDE_INTEL: ${{ inputs.include_intel_macos }}
         run: |
           set -euo pipefail
           TAG="pr-${RUN_LABEL}-${GITHUB_SHA:0:7}"
+          if [[ "$INCLUDE_INTEL" == "true" ]]; then
+            export RCH_REQUIRED_PLATFORMS="linux-x86_64|tar.gz|x86_64-unknown-linux-gnu linux-musl|tar.gz|x86_64-unknown-linux-musl linux-aarch64|tar.gz|aarch64-unknown-linux-gnu macos-x86_64|tar.gz|x86_64-apple-darwin macos-aarch64|tar.gz|aarch64-apple-darwin windows-x86_64|zip|x86_64-pc-windows-msvc"
+            export RCH_OPTIONAL_PLATFORMS=""
+          else
+            export RCH_REQUIRED_PLATFORMS="linux-x86_64|tar.gz|x86_64-unknown-linux-gnu linux-musl|tar.gz|x86_64-unknown-linux-musl linux-aarch64|tar.gz|aarch64-unknown-linux-gnu macos-aarch64|tar.gz|aarch64-apple-darwin windows-x86_64|zip|x86_64-pc-windows-msvc"
+            export RCH_OPTIONAL_PLATFORMS="macos-x86_64|tar.gz|x86_64-apple-darwin"
+          fi
           bash scripts/check_release_assets.sh --dir artifacts --tag "$TAG"
       - name: Verify checksums
         run: |
