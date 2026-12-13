@@ -92,7 +92,11 @@ TEST_LOGS_DIR="$PROJECT_ROOT/target/test-logs"
 ALL_SCRIPTS=()
 for script in "$PROJECT_ROOT"/scripts/e2e_*.sh; do
     [[ -f "$script" ]] || continue
-    ALL_SCRIPTS+=("${script##*/}")
+    base="${script##*/}"
+    # e2e_test.sh is the master tests/e2e/ orchestrator invoked by cargo-harness,
+    # not a standalone scenario shard item.
+    [[ "$base" == "e2e_test.sh" ]] && continue
+    ALL_SCRIPTS+=("$base")
 done
 
 IFS=',' read -r -a FILTER_PATTERNS <<< "$FILTER"
@@ -165,6 +169,7 @@ run_one_script() {
     set +e
     (
         cd "$PROJECT_ROOT"
+        unset E2E_FILTER
         RCH_E2E_LOG="$log_jsonl" RCH_E2E_VERBOSE="${RCH_E2E_VERBOSE:-0}" \
             RCH_TEST_LOGS_DIR="$isolated_logs" \
             E2E_LOG_DIR="${E2E_LOG_DIR:-$OUT_DIR/${slug}.cases}" \

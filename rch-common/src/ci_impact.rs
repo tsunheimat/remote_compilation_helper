@@ -21,6 +21,17 @@ pub const CAS_MANIFEST_NAME: &str = "cas-manifest.json";
 pub const CAS_MISS_EXIT_CODE: i32 = 10;
 
 const RCH_SHIPPING_CRATES: &[&str] = &["rch", "rchd", "rch-wkr"];
+const RCH_DOMAIN_CRATES: &[&str] = &["rch-common", "rch-telemetry", "rch", "rchd", "rch-wkr"];
+const MACOS_PORTABLE_CRATES: &[&str] = &[
+    "rch-common",
+    "rch-telemetry",
+    "rch",
+    "rch-wkr",
+    "rabs-protocol",
+    "rabs-key",
+    "rabs-cas",
+    "rabs-sandbox",
+];
 const LICENSE_REF: &str = "LicenseRef-MIT-OpenAI-Anthropic-Rider";
 
 // ============================================================================
@@ -249,6 +260,8 @@ pub struct WorkspaceCrateGraph {
     pub forward_deps: BTreeMap<String, BTreeSet<String>>,
     /// member -> direct internal reverse dependents
     pub reverse_deps: BTreeMap<String, BTreeSet<String>>,
+    /// members that expose a library target (`src/lib.rs` or `[lib]`), eligible for `cargo test --doc -p`
+    pub library_crates: BTreeSet<String>,
 }
 
 impl WorkspaceCrateGraph {
@@ -262,6 +275,7 @@ impl WorkspaceCrateGraph {
         let member_set: BTreeSet<String> = members.iter().cloned().collect();
         let mut forward_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut reverse_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut library_crates: BTreeSet<String> = BTreeSet::new();
         for m in &member_set {
             forward_deps.insert(m.clone(), BTreeSet::new());
             reverse_deps.insert(m.clone(), BTreeSet::new());
@@ -271,6 +285,9 @@ impl WorkspaceCrateGraph {
             let manifest_path = repo_root.join(member).join("Cargo.toml");
             let text = fs::read_to_string(&manifest_path)
                 .map_err(|err| format!("read {}: {err}", manifest_path.display()))?;
+            if repo_root.join(member).join("src/lib.rs").is_file() || has_lib_section(&text) {
+                library_crates.insert(member.clone());
+            }
             let deps = parse_internal_deps(&text, &member_set);
             for dep in deps {
                 if &dep != member {
@@ -286,6 +303,7 @@ impl WorkspaceCrateGraph {
         Ok(Self {
             forward_deps,
             reverse_deps,
+            library_crates,
         })
     }
 
@@ -413,6 +431,21 @@ fn parse_workspace_members(root_toml: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn has_lib_section(manifest_toml: &str) -> bool {
+    manifest_toml
+        .lines()
+        .map(|raw| strip_toml_comment(raw).trim())
+        .any(|line| line == "[lib]")
+}
+
+fn format_package_args<'a>(crates: impl IntoIterator<Item = &'a str>) -> String {
+    crates
+        .into_iter()
+        .map(|c| format!("-p {c}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn parse_internal_deps(manifest_toml: &str, members: &BTreeSet<String>) -> BTreeSet<String> {
     let mut deps = BTreeSet::new();
     let mut in_dep_section = false;
@@ -479,7 +512,14 @@ pub struct ImpactPlan {
     pub include_macos_x64_test: bool,
     pub include_macos_arm64_test: bool,
     pub cargo_package_args: String,
+    pub cargo_doc_package_args: String,
     pub cargo_package_args_macos: String,
+    pub linux_rch_cargo_args: String,
+    pub linux_rch_doc_args: String,
+    pub linux_rabs_cargo_args: String,
+    pub linux_rabs_doc_args: String,
+    pub linux_rabs_wrapper_toolchains: bool,
+    pub linux_arm64_wrapper_toolchains: bool,
     pub required_jobs: Vec<String>,
 }
 
@@ -527,12 +567,65 @@ impl ImpactPlan {
             run_dashboard,
             run_site,
             needs_wrapper_toolchains: true,
-            include_macos_x64_test: true,
+            include_macos_x64_test: extended,
             include_macos_arm64_test: true,
             cargo_package_args: "--workspace".into(),
-            cargo_package_args_macos: "--workspace --exclude rchd".into(),
+            cargo_doc_package_args: "--workspace".into(),
+            cargo_package_args_macos: format_package_args(MACOS_PORTABLE_CRATES.iter().copied()),
+            linux_rch_cargo_args: String::new(),
+            linux_rch_doc_args: String::new(),
+            linux_rabs_cargo_args: String::new(),
+            linux_rabs_doc_args: String::new(),
+            linux_rabs_wrapper_toolchains: true,
+            linux_arm64_wrapper_toolchains: true,
             required_jobs: required,
         }
+    }
+
+    pub fn full_plan_for_graph(
+        reason: impl Into<String>,
+        extended: bool,
+        run_dashboard: bool,
+        run_site: bool,
+        graph: &WorkspaceCrateGraph,
+    ) -> Self {
+        let mut plan = Self::full_plan(reason, extended, run_dashboard, run_site);
+        let members = graph.members();
+        let rch_set: BTreeSet<&str> = RCH_DOMAIN_CRATES.iter().copied().collect();
+        let macos_set: BTreeSet<&str> = MACOS_PORTABLE_CRATES.iter().copied().collect();
+
+        let rch_crates: Vec<&str> = members
+            .iter()
+            .map(String::as_str)
+            .filter(|c| rch_set.contains(c))
+            .collect();
+        let rch_docs: Vec<&str> = rch_crates
+            .iter()
+            .copied()
+            .filter(|c| graph.library_crates.contains(*c))
+            .collect();
+        let rabs_crates: Vec<&str> = members
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !rch_set.contains(c))
+            .collect();
+        let rabs_docs: Vec<&str> = rabs_crates
+            .iter()
+            .copied()
+            .filter(|c| graph.library_crates.contains(*c))
+            .collect();
+        let macos_crates: Vec<&str> = members
+            .iter()
+            .map(String::as_str)
+            .filter(|c| macos_set.contains(c))
+            .collect();
+
+        plan.linux_rch_cargo_args = format_package_args(rch_crates);
+        plan.linux_rch_doc_args = format_package_args(rch_docs);
+        plan.linux_rabs_cargo_args = format_package_args(rabs_crates);
+        plan.linux_rabs_doc_args = format_package_args(rabs_docs);
+        plan.cargo_package_args_macos = format_package_args(macos_crates);
+        plan
     }
 
     pub fn schedule_plan() -> Self {
@@ -551,7 +644,14 @@ impl ImpactPlan {
             include_macos_x64_test: false,
             include_macos_arm64_test: false,
             cargo_package_args: String::new(),
+            cargo_doc_package_args: String::new(),
             cargo_package_args_macos: String::new(),
+            linux_rch_cargo_args: String::new(),
+            linux_rch_doc_args: String::new(),
+            linux_rabs_cargo_args: String::new(),
+            linux_rabs_doc_args: String::new(),
+            linux_rabs_wrapper_toolchains: false,
+            linux_arm64_wrapper_toolchains: false,
             required_jobs: vec!["security".into()],
         }
     }
@@ -561,23 +661,57 @@ impl ImpactPlan {
             return "{\"include\":[]}".into();
         }
         let mut entries = Vec::new();
-        let linux_args = json_escape(&self.cargo_package_args);
+        if self.linux_rch_cargo_args.is_empty() && self.linux_rabs_cargo_args.is_empty() {
+            let linux_args = json_escape(&self.cargo_package_args);
+            let doc_args = json_escape(&self.cargo_doc_package_args);
+            let toolchains = if self.needs_wrapper_toolchains {
+                "true"
+            } else {
+                "false"
+            };
+            entries.push(format!(
+                "{{\"name\":\"linux-x64\",\"os\":\"ubuntu-latest\",\"cargo_args\":\"{linux_args}\",\"doc_args\":\"{doc_args}\",\"wrapper_toolchains\":\"{toolchains}\"}}"
+            ));
+        } else {
+            if !self.linux_rch_cargo_args.is_empty() {
+                let args = json_escape(&self.linux_rch_cargo_args);
+                let docs = json_escape(&self.linux_rch_doc_args);
+                entries.push(format!(
+                    "{{\"name\":\"linux-x64-rch\",\"os\":\"ubuntu-latest\",\"cargo_args\":\"{args}\",\"doc_args\":\"{docs}\",\"wrapper_toolchains\":\"false\"}}"
+                ));
+            }
+            if !self.linux_rabs_cargo_args.is_empty() {
+                let args = json_escape(&self.linux_rabs_cargo_args);
+                let docs = json_escape(&self.linux_rabs_doc_args);
+                let toolchains = if self.linux_rabs_wrapper_toolchains {
+                    "true"
+                } else {
+                    "false"
+                };
+                entries.push(format!(
+                    "{{\"name\":\"linux-x64-rabs\",\"os\":\"ubuntu-latest\",\"cargo_args\":\"{args}\",\"doc_args\":\"{docs}\",\"wrapper_toolchains\":\"{toolchains}\"}}"
+                ));
+            }
+        }
+        let arm_args = json_escape(&self.cargo_package_args);
+        let arm_toolchains = if self.linux_arm64_wrapper_toolchains {
+            "true"
+        } else {
+            "false"
+        };
         entries.push(format!(
-            "{{\"name\":\"linux-x64\",\"os\":\"ubuntu-latest\",\"cargo_args\":\"{linux_args}\"}}"
-        ));
-        entries.push(format!(
-            "{{\"name\":\"linux-arm64\",\"os\":\"ubuntu-24.04-arm\",\"cargo_args\":\"{linux_args}\"}}"
+            "{{\"name\":\"linux-arm64\",\"os\":\"ubuntu-24.04-arm\",\"cargo_args\":\"{arm_args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"{arm_toolchains}\"}}"
         ));
         if !self.cargo_package_args_macos.is_empty() {
             let mac_args = json_escape(&self.cargo_package_args_macos);
             if self.include_macos_x64_test {
                 entries.push(format!(
-                    "{{\"name\":\"macos-x64\",\"os\":\"macos-15-intel\",\"cargo_args\":\"{mac_args}\"}}"
+                    "{{\"name\":\"macos-x64\",\"os\":\"macos-15-intel\",\"cargo_args\":\"{mac_args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"false\"}}"
                 ));
             }
             if self.include_macos_arm64_test {
                 entries.push(format!(
-                    "{{\"name\":\"macos-arm64\",\"os\":\"macos-15\",\"cargo_args\":\"{mac_args}\"}}"
+                    "{{\"name\":\"macos-arm64\",\"os\":\"macos-15\",\"cargo_args\":\"{mac_args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"false\"}}"
                 ));
             }
         }
@@ -591,7 +725,7 @@ impl ImpactPlan {
             .map(|j| format!("\"{}\"", json_escape(j)))
             .collect();
         format!(
-            "{{\"full\":{},\"reason\":\"{}\",\"run_rust\":{},\"run_test\":{},\"run_e2e\":{},\"e2e_filter\":\"{}\",\"run_release\":{},\"release_intel_macos\":{},\"run_dashboard\":{},\"run_site\":{},\"needs_wrapper_toolchains\":{},\"cargo_package_args\":\"{}\",\"cargo_package_args_macos\":\"{}\",\"required\":[{}]}}",
+            "{{\"full\":{},\"reason\":\"{}\",\"run_rust\":{},\"run_test\":{},\"run_e2e\":{},\"e2e_filter\":\"{}\",\"run_release\":{},\"release_intel_macos\":{},\"run_dashboard\":{},\"run_site\":{},\"needs_wrapper_toolchains\":{},\"cargo_package_args\":\"{}\",\"cargo_doc_package_args\":\"{}\",\"cargo_package_args_macos\":\"{}\",\"required\":[{}]}}",
             self.full,
             json_escape(&self.reason),
             self.run_rust,
@@ -604,6 +738,7 @@ impl ImpactPlan {
             self.run_site,
             self.needs_wrapper_toolchains,
             json_escape(&self.cargo_package_args),
+            json_escape(&self.cargo_doc_package_args),
             json_escape(&self.cargo_package_args_macos),
             req.join(",")
         )
@@ -701,19 +836,21 @@ pub fn classify_changed_files(
     if event_name != "pull_request" {
         let has_dash = extended || files.iter().any(|f| f.starts_with("dashboard/"));
         let has_site = extended || files.iter().any(|f| f.starts_with("site/"));
-        return ImpactPlan::full_plan(
+        return ImpactPlan::full_plan_for_graph(
             "Non-PR event executes full workspace verification",
             extended,
             has_dash,
             has_site,
+            graph,
         );
     }
     if files.is_empty() || !files.iter().all(|f| is_safe_rel_path(f)) {
-        return ImpactPlan::full_plan(
+        return ImpactPlan::full_plan_for_graph(
             "Missing or unsafe changed-file inventory; failing closed to full suite",
             extended,
             true,
             true,
+            graph,
         );
     }
 
@@ -767,14 +904,15 @@ pub fn classify_changed_files(
     }
 
     if full_rust {
-        let mut plan = ImpactPlan::full_plan(
+        let mut plan = ImpactPlan::full_plan_for_graph(
             "Workspace root, workflow, or shared harness inputs changed",
             extended,
             run_dashboard,
             run_site,
+            graph,
         );
         plan.release_intel_macos = packaging_sensitive;
-        plan.include_macos_x64_test = packaging_sensitive;
+        plan.include_macos_x64_test = extended && packaging_sensitive;
         return plan;
     }
 
@@ -827,7 +965,14 @@ pub fn classify_changed_files(
             include_macos_x64_test: false,
             include_macos_arm64_test: false,
             cargo_package_args: String::new(),
+            cargo_doc_package_args: String::new(),
             cargo_package_args_macos: String::new(),
+            linux_rch_cargo_args: String::new(),
+            linux_rch_doc_args: String::new(),
+            linux_rabs_cargo_args: String::new(),
+            linux_rabs_doc_args: String::new(),
+            linux_rabs_wrapper_toolchains: false,
+            linux_arm64_wrapper_toolchains: false,
             required_jobs: required,
         };
     }
@@ -835,11 +980,12 @@ pub fn classify_changed_files(
     // Scoped crate DAG closure!
     let impacted = graph.reverse_closure(direct_crates.iter().map(String::as_str));
     if impacted.is_empty() {
-        return ImpactPlan::full_plan(
+        return ImpactPlan::full_plan_for_graph(
             "Empty reverse crate closure; failing closed to full suite",
             extended,
             run_dashboard,
             run_site,
+            graph,
         );
     }
 
@@ -855,21 +1001,47 @@ pub fn classify_changed_files(
     let run_release = touches_rch_shipping;
     let needs_wrapper_toolchains = impacted.contains("rabsd");
 
-    let pkg_args = impacted
-        .iter()
-        .map(|c| format!("-p {c}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let macos_crates: Vec<String> = impacted
-        .iter()
-        .filter(|c| c.as_str() != "rchd")
-        .map(|c| format!("-p {c}"))
-        .collect();
-    let pkg_args_macos = macos_crates.join(" ");
-    let include_macos_arm64_test = !pkg_args_macos.is_empty()
-        && (touches_rch_shipping
-            || impacted.contains("rabs-cas")
-            || impacted.contains("rabs-sandbox"));
+    let rch_set: BTreeSet<&str> = RCH_DOMAIN_CRATES.iter().copied().collect();
+    let macos_set: BTreeSet<&str> = MACOS_PORTABLE_CRATES.iter().copied().collect();
+
+    let pkg_args = format_package_args(impacted.iter().map(String::as_str));
+    let doc_args = format_package_args(
+        impacted
+            .iter()
+            .map(String::as_str)
+            .filter(|c| graph.library_crates.contains(*c)),
+    );
+    let linux_rch_cargo_args = format_package_args(
+        impacted
+            .iter()
+            .map(String::as_str)
+            .filter(|c| rch_set.contains(c)),
+    );
+    let linux_rch_doc_args = format_package_args(
+        impacted
+            .iter()
+            .map(String::as_str)
+            .filter(|c| rch_set.contains(c) && graph.library_crates.contains(*c)),
+    );
+    let linux_rabs_cargo_args = format_package_args(
+        impacted
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !rch_set.contains(c)),
+    );
+    let linux_rabs_doc_args = format_package_args(
+        impacted
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !rch_set.contains(c) && graph.library_crates.contains(*c)),
+    );
+    let pkg_args_macos = format_package_args(
+        impacted
+            .iter()
+            .map(String::as_str)
+            .filter(|c| macos_set.contains(c)),
+    );
+    let include_macos_arm64_test = !pkg_args_macos.is_empty();
 
     let mut required = vec![
         "impact".to_owned(),
@@ -906,10 +1078,17 @@ pub fn classify_changed_files(
         run_dashboard,
         run_site,
         needs_wrapper_toolchains,
-        include_macos_x64_test: packaging_sensitive && !pkg_args_macos.is_empty(),
+        include_macos_x64_test: extended && packaging_sensitive && !pkg_args_macos.is_empty(),
         include_macos_arm64_test,
         cargo_package_args: pkg_args,
+        cargo_doc_package_args: doc_args,
         cargo_package_args_macos: pkg_args_macos,
+        linux_rch_cargo_args,
+        linux_rch_doc_args,
+        linux_rabs_cargo_args,
+        linux_rabs_doc_args,
+        linux_rabs_wrapper_toolchains: needs_wrapper_toolchains,
+        linux_arm64_wrapper_toolchains: needs_wrapper_toolchains,
         required_jobs: required,
     }
 }
@@ -1664,6 +1843,11 @@ fn cli_impact(args: &[String]) -> i32 {
             plan.needs_wrapper_toolchains
         );
         let _ = writeln!(&mut lines, "cargo_package_args={}", plan.cargo_package_args);
+        let _ = writeln!(
+            &mut lines,
+            "cargo_doc_package_args={}",
+            plan.cargo_doc_package_args
+        );
         let _ = writeln!(
             &mut lines,
             "cargo_package_args_macos={}",

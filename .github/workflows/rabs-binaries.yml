@@ -50,9 +50,10 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-  CARGO_BUILD_JOBS: 4
+  # [profile.release] uses fat LTO + codegen-units=1; cap concurrency at 2 so
+  # concurrent release test linkers stay well under hosted 16 GiB RAM limits.
+  CARGO_BUILD_JOBS: 2
   CARGO_BUILD_RUSTFLAGS: ""
-  RCH_BUILD_SOURCE: ${{ github.sha }}
 
 jobs:
   installation:
@@ -90,7 +91,7 @@ jobs:
   build:
     name: release build + gates
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
     outputs:
@@ -107,7 +108,7 @@ jobs:
           components: clippy
       - name: Install bubblewrap (worker capability + sandbox tests)
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
-      - name: Compute input-seal for RABS spine binaries
+      - name: Compute content-addressed input-seal for RABS spine binaries
         id: seal
         shell: bash
         run: |
@@ -120,12 +121,14 @@ jobs:
               std::process::exit(ci_impact::cli_main(std::env::args().skip(1)));
           }
           RS
+          # Omit --commit so unchanged RABS compilation inputs reuse both the
+          # two-pass SHA-256 binary CAS and Swatinem/rust-cache across commits.
           seal="$("$rch_ci_bin" seal \
             --repo-root . \
             --lane rabs-spine-release \
             --profile release \
-            --commit "$GITHUB_SHA" \
             --crates rabsd,rabs-wrap,rabs-wkr)"
+          echo "RCH_BUILD_SOURCE=${seal:0:40}" >> "$GITHUB_ENV"
           echo "rch_ci_bin=$rch_ci_bin" >> "$GITHUB_OUTPUT"
           echo "seal=$seal" >> "$GITHUB_OUTPUT"
       - name: Restore input-sealed RABS spine binaries from read-only CAS
@@ -334,7 +337,10 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - name: Install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          seal="${{ needs.build.outputs.spine_seal }}"
+          echo "RCH_BUILD_SOURCE=${seal:0:40}" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}

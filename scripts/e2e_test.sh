@@ -339,7 +339,7 @@ main() {
         local name
         name="$(test_name "$test_file")"
 
-        if [[ -n "$FILTER" ]]; then
+        if [[ -n "$FILTER" && "$FILTER" != "*" ]]; then
             if [[ "$name" != *"$FILTER"* && "$test_file" != *"$FILTER"* ]]; then
                 continue
             fi

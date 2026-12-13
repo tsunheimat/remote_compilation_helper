@@ -6374,13 +6374,26 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     fn ensure_test_source_claim_registry_initialized() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
-            // Multiple source_pair_* tests run concurrently against the shared
-            // REMOTE_SOURCE_CLAIM_REGISTRY. Initialize its recovery reserve
-            // once up front so parallel tests do not race on first creation.
-            let script = reserve_wrapper(rch_common::recovery_reserve::admission_command(
-                REMOTE_SOURCE_CLAIM_REGISTRY,
-                "true",
-            ));
+            // Nextest executes each test in its own OS process, so std::sync::Once
+            // alone cannot serialize initial creation of REMOTE_SOURCE_CLAIM_REGISTRY
+            // across concurrent processes. Gate first-time setup with a blocking
+            // kernel flock so concurrent test processes never hit non-blocking
+            // "reserve initialization busy" refusals.
+            let inner = format!(
+                "set -eu; {setup}{admit}",
+                setup = source_registry_setup(REMOTE_SOURCE_CLAIM_REGISTRY),
+                admit = reserve_wrapper(rch_common::recovery_reserve::admission_command(
+                    REMOTE_SOURCE_CLAIM_REGISTRY,
+                    "true",
+                )),
+            );
+            let lock_file = format!("{REMOTE_SOURCE_AUTHORITY_LOCK_DIR}/.test-reserve-init.lock");
+            let script = format!(
+                "mkdir -p {dir} && exec flock -x -w 60 -- {lock} sh -c {inner}",
+                dir = shell_escape::escape(REMOTE_SOURCE_AUTHORITY_LOCK_DIR.into()),
+                lock = shell_escape::escape(lock_file.into()),
+                inner = shell_escape::escape(inner.into()),
+            );
             let output = std::process::Command::new("sh")
                 .args(["-c", &script])
                 .output()

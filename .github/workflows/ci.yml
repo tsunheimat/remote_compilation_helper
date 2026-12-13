@@ -66,6 +66,7 @@ jobs:
       run_site: ${{ steps.plan.outputs.run_site }}
       needs_wrapper_toolchains: ${{ steps.plan.outputs.needs_wrapper_toolchains }}
       cargo_package_args: ${{ steps.plan.outputs.cargo_package_args }}
+      cargo_doc_package_args: ${{ steps.plan.outputs.cargo_doc_package_args }}
       cargo_package_args_macos: ${{ steps.plan.outputs.cargo_package_args_macos }}
       test_matrix: ${{ steps.plan.outputs.test_matrix }}
     steps:
@@ -135,16 +136,27 @@ jobs:
         if: success() || failure()
         run: cargo clippy --locked --workspace --all-targets --all-features --keep-going -- -D warnings
 
-  # Bundle integrity, doc/license contracts, installer syntax and workflow wiring share one cheap job.
+  # Bundle integrity, doc/license contracts, cross-crate repo guards, installer syntax and workflow wiring share one cheap job.
   manifest_sync:
     if: github.event_name != 'schedule'
     needs: impact
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: rui314/setup-mold@v1
+        with:
+          override: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: manifest-repo-guards
+          cache-on-failure: true
       - name: Run manifest sync tests
         run: |
           chmod +x tests/manifest_sync_test.sh
@@ -153,9 +165,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! rustc --edition 2024 -V >/dev/null 2>&1; then
-            rustup toolchain install "${RUSTUP_TOOLCHAIN}" --profile minimal --no-self-update
-          fi
           rch_ci_bin="$RUNNER_TEMP/rch-ci"
           rustc --edition 2024 - -o "$rch_ci_bin" <<'RS'
           #[path = "rch-common/src/ci_impact.rs"]
@@ -165,6 +174,15 @@ jobs:
           }
           RS
           "$rch_ci_bin" verify-docs-contracts --repo-root .
+      - name: Run cross-crate repository, workflow, and documentation consistency guards
+        env:
+          CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: |
+          cargo test --locked -p rch-common \
+            --test no_python_guard \
+            --test ci_workflow_policy \
+            --test readme_regressions \
+            --test docs_validation_e2e
       - name: Guard canonical rch skill against stale/destructive guidance
         run: |
           chmod +x scripts/check_rch_skill.sh
@@ -314,10 +332,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Reclaim unused hosted SDK disk on Linux
+      - name: Reclaim unused hosted SDK disk and install bubblewrap on Linux
         if: runner.os == 'Linux'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y bubblewrap
+          fi
           df -h . /tmp
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -355,7 +376,7 @@ jobs:
           gfind --version
           go version
       - name: Install wrapper contract toolchain prerequisites
-        if: needs.impact.outputs.needs_wrapper_toolchains == 'true'
+        if: matrix.wrapper_toolchains == 'true'
         run: |
           set -euo pipefail
           for channel in stable beta nightly; do
@@ -380,8 +401,8 @@ jobs:
       - name: Run tests
         env:
           RCH_MOCK_SSH: '1'
-          # Nested fixture preparation must use this same unified test graph.
-          RABS_TEST_WORKSPACE_ARGS: ${{ matrix.cargo_args }}
+          # workspace_selection.rs requires --workspace (never -p ...) when live rabs-wrap fixtures prepare a tree.
+          RABS_TEST_WORKSPACE_ARGS: ${{ runner.os == 'macOS' && '--workspace --exclude rchd' || '--workspace' }}
         run: |
           set -o pipefail
           mkdir -p target/test-logs
@@ -458,7 +479,11 @@ jobs:
           rch_workspace_status=0
           cargo nextest run --locked --no-fail-fast ${{ matrix.cargo_args }} 2>&1 | tee target/test-logs/workspace-tests.log || rch_workspace_status=$?
           rch_doctest_status=0
-          cargo test --locked --doc --no-fail-fast ${{ matrix.cargo_args }} 2>&1 | tee -a target/test-logs/workspace-tests.log || rch_doctest_status=$?
+          doc_args="${{ matrix.doc_args }}"
+          if [[ -n "$doc_args" ]]; then
+            # shellcheck disable=SC2086
+            cargo test --locked --doc --no-fail-fast $doc_args 2>&1 | tee -a target/test-logs/workspace-tests.log || rch_doctest_status=$?
+          fi
 
           if (( rch_workspace_status != 0 )); then
             exit "$rch_workspace_status"

@@ -64,86 +64,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - name: Compute input-seal for A021 RCH applications
-        id: seal
-        shell: bash
-        run: |
-          set -euo pipefail
-          rch_ci_bin="$RUNNER_TEMP/rch-ci"
-          rustc --edition 2024 -C opt-level=1 - -o "$rch_ci_bin" <<'RS'
-          #[path = "rch-common/src/ci_impact.rs"]
-          mod ci_impact;
-          fn main() {
-              std::process::exit(ci_impact::cli_main(std::env::args().skip(1)));
-          }
-          RS
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          seal="$("$rch_ci_bin" seal \
-            --repo-root . \
-            --lane e2e-a021-apps \
-            --target "$host" \
-            --profile wrapper+daemon \
-            --commit "$GITHUB_SHA" \
-            --crates rch,rchd,rch-wkr)"
-          echo "rch_ci_bin=$rch_ci_bin" >> "$GITHUB_OUTPUT"
-          echo "host=$host" >> "$GITHUB_OUTPUT"
-          echo "seal=$seal" >> "$GITHUB_OUTPUT"
-      - name: Restore input-sealed application bundle from read-only CAS
-        id: cas-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .rch-ci-cas
-          key: rch-ci-cas-v1-${{ runner.os }}-e2e-a021-${{ steps.seal.outputs.seal }}
       - uses: Swatinem/rust-cache@v2
-        if: steps.cas-cache.outputs.cache-hit != 'true'
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           cache-on-failure: true
           shared-key: e2e-application-a021-${{ matrix.os }}
-      - name: Restore or build A021 applications and stage verified component
+      - name: Build A021 applications and stage exact-revision verified component
         id: build-apps
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          rch_ci_bin="${{ steps.seal.outputs.rch_ci_bin }}"
-          seal="${{ steps.seal.outputs.seal }}"
-          host="${{ steps.seal.outputs.host }}"
-          mkdir -p .rch-ci-cas target/release
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          mkdir -p target/release
 
-          cas_hit=false
-          set +e
-          "$rch_ci_bin" cas-restore \
-            --seal "$seal" \
-            --archive .rch-ci-cas/apps.tar.gz \
-            --out-dir target/release \
-            --expect rch,rchd,rch-wkr
-          rc=$?
-          set -e
-          if [[ $rc -eq 0 ]]; then
-            cas_hit=true
-          elif [[ $rc -ne 10 ]]; then
-            echo "CAS verification rejected corrupted bundle (exit $rc)" >&2
-            exit "$rc"
-          fi
+          # Build the actual shipped A021 split profiles (wrapper-release omits
+          # fat LTO; daemon-release uses thin LTO), avoiding a 48m fat-LTO build.
+          # Note: E2E enforces exact-commit stamping (`RCH_GIT_COMMIT=$GITHUB_SHA`),
+          # so incremental cross-commit reuse belongs to Swatinem/rust-cache above.
+          cargo build --profile wrapper-release --locked -p rch --bin rch
+          cargo build --profile daemon-release --locked -p rchd -p rch-wkr --bins
+          install -m 755 target/wrapper-release/rch target/release/rch
+          install -m 755 target/daemon-release/rchd target/release/rchd
+          install -m 755 target/daemon-release/rch-wkr target/release/rch-wkr
 
-          if [[ "$cas_hit" != "true" ]]; then
-            # Build the actual shipped A021 split profiles (wrapper-release omits
-            # fat LTO; daemon-release uses thin LTO), avoiding a 48m fat-LTO build.
-            cargo build --profile wrapper-release --locked -p rch --bin rch
-            cargo build --profile daemon-release --locked -p rchd -p rch-wkr --bins
-            install -m 755 target/wrapper-release/rch target/release/rch
-            install -m 755 target/daemon-release/rchd target/release/rchd
-            install -m 755 target/daemon-release/rch-wkr target/release/rch-wkr
-            "$rch_ci_bin" cas-pack \
-              --seal "$seal" \
-              --archive .rch-ci-cas/apps.tar.gz \
-              --bin rch=target/release/rch \
-              --bin rchd=target/release/rchd \
-              --bin rch-wkr=target/release/rch-wkr
-          fi
-
-          echo "cas_hit=$cas_hit" >> "$GITHUB_OUTPUT"
           version="$(target/release/rch --version)"
           printf '%s\n' "$version"
           [[ "$version" == *"commit ${GITHUB_SHA:0:12}"* ]]
@@ -152,12 +96,6 @@ jobs:
           python3 -I scripts/package_ci_components.py stage \
             --source "$GITHUB_SHA" --target "$host" --profile release \
             --output e2e-application
-      - name: Populate input-sealed application CAS on miss
-        if: steps.build-apps.outputs.cas_hit == 'false' && github.event_name != 'pull_request'
-        uses: actions/cache/save@v4
-        with:
-          path: .rch-ci-cas
-          key: rch-ci-cas-v1-${{ runner.os }}-e2e-a021-${{ steps.seal.outputs.seal }}
       - uses: actions/upload-artifact@v4
         with:
           name: application-${{ matrix.os }}
@@ -286,8 +224,8 @@ jobs:
           persist-credentials: false
       - name: List shard E2E scenarios
         env:
-          E2E_FILTER: ${{ inputs.e2e_filter || '*' }}
-        run: scripts/run_all_e2e.sh --filter="$E2E_FILTER" --shard=${{ matrix.shard }}/${{ matrix.total }} --list
+          SHARD_FILTER: ${{ inputs.e2e_filter || '*' }}
+        run: scripts/run_all_e2e.sh --filter="$SHARD_FILTER" --shard=${{ matrix.shard }}/${{ matrix.total }} --list
       - name: Configure mold on Linux
         if: runner.os == 'Linux'
         run: echo 'CARGO_BUILD_RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
@@ -347,8 +285,8 @@ jobs:
       - name: Run assigned native shell E2E scenario shard
         if: steps.application.outcome == 'success'
         env:
-          E2E_FILTER: ${{ inputs.e2e_filter || '*' }}
-        run: scripts/run_all_e2e.sh --filter="$E2E_FILTER" --shard=${{ matrix.shard }}/${{ matrix.total }} --out=target/e2e-artifacts
+          SHARD_FILTER: ${{ inputs.e2e_filter || '*' }}
+        run: scripts/run_all_e2e.sh --filter="$SHARD_FILTER" --shard=${{ matrix.shard }}/${{ matrix.total }} --out=target/e2e-artifacts
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -368,17 +306,16 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: e2e-*
+          pattern: e2e-*-shard-*
           path: e2e-artifacts
-          merge-multiple: true
       - name: Aggregate complete per-platform results and require shard success
         env:
-          E2E_FILTER: ${{ inputs.e2e_filter || '*' }}
+          SHARD_FILTER: ${{ inputs.e2e_filter || '*' }}
           RUN_RESULT: ${{ needs.run.result }}
           CARGO_HARNESS_RESULT: ${{ needs.cargo-harness.result }}
         run: |
           set -euo pipefail
-          scripts/run_all_e2e.sh --filter="$E2E_FILTER" --list > expected-e2e-scripts.txt
+          scripts/run_all_e2e.sh --filter="$SHARD_FILTER" --list > expected-e2e-scripts.txt
           summary_line="$(python3 scripts/lib/aggregate_e2e.py \
             --artifacts-dir e2e-artifacts \
             --expected-scripts expected-e2e-scripts.txt \

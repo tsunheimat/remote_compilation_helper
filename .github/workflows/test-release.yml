@@ -187,8 +187,11 @@ jobs:
   intel-profile:
     if: inputs.include_intel_macos
     name: Build Intel macOS (${{ matrix.profile }})
-    runs-on: macos-15-intel
-    timeout-minutes: 90
+    # Cross-compile x86_64-apple-darwin against the universal Xcode SDK on fast
+    # Apple Silicon runners; native Intel hardware executes the packaged smoke
+    # test in intel-package below (~35s instead of 2x30m Intel compile queues).
+    runs-on: macos-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -206,7 +209,7 @@ jobs:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: test-release-x86_64-apple-darwin-${{ matrix.profile }}
           cache-on-failure: true
-      - name: Build and smoke-test the unchanged shipping profile
+      - name: Cross-compile the unchanged Intel macOS shipping profile
         shell: bash
         env:
           PROFILE: ${{ matrix.profile }}
@@ -214,11 +217,14 @@ jobs:
           set -euo pipefail
           if [[ "$PROFILE" == wrapper-release ]]; then
             cargo build --profile wrapper-release --locked --target x86_64-apple-darwin -p rch
-            target/x86_64-apple-darwin/wrapper-release/rch --version
+            test -x target/x86_64-apple-darwin/wrapper-release/rch
+            file target/x86_64-apple-darwin/wrapper-release/rch | grep -q 'x86_64'
           elif [[ "$PROFILE" == daemon-release ]]; then
             cargo build --profile daemon-release --locked --target x86_64-apple-darwin -p rchd -p rch-wkr
-            target/x86_64-apple-darwin/daemon-release/rchd --version
-            target/x86_64-apple-darwin/daemon-release/rch-wkr --version
+            test -x target/x86_64-apple-darwin/daemon-release/rchd
+            test -x target/x86_64-apple-darwin/daemon-release/rch-wkr
+            file target/x86_64-apple-darwin/daemon-release/rchd | grep -q 'x86_64'
+            file target/x86_64-apple-darwin/daemon-release/rch-wkr | grep -q 'x86_64'
           else
             echo "Unexpected shipping profile: $PROFILE" >&2
             exit 1

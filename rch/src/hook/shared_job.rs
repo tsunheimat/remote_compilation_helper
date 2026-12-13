@@ -704,6 +704,74 @@ fn verify_mount_topology(mountinfo: &str, root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Parse Darwin `/sbin/mount` output (`<special> on <mountpoint> (<opts>)`) and
+/// refuse any nested descendant mount inside `root`, matching Linux mountinfo policy.
+fn verify_darwin_mount_topology(mount_output: &str, root: &Path) -> anyhow::Result<()> {
+    let mut covering = false;
+    for line in mount_output.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (before_opts, _) = line
+            .rsplit_once(" (")
+            .filter(|(_, tail)| tail.ends_with(')'))
+            .context("malformed darwin mount entry")?;
+        let (_, mount_str) = before_opts
+            .split_once(" on ")
+            .context("malformed darwin mount target")?;
+        let mounted = Path::new(mount_str);
+        anyhow::ensure!(mounted.is_absolute(), "nonabsolute darwin mount entry");
+        if root.starts_with(mounted) {
+            covering = true;
+        }
+        anyhow::ensure!(
+            mounted == root || !mounted.starts_with(root),
+            "shared mapping contains a nested mount at {}; authorize a single backing mount",
+            mounted.display()
+        );
+    }
+    anyhow::ensure!(covering, "shared mapping has no mount identity evidence");
+    Ok(())
+}
+
+fn verify_tagged_mount_topology(tagged: &str, root: &Path) -> anyhow::Result<()> {
+    if let Some(linux_body) = tagged.strip_prefix("LINUX\n") {
+        verify_mount_topology(linux_body, root)
+    } else if let Some(darwin_body) = tagged.strip_prefix("DARWIN\n") {
+        verify_darwin_mount_topology(darwin_body, root)
+    } else {
+        anyhow::bail!("unrecognized mount topology header")
+    }
+}
+
+fn verify_local_mount_topology(root: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        verify_mount_topology(
+            &std::fs::read_to_string("/proc/self/mountinfo")
+                .context("shared mapping verification requires Linux mountinfo")?,
+            root,
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/sbin/mount")
+            .output()
+            .context("shared mapping verification requires /sbin/mount on macOS")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "controller mount identity unavailable: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        verify_darwin_mount_topology(std::str::from_utf8(&output.stdout)?, root)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = root;
+        anyhow::bail!("shared mapping verification unsupported on this controller OS")
+    }
+}
+
 /// A fresh read in each direction proves this invocation's mapping, not a stale
 /// marker from another mount. Evidence lives outside source inputs and is retained.
 async fn verify_mapping(
@@ -713,14 +781,10 @@ async fn verify_mapping(
     remote_cwd: &Path,
     control: &Path,
 ) -> anyhow::Result<()> {
-    verify_mount_topology(
-        &std::fs::read_to_string("/proc/self/mountinfo")
-            .context("shared mapping verification requires Linux mountinfo")?,
-        &mapping.controller_root,
-    )?;
+    verify_local_mount_topology(&mapping.controller_root)?;
     let worker_mounts = super::super::ssh::run_offload_ssh_command(
         worker,
-        "cat /proc/self/mountinfo",
+        "if [ -r /proc/self/mountinfo ]; then printf 'LINUX\\n'; cat /proc/self/mountinfo; elif [ \"$(uname -s)\" = Darwin ] && [ -x /sbin/mount ]; then printf 'DARWIN\\n'; /sbin/mount; else exit 1; fi",
         Duration::from_secs(15),
     )
     .await?;
@@ -729,7 +793,7 @@ async fn verify_mapping(
         "worker mount identity unavailable: {}",
         String::from_utf8_lossy(&worker_mounts.stderr)
     );
-    verify_mount_topology(
+    verify_tagged_mount_topology(
         std::str::from_utf8(&worker_mounts.stdout)?,
         &mapping.worker_root,
     )?;
@@ -759,7 +823,7 @@ async fn verify_mapping(
     let root = quote_path(&mapping.worker_root)?;
     let remote = quote_path(remote_cwd)?;
     let command = format!(
-        "set -eu; test \"$(cd -P -- {root} && pwd -P)\" = {root}; test \"$(cd -P -- {remote} && pwd -P)\" = {remote}; test \"$(stat -c %d -- {remote})\" = \"$(stat -c %d -- {probe})\"; test \"$(cat -- {probe})\" = '{nonce}'; (set -C; printf '%s' '{nonce}:worker' > {reply})",
+        "set -eu; rch_dev() {{ case \"$(uname -s)\" in Darwin) stat -f %d \"$1\";; Linux) stat -c %d -- \"$1\";; *) exit 1;; esac; }}; test \"$(cd -P -- {root} && pwd -P)\" = {root}; test \"$(cd -P -- {remote} && pwd -P)\" = {remote}; test \"$(rch_dev {remote})\" = \"$(rch_dev {probe})\"; test \"$(cat -- {probe})\" = '{nonce}'; (set -C; printf '%s' '{nonce}:worker' > {reply})",
         probe = quote_path(&remote_probe)?,
         reply = quote_path(&remote_reply)?,
     );
@@ -1448,6 +1512,9 @@ mod tests {
     fn shared_mapping_rejects_nested_and_same_device_bind_mounts() {
         let base = "24 1 0:40 / /share rw - nfs server:/export rw\n";
         assert!(verify_mount_topology(base, Path::new("/share")).is_ok());
+        assert!(
+            verify_tagged_mount_topology(&format!("LINUX\n{base}"), Path::new("/share")).is_ok()
+        );
         let bind = format!("{base}25 24 0:40 /other /share/project rw - nfs server:/export rw\n");
         assert!(verify_mount_topology(&bind, Path::new("/share")).is_err());
         let escaped =
@@ -1455,6 +1522,27 @@ mod tests {
         assert!(verify_mount_topology(&escaped, Path::new("/share")).is_err());
         assert!(verify_mount_topology("", Path::new("/share")).is_err());
         assert!(verify_mount_topology("bad", Path::new("/share")).is_err());
+
+        let darwin_base = "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)\n";
+        assert!(
+            verify_tagged_mount_topology(
+                &format!("DARWIN\n{darwin_base}"),
+                Path::new("/System/Volumes/Data/work")
+            )
+            .is_ok()
+        );
+        let darwin_nested = format!(
+            "{darwin_base}server:/export on /System/Volumes/Data/work/project (nfs, nodev, nosuid)\n"
+        );
+        assert!(
+            verify_tagged_mount_topology(
+                &format!("DARWIN\n{darwin_nested}"),
+                Path::new("/System/Volumes/Data/work")
+            )
+            .is_err()
+        );
+        assert!(verify_darwin_mount_topology("", Path::new("/share")).is_err());
+        assert!(verify_darwin_mount_topology("bad", Path::new("/share")).is_err());
     }
 
     #[test]

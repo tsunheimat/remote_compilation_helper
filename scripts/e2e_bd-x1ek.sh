@@ -201,19 +201,26 @@ run_hook() {
     )
     [[ ! -s "$hook_out" ]] || die "Retired PreToolUse hook emitted unexpected output for $scenario"
 
-    (
+    if ! (
         cd "$PROJECT_DIR" || exit 1
         # shellcheck disable=SC2086
         env RCH_SOCKET_PATH="$SOCKET_PATH" RCH_MOCK_SSH=1 \
             "RCH_CONFIG_DIR=$TEST_ROOT/config" "RCH_STATE_HOME=$LOG_DIR/state/rch" \
             $extra_env "$RCH_TARGET_DIR/debug/rch" --json diagnose "cargo build" \
             >"$diag_out" 2>>"$hook_err"
-    )
+    ); then
+        die "rch --json diagnose failed for $scenario"
+    fi
+
+    jq -e '.success == true and (.data.decision.would_intercept | type == "boolean")' "$diag_out" >/dev/null 2>&1 \
+        || die "Malformed diagnose JSON payload for $scenario"
 
     if jq -e '.data.decision.would_intercept == true' "$diag_out" >/dev/null 2>&1; then
         echo "intercepted"
-    else
+    elif jq -e '.data.decision.would_intercept == false' "$diag_out" >/dev/null 2>&1; then
         echo "allow"
+    else
+        die "Missing boolean would_intercept in diagnose output for $scenario"
     fi
 }
 

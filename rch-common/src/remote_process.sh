@@ -600,6 +600,7 @@ rch_remote_cancel_loaded() (
     rch_kill_status=0
     if [ "$rch_kill_sent" = 0 ]; then
         rch_signal_group KILL || rch_kill_status=$?
+        [ "$(uname -s)" != Darwin ] || [ "$rch_kill_status" != 0 ] || sleep 0.05 || return 44
     fi
     case "$rch_kill_status" in 0|43) ;; *) return "$rch_kill_status";; esac
     rch_last_state=2

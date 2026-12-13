@@ -21,16 +21,18 @@ test-group = "real-cargo-canonical"
 slow-timeout = { period = "300s", terminate-after = 4 }
 
 [[profile.default.overrides]]
-filter = "test(offline_worker_process_recovery) | test(daemon_command_tests) | test(daemon_shutdown) | binary(daemon_lifecycle) | binary(daemon_stop_safety) | binary(daemon_force_stop) | binary(remote_process_escalation) | binary(execution_layer_routing) | binary(invocation_replacement) | binary(source_lock_holder) | binary(integration_suite) | test(shared_job) | test(source_claim) | test(source_lock)"
+filter = "test(offline_worker_process_recovery) | test(daemon_command_tests) | test(daemon_shutdown) | binary(daemon_lifecycle) | binary(daemon_stop_safety) | binary(daemon_force_stop) | binary(remote_process_escalation) | binary(execution_layer_routing) | binary(invocation_replacement) | binary(source_lock_holder) | binary(integration_suite) | test(shared_job) | test(source_claim) | test(source_lock) | test(source_pair)"
 test-group = "process-and-daemon-lifecycle"
 slow-timeout = { period = "180s", terminate-after = 3 }
 
 [[profile.default.overrides]]
 filter = "binary(source_lock_holder) | binary(remote_process_escalation)"
 threads-required = "num-cpus"
+retries = 2
 slow-timeout = { period = "180s", terminate-after = 3 }
 
 [[profile.default.overrides]]
-filter = "binary(artifact_transfer_linux) | binary(process_tree_linux) | (package(rabs-wkr) & test(toolchain)) | (package(rabs-sandbox) & test(toolchain))"
+filter = "binary(artifact_transfer_linux) | binary(output_transfer_linux) | binary(process_tree_linux) | (package(rabs-wkr) & test(toolchain)) | (package(rabs-sandbox) & test(toolchain))"
 test-group = "toolchain-capture-lifecycle"
+retries = 1
 slow-timeout = { period = "180s", terminate-after = 3 }

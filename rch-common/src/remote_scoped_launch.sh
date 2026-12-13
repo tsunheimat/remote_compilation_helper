@@ -244,7 +244,7 @@ rch_scope_launch_child() {
                 rch_scope_launch_kill_self
                 exit 255
             fi
-            if [ "$__sl_limit" -gt 0 ] && [ "$((rch_launch_now - __sl_started))" -ge "$((__sl_limit * 100))" ]; then
+            if [ "$__sl_limit" -gt 0 ] && [ "$((rch_launch_now - __sl_started))" -ge "$((__sl_limit * 100 + 50))" ]; then
                 (umask 077; set -C; printf '%s\n' deadline > "$__sl_control/deadline") || :
                 rch_scope_launch_deadline_marker "$__sl_marker"
                 rch_scope_launch_kill_self

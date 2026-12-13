@@ -82,6 +82,26 @@ fn workspace_crate_graph_captures_rch_and_rabs_boundaries() {
     assert!(!sched_rev.contains("rch"));
     assert!(!sched_rev.contains("rchd"));
     assert!(!sched_rev.contains("rch-wkr"));
+
+    // Binary-only crates are excluded from library_crates so `cargo test --doc` never targets them.
+    for bin_only in ["rch", "rchd", "rch-wkr", "rabs-cli", "rabs-wrap"] {
+        assert!(
+            !graph.library_crates.contains(bin_only),
+            "{bin_only} must not be classified as a library crate"
+        );
+    }
+    for lib_crate in [
+        "rch-common",
+        "rch-telemetry",
+        "rabs-protocol",
+        "rabs-scheduler",
+        "rabsd",
+    ] {
+        assert!(
+            graph.library_crates.contains(lib_crate),
+            "{lib_crate} must be classified as a library crate"
+        );
+    }
 }
 
 #[test]
@@ -146,8 +166,22 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
     assert!(rabs_plan.cargo_package_args.contains("-p rabs-scheduler"));
     assert!(rabs_plan.cargo_package_args.contains("-p rabsd"));
     assert!(!rabs_plan.cargo_package_args.contains("-p rch "));
+    assert_eq!(
+        rabs_plan.cargo_doc_package_args,
+        "-p rabs-scheduler -p rabsd"
+    );
+    let rabs_matrix: serde_json::Value =
+        serde_json::from_str(&rabs_plan.test_matrix_json()).unwrap();
+    let rabs_legs: Vec<&str> = rabs_matrix["include"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(rabs_legs, vec!["linux-x64-rabs", "linux-arm64"]);
 
-    // 5. Leaf RCH edit scopes test packages to `-p rch`, skips wrapper toolchains, runs E2E + fast release.
+    // 5. Leaf RCH edit scopes test packages to `-p rch`, omits `--doc` (binary-only crate!),
+    //    spawns only linux-x64-rch + linux-arm64 + macos-arm64, skips wrapper toolchains.
     let rch_plan =
         classify_changed_files("pull_request", false, &["rch/src/main.rs".into()], &graph);
     assert!(rch_plan.run_rust);
@@ -157,8 +191,40 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
     assert!(!rch_plan.release_intel_macos);
     assert!(!rch_plan.needs_wrapper_toolchains);
     assert_eq!(rch_plan.cargo_package_args, "-p rch");
+    assert_eq!(rch_plan.cargo_doc_package_args, "");
+    let rch_matrix: serde_json::Value = serde_json::from_str(&rch_plan.test_matrix_json()).unwrap();
+    let rch_includes = rch_matrix["include"].as_array().unwrap();
+    let rch_legs: Vec<&str> = rch_includes
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rch_legs,
+        vec!["linux-x64-rch", "linux-arm64", "macos-arm64"]
+    );
+    assert_eq!(rch_includes[0]["doc_args"].as_str().unwrap(), "");
+    assert_eq!(
+        rch_includes[0]["wrapper_toolchains"].as_str().unwrap(),
+        "false"
+    );
 
-    // 6. Empty, unsafe, or non-PR input fails closed to full workspace verification.
+    // 5b. Mixed library + binary closure (rabs-protocol -> includes rabs-wrap) strips binary-only crates from doc_args.
+    let proto_plan = classify_changed_files(
+        "pull_request",
+        false,
+        &["rabs-protocol/src/lib.rs".into()],
+        &graph,
+    );
+    assert!(proto_plan.cargo_package_args.contains("-p rabs-wrap"));
+    assert!(!proto_plan.cargo_doc_package_args.contains("-p rabs-wrap"));
+    assert!(
+        proto_plan
+            .cargo_doc_package_args
+            .contains("-p rabs-protocol")
+    );
+
+    // 6. Empty, unsafe, or non-PR input fails closed to full workspace verification
+    //    with split linux-x64-rch + linux-x64-rabs lanes and Intel macOS test gated to extended.
     let empty_pr = classify_changed_files("pull_request", false, &[], &graph);
     assert!(empty_pr.full && empty_pr.run_rust && empty_pr.run_e2e && empty_pr.run_release);
 
@@ -171,7 +237,27 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
     assert!(traversal_pr.full);
 
     let main_push = classify_changed_files("push", false, &["docs/QUICKSTART.md".into()], &graph);
-    assert!(main_push.full && main_push.release_intel_macos);
+    assert!(main_push.full && main_push.release_intel_macos && !main_push.include_macos_x64_test);
+    let push_matrix: serde_json::Value =
+        serde_json::from_str(&main_push.test_matrix_json()).unwrap();
+    let push_legs: Vec<&str> = push_matrix["include"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        push_legs,
+        vec![
+            "linux-x64-rch",
+            "linux-x64-rabs",
+            "linux-arm64",
+            "macos-arm64"
+        ]
+    );
+
+    let extended_dispatch = classify_changed_files("workflow_dispatch", true, &[], &graph);
+    assert!(extended_dispatch.include_macos_x64_test);
 }
 
 #[test]
