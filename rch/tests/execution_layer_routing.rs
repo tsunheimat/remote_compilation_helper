@@ -164,7 +164,17 @@ printf '%s:%s:%s\n' "$LOC" "{tool}" "$*"
         // /usr/bin. Expose only those locking/timeout primitives inside the isolated
         // worker PATH without leaking ambient host compilers or login profiles.
         if let Some(host_path) = std::env::var_os("PATH") {
-            for helper in ["flock", "timeout", "gtimeout"] {
+            for helper in [
+                "flock",
+                "timeout",
+                "gtimeout",
+                "grealpath",
+                "gmv",
+                "gfind",
+                "gstat",
+                "rsync",
+                "rch-wkr",
+            ] {
                 let dest = real_bin.join(helper);
                 if dest.exists()
                     || Path::new("/usr/bin").join(helper).is_file()

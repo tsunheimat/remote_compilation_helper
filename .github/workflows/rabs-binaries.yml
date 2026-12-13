@@ -91,9 +91,12 @@ jobs:
   build:
     name: release build + gates
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
+      # Two concurrent release rustc processes on fsqlite-core + fat-LTO exceed
+      # hosted 16 GiB RAM limits. Serialize compilation; retain every gate.
+      CARGO_BUILD_JOBS: 1
     outputs:
       spine_seal: ${{ steps.seal.outputs.seal }}
     steps:
@@ -321,9 +324,10 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
+      CARGO_BUILD_JOBS: 1
       RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
       RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
       RABS_TEST_WRAP_BIN: ${{ github.workspace }}/target/release/rabs-wrap
