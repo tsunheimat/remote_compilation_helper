@@ -206,9 +206,10 @@ jobs:
               -p rabs-wrap --bin rabs-wrap \
               -p rabs-cli --features installer --bin cargo-rabs --bin rabs-cargo --bin rabs-recover --bin rabs-install
             cargo build --locked --profile daemon-release \
-              -p rabsd --bin rabsd \
-              -p rabs-wkr --bin rabs-wkr \
-              -p rabs-cli --bin rabs-cargo-root --bin rabs-delivery-cas
+              -p rabs-cli --bin rabs-cargo-root --bin rabs-delivery-cas \
+              -p rabs-wkr --bin rabs-wkr
+            CARGO_BUILD_JOBS=1 cargo build --locked --profile daemon-release \
+              -p rabsd --bin rabsd
             "$rch_ci_bin" cas-pack \
               --seal "$seal" \
               --archive .rch-ci-cas/rabs-wrapper.tar.gz \
@@ -301,7 +302,7 @@ jobs:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
       CARGO_BUILD_JOBS: 2
       CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -419,9 +420,9 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 1
       CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -522,9 +523,9 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 1
       CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
       RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
       RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
       RABS_TEST_WRAP_BIN: ${{ github.workspace }}/target/release/rabs-wrap
