@@ -205,11 +205,10 @@ jobs:
             cargo build --locked --profile wrapper-release \
               -p rabs-wrap --bin rabs-wrap \
               -p rabs-cli --features installer --bin cargo-rabs --bin rabs-cargo --bin rabs-recover --bin rabs-install
-            cargo build --locked --profile daemon-release \
-              -p rabs-cli --bin rabs-cargo-root --bin rabs-delivery-cas \
-              -p rabs-wkr --bin rabs-wkr
             CARGO_BUILD_JOBS=1 cargo build --locked --profile daemon-release \
-              -p rabsd --bin rabsd
+              -p rabs-wkr --bin rabs-wkr --bin rabs-cargo-root
+            CARGO_BUILD_JOBS=1 cargo build --locked --profile daemon-release \
+              -p rabsd --bin rabsd --bin rabs-delivery-cas
             "$rch_ci_bin" cas-pack \
               --seal "$seal" \
               --archive .rch-ci-cas/rabs-wrapper.tar.gz \
@@ -343,8 +342,10 @@ jobs:
           "$rch_ci_bin" cas-restore \
             --seal "${{ needs.build.outputs.spine_seal }}" \
             --archive .rch-ci-cas/rabs-spine.tar.gz \
-            --out-dir target/release \
+            --out-dir "$RUNNER_TEMP/rabs-spine" \
             --expect rabsd,rabs-wrap,rabs-wkr
+          mkdir -p target/release
+          cp -f "$RUNNER_TEMP"/rabs-spine/* target/release/
       - name: Core library release gates (batched per crate)
         run: |
           set -euo pipefail
@@ -392,8 +393,8 @@ jobs:
           "$RUNNER_TEMP/rch-ci" test-manifest \
             --workspace-root "$GITHUB_WORKSPACE" \
             --out "$rabs_manifest" \
-            --rabs-wrap target/release/rabs-wrap \
-            --rabsd target/release/rabsd
+            --rabs-wrap "$RUNNER_TEMP/rabs-spine/rabs-wrap" \
+            --rabsd "$RUNNER_TEMP/rabs-spine/rabsd"
           RABS_TEST_BINARIES="$rabs_manifest" \
             cargo test --release --locked -p rabs-wrap --test live_dependency_e2e
           RABS_TEST_BINARIES="$rabs_manifest" \
