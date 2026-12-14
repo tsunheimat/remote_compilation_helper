@@ -3,8 +3,9 @@
 
 use rch_common::ci_impact::{
     CAS_MANIFEST_NAME, PureSha256, WorkspaceCrateGraph, cas_pack, cas_restore,
-    classify_changed_files, compute_crate_closure_seal, extract_event_shas, is_safe_rel_path,
-    sha256_file_two_pass, sha256_hex, verify_docs_and_license_contracts,
+    classify_changed_files, cli_main, compute_crate_closure_seal, extract_event_shas,
+    is_safe_rel_path, sha256_file_two_pass, sha256_hex, verify_docs_and_license_contracts,
+    write_rabs_test_manifest,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -189,10 +190,13 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
         .iter()
         .map(|row| row["name"].as_str().unwrap())
         .collect();
-    assert_eq!(rabs_legs, vec!["linux-x64-rabs", "linux-arm64-rabs"]);
+    assert_eq!(
+        rabs_legs,
+        vec!["linux-x64-rabs", "linux-arm64-rabs", "macos-arm64-rabs"]
+    );
 
     // 5. Leaf RCH edit scopes test packages to `-p rch`, omits `--doc` (binary-only crate!),
-    //    spawns only linux-x64-rch + linux-arm64-rch + macos-arm64, skips wrapper toolchains.
+    //    spawns only linux-x64-rch + linux-arm64-rch + macos-arm64-rch, skips wrapper toolchains.
     let rch_plan =
         classify_changed_files("pull_request", false, &["rch/src/main.rs".into()], &graph);
     assert!(rch_plan.run_rust);
@@ -211,7 +215,7 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
         .collect();
     assert_eq!(
         rch_legs,
-        vec!["linux-x64-rch", "linux-arm64-rch", "macos-arm64"]
+        vec!["linux-x64-rch", "linux-arm64-rch", "macos-arm64-rch"]
     );
     assert_eq!(rch_includes[0]["doc_args"].as_str().unwrap(), "");
     assert_eq!(
@@ -270,12 +274,76 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
             "linux-x64-rabs",
             "linux-arm64-rch",
             "linux-arm64-rabs",
-            "macos-arm64"
+            "macos-arm64-rch",
+            "macos-arm64-rabs",
         ]
+    );
+    assert!(
+        !main_push.cargo_package_args_macos.contains("-p rchd"),
+        "macOS package selection must exclude Linux-only rchd"
+    );
+    assert!(
+        main_push.macos_rabs_cargo_args.contains("-p rabsd")
+            && main_push.macos_rabs_cargo_args.contains("-p rabs-wrap")
+            && main_push
+                .macos_rabs_cargo_args
+                .contains("-p rabs-scheduler"),
+        "macOS RABS lane must execute full RABS crate graph"
     );
 
     let extended_dispatch = classify_changed_files("workflow_dispatch", true, &[], &graph);
     assert!(extended_dispatch.include_macos_x64_test);
+
+    // 7. Embedded docs and benchmark baselines compiled via include_str! must NEVER be inert.
+    for (embedded_doc, expected_crate) in [
+        ("docs/rabs-incident-runbooks.md", "-p rabs-protocol"),
+        ("docs/rabs-unsafe-boundary-ledger.md", "-p rabs-protocol"),
+        ("docs/rabs-trust-model-v1.md", "-p rabs-protocol"),
+        (
+            "benchmarks/baselines/hetzner2-nightly-09ee43b2d.ndjson",
+            "-p rabs-replay",
+        ),
+    ] {
+        let plan = classify_changed_files("pull_request", false, &[embedded_doc.into()], &graph);
+        assert!(
+            plan.run_rust && plan.run_test,
+            "{embedded_doc} is embedded via include_str! and must trigger Rust tests"
+        );
+        assert!(
+            plan.cargo_package_args.contains(expected_crate),
+            "{embedded_doc} must route to {expected_crate}, got {}",
+            plan.cargo_package_args
+        );
+    }
+
+    // 8. Cross-crate shell and source adapters embedded via include_str! impact rchd and rch-wkr.
+    let hook_plan = classify_changed_files(
+        "pull_request",
+        false,
+        &["rch/src/hook/source_namespace_paths.sh".into()],
+        &graph,
+    );
+    for expected in ["-p rch", "-p rchd", "-p rch-wkr"] {
+        assert!(
+            hook_plan.cargo_package_args.contains(expected),
+            "rch/src/hook/* must route to {expected}, got {}",
+            hook_plan.cargo_package_args
+        );
+    }
+
+    let rchd_adapter_plan = classify_changed_files(
+        "pull_request",
+        false,
+        &["rchd/src/source_namespace_paths.sh".into()],
+        &graph,
+    );
+    for expected in ["-p rchd", "-p rch-wkr"] {
+        assert!(
+            rchd_adapter_plan.cargo_package_args.contains(expected),
+            "rchd/src/source_namespace_paths.sh must route to {expected}, got {}",
+            rchd_adapter_plan.cargo_package_args
+        );
+    }
 }
 
 #[test]
@@ -462,4 +530,192 @@ fn cas_pack_and_restore_roundtrip_and_reject_tampering_or_symlinks() {
         std::os::unix::fs::symlink(&src_a, &sym).unwrap();
         assert!(sha256_file_two_pass(&sym).is_err());
     }
+}
+
+#[test]
+fn closure_seal_tracks_embedded_runbooks_and_cross_crate_shell_adapters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"rabs-protocol\", \"rch\", \"rchd\", \"rch-wkr\"]\n",
+    )
+    .unwrap();
+    fs::write(root.join("Cargo.lock"), "# lock\n").unwrap();
+    for krate in ["rabs-protocol", "rch", "rchd", "rch-wkr"] {
+        fs::create_dir_all(root.join(krate).join("src")).unwrap();
+        fs::write(
+            root.join(krate).join("Cargo.toml"),
+            format!("[package]\nname = \"{krate}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .unwrap();
+        fs::write(root.join(krate).join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    }
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(root.join("rabs-protocol/rabs-incident-runbooks.md"), "v1\n").unwrap();
+    fs::write(root.join("docs/rabs-incident-runbooks.md"), "v1\n").unwrap();
+
+    let seal_before = compute_crate_closure_seal(
+        root,
+        "rabs-test",
+        "x86_64-unknown-linux-gnu",
+        "release",
+        "rustc 1.92.0-nightly",
+        None,
+        &["rabs-protocol"],
+    )
+    .unwrap();
+
+    fs::write(root.join("rabs-protocol/rabs-incident-runbooks.md"), "v2\n").unwrap();
+    let seal_after_packaged = compute_crate_closure_seal(
+        root,
+        "rabs-test",
+        "x86_64-unknown-linux-gnu",
+        "release",
+        "rustc 1.92.0-nightly",
+        None,
+        &["rabs-protocol"],
+    )
+    .unwrap();
+    assert_ne!(
+        seal_before, seal_after_packaged,
+        "rabs-protocol/rabs-incident-runbooks.md must alter closure seal"
+    );
+
+    fs::write(root.join("docs/rabs-incident-runbooks.md"), "v2\n").unwrap();
+    let seal_after_doc = compute_crate_closure_seal(
+        root,
+        "rabs-test",
+        "x86_64-unknown-linux-gnu",
+        "release",
+        "rustc 1.92.0-nightly",
+        None,
+        &["rabs-protocol"],
+    )
+    .unwrap();
+    assert_ne!(
+        seal_after_packaged, seal_after_doc,
+        "docs/rabs-incident-runbooks.md must alter closure seal"
+    );
+
+    fs::create_dir_all(root.join("rch/src/hook")).unwrap();
+    fs::write(
+        root.join("rch/src/hook/source_namespace_paths.sh"),
+        "echo 1\n",
+    )
+    .unwrap();
+    fs::write(root.join("rchd/src/source_namespace_paths.sh"), "echo 1\n").unwrap();
+
+    let wkr_before = compute_crate_closure_seal(
+        root,
+        "wkr-test",
+        "x86_64-unknown-linux-gnu",
+        "release",
+        "rustc 1.92.0-nightly",
+        None,
+        &["rch-wkr"],
+    )
+    .unwrap();
+    fs::write(
+        root.join("rch/src/hook/source_namespace_paths.sh"),
+        "echo 2\n",
+    )
+    .unwrap();
+    let wkr_after_hook = compute_crate_closure_seal(
+        root,
+        "wkr-test",
+        "x86_64-unknown-linux-gnu",
+        "release",
+        "rustc 1.92.0-nightly",
+        None,
+        &["rch-wkr"],
+    )
+    .unwrap();
+    assert_ne!(wkr_before, wkr_after_hook);
+
+    fs::write(root.join("rchd/src/source_namespace_paths.sh"), "echo 2\n").unwrap();
+    let wkr_after_rchd_sh = compute_crate_closure_seal(
+        root,
+        "wkr-test",
+        "x86_64-unknown-linux-gnu",
+        "release",
+        "rustc 1.92.0-nightly",
+        None,
+        &["rch-wkr"],
+    )
+    .unwrap();
+    assert_ne!(wkr_after_hook, wkr_after_rchd_sh);
+}
+
+#[test]
+fn rabs_test_manifest_writer_and_cli_emit_verified_private_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(ws.join("target/wrapper-release")).unwrap();
+    fs::create_dir_all(ws.join("target/daemon-release")).unwrap();
+    let wrap = ws.join("target/wrapper-release/rabs-wrap");
+    let daemon = ws.join("target/daemon-release/rabsd");
+    fs::write(&wrap, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(&daemon, b"#!/bin/sh\necho rabsd\n").unwrap();
+
+    let out = dir.path().join("rabs-test-binaries.json");
+    write_rabs_test_manifest(
+        &ws,
+        &out,
+        Path::new("target/wrapper-release/rabs-wrap"),
+        Path::new("target/daemon-release/rabsd"),
+    )
+    .expect("write rabs.test-binaries manifest");
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(parsed["schema"], "rabs.test-binaries");
+    assert_eq!(parsed["version"], 1);
+    assert_eq!(
+        PathBuf::from(parsed["workspace_root"].as_str().unwrap()),
+        ws.canonicalize().unwrap()
+    );
+    assert_eq!(
+        PathBuf::from(parsed["rabs-wrap"]["path"].as_str().unwrap()),
+        wrap.canonicalize().unwrap()
+    );
+    assert_eq!(
+        parsed["rabs-wrap"]["sha256"].as_str().unwrap(),
+        sha256_hex(b"#!/bin/sh\nexit 0\n")
+    );
+    assert_eq!(parsed["rabs-wrap"]["size"].as_u64(), Some(17));
+    assert_eq!(
+        PathBuf::from(parsed["rabsd"]["path"].as_str().unwrap()),
+        daemon.canonicalize().unwrap()
+    );
+    assert_eq!(
+        parsed["rabsd"]["sha256"].as_str().unwrap(),
+        sha256_hex(b"#!/bin/sh\necho rabsd\n")
+    );
+    assert_eq!(parsed["rabsd"]["size"].as_u64(), Some(21));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let cli_out = dir.path().join("cli-manifest.json");
+    let rc = cli_main([
+        "test-manifest".into(),
+        "--workspace-root".into(),
+        ws.to_str().unwrap().into(),
+        "--out".into(),
+        cli_out.to_str().unwrap().into(),
+        "--rabs-wrap".into(),
+        "target/wrapper-release/rabs-wrap".into(),
+        "--rabsd".into(),
+        "target/daemon-release/rabsd".into(),
+    ]);
+    assert_eq!(rc, 0);
+    assert_eq!(
+        fs::read_to_string(&cli_out).unwrap(),
+        fs::read_to_string(&out).unwrap()
+    );
 }

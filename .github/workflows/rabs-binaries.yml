@@ -12,9 +12,15 @@ on:
     branches: [main]
     paths:
       - 'rabs*/**'
+      - 'docs/rabs-incident-runbooks.md'
+      - 'docs/rabs-unsafe-boundary-ledger.md'
+      - 'docs/rabs-trust-model-v1.md'
+      - 'benchmarks/baselines/hetzner2-nightly-09ee43b2d.ndjson'
+      - 'packaging/rabs/**'
       - 'rch-common/Cargo.toml'
       - 'rch-common/build.rs'
       - 'rch-common/src/lib.rs'
+      - 'rch-common/src/ci_impact.rs'
       - 'rch-common/src/toolchain/**'
       - 'vendor/fsqlite/**'
       - 'Cargo.toml'
@@ -26,9 +32,15 @@ on:
   pull_request:
     paths:
       - 'rabs*/**'
+      - 'docs/rabs-incident-runbooks.md'
+      - 'docs/rabs-unsafe-boundary-ledger.md'
+      - 'docs/rabs-trust-model-v1.md'
+      - 'benchmarks/baselines/hetzner2-nightly-09ee43b2d.ndjson'
+      - 'packaging/rabs/**'
       - 'rch-common/Cargo.toml'
       - 'rch-common/build.rs'
       - 'rch-common/src/lib.rs'
+      - 'rch-common/src/ci_impact.rs'
       - 'rch-common/src/toolchain/**'
       - 'vendor/fsqlite/**'
       - 'Cargo.toml'
@@ -54,6 +66,7 @@ env:
   # concurrent release test linkers stay well under hosted 16 GiB RAM limits.
   CARGO_BUILD_JOBS: 2
   CARGO_BUILD_RUSTFLAGS: ""
+  RCH_BUILD_SOURCE: ${{ github.sha }}
 
 jobs:
   installation:
@@ -84,20 +97,20 @@ jobs:
       - name: Native operators, archive validation, recovery and launcher regressions
         run: cargo test --locked -p rabs-cli --features installer --all-targets
 
-  # Builds the 3 release spine binaries under unmodified [profile.release] Fat-LTO
-  # (with two-pass SHA-256 input-seal CAS), enforces the A021 wrapper binary size
-  # budget, publishes the verified spine bundle immediately so release-gates and all
-  # 4 canonical-Cargo shards fan out in parallel, and enforces the C010 < 10ms p95
-  # live wrapper overhead gate against the exact shipped Fat-LTO binaries.
+  # Builds the complete shipped A021 split-profile RABS toolset (`wrapper-release`
+  # for rabs-wrap + CLI launchers, `daemon-release` for rabsd + rabs-wkr + root/CAS
+  # helpers) stamped with the exact Git commit SHA (`RCH_BUILD_SOURCE=$GITHUB_SHA`),
+  # verifies native packaging via `rabs-install --require-source "$GITHUB_SHA"` and
+  # `check_release_assets.sh`, enforces the A021 < 2 MiB wrapper budget, publishes
+  # the input-sealed spine bundle for parallel downstream gates, and enforces the
+  # C010 < 10ms p95 live wrapper overhead SLO against the exact shipped split profiles.
   build:
     name: release spine + C010 overhead gate
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
-      # Serialize unmodified Fat-LTO compilation of the shipped spine binaries so peak
-      # linker RSS stays well below hosted 16 GiB RAM limits.
-      CARGO_BUILD_JOBS: 1
+      CARGO_BUILD_JOBS: 2
     outputs:
       spine_seal: ${{ steps.seal.outputs.seal }}
     steps:
@@ -116,7 +129,7 @@ jobs:
           components: clippy
       - name: Install bubblewrap (worker capability + sandbox tests)
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
-      - name: Compute content-addressed input-seal for RABS spine binaries
+      - name: Compute content-addressed input-seal for A021 RABS toolset
         id: seal
         shell: bash
         run: |
@@ -129,72 +142,121 @@ jobs:
               std::process::exit(ci_impact::cli_main(std::env::args().skip(1)));
           }
           RS
-          # Omit --commit so unchanged RABS compilation inputs reuse both the
-          # two-pass SHA-256 binary CAS and Swatinem/rust-cache across commits.
           seal="$("$rch_ci_bin" seal \
             --repo-root . \
-            --lane rabs-spine-release \
-            --profile release \
-            --crates rabsd,rabs-wrap,rabs-wkr)"
-          echo "RCH_BUILD_SOURCE=${seal:0:40}" >> "$GITHUB_ENV"
+            --lane rabs-a021-split \
+            --profile wrapper+daemon \
+            --commit "$GITHUB_SHA" \
+            --crates rabsd,rabs-wrap,rabs-wkr,rabs-cli)"
           echo "rch_ci_bin=$rch_ci_bin" >> "$GITHUB_OUTPUT"
           echo "seal=$seal" >> "$GITHUB_OUTPUT"
-      - name: Restore input-sealed RABS spine binaries from read-only CAS
+      - name: Restore input-sealed RABS A021 binaries from read-only CAS
         id: cas-cache
         uses: actions/cache/restore@v4
         with:
           path: .rch-ci-cas
-          key: rch-ci-cas-v1-${{ runner.os }}-rabs-spine-${{ steps.seal.outputs.seal }}
+          key: rch-ci-cas-v2-${{ runner.os }}-rabs-a021-${{ steps.seal.outputs.seal }}
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-          shared-key: rabs-spine-fatlto-v2
+          shared-key: rabs-a021-split-v1
           cache-on-failure: true
-      - name: Release build or restore the three spine binaries
+      - name: Release build or restore the A021 split-profile RABS toolset
         id: spine
         shell: bash
         run: |
           set -euo pipefail
           rch_ci_bin="${{ steps.seal.outputs.rch_ci_bin }}"
           seal="${{ steps.seal.outputs.seal }}"
-          mkdir -p .rch-ci-cas target/release
+          mkdir -p .rch-ci-cas target/wrapper-release target/daemon-release
 
           cas_hit=false
           set +e
           "$rch_ci_bin" cas-restore \
             --seal "$seal" \
+            --archive .rch-ci-cas/rabs-wrapper.tar.gz \
+            --out-dir target/wrapper-release \
+            --expect rabs-wrap,cargo-rabs,rabs-cargo,rabs-recover,rabs-install
+          rc_wrap=$?
+          "$rch_ci_bin" cas-restore \
+            --seal "$seal" \
+            --archive .rch-ci-cas/rabs-daemon.tar.gz \
+            --out-dir target/daemon-release \
+            --expect rabsd,rabs-wkr,rabs-cargo-root,rabs-delivery-cas
+          rc_daemon=$?
+          "$rch_ci_bin" cas-restore \
+            --seal "$seal" \
             --archive .rch-ci-cas/rabs-spine.tar.gz \
-            --out-dir target/release \
+            --out-dir "$RUNNER_TEMP/rabs-cas-verify" \
             --expect rabsd,rabs-wrap,rabs-wkr
-          rc=$?
+          rc_spine=$?
           set -e
-          if [[ $rc -eq 0 ]]; then
+          if [[ $rc_wrap -eq 0 && $rc_daemon -eq 0 && $rc_spine -eq 0 ]]; then
             cas_hit=true
-          elif [[ $rc -ne 10 ]]; then
-            exit "$rc"
+          else
+            for rc in $rc_wrap $rc_daemon $rc_spine; do
+              if [[ $rc -ne 0 && $rc -ne 10 ]]; then
+                exit "$rc"
+              fi
+            done
           fi
 
           if [[ "$cas_hit" != "true" ]]; then
-            cargo build --locked --release -p rabsd -p rabs-wrap -p rabs-wkr
+            cargo build --locked --profile wrapper-release \
+              -p rabs-wrap --bin rabs-wrap \
+              -p rabs-cli --features installer --bin cargo-rabs --bin rabs-cargo --bin rabs-recover --bin rabs-install
+            cargo build --locked --profile daemon-release \
+              -p rabsd --bin rabsd \
+              -p rabs-wkr --bin rabs-wkr \
+              -p rabs-cli --bin rabs-cargo-root --bin rabs-delivery-cas
+            "$rch_ci_bin" cas-pack \
+              --seal "$seal" \
+              --archive .rch-ci-cas/rabs-wrapper.tar.gz \
+              --bin rabs-wrap=target/wrapper-release/rabs-wrap \
+              --bin cargo-rabs=target/wrapper-release/cargo-rabs \
+              --bin rabs-cargo=target/wrapper-release/rabs-cargo \
+              --bin rabs-recover=target/wrapper-release/rabs-recover \
+              --bin rabs-install=target/wrapper-release/rabs-install
+            "$rch_ci_bin" cas-pack \
+              --seal "$seal" \
+              --archive .rch-ci-cas/rabs-daemon.tar.gz \
+              --bin rabsd=target/daemon-release/rabsd \
+              --bin rabs-wkr=target/daemon-release/rabs-wkr \
+              --bin rabs-cargo-root=target/daemon-release/rabs-cargo-root \
+              --bin rabs-delivery-cas=target/daemon-release/rabs-delivery-cas
             "$rch_ci_bin" cas-pack \
               --seal "$seal" \
               --archive .rch-ci-cas/rabs-spine.tar.gz \
-              --bin rabsd=target/release/rabsd \
-              --bin rabs-wrap=target/release/rabs-wrap \
-              --bin rabs-wkr=target/release/rabs-wkr
+              --bin rabsd=target/daemon-release/rabsd \
+              --bin rabs-wrap=target/wrapper-release/rabs-wrap \
+              --bin rabs-wkr=target/daemon-release/rabs-wkr
           fi
           echo "cas_hit=$cas_hit" >> "$GITHUB_OUTPUT"
-      - name: Populate RABS spine CAS on miss
+      - name: Populate RABS A021 CAS on miss
         if: steps.spine.outputs.cas_hit == 'false' && github.event_name != 'pull_request'
         uses: actions/cache/save@v4
         with:
           path: .rch-ci-cas
-          key: rch-ci-cas-v1-${{ runner.os }}-rabs-spine-${{ steps.seal.outputs.seal }}
-      - name: Binary size budget (rabs-wrap < 2 MiB, A021)
+          key: rch-ci-cas-v2-${{ runner.os }}-rabs-a021-${{ steps.seal.outputs.seal }}
+      - name: Verify A021 wrapper size budget (< 2 MiB), strict --require-source packaging, and ELF archive posture
+        shell: bash
         run: |
-          size=$(stat -c%s target/release/rabs-wrap)
-          echo "rabs-wrap release size: $size bytes"
+          set -euo pipefail
+          size=$(stat -c%s target/wrapper-release/rabs-wrap)
+          echo "rabs-wrap wrapper-release size: $size bytes"
           test "$size" -lt 2097152
+
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          pkg_archive="$RUNNER_TEMP/rabs-ci-${GITHUB_SHA}-${host}.tar.gz"
+          rm -f "$pkg_archive"
+          target/wrapper-release/rabs-install \
+            --from-build target \
+            --package "$pkg_archive" \
+            --target "$host" \
+            --require-source "$GITHUB_SHA"
+          bash scripts/check_release_assets.sh \
+            --check-rabs-archive "$pkg_archive" \
+            --target "$host"
       - name: Upload verified RABS spine bundle for parallel canonical shards
         uses: actions/upload-artifact@v4
         with:
@@ -202,34 +264,21 @@ jobs:
           path: .rch-ci-cas/rabs-spine.tar.gz
           if-no-files-found: error
           retention-days: 3
-      - name: Enforce C010 live wrapper overhead SLO against shipped Fat-LTO binaries
+      - name: Enforce C010 live wrapper overhead SLO against shipped A021 split-profile binaries
         shell: bash
         run: |
           set -euo pipefail
+          rch_ci_bin="${{ steps.seal.outputs.rch_ci_bin }}"
           mkdir -p target/test-logs/rabs-release
-          cargo test --release --locked --no-run -p rabs-wrap --test overhead_live
+          cargo test --profile wrapper-release --locked --no-run -p rabs-wrap --test overhead_live
           rabs_manifest="$RUNNER_TEMP/rabs-spine-binaries.json"
-          python3 - "$GITHUB_WORKSPACE" "$rabs_manifest" <<'PY'
-          import hashlib, json, os, pathlib, sys
-          ws = pathlib.Path(sys.argv[1]).resolve()
-          out = pathlib.Path(sys.argv[2])
-          def entry(name):
-              p = (ws / 'target' / 'release' / name).resolve()
-              data = p.read_bytes()
-              return {'path': str(p), 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}
-          manifest = {
-              'schema': 'rabs.test-binaries',
-              'version': 1,
-              'workspace_root': str(ws),
-              'rabs-wrap': entry('rabs-wrap'),
-              'rabsd': entry('rabsd'),
-          }
-          fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, 'w', encoding='utf-8') as f:
-              json.dump(manifest, f)
-          PY
+          "$rch_ci_bin" test-manifest \
+            --workspace-root "$GITHUB_WORKSPACE" \
+            --out "$rabs_manifest" \
+            --rabs-wrap target/wrapper-release/rabs-wrap \
+            --rabsd target/daemon-release/rabsd
           RABS_TEST_BINARIES="$rabs_manifest" \
-            cargo test --release --locked -p rabs-wrap --test overhead_live -- --nocapture \
+            cargo test --profile wrapper-release --locked -p rabs-wrap --test overhead_live -- --nocapture \
             2>&1 | tee target/test-logs/rabs-release/overhead-live.log
       - name: Retain C010 overhead evidence independently of the full job log
         if: always()
@@ -251,8 +300,8 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
       CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_RELEASE_LTO: "thin"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -268,14 +317,11 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: clippy
       - name: Install bubblewrap (worker capability + sandbox tests)
-        run: |
-          sudo apt-get update && sudo apt-get install -y bubblewrap
-          seal="${{ needs.build.outputs.spine_seal }}"
-          echo "RCH_BUILD_SOURCE=${seal:0:40}" >> "$GITHUB_ENV"
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-          shared-key: rabs-release-core-thin-v1
+          shared-key: rabs-release-core-nolto-v1
           cache-on-failure: true
       - uses: actions/download-artifact@v4
         with:
@@ -342,25 +388,11 @@ jobs:
             --test live_cargo_layout \
             --test live_cargo_worktrees
           rabs_manifest="$RUNNER_TEMP/rabs-test-binaries.json"
-          python3 - "$GITHUB_WORKSPACE" "$rabs_manifest" <<'PY'
-          import hashlib, json, os, pathlib, sys
-          ws = pathlib.Path(sys.argv[1]).resolve()
-          out = pathlib.Path(sys.argv[2])
-          def entry(name):
-              p = (ws / 'target' / 'release' / name).resolve()
-              data = p.read_bytes()
-              return {'path': str(p), 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}
-          manifest = {
-              'schema': 'rabs.test-binaries',
-              'version': 1,
-              'workspace_root': str(ws),
-              'rabs-wrap': entry('rabs-wrap'),
-              'rabsd': entry('rabsd'),
-          }
-          fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, 'w', encoding='utf-8') as f:
-              json.dump(manifest, f)
-          PY
+          "$RUNNER_TEMP/rch-ci" test-manifest \
+            --workspace-root "$GITHUB_WORKSPACE" \
+            --out "$rabs_manifest" \
+            --rabs-wrap target/release/rabs-wrap \
+            --rabsd target/release/rabsd
           RABS_TEST_BINARIES="$rabs_manifest" \
             cargo test --release --locked -p rabs-wrap --test live_dependency_e2e
           RABS_TEST_BINARIES="$rabs_manifest" \
@@ -387,9 +419,9 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
-      CARGO_BUILD_JOBS: 1
-      CARGO_PROFILE_RELEASE_LTO: "thin"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -405,14 +437,11 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: clippy
       - name: Install bubblewrap (worker capability + sandbox tests)
-        run: |
-          sudo apt-get update && sudo apt-get install -y bubblewrap
-          seal="${{ needs.build.outputs.spine_seal }}"
-          echo "RCH_BUILD_SOURCE=${seal:0:40}" >> "$GITHUB_ENV"
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-          shared-key: rabs-canonical-thin-v1
+          shared-key: rabs-canonical-nolto-v1
           cache-on-failure: true
       - uses: actions/download-artifact@v4
         with:
@@ -493,9 +522,9 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
-      CARGO_BUILD_JOBS: 1
-      CARGO_PROFILE_RELEASE_LTO: "thin"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
       RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
       RABS_TEST_WRAP_BIN: ${{ github.workspace }}/target/release/rabs-wrap
@@ -513,14 +542,11 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - name: Install bubblewrap
-        run: |
-          sudo apt-get update && sudo apt-get install -y bubblewrap
-          seal="${{ needs.build.outputs.spine_seal }}"
-          echo "RCH_BUILD_SOURCE=${seal:0:40}" >> "$GITHUB_ENV"
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-          shared-key: rabs-canonical-thin-v1
+          shared-key: rabs-canonical-nolto-v1
           cache-on-failure: true
       - uses: actions/download-artifact@v4
         with:

@@ -4646,8 +4646,15 @@ async fn handle_config(action: ConfigAction, ctx: &OutputContext) -> Result<()> 
     Ok(())
 }
 
+fn join_cli_inspection_command(command: &[String]) -> std::borrow::Cow<'_, str> {
+    match command {
+        [single] => std::borrow::Cow::Borrowed(single.as_str()),
+        _ => std::borrow::Cow::Owned(hook::join_exec_command(command)),
+    }
+}
+
 async fn handle_diagnose(command: Vec<String>, dry_run: bool, ctx: &OutputContext) -> Result<()> {
-    let joined = hook::join_exec_command(&command);
+    let joined = join_cli_inspection_command(&command);
     commands::diagnose(&joined, dry_run, ctx).await?;
     Ok(())
 }
@@ -4658,7 +4665,7 @@ async fn handle_admit(
     command: Vec<String>,
     ctx: &OutputContext,
 ) -> Result<()> {
-    let joined = hook::join_exec_command(&command);
+    let joined = join_cli_inspection_command(&command);
     commands::admit(&joined, job, require_tool, ctx).await
 }
 
@@ -10909,6 +10916,29 @@ mod tests {
             }
             _ => fail_expected("Expected diagnose command"),
         }
+    }
+
+    #[test]
+    fn join_cli_inspection_command_preserves_single_shell_string_and_multi_argv_boundaries() {
+        let _guard = test_guard!();
+        let single =
+            vec!["gate-fixture gate --mutation | tee report && echo \"$REPORT_DIR\"".to_string()];
+        assert_eq!(
+            join_cli_inspection_command(&single),
+            "gate-fixture gate --mutation | tee report && echo \"$REPORT_DIR\""
+        );
+
+        let multi = vec![
+            "env".to_string(),
+            "LABEL=two words".to_string(),
+            "RUSTUP_TOOLCHAIN=1.81.0".to_string(),
+            "cargo".to_string(),
+            "check".to_string(),
+        ];
+        assert_eq!(
+            join_cli_inspection_command(&multi),
+            "env 'LABEL=two words' 'RUSTUP_TOOLCHAIN=1.81.0' cargo check"
+        );
     }
 
     #[test]

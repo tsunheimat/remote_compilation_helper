@@ -273,6 +273,62 @@ fn ci_lanes_fan_out_in_parallel_from_impact_and_rabs_shards_canonical_gates() {
     assert_eq!(shards.len(), 4);
 }
 
+#[test]
+fn workflows_bind_commit_identity_use_rust_test_manifests_and_cover_managed_pool_platforms() {
+    let root = repo_root();
+    let rabs_raw = std::fs::read_to_string(root.join(".github/workflows/rabs-binaries.yml"))
+        .expect("read rabs-binaries.yml");
+    assert!(
+        !rabs_raw.contains("${seal:0:40}"),
+        "rabs-binaries.yml must never substitute input-seal prefixes for Git commit identity"
+    );
+    assert!(
+        rabs_raw.contains("RCH_BUILD_SOURCE: ${{ github.sha }}"),
+        "rabs-binaries.yml must bind RCH_BUILD_SOURCE to the exact Git commit SHA"
+    );
+    assert!(
+        !rabs_raw.contains("<<'PY'") && !rabs_raw.contains("rabs.test-binaries"),
+        "rabs-binaries.yml must use pure-Rust rch-ci test-manifest instead of inline heredocs"
+    );
+    assert!(
+        rabs_raw.contains("test-manifest"),
+        "rabs-binaries.yml must invoke rch-ci test-manifest"
+    );
+    assert!(
+        rabs_raw.contains("--require-source \"$GITHUB_SHA\""),
+        "rabs-binaries.yml must verify packaged A021 split-profile binaries with --require-source"
+    );
+
+    let ci_raw =
+        std::fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
+    assert!(
+        !ci_raw.contains("rabs.test-binaries"),
+        "ci.yml must delegate rabs.test-binaries generation to pure-Rust rch-ci test-manifest"
+    );
+    assert!(
+        ci_raw.contains("test-manifest"),
+        "ci.yml must invoke rch-ci test-manifest"
+    );
+    assert!(
+        ci_raw.matches("<<'PY'").count() <= 2,
+        "ci.yml must not introduce additional inline script heredocs"
+    );
+
+    let pool = document(&root.join(".github/workflows/managed-pool.yml"));
+    let runners: Vec<&str> = pool["jobs"]["arithmetic"]["strategy"]["matrix"]["runner"]
+        .as_sequence()
+        .expect("managed-pool runner matrix")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in ["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"] {
+        assert!(
+            runners.contains(&expected),
+            "managed-pool.yml must include {expected}, got {runners:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn actual_ci_aggregate_rejects_failed_cancelled_skipped_and_missing_required_results() {

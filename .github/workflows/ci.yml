@@ -325,9 +325,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
-      CARGO_BUILD_JOBS: ${{ startsWith(matrix.name, 'linux-') && '2' || '4' }}
-      CARGO_PROFILE_DEV_DEBUG: ${{ startsWith(matrix.name, 'linux-') && '0' || '1' }}
-      CARGO_PROFILE_TEST_DEBUG: ${{ startsWith(matrix.name, 'linux-') && '0' || '1' }}
+      CARGO_BUILD_JOBS: ${{ endsWith(matrix.name, '-rabs') && '2' || (startsWith(matrix.name, 'linux-') && '2' || '3') }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
       RCH_WKR_BIN: ${{ github.workspace }}/target/debug/rch-wkr
     steps:
       - uses: actions/checkout@v4
@@ -490,26 +490,24 @@ jobs:
               fi
             done
             if (( rch_workspace_status == 0 )); then
-              rabs_manifest="$RUNNER_TEMP/rabs-test-binaries.json"
-              python3 - "$GITHUB_WORKSPACE" "$rabs_manifest" <<'PY' || rch_workspace_status=$?
-          import hashlib, json, os, pathlib, sys
-          ws = pathlib.Path(sys.argv[1]).resolve()
-          out = pathlib.Path(sys.argv[2])
-          def entry(name):
-              p = (ws / 'target' / 'debug' / name).resolve()
-              data = p.read_bytes()
-              return {'path': str(p), 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}
-          manifest = {
-              'schema': 'rabs.test-binaries',
-              'version': 1,
-              'workspace_root': str(ws),
-              'rabs-wrap': entry('rabs-wrap'),
-              'rabsd': entry('rabsd'),
+              rch_ci_bin="$RUNNER_TEMP/rch-ci"
+              if [[ ! -x "$rch_ci_bin" ]]; then
+                rustc --edition 2024 -C opt-level=1 - -o "$rch_ci_bin" <<'RS' || rch_workspace_status=$?
+          #[path = "rch-common/src/ci_impact.rs"]
+          mod ci_impact;
+          fn main() {
+              std::process::exit(ci_impact::cli_main(std::env::args().skip(1)));
           }
-          fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, 'w', encoding='utf-8') as f:
-              json.dump(manifest, f)
-          PY
+          RS
+              fi
+              rabs_manifest="$RUNNER_TEMP/rabs-test-binaries.json"
+              if (( rch_workspace_status == 0 )); then
+                "$rch_ci_bin" test-manifest \
+                  --workspace-root "$GITHUB_WORKSPACE" \
+                  --out "$rabs_manifest" \
+                  --rabs-wrap target/debug/rabs-wrap \
+                  --rabsd target/debug/rabsd || rch_workspace_status=$?
+              fi
               export RABS_TEST_BINARIES="$rabs_manifest"
             fi
           fi

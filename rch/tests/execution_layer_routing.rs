@@ -173,7 +173,6 @@ printf '%s:%s:%s\n' "$LOC" "{tool}" "$*"
                 "gfind",
                 "gstat",
                 "rsync",
-                "rch-wkr",
             ] {
                 let dest = real_bin.join(helper);
                 if dest.exists()

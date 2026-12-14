@@ -22,16 +22,7 @@ pub const CAS_MISS_EXIT_CODE: i32 = 10;
 
 const RCH_SHIPPING_CRATES: &[&str] = &["rch", "rchd", "rch-wkr"];
 const RCH_DOMAIN_CRATES: &[&str] = &["rch-common", "rch-telemetry", "rch", "rchd", "rch-wkr"];
-const MACOS_PORTABLE_CRATES: &[&str] = &[
-    "rch-common",
-    "rch-telemetry",
-    "rch",
-    "rch-wkr",
-    "rabs-protocol",
-    "rabs-key",
-    "rabs-cas",
-    "rabs-sandbox",
-];
+const MACOS_EXCLUDED_CRATES: &[&str] = &["rchd"];
 const LICENSE_REF: &str = "LicenseRef-MIT-OpenAI-Anthropic-Rider";
 
 // ============================================================================
@@ -543,6 +534,8 @@ pub struct ImpactPlan {
     pub cargo_package_args: String,
     pub cargo_doc_package_args: String,
     pub cargo_package_args_macos: String,
+    pub macos_rch_cargo_args: String,
+    pub macos_rabs_cargo_args: String,
     pub linux_rch_cargo_args: String,
     pub linux_rch_doc_args: String,
     pub linux_rabs_cargo_args: String,
@@ -600,7 +593,9 @@ impl ImpactPlan {
             include_macos_arm64_test: true,
             cargo_package_args: "--workspace".into(),
             cargo_doc_package_args: "--workspace".into(),
-            cargo_package_args_macos: format_package_args(MACOS_PORTABLE_CRATES.iter().copied()),
+            cargo_package_args_macos: "--workspace --exclude rchd".into(),
+            macos_rch_cargo_args: String::new(),
+            macos_rabs_cargo_args: String::new(),
             linux_rch_cargo_args: String::new(),
             linux_rch_doc_args: String::new(),
             linux_rabs_cargo_args: String::new(),
@@ -621,7 +616,7 @@ impl ImpactPlan {
         let mut plan = Self::full_plan(reason, extended, run_dashboard, run_site);
         let members = graph.members();
         let rch_set: BTreeSet<&str> = RCH_DOMAIN_CRATES.iter().copied().collect();
-        let macos_set: BTreeSet<&str> = MACOS_PORTABLE_CRATES.iter().copied().collect();
+        let macos_excluded: BTreeSet<&str> = MACOS_EXCLUDED_CRATES.iter().copied().collect();
 
         let rch_crates: Vec<&str> = members
             .iter()
@@ -646,7 +641,12 @@ impl ImpactPlan {
         let macos_crates: Vec<&str> = members
             .iter()
             .map(String::as_str)
-            .filter(|c| macos_set.contains(c))
+            .filter(|c| !macos_excluded.contains(c))
+            .collect();
+        let macos_rch_crates: Vec<&str> = rch_crates
+            .iter()
+            .copied()
+            .filter(|c| !macos_excluded.contains(c))
             .collect();
 
         plan.linux_rch_cargo_args = format_package_args(rch_crates);
@@ -654,6 +654,8 @@ impl ImpactPlan {
         plan.linux_rabs_cargo_args = format_package_args(rabs_crates);
         plan.linux_rabs_doc_args = format_package_args(rabs_docs);
         plan.cargo_package_args_macos = format_package_args(macos_crates);
+        plan.macos_rch_cargo_args = format_package_args(macos_rch_crates);
+        plan.macos_rabs_cargo_args = plan.linux_rabs_cargo_args.clone();
         plan
     }
 
@@ -675,6 +677,8 @@ impl ImpactPlan {
             cargo_package_args: String::new(),
             cargo_doc_package_args: String::new(),
             cargo_package_args_macos: String::new(),
+            macos_rch_cargo_args: String::new(),
+            macos_rabs_cargo_args: String::new(),
             linux_rch_cargo_args: String::new(),
             linux_rch_doc_args: String::new(),
             linux_rabs_cargo_args: String::new(),
@@ -753,15 +757,40 @@ impl ImpactPlan {
         }
         if !self.cargo_package_args_macos.is_empty() {
             let mac_args = json_escape(&self.cargo_package_args_macos);
+            let mac_toolchains = if self.needs_wrapper_toolchains {
+                "true"
+            } else {
+                "false"
+            };
             if self.include_macos_x64_test {
                 entries.push(format!(
-                    "{{\"name\":\"macos-x64\",\"os\":\"macos-15-intel\",\"cargo_args\":\"{mac_args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"false\"}}"
+                    "{{\"name\":\"macos-x64\",\"os\":\"macos-15-intel\",\"cargo_args\":\"{mac_args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"{mac_toolchains}\"}}"
                 ));
             }
             if self.include_macos_arm64_test {
-                entries.push(format!(
-                    "{{\"name\":\"macos-arm64\",\"os\":\"macos-15\",\"cargo_args\":\"{mac_args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"false\"}}"
-                ));
+                if self.macos_rch_cargo_args.is_empty() && self.macos_rabs_cargo_args.is_empty() {
+                    entries.push(format!(
+                        "{{\"name\":\"macos-arm64\",\"os\":\"macos-15\",\"cargo_args\":\"{mac_args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"{mac_toolchains}\"}}"
+                    ));
+                } else {
+                    if !self.macos_rch_cargo_args.is_empty() {
+                        let args = json_escape(&self.macos_rch_cargo_args);
+                        entries.push(format!(
+                            "{{\"name\":\"macos-arm64-rch\",\"os\":\"macos-15\",\"cargo_args\":\"{args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"false\"}}"
+                        ));
+                    }
+                    if !self.macos_rabs_cargo_args.is_empty() {
+                        let args = json_escape(&self.macos_rabs_cargo_args);
+                        let toolchains = if self.linux_rabs_wrapper_toolchains {
+                            "true"
+                        } else {
+                            "false"
+                        };
+                        entries.push(format!(
+                            "{{\"name\":\"macos-arm64-rabs\",\"os\":\"macos-15\",\"cargo_args\":\"{args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"{toolchains}\"}}"
+                        ));
+                    }
+                }
             }
         }
         format!("{{\"include\":[{}]}}", entries.join(","))
@@ -824,7 +853,24 @@ pub fn is_safe_rel_path(path: &str) -> bool {
         .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
+/// Non-crate documentation and baseline files compiled into Rust targets via `include_str!`.
+///
+/// Editing any of these files can alter compiled binary output or fail consistency tests,
+/// so they must never be classified as inert documentation/metadata changes.
+fn embedded_non_crate_targets(file: &str) -> &'static [&'static str] {
+    match file {
+        "docs/rabs-incident-runbooks.md"
+        | "docs/rabs-unsafe-boundary-ledger.md"
+        | "docs/rabs-trust-model-v1.md" => &["rabs-protocol"],
+        "benchmarks/baselines/hetzner2-nightly-09ee43b2d.ndjson" => &["rabs-replay"],
+        _ => &[],
+    }
+}
+
 fn is_inert_doc_or_meta(file: &str) -> bool {
+    if !embedded_non_crate_targets(file).is_empty() {
+        return false;
+    }
     if file.starts_with(".beads/")
         || file.starts_with("docs/")
         || file.starts_with("skills/")
@@ -916,6 +962,14 @@ pub fn classify_changed_files(
         if is_inert_doc_or_meta(file) {
             continue;
         }
+        let embedded_targets = embedded_non_crate_targets(file);
+        if !embedded_targets.is_empty() {
+            has_non_e2e_rust_or_script = true;
+            for target in embedded_targets {
+                direct_crates.insert((*target).to_owned());
+            }
+            continue;
+        }
         if file.starts_with("dashboard/") {
             run_dashboard = true;
             continue;
@@ -932,6 +986,15 @@ pub fn classify_changed_files(
         if members.contains(top) {
             has_non_e2e_rust_or_script = true;
             direct_crates.insert(top.to_owned());
+            // Cross-crate shell and source adapters embedded via include_str!:
+            // rch/src/hook/* is compiled into rch, rchd, and rch-wkr tests;
+            // rchd/src/source_namespace_paths.sh is checked for parity by rch-wkr tests.
+            if file.starts_with("rch/src/hook/") {
+                direct_crates.insert("rchd".to_owned());
+                direct_crates.insert("rch-wkr".to_owned());
+            } else if file == "rchd/src/source_namespace_paths.sh" {
+                direct_crates.insert("rch-wkr".to_owned());
+            }
             if file.ends_with("/build.rs") || file.contains("/macos") || file.contains("/windows") {
                 packaging_sensitive = true;
             }
@@ -1016,6 +1079,8 @@ pub fn classify_changed_files(
             cargo_package_args: String::new(),
             cargo_doc_package_args: String::new(),
             cargo_package_args_macos: String::new(),
+            macos_rch_cargo_args: String::new(),
+            macos_rabs_cargo_args: String::new(),
             linux_rch_cargo_args: String::new(),
             linux_rch_doc_args: String::new(),
             linux_rabs_cargo_args: String::new(),
@@ -1051,7 +1116,7 @@ pub fn classify_changed_files(
     let needs_wrapper_toolchains = impacted.contains("rabsd");
 
     let rch_set: BTreeSet<&str> = RCH_DOMAIN_CRATES.iter().copied().collect();
-    let macos_set: BTreeSet<&str> = MACOS_PORTABLE_CRATES.iter().copied().collect();
+    let macos_excluded: BTreeSet<&str> = MACOS_EXCLUDED_CRATES.iter().copied().collect();
 
     let pkg_args = format_package_args(impacted.iter().map(String::as_str));
     let doc_args = format_package_args(
@@ -1088,8 +1153,15 @@ pub fn classify_changed_files(
         impacted
             .iter()
             .map(String::as_str)
-            .filter(|c| macos_set.contains(c)),
+            .filter(|c| !macos_excluded.contains(c)),
     );
+    let macos_rch_cargo_args = format_package_args(
+        impacted
+            .iter()
+            .map(String::as_str)
+            .filter(|c| rch_set.contains(c) && !macos_excluded.contains(c)),
+    );
+    let macos_rabs_cargo_args = linux_rabs_cargo_args.clone();
     let include_macos_arm64_test = !pkg_args_macos.is_empty();
 
     let mut required = vec![
@@ -1132,6 +1204,8 @@ pub fn classify_changed_files(
         cargo_package_args: pkg_args,
         cargo_doc_package_args: doc_args,
         cargo_package_args_macos: pkg_args_macos,
+        macos_rch_cargo_args,
+        macos_rabs_cargo_args,
         linux_rch_cargo_args,
         linux_rch_doc_args,
         linux_rabs_cargo_args,
@@ -1548,10 +1622,37 @@ pub fn compute_crate_closure_seal(
         if krate == "rabs-cas" {
             collect_seal_files(repo_root, Path::new("vendor/fsqlite"), &mut files)?;
         }
+        if krate == "rabs-protocol" {
+            for embedded in [
+                "rabs-protocol/rabs-incident-runbooks.md",
+                "docs/rabs-incident-runbooks.md",
+                "docs/rabs-unsafe-boundary-ledger.md",
+                "docs/rabs-trust-model-v1.md",
+            ] {
+                collect_seal_files(repo_root, Path::new(embedded), &mut files)?;
+            }
+        }
+        if krate == "rabs-replay" {
+            collect_seal_files(
+                repo_root,
+                Path::new("benchmarks/baselines/hetzner2-nightly-09ee43b2d.ndjson"),
+                &mut files,
+            )?;
+        }
+        if matches!(krate.as_str(), "rch-common" | "rch" | "rchd") {
+            collect_seal_files(repo_root, Path::new("tests/goldens/ft_4tp7g"), &mut files)?;
+        }
     }
-    // rchd references shared shell helpers in rch/src/hook via include_str!
-    if closure.contains("rchd") {
+    // Cross-crate shell helpers referenced via include_str!
+    if closure.contains("rchd") || closure.contains("rch-wkr") {
         collect_seal_files(repo_root, Path::new("rch/src/hook"), &mut files)?;
+    }
+    if closure.contains("rch-wkr") {
+        collect_seal_files(
+            repo_root,
+            Path::new("rchd/src/source_namespace_paths.sh"),
+            &mut files,
+        )?;
     }
 
     let mut canonical = String::new();
@@ -1785,6 +1886,84 @@ fn set_executable_permissions(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|err| format!("open {}: {err}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|err| format!("chmod 0600 {}: {err}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::write(path, bytes).map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+/// Writes a private `rabs.test-binaries` v1 JSON manifest binding `rabs-wrap`
+/// and `rabsd` by canonical path, two-pass SHA-256 digest, and byte length.
+pub fn write_rabs_test_manifest(
+    workspace_root: &Path,
+    out_path: &Path,
+    rabs_wrap_path: &Path,
+    rabsd_path: &Path,
+) -> Result<(), String> {
+    let ws = workspace_root.canonicalize().map_err(|err| {
+        format!(
+            "canonicalize workspace_root {}: {err}",
+            workspace_root.display()
+        )
+    })?;
+    let resolve = |p: &Path| -> Result<PathBuf, String> {
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            ws.join(p)
+        };
+        joined
+            .canonicalize()
+            .map_err(|err| format!("canonicalize {}: {err}", joined.display()))
+    };
+    let wrap = resolve(rabs_wrap_path)?;
+    let daemon = resolve(rabsd_path)?;
+    let (wrap_sha, wrap_size) = sha256_file_two_pass(&wrap)?;
+    let (daemon_sha, daemon_size) = sha256_file_two_pass(&daemon)?;
+
+    let ws_str = ws
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 workspace_root".to_owned())?;
+    let wrap_str = wrap
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 rabs-wrap path".to_owned())?;
+    let daemon_str = daemon
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 rabsd path".to_owned())?;
+
+    let payload = format!(
+        "{{\"schema\":\"rabs.test-binaries\",\"version\":1,\"workspace_root\":\"{}\",\"rabs-wrap\":{{\"path\":\"{}\",\"sha256\":\"{}\",\"size\":{}}},\"rabsd\":{{\"path\":\"{}\",\"sha256\":\"{}\",\"size\":{}}}}}\n",
+        json_escape(ws_str),
+        json_escape(wrap_str),
+        wrap_sha,
+        wrap_size,
+        json_escape(daemon_str),
+        daemon_sha,
+        daemon_size,
+    );
+
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("create manifest parent {}: {err}", parent.display()))?;
+    }
+    write_private_file(out_path, payload.as_bytes())
+}
+
 // ============================================================================
 // Standalone CLI Entrypoint (`cli_main`)
 // ============================================================================
@@ -1796,7 +1975,7 @@ where
     let argv: Vec<String> = args.into_iter().collect();
     let Some(cmd) = argv.first().map(String::as_str) else {
         eprintln!(
-            "Usage: rch-ci <impact|verify-docs-contracts|seal|cas-pack|cas-restore> [options]"
+            "Usage: rch-ci <impact|verify-docs-contracts|seal|cas-pack|cas-restore|test-manifest> [options]"
         );
         return 2;
     };
@@ -1806,6 +1985,7 @@ where
         "seal" => cli_seal(&argv[1..]),
         "cas-pack" => cli_cas_pack(&argv[1..]),
         "cas-restore" => cli_cas_restore(&argv[1..]),
+        "test-manifest" => cli_test_manifest(&argv[1..]),
         other => {
             eprintln!("rch-ci: unknown subcommand: {other}");
             2
@@ -2165,6 +2345,50 @@ fn cli_cas_restore(args: &[String]) -> i32 {
         }
         Err(err) => {
             eprintln!("CAS REJECTED (fail-closed): {err}");
+            1
+        }
+    }
+}
+
+fn cli_test_manifest(args: &[String]) -> i32 {
+    let mut workspace_root = PathBuf::from(".");
+    let mut out_path: Option<PathBuf> = None;
+    let mut rabs_wrap: Option<PathBuf> = None;
+    let mut rabsd: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace-root" if i + 1 < args.len() => {
+                workspace_root = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--rabs-wrap" if i + 1 < args.len() => {
+                rabs_wrap = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--rabsd" if i + 1 < args.len() => {
+                rabsd = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => {
+                eprintln!("rch-ci test-manifest: unknown argument: {other}");
+                return 2;
+            }
+        }
+    }
+    let (Some(out_path), Some(rabs_wrap), Some(rabsd)) = (out_path, rabs_wrap, rabsd) else {
+        eprintln!("rch-ci test-manifest: --out, --rabs-wrap, and --rabsd are required");
+        return 2;
+    };
+    match write_rabs_test_manifest(&workspace_root, &out_path, &rabs_wrap, &rabsd) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("rch-ci test-manifest failed: {err}");
             1
         }
     }

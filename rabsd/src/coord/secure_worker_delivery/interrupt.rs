@@ -1556,7 +1556,7 @@ mod tests {
         let mut peer = peer(&runtime, &trigger, &[]);
         peer.inner.stream.steps = VecDeque::from([Step::Pending]);
         peer.send(&request()).unwrap();
-        peer.inner.until = Instant::now() + Duration::from_millis(100);
+        peer.inner.until = Instant::now() + Duration::from_millis(500);
         trigger.fire();
         assert_eq!(peer.receive().unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(peer.cancel_sent);

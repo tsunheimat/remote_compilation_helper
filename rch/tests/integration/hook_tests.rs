@@ -55,11 +55,15 @@ output_flag = "--output"
 /// drain stdin and exit 0 with empty stdout, never rewriting or running the
 /// workload) and `rch --json diagnose` (which evaluates configured job rules,
 /// output directory extraction, project policy overrides, and precedence).
-fn configured_hook_and_diagnose(
+fn configured_hook_and_diagnose_raw(
     user_config: &str,
     project_config: Option<&str>,
     command: &str,
-) -> (std::process::Output, serde_json::Value) {
+) -> (
+    std::process::Output,
+    std::process::Output,
+    serde_json::Value,
+) {
     use std::io::Write;
 
     let dir = tempfile::tempdir().unwrap();
@@ -130,19 +134,33 @@ fn configured_hook_and_diagnose(
         .output()
         .expect("spawn rch diagnose");
 
-    let diag_json = if diag_output.status.success() {
-        serde_json::from_slice::<serde_json::Value>(&diag_output.stdout)
-            .expect("parse diagnose json")["data"]
-            .clone()
-    } else {
-        serde_json::json!({
-            "decision": { "would_intercept": false },
-            "job_rule": serde_json::Value::Null,
-            "error": String::from_utf8_lossy(&diag_output.stderr).to_string()
-        })
-    };
+    let envelope =
+        serde_json::from_slice::<serde_json::Value>(&diag_output.stdout).unwrap_or_else(|err| {
+            panic!(
+                "parse diagnose json envelope (status={}): {err}: stdout={}, stderr={}",
+                diag_output.status,
+                String::from_utf8_lossy(&diag_output.stdout),
+                String::from_utf8_lossy(&diag_output.stderr)
+            )
+        });
 
-    (hook_output, diag_json)
+    (hook_output, diag_output, envelope)
+}
+
+fn configured_hook_and_diagnose(
+    user_config: &str,
+    project_config: Option<&str>,
+    command: &str,
+) -> (std::process::Output, serde_json::Value) {
+    let (hook_output, diag_output, envelope) =
+        configured_hook_and_diagnose_raw(user_config, project_config, command);
+    assert!(
+        diag_output.status.success() && envelope["success"] == true,
+        "rch diagnose exited {}: envelope={envelope}, stderr={}",
+        diag_output.status,
+        String::from_utf8_lossy(&diag_output.stderr)
+    );
+    (hook_output, envelope["data"].clone())
 }
 
 #[test]
@@ -219,17 +237,42 @@ fn configured_job_hook_declines_ambiguous_commands_and_output_escape() {
         "env MODE=test gate-fixture gate --mutation",
         "rch exec --job -- gate-fixture gate --mutation",
     ] {
-        let (hook_output, _) = configured_hook_and_diagnose(JOB_RULES, None, command);
+        let (hook_output, diag_output, envelope) =
+            configured_hook_and_diagnose_raw(JOB_RULES, None, command);
         assert!(
             hook_output.stdout.is_empty(),
             "{command}: {}",
             String::from_utf8_lossy(&hook_output.stdout)
         );
         let matched = rch_common::job_rules::match_command(&config.jobs, command);
-        assert!(
-            !matches!(matched, Ok(Some(_))),
-            "ambiguous or escaping command must not match a configured job rule: {command}: {matched:?}"
-        );
+        match matched {
+            Ok(None) => {
+                assert!(
+                    diag_output.status.success() && envelope["success"] == true,
+                    "{command}: expected successful non-intercept diagnose, got status={} envelope={envelope}",
+                    diag_output.status
+                );
+                assert_eq!(
+                    envelope["data"]["decision"]["would_intercept"], false,
+                    "{command}: {envelope}"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    !diag_output.status.success() && envelope["success"] == false,
+                    "{command}: expected structured diagnose rejection for {err}, got status={} envelope={envelope}",
+                    diag_output.status
+                );
+                let details = envelope["error"]["details"].as_str().unwrap_or("");
+                assert!(
+                    details.contains(&err.to_string()),
+                    "{command}: expected error details containing {err:?}, got {envelope}"
+                );
+            }
+            Ok(Some(rule)) => panic!(
+                "ambiguous or escaping command must not match a configured job rule: {command}: {rule:?}"
+            ),
+        }
     }
 }
 
