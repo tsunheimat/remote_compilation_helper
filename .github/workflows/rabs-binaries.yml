@@ -393,7 +393,7 @@ jobs:
           "$RUNNER_TEMP/rch-ci" test-manifest \
             --workspace-root "$GITHUB_WORKSPACE" \
             --out "$rabs_manifest" \
-            --rabs-wrap "$RUNNER_TEMP/rabs-spine/rabs-wrap" \
+            --rabs-wrap target/release/rabs-wrap \
             --rabsd "$RUNNER_TEMP/rabs-spine/rabsd"
           RABS_TEST_BINARIES="$rabs_manifest" \
             cargo test --release --locked -p rabs-wrap --test live_dependency_e2e
