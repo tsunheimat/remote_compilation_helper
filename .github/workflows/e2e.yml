@@ -55,7 +55,10 @@ jobs:
       - name: Configure mold and reclaim unused hosted disk on Linux
         if: runner.os == 'Linux'
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+          if (( avail_kb < 26214400 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          fi
           echo 'CARGO_BUILD_RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
       - uses: rui314/setup-mold@v1
         if: runner.os == 'Linux'
@@ -111,12 +114,19 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Reclaim unused hosted disk on Linux
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+        run: |
+          avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+          if (( avail_kb < 26214400 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          fi
       - uses: rui314/setup-mold@v1
         with:
           override: false
@@ -210,14 +220,22 @@ jobs:
             timeout: 45
           - os: macos-latest
             shard: 1
-            total: 2
-            timeout: 60
+            total: 3
+            timeout: 45
           - os: macos-latest
             shard: 2
-            total: 2
-            timeout: 60
+            total: 3
+            timeout: 45
+          - os: macos-latest
+            shard: 3
+            total: 3
+            timeout: 45
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -257,7 +275,7 @@ jobs:
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           cache-on-failure: true
-          shared-key: e2e-tests-${{ matrix.os }}
+          shared-key: e2e-tests-${{ matrix.os }}-s${{ matrix.shard }}of${{ matrix.total }}
       - uses: actions/download-artifact@v4
         with:
           name: application-${{ matrix.os }}

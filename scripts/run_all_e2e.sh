@@ -117,14 +117,68 @@ if [[ ${#FILTERED[@]} -eq 0 ]]; then
     exit 2
 fi
 
+# Empirical duration weights (seconds) from full Linux + macOS CI telemetry so
+# Longest-Processing-Time (LPT) shard assignment balances heavy Cargo-compiling
+# scenarios evenly across shards while remaining 100% deterministic and disjoint.
+e2e_estimated_weight_s() {
+    case "$1" in
+        e2e_bd-1yt6.sh)              echo 360 ;;
+        e2e_api_error_codes.sh)      echo 310 ;;
+        e2e_api_envelope.sh)         echo 300 ;;
+        e2e_bd-x1ek.sh)              echo 150 ;;
+        e2e_bd-2m7j.sh)              echo 95 ;;
+        e2e_bd-ceewf.sh)             echo 75 ;;
+        e2e_bd-zked.sh)              echo 65 ;;
+        e2e_error_experience.sh)     echo 45 ;;
+        e2e_install_test.sh)         echo 35 ;;
+        e2e_ui_foundation.sh)        echo 30 ;;
+        e2e_fleet_reconciliation.sh) echo 24 ;;
+        e2e_discovery_surfaces.sh)   echo 20 ;;
+        e2e_placement_controls.sh)   echo 20 ;;
+        e2e_remediation_views.sh)    echo 20 ;;
+        e2e_bd-224d.sh)              echo 18 ;;
+        e2e_bd-d255.sh)              echo 17 ;;
+        e2e_bd-zbtgb.sh)             echo 12 ;;
+        *)                           echo 5 ;;
+    esac
+}
+
 SELECTED=()
-idx=0
-for s in "${FILTERED[@]}"; do
-    if (( (idx % SHARD_TOTAL) + 1 == SHARD_INDEX )); then
-        SELECTED+=("$s")
-    fi
-    idx=$(( idx + 1 ))
-done
+if (( SHARD_TOTAL == 1 )); then
+    SELECTED=("${FILTERED[@]}")
+else
+    shard_loads=()
+    k=1
+    while (( k <= SHARD_TOTAL )); do
+        shard_loads[k]=0
+        k=$(( k + 1 ))
+    done
+
+    while IFS=$'\t' read -r inv_weight script_name; do
+        [[ -n "$script_name" ]] || continue
+        weight=$(( 999999 - 10#$inv_weight ))
+        best_k=1
+        best_load="${shard_loads[1]}"
+        k=2
+        while (( k <= SHARD_TOTAL )); do
+            cand_load="${shard_loads[k]}"
+            if (( cand_load < best_load )); then
+                best_k="$k"
+                best_load="$cand_load"
+            fi
+            k=$(( k + 1 ))
+        done
+        shard_loads[best_k]=$(( best_load + weight ))
+        if (( best_k == SHARD_INDEX )); then
+            SELECTED+=("$script_name")
+        fi
+    done < <(
+        for s in "${FILTERED[@]}"; do
+            w="$(e2e_estimated_weight_s "$s")"
+            printf '%06d\t%s\n' "$(( 999999 - w ))" "$s"
+        done | LC_ALL=C sort
+    )
+fi
 
 if [[ "$LIST_ONLY" -eq 1 ]]; then
     if [[ ${#SELECTED[@]} -gt 0 ]]; then

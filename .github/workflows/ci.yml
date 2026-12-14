@@ -336,7 +336,10 @@ jobs:
       - name: Reclaim unused hosted SDK disk and install bubblewrap on Linux
         if: runner.os == 'Linux'
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+          if (( avail_kb < 26214400 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          fi
           if ! command -v bwrap >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y bubblewrap
           fi
@@ -464,25 +467,17 @@ jobs:
 
           pkg_args="${{ matrix.cargo_args }}"
           rch_fixture_status=0
-          if [[ "$pkg_args" == *"--workspace"* || "$pkg_args" == *"-p rabs-sandbox"* ]]; then
-            cargo test --locked -p rabs-sandbox --test snapshot_capture_realfs -- --nocapture 2>&1 | tee target/test-logs/snapshot-capture-realfs.log || rch_fixture_status=$?
-          fi
-
           rch_command_status=0
           rch_shutdown_status=0
-          if [[ "$pkg_args" == *"--workspace"* || " $pkg_args " == *" -p rch "* ]]; then
-            # Scope directly to -p rch --bin rch instead of recompiling and launching
-            # all 17 workspace crates' test targets twice.
-            cargo test --locked -p rch --bin rch commands::helpers::daemon_command_tests -- --nocapture 2>&1 | tee target/test-logs/daemon-command.log || rch_command_status=$?
-            cargo test --locked -p rch --bin rch update::install::daemon_shutdown::tests -- --nocapture 2>&1 | tee target/test-logs/update-shutdown.log || rch_shutdown_status=$?
-          fi
-
           rch_workspace_status=0
           if [[ "$pkg_args" == *"--workspace"* || " $pkg_args " == *" -p rabs-wrap "* ]]; then
             if [[ "$pkg_args" != *"--workspace"* && " $pkg_args " != *" -p rabsd "* ]]; then
               cargo build --locked -p rabsd --bin rabsd --target-dir "$GITHUB_WORKSPACE/target" || rch_workspace_status=$?
             fi
           fi
+          # Compile the unified test graph once via Nextest binaries-only discovery so
+          # isolated log-capturing subsets reuse the exact compiled binaries without
+          # single-package Cargo feature drift or duplicate execution.
           binaries_meta="$RUNNER_TEMP/nextest-binaries-metadata.json"
           if (( rch_workspace_status == 0 )); then
             # shellcheck disable=SC2086
@@ -518,8 +513,23 @@ jobs:
               export RABS_TEST_BINARIES="$rabs_manifest"
             fi
           fi
+          if (( rch_workspace_status == 0 )) && [[ "$pkg_args" == *"--workspace"* || "$pkg_args" == *"-p rabs-sandbox"* ]]; then
+            cargo nextest run --binaries-metadata "$binaries_meta" --no-capture --no-tests=fail \
+              -E 'package(rabs-sandbox) & binary(snapshot_capture_realfs)' \
+              2>&1 | tee target/test-logs/snapshot-capture-realfs.log || rch_fixture_status=$?
+          fi
+          if (( rch_workspace_status == 0 )) && [[ "$pkg_args" == *"--workspace"* || " $pkg_args " == *" -p rch "* ]]; then
+            cargo nextest run --binaries-metadata "$binaries_meta" --no-capture --no-tests=fail \
+              -E 'package(rch) & kind(bin) & test(commands::helpers::daemon_command_tests)' \
+              2>&1 | tee target/test-logs/daemon-command.log || rch_command_status=$?
+            cargo nextest run --binaries-metadata "$binaries_meta" --no-capture --no-tests=fail \
+              -E 'package(rch) & kind(bin) & test(update::install::daemon_shutdown::tests)' \
+              2>&1 | tee target/test-logs/update-shutdown.log || rch_shutdown_status=$?
+          fi
           if (( rch_workspace_status == 0 )); then
-            cargo nextest run --binaries-metadata "$binaries_meta" --no-fail-fast 2>&1 | tee target/test-logs/workspace-tests.log || rch_workspace_status=$?
+            cargo nextest run --binaries-metadata "$binaries_meta" --no-fail-fast \
+              -E 'not ((package(rabs-sandbox) & binary(snapshot_capture_realfs)) | (package(rch) & kind(bin) & (test(commands::helpers::daemon_command_tests) | test(update::install::daemon_shutdown::tests))))' \
+              2>&1 | tee target/test-logs/workspace-tests.log || rch_workspace_status=$?
           fi
           unset RABS_TEST_BINARIES
           rch_doctest_status=0

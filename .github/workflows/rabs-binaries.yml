@@ -84,18 +84,19 @@ jobs:
       - name: Native operators, archive validation, recovery and launcher regressions
         run: cargo test --locked -p rabs-cli --features installer --all-targets
 
-  # Builds the 3 release spine binaries (with two-pass SHA-256 input-seal CAS),
-  # enforces the A021 wrapper binary size budget, runs all non-ignored release
-  # unit/integration gates in batched passes, and publishes the verified spine
-  # bundle to the 4 parallel canonical-Cargo shards below.
+  # Builds the 3 release spine binaries under unmodified [profile.release] Fat-LTO
+  # (with two-pass SHA-256 input-seal CAS), enforces the A021 wrapper binary size
+  # budget, publishes the verified spine bundle immediately so release-gates and all
+  # 4 canonical-Cargo shards fan out in parallel, and enforces the C010 < 10ms p95
+  # live wrapper overhead gate against the exact shipped Fat-LTO binaries.
   build:
-    name: release build + gates
+    name: release spine + C010 overhead gate
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
-      # Two concurrent release rustc processes on fsqlite-core + fat-LTO exceed
-      # hosted 16 GiB RAM limits. Serialize compilation; retain every gate.
+      # Serialize unmodified Fat-LTO compilation of the shipped spine binaries so peak
+      # linker RSS stays well below hosted 16 GiB RAM limits.
       CARGO_BUILD_JOBS: 1
     outputs:
       spine_seal: ${{ steps.seal.outputs.seal }}
@@ -104,7 +105,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Reclaim unused hosted disk on Linux
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+        run: |
+          avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+          if (( avail_kb < 26214400 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -143,7 +148,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-          shared-key: rabs-release-gates-v2
+          shared-key: rabs-spine-fatlto-v2
           cache-on-failure: true
       - name: Release build or restore the three spine binaries
         id: spine
@@ -197,41 +202,104 @@ jobs:
           path: .rch-ci-cas/rabs-spine.tar.gz
           if-no-files-found: error
           retention-days: 3
-      - name: Pre-compile release test targets
+      - name: Enforce C010 live wrapper overhead SLO against shipped Fat-LTO binaries
+        shell: bash
         run: |
           set -euo pipefail
-          cargo test --release --locked --no-run --lib --bins \
-            -p rch-common \
-            -p rabs-protocol \
-            -p rabs-key \
-            -p rabs-cas \
-            -p rabs-sandbox \
-            -p rabs-asupersync \
-            -p rabs-replay \
-            -p rabs-wkr \
-            -p rabsd
-          cargo test --release --locked --no-run -p rabs-sandbox --test cargo_artifacts
-          cargo test --release --locked --no-run -p rabs-wkr --test process_tree_linux
-          cargo test --release --locked --no-run -p rabs-wrap \
-            --test live_dependency_e2e \
-            --test live_cargo_layout \
-            --test live_cargo_worktrees \
-            --test overhead_live
-          cargo test --release --locked --no-run -p rabsd \
-            --test prepared_job_wait \
-            --test prepared_live_status \
-            --test cargo_vendor_prepare \
-            --test live_replay \
-            --test live_class_safety \
-            --test live_sprt_budget \
-            --test complete_output_serving \
-            --test publication_lineage \
-            --test janitor_gc_live \
-            --test janitor_reclaim_live \
-            --test live_dependency_inventory \
-            --test canonical_check_local \
-            --test coord_commit_live \
-            --test doctor_live
+          mkdir -p target/test-logs/rabs-release
+          cargo test --release --locked --no-run -p rabs-wrap --test overhead_live
+          rabs_manifest="$RUNNER_TEMP/rabs-spine-binaries.json"
+          python3 - "$GITHUB_WORKSPACE" "$rabs_manifest" <<'PY'
+          import hashlib, json, os, pathlib, sys
+          ws = pathlib.Path(sys.argv[1]).resolve()
+          out = pathlib.Path(sys.argv[2])
+          def entry(name):
+              p = (ws / 'target' / 'release' / name).resolve()
+              data = p.read_bytes()
+              return {'path': str(p), 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}
+          manifest = {
+              'schema': 'rabs.test-binaries',
+              'version': 1,
+              'workspace_root': str(ws),
+              'rabs-wrap': entry('rabs-wrap'),
+              'rabsd': entry('rabsd'),
+          }
+          fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, 'w', encoding='utf-8') as f:
+              json.dump(manifest, f)
+          PY
+          RABS_TEST_BINARIES="$rabs_manifest" \
+            cargo test --release --locked -p rabs-wrap --test overhead_live -- --nocapture \
+            2>&1 | tee target/test-logs/rabs-release/overhead-live.log
+      - name: Retain C010 overhead evidence independently of the full job log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rabs-overhead-gate-${{ github.sha }}
+          path: target/test-logs/rabs-release/overhead-live.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  # Runs all non-ignored release unit, closed-archive isolation, placement, and
+  # live integration gates in parallel with the 4 canonical-Cargo shards. Uses
+  # Thin-LTO strictly for linking test-harness executables (avoiding 30+ serial
+  # whole-program Fat-LTO passes and cross-package feature-drift rebuilds) while
+  # keeping full --release optimizations and testing the verified spine bundle.
+  release-gates:
+    name: release unit + integration gates
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-08-31
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_RELEASE_LTO: "thin"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reclaim unused hosted disk on Linux
+        run: |
+          avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+          if (( avail_kb < 26214400 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          fi
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: clippy
+      - name: Install bubblewrap (worker capability + sandbox tests)
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          seal="${{ needs.build.outputs.spine_seal }}"
+          echo "RCH_BUILD_SOURCE=${seal:0:40}" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: rabs-release-gates-thin-v1
+          cache-on-failure: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: rabs-spine-${{ github.sha }}
+          path: .rch-ci-cas
+      - name: Verify and restore exact input-sealed RABS spine binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          rch_ci_bin="$RUNNER_TEMP/rch-ci"
+          rustc --edition 2024 -C opt-level=1 - -o "$rch_ci_bin" <<'RS'
+          #[path = "rch-common/src/ci_impact.rs"]
+          mod ci_impact;
+          fn main() {
+              std::process::exit(ci_impact::cli_main(std::env::args().skip(1)));
+          }
+          RS
+          "$rch_ci_bin" cas-restore \
+            --seal "${{ needs.build.outputs.spine_seal }}" \
+            --archive .rch-ci-cas/rabs-spine.tar.gz \
+            --out-dir target/release \
+            --expect rabsd,rabs-wrap,rabs-wkr
       - name: Core library release gates (batched per crate)
         run: |
           set -euo pipefail
@@ -299,12 +367,38 @@ jobs:
           "${placement_tests[@]}"
 
           mkdir -p target/test-logs/rabs-release
-          cargo test --release --locked -p rabs-wrap --test live_dependency_e2e
-          cargo test --release --locked -p rabs-wrap --test live_cargo_layout -- --nocapture
-          cargo test --release --locked -p rabs-wrap --test live_cargo_worktrees -- --nocapture 2>&1 | tee target/test-logs/rabs-release/live-cargo-worktrees.log
+          cargo test --release --locked --no-run -p rabs-wrap \
+            --test live_dependency_e2e \
+            --test live_cargo_layout \
+            --test live_cargo_worktrees
+          rabs_manifest="$RUNNER_TEMP/rabs-test-binaries.json"
+          python3 - "$GITHUB_WORKSPACE" "$rabs_manifest" <<'PY'
+          import hashlib, json, os, pathlib, sys
+          ws = pathlib.Path(sys.argv[1]).resolve()
+          out = pathlib.Path(sys.argv[2])
+          def entry(name):
+              p = (ws / 'target' / 'release' / name).resolve()
+              data = p.read_bytes()
+              return {'path': str(p), 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}
+          manifest = {
+              'schema': 'rabs.test-binaries',
+              'version': 1,
+              'workspace_root': str(ws),
+              'rabs-wrap': entry('rabs-wrap'),
+              'rabsd': entry('rabsd'),
+          }
+          fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, 'w', encoding='utf-8') as f:
+              json.dump(manifest, f)
+          PY
+          RABS_TEST_BINARIES="$rabs_manifest" \
+            cargo test --release --locked -p rabs-wrap --test live_dependency_e2e
+          RABS_TEST_BINARIES="$rabs_manifest" \
+            cargo test --release --locked -p rabs-wrap --test live_cargo_layout -- --nocapture
+          RABS_TEST_BINARIES="$rabs_manifest" \
+            cargo test --release --locked -p rabs-wrap --test live_cargo_worktrees -- --nocapture 2>&1 | tee target/test-logs/rabs-release/live-cargo-worktrees.log
           cargo test --release --locked -p rabsd --test coord_commit_live the_release_gate_governs_serving_promotion_for_the_whole_build
           cargo test --release --locked -p rabsd --test doctor_live 2>&1 | tee target/test-logs/rabs-release/doctor-live.log
-          cargo test --release --locked -p rabs-wrap --test overhead_live -- --nocapture 2>&1 | tee target/test-logs/rabs-release/overhead-live.log
       - name: Retain the release-gate evidence independently of the full job log
         if: always()
         uses: actions/upload-artifact@v4
@@ -327,7 +421,9 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
-      CARGO_BUILD_JOBS: 1
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_RELEASE_LTO: "thin"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
       RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
       RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
       RABS_TEST_WRAP_BIN: ${{ github.workspace }}/target/release/rabs-wrap
@@ -336,7 +432,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Reclaim unused hosted disk on Linux
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+        run: |
+          avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+          if (( avail_kb < 26214400 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -348,16 +448,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-rust-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-          shared-key: rabs-release-gates-v2
+          shared-key: rabs-canonical-thin-v1
           cache-on-failure: true
       - uses: actions/download-artifact@v4
         with:
           name: rabs-spine-${{ github.sha }}
           path: .rch-ci-cas
-      - name: Verify and restore exact input-sealed RABS spine binaries
+      - name: Compile canonical test harnesses and restore exact input-sealed Fat-LTO spine binaries
         shell: bash
         run: |
           set -euo pipefail
+          cargo test --release --locked --no-run -p rabsd --test canonical_check_local --test prepared_operation_live
           rch_ci_bin="$RUNNER_TEMP/rch-ci"
           rustc --edition 2024 -C opt-level=1 - -o "$rch_ci_bin" <<'RS'
           #[path = "rch-common/src/ci_impact.rs"]
@@ -377,7 +478,6 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          cargo test --release --locked --no-run -p rabsd --test canonical_check_local --test prepared_operation_live
           case "$SHARD" in
             1)
               for case_name in \

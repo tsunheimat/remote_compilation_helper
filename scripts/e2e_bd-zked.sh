@@ -154,7 +154,7 @@ test_saved_time_structure() {
 # Test 3: Run the saved-time behavior tests; compilation alone is not acceptance.
 test_unit_tests() {
     log_json "test" "Running saved_time_stats behavior tests"
-    if ! (cd "$PROJECT_ROOT" && cargo test -p rchd -- history::tests::test_saved_time --nocapture) \
+    if ! (cd "$PROJECT_ROOT" && cargo test --locked -p rchd --bin rchd -- history::tests::test_saved_time --nocapture) \
         >"$tmp_root/saved-time-tests.log" 2>&1; then
         die "Saved-time unit tests failed; see $tmp_root/saved-time-tests.log"
     fi

@@ -17,9 +17,9 @@ OUT=${1:-zbtgb-proof}
 mkdir -p "$OUT"
 log() { printf '%s\n' "$*" >&2; }
 
-cargo build -q -p rch --bin rch
 RCH=$(cargo metadata --no-deps --format-version 1 \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/rch
+[ -x "$RCH" ] || cargo build -q -p rch --bin rch
 [ -x "$RCH" ] || { log "rch not built at $RCH"; exit 2; }
 log "binary: $RCH"
 

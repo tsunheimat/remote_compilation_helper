@@ -102,6 +102,20 @@ fn workspace_crate_graph_captures_rch_and_rabs_boundaries() {
             "{lib_crate} must be classified as a library crate"
         );
     }
+    // Crates declaring `doctest = false` under `[lib]` are excluded from doctest_crates,
+    // avoiding empty `--doc` Cargo invocations that alter unified feature sets.
+    assert!(graph.doctest_crates.contains("rabsd"));
+    for disabled_doc in [
+        "rch-common",
+        "rch-telemetry",
+        "rabs-protocol",
+        "rabs-scheduler",
+    ] {
+        assert!(
+            !graph.doctest_crates.contains(disabled_doc),
+            "{disabled_doc} sets doctest = false and must be excluded from doctest_crates"
+        );
+    }
 }
 
 #[test]
@@ -166,10 +180,7 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
     assert!(rabs_plan.cargo_package_args.contains("-p rabs-scheduler"));
     assert!(rabs_plan.cargo_package_args.contains("-p rabsd"));
     assert!(!rabs_plan.cargo_package_args.contains("-p rch "));
-    assert_eq!(
-        rabs_plan.cargo_doc_package_args,
-        "-p rabs-scheduler -p rabsd"
-    );
+    assert_eq!(rabs_plan.cargo_doc_package_args, "-p rabsd");
     let rabs_matrix: serde_json::Value =
         serde_json::from_str(&rabs_plan.test_matrix_json()).unwrap();
     let rabs_legs: Vec<&str> = rabs_matrix["include"]
@@ -178,10 +189,10 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
         .iter()
         .map(|row| row["name"].as_str().unwrap())
         .collect();
-    assert_eq!(rabs_legs, vec!["linux-x64-rabs", "linux-arm64"]);
+    assert_eq!(rabs_legs, vec!["linux-x64-rabs", "linux-arm64-rabs"]);
 
     // 5. Leaf RCH edit scopes test packages to `-p rch`, omits `--doc` (binary-only crate!),
-    //    spawns only linux-x64-rch + linux-arm64 + macos-arm64, skips wrapper toolchains.
+    //    spawns only linux-x64-rch + linux-arm64-rch + macos-arm64, skips wrapper toolchains.
     let rch_plan =
         classify_changed_files("pull_request", false, &["rch/src/main.rs".into()], &graph);
     assert!(rch_plan.run_rust);
@@ -200,15 +211,20 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
         .collect();
     assert_eq!(
         rch_legs,
-        vec!["linux-x64-rch", "linux-arm64", "macos-arm64"]
+        vec!["linux-x64-rch", "linux-arm64-rch", "macos-arm64"]
     );
     assert_eq!(rch_includes[0]["doc_args"].as_str().unwrap(), "");
     assert_eq!(
         rch_includes[0]["wrapper_toolchains"].as_str().unwrap(),
         "false"
     );
+    assert_eq!(
+        rch_includes[1]["wrapper_toolchains"].as_str().unwrap(),
+        "false"
+    );
 
-    // 5b. Mixed library + binary closure (rabs-protocol -> includes rabs-wrap) strips binary-only crates from doc_args.
+    // 5b. Mixed library + binary closure (rabs-protocol -> includes rabs-wrap and rabsd)
+    //     keeps only doctest-enabled crates (`rabsd`) in doc_args.
     let proto_plan = classify_changed_files(
         "pull_request",
         false,
@@ -218,10 +234,11 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
     assert!(proto_plan.cargo_package_args.contains("-p rabs-wrap"));
     assert!(!proto_plan.cargo_doc_package_args.contains("-p rabs-wrap"));
     assert!(
-        proto_plan
+        !proto_plan
             .cargo_doc_package_args
             .contains("-p rabs-protocol")
     );
+    assert_eq!(proto_plan.cargo_doc_package_args, "-p rabsd");
 
     // 6. Empty, unsafe, or non-PR input fails closed to full workspace verification
     //    with split linux-x64-rch + linux-x64-rabs lanes and Intel macOS test gated to extended.
@@ -251,7 +268,8 @@ fn impact_router_routes_docs_frontend_e2e_rabs_and_fails_closed() {
         vec![
             "linux-x64-rch",
             "linux-x64-rabs",
-            "linux-arm64",
+            "linux-arm64-rch",
+            "linux-arm64-rabs",
             "macos-arm64"
         ]
     );

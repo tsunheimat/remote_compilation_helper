@@ -260,8 +260,10 @@ pub struct WorkspaceCrateGraph {
     pub forward_deps: BTreeMap<String, BTreeSet<String>>,
     /// member -> direct internal reverse dependents
     pub reverse_deps: BTreeMap<String, BTreeSet<String>>,
-    /// members that expose a library target (`src/lib.rs` or `[lib]`), eligible for `cargo test --doc -p`
+    /// members that expose a library target (`src/lib.rs` or `[lib]`)
     pub library_crates: BTreeSet<String>,
+    /// library members that do not disable doctests (`doctest = false` under `[lib]`)
+    pub doctest_crates: BTreeSet<String>,
 }
 
 impl WorkspaceCrateGraph {
@@ -276,6 +278,7 @@ impl WorkspaceCrateGraph {
         let mut forward_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut reverse_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut library_crates: BTreeSet<String> = BTreeSet::new();
+        let mut doctest_crates: BTreeSet<String> = BTreeSet::new();
         for m in &member_set {
             forward_deps.insert(m.clone(), BTreeSet::new());
             reverse_deps.insert(m.clone(), BTreeSet::new());
@@ -287,6 +290,9 @@ impl WorkspaceCrateGraph {
                 .map_err(|err| format!("read {}: {err}", manifest_path.display()))?;
             if repo_root.join(member).join("src/lib.rs").is_file() || has_lib_section(&text) {
                 library_crates.insert(member.clone());
+            }
+            if library_crates.contains(member) && !lib_disables_doctest(&text) {
+                doctest_crates.insert(member.clone());
             }
             let deps = parse_internal_deps(&text, &member_set);
             for dep in deps {
@@ -304,6 +310,7 @@ impl WorkspaceCrateGraph {
             forward_deps,
             reverse_deps,
             library_crates,
+            doctest_crates,
         })
     }
 
@@ -436,6 +443,28 @@ fn has_lib_section(manifest_toml: &str) -> bool {
         .lines()
         .map(|raw| strip_toml_comment(raw).trim())
         .any(|line| line == "[lib]")
+}
+
+fn lib_disables_doctest(manifest_toml: &str) -> bool {
+    let mut in_lib = false;
+    for raw in manifest_toml.lines() {
+        let line = strip_toml_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_lib = line == "[lib]";
+            continue;
+        }
+        if in_lib
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == "doctest"
+            && rhs.trim() == "false"
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn format_package_args<'a>(crates: impl IntoIterator<Item = &'a str>) -> String {
@@ -602,7 +631,7 @@ impl ImpactPlan {
         let rch_docs: Vec<&str> = rch_crates
             .iter()
             .copied()
-            .filter(|c| graph.library_crates.contains(*c))
+            .filter(|c| graph.library_crates.contains(*c) && graph.doctest_crates.contains(*c))
             .collect();
         let rabs_crates: Vec<&str> = members
             .iter()
@@ -612,7 +641,7 @@ impl ImpactPlan {
         let rabs_docs: Vec<&str> = rabs_crates
             .iter()
             .copied()
-            .filter(|c| graph.library_crates.contains(*c))
+            .filter(|c| graph.library_crates.contains(*c) && graph.doctest_crates.contains(*c))
             .collect();
         let macos_crates: Vec<&str> = members
             .iter()
@@ -693,15 +722,35 @@ impl ImpactPlan {
                 ));
             }
         }
-        let arm_args = json_escape(&self.cargo_package_args);
-        let arm_toolchains = if self.linux_arm64_wrapper_toolchains {
-            "true"
+        if self.linux_rch_cargo_args.is_empty() && self.linux_rabs_cargo_args.is_empty() {
+            let arm_args = json_escape(&self.cargo_package_args);
+            let arm_toolchains = if self.linux_arm64_wrapper_toolchains {
+                "true"
+            } else {
+                "false"
+            };
+            entries.push(format!(
+                "{{\"name\":\"linux-arm64\",\"os\":\"ubuntu-24.04-arm\",\"cargo_args\":\"{arm_args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"{arm_toolchains}\"}}"
+            ));
         } else {
-            "false"
-        };
-        entries.push(format!(
-            "{{\"name\":\"linux-arm64\",\"os\":\"ubuntu-24.04-arm\",\"cargo_args\":\"{arm_args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"{arm_toolchains}\"}}"
-        ));
+            if !self.linux_rch_cargo_args.is_empty() {
+                let args = json_escape(&self.linux_rch_cargo_args);
+                entries.push(format!(
+                    "{{\"name\":\"linux-arm64-rch\",\"os\":\"ubuntu-24.04-arm\",\"cargo_args\":\"{args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"false\"}}"
+                ));
+            }
+            if !self.linux_rabs_cargo_args.is_empty() {
+                let args = json_escape(&self.linux_rabs_cargo_args);
+                let toolchains = if self.linux_rabs_wrapper_toolchains {
+                    "true"
+                } else {
+                    "false"
+                };
+                entries.push(format!(
+                    "{{\"name\":\"linux-arm64-rabs\",\"os\":\"ubuntu-24.04-arm\",\"cargo_args\":\"{args}\",\"doc_args\":\"\",\"wrapper_toolchains\":\"{toolchains}\"}}"
+                ));
+            }
+        }
         if !self.cargo_package_args_macos.is_empty() {
             let mac_args = json_escape(&self.cargo_package_args_macos);
             if self.include_macos_x64_test {
@@ -1009,7 +1058,7 @@ pub fn classify_changed_files(
         impacted
             .iter()
             .map(String::as_str)
-            .filter(|c| graph.library_crates.contains(*c)),
+            .filter(|c| graph.doctest_crates.contains(*c)),
     );
     let linux_rch_cargo_args = format_package_args(
         impacted
@@ -1021,7 +1070,7 @@ pub fn classify_changed_files(
         impacted
             .iter()
             .map(String::as_str)
-            .filter(|c| rch_set.contains(c) && graph.library_crates.contains(*c)),
+            .filter(|c| rch_set.contains(c) && graph.doctest_crates.contains(*c)),
     );
     let linux_rabs_cargo_args = format_package_args(
         impacted
@@ -1033,7 +1082,7 @@ pub fn classify_changed_files(
         impacted
             .iter()
             .map(String::as_str)
-            .filter(|c| !rch_set.contains(c) && graph.library_crates.contains(*c)),
+            .filter(|c| !rch_set.contains(c) && graph.doctest_crates.contains(*c)),
     );
     let pkg_args_macos = format_package_args(
         impacted

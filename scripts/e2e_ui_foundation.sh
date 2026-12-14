@@ -74,14 +74,14 @@ log ""
 log "Test 1: rich-ui feature flag compilation"
 
 # Test with feature enabled
-if cargo check -p rch-common --features rich-ui 2>&1 | tee -a "$LOG_FILE" | tail -3; then
+if cargo check --locked -p rch-common --lib --features rich-ui 2>&1 | tee -a "$LOG_FILE" | tail -3; then
     pass "rich-ui feature compiles successfully"
 else
     fail "rich-ui feature failed to compile"
 fi
 
 # Test without feature (should also compile)
-if cargo check -p rch-common --no-default-features 2>&1 | tee -a "$LOG_FILE" | tail -3; then
+if cargo check --locked -p rch-common --lib --no-default-features 2>&1 | tee -a "$LOG_FILE" | tail -3; then
     pass "Compiles without rich-ui feature"
 else
     fail "Failed to compile without rich-ui feature"
@@ -94,21 +94,21 @@ log ""
 log "Test 2: Unit tests for UI module"
 
 # Run context tests
-if cargo test -p rch-common --features rich-ui context 2>&1 | tee -a "$LOG_FILE" | tail -10; then
+if cargo test --locked -p rch-common --lib --features rich-ui context 2>&1 | tee -a "$LOG_FILE" | tail -10; then
     pass "OutputContext unit tests pass"
 else
     fail "OutputContext unit tests failed"
 fi
 
 # Run icons tests
-if cargo test -p rch-common --features rich-ui icons 2>&1 | tee -a "$LOG_FILE" | tail -10; then
+if cargo test --locked -p rch-common --lib --features rich-ui icons 2>&1 | tee -a "$LOG_FILE" | tail -10; then
     pass "Icons unit tests pass"
 else
     fail "Icons unit tests failed"
 fi
 
 # Run theme tests
-if cargo test -p rch-common --features rich-ui theme 2>&1 | tee -a "$LOG_FILE" | tail -10; then
+if cargo test --locked -p rch-common --lib --features rich-ui theme 2>&1 | tee -a "$LOG_FILE" | tail -10; then
     pass "RchTheme unit tests pass"
 else
     fail "RchTheme unit tests failed"

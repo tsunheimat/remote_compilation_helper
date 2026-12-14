@@ -42,14 +42,18 @@ check_dependencies() {
 }
 
 build_rch() {
-    local rch_bin="${PROJECT_ROOT}/target/debug/rch"
+    local target_dir="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
+    local rch_bin="${target_dir}/debug/rch"
+    if [[ ! -x "$rch_bin" && -x "${target_dir}/release/rch" ]]; then
+        rch_bin="${target_dir}/release/rch"
+    fi
     if [[ -x "$rch_bin" ]]; then
         log_json "setup" "Using existing rch binary" "{\"path\":\"$rch_bin\"}" >&2
         echo "$rch_bin"
         return
     fi
     log_json "setup" "Building rch (debug)" >&2
-    (cd "$PROJECT_ROOT" && cargo build -p rch >/dev/null 2>&1) || die "cargo build failed"
+    (cd "$PROJECT_ROOT" && cargo build --locked -p rch --bin rch >/dev/null 2>&1) || die "cargo build failed"
     [[ -x "$rch_bin" ]] || die "rch binary missing after build"
     echo "$rch_bin"
 }
@@ -165,9 +169,9 @@ test_timing_history_median_calculation() {
     log_json "test" "Median calculation verification"
 
     # This test verifies the median math using unit test results
-    # Run cargo test filtering for timing tests
+    # Scope directly to --bin rch to avoid compiling 25+ external integration test targets
     local test_output
-    test_output=$(cd "$PROJECT_ROOT" && cargo test -p rch -- hook::tests::test_project_timing_data_median 2>&1)
+    test_output=$(cd "$PROJECT_ROOT" && cargo test --locked -p rch --bin rch -- hook::tests::test_project_timing_data_median 2>&1)
 
     if echo "$test_output" | grep -q "test result: ok"; then
         log_json "verify" "Median calculation unit tests pass"
@@ -181,7 +185,7 @@ test_timing_history_speedup_ratio() {
 
     # Verify speedup ratio unit tests pass
     local test_output
-    test_output=$(cd "$PROJECT_ROOT" && cargo test -p rch -- hook::tests::test_project_timing_data_speedup 2>&1)
+    test_output=$(cd "$PROJECT_ROOT" && cargo test --locked -p rch --bin rch -- hook::tests::test_project_timing_data_speedup 2>&1)
 
     if echo "$test_output" | grep -q "test result: ok"; then
         log_json "verify" "Speedup ratio unit tests pass"
@@ -195,7 +199,7 @@ test_timing_history_truncation() {
 
     # Verify truncation unit test passes
     local test_output
-    test_output=$(cd "$PROJECT_ROOT" && cargo test -p rch -- hook::tests::test_project_timing_data_sample_truncation 2>&1)
+    test_output=$(cd "$PROJECT_ROOT" && cargo test --locked -p rch --bin rch -- hook::tests::test_project_timing_data_sample_truncation 2>&1)
 
     if echo "$test_output" | grep -q "test result: ok"; then
         log_json "verify" "Sample truncation test pass"
@@ -209,7 +213,7 @@ test_timing_history_serialization() {
 
     # Verify serialization unit test passes
     local test_output
-    test_output=$(cd "$PROJECT_ROOT" && cargo test -p rch -- hook::tests::test_timing_history_serialization 2>&1)
+    test_output=$(cd "$PROJECT_ROOT" && cargo test --locked -p rch --bin rch -- hook::tests::test_timing_history_serialization 2>&1)
 
     if echo "$test_output" | grep -q "test result: ok"; then
         log_json "verify" "Serialization roundtrip test pass"
