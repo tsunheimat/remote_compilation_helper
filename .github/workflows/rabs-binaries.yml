@@ -252,9 +252,9 @@ jobs:
     timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 1
       CARGO_PROFILE_RELEASE_LTO: "thin"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -421,9 +421,9 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-31
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 1
       CARGO_PROFILE_RELEASE_LTO: "thin"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
       RABS_CANONICAL_TEST_WRAPPER: ${{ github.workspace }}/target/release/rabs-wrap
       RABS_TEST_WORKER_BIN: ${{ github.workspace }}/target/release/rabs-wkr
       RABS_TEST_WRAP_BIN: ${{ github.workspace }}/target/release/rabs-wrap
