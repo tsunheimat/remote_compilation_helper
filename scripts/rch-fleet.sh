@@ -60,6 +60,47 @@ check_file() {
     grep -aFq -- "$rev" "$file" || fail "missing embedded revision $rev in $file"
 }
 
+# Import only three named files from agent-test, pinned by the approved manifest.
+# The destination stays private and unpublished until every copied byte matches.
+bundle() {
+    local rev=$1 dir=$2 pin=$3 mode=$4 dest=/opt/rch/incoming/$1
+    local file name hash scratch
+    [[ $machine == u25-agent-test && $rev =~ ^[0-9a-f]{40}$ && $pin =~ ^[0-9a-f]{64}$ &&
+        $dir == /* && $(readlink -e -- "$dir") == "$dir" ]] || fail 'invalid release input'
+    trusted /opt/rch /opt/rch/incoming "$dir" "$dir/SHA256SUMS"
+    [[ -f $dir/SHA256SUMS && $(digest "$dir/SHA256SUMS") == "$pin" ]] || fail 'manifest digest mismatch'
+    local -A expected=()
+    while read -r hash name; do
+        [[ $hash =~ ^[0-9a-f]{64}$ && $name =~ ^(rch|rchd|rch-wkr)$ ]] || fail 'unexpected checksum entry'
+        [[ ! -v expected[$name] ]] || fail "duplicate checksum for $name"
+        expected[$name]=$hash
+    done < "$dir/SHA256SUMS"
+    [[ ${#expected[@]} == 3 && $(digest "$dir/SHA256SUMS") == "$pin" ]] || fail 'invalid release manifest'
+    for name in rch rchd rch-wkr; do
+        file=$dir/$name
+        trusted "$file"
+        [[ -f $file && $(digest "$file") == "${expected[$name]}" ]] || fail "bad bundle member $name"
+        grep -aFq -- "$rev" "$file" || fail "$name does not contain $rev"
+    done
+    if [[ -e $dest || -L $dest ]]; then
+        for name in rch rchd rch-wkr; do
+            [[ $(artifact "$rev" "$name" checksum) == "${expected[$name]}" ]] ||
+                fail "refusing to replace existing $dest/$name"
+        done
+    elif [[ $mode == publish ]]; then
+        scratch=$(mktemp -d /opt/rch/incoming/.release.XXXXXXXX)
+        for name in rch rchd rch-wkr; do
+            install -m 0755 -- "$dir/$name" "$scratch/$name"
+            [[ $(digest "$scratch/$name") == "${expected[$name]}" ]] || fail "input changed during transfer"
+        done
+        install -m 0644 -- "$dir/SHA256SUMS" "$scratch/SHA256SUMS"
+        [[ $(digest "$scratch/SHA256SUMS") == "$pin" ]] || fail 'manifest changed during transfer'
+        mv -nT -- "$scratch" "$dest"
+        [[ ! -e $scratch ]] || fail "concurrent publication at $dest"
+    fi
+    for name in rch rchd rch-wkr; do echo "$name ${expected[$name]}"; done
+}
+
 # The release on agent-test is an operator-approved input, separate from the live worker.
 artifact() {
     local rev=$1 name=$2 dir=/opt/rch/incoming/$1 file expected
@@ -143,7 +184,12 @@ service() {
         <<<"$info" >/dev/null || fail "$unit admission unavailable"
     if [[ $state != audit ]]; then
         jq -e '[.active_build_ids,.queued_build_ids,.client_lease_ids,.orphaned_build_ids] |
-            all(.==[])' <<<"$info" >/dev/null || fail "$unit busy or incomplete admission data"
+            all(type=="array")' <<<"$info" >/dev/null || fail "$unit incomplete admission data"
+        if ! jq -e '[.active_build_ids,.queued_build_ids,.client_lease_ids,.orphaned_build_ids] |
+                all(.==[])' <<<"$info" >/dev/null; then
+            [[ $state == readiness ]] || fail "$unit busy"
+            echo "BUSY $unit"
+        fi
     fi
     info=$(api status)
     jq -e --arg worker "$worker" '.workers|length==1 and .[0].id==$worker' <<<"$info" >/dev/null ||
@@ -417,7 +463,7 @@ smoke() {
 remote() {
     local host=$1 defs args cmd
     shift
-    defs=$(declare -f fail inventory account trusted digest selector check_file artifact receive \
+    defs=$(declare -f fail inventory account trusted digest selector check_file bundle artifact receive \
         api service topology audit_frontend inspect candidate lock_service switch_release restart_service ready wait_for_workers smoke)
     printf -v args '%q ' "$@"
     cmd="set -euo pipefail; shopt -s inherit_errexit; umask 022
@@ -438,9 +484,10 @@ $args"
 
 declare -A live=() pids=() sums=() wanted=() owner=() readers=() writers=() children=()
 declare -A starts=()
+busy=()
 collect() {
     local state=$1 host rows tag a b c d e
-    live=(); pids=(); sums=(); starts=()
+    live=(); pids=(); sums=(); starts=(); busy=()
     for host in "${hosts[@]}"; do
         inventory "$host"
         rows=$(remote "$host" inspect "$state" </dev/null)
@@ -455,6 +502,9 @@ collect() {
                     [[ $b =~ ^[0-9a-f]{64}$ ]] || fail "$host bad digest"
                     if [[ $state != recovery && ${sums[$a]:-$b} != "$b" ]]; then fail "$host $a differs"; fi
                     sums[$a]=$b ;;
+                BUSY)
+                    [[ $state == readiness ]] || fail "busy service $a"
+                    busy+=("$a") ;;
                 UNIT)
                     [[ $b =~ ^[1-9][0-9]*$ && $e =~ ^[1-9][0-9]*$ ]] || fail "bad unit $host"
                     if [[ $state != recovery && -n ${starts[$e]-} ]]; then fail "same-second start $a and ${starts[$e]}"; fi
@@ -509,9 +559,11 @@ hold_service() {
 }
 
 renew_all() {
-    local u
+    local u next=${1:-} request
     for u in "${!writers[@]}"; do
-        printf 'PING\n' >&"${writers[$u]}" || fail "disconnected from $u"
+        request=PING
+        if [[ $u == "$next" ]]; then request=HANDOFF; fi
+        printf '%s\n' "$request" >&"${writers[$u]}" || fail "disconnected from $u"
         expect_ready "$u"
     done
 }
@@ -559,7 +611,7 @@ activate() {
     for host in "${hosts[@]}"; do
         inventory "$host"
         for unit in "${units[@]}"; do
-            renew_all
+            renew_all "$unit"
             remote "$host" restart_service "$unit" "${pids[$unit]}" "$target" "${owner[$unit]}" </dev/null || exit "$?"
             finish_lease "$unit" DONE || fail "unconfirmed handover for $unit"
             remote "$host" ready "$unit" "${pids[$unit]}" "$target" </dev/null || exit "$?"
@@ -585,7 +637,8 @@ usage() {
     cat <<'USAGE'
 Usage on claude1 as matthew
   bash scripts/rch-fleet.sh audit [FULL_COMMIT]
-  bash scripts/rch-fleet.sh deploy FULL_COMMIT [--apply]
+  bash scripts/rch-fleet.sh ready
+  bash scripts/rch-fleet.sh deploy FULL_COMMIT [--from AGENT_TEST_DIR MANIFEST_SHA256] [--apply]
   bash scripts/rch-fleet.sh rollback FULL_COMMIT [--apply]
   bash scripts/rch-fleet.sh verify FULL_COMMIT --apply
 Without --apply all operations are read-only. verify submits four remote identity jobs.
@@ -595,16 +648,25 @@ USAGE
 
 main() {
     local action=${1:-audit} apply=${3:-} state=preflight host name
+    local from= pin= rows hash
     target=${2:-}
+    if [[ $action == deploy && $apply == --from ]]; then
+        [[ $# == 5 || ( $# == 6 && $6 == --apply ) ]] || fail 'expected --from AGENT_TEST_DIR MANIFEST_SHA256 [--apply]'
+        from=$4; pin=$5; apply=${6:-}
+        [[ $from == /* && $pin =~ ^[0-9a-f]{64}$ ]] || fail 'expected absolute bundle path and checksum'
+        set -- "$action" "$target" ${apply:+"$apply"}
+    fi
     case "$action" in
         -h|--help) usage; return ;;
+        ready) [[ $# == 1 ]] || fail 'ready is read-only and checks the active release' ;;
         audit) (( $# <= 2 )) || fail 'audit is read-only' ;;
         deploy|rollback|verify)
             [[ $# == 2 || ( $# == 3 && $apply == --apply ) ]] || fail 'expected FULL_COMMIT and optional --apply'
             [[ $action != verify || $apply == --apply ]] || fail 'verify needs --apply' ;;
         *) usage >&2; exit 2 ;;
     esac
-    [[ ( $action == audit && -z $target ) || $target =~ ^[0-9a-f]{40}$ ]] || fail 'expected full lowercase commit'
+    [[ $action == ready || ( $action == audit && -z $target ) || $target =~ ^[0-9a-f]{40}$ ]] ||
+        fail 'expected full lowercase commit'
     [[ $(hostname) == u25-claude1 && $EUID == 1000 && $(id -un) == matthew ]] ||
         fail 'run on u25-claude1 as matthew'
     if [[ $action == audit || $action == verify ]]; then
@@ -617,29 +679,54 @@ main() {
         return 0
     fi
     if [[ $action == rollback ]]; then state=recovery; fi
+    if [[ $action == ready ]]; then state=readiness; fi
     exec 9</opt/rch
     flock -n 9 || fail 'another rollout in progress'
     collect "$state"
-    if [[ $action == deploy && ${live[agent-test]} == "$target" ]]; then
-        echo 'Already active. No changes.'
-        return 0
-    fi
-    echo "TARGET $action $target (worker first, then four staggered service restarts)"
+    if [[ $action == ready ]]; then target=${live[agent-test]}; fi
+    echo "TARGET $action $target"
+    # Pin the helper to this checkout before publishing a new bundle.
+    lease_source=$(digest "$(dirname "${BASH_SOURCE[0]}")/rch-fleet-lease.rs")
+    wanted[fleet-lease]=$(remote agent-test artifact "$target" fleet-lease checksum "$lease_source" </dev/null)
     if [[ $action == rollback ]]; then
         validate_release
+    elif [[ -n $from ]]; then
+        rows=$(remote agent-test bundle "$target" "$from" "$pin" inspect </dev/null)
+        while read -r name hash; do
+            [[ $name =~ ^(rch|rchd|rch-wkr)$ && $hash =~ ^[0-9a-f]{64}$ ]] || fail 'invalid bundle response'
+            wanted[$name]=$hash
+        done <<<"$rows"
     else
         for name in rch rchd rch-wkr; do
             wanted[$name]=$(remote agent-test artifact "$target" "$name" checksum </dev/null)
         done
     fi
-    # The operator helper has no independent moving pointer. An older helper
-    # cannot be reused after the reviewed lease protocol source has changed.
-    lease_source=$(digest "$(dirname "${BASH_SOURCE[0]}")/rch-fleet-lease.rs")
-    wanted[fleet-lease]=$(remote agent-test artifact "$target" fleet-lease checksum "$lease_source" </dev/null)
     for name in rch rchd rch-wkr fleet-lease; do
         [[ ${wanted[$name]} =~ ^[0-9a-f]{64}$ ]] || fail "invalid hash for $name"
         echo "PIN $name ${wanted[$name]}"
     done
+    if [[ -n $from && $apply == --apply ]]; then
+        if [[ ${live[agent-test]} == "$target" ]]; then
+            for name in rch rchd rch-wkr; do
+                [[ ${wanted[$name]} == "${sums[$name]}" ]] || fail "$name differs from active build"
+            done
+        fi
+        [[ $(remote agent-test bundle "$target" "$from" "$pin" publish </dev/null) == "$rows" ]] ||
+            fail 'source changed before activation'
+    fi
+    if [[ $action != rollback && ${live[agent-test]} == "$target" ]]; then
+        for name in rch rchd rch-wkr; do
+            [[ ${wanted[$name]} == "${sums[$name]}" ]] || fail "$name differs from active build"
+        done
+        validate_release
+        if (( ${#busy[@]} )); then
+            echo "INPUTS VERIFIED $target. Wait for natural drain of ${busy[*]}." >&2
+            return 3
+        fi
+        echo "READY $target — active files and maintenance inputs verified. No switch or restart."
+        return 0
+    fi
+    echo 'Plan: worker first, then four staggered service restarts.'
     if [[ $apply != --apply ]]; then echo 'Read-only plan complete.'; return 0; fi
     for host in "${hosts[@]}"; do
         inventory "$host"

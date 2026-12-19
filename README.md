@@ -3,7 +3,8 @@
 > **Managed installation on code1, claude1, agy1 and agent-test**
 >
 > Start with the [four-host upgrade and rollback guide](docs/runbooks/rch-fleet.md).
-> Run `bash scripts/rch-fleet.sh audit` from claude1 to check all four accounts.
+> Run `bash scripts/rch-fleet.sh ready` from claude1 to check all four accounts,
+> current rollback files and the maintenance helper. Use `audit` for health only.
 > These hosts share a release through `/opt/rch/current` on each machine.
 > Keep the existing systemd units, worker guards and PATH shims. Skip the
 > standalone installer, per-user updates and hook setup below on this fleet.

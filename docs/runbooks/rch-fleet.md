@@ -7,14 +7,24 @@ operates on an existing managed installation and never creates a service.
 ## Check first
 
 ```bash
-bash scripts/rch-fleet.sh audit
+bash scripts/rch-fleet.sh ready
 ```
 
+`ready` is read-only. It discovers the active product revision, checks the
+three files in the matching incoming bundle against the running installation,
+checks the helper selected by this checkout, then validates the retained
+release on all four hosts. `READY` and exit 0 mean the current baseline is
+usable. If work is running, `BUSY` identifies the service. Exit 3 with
+`INPUTS VERIFIED` means the files passed but switching must wait.
+Other failures need investigation. The incoming bundle for a **new** revision
+is checked by that revision's deploy preview.
+
 Expect four `LIVE` rows with the same full Git revision, one `HASH` per
-installed executable, four `UNIT` rows and four frontend checks. Each `UNIT`
+installed executable and four `UNIT` rows. Each controller account is
+checked against both the live and retained frontend. Each `UNIT`
 shows service, PID, local UID, worker ID and start time in Unix seconds. Save
-the current revision and hashes for recovery. To compare with an expected
-version, append its full 40-character lowercase commit ID to `audit`.
+the current revision and hashes for recovery. For a health-only check run
+`bash scripts/rch-fleet.sh audit`, optionally followed by an expected full commit.
 
 The source of truth is `hosts`, `inventory` and `account` in the script.
 There is one `/opt/rch/current` selector per machine and one controller per
@@ -41,9 +51,39 @@ sudo on claude1 and the configured root SSH aliases for code1, u26-agy1 and
 agent-test. Host-key checking stays enabled. The hosts use Bash, GNU coreutils,
 systemd, jq, OpenBSD nc, ss and util-linux. No local test interpreter is needed.
 
-Set `REV` once to the approved **product** commit. A later documentation or
-operations commit can have a different ID. If the artifacts are missing,
-follow [Prepare inputs](#prepare-inputs) before proceeding.
+Set `REV` once to the approved 40-character lowercase **product** commit.
+Documentation and tooling commits have their own IDs. Use the revision
+embedded in the binaries. An arbitrary Git HEAD cannot replace a built release.
+
+### Direct upgrade from a verified bundle
+
+If the bundle is already in `/opt/rch/incoming/$REV` on agent-test, skip to
+[Upgrade from the incoming directory](#upgrade-from-the-incoming-directory).
+Otherwise point the coordinator at the approved absolute directory on
+agent-test and the SHA-256 **of the SHA256SUMS file** from the trusted
+build receipt. The directory and files must be root-owned, without symlinks
+or group or world write permissions. Keep the directory unchanged during use.
+
+```bash
+read -r -p 'Approved product commit ' REV
+read -r -p 'Verified directory on agent-test ' BUNDLE
+read -r -p 'Approved manifest SHA-256 ' MANIFEST_SHA
+bash scripts/rch-fleet.sh deploy "$REV" --from "$BUNDLE" "$MANIFEST_SHA"
+```
+
+Compare the printed hashes with the build receipt. Once authorized, import,
+upgrade and check the fleet with one command.
+
+```bash
+bash scripts/rch-fleet.sh deploy "$REV" --from "$BUNDLE" "$MANIFEST_SHA" --apply
+```
+
+Import verifies all three files and their embedded revision before publishing
+the directory on agent-test. A different build at the same revision is refused.
+The retained bundle is independent of the original build directory. Use this
+path for routine new releases without copying files to each host separately.
+
+### Upgrade from the incoming directory
 
 ```bash
 read -r -p 'Approved full product commit: ' REV
@@ -72,8 +112,13 @@ bash scripts/rch-fleet.sh deploy "$REV" --apply
 3. Four short-lived [maintenance helpers](../../scripts/rch-fleet-lease.rs)
    acquire restart admission from the expected daemon PIDs. They check active,
    queued and orphaned builds, client leases, process birth and owner tokens.
-   They renew while held and release their own admission on abort. If a session
-   breaks, check admission before trying again. The helper has a five-minute limit.
+   They renew while held and release their own admission on abort. Immediately
+   before each supervised restart, the corresponding helper renews and
+   acknowledges handoff. If startup takes longer than a renewal interval, the
+   helper waits for explicit completion and checks that the old process has
+   exited. The coordinator verifies the new executable and open admission.
+   If a session breaks, check admission before trying again. The helper has a
+   five-minute limit.
 4. The script switches the worker first and then the three controllers. Each
    symlink change is atomic on that host. The four changes are **not** a
    distributed transaction. Each systemd unit restarts separately after the
@@ -86,8 +131,9 @@ bash scripts/rch-fleet.sh deploy "$REV" --apply
    `VERIFIED` with the chosen revision. Each receipt must name the expected
    worker and show `remote`, `completed` and remote exit 0.
 
-An already active deploy exits without switching or running jobs. Use `audit`
-for a read-only check. To repeat the four small remote jobs after recovery,
+An already active deploy checks the inputs and exits without switching or
+running jobs. With `--from` and `--apply` it may import a missing bundle.
+Use `audit` for a read-only health check. To repeat the four small remote jobs after recovery,
 use the following only with permission to run that verification.
 
 ```bash
@@ -166,11 +212,12 @@ directory and refuses to replace an existing one.
 )
 ```
 
-For each release, set `REV` to its approved commit and `BUNDLE` to the
-verified output directory on agent-test. Supply the approved `SHA256SUMS`
-with three plain `sha256sum` lines using bare file names. Keep these inputs
-unchanged through cutover. Checksums detect drift. The operator verifies
-provenance against the build receipt before staging.
+Ensure `/opt/rch/incoming` exists with root ownership and permissions 0755.
+Supply the approved `SHA256SUMS` with exactly three plain `sha256sum` lines
+using bare file names. The operator verifies provenance against the build
+receipt before staging. For routine use, `deploy --from` above handles import.
+Only use the following manual alternative for separate staging on agent-test
+when the operator has already checked the release and manifest.
 
 ```bash
 (

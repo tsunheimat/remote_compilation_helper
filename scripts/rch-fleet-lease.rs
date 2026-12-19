@@ -47,7 +47,7 @@ fn start(pid: u32) -> io::Result<u64> {
 }
 
 struct Lease {
-    socket: PathBuf,
+    socket: Option<PathBuf>,
     pid: u32,
     birth: u64,
     proof: String,
@@ -55,8 +55,16 @@ struct Lease {
 }
 
 impl Lease {
+    fn daemon_gone(&self) -> bool {
+        match start(self.pid) {
+            Ok(ticks) => ticks != self.birth,
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
     fn ask(&mut self, request: &str) -> io::Result<String> {
-        let mut s = UnixStream::connect(&self.socket)?;
+        let path = self.socket.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        let mut s = UnixStream::connect(path)?;
         check(s.peer_cred()?.pid == Some(self.pid as i32) && start(self.pid)? == self.birth)?;
         s.set_write_timeout(Some(INTERVAL))?;
         writeln!(s, "{request}")?;
@@ -119,13 +127,15 @@ impl Lease {
                     Ok(_) => line,
                     Err(_) => String::new(),
                 };
-                let ping = event == "PING\n";
-                if tx.send(event).is_err() || !ping {
+                let more = matches!(event.as_str(), "PING\n" | "HANDOFF\n");
+                if tx.send(event).is_err() || !more {
                     break;
                 }
             }
         });
         let mut reply = true;
+        let mut handoff = false;
+        let renew = format!("POST /restart-admission/renew{fence}");
         loop {
             check(Instant::now() < until)?;
             if reply {
@@ -140,18 +150,28 @@ impl Lease {
             reply = match command.as_deref() {
                 Ok("RELEASE\n") => return Ok(false),
                 Ok("DONE\n") => {
-                    let gone = match start(self.pid) {
-                        Ok(ticks) => ticks != self.birth,
-                        Err(e) => e.kind() == io::ErrorKind::NotFound,
-                    };
-                    check(gone)?;
+                    check(self.daemon_gone())?;
                     return Ok(true);
                 }
-                Ok("PING\n") => true,
+                Ok("PING\n" | "HANDOFF\n") if !handoff => true,
                 Err(RecvTimeoutError::Timeout) => false,
                 _ => return Err(io::ErrorKind::InvalidInput.into()),
             };
-            check(self.ask(&format!("POST /restart-admission/renew{fence}"))? == "ready")?;
+            if handoff {
+                // Only an idle timer can reach here after HANDOFF. On loss of
+                // contact, retire the socket permanently, including for cleanup.
+                if self.daemon_gone() || !matches!(self.ask(&renew).as_deref(), Ok("ready")) {
+                    self.socket = None;
+                    let left = until.saturating_duration_since(Instant::now());
+                    let done = rx.recv_timeout(left);
+                    check(matches!(done.as_deref(), Ok("DONE\n")) && Instant::now() < until)?;
+                    check(self.daemon_gone())?;
+                    return Ok(true);
+                }
+            } else {
+                check(self.ask(&renew)? == "ready")?;
+                handoff = matches!(command.as_deref(), Ok("HANDOFF\n"));
+            }
         }
     }
 
@@ -189,7 +209,7 @@ fn run() -> io::Result<()> {
     let ticks = start(me)?;
     let proof = format!(r#"[{me},"{token}","{boot}",{ticks}]"#);
     let mut lease = Lease {
-        socket: args[1].clone().into(),
+        socket: Some(args[1].clone().into()),
         pid,
         birth: start(pid)?,
         proof,

@@ -6,7 +6,10 @@
 
 For code1, claude1, agy1 and agent-test, read the
 [deployment and rollback runbook](docs/runbooks/rch-fleet.md) first.
-Use `bash scripts/rch-fleet.sh audit` as matthew on claude1. The inventory in
+Use `bash scripts/rch-fleet.sh ready` as matthew on claude1 before an upgrade.
+Use `audit` for health only. For a new product revision use the approved bundle
+on agent-test, optionally with `deploy REV --from DIR MANIFEST_SHA256`.
+Keep previews read-only. The inventory in
 `scripts/rch-fleet.sh` covers four controller accounts and both worker identities.
 One host selector serves all its accounts. Keep the existing services, native
 approval, worker guards and PATH shims. Never add one daemon per profile, pin a

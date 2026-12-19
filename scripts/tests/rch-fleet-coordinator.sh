@@ -36,13 +36,17 @@ if [[ $1 == suite ]]; then
                 split("rchd rchd-matthew rchd-claude1 rchd-agy1",unit," ")
             }
             $2=="OPEN" {active[$3]=$4; opened++}
-            $2=="PING" {if (active[$3]!=$4) bad++; ping[$3]++; outstanding[$3]++; total++}
+            $2=="PING" || $2=="HANDOFF" {
+                if (active[$3]!=$4 || armed[$3]) bad++
+                if ($2=="HANDOFF") {if ($3!=unit[r+1] || s!=4) bad++; armed[$3]=1}
+                ping[$3]++; outstanding[$3]++; total++
+            }
             $2=="SWITCH" || $2=="RESTART" {
                 for (u in active) {if (outstanding[u]!=1) bad++; outstanding[u]=0}
             }
             $2=="SWITCH" {if ($3!=host[++s] || length(active)!=4 || r>0) bad++}
             $2=="RESTART" {
-                if ($3!=unit[++r] || active[$3]!=$4 || length(active)!=5-r || s!=4 || ready!=r-1) bad++
+                if ($3!=unit[++r] || active[$3]!=$4 || !armed[$3] || length(active)!=5-r || s!=4 || ready!=r-1) bad++
                 if (prev) {gap=$1-prev; gaps=gaps sprintf("%.4f,",gap); if(gap<1.99) bad++}
                 prev=$1
             }
@@ -70,6 +74,7 @@ lost_channel 1 1 0 0 3
 switch_fail 31 2 0 0 4
 conditional 31 2 0 0 4
 term 130 1 0 0 4
+handoff_refused 1 4 0 0 3
 restart_fail 32 4 2 1 3
 handover_fail 1 4 1 1 3
 ready_fail 33 4 1 1 3
@@ -102,8 +107,11 @@ remote() {
             while IFS= read -r line; do
                 event "$line" "$unit" "$BASHPID"
                 case "$line" in
-                    PING)
+                    PING|HANDOFF)
                         n=$((n+1))
+                        if [[ $scenario == handoff_refused && $line == HANDOFF ]]; then
+                            event DROP "$unit" "$BASHPID"; exit 24
+                        fi
                         if [[ $scenario == lost_channel && $unit == rchd-matthew && $n == 2 ]]; then
                             event DROP "$unit" "$BASHPID"; exit 22
                         fi
