@@ -595,8 +595,38 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    fn worker_environment_subprocess(test: &str) -> bool {
+        const CHILD: &str = "RCH_RUNTIME_UNIT_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            return false;
+        }
+        // Cargo injects loader search paths for test binaries. Model the
+        // worker's clean launch environment without changing process-global
+        // variables or weakening the production loader policy.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test);
+        for key in SelectedRuntime::LOADER_ENV {
+            child.env_remove(key);
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "worker environment: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "worker test did not execute: {output:?}"
+        );
+        true
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn selected_runtime_keeps_lexical_venv_and_validates_targets_and_mapping() {
+        if worker_environment_subprocess(
+            "invocation::tests::selected_runtime_keeps_lexical_venv_and_validates_targets_and_mapping",
+        ) {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let venv = root.path().join("venv");
         std::fs::create_dir_all(venv.join("bin")).unwrap();
@@ -638,6 +668,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn worker_only_environment_maps_without_controller_files_and_rejects_escape() {
+        if worker_environment_subprocess(
+            "invocation::tests::worker_only_environment_maps_without_controller_files_and_rejects_escape",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let controller = temp.path().join("absent-controller-project");
         let worker = temp.path().join("worker-project");

@@ -5869,6 +5869,12 @@ async fn run_exec_inner(
     )?;
     let wrapper_id = durable_lease.wrapper_id();
 
+    let selection_intent = if proven_test && shared && required_runtime == RequiredRuntime::Rust {
+        daemon_ipc::SelectionQueryIntent::WorkerTest
+    } else {
+        daemon_ipc::SelectionQueryIntent::Admit
+    };
+
     // A daemon restart closes admission for its drain window. Wait for it
     // (bounded) instead of failing every build that arrives meanwhile.
     if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await?
@@ -5881,7 +5887,7 @@ async fn run_exec_inner(
     }
 
     // Query daemon for worker selection
-    let response = match query_daemon(
+    let response = match daemon_ipc::query_daemon_with_mode(
         &config.general.socket_path,
         &selection_project,
         estimated_cores,
@@ -5898,6 +5904,7 @@ async fn run_exec_inner(
         classification.kind == Some(CompilationKind::Job),
         &required_tools,
         Some(&toolchain_environment),
+        selection_intent,
         Some(&source_topology),
         isolated_source,
     )
@@ -5950,7 +5957,7 @@ async fn run_exec_inner(
                         "remote build admission could not be verified open before the wait expired; inspect `rch daemon admission status --json` for maintenance ownership, recovery deadline, or durable ownership failure"
                     );
                 }
-                match query_daemon(
+                match daemon_ipc::query_daemon_with_mode(
                     &config.general.socket_path,
                     &selection_project,
                     estimated_cores,
@@ -5967,6 +5974,7 @@ async fn run_exec_inner(
                     classification.kind == Some(CompilationKind::Job),
                     &required_tools,
                     Some(&toolchain_environment),
+                    selection_intent,
                     Some(&source_topology),
                     isolated_source,
                 )
@@ -6078,7 +6086,7 @@ async fn run_exec_inner(
         {
             break;
         }
-        response = match query_daemon(
+        response = match daemon_ipc::query_daemon_with_mode(
             &config.general.socket_path,
             &selection_project,
             estimated_cores,
@@ -6095,6 +6103,7 @@ async fn run_exec_inner(
             classification.kind == Some(CompilationKind::Job),
             &required_tools,
             Some(&toolchain_environment),
+            selection_intent,
             Some(&source_topology),
             isolated_source,
         )

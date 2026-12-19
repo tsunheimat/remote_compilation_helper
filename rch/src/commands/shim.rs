@@ -4150,37 +4150,45 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
 
     #[cfg(unix)]
     #[test]
-    fn selected_toolchain_survives_every_explicit_local_escape() {
-        let args = [
-            "+nightly",
-            "--offline",
-            "test",
-            "--",
-            "",
-            "a\nb",
-            "$(false)",
-        ];
-        for cause in [
-            vec![
-                ("RCH_CARGO_WRAPPER_BYPASS", "1"),
-                ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
-            ],
-            vec![("RCH_SHIM_LOCAL_IDE", "1")],
-            vec![("RUSTC_WORKSPACE_WRAPPER", "/clippy-driver")],
-        ] {
-            for (setting, cap) in [
-                (("RCH_LOCAL_MAX_JOBS", "8"), "8"),
-                (("RCH_LOCAL_MAX_JOBS", "3"), "3"),
-                (("CARGO_BUILD_JOBS", "19"), "19"),
+    fn selected_toolchain_preserves_local_builds_and_owned_test_bypass() {
+        for subcommand in ["build", "test"] {
+            let args = [
+                "+nightly",
+                "--offline",
+                subcommand,
+                "--",
+                "",
+                "a\nb",
+                "$(false)",
+            ];
+            for cause in [
+                vec![
+                    ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                    ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+                ],
+                vec![("RCH_SHIM_LOCAL_IDE", "1")],
+                vec![("RUSTC_WORKSPACE_WRAPPER", "/clippy-driver")],
             ] {
-                let mut extras = cause.clone();
-                extras.push(setting);
-                let out = selected_local_output(&args, &extras);
-                assert!(out.status.success(), "{cause:?}: {:?}", out.stderr);
-                let mut expected = vec!["1", cap, "run", "nightly", "cargo"];
-                expected.extend_from_slice(&args[1..]);
-                expected.push("");
-                assert_eq!(out.stdout, expected.join("\0").as_bytes());
+                for (setting, cap) in [
+                    (("RCH_LOCAL_MAX_JOBS", "8"), "8"),
+                    (("RCH_LOCAL_MAX_JOBS", "3"), "3"),
+                    (("CARGO_BUILD_JOBS", "19"), "19"),
+                ] {
+                    let mut extras = cause.clone();
+                    extras.push(setting);
+                    let out = selected_local_output(&args, &extras);
+                    if subcommand == "test" && !cause.contains(&("RCH_CARGO_WRAPPER_ORIGIN", "rch"))
+                    {
+                        assert_eq!(out.status.code(), Some(103), "{cause:?}: {out:?}");
+                        assert!(out.stdout.is_empty());
+                        continue;
+                    }
+                    assert!(out.status.success(), "{cause:?}: {:?}", out.stderr);
+                    let mut expected = vec!["1", cap, "run", "nightly", "cargo"];
+                    expected.extend_from_slice(&args[1..]);
+                    expected.push("");
+                    assert_eq!(out.stdout, expected.join("\0").as_bytes());
+                }
             }
         }
     }
@@ -4611,7 +4619,7 @@ exit "${STUB_RCH_EXIT:-0}"
 
     #[cfg(unix)]
     #[test]
-    fn cargo_single_file_packages_use_local_argv_and_toolchain_without_remote_attempts() {
+    fn cargo_single_file_packages_preserve_local_builds_and_refuse_required_tests() {
         let cases: &[&[&str]] = &[
             &["-Zscript", "check", "--manifest-path", "scripts/example.rs"],
             &[
@@ -4656,6 +4664,11 @@ exit "${STUB_RCH_EXIT:-0}"
                     "{command}"
                 );
                 let output = record_shim(&cargo_shim_body(strict), &argv_bytes(args), &[]);
+                if strict && args.contains(&"test") {
+                    assert_eq!(output.status.code(), Some(103), "{args:?}: {output:?}");
+                    assert!(output.stdout.is_empty());
+                    continue;
+                }
                 assert!(output.status.success(), "{args:?}: {output:?}");
                 assert!(output.stderr.is_empty(), "{output:?}");
                 let fields = recorded_fields(&output);

@@ -2120,7 +2120,7 @@ fn shim_decision_uses_native_planner_and_effective_environment_without_bypass() 
 }
 
 #[test]
-fn shim_decision_rejects_unrepresentable_argv_and_unresolved_tools() {
+fn shim_decision_rejects_unrepresentable_argv_without_requiring_local_tools() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     let fixture = Fixture::new();
@@ -2171,7 +2171,12 @@ fn shim_decision_rejects_unrepresentable_argv_and_unresolved_tools() {
         if let Some(selected) = selected {
             command.env("RCH_SHIM_REAL_TOOL", selected);
         }
-        run_shim_decision(&fixture, &mut command, false);
+        let response = run_shim_decision(&fixture, &mut command, true);
+        assert_eq!(response["data"]["action"], "controller");
+        assert_eq!(
+            response["data"]["effective_policy"]["workload_base"],
+            "node"
+        );
     }
     run_shim_decision(
         &fixture,
@@ -2308,7 +2313,7 @@ fn generic_shim_planner_failures_preserve_remote_policy() {
 }
 
 #[test]
-fn generic_node_leading_options_are_guarded_without_changing_argv() {
+fn generic_node_test_options_refuse_local_fallback_and_preserve_ordinary_argv() {
     let fixture = Fixture::new();
     let executable = generic_tool_witness(&fixture);
     let tools = executable.parent().unwrap();
@@ -2358,26 +2363,19 @@ fn generic_node_leading_options_are_guarded_without_changing_argv() {
             let output = fixture.run(&mut command, b"");
             assert_eq!(
                 output.status.code(),
-                Some(17),
+                Some(1),
                 "{entry}/{args:?}: {:?}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert_eq!(
-                fs::read(&guard).unwrap(),
-                b"1",
-                "Node test options must enter guarded verification: {entry}/{args:?}"
+            assert!(output.stdout.is_empty());
+            assert!(!guard.exists());
+            assert_eq!(fs::read(&calls).unwrap_or_default().len(), before);
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("guarded local fallback is not authorized")
             );
-            let expected: Vec<u8> = args
-                .iter()
-                .flat_map(|arg| arg.as_bytes().iter().copied().chain([0]))
-                .collect();
-            assert_eq!(output.stdout, expected);
-            assert!(output.stderr.ends_with(b"owned-tool-error"));
-            assert_eq!(fs::read(&calls).unwrap().len(), before + 1);
-            fixture.assert_guard_reclaimed();
-            // This fixture has no shared-workspace mapping, so strict mode
-            // must return the existing permanent pre-admission refusal (1),
-            // not the retryable worker-unavailable code (103) or a local launch.
+            // An explicit remote requirement must retain the same no-start
+            // refusal, even when permissive fallback was configured.
             let refused = fixture.run(command.env("RCH_REQUIRE_REMOTE", "1"), b"");
             assert_eq!(
                 refused.status.code(),
@@ -2395,8 +2393,42 @@ fn generic_node_leading_options_are_guarded_without_changing_argv() {
                 "{reason}"
             );
             assert!(refused.stdout.is_empty());
-            assert_eq!(fs::read(&calls).unwrap().len(), before + 1);
+            assert_eq!(fs::read(&calls).unwrap_or_default().len(), before);
         }
+    }
+    let args = [
+        "--import",
+        "setup with spaces.mjs",
+        "app.js",
+        "literal ; $HOME",
+        "",
+    ];
+    for entry in ["dispatch", "ci"] {
+        let before = fs::read(&calls).unwrap_or_default().len();
+        let mut command = fixture.command();
+        if entry == "dispatch" {
+            command.args(["shim", "dispatch", "--tool", "node", "--"]);
+        } else {
+            command.args(["ci", "--", "node"]);
+        }
+        let output = fixture.run(
+            command
+                .args(args)
+                .env("PATH", &path)
+                .env("RCH_SHIM_REAL_TOOL", &executable)
+                .env("RUN_RECORD", &calls)
+                .env("GUARD_RECORD", &guard),
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(17));
+        let expected: Vec<u8> = args
+            .iter()
+            .flat_map(|arg| arg.as_bytes().iter().copied().chain([0]))
+            .collect();
+        assert_eq!(output.stdout, expected);
+        assert!(output.stderr.ends_with(b"owned-tool-error"));
+        assert_eq!(fs::read(&guard).unwrap(), b"0");
+        assert_eq!(fs::read(&calls).unwrap().len(), before + 1);
     }
 }
 
@@ -2564,7 +2596,7 @@ fn rtk_build_refusal_never_executes_on_controller_in_remote_required_policy() {
 }
 
 #[test]
-fn authored_rtk_retains_controller_accessible_raw_logs_on_failure() {
+fn authored_rtk_build_retains_local_raw_logs_but_tests_refuse_local_fallback() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     let native = fixture.root.join("native-tools");
@@ -2577,13 +2609,26 @@ fn authored_rtk_retains_controller_accessible_raw_logs_on_failure() {
     let result = fixture.root.join("rtk.json");
     let path =
         std::env::join_paths([native.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let refused = fixture.run(
+        fixture
+            .exec()
+            .env("PATH", &path)
+            .args(["--", "rtk", "go", "test"]),
+        b"",
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("guarded local fallback is not authorized")
+    );
     let output = fixture.run(
         fixture
             .exec()
             .env("PATH", path)
             .arg("--json-result")
             .arg(&result)
-            .args(["--", "rtk", "go", "test"]),
+            .args(["--", "rtk", "go", "build"]),
         b"",
     );
     assert_eq!(

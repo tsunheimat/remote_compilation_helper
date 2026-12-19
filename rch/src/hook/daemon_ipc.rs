@@ -398,10 +398,13 @@ fn unresolved_toolchain_refusal(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectionQueryIntent {
+pub(super) enum SelectionQueryIntent {
     Admit,
     ColdRetry,
     Preview,
+    /// Only run_exec's already-proven, allowlisted shared test may select its
+    /// runtime on its singleton mapped worker. This is not a wire/caller flag.
+    WorkerTest,
 }
 
 /// Query the daemon for a worker (reserves slots and opens a durable build).
@@ -574,7 +577,7 @@ pub(crate) async fn query_admission_preview(
 }
 
 #[allow(clippy::too_many_arguments)] // Command routing query wires many independent fields.
-async fn query_daemon_with_mode(
+pub(super) async fn query_daemon_with_mode(
     socket_path: &str,
     project: &str,
     cores: u32,
@@ -603,7 +606,15 @@ async fn query_daemon_with_mode(
     } else if isolated_source {
         anyhow::bail!("isolated source selection requires an explicit staging topology");
     }
-    if let Some(refusal) = unresolved_toolchain_refusal(toolchain, required_runtime) {
+    if intent == SelectionQueryIntent::WorkerTest {
+        anyhow::ensure!(
+            job_mode
+                && preferred_workers.len() == 1
+                && toolchain.is_none()
+                && required_runtime == RequiredRuntime::Rust,
+            "worker-resolved test selection requires one mapped worker and Rust runtime admission"
+        );
+    } else if let Some(refusal) = unresolved_toolchain_refusal(toolchain, required_runtime) {
         return Ok(refusal);
     }
     if let Some(environment) = remote_environment {
@@ -1718,6 +1729,112 @@ mod bounded_ipc_tests {
         }
         let info = ToolchainInfo::new("nightly", Some("2026-08-31\n".into()), "");
         assert!(unresolved_toolchain_refusal(Some(&info), RequiredRuntime::Rust).is_some());
+    }
+
+    #[tokio::test]
+    async fn worker_test_selection_retains_rust_capability_and_exact_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("worker-test.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let workers = [WorkerId::new("test-owner")];
+        // Ordinary/explicit-job callers still require their selected compiler.
+        let refused = query_daemon(
+            path.to_str().unwrap(),
+            "project",
+            1,
+            0,
+            "cargo test",
+            None,
+            RequiredRuntime::Rust,
+            CommandPriority::Normal,
+            0,
+            None,
+            Some("wrapper"),
+            false,
+            &workers,
+            true,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(refused.reason, SelectionReason::SelectionError(reason)
+            if reason.starts_with("client_toolchain_unresolved:"))
+        );
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut request = String::new();
+            BufReader::new(reader)
+                .read_line(&mut request)
+                .await
+                .unwrap();
+            assert!(request.contains("&runtime=rust"), "{request}");
+            assert!(request.contains("&worker=test-owner"), "{request}");
+            assert!(request.contains("&job_mode=1"), "{request}");
+            assert!(!request.contains("&toolchain="), "{request}");
+            writer.write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"worker\":null,\"reason\":\"no_workers_configured\"}").await.unwrap();
+        };
+        let client = query_daemon_with_mode(
+            path.to_str().unwrap(),
+            "project",
+            1,
+            0,
+            "cargo test",
+            None,
+            RequiredRuntime::Rust,
+            CommandPriority::Normal,
+            0,
+            None,
+            Some("wrapper"),
+            false,
+            &workers,
+            true,
+            &[],
+            None,
+            SelectionQueryIntent::WorkerTest,
+            None,
+            false,
+        );
+        let (response, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            response.unwrap().reason,
+            SelectionReason::NoWorkersConfigured
+        );
+        for requested in [Vec::new(), vec![WorkerId::new("one"), WorkerId::new("two")]] {
+            assert!(
+                query_daemon_with_mode(
+                    path.to_str().unwrap(),
+                    "project",
+                    1,
+                    0,
+                    "cargo test",
+                    None,
+                    RequiredRuntime::Rust,
+                    CommandPriority::Normal,
+                    0,
+                    None,
+                    Some("wrapper"),
+                    false,
+                    &requested,
+                    true,
+                    &[],
+                    None,
+                    SelectionQueryIntent::WorkerTest,
+                    None,
+                    false,
+                )
+                .await
+                .is_err()
+            );
+        }
     }
 
     #[tokio::test]

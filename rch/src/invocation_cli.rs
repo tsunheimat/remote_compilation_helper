@@ -291,12 +291,13 @@ fn resolved_shim_tool(tool: &str) -> Result<PathBuf> {
 /// Classify before applying placement policy: an excluded workload still needs
 /// controller admission. The hook's policy-filtered rewrite is not this decision.
 async fn shim_is_workload(tool: &str, args: &[OsString]) -> Result<bool> {
-    if args
+    anyhow::ensure!(
+        args.iter().all(|arg| !arg.as_encoded_bytes().contains(&0)),
+        "RCH shim classification requires argv without NUL; workload not started"
+    );
+    let informational = args
         .first()
-        .is_some_and(|arg| matches!(arg.to_str(), Some("--version" | "-V" | "--help" | "-h")))
-    {
-        return Ok(false);
-    }
+        .is_some_and(|arg| matches!(arg.to_str(), Some("--version" | "-V" | "--help" | "-h")));
     let utf8_args = args
         .iter()
         .map(|arg| arg.to_str())
@@ -307,6 +308,9 @@ async fn shim_is_workload(tool: &str, args: &[OsString]) -> Result<bool> {
             source.len() <= 65_536 && !source.contains('\0'),
             "RCH shim classification requires at most 65536 quoted UTF-8 bytes without NUL; workload not started"
         );
+        if informational {
+            return Ok(false);
+        }
         let command = CommandSpec::Argv(
             std::iter::once(tool.to_owned())
                 .chain(arguments.iter().map(|arg| (*arg).to_owned()))
@@ -327,10 +331,7 @@ async fn shim_is_workload(tool: &str, args: &[OsString]) -> Result<bool> {
             let _ = (source, proof);
             Ok(false)
         }
-    } else if args
-        .first()
-        .is_some_and(|arg| matches!(arg.to_str(), Some("--version" | "-V" | "--help" | "-h")))
-    {
+    } else if informational {
         // Only a leading informational option permits opaque trailing argv.
         // The caller retains the original bytes; later help words cannot hide
         // a workload that cannot be represented by the planner.
@@ -651,6 +652,15 @@ mod tests {
                     .to_string()
                     .contains("without NUL")
             );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let args = vec![
+                OsString::from("--help"),
+                OsString::from_vec(b"opaque-\xff\0".to_vec()),
+            ];
+            assert!(shim_is_workload("node", &args).await.is_err());
         }
     }
 
