@@ -2,6 +2,22 @@
 
 > Guidelines for AI coding agents working in this Rust codebase.
 
+## Managed Linux fleet
+
+For code1, claude1, agy1 and agent-test, read the
+[deployment and rollback runbook](docs/runbooks/rch-fleet.md) first.
+Use `bash scripts/rch-fleet.sh audit` as matthew on claude1. The inventory in
+`scripts/rch-fleet.sh` covers four controller accounts and both worker identities.
+One host selector serves all its accounts. Keep the existing services, native
+approval, worker guards and PATH shims. Never add one daemon per profile, pin a
+hook to a release, run a user updater or reinstall an RCH PreToolUse handler there.
+
+Run test workloads only on agent-test. Require remote execution and inspect
+the receipt. A refusal or missing runtime needs investigation on the selected
+route. Do not retry tests locally or add a general shell/interpreter permission.
+Only an explicit deployment or rollback request authorizes the corresponding
+live operation. A repository change does not authorize a push or service restart.
+
 ---
 
 ## RULE 0 - THE FUNDAMENTAL OVERRIDE PREROGATIVE
@@ -287,39 +303,29 @@ If you aren't 100% sure how to use a third-party library, **SEARCH ONLINE** to f
 
 ## Remote Compilation Helper — This Project
 
-**This is the project you're working on.** RCH is a transparent compilation offloading system that intercepts compilation commands from AI coding agents and executes them on remote worker machines. It integrates with Claude Code's PreToolUse hook system, similar to [Destructive Command Guard (DCG)](https://github.com/Dicklesworthstone/destructive_command_guard).
+RCH offloads compilation and supported verification commands to remote workers. On the managed fleet, the shell reaches RCH through the command shims after native approval.
 
 ### What It Does
 
-Intercepts compilation commands (cargo build/test/clippy, gcc, clang, bun test/typecheck, make, etc.) and transparently offloads them to a fleet of remote workers (18 in `~/.config/rch/workers.toml` as of 2026-09: Contabo, OVH, Hetzner, one Windows box; `rch workers list` is authoritative). This prevents compilation storms from overwhelming the local machine when many agents run simultaneously.
+Use `rch workers list` under the invoking account to inspect its worker configuration. A shared machine can have different sockets and worker identities for each account.
 
 ### Key Differences from DCG
 
 | Aspect | DCG | RCH |
 |--------|-----|-----|
 | Purpose | Block dangerous commands | Redirect compilation commands |
-| Hook behavior | Deny and explain | Intercept, execute remotely, return artifacts |
+| Managed entry | Deny and explain | Route approved commands through PATH shims |
 | Agent awareness | Agent knows command was blocked | Agent is unaware of remote execution |
 | Output | JSON denial + colorful warning | Silent (artifacts appear locally) |
 
 ### Architecture
 
 ```
-Claude Code → PreToolUse Hook → RCH
-                                 ↓
-                            Is compilation?
-                           /           \
-                          No            Yes
-                          ↓              ↓
-                      Pass through   Select worker
-                                         ↓
-                                   Transfer code (rsync + zstd)
-                                         ↓
-                                   Execute remotely
-                                         ↓
-                                   Return artifacts
-                                         ↓
-                                   Silent success
+Native approval → PATH shim → RCH
+                               ├─ Ordinary command → local tool
+                               ├─ Disallowed test → refuse
+                               ├─ Approved test → agent-test → result and receipt
+                               └─ Build → configured worker and artifact policy
 ```
 
 ### Workspace Structure
@@ -645,7 +651,7 @@ Agent guidance:
 
 ### Key Design Decisions
 
-- **Fail-open philosophy** — if anything times out or errors, allow local execution rather than blocking
+- **Placement policy** — strict remote requests refuse on failure. Local fallback requires explicit policy support and a confirmed safe execution state.
 - **SIMD-accelerated keyword filter** using `memchr` for sub-millisecond command classification
 - **Two-phase classification** — quick keyword filter first, then full regex only for candidates
 - **Unix socket daemon communication** — minimal latency for hook → daemon IPC
@@ -893,12 +899,12 @@ Parse: `file:line:col` → location | 💡 → how to fix | Exit 0/1 → pass/fa
 
 RCH offloads `cargo build`, `cargo test`, `cargo clippy`, and other compilation commands to a fleet of remote workers (`rch workers list`) instead of building locally. This prevents compilation storms from overwhelming csd when many agents run simultaneously.
 
-**RCH is installed at `~/.local/bin/rch` and is hooked into Claude Code's PreToolUse automatically.** Most of the time you don't need to do anything if you are Claude Code — builds are intercepted and offloaded transparently.
+On the managed fleet use the configured account launcher. The same PATH shims serve Codex, Claude and ordinary shells. Use the [fleet runbook](docs/runbooks/rch-fleet.md) for deployment and verification.
 
 To manually offload a build:
 ```bash
 rch exec -- cargo build --release
-rch exec -- cargo test
+rch exec --require-remote -- cargo test
 rch exec -- cargo clippy
 ```
 
@@ -910,9 +916,7 @@ rch status                    # Overview of current state
 rch queue                     # See active/waiting builds
 ```
 
-If rch or its workers are unavailable, it fails open — builds run locally as normal.
-
-**Note for Codex/GPT-5.2:** Codex does not have the automatic PreToolUse hook, but you can (and should) still manually offload compute-intensive compilation commands using `rch exec -- <command>`. This avoids local resource contention when multiple agents are building simultaneously.
+Check the actual route. Explicit executable paths can bypass PATH shims. Use remote-only dispatch for tests and stop if the worker is unavailable.
 
 ---
 

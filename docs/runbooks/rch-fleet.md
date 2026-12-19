@@ -1,0 +1,218 @@
+# RCH managed fleet upgrades and rollback
+
+Run the [fleet script](../../scripts/rch-fleet.sh) from this repository as
+`matthew` on `u25-claude1`. The same script handles all four hosts. It
+operates on an existing managed installation and never creates a service.
+
+## Check first
+
+```bash
+bash scripts/rch-fleet.sh audit
+```
+
+Expect four `LIVE` rows with the same full Git revision, one `HASH` per
+installed executable, four `UNIT` rows and four frontend checks. Each `UNIT`
+shows service, PID, local UID, worker ID and start time in Unix seconds. Save
+the current revision and hashes for recovery. To compare with an expected
+version, append its full 40-character lowercase commit ID to `audit`.
+
+The source of truth is `hosts`, `inventory` and `account` in the script.
+There is one `/opt/rch/current` selector per machine and one controller per
+configured UID. Accounts share executables and keep their own sockets and
+credentials. No service is needed per client, shell, profile or revision.
+
+| Host | Account | Unit | Socket | Remote identity |
+| --- | --- | --- | --- | --- |
+| code1 | root | rchd | /run/rch/rch.sock | agent-test root |
+| code1 | matthew | rchd-matthew | /run/rch-matthew/rch.sock | agent-test matthew |
+| claude1 | matthew | rchd-claude1 | /run/rch-claude1/rch.sock | agent-test root |
+| u26-agy1 | root | rchd-agy1 | /run/rch-agy1/rch.sock | agent-test root |
+| agent-test | root and matthew | on demand | none | one shared rch-wkr |
+
+The root worker ID is spelled `agnet-test` in RCH. The SSH alias is
+`agent-test`. Matthew uses `agent-test-matthew` and stays UID 1000 on both
+ends. Keep the system storage guard and Matthew's isolated SSH entry in place.
+Replacing the outer `/usr/local/bin/rch-wkr` would skip the storage checks.
+
+## Upgrade a prepared release
+
+Use a trusted checkout of this tooling. The operator needs existing passwordless
+sudo on claude1 and the configured root SSH aliases for code1, u26-agy1 and
+agent-test. Host-key checking stays enabled. The hosts use Bash, GNU coreutils,
+systemd, jq, OpenBSD nc, ss and util-linux. No local test interpreter is needed.
+
+Set `REV` once to the approved **product** commit. A later documentation or
+operations commit can have a different ID. If the artifacts are missing,
+follow [Prepare inputs](#prepare-inputs) before proceeding.
+
+```bash
+read -r -p 'Approved full product commit: ' REV
+bash scripts/rch-fleet.sh deploy "$REV"
+```
+
+Without `--apply`, deploy and rollback only inspect. Compare `PIN` digests
+with the trusted build receipt. The plan checks the current installation and
+source artifacts. Compatibility of an incoming release on each destination
+is checked during staging before any switch. When the deployment and its four
+targets are authorized, run this one command.
+
+```bash
+bash scripts/rch-fleet.sh deploy "$REV" --apply
+```
+
+1. The script checks all four controllers, stops if any work is pending,
+   and copies the necessary executables through SSH.
+   Code1 gets `rch`, `rchd` and `rch-wkr`. Claude1 and agy1 get the first two.
+   Agent-test gets only `rch-wkr`. Existing different bytes at a release path
+   cause a refusal. No old releases are pruned.
+2. Each file under `/opt/rch/releases/<commit>/bin` must be root-owned,
+   executable and readable by its intended UID. The check includes the embedded
+   commit, SHA-256, version output and the candidate CLI's shim status. Keep
+   release and bin directories at 0755 even under a private umask.
+3. Four short-lived [maintenance helpers](../../scripts/rch-fleet-lease.rs)
+   acquire restart admission from the expected daemon PIDs. They check active,
+   queued and orphaned builds, client leases, process birth and owner tokens.
+   They renew while held and release their own admission on abort. If a session
+   breaks, check admission before trying again. The helper has a five-minute limit.
+4. The script switches the worker first and then the three controllers. Each
+   symlink change is atomic on that host. The four changes are **not** a
+   distributed transaction. Each systemd unit restarts separately after the
+   previous replacement is ready and at least two seconds have elapsed.
+   Starting controllers in the same second can produce identical remote build
+   IDs and `RCH_SCOPED_LAUNCH_ALREADY_OWNED`. Keep clocks synchronized.
+5. It waits for healthy workers, repeats the audit and dispatches one remote
+   identity job per account. Expect four `RECEIPT` paths, the remote hostname
+   `u25-agent-test`, expected UID, shared project directory, exit zero and
+   `VERIFIED` with the chosen revision. Each receipt must name the expected
+   worker and show `remote`, `completed` and remote exit 0.
+
+An already active deploy exits without switching or running jobs. Use `audit`
+for a read-only check. To repeat the four small remote jobs after recovery,
+use the following only with permission to run that verification.
+
+```bash
+bash scripts/rch-fleet.sh verify "$REV" --apply
+```
+
+## If a step fails
+
+| Finding | Action |
+| --- | --- |
+| Busy, missing ownership data or a different maintenance owner | Wait for natural drain. Inspect `rch daemon admission status --json` and `rch status --jobs` as the affected account. Never cancel work or remove a socket to pass this check. |
+| Hash, ownership, executable or ABI mismatch | Stop before cutover. Compare the approved artifacts and access under the target UID. Do not overwrite a retained binary or reuse an unverified directory. |
+| Candidate shim mismatch | The routine upgrade stops. Review the new templates and plan an account-scoped migration. Keep existing real tools, hook removals and native approval. Do not run a blanket installer. |
+| Partial switch or unexpected PID | Inspect `readlink -e /opt/rch/current`, `systemctl show UNIT -p MainPID -p ExecStart` and the executable under `/proc/PID/exe` on every affected host. No automatic rollback runs. |
+| An inactive unit or inaccessible admission socket | The rollout cannot safely obtain a lease. Use the matching [supervisor recovery procedure](daemon-restart.md#recover-through-the-matching-supervisor) with separate authority for that intervention. |
+| Worker waiting to rejoin | Check `rch workers list --json` for backoff and [automatic recovery](worker-recovery.md). A successful SSH probe alone cannot clear it. Allow the confirmation probes and canary to finish, then verify. |
+| Matthew unavailable | Check the dedicated Go tree under `/opt/rch/code1-matthew`, private mounts under `/var/lib/rch-worker/matthew` and the 0700 work root `/srv/remote-test/work/rch-matthew`. Keep pressure admission before the UID namespace and at workload launch. Never substitute root. |
+
+## Roll back to a retained release
+
+Use the full commit recorded by the last successful audit. Rollback targets
+the whole fleet and requires the retained files on **every** host. Its plan
+allows mixed current revisions and checks the destination binaries and shims.
+It still requires responsive, idle daemons and working admission. It does not
+restore old hooks, settings, credentials, or per-user binaries. A pre-migration
+version may be incompatible with the installed shims.
+
+```bash
+read -r -p 'Previously verified full commit: ' PREVIOUS
+bash scripts/rch-fleet.sh rollback "$PREVIOUS"
+```
+
+Compare every `PIN` to the saved release hashes. After authorization for the
+rollback, run the command below. It performs the staggered restarts and remote
+checks even when selectors already name that release, so it can recover from
+a switch that stopped before all processes restarted.
+
+```bash
+bash scripts/rch-fleet.sh rollback "$PREVIOUS" --apply
+```
+
+## Prepare inputs
+
+These are release preparation steps on **agent-test**. They require permission
+to stage the files. Neither an audit nor a checkout stages them. Use the project's
+DSR release procedure and verified outputs for the approved commit. Do not
+dispatch GitHub Actions. Keep the product binaries together from one build,
+using `wrapper-release` for `rch` and `daemon-release` for `rchd` and `rch-wkr`.
+The full commit must be embedded. A matching semantic version alone is insufficient.
+
+Prepare the short-lived operator helper once per change to its source. Its
+directory is keyed by the source file's SHA-256. A different checkout cannot
+silently reuse a helper built from older source. Use the verified Linux nightly
+compiler from the build environment. It needs Unix peer credentials and no
+third-party Rust packages. As root on agent-test, in the trusted tooling checkout,
+set `RUSTC` to that compiler's absolute path. The example stages a new helper
+directory and refuses to replace an existing one.
+
+```bash
+(
+  set -euo pipefail
+  test "$(hostname)" = u25-agent-test
+  test "$(id -u)" = 0
+  umask 022
+  src=scripts/rch-fleet-lease.rs
+  mkdir -p /opt/rch/maintenance
+  dst=/opt/rch/maintenance/$(sha256sum "$src" | cut -d' ' -f1)
+  test ! -e "$dst"
+  work=$(mktemp -d /opt/rch/.maintenance.XXXXXXXX)
+  "${RUSTC:?absolute path to the approved nightly rustc}" --edition 2024 -D warnings \
+    -C opt-level=2 -C strip=symbols "$src" -o "$work/fleet-lease"
+  test "$dst" = "/opt/rch/maintenance/$(sha256sum "$src" | cut -d' ' -f1)"
+  (cd "$work" && sha256sum fleet-lease > SHA256SUMS)
+  mv -nT "$work" "$dst"
+  test ! -e "$work"
+)
+```
+
+For each release, set `REV` to its approved commit and `BUNDLE` to the
+verified output directory on agent-test. Supply the approved `SHA256SUMS`
+with three plain `sha256sum` lines using bare file names. Keep these inputs
+unchanged through cutover. Checksums detect drift. The operator verifies
+provenance against the build receipt before staging.
+
+```bash
+(
+  set -euo pipefail
+  test "$(hostname)" = u25-agent-test
+  test "$(id -u)" = 0
+  [[ $REV =~ ^[0-9a-f]{40}$ && $BUNDLE == /* ]]
+  umask 022
+  dir=/opt/rch/incoming
+  mkdir -p "$dir"
+  test ! -e "$dir/$REV"
+  work=$(mktemp -d "$dir/.release.XXXXXXXX")
+  install -m 0755 "$BUNDLE"/{rch,rchd,rch-wkr} "$work/"
+  install -m 0644 "$BUNDLE/SHA256SUMS" "$work/"
+  (cd "$work" && sha256sum --strict --check SHA256SUMS)
+  mv -nT "$work" "$dir/$REV"
+  test ! -e "$work"
+)
+```
+
+## What the checks cover
+
+The frontend audit checks the three launchers' system links, four accounts'
+startup files, nine retired RCH registrations and a controlled PATH with 20
+generic shims plus Cargo and Clippy. The December 2026 migration used generic-4
+and Cargo 16. Claude1 deliberately leaves its native rustup toolchains
+unwrapped. On agy1 a native RTK may be absent. Existing client sessions can
+cache old environment or hook data. Check a fresh shell and native approval
+when changing an entry point.
+
+Tests run only on agent-test. Use the approved launcher and an intercepted
+command, keep the project cwd and venv intent, and inspect the remote receipt.
+An absolute executable path can bypass PATH shims. For the original CodePier
+case follow the [RTK checks](../guides/configuration.md#literal-rtk-test-workloads-after-native-approval)
+from code1 root. Confirm `action=controller`, `workload_base=pytest`,
+`workload_permitted=true`, `force_remote=true` and `allow_local_fallback=false`
+before any authorized test. Keep the existing allowlist and add only the
+approved workload. The other accounts do not inherit root's pytest grant.
+A missing runtime on agent-test is a remote failure. Normal non-test commands
+can stay local. The identity probes do not run a project's tests.
+
+To check the coordinator itself on agent-test, run
+`bash scripts/tests/rch-fleet-coordinator.sh scripts/rch-fleet.sh`. It uses
+an isolated namespace and simulated maintenance channels to exercise the order,
+timing and failure paths. It never contacts production controllers.

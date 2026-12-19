@@ -1,5 +1,13 @@
 # rch — Remote Compilation Helper
 
+> **Managed installation on code1, claude1, agy1 and agent-test**
+>
+> Start with the [four-host upgrade and rollback guide](docs/runbooks/rch-fleet.md).
+> Run `bash scripts/rch-fleet.sh audit` from claude1 to check all four accounts.
+> These hosts share a release through `/opt/rch/current` on each machine.
+> Keep the existing systemd units, worker guards and PATH shims. Skip the
+> standalone installer, per-user updates and hook setup below on this fleet.
+
 <div align="center">
   <img src="rch_illustration.webp" alt="rch - Remote Compilation Helper for AI coding agents">
 </div>
@@ -34,7 +42,7 @@ curl -fsSL -A 'remote_compilation_helper-installer' "https://raw.githubuserconte
 
 **Problem**: Many concurrent AI agents can saturate local CPU and make your workstation unusable.
 
-**Solution**: RCH runs as a Claude Code PreToolUse hook, classifies build-like commands in milliseconds, executes them on remote workers, and returns artifacts/output as if they ran locally.
+**Solution**: RCH classifies commands, selects a worker and returns results to the calling shell. On the [managed fleet](docs/runbooks/rch-fleet.md), the client handles approval first. PATH shims then route recognized, permitted tests to agent-test. Standalone installations can use different integrations.
 
 **Design constraint**: Ordinary compiler offload is fail-open where policy permits. Strict-remote, dispatcher, and explicit workspace contracts can instead refuse execution. General verification uses a guarded local fallback only on authorized no-start paths; it does not replay an uncertain remote attempt.
 
@@ -245,7 +253,8 @@ separate ownership contract and are refused.
 Agent Shell / Claude Code
         |
         v
-PreToolUse Hook -> rch (classifier + hook protocol)
+PATH shim after native approval -> rch (managed fleet)
+or a separately configured standalone integration
         |
         v
       rchd (daemon)
@@ -358,7 +367,10 @@ rch init
 6. Hook installation
 7. Validation build
 
-### Manual Path
+### Manual Path for standalone installations
+
+The [managed fleet](docs/runbooks/rch-fleet.md) already has its own accounts,
+supervisors and launchers. Leave the RCH PreToolUse handlers retired there.
 
 ```bash
 # 1) configure workers
@@ -379,7 +391,7 @@ rch daemon start
 # 3) verify workers
 rch workers probe --all
 
-# 4) install hook
+# 4) optional hook for a standalone client that uses this integration
 rch hook install
 
 # 5) check posture
@@ -1262,6 +1274,7 @@ disk_gb_per_slot = 10.0
 # disk_critical_ratio_cap_gb = 25.0
 
 [self_healing]
+# Standalone example. Both values stay false on the managed fleet.
 hook_starts_daemon = true
 daemon_installs_hooks = true
 

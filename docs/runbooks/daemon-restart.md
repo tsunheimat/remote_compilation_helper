@@ -1,5 +1,10 @@
 # Runbook: Daemon Restart
 
+> **code1, claude1, agy1 and agent-test** use the
+> [managed fleet runbook](rch-fleet.md). Their systemd units and per-host
+> selectors require a coordinated upgrade. Skip the standalone restart and
+> update commands below on these machines.
+
 ## When to Restart
 
 Restart the daemon when:
@@ -143,6 +148,9 @@ rch workers probe --all
 ```
 
 ### After RCH Upgrade
+
+Use this example only for a standalone installation. The managed fleet must
+stagger systemd starts to prevent remote build ID collisions.
 
 ```bash
 # Update RCH
