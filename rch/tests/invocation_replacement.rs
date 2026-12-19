@@ -2202,8 +2202,8 @@ fn generic_shim_planner_failures_preserve_remote_policy() {
         ("hybrid", Some("1"), true, true),
         ("dispatcher", None, true, true),
         ("hybrid", None, false, true),
-        ("hybrid", None, true, false),
-        ("dispatcher", Some("0"), true, false),
+        ("hybrid", None, true, true),
+        ("dispatcher", Some("0"), true, true),
     ] {
         fixture.configure(role, allow_fallback);
         let before = fs::read(&calls).unwrap_or_default();
@@ -2252,9 +2252,25 @@ fn generic_shim_planner_failures_preserve_remote_policy() {
         assert!(!fixture.root.join("state/job-leases").exists());
     }
 
+    // Existing permissive native-build fallback remains separate from tests.
+    fixture.configure("hybrid", true);
+    let build = fixture.run(
+        fixture
+            .command()
+            .args(["shim", "dispatch", "--tool", "go", "--", "build", "./..."])
+            .env("RCH_SHIM_REAL_TOOL", &executable)
+            .env("PATH", &tools)
+            .env("RCH_INTERNAL_TEST_PLANNER_FAULT", "simulated-shim-fault")
+            .env("RUN_RECORD", &calls)
+            .env("GUARD_RECORD", &guard),
+        b"",
+    );
+    assert_eq!(build.status.code(), Some(17));
+    assert_eq!(build.stdout, b"build\0./...\0");
+
     // Unknown policy is not permission to execute either.
     fs::write(fixture.root.join("config/config.toml"), "[general\ninvalid").unwrap();
-    let before = fs::read(&calls).unwrap();
+    let before = fs::read(&calls).unwrap_or_default();
     let invalid = fixture.run(
         fixture
             .command()
@@ -2269,7 +2285,7 @@ fn generic_shim_planner_failures_preserve_remote_policy() {
     assert!(!invalid.status.success());
     assert!(invalid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("refusing local execution"));
-    assert_eq!(fs::read(&calls).unwrap(), before);
+    assert_eq!(fs::read(&calls).unwrap_or_default(), before);
 
     // Negative classification succeeds in-process without python3 on PATH.
     fixture.configure("hybrid", true);

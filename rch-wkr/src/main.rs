@@ -63,6 +63,9 @@ enum Commands {
     /// Validate a selected runtime without starting the workload or a helper interpreter.
     #[command(hide = true)]
     ValidateRuntime { request: String },
+    /// Resolve lexical test-runtime intent entirely on this worker.
+    #[command(hide = true)]
+    ResolveRuntime { request: String },
     /// Retain previous declared job outputs and create fresh empty result dirs.
     /// Reads a versioned JSON preparation request from stdin; never deletes data.
     #[command(hide = true)]
@@ -586,6 +589,12 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     let cli = Cli::parse();
+    if let Commands::ResolveRuntime { request } = &cli.command {
+        anyhow::ensure!(request.len() <= 32_768, "runtime request exceeds bound");
+        let request: rch_common::invocation::RuntimeRequest = serde_json::from_str(request)?;
+        println!("{}", serde_json::to_string(&request.resolve()?)?);
+        return Ok(());
+    }
     if let Commands::ValidateRuntime { request } = &cli.command {
         anyhow::ensure!(
             request.len() <= 32_768,
@@ -1059,7 +1068,9 @@ async fn run_worker(cli: Cli) -> Result<()> {
             println!("OK");
             Ok(())
         }
-        Commands::RuntimeProbe { .. } | Commands::ValidateRuntime { .. } => {
+        Commands::RuntimeProbe { .. }
+        | Commands::ValidateRuntime { .. }
+        | Commands::ResolveRuntime { .. } => {
             anyhow::bail!("runtime-probe requires the bounded control entry point")
         }
         Commands::Info => {

@@ -5146,15 +5146,25 @@ pub async fn run_exec(
         && !job
         && !clean_overlay
         && base.is_none()
-        && command_parts.first().is_some_and(|command| {
-            Path::new(command)
-                .file_name()
-                .and_then(|name| name.to_str())
-                == Some("rtk")
-        }) {
+        && (semantic::prove_workload(&rch_common::invocation::CommandSpec::Argv(
+            command_parts.clone(),
+        ))
+        .ok()
+        .flatten()
+        .is_some_and(|proof| proof.is_test)
+            || command_parts.first().is_some_and(|command| {
+                Path::new(command)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    == Some("rtk")
+            })) {
+        let (cwd, command) = crate::invocation_cli::normalize_go_cwd(
+            std::env::current_dir()?,
+            rch_common::invocation::CommandSpec::Argv(command_parts.clone()),
+        )?;
         let options = InvocationOptions {
-            command: rch_common::invocation::CommandSpec::Argv(command_parts.clone()),
-            cwd: std::env::current_dir()?,
+            command,
+            cwd,
             env: Default::default(),
             timeout_seconds: None,
             interactive: false,
@@ -5163,8 +5173,12 @@ pub async fn run_exec(
             json_result: None,
             selected_runtime: None,
         };
-        if semantic_plan(&options.shell_command()).await?.is_some()
-            && transfer_orchestration::uses_rtk(&options)?
+        if semantic::prove_workload(&options.command)
+            .ok()
+            .flatten()
+            .is_some_and(|proof| proof.is_test)
+            || (semantic_plan(&options.shell_command()).await?.is_some()
+                && transfer_orchestration::uses_rtk(&options)?)
         {
             Some(options)
         } else {
@@ -5330,15 +5344,15 @@ async fn run_exec_inner(
     // A per-call requirement never mutates inherited environment and cannot
     // be cancelled by local-only project configuration. Unlike the general
     // shared transport guard, it also forbids the authorized no-start fallback.
-    let caller_requires_remote = caller_requires_remote
-        || inline_remote_program(&command).is_some()
-        || (!explicit_job
-            && invocation.as_ref().is_some_and(|options| {
-                semantic::prove_workload(&options.command)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|proof| proof.selected_runtime)
-            }));
+    let proven_test = !explicit_job
+        && invocation.as_ref().is_some_and(|options| {
+            semantic::prove_workload(&options.command)
+                .ok()
+                .flatten()
+                .is_some_and(|proof| proof.is_test)
+        });
+    let caller_requires_remote =
+        caller_requires_remote || inline_remote_program(&command).is_some() || proven_test;
     let require_remote = exec_requires_remote()
         || caller_requires_remote
         || clean_overlay
@@ -5766,7 +5780,11 @@ async fn run_exec_inner(
         |key| std::env::var(key).ok(),
     )
     .map_err(anyhow::Error::msg)?;
-    let toolchain = if required_runtime.needs_rust_toolchain()
+    let toolchain = if proven_test && shared {
+        // The selected worker owns its installed test tools. No controller
+        // rustup/rustc discovery is a prerequisite for a shared test command.
+        None
+    } else if required_runtime.needs_rust_toolchain()
         && !shared
         && let Some(version) = config.compilation.native_toolchain.as_deref()
     {
@@ -5835,6 +5853,14 @@ async fn run_exec_inner(
                 "requested workers do not have a shared workspace mapping for this cwd"
             );
         }
+    }
+    if proven_test {
+        preferred_workers.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        preferred_workers.dedup();
+        anyhow::ensure!(
+            preferred_workers.len() == 1,
+            "test routing requires exactly one configured shared worker (or an explicit mapped --worker); no worker diversion is allowed"
+        );
     }
     let durable_lease = DurableLeaseWriter::create(
         &command,
@@ -6497,6 +6523,7 @@ async fn run_exec_inner(
         // If it changed since learning, obtain a NEW, fully funded reservation;
         // never increase the worker's allowance behind durable admission's back.
         if let Err(error) = result.as_ref()
+            && !proven_test
             && (!source_content_receipt
                 || error.is::<transfer_orchestration::ColdDiskPreparationRequired>())
             && let Some(cold_gib) =

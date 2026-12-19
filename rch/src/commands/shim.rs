@@ -95,7 +95,7 @@ use crate::ui::theme::StatusIndicator;
 ///
 /// `15` preserves strict missing-router and explicit remote-only policy across
 /// the native frontend, local hints, and the expanded Cargo routing grammar.
-const SHIM_VERSION: &str = "15";
+const SHIM_VERSION: &str = "16";
 
 /// Marker line embedded in the generated shim, used to recognize an rch-managed
 /// file (vs. a hand-rolled or unrelated `cargo` on `PATH`) and read its version.
@@ -509,6 +509,12 @@ resolve_real() {{
 # here is the only reliable cap. An explicitly-set CARGO_BUILD_JOBS always wins;
 # tune the default with RCH_LOCAL_MAX_JOBS.
 exec_local() {{
+  case "$rch_subcommand" in
+    test|t|nextest|bench)
+      if [ "$rch_shim_owned_bypass" != 1 ] && [ "$rch_shim_build" = 1 ] && [ "$rch_shim_required" = 1 ]; then
+        rch_shim_refuse 'test command requires remote execution'
+      fi ;;
+  esac
   if [ "$rch_shim_owned_bypass" != 1 ] && [ "$rch_shim_build" = 1 ] && [ "$rch_shim_requested" = 1 ]; then
     rch_shim_refuse 'local Cargo placement conflicts with RCH_REQUIRE_REMOTE'
   fi
@@ -623,7 +629,9 @@ manifest_unreachable() {{
   return 1
 }}
 case "$rch_subcommand" in
-  build|b|test|t|check|c|clippy|bench|doc|nextest|run|r|zigbuild|xwin)
+  test|t|nextest|bench)
+    {offload} ;;
+  build|b|check|c|clippy|doc|run|r|zigbuild|xwin)
     manifest_unreachable "$@" && exec_local "$@"
     {offload} ;;
   package|publish)
@@ -664,7 +672,7 @@ pub const GENERIC_TOOLS: &[&str] = &[
     "playwright",
     "vite",
 ];
-const GENERIC_SHIM_VERSION: &str = "3";
+const GENERIC_SHIM_VERSION: &str = "4";
 const USER_TOOL_WRAP_VERSION: &str = "2";
 const USER_TOOL_WRAP_MARKER: &str = "# rch-user-tool-wrap-version:";
 
@@ -734,7 +742,7 @@ resolve_real() {{
   printf '%s\n' 'rch shim: no real {tool} executable found outside managed/legacy shim paths' >&2
   exit 127
 }}
-resolve_real"##,
+"##,
         marker = SHIM_MARKER,
         version = GENERIC_SHIM_VERSION,
     ) + &format!(
@@ -742,14 +750,15 @@ resolve_real"##,
 # A bypass is scoped to RCH's execution/fallback, not ordinary python/node
 # launchers: children of those launchers must still reach the dispatcher.
 if [ "${{RCH_SHIM_BYPASS:-}}" = 1 ]; then
+  resolve_real
   exec "$REAL" "$@"
 fi
 if ! command -v rch >/dev/null 2>&1; then
   printf '%s\n' 'rch shim: RCH is unavailable; cannot classify or guard local execution (explicit override: RCH_SHIM_BYPASS=1)' >&2
   exit 127
 fi
-RCH_SHIM_REAL_TOOL=$REAL
-export RCH_SHIM_REAL_TOOL
+RCH_SHIM_INVOKED_AS=$0
+export RCH_SHIM_INVOKED_AS
 exec rch shim dispatch --tool {tool} -- "$@"
 "##
     ))
@@ -2527,6 +2536,10 @@ pub(crate) fn multicall_entrypoint() -> Option<i32> {
         if owned_bypass || (requested_bypass && !require_remote) {
             exec_local_cargo_native(&rest);
         }
+        let test_subcommand = matches!(
+            find_cargo_subcommand(&rest),
+            Some("test" | "t" | "nextest" | "bench")
+        );
         let known_build = matches!(
             find_cargo_subcommand(&rest),
             Some(
@@ -2582,8 +2595,10 @@ pub(crate) fn multicall_entrypoint() -> Option<i32> {
             }
             return Some(1);
         }
-        if local_hint || !offload || missing_manifest {
-            if explicit_remote == Some(true) && (known_build || offload || script) {
+        if local_hint || !offload || (missing_manifest && !test_subcommand) {
+            if (explicit_remote == Some(true) && (known_build || offload || script))
+                || (test_subcommand && require_remote && (offload || script))
+            {
                 eprintln!("rch shim: remote required; refusing local Cargo placement");
                 return Some(103);
             }
@@ -2663,14 +2678,14 @@ pub(crate) fn multicall_entrypoint() -> Option<i32> {
     }
 
     if GENERIC_TOOLS.contains(&name) {
-        let real = match resolve_real_generic_tool(name, Some(&argv0)) {
-            Ok(path) => path,
-            Err(err) => {
-                eprintln!("{err}");
-                return Some(127);
-            }
-        };
         if std::env::var_os("RCH_SHIM_BYPASS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let real = match resolve_real_generic_tool(name, Some(&argv0)) {
+                Ok(path) => path,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return Some(127);
+                }
+            };
             let err = std::process::Command::new(&real).args(&rest).exec();
             eprintln!("rch shim: failed to exec {}: {err}", real.display());
             return Some(127);
@@ -2679,7 +2694,7 @@ pub(crate) fn multicall_entrypoint() -> Option<i32> {
             let err = std::process::Command::new(exe)
                 .args(["shim", "dispatch", "--tool", name, "--"])
                 .args(&rest)
-                .env("RCH_SHIM_REAL_TOOL", &real)
+                .env("RCH_SHIM_INVOKED_AS", &argv0)
                 .exec();
             eprintln!("rch shim: failed to dispatch {name}: {err}");
         }
@@ -2775,16 +2790,16 @@ mod tests {
         ]);
         args.push(std::ffi::OsString::from_vec(b"raw-\xff".to_vec()));
         for tool in GENERIC_TOOLS {
-            let (root, mut command) = generic_sandbox(
+            let (_root, mut command) = generic_sandbox(
                 tool,
                 Some("#!/bin/sh\nprintf '%s\\0' \"$RCH_SHIM_REAL_TOOL\" \"$@\"\nexit 103\n"),
             );
             let output = output_retrying_text_busy(command.args(&args));
             assert_eq!(output.status.code(), Some(103), "{tool}: {output:?}");
             let fields = recorded_fields(&output);
-            assert_eq!(
-                fields[0],
-                root.join("real").join(tool).as_os_str().as_bytes()
+            assert!(
+                fields[0].is_empty(),
+                "dispatch must not require local tool resolution"
             );
             assert_eq!(
                 &fields[1..6],
@@ -2843,12 +2858,14 @@ mod tests {
     #[test]
     fn generic_local_launch_does_not_disable_child_verification() {
         for tool in ["python", "python3", "node"] {
-            let (_root, mut command) = generic_sandbox(
+            let (root, mut command) = generic_sandbox(
                 tool,
                 Some(
                     "#!/bin/sh\n[ -z \"${RCH_SHIM_BYPASS:-}\" ] || exit 92\nshift 5\nexec \"$RCH_SHIM_REAL_TOOL\" \"$@\"\n",
                 ),
             );
+            // This stub models only the ordinary branch of the dispatcher.
+            command.env("RCH_SHIM_REAL_TOOL", root.join("real").join(tool));
             let output = output_retrying_text_busy(command.args(["app", "a b", ""]));
             assert!(output.status.success(), "{tool}: {output:?}");
             assert_eq!(
@@ -3912,14 +3929,20 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
         for args in [
             &["run", "--release", "-p", "flife-studio"][..],
             &["build"][..],
-            &["test", "--workspace"][..],
             &["check", "--message-format=json"][..],
-            // Arguments after `--` belong to the program, not to cargo.
-            &["test", "--", "--manifest-path", "x/Cargo.toml"][..],
             &["package"][..],
         ] {
             let out = run_shim_from(&body, args, &cwd);
             assert!(out.starts_with("LOCAL"), "{args:?} from {cwd:?}: {out}");
+        }
+        // Test runtime/toolchain resolution belongs to the worker even when
+        // the controller has no manifest or usable Cargo installation.
+        for args in [
+            &["test", "--workspace"][..],
+            &["test", "--", "--manifest-path", "x/Cargo.toml"][..],
+        ] {
+            let out = run_shim_from(&body, args, &cwd);
+            assert!(out.starts_with("OFFLOAD"), "{args:?} from {cwd:?}: {out}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

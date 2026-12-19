@@ -994,8 +994,57 @@ pub(super) async fn execute_shared_invocation(
     let mut options = invocation.clone();
     options.cwd = cwd.clone();
     if let Some(runtime) = &invocation.selected_runtime {
-        runtime.verify()?;
-        let remote_runtime = runtime.for_mapping(mapping, worker.id.as_str())?;
+        use rch_common::invocation::{RuntimeSelection, SelectedRuntime};
+        let RuntimeSelection::Requested(request) = runtime else {
+            anyhow::bail!("controller cannot supply worker runtime evidence");
+        };
+        let mut request = request.clone();
+        request.root = source.clone();
+        let mut request = request.for_mapping(mapping, worker.id.as_str())?;
+        // Explicit caller activation is mapped lexically. Otherwise a worker
+        // default selects the remote context; controller PATH is never searched.
+        if let Some(active) = options.env.get_mut("VIRTUAL_ENV") {
+            if let Some(venv) = &request.venv {
+                *active = venv
+                    .to_str()
+                    .context("worker environment path must be UTF-8")?
+                    .into();
+            }
+        } else if let Some(active) = environment
+            .remote
+            .get("VIRTUAL_ENV")
+            .filter(|value| !value.is_empty())
+        {
+            request.venv = Some(PathBuf::from(active));
+        }
+        for key in SelectedRuntime::LOADER_ENV {
+            anyhow::ensure!(
+                !options.env.contains_key(key) && !environment.remote.contains_key(key),
+                "selected runtime cannot use explicit loader override {key}"
+            );
+        }
+        let mut resolution = String::new();
+        // PATH here is the configured worker PATH, never the caller's PATH.
+        if let Some(path) = environment.remote.get("PATH") {
+            resolution.push_str(&format!(
+                "export PATH={}; ",
+                shell_escape::escape(path.as_str().into())
+            ));
+        }
+        resolution.push_str(&request.resolution_command()?);
+        let output = super::super::ssh::run_offload_ssh_command(
+            &worker,
+            &resolution,
+            Duration::from_secs(15),
+        )
+        .await?;
+        anyhow::ensure!(
+            output.status.success() && output.stdout.len() <= 32_768,
+            "worker runtime resolution failed before launch: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let remote_runtime: SelectedRuntime = serde_json::from_slice(&output.stdout)
+            .context("invalid worker runtime resolution response")?;
         let proof = super::semantic::prove_workload(&invocation.command)?
             .context("selected runtime has no proven workload")?;
         options.command = proof.bind(
@@ -1005,7 +1054,7 @@ pub(super) async fn execute_shared_invocation(
                 .to_str()
                 .context("selected runtime path must be UTF-8")?,
         )?;
-        options.selected_runtime = Some(remote_runtime);
+        options.selected_runtime = Some(RuntimeSelection::Worker(remote_runtime));
     }
     anyhow::ensure!(
         !options.env.contains_key("RTK_TEE_DIR"),

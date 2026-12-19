@@ -1040,12 +1040,12 @@ fn selected_runtime_refuses_missing_mismatched_and_unmapped_environments() {
         if failure == "worker-change" {
             let path = harness.real_bin.join("ssh");
             let original = std::fs::read_to_string(&path).unwrap();
-            // Mutate only this fixture's runtime between controller capture
-            // and worker inspection, before any leaf can start.
+            // Mutation after worker resolution must still fail its launch
+            // recheck; controller identity is deliberately irrelevant.
             let script = original.replacen(
                 "set -eu",
                 &format!(
-                    "set -eu\nprintf 'home = /different\\n' > {}",
+                    "set -eu\ncase \"$*\" in *validate-runtime*) printf 'home = /different\\n' > {} ;; esac",
                     shell_words::quote(venv.join("pyvenv.cfg").to_str().unwrap())
                 ),
                 1,
@@ -1140,13 +1140,154 @@ fn selected_runtime_activation_and_explicit_clear_override_worker_defaults() {
         .output()
         .unwrap();
     assert!(!unselected.status.success(), "{unselected:?}");
-    assert!(String::from_utf8_lossy(&unselected.stderr).contains("configured VIRTUAL_ENV differs"));
+    assert!(String::from_utf8_lossy(&unselected.stderr).contains("worker runtime does not belong"));
     assert_eq!(count_lines(&harness.remote_witness).len(), 2);
     assert!(count_lines(&harness.local_witness).is_empty());
     assert_eq!(
         std::fs::read_to_string(&config_path).unwrap(),
         toml::to_string(&config).unwrap()
     );
+}
+
+#[test]
+fn test_dispatch_has_no_controller_runtime_and_worker_resolves_once() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_rtk();
+    harness.set_allowlist(&["pytest", "go", "node", "cargo"]);
+    let venv = harness.shared_controller.join("project/.venv");
+    let retained = harness
+        .shared_controller
+        .join("project/worker-runtime-storage");
+    std::fs::rename(&venv, &retained).unwrap();
+    assert!(!venv.exists());
+    let ssh = harness.real_bin.join("ssh");
+    let original = std::fs::read_to_string(&ssh).unwrap();
+    // The worker view gains the environment only at worker-side resolution.
+    // An implementation that opens cfg/interpreter/ELF files on the controller
+    // before dispatch cannot pass this fixture.
+    write_executable(&ssh, &original.replacen("set -eu", &format!(
+        "set -eu\ncase \"$*\" in *resolve-runtime*) if [ -d {retained} ]; then /bin/mv {retained} {venv}; fi ;; esac",
+        retained = shell_words::quote(retained.to_str().unwrap()),
+        venv = shell_words::quote(venv.to_str().unwrap()),
+    ), 1));
+    let local_bin = harness.root.join("controller-transport-only");
+    std::fs::create_dir(&local_bin).unwrap();
+    for (name, target) in [
+        ("rch", rch_bin()),
+        ("ssh", ssh),
+        ("env", PathBuf::from("/usr/bin/env")),
+        ("sh", PathBuf::from("/bin/sh")),
+        ("bash", PathBuf::from("/bin/bash")),
+    ] {
+        std::os::unix::fs::symlink(target, local_bin.join(name)).unwrap();
+    }
+    let path = std::env::join_paths([harness.home.join(".rch/shims"), local_bin]).unwrap();
+    let executable = format!(".venv/bin/{}", harness.runtime_tool);
+    let commands = [
+        vec![
+            "rtk".into(),
+            "proxy".into(),
+            executable.clone(),
+            "-m".into(),
+            "pytest".into(),
+            "-q".into(),
+            "tests/test_ci_path_filter.py".into(),
+            "tests/test_check_tag_ci_gate.py".into(),
+            "tests/test_regression_plan.py".into(),
+        ],
+        vec![
+            "rtk".into(),
+            "proxy".into(),
+            "bash".into(),
+            "-c".into(),
+            format!("exec {executable} -m pytest --collect-only -q tests/test_ci_path_filter.py"),
+        ],
+        vec![harness.runtime_tool.clone(), "-m".into(), "pytest".into()],
+        vec!["pytest".into(), "-q".into()],
+        vec!["go".into(), "test".into(), "./...".into()],
+        vec!["node".into(), "--test".into(), "suite.js".into()],
+        vec!["cargo".into(), "test".into()],
+    ];
+    for (index, args) in commands.iter().enumerate() {
+        let before = harness.admitted_count.load(Ordering::SeqCst);
+        if index < 2 {
+            let decision = harness
+                .command(rch_bin())
+                .args(["--json", "shim", "decide", "--tool", "rtk", "--", "proxy"])
+                .args(&args[2..])
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert!(decision.status.success(), "{decision:?}");
+            let value: Value = serde_json::from_slice(&decision.stdout).unwrap();
+            assert_eq!(value["data"]["action"], "controller");
+        }
+        assert_eq!(harness.admitted_count.load(Ordering::SeqCst), before);
+        let output = harness
+            .command(&args[0])
+            .args(&args[1..])
+            .env("PATH", &path)
+            .env("VIRTUAL_ENV", &venv)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(harness.admitted_count.load(Ordering::SeqCst), before + 1);
+        assert_eq!(harness.released_count.load(Ordering::SeqCst), before + 1);
+        assert_eq!(count_lines(&harness.remote_witness).len(), index + 1);
+        assert!(count_lines(&harness.local_witness).is_empty());
+        if index + 1 < 4 {
+            std::fs::rename(&venv, &retained).unwrap();
+        }
+    }
+    // Missing ordinary tools stay ordinary; they cannot gain test authority.
+    let ordinary = harness
+        .command("go")
+        .arg("version")
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(!ordinary.status.success(), "{ordinary:?}");
+    assert_eq!(
+        harness.admitted_count.load(Ordering::SeqCst),
+        commands.len()
+    );
+    assert!(count_lines(&harness.local_witness).is_empty());
+    let native = harness.root.join("native-frontends/pytest");
+    std::fs::create_dir(native.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(rch_bin(), &native).unwrap();
+    let output = harness
+        .command(&native)
+        .arg("-q")
+        .env("PATH", &path)
+        .env("VIRTUAL_ENV", &venv)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "native frontend: {output:?}");
+    assert_eq!(
+        count_lines(&harness.remote_witness).len(),
+        commands.len() + 1
+    );
+    assert_eq!(
+        harness.admitted_count.load(Ordering::SeqCst),
+        commands.len() + 1
+    );
+    // Missing selected worker environment must not choose the worker default.
+    let missing = harness
+        .command(&native)
+        .arg("-q")
+        .env("PATH", &path)
+        .env(
+            "VIRTUAL_ENV",
+            harness.shared_controller.join("project/missing-env"),
+        )
+        .output()
+        .unwrap();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert_eq!(
+        count_lines(&harness.remote_witness).len(),
+        commands.len() + 1
+    );
+    assert!(count_lines(&harness.local_witness).is_empty());
 }
 
 #[test]
@@ -1187,6 +1328,61 @@ fn worker_validates_runtime_identity_without_executing_selected_program() {
     assert!(!absent.status.success());
     assert!(String::from_utf8_lossy(&absent.stderr).contains("not executable"));
     harness.assert_no_effects();
+}
+
+#[test]
+fn required_test_route_refuses_ambiguous_or_foreign_worker_identity() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_shims(false);
+    let path = harness.home.join(".config/rch/config.toml");
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mappings = config["jobs"]["shared_workspaces"].as_array_mut().unwrap();
+    let mut other = mappings[0].clone();
+    other["worker"] = toml::Value::String("another-caller-test-worker".into());
+    mappings.push(other);
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let result = harness
+        .command("go")
+        .args(["test", "./..."])
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("exactly one configured shared worker")
+    );
+    harness.assert_no_effects();
+    let foreign = harness
+        .command(rch_bin())
+        .args([
+            "exec",
+            "--verification",
+            "--worker",
+            "unmapped-owner",
+            "--",
+            "go",
+            "test",
+        ])
+        .output()
+        .unwrap();
+    assert!(!foreign.status.success(), "{foreign:?}");
+    harness.assert_no_effects();
+    let pinned = harness
+        .command(rch_bin())
+        .args([
+            "exec",
+            "--verification",
+            "--worker",
+            "agnet-test",
+            "--",
+            "go",
+            "test",
+        ])
+        .output()
+        .unwrap();
+    assert!(pinned.status.success(), "{pinned:?}");
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(count_lines(&harness.remote_witness).len(), 1);
+    assert!(count_lines(&harness.local_witness).is_empty());
 }
 
 #[test]

@@ -61,9 +61,9 @@ does not require generating or installing a new host bridge script.
 
 The client must approve the authored command before its shell reaches an RCH
 shim. Retired PreToolUse hooks remain inert and never grant approval. The shim
-template is `generic-3`, so existing shim status diagnostics identify older
+template is `generic-4` (Cargo shim `16`), so existing shim status diagnostics identify older
 generated scripts during the external cutover. The controller and worker must
-both include this release's runtime validation command. The shim
+both include this release's worker runtime resolution/validation commands. The shim
 and typed verification entry point both prove the workload and check its leaf
 against the effective `execution.allowlist` for the invocation cwd. The default
 still excludes Python tests. `rtk`, `bash`, `sh`, or `python3` entries alone do
@@ -110,11 +110,11 @@ rtk proxy bash -c 'exec .venv/bin/python -m pytest --collect-only -q tests/test_
 ```
 
 Check the policy without executing either workload, from that same checkout and
-caller environment, using the **actual native RTK path selected by the shim**:
+caller environment. This does not require a controller RTK or test runtime:
 
 ```sh
-RCH_SHIM_REAL_TOOL=/absolute/path/to/native/rtk rch --json shim decide --tool rtk -- proxy .venv/bin/python -m pytest -q tests/test_ci_path_filter.py tests/test_check_tag_ci_gate.py tests/test_regression_plan.py
-RCH_SHIM_REAL_TOOL=/absolute/path/to/native/rtk rch --json shim decide --tool rtk -- proxy bash -c 'exec .venv/bin/python -m pytest --collect-only -q tests/test_ci_path_filter.py'
+rch --json shim decide --tool rtk -- proxy .venv/bin/python -m pytest -q tests/test_ci_path_filter.py tests/test_check_tag_ci_gate.py tests/test_regression_plan.py
+rch --json shim decide --tool rtk -- proxy bash -c 'exec .venv/bin/python -m pytest --collect-only -q tests/test_ci_path_filter.py'
 ```
 
 Both successful envelopes must report the expected cwd, `action="controller"`,
@@ -133,31 +133,64 @@ behind an unreached `false && ...` never runs. Literal argv data, including
 spaces and shell punctuation, remains data. Ordinary commands such as mypy,
 informational requests, and non-test interpreter invocations remain local.
 
-Automatic test routing captures the caller's selected executable from its
-explicit path or PATH (excluding managed shims), retaining the lexical venv
-entry point separately from its symlink target. An activated bare tool must
-resolve inside the selected venv. Worker PATH does not choose a substitute.
-The existing shared mapping is verified, then Rust code validates the executable,
-absolute shebang, `pyvenv.cfg`, ELF architecture, loader and native dependency
-file identities before launch and rechecks them in the launch environment.
-For an activated caller, the selected venv bin directory is prepended to worker
-PATH and the caller's `VIRTUAL_ENV` is retained. Explicit paths without activation
-do not invent a `VIRTUAL_ENV` value. Conflicting activation or explicit controller
-PATH overrides are refused;
-other environment forwarding still follows the existing allowlist and explicit
-environment policy. Ambient agent settings are not imported wholesale.
+Automatic routing transmits **lexical intent**, not a controller runtime snapshot.
+The controller needs no Python, pytest, `pyvenv.cfg`, installed test packages,
+matching interpreter, loader or native libraries. There is one runtime per needed
+project/environment on the selected test worker. No runtime is copied between
+hosts and there is no compatibility-pair management. A different worker OS and
+different libc, libm, zlib or expat are normal.
+
+An explicit `.venv/bin/python` is mapped from the effective project cwd without
+opening it on the controller. An explicit or activated `VIRTUAL_ENV` selects the
+mapped environment even when its files exist only on the worker; bare test tools
+resolve only in its `bin` directory. Without caller activation, the configured
+worker `VIRTUAL_ENV`, then the worker PATH, supplies the context. Controller PATH
+and real-tool hints do not select a remote interpreter. A missing selected entry
+never falls through to system Python. The lexical venv entry remains distinct
+from its final system-interpreter symlink. The worker verifies containment,
+configuration, executable access, absolute shebang and native runtime before
+launch. Its identity evidence is rechecked only on that same worker between
+preparation and launch; controller file identity is never a success oracle.
+
+For activation, the mapped venv bin directory is prepended to worker PATH.
+An explicit empty `--env VIRTUAL_ENV=` suppresses activation defaults; explicit
+paths without activation do not invent an activation value. Conflicting
+activation, parent traversal, escaping environment directories, explicit
+controller PATH overrides and missing worker runtimes are refused. Other
+environment forwarding follows the existing allowlist and explicit environment
+policy. Ambient agent settings are not imported wholesale.
 
 The initial runtime contract supports Linux ELF64 x86-64/AArch64 with the native
 glibc loader, absolute
 shebangs without arguments, and unambiguous native library resolution. It refuses
-venv relocation, runtimes outside an identical-path mapped venv or system bin
-directory, missing/incompatible files, loader environment overrides, and unsupported loader
+unmapped explicit runtimes, missing/incompatible worker files, loader environment overrides, and unsupported loader
 search policy. Venv contents are accessed through the verified shared mapping;
 validation never starts an interpreter or imports test modules. Package imports
-and application behavior remain workload results, not preflight claims. These
-test routes never fall back locally or replay a failed remote command. Absolute
-paths that never enter RCH are outside interception coverage. Host cutover,
-profile retirement and fleet provisioning remain external operator work.
+and application behavior remain workload results, not preflight claims. Mapped
+paths may differ between hosts: the worker environment must already be valid at
+its own path, including its shebangs. This is selection, not venv relocation or
+provisioning.
+
+Proven test routes (including Cargo, Go, Node, Swift and supported package test
+forms) require one mapped worker identity or an explicit mapped `--worker`.
+Ambiguous multiple-worker policy refuses; it cannot select a convenient alternate
+worker. Test shims do not resolve controller tools, and shared tests do not probe
+controller rustup/rustc. Ordinary builds retain their existing toolchain contract.
+Shared execution preserves its existing terminal receipt/recovery protocol:
+there is no local test fallback, implicit retry of an uncertain execution or
+diversion after failure. Each caller's effective configuration determines its
+worker; no host name or worker ID is compiled into the product. In particular,
+the root dispatcher's `agnet-test` and a caller's `agent-test-matthew` remain
+distinct admissions, not interchangeable aliases.
+
+Absolute paths and a venv PATH entry ahead of the shims can bypass RCH entirely.
+Invoke such commands as `rch exec --verification --require-remote -- PROGRAM ARGS...`
+(or use `--shell` for supported literal shell source), or enter through an
+installed managed RTK/tool shim. RCH does not promise interception of a process
+that never reaches it. The original client must approve that authored invocation
+before dispatch. Host cutover, profile retirement, fleet provisioning and policy
+installation remain external operator work; no service or deployment manager is
+added by this feature.
 
 ## Hook/CLI Config File (`config.toml`)
 

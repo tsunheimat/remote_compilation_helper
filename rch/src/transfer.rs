@@ -3916,6 +3916,7 @@ impl TransferPipeline {
     ) -> Result<Self> {
         options.validate().map_err(anyhow::Error::msg)?;
         if let Some(runtime) = &options.selected_runtime {
+            let runtime = runtime.worker()?;
             runtime.verification_command()?;
             for key in rch_common::invocation::SelectedRuntime::LOADER_ENV {
                 anyhow::ensure!(
@@ -7477,6 +7478,9 @@ exit \"$__rch_disk_status\"; }}"
                 })
                 .collect::<String>();
             if let Some(runtime) = &options.selected_runtime {
+                let runtime = runtime
+                    .worker()
+                    .expect("worker runtime resolved before transport");
                 // Recheck inside the actual launch environment as well as on
                 // the preparation channel. Failure never launches the leaf.
                 assignments.push_str(&format!(
@@ -10176,7 +10180,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             .as_ref()
             .context("raw execution requires invocation options")?;
         if let Some(runtime) = &options.selected_runtime {
-            runtime.verify()?;
+            let runtime = runtime.worker()?;
             let command = runtime.verification_command()?;
             let output = crate::hook::ssh::run_offload_ssh_command(
                 worker,

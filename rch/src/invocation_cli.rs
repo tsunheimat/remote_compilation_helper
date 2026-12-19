@@ -113,7 +113,10 @@ pub fn options(
 /// Resolve that directory on the controller, then let shared-workspace mapping
 /// translate it to the selected worker. In particular an absolute controller
 /// path must never be sent unchanged as a worker-side `-C` argument.
-fn normalize_go_cwd(cwd: PathBuf, command: CommandSpec) -> Result<(PathBuf, CommandSpec)> {
+pub(crate) fn normalize_go_cwd(
+    cwd: PathBuf,
+    command: CommandSpec,
+) -> Result<(PathBuf, CommandSpec)> {
     let CommandSpec::Argv(mut argv) = command else {
         return Ok((cwd, command));
     };
@@ -205,52 +208,37 @@ fn prepend_shim_dir_deduped(shim_dir: PathBuf) -> Result<OsString> {
 pub(crate) fn selected_runtime(
     invocation: &mut InvocationOptions,
     proof: &crate::hook::semantic::Workload,
-) -> Result<rch_common::invocation::SelectedRuntime> {
-    use crate::commands::shim::{file_has_managed_shim_header, is_managed_or_legacy_shim_path};
-    use rch_common::invocation::SelectedRuntime;
-    SelectedRuntime::validate_environment()?;
-    let explicit = proof.executable.contains('/');
-    let path = invocation
-        .env
-        .get("PATH")
-        .map(OsString::from)
-        .or_else(|| std::env::var_os("PATH"))
-        .unwrap_or_default();
-    let selected = if explicit {
+) -> Result<rch_common::invocation::RuntimeSelection> {
+    use rch_common::invocation::{RuntimeRequest, RuntimeSelection};
+    anyhow::ensure!(
+        !invocation.env.contains_key("PATH"),
+        "test runtime cannot forward an explicit controller PATH"
+    );
+    let executable = if proof.executable.contains('/') {
         invocation.cwd.join(&proof.executable)
     } else {
-        let direct = matches!(&invocation.command, CommandSpec::Argv(args) if args.first() == Some(&proof.executable));
-        let hint = direct
-            .then(|| std::env::var_os("RCH_SHIM_REAL_TOOL"))
-            .flatten();
-        let mut candidates = hint.map(PathBuf::from).into_iter().chain(
-            std::env::split_paths(&path)
-                .map(|dir| invocation.cwd.join(dir).join(&proof.executable)),
-        );
-        candidates
-            .find(|candidate| {
-                let Ok(target) = candidate.canonicalize() else {
-                    return false;
-                };
-                !is_managed_or_legacy_shim_path(candidate)
-                    && !is_managed_or_legacy_shim_path(&target)
-                    && !file_has_managed_shim_header(candidate)
-                    && which::which(candidate).is_ok()
-            })
-            .context("caller-selected runtime is unavailable; workload not started")?
+        PathBuf::from(&proof.executable)
     };
-    let runtime = SelectedRuntime::capture(selected)?;
+    anyhow::ensure!(
+        !executable
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir)),
+        "selected runtime contains parent traversal"
+    );
+    let mut venv = None;
     if let Some(active) = invocation
         .env
         .get("VIRTUAL_ENV")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("VIRTUAL_ENV").map(PathBuf::from))
     {
-        anyhow::ensure!(
-            active.as_os_str().is_empty()
-                || runtime.venv.as_ref().is_some_and(|root| root == &active),
-            "activated venv does not match caller-selected executable; workload not started"
-        );
+        if !active.as_os_str().is_empty() {
+            anyhow::ensure!(
+                active.is_absolute(),
+                "selected environment must be absolute"
+            );
+            venv = Some(active.clone());
+        }
         invocation.env.insert(
             "VIRTUAL_ENV".into(),
             active
@@ -259,7 +247,11 @@ pub(crate) fn selected_runtime(
                 .map_err(|_| anyhow::anyhow!("activated venv path must be UTF-8"))?,
         );
     }
-    Ok(runtime)
+    Ok(RuntimeSelection::Requested(RuntimeRequest {
+        executable,
+        venv,
+        root: invocation.cwd.clone(),
+    }))
 }
 
 pub fn run_ci(command: Vec<OsString>) -> Result<()> {
@@ -285,10 +277,10 @@ fn resolved_shim_tool(tool: &str) -> Result<PathBuf> {
         crate::commands::shim::GENERIC_TOOLS.contains(&tool),
         "unsupported shim tool"
     );
-    let real = match std::env::var_os("RCH_SHIM_REAL_TOOL").filter(|v| !v.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => crate::commands::shim::resolve_real_generic_tool(tool, None)?,
-    };
+    let invoked = std::env::var_os("RCH_SHIM_INVOKED_AS")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+    let real = crate::commands::shim::resolve_real_generic_tool(tool, invoked.as_deref())?;
     anyhow::ensure!(
         real.is_absolute() && real.is_file(),
         "shim real executable is unavailable"
@@ -299,6 +291,12 @@ fn resolved_shim_tool(tool: &str) -> Result<PathBuf> {
 /// Classify before applying placement policy: an excluded workload still needs
 /// controller admission. The hook's policy-filtered rewrite is not this decision.
 async fn shim_is_workload(tool: &str, args: &[OsString]) -> Result<bool> {
+    if args
+        .first()
+        .is_some_and(|arg| matches!(arg.to_str(), Some("--version" | "-V" | "--help" | "-h")))
+    {
+        return Ok(false);
+    }
     let utf8_args = args
         .iter()
         .map(|arg| arg.to_str())
@@ -376,10 +374,9 @@ struct ShimEffectivePolicy {
 pub(crate) async fn decide_tool(tool: &str, args: &[OsString]) -> Result<ShimDecision> {
     anyhow::ensure!(cfg!(unix), "shim decide requires Unix");
     anyhow::ensure!(
-        std::env::var_os("RCH_SHIM_REAL_TOOL").is_some_and(|path| !path.is_empty()),
-        "shim did not provide resolved tool"
+        crate::commands::shim::GENERIC_TOOLS.contains(&tool),
+        "unsupported shim tool"
     );
-    resolved_shim_tool(tool)?;
     let workload = shim_is_workload(tool, args)
         .await
         .context("RCH shim decision unavailable; workload not started")?;
@@ -429,8 +426,12 @@ pub(crate) async fn decide_tool(tool: &str, args: &[OsString]) -> Result<ShimDec
 }
 
 pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
-    let real = resolved_shim_tool(&tool)?;
+    anyhow::ensure!(
+        crate::commands::shim::GENERIC_TOOLS.contains(&tool.as_str()),
+        "unsupported shim tool"
+    );
     if std::env::var_os("RCH_SHIM_BYPASS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let real = resolved_shim_tool(&tool)?;
         let mut process = std::process::Command::new(real);
         process.args(args).env_remove("RCH_SHIM_REAL_TOOL");
         #[cfg(unix)]
@@ -450,7 +451,16 @@ pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
             // Wrapper/runtime proof failures never acquire that permission.
             let config = crate::config::load_config_for_cwd(&std::env::current_dir()?)
                 .context("RCH shim cannot resolve fallback policy; refusing local execution")?;
-            if !rch_common::types::BUILTIN_EXECUTION_BASES.contains(&tool.as_str())
+            let test = crate::hook::semantic::prove_workload(&CommandSpec::Argv(
+                std::iter::once(tool.clone())
+                    .chain(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
+                    .collect(),
+            ))
+            .ok()
+            .flatten()
+            .is_some_and(|proof| proof.is_test);
+            if test
+                || !rch_common::types::BUILTIN_EXECUTION_BASES.contains(&tool.as_str())
                 || crate::hook::planner_failure_requires_refusal(&config)
             {
                 return Err(error)
@@ -490,7 +500,7 @@ pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
         process
             .args(["--", &tool])
             .args(&args)
-            .env("RCH_SHIM_REAL_TOOL", &real);
+            .env_remove("RCH_SHIM_REAL_TOOL");
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -503,7 +513,7 @@ pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
     }
     // Informational/interpreter launch is not itself remote verification. Do
     // not export a global bypass: its nested test commands still need shims.
-    let mut process = std::process::Command::new(real);
+    let mut process = std::process::Command::new(resolved_shim_tool(&tool)?);
     process.args(args).env_remove("RCH_SHIM_REAL_TOOL");
     if let Some(home) = dirs::home_dir() {
         let shim_dir = home.join(".rch/shims");

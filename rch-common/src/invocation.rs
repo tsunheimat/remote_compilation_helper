@@ -32,13 +32,167 @@ pub struct InvocationOptions {
     pub verification: bool,
     /// Result file, independent of the workload's stdout/stderr.
     pub json_result: Option<PathBuf>,
-    /// Controller-created evidence, never accepted as caller admission input.
+    /// Internal intent/evidence, never accepted as caller admission input.
     #[serde(skip)]
-    pub selected_runtime: Option<SelectedRuntime>,
+    pub selected_runtime: Option<RuntimeSelection>,
 }
 
-/// Filesystem evidence for a caller-selected runtime. This never runs the
-/// runtime, imports modules or resolves a replacement from the worker PATH.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeSelection {
+    Requested(RuntimeRequest),
+    Worker(SelectedRuntime),
+}
+
+impl RuntimeSelection {
+    pub fn worker(&self) -> anyhow::Result<&SelectedRuntime> {
+        match self {
+            Self::Worker(runtime) => Ok(runtime),
+            Self::Requested(_) => {
+                anyhow::bail!("runtime has not been resolved by the selected worker")
+            }
+        }
+    }
+}
+
+/// Lexical caller intent. Constructing/mapping this request never consults the
+/// controller's runtime files, PATH executables, packages or native libraries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRequest {
+    pub executable: PathBuf,
+    pub venv: Option<PathBuf>,
+    pub root: PathBuf,
+}
+
+fn absolute_runtime_path(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir)),
+        "runtime path must be absolute without parent traversal"
+    );
+    Ok(())
+}
+
+impl RuntimeRequest {
+    pub fn for_mapping(
+        &self,
+        mapping: &SharedWorkspaceMapping,
+        worker: &str,
+    ) -> anyhow::Result<Self> {
+        let mut request = self.clone();
+        request.root = mapping
+            .map_cwd(&self.root, worker)
+            .map_err(anyhow::Error::msg)?;
+        if let Some(venv) = &self.venv {
+            request.venv = Some(mapping.map_cwd(venv, worker).map_err(anyhow::Error::msg)?);
+        }
+        if self.executable.is_absolute() {
+            request.executable = if self.executable.starts_with(&mapping.controller_root) {
+                mapping
+                    .map_cwd(&self.executable, worker)
+                    .map_err(anyhow::Error::msg)?
+            } else {
+                anyhow::ensure!(
+                    self.venv.is_none()
+                        && ["/usr/bin", "/usr/local/bin", "/bin"]
+                            .iter()
+                            .any(|root| self.executable.parent() == Some(Path::new(root))),
+                    "explicit runtime is outside the selected workspace mapping"
+                );
+                self.executable.clone()
+            };
+        }
+        Ok(request)
+    }
+
+    /// Worker-only resolution. A selected environment is authoritative: a
+    /// missing entry cannot fall through to the system PATH.
+    pub fn resolve(&self) -> anyhow::Result<SelectedRuntime> {
+        use anyhow::{Context, ensure};
+        SelectedRuntime::validate_environment()?;
+        absolute_runtime_path(&self.root)?;
+        let root = self
+            .root
+            .canonicalize()
+            .context("worker project root unavailable")?;
+        ensure!(root.is_dir(), "worker project root is not a directory");
+        let executable = if self.executable.is_absolute() {
+            absolute_runtime_path(&self.executable)?;
+            self.executable.clone()
+        } else {
+            ensure!(
+                self.executable.components().count() == 1,
+                "invalid bare runtime name"
+            );
+            if let Some(venv) = &self.venv {
+                venv.join("bin").join(&self.executable)
+            } else {
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .filter(|dir| dir.is_absolute())
+                    .map(|dir| dir.join(&self.executable))
+                    .find(|path| path.is_file())
+                    .context("worker test runtime is unavailable on its configured PATH")?
+            }
+        };
+        let selected = SelectedRuntime::capture(executable)?;
+        if let Some(venv) = &self.venv {
+            absolute_runtime_path(venv)?;
+            ensure!(
+                selected.venv.as_ref() == Some(venv),
+                "worker runtime does not belong to the selected environment"
+            );
+        }
+        if let Some(venv) = &selected.venv {
+            let environment_root = venv.canonicalize()?;
+            ensure!(
+                venv.starts_with(&self.root)
+                    && environment_root.starts_with(&root)
+                    && venv
+                        .join("pyvenv.cfg")
+                        .canonicalize()?
+                        .starts_with(&environment_root),
+                "worker environment escapes the mapped project"
+            );
+            // The lexical entry must remain inside the environment, but its
+            // final interpreter symlink may legitimately target a system binary.
+            let bin = venv.join("bin").canonicalize()?;
+            ensure!(
+                bin.starts_with(&environment_root)
+                    && selected
+                        .executable
+                        .parent()
+                        .context("runtime parent")?
+                        .canonicalize()?
+                        == bin,
+                "worker runtime entry escapes its environment"
+            );
+        } else {
+            ensure!(
+                !selected.executable.starts_with(&self.root),
+                "worker project runtime has no environment configuration"
+            );
+        }
+        Ok(selected)
+    }
+
+    pub fn resolution_command(&self) -> anyhow::Result<String> {
+        let json = serde_json::to_string(self)?;
+        anyhow::ensure!(
+            json.len() <= 32_768,
+            "runtime request exceeds command bound"
+        );
+        Ok(format!(
+            "{}rch_wkr_locate || {{ printf '%s\\n' 'RCH: matching rch-wkr required for worker runtime resolution' >&2; exit 125; }}; \"$RCH_WKR\" resolve-runtime {}",
+            crate::wkr_locate::WKR_LOCATE_SHELL,
+            shell_escape::escape(json.into())
+        ))
+    }
+}
+
+/// Worker-local evidence retained only between preparation and launch. No
+/// controller runtime files or cross-host compatibility pairs are involved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedRuntime {
@@ -263,35 +417,6 @@ impl SelectedRuntime {
         Ok(())
     }
 
-    /// Venv relocation changes absolute shebangs and embedded configuration.
-    /// Admit only an identical shared path until those semantics can be proven.
-    pub fn for_mapping(
-        &self,
-        mapping: &SharedWorkspaceMapping,
-        worker: &str,
-    ) -> anyhow::Result<Self> {
-        use anyhow::ensure;
-        if let Some(root) = &self.venv {
-            ensure!(
-                root.canonicalize()?.starts_with(&mapping.controller_root),
-                "selected venv resolves outside the shared mapping"
-            );
-            let mapped = mapping.map_cwd(root, worker).map_err(anyhow::Error::msg)?;
-            ensure!(
-                mapped == *root,
-                "selected runtime requires an identical shared venv path; relocation is unsupported"
-            );
-        } else {
-            ensure!(
-                self.executable.starts_with("/usr/bin")
-                    || self.executable.starts_with("/usr/local/bin")
-                    || self.executable.starts_with("/bin"),
-                "selected runtime outside a mapped venv is unsupported"
-            );
-        }
-        Ok(self.clone())
-    }
-
     pub fn verify(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             *self == Self::capture(self.executable.clone())?,
@@ -486,18 +611,89 @@ mod tests {
             Path::new("/bin/sh").canonicalize().unwrap()
         );
         assert!(selected.verify().is_ok());
-        let mut mapping = SharedWorkspaceMapping {
+        let mapping = SharedWorkspaceMapping {
             controller_root: root.path().into(),
             worker_root: root.path().into(),
             worker: "worker".into(),
         };
-        assert!(selected.for_mapping(&mapping, "worker").is_ok());
-        assert!(selected.for_mapping(&mapping, "other").is_err());
-        mapping.worker_root = PathBuf::from("/different");
-        assert!(selected.for_mapping(&mapping, "worker").is_err());
+        let request = RuntimeRequest {
+            executable,
+            venv: Some(venv.clone()),
+            root: root.path().into(),
+        };
+        assert_eq!(
+            request
+                .for_mapping(&mapping, "worker")
+                .unwrap()
+                .resolve()
+                .unwrap(),
+            selected
+        );
+        assert!(request.for_mapping(&mapping, "other").is_err());
         std::fs::write(venv.join("pyvenv.cfg"), "home = /other\n").unwrap();
         assert!(selected.verify().is_err());
         assert!(SelectedRuntime::capture(venv.join("bin/missing")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_only_environment_maps_without_controller_files_and_rejects_escape() {
+        let temp = tempfile::tempdir().unwrap();
+        let controller = temp.path().join("absent-controller-project");
+        let worker = temp.path().join("worker-project");
+        let venv = worker.join(".venv");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /worker-only\n").unwrap();
+        std::os::unix::fs::symlink("/bin/sh", venv.join("bin/runtime")).unwrap();
+        let mapping = SharedWorkspaceMapping {
+            controller_root: controller.clone(),
+            worker_root: worker.clone(),
+            worker: "test-owner".into(),
+        };
+        let intent = RuntimeRequest {
+            executable: controller.join(".venv/bin/runtime"),
+            venv: Some(controller.join(".venv")),
+            root: controller.clone(),
+        };
+        assert!(!controller.exists());
+        let mapped = intent.for_mapping(&mapping, "test-owner").unwrap();
+        let selected = mapped.resolve().unwrap();
+        assert_eq!(selected.executable, venv.join("bin/runtime"));
+        assert_eq!(selected.venv, Some(venv.clone()));
+        // Changing nonexistent/different controller bytes has no bearing on
+        // the worker snapshot; only this worker's identity is rechecked.
+        std::fs::create_dir_all(controller.join(".venv/bin")).unwrap();
+        std::fs::write(&intent.executable, "incompatible controller bytes").unwrap();
+        assert_eq!(mapped.resolve().unwrap(), selected);
+        assert!(selected.verify().is_ok());
+        let bare = RuntimeRequest {
+            executable: "runtime".into(),
+            ..mapped.clone()
+        };
+        assert_eq!(bare.resolve().unwrap(), selected);
+        let missing = RuntimeRequest {
+            executable: "missing".into(),
+            ..bare.clone()
+        };
+        assert!(missing.resolve().is_err());
+        let wrong = RuntimeRequest {
+            venv: Some(worker.join("other")),
+            ..mapped.clone()
+        };
+        assert!(wrong.resolve().is_err());
+        std::fs::rename(venv.join("pyvenv.cfg"), venv.join("retained.cfg")).unwrap();
+        assert!(mapped.resolve().is_err());
+        std::fs::rename(venv.join("retained.cfg"), venv.join("pyvenv.cfg")).unwrap();
+        let escaped = temp.path().join("escaped");
+        std::fs::rename(&venv, &escaped).unwrap();
+        std::os::unix::fs::symlink(&escaped, &venv).unwrap();
+        assert!(mapped.resolve().is_err());
+        assert!(intent.for_mapping(&mapping, "another-owner").is_err());
+        let traversal = RuntimeRequest {
+            executable: controller.join("../outside/bin/runtime"),
+            ..intent
+        };
+        assert!(traversal.for_mapping(&mapping, "test-owner").is_err());
     }
 
     #[cfg(target_os = "linux")]

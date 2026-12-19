@@ -639,6 +639,7 @@ pub(crate) struct Workload {
     pub(crate) policy_base: String,
     pub(crate) executable: String,
     pub(crate) selected_runtime: bool,
+    pub(crate) is_test: bool,
     location: WorkloadLocation,
 }
 
@@ -747,6 +748,12 @@ pub(crate) fn prove_workload(
             "unproven workload wrapper depth or empty argv"
         );
         let base = posix_basename(&args[0]);
+        if args
+            .get(1)
+            .is_some_and(|arg| matches!(arg.as_str(), "--version" | "-V" | "--help" | "-h"))
+        {
+            return Ok(None);
+        }
         if base == "rtk" {
             let mut offset = 1;
             while args.get(offset).is_some_and(|arg| {
@@ -804,6 +811,19 @@ pub(crate) fn prove_workload(
         if !family_with_runtime(&words, depth, &mut runtime_kind)
             && !rch_common::classify_command(&joined).is_compilation
         {
+            if matches!(runtime_kind, Some(TestRuntime::Module)) {
+                let leading = args[1..]
+                    .iter()
+                    .take_while(|arg| arg.starts_with('-') && !matches!(arg.as_str(), "-c" | "--"));
+                let module = leading
+                    .enumerate()
+                    .find(|(_, arg)| arg.as_str() == "-m")
+                    .and_then(|(index, _)| args.get(index + 2));
+                anyhow::ensure!(
+                    !module.is_some_and(|module| matches!(module.as_str(), "pytest" | "unittest")),
+                    "unrecognized test runtime options; required route cannot be proven"
+                );
+            }
             return Ok(None);
         }
         if depth > 0 && base == "go" {
@@ -824,6 +844,7 @@ pub(crate) fn prove_workload(
             policy_base: module.unwrap_or(base).into(),
             executable: args[0].clone(),
             selected_runtime: runtime_kind.is_some(),
+            is_test: runtime_kind.is_some() || test_leaf(args),
             location: WorkloadLocation::Argument(0),
         }))
     }
@@ -839,6 +860,101 @@ pub(crate) fn prove_workload(
         CommandSpec::Argv(args) => argv(args, 0),
         CommandSpec::Shell(text) => source(text, 0),
     }
+}
+
+/// Placement only, after workload proof. Never searches argument substrings
+/// for authority, and keeps ordinary builds/lints on their existing contracts.
+fn test_leaf(args: &[String]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    if rch_common::classify_command(&shell_words::join(args))
+        .kind
+        .is_some_and(|kind| kind.is_test_command())
+    {
+        return true;
+    }
+    let base = posix_basename(&args[0]);
+    let values = &args[1..];
+    match base {
+        "vitest" | "jest" => true,
+        "swift" | "playwright" => values.first().is_some_and(|value| value == "test"),
+        "npm" | "pnpm" | "bun" => {
+            let mut index = 0;
+            while let Some(value) = values.get(index) {
+                if matches!(
+                    value.as_str(),
+                    "--prefix" | "--dir" | "-C" | "--filter" | "--cwd" | "--workspace" | "-w"
+                ) {
+                    index += 2;
+                } else if value.starts_with("--prefix=")
+                    || value.starts_with("--dir=")
+                    || value.starts_with("--filter=")
+                    || value.starts_with("--cwd=")
+                    || value.starts_with("--workspace=")
+                    || matches!(value.as_str(), "-r" | "--recursive" | "--workspaces")
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            if values
+                .get(index)
+                .is_some_and(|value| matches!(value.as_str(), "exec" | "x"))
+            {
+                return test_leaf(&values[index + 1..]);
+            }
+            if values
+                .get(index)
+                .is_some_and(|value| matches!(value.as_str(), "run" | "run-script"))
+            {
+                index += 1;
+            }
+            values.get(index).is_some_and(|name| test_script_name(name))
+        }
+        "npx" | "bunx" => {
+            let mut index = 0;
+            while let Some(value) = values.get(index) {
+                if matches!(value.as_str(), "-p" | "--package") {
+                    index += 2;
+                } else if value.starts_with("--package=")
+                    || matches!(value.as_str(), "--" | "--no-install" | "--yes" | "-y")
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            index < values.len() && test_leaf(&values[index..])
+        }
+        "make" => {
+            let mut index = 0;
+            while let Some(value) = values.get(index) {
+                if matches!(
+                    value.as_str(),
+                    "-C" | "--directory" | "-f" | "--file" | "-j" | "--jobs"
+                ) {
+                    index += 2;
+                    continue;
+                }
+                if test_script_name(value) {
+                    return true;
+                }
+                index += 1;
+            }
+            false
+        }
+        _ => matches!(
+            args[0].as_str(),
+            "scripts/run_tests.sh" | "./scripts/run_tests.sh"
+        ),
+    }
+}
+
+fn test_script_name(name: &str) -> bool {
+    name.strip_prefix("test")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '.', '-']))
 }
 
 fn selected_test_module<T: AsRef<str>>(args: &[T]) -> Option<&str> {
@@ -1729,6 +1845,59 @@ pub(super) async fn plan_for_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_placement_is_distinct_from_native_build_and_ordinary_arguments() {
+        use rch_common::invocation::CommandSpec;
+        for source in [
+            "cargo test",
+            "cargo +nightly test",
+            "go test ./...",
+            "node --test suite.js",
+            "swift test",
+            "npm test",
+            "pnpm run test:unit",
+            "bun test",
+            "npx --no-install vitest run",
+            "npm exec jest",
+            "playwright test",
+            "make test-unit",
+            "rtk cargo test",
+        ] {
+            let command = CommandSpec::Argv(shell_words::split(source).unwrap());
+            assert!(
+                prove_workload(&command).unwrap().unwrap().is_test,
+                "{source}"
+            );
+        }
+        for source in [
+            "cargo build",
+            "cargo check",
+            "go build",
+            "swift build",
+            "npm run build",
+            "pnpm run lint",
+            "bun run build",
+            "npx tsc",
+            "make",
+            "make check",
+        ] {
+            let command = CommandSpec::Argv(shell_words::split(source).unwrap());
+            assert!(
+                !prove_workload(&command).unwrap().unwrap().is_test,
+                "{source}"
+            );
+        }
+        for source in [
+            "node script.js --test",
+            "mypy pytest",
+            "printf 'cargo test'",
+            "pytest --help",
+        ] {
+            let command = CommandSpec::Argv(shell_words::split(source).unwrap());
+            assert!(prove_workload(&command).unwrap().is_none(), "{source}");
+        }
+    }
 
     #[test]
     fn module_selection_consumes_option_operands_and_stops_at_the_program() {
