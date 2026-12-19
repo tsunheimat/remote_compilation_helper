@@ -32,6 +32,342 @@ pub struct InvocationOptions {
     pub verification: bool,
     /// Result file, independent of the workload's stdout/stderr.
     pub json_result: Option<PathBuf>,
+    /// Controller-created evidence, never accepted as caller admission input.
+    #[serde(skip)]
+    pub selected_runtime: Option<SelectedRuntime>,
+}
+
+/// Filesystem evidence for a caller-selected runtime. This never runs the
+/// runtime, imports modules or resolves a replacement from the worker PATH.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedRuntime {
+    pub executable: PathBuf,
+    pub venv: Option<PathBuf>,
+    platform: String,
+    files: BTreeMap<PathBuf, RuntimeFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeFile {
+    target: PathBuf,
+    digest: String,
+}
+
+impl SelectedRuntime {
+    pub const LOADER_ENV: [&str; 4] = [
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "GLIBC_TUNABLES",
+    ];
+
+    pub fn validate_environment() -> anyhow::Result<()> {
+        for key in Self::LOADER_ENV {
+            anyhow::ensure!(
+                std::env::var_os(key).is_none_or(|value| value.is_empty()),
+                "selected runtime cannot validate ambient loader override {key}"
+            );
+        }
+        Ok(())
+    }
+    /// Keep the lexical entry point: resolving its final symlink here would
+    /// discard a venv's identity. Canonical targets are separate evidence.
+    pub fn capture(executable: PathBuf) -> anyhow::Result<Self> {
+        use anyhow::{Context, ensure};
+        ensure!(
+            cfg!(target_os = "linux"),
+            "selected runtime validation requires Linux"
+        );
+        ensure!(
+            executable.is_absolute(),
+            "selected runtime must be absolute"
+        );
+        ensure!(
+            !executable
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir)),
+            "selected runtime contains parent traversal"
+        );
+        let parent = executable
+            .parent()
+            .context("selected runtime has no directory")?;
+        let root = parent.parent().context("selected runtime has no root")?;
+        let config = root.join("pyvenv.cfg");
+        let venv = config.is_file().then(|| root.to_path_buf());
+        let mut result = Self {
+            executable: executable.clone(),
+            venv,
+            platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            files: BTreeMap::new(),
+        };
+        if result.venv.is_some() {
+            result.record(&config)?;
+        }
+        result.executable_files(&executable, 0, true)?;
+        Ok(result)
+    }
+
+    fn record(&mut self, path: &Path) -> anyhow::Result<Vec<u8>> {
+        use anyhow::{Context, ensure};
+        use std::io::Read;
+        ensure!(
+            self.files.len() < 128,
+            "selected runtime dependency limit exceeded"
+        );
+        #[cfg(unix)]
+        let file = std::fs::File::from(
+            rustix::fs::open(
+                path,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .with_context(|| format!("selected runtime file unavailable: {}", path.display()))?,
+        );
+        #[cfg(not(unix))]
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("selected runtime file unavailable: {}", path.display()))?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "selected runtime requires regular files"
+        );
+        let mut bytes = Vec::new();
+        file.take(128 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= 128 * 1024 * 1024,
+            "selected runtime file exceeds size bound"
+        );
+        self.files.insert(
+            path.to_path_buf(),
+            RuntimeFile {
+                target: path.canonicalize()?,
+                digest: blake3::hash(&bytes).to_hex().to_string(),
+            },
+        );
+        Ok(bytes)
+    }
+
+    fn executable_files(
+        &mut self,
+        path: &Path,
+        depth: usize,
+        executable: bool,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        use object::Object;
+        if self.files.contains_key(path) {
+            return Ok(());
+        }
+        ensure!(depth < 16, "selected runtime dependency depth exceeded");
+        if executable {
+            #[cfg(unix)]
+            rustix::fs::access(path, rustix::fs::Access::EXEC_OK).with_context(|| {
+                format!("selected runtime is not executable: {}", path.display())
+            })?;
+            #[cfg(not(unix))]
+            anyhow::bail!("selected runtime access validation requires Unix");
+        }
+        let bytes = self.record(path)?;
+        if bytes.starts_with(b"#!") {
+            let line = std::str::from_utf8(
+                bytes
+                    .split(|byte| *byte == b'\n')
+                    .next()
+                    .unwrap_or_default(),
+            )?;
+            let words = line[2..].split_whitespace().collect::<Vec<_>>();
+            ensure!(
+                words.len() == 1 && Path::new(words[0]).is_absolute(),
+                "selected runtime requires an absolute shebang without arguments"
+            );
+            let interpreter = Path::new(words[0]);
+            ensure!(
+                interpreter.file_name() != Some(std::ffi::OsStr::new("env")),
+                "selected runtime cannot use env shebang resolution"
+            );
+            if let Some(root) = &self.venv {
+                let sibling = interpreter.parent().and_then(Path::parent);
+                ensure!(
+                    sibling.and_then(|path| path.canonicalize().ok()) == Some(root.canonicalize()?),
+                    "selected runtime shebang escapes its venv"
+                );
+            }
+            return self.executable_files(interpreter, depth + 1, true);
+        }
+        let elf = object::read::elf::ElfFile64::<object::Endianness>::parse(bytes.as_slice())
+            .context(
+                "selected runtime requires a supported ELF64 executable or absolute shebang",
+            )?;
+        let architecture = elf.architecture();
+        ensure!(
+            matches!(
+                (std::env::consts::ARCH, architecture),
+                ("x86_64", object::Architecture::X86_64)
+                    | ("aarch64", object::Architecture::Aarch64)
+            ),
+            "selected runtime architecture is incompatible"
+        );
+        use object::read::elf::ProgramHeader;
+        for segment in elf.elf_program_headers() {
+            if let Some(loader) = segment.interpreter(elf.endian(), bytes.as_slice())? {
+                let loader = Path::new(std::str::from_utf8(loader)?);
+                ensure!(
+                    loader
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("ld-linux-")),
+                    "selected runtime uses an unsupported native loader"
+                );
+                self.executable_files(loader, depth + 1, true)?;
+            }
+        }
+        let dynamic = elf
+            .elf_section_table()
+            .dynamic_table(elf.endian(), bytes.as_slice())?;
+        if !dynamic.is_empty() {
+            for entry in &dynamic {
+                ensure!(
+                    entry.tag != object::elf::DT_FLAGS_1
+                        || entry.val & object::elf::DF_1_NODEFLIB.0 == 0,
+                    "selected runtime disables the supported native library search"
+                );
+                ensure!(
+                    !matches!(
+                        entry.tag,
+                        object::elf::DT_RPATH
+                            | object::elf::DT_RUNPATH
+                            | object::elf::DT_AUDIT
+                            | object::elf::DT_DEPAUDIT
+                            | object::elf::DT_FILTER
+                            | object::elf::DT_AUXILIARY
+                    ),
+                    "selected runtime uses unsupported dynamic loader policy"
+                );
+                if entry.tag == object::elf::DT_NEEDED {
+                    let name = std::str::from_utf8(dynamic.string(entry)?)?;
+                    let dependency = runtime_library(name, architecture)?;
+                    self.executable_files(&dependency, depth + 1, false)?;
+                }
+            }
+        } else {
+            ensure!(
+                !elf.elf_program_headers()
+                    .iter()
+                    .any(|segment| segment.p_type(elf.endian()) == object::elf::PT_DYNAMIC),
+                "selected runtime has no inspectable dynamic table"
+            );
+        }
+        Ok(())
+    }
+
+    /// Venv relocation changes absolute shebangs and embedded configuration.
+    /// Admit only an identical shared path until those semantics can be proven.
+    pub fn for_mapping(
+        &self,
+        mapping: &SharedWorkspaceMapping,
+        worker: &str,
+    ) -> anyhow::Result<Self> {
+        use anyhow::ensure;
+        if let Some(root) = &self.venv {
+            ensure!(
+                root.canonicalize()?.starts_with(&mapping.controller_root),
+                "selected venv resolves outside the shared mapping"
+            );
+            let mapped = mapping.map_cwd(root, worker).map_err(anyhow::Error::msg)?;
+            ensure!(
+                mapped == *root,
+                "selected runtime requires an identical shared venv path; relocation is unsupported"
+            );
+        } else {
+            ensure!(
+                self.executable.starts_with("/usr/bin")
+                    || self.executable.starts_with("/usr/local/bin")
+                    || self.executable.starts_with("/bin"),
+                "selected runtime outside a mapped venv is unsupported"
+            );
+        }
+        Ok(self.clone())
+    }
+
+    pub fn verify(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            *self == Self::capture(self.executable.clone())?,
+            "selected runtime identity mismatch; workload not started"
+        );
+        Ok(())
+    }
+
+    pub fn verification_command(&self) -> anyhow::Result<String> {
+        let json = serde_json::to_string(self)?;
+        anyhow::ensure!(
+            json.len() <= 32_768,
+            "selected runtime evidence exceeds command bound"
+        );
+        Ok(format!(
+            "{}rch_wkr_locate || {{ printf '%s\\n' 'RCH: matching rch-wkr required for selected runtime validation' >&2; exit 125; }}; \"$RCH_WKR\" validate-runtime {}",
+            crate::wkr_locate::WKR_LOCATE_SHELL,
+            shell_escape::escape(json.into())
+        ))
+    }
+}
+
+/// Inspect native loader candidates without executing ldd or the workload.
+/// Multiple distinct native candidates (including hwcaps variants) are refused
+/// rather than guessing which loader policy applies on a different host.
+fn runtime_library(name: &str, architecture: object::Architecture) -> anyhow::Result<PathBuf> {
+    use anyhow::{Context, ensure};
+    use object::Object;
+    ensure!(
+        !name.is_empty() && !name.contains('/'),
+        "unsupported runtime library name"
+    );
+    let mut candidates = std::collections::BTreeSet::new();
+    if let Ok(cache) = std::fs::read("/etc/ld.so.cache") {
+        ensure!(
+            cache.len() <= 16 * 1024 * 1024,
+            "runtime loader cache exceeds bound"
+        );
+        for entry in cache.split(|byte| *byte == 0) {
+            if let Ok(text) = std::str::from_utf8(entry) {
+                let path = Path::new(text);
+                if path.is_absolute() && path.file_name() == Some(std::ffi::OsStr::new(name)) {
+                    candidates.insert(path.to_path_buf());
+                }
+            }
+        }
+    }
+    for root in [
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    ] {
+        candidates.insert(Path::new(root).join(name));
+    }
+    let mut matching = std::collections::BTreeSet::new();
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(file) = object::File::parse(bytes.as_slice())
+            && file.architecture() == architecture
+        {
+            matching.insert(path.canonicalize()?);
+        }
+    }
+    ensure!(
+        matching.len() <= 1,
+        "ambiguous native runtime library: {name}"
+    );
+    matching
+        .into_iter()
+        .next()
+        .with_context(|| format!("missing native runtime library: {name}"))
 }
 
 impl InvocationOptions {
@@ -133,6 +469,55 @@ impl SharedWorkspaceMapping {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_runtime_keeps_lexical_venv_and_validates_targets_and_mapping() {
+        let root = tempfile::tempdir().unwrap();
+        let venv = root.path().join("venv");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let executable = venv.join("bin/runtime");
+        std::os::unix::fs::symlink("/bin/sh", &executable).unwrap();
+        let selected = SelectedRuntime::capture(executable.clone()).unwrap();
+        assert_eq!(selected.executable, executable);
+        assert_eq!(selected.venv, Some(venv.clone()));
+        assert_eq!(
+            selected.files[&executable].target,
+            Path::new("/bin/sh").canonicalize().unwrap()
+        );
+        assert!(selected.verify().is_ok());
+        let mut mapping = SharedWorkspaceMapping {
+            controller_root: root.path().into(),
+            worker_root: root.path().into(),
+            worker: "worker".into(),
+        };
+        assert!(selected.for_mapping(&mapping, "worker").is_ok());
+        assert!(selected.for_mapping(&mapping, "other").is_err());
+        mapping.worker_root = PathBuf::from("/different");
+        assert!(selected.for_mapping(&mapping, "worker").is_err());
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /other\n").unwrap();
+        assert!(selected.verify().is_err());
+        assert!(SelectedRuntime::capture(venv.join("bin/missing")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_runtime_rejects_nonexecutables_and_dynamic_shebangs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        for (name, bytes, mode) in [
+            ("denied", "#!/bin/sh\nexit 0\n", 0o600),
+            ("dynamic", "#!/usr/bin/env sh\nexit 0\n", 0o700),
+            ("missing", "#!/absent/runtime\nexit 0\n", 0o700),
+            ("invalid", "not a runtime\n", 0o700),
+        ] {
+            let path = root.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(SelectedRuntime::capture(path).is_err(), "{name}");
+        }
+    }
+
     #[test]
     fn literal_argv_is_not_inferred_shell_source() {
         let request = InvocationOptions {
@@ -148,6 +533,7 @@ mod tests {
             workspace: WorkspaceMode::Shared,
             verification: true,
             json_result: None,
+            selected_runtime: None,
         };
         assert!(request.validate().is_ok());
         let rendered = request.shell_command();
@@ -180,6 +566,7 @@ mod tests {
             workspace: WorkspaceMode::Shared,
             verification: true,
             json_result: None,
+            selected_runtime: None,
         };
         assert!(request.validate().is_ok());
         for command in [

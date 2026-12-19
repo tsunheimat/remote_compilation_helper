@@ -5161,6 +5161,7 @@ pub async fn run_exec(
             workspace: WorkspaceMode::Shared,
             verification: true,
             json_result: None,
+            selected_runtime: None,
         };
         if semantic_plan(&options.shell_command()).await?.is_some()
             && transfer_orchestration::uses_rtk(&options)?
@@ -5236,7 +5237,7 @@ async fn run_exec_inner(
     exact_worker: Option<WorkerId>,
     caller_requires_remote: bool,
     command_parts: Vec<String>,
-    invocation: Option<InvocationOptions>,
+    mut invocation: Option<InvocationOptions>,
 ) -> anyhow::Result<()> {
     let exec_start = std::time::Instant::now();
     if let Some(options) = &invocation {
@@ -5329,8 +5330,15 @@ async fn run_exec_inner(
     // A per-call requirement never mutates inherited environment and cannot
     // be cancelled by local-only project configuration. Unlike the general
     // shared transport guard, it also forbids the authorized no-start fallback.
-    let caller_requires_remote =
-        caller_requires_remote || inline_remote_program(&command).is_some();
+    let caller_requires_remote = caller_requires_remote
+        || inline_remote_program(&command).is_some()
+        || (!explicit_job
+            && invocation.as_ref().is_some_and(|options| {
+                semantic::prove_workload(&options.command)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|proof| proof.selected_runtime)
+            }));
     let require_remote = exec_requires_remote()
         || caller_requires_remote
         || clean_overlay
@@ -5432,8 +5440,33 @@ async fn run_exec_inner(
             exit_with_local_fallback(&command, &reporter, "config unavailable", require_remote);
         }
     };
-    if !explicit_job && let Some(options) = &invocation {
-        crate::invocation_cli::ensure_invocation_allowlisted(options, &config.execution)?;
+    if !explicit_job && let Some(options) = &mut invocation {
+        let proof = semantic::prove_workload(&options.command);
+        if !matches!(proof, Ok(Some(_))) {
+            // Explicit ordinary/local verification is independent of remote
+            // workload admission. Preserve its guard without sending arbitrary
+            // commands through the shared Job path.
+            if semantic_plan(&options.shell_command()).await?.is_some() {
+                anyhow::bail!("unproven workload; no routing or local fallback authority");
+            }
+            crate::invocation_cli::ensure_explicit_local_tool_allowlisted(
+                options,
+                &config.execution,
+            )?;
+            return guarded_verification_fallback(
+                options,
+                &config,
+                caller_requires_remote || exact_worker_requested || !required_tools.is_empty(),
+                "explicit ordinary invocation has no remote workload proof",
+            )
+            .await;
+        }
+        let proof =
+            crate::invocation_cli::ensure_invocation_allowlisted(options, &config.execution)?;
+        if proof.selected_runtime {
+            options.selected_runtime =
+                Some(crate::invocation_cli::selected_runtime(options, &proof)?);
+        }
     }
 
     if node_test_has_untracked_environment(classification.kind, &config.environment, |name| {
@@ -7599,7 +7632,7 @@ mod source_fidelity;
 // `transfer_orchestration` constructs and returns `RemoteExecutionResult`
 // directly from `super::remote_result`.
 mod remote_result;
-mod semantic;
+pub(crate) mod semantic;
 
 /// Shared semantic planner for hook and generic shim dispatch. This only
 /// rewrites authored input; it never grants execution permission.

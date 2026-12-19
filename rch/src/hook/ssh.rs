@@ -2290,7 +2290,7 @@ pub(super) fn should_skip_remote_preflight(worker: &WorkerConfig) -> bool {
     mock::is_mock_enabled() || mock::is_mock_worker(worker)
 }
 
-pub(super) async fn run_offload_ssh_command(
+pub(crate) async fn run_offload_ssh_command(
     worker: &WorkerConfig,
     remote_cmd: &str,
     timeout_duration: Duration,

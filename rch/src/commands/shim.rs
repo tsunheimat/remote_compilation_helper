@@ -664,7 +664,7 @@ pub const GENERIC_TOOLS: &[&str] = &[
     "playwright",
     "vite",
 ];
-const GENERIC_SHIM_VERSION: &str = "2";
+const GENERIC_SHIM_VERSION: &str = "3";
 const USER_TOOL_WRAP_VERSION: &str = "2";
 const USER_TOOL_WRAP_MARKER: &str = "# rch-user-tool-wrap-version:";
 
@@ -709,7 +709,10 @@ resolve_real() {{
       REAL="$directory/.{tool}.rch-real"
       return 0
     fi
-    candidate="$directory/{tool}"
+    case "$entry" in
+      /*) candidate="$entry/{tool}" ;;
+      *) candidate="$(pwd -P)/$entry/{tool}" ;;
+    esac
     if [ -n "$directory" ] && [ -f "$candidate" ] && [ -x "$candidate" ] \
        && ! [ "$candidate" -ef "$0" ]; then
       resolved=$(command -p readlink -f "$candidate" 2>/dev/null) || resolved=$candidate
@@ -2150,7 +2153,7 @@ const LEGACY_SHIM_DIR_COMPONENTS: &[&str] = &[
     "/remote-test-go-bin/",
 ];
 
-fn is_managed_or_legacy_shim_path(path: &Path) -> bool {
+pub(crate) fn is_managed_or_legacy_shim_path(path: &Path) -> bool {
     let text = format!("{}/", path.to_string_lossy());
     if LEGACY_SHIM_DIR_COMPONENTS
         .iter()
@@ -2164,7 +2167,7 @@ fn is_managed_or_legacy_shim_path(path: &Path) -> bool {
     )
 }
 
-fn file_has_managed_shim_header(path: &Path) -> bool {
+pub(crate) fn file_has_managed_shim_header(path: &Path) -> bool {
     use std::io::Read;
     let Ok(file) = std::fs::File::open(path) else {
         return false;
@@ -2245,7 +2248,9 @@ pub(crate) fn resolve_real_generic_tool(tool: &str, invoked_as: Option<&Path>) -
         if is_managed_or_legacy_shim_path(&canon_dir) {
             continue;
         }
-        let candidate = canon_dir.join(tool);
+        // Validate the target separately, retaining the caller's lexical entry
+        // point for environments whose identity depends on their launch path.
+        let candidate = dir.join(tool);
         let Ok(meta) = std::fs::metadata(&candidate) else {
             continue;
         };

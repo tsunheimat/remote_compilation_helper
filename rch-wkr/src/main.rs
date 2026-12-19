@@ -60,6 +60,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Validate a selected runtime without starting the workload or a helper interpreter.
+    #[command(hide = true)]
+    ValidateRuntime { request: String },
     /// Retain previous declared job outputs and create fresh empty result dirs.
     /// Reads a versioned JSON preparation request from stdin; never deletes data.
     #[command(hide = true)]
@@ -583,6 +586,17 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     let cli = Cli::parse();
+    if let Commands::ValidateRuntime { request } = &cli.command {
+        anyhow::ensure!(
+            request.len() <= 32_768,
+            "selected runtime request exceeds bound"
+        );
+        let runtime: rch_common::invocation::SelectedRuntime = serde_json::from_str(request)?;
+        rch_common::invocation::SelectedRuntime::validate_environment()?;
+        runtime.verify()?;
+        println!("rch-selected-runtime-v1:ok");
+        return Ok(());
+    }
     if let Commands::PrepareJobResults = &cli.command {
         std::process::exit(job_results::main());
     }
@@ -1045,7 +1059,7 @@ async fn run_worker(cli: Cli) -> Result<()> {
             println!("OK");
             Ok(())
         }
-        Commands::RuntimeProbe { .. } => {
+        Commands::RuntimeProbe { .. } | Commands::ValidateRuntime { .. } => {
             anyhow::bail!("runtime-probe requires the bounded control entry point")
         }
         Commands::Info => {

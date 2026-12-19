@@ -96,6 +96,7 @@ pub fn options(
         interactive,
         workspace,
         verification,
+        selected_runtime: None,
         json_result: json_result.map(|path| {
             if path.is_absolute() {
                 path
@@ -152,18 +153,34 @@ fn normalize_go_cwd(cwd: PathBuf, command: CommandSpec) -> Result<(PathBuf, Comm
 pub(crate) fn ensure_invocation_allowlisted(
     invocation: &InvocationOptions,
     execution: &rch_common::ExecutionConfig,
+) -> Result<crate::hook::semantic::Workload> {
+    let proof = crate::hook::semantic::prove_workload(&invocation.command)?
+        .context("unproven workload; use explicit job admission for arbitrary commands")?;
+    let base = &proof.policy_base;
+    anyhow::ensure!(
+        execution.is_allowed(base),
+        "command '{base}' not in execution.allowlist; workload not started"
+    );
+    Ok(proof)
+}
+
+/// Explicit ordinary invocations retain their configured local guard. This
+/// check never permits remote admission or promotes a wrapper to a workload.
+pub(crate) fn ensure_explicit_local_tool_allowlisted(
+    invocation: &InvocationOptions,
+    execution: &rch_common::ExecutionConfig,
 ) -> Result<()> {
     let base = match &invocation.command {
         CommandSpec::Argv(argv) => argv
             .first()
             .and_then(|program| std::path::Path::new(program).file_name())
             .and_then(|name| name.to_str())
-            .context("cannot resolve invocation tool for execution.allowlist")?,
+            .context("missing explicit invocation tool")?,
         CommandSpec::Shell(_) => "sh",
     };
     anyhow::ensure!(
-        execution.is_allowed(base),
-        "command '{base}' not in execution.allowlist; workload not started"
+        base != "rtk" && execution.is_allowed(base),
+        "command '{base}' has no workload proof or explicit local execution.allowlist permission"
     );
     Ok(())
 }
@@ -183,6 +200,66 @@ fn prepend_shim_dir_deduped(shim_dir: PathBuf) -> Result<OsString> {
         paths.push(entry);
     }
     Ok(std::env::join_paths(paths)?)
+}
+
+pub(crate) fn selected_runtime(
+    invocation: &mut InvocationOptions,
+    proof: &crate::hook::semantic::Workload,
+) -> Result<rch_common::invocation::SelectedRuntime> {
+    use crate::commands::shim::{file_has_managed_shim_header, is_managed_or_legacy_shim_path};
+    use rch_common::invocation::SelectedRuntime;
+    SelectedRuntime::validate_environment()?;
+    let explicit = proof.executable.contains('/');
+    let path = invocation
+        .env
+        .get("PATH")
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let selected = if explicit {
+        invocation.cwd.join(&proof.executable)
+    } else {
+        let direct = matches!(&invocation.command, CommandSpec::Argv(args) if args.first() == Some(&proof.executable));
+        let hint = direct
+            .then(|| std::env::var_os("RCH_SHIM_REAL_TOOL"))
+            .flatten();
+        let mut candidates = hint.map(PathBuf::from).into_iter().chain(
+            std::env::split_paths(&path)
+                .map(|dir| invocation.cwd.join(dir).join(&proof.executable)),
+        );
+        candidates
+            .find(|candidate| {
+                let Ok(target) = candidate.canonicalize() else {
+                    return false;
+                };
+                !is_managed_or_legacy_shim_path(candidate)
+                    && !is_managed_or_legacy_shim_path(&target)
+                    && !file_has_managed_shim_header(candidate)
+                    && which::which(candidate).is_ok()
+            })
+            .context("caller-selected runtime is unavailable; workload not started")?
+    };
+    let runtime = SelectedRuntime::capture(selected)?;
+    if let Some(active) = invocation
+        .env
+        .get("VIRTUAL_ENV")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("VIRTUAL_ENV").map(PathBuf::from))
+    {
+        anyhow::ensure!(
+            active.as_os_str().is_empty()
+                || runtime.venv.as_ref().is_some_and(|root| root == &active),
+            "activated venv does not match caller-selected executable; workload not started"
+        );
+        invocation.env.insert(
+            "VIRTUAL_ENV".into(),
+            active
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("activated venv path must be UTF-8"))?,
+        );
+    }
+    Ok(runtime)
 }
 
 pub fn run_ci(command: Vec<OsString>) -> Result<()> {
@@ -232,16 +309,24 @@ async fn shim_is_workload(tool: &str, args: &[OsString]) -> Result<bool> {
             source.len() <= 65_536 && !source.contains('\0'),
             "RCH shim classification requires at most 65536 quoted UTF-8 bytes without NUL; workload not started"
         );
+        let command = CommandSpec::Argv(
+            std::iter::once(tool.to_owned())
+                .chain(arguments.iter().map(|arg| (*arg).to_owned()))
+                .collect(),
+        );
+        let proof = crate::hook::semantic::prove_workload(&command)?;
         #[cfg(unix)]
         {
             let plan = crate::hook::semantic_plan(&source).await?;
             // The semantic planner selects verification stages; native builds
             // such as bare make also remain owned by the controller.
-            Ok(plan.is_some() || rch_common::classify_command(&source).is_compilation)
+            Ok(proof.is_some()
+                || plan.is_some()
+                || rch_common::classify_command(&source).is_compilation)
         }
         #[cfg(not(unix))]
         {
-            let _ = source;
+            let _ = (source, proof);
             Ok(false)
         }
     } else if args
@@ -282,6 +367,8 @@ struct ShimEffectivePolicy {
     force_remote: bool,
     execution_allowlist: Vec<String>,
     allow_local_fallback: bool,
+    workload_base: Option<String>,
+    workload_permitted: bool,
 }
 
 /// Query the actual invocation without executing it, contacting a daemon, or
@@ -305,6 +392,22 @@ pub(crate) async fn decide_tool(tool: &str, args: &[OsString]) -> Result<ShimDec
     }
     let config = crate::config::load_config_for_cwd(&cwd)
         .context("RCH shim cannot resolve effective routing policy; workload not started")?;
+    let proof = if workload {
+        let command = CommandSpec::Argv(
+            std::iter::once(tool.to_owned())
+                .chain(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
+                .collect(),
+        );
+        Some(
+            crate::hook::semantic::prove_workload(&command)?
+                .context("unproven workload; controller admission unavailable")?,
+        )
+    } else {
+        None
+    };
+    let workload_permitted = proof
+        .as_ref()
+        .is_some_and(|proof| config.execution.is_allowed(&proof.policy_base));
     Ok(ShimDecision {
         schema_version: 1,
         action: if workload {
@@ -319,6 +422,8 @@ pub(crate) async fn decide_tool(tool: &str, args: &[OsString]) -> Result<ShimDec
             force_remote: config.general.force_remote,
             execution_allowlist: config.execution.allowlist,
             allow_local_fallback: config.compilation.allow_local_fallback,
+            workload_base: proof.map(|proof| proof.policy_base),
+            workload_permitted,
         },
     })
 }
@@ -341,15 +446,15 @@ pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
     let remote = match shim_is_workload(&tool, &args).await {
         Ok(workload) => workload,
         Err(error) => {
-            // Dispatch retains its fallback policy. The read-only decision
-            // above never grants this path, even under permissive policy.
-            let config = crate::config::load_config().context(
-                "RCH shim cannot resolve fallback policy after planner failure; refusing local execution",
-            )?;
-            if crate::hook::planner_failure_requires_refusal(&config) {
-                return Err(error).context(
-                    "RCH shim planner failed; refusing local execution under remote-only or no-local-fallback policy",
-                );
+            // Retain the existing explicit native-build fallback contract.
+            // Wrapper/runtime proof failures never acquire that permission.
+            let config = crate::config::load_config_for_cwd(&std::env::current_dir()?)
+                .context("RCH shim cannot resolve fallback policy; refusing local execution")?;
+            if !rch_common::types::BUILTIN_EXECUTION_BASES.contains(&tool.as_str())
+                || crate::hook::planner_failure_requires_refusal(&config)
+            {
+                return Err(error)
+                    .context("RCH shim cannot prove required routing; refusing local execution");
             }
             eprintln!(
                 "[RCH] semantic planning unavailable; preserving local argv under non-strict fallback policy: {error:#}"
@@ -362,11 +467,14 @@ pub async fn dispatch_tool(tool: String, args: Vec<OsString>) -> Result<()> {
         let argv = std::iter::once(tool.clone())
             .chain(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
             .collect();
-        let (cwd, _) = normalize_go_cwd(cwd, CommandSpec::Argv(argv))?;
+        let (cwd, command) = normalize_go_cwd(cwd, CommandSpec::Argv(argv))?;
         let config = crate::config::load_config_for_cwd(&cwd)?;
+        let proof = crate::hook::semantic::prove_workload(&command)?
+            .context("unproven workload; controller admission unavailable")?;
+        let base = &proof.policy_base;
         anyhow::ensure!(
-            config.execution.is_allowed(&tool),
-            "command '{tool}' not in execution.allowlist; workload not started"
+            config.execution.is_allowed(base),
+            "command '{base}' not in execution.allowlist; workload not started"
         );
         let mut process = std::process::Command::new(std::env::current_exe()?);
         process.args(["exec", "--verification"]);
@@ -474,6 +582,7 @@ mod tests {
             workspace: WorkspaceMode::Shared,
             verification: true,
             json_result: None,
+            selected_runtime: None,
         };
         assert!(ensure_invocation_allowlisted(&invocation, &execution).is_ok());
         for argv in [

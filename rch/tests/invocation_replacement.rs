@@ -2385,7 +2385,7 @@ fn generic_node_leading_options_are_guarded_without_changing_argv() {
 }
 
 #[test]
-fn real_generic_shim_and_ci_execute_tool_once_with_literal_args() {
+fn runtime_shim_and_ci_refuse_missing_mapping_without_leaking_bypass() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let fixture = Fixture::new();
     let native = fixture.root.join("native-tools");
@@ -2420,14 +2420,20 @@ fn real_generic_shim_and_ci_execute_tool_once_with_literal_args() {
     );
     assert_eq!(
         output.status.code(),
-        Some(7),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"-q\0literal space; value\0");
-    assert!(output.stderr.ends_with(b"tool-error"));
-    assert_eq!(fs::read(fixture.project.join("executions")).unwrap(), b"x");
-    fixture.assert_guard_reclaimed();
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("guarded local fallback is not authorized")
+    );
+    assert!(!fixture.project.join("executions").exists());
+    assert!(
+        !fixture.root.join("guard/jobs").exists(),
+        "refused runtime must not enter the local guard"
+    );
 
     // An ordinary interpreter is not verification itself; its subprocess must
     // still enter the installed shim instead of inheriting a global bypass.
@@ -2444,13 +2450,20 @@ fn real_generic_shim_and_ci_execute_tool_once_with_literal_args() {
     );
     assert_eq!(
         output.status.code(),
-        Some(7),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"nested\0");
-    assert_eq!(fs::read(fixture.project.join("executions")).unwrap(), b"xx");
-    fixture.assert_guard_reclaimed();
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("guarded local fallback is not authorized")
+    );
+    assert!(!fixture.project.join("executions").exists());
+    assert!(
+        !fixture.root.join("guard/jobs").exists(),
+        "nested runtime must not bypass remote-only admission"
+    );
 }
 
 #[test]
@@ -2554,7 +2567,7 @@ fn authored_rtk_retains_controller_accessible_raw_logs_on_failure() {
             .env("PATH", path)
             .arg("--json-result")
             .arg(&result)
-            .args(["--", "rtk", "pytest", "-q"]),
+            .args(["--", "rtk", "go", "test"]),
         b"",
     );
     assert_eq!(

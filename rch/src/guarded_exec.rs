@@ -1562,6 +1562,7 @@ mod tests {
             workspace: WorkspaceMode::Shared,
             verification: false,
             json_result: None,
+            selected_runtime: None,
         }
     }
 

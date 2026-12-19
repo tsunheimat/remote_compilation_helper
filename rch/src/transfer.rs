@@ -3915,6 +3915,30 @@ impl TransferPipeline {
         options: rch_common::invocation::InvocationOptions,
     ) -> Result<Self> {
         options.validate().map_err(anyhow::Error::msg)?;
+        if let Some(runtime) = &options.selected_runtime {
+            runtime.verification_command()?;
+            for key in rch_common::invocation::SelectedRuntime::LOADER_ENV {
+                anyhow::ensure!(
+                    !options.env.contains_key(key) && !self.remote_environment.contains_key(key),
+                    "selected runtime cannot use explicit loader override {key}"
+                );
+            }
+            anyhow::ensure!(
+                !options.env.contains_key("PATH"),
+                "selected runtime cannot forward an explicit controller PATH"
+            );
+            if let Some(active) = options
+                .env
+                .get("VIRTUAL_ENV")
+                .or_else(|| self.remote_environment.get("VIRTUAL_ENV"))
+                .filter(|active| !active.is_empty())
+            {
+                anyhow::ensure!(
+                    runtime.venv.as_deref() == Some(Path::new(active)),
+                    "configured VIRTUAL_ENV differs from the selected runtime"
+                );
+            }
+        }
         self.invocation_options = Some(options);
         Ok(self)
     }
@@ -7444,7 +7468,7 @@ exit \"$__rch_disk_status\"; }}"
         let toolchain_command = if let Some(options) = &self.invocation_options {
             // Explicit environment values are literal bytes (except NUL), may
             // contain newlines, and override worker defaults inside the shell.
-            let assignments = options
+            let mut assignments = options
                 .env
                 .iter()
                 .filter(|(key, _)| self.managed_remote_env_value(key, &remote_path).is_none())
@@ -7452,6 +7476,26 @@ exit \"$__rch_disk_status\"; }}"
                     format!("export {key}={}; ", escape(Cow::Borrowed(value.as_str())))
                 })
                 .collect::<String>();
+            if let Some(runtime) = &options.selected_runtime {
+                // Recheck inside the actual launch environment as well as on
+                // the preparation channel. Failure never launches the leaf.
+                assignments.push_str(&format!(
+                    "{} >/dev/null || exit 125; ",
+                    runtime
+                        .verification_command()
+                        .expect("bounded runtime evidence validated before transport")
+                ));
+                if let Some(root) = &runtime.venv
+                    && options
+                        .env
+                        .get("VIRTUAL_ENV")
+                        .or_else(|| self.remote_environment.get("VIRTUAL_ENV"))
+                        .is_some_and(|active| !active.is_empty())
+                {
+                    let bin = escape(Cow::Owned(root.join("bin").to_string_lossy().into_owned()));
+                    assignments.push_str(&format!("export PATH={bin}:\"$PATH\"; "));
+                }
+            }
             let shell = match &options.command {
                 rch_common::invocation::CommandSpec::Shell(_) => "bash --noprofile --norc -c",
                 rch_common::invocation::CommandSpec::Argv(_) => "sh -c",
@@ -10131,6 +10175,21 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             .invocation_options
             .as_ref()
             .context("raw execution requires invocation options")?;
+        if let Some(runtime) = &options.selected_runtime {
+            runtime.verify()?;
+            let command = runtime.verification_command()?;
+            let output = crate::hook::ssh::run_offload_ssh_command(
+                worker,
+                &command,
+                Duration::from_secs(15),
+            )
+            .await?;
+            anyhow::ensure!(
+                output.status.success() && output.stdout == b"rch-selected-runtime-v1:ok\n",
+                "worker selected runtime validation failed before launch: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         anyhow::ensure!(
             !self.worker_platform.is_windows() && !use_mock_transport(worker),
             "raw execution requires real POSIX process transport"
@@ -13053,6 +13112,7 @@ mod tests {
             workspace: rch_common::invocation::WorkspaceMode::Shared,
             verification: false,
             json_result: None,
+            selected_runtime: None,
         }
     }
 

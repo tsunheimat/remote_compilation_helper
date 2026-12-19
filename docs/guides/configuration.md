@@ -57,6 +57,108 @@ A leading informational option retains the opaque-argument exception. Do not
 export a global shim bypass to ordinary child processes. Restoring this interface
 does not require generating or installing a new host bridge script.
 
+### Literal RTK test workloads after native approval
+
+The client must approve the authored command before its shell reaches an RCH
+shim. Retired PreToolUse hooks remain inert and never grant approval. The shim
+template is `generic-3`, so existing shim status diagnostics identify older
+generated scripts during the external cutover. The controller and worker must
+both include this release's runtime validation command. The shim
+and typed verification entry point both prove the workload and check its leaf
+against the effective `execution.allowlist` for the invocation cwd. The default
+still excludes Python tests. `rtk`, `bash`, `sh`, or `python3` entries alone do
+not authorize a `pytest` leaf. A denied leaf refuses before dispatch, including
+under permissive fallback settings. Explicit `rch exec --job` admission retains
+its existing arbitrary-job contract; verification is not arbitrary-job authority.
+Explicit ordinary verification invocations retain their existing allowlisted
+local guard when local fallback is authorized. They gain no remote admission,
+and remote-only constraints still refuse them. This preserves local caller and
+isolation contracts without admitting arbitrary remote commands through wrappers.
+
+For example, this **project-scoped** policy admits pytest only. The mapping must
+cover the existing shared volume, with a control directory outside the source
+root. Replace the illustrative paths and worker ID with the operator's existing
+verified mapping; this example does not configure or deploy a host:
+
+```toml
+# /mnt/shared/CodePier/.rch/config.toml
+[general]
+enabled = true
+force_local = false
+force_remote = true
+
+[execution]
+allowlist = ["pytest"]
+
+[compilation]
+allow_local_fallback = false
+
+[[jobs.shared_workspaces]]
+controller_root = "/mnt/shared"
+worker_root = "/mnt/shared"
+worker = "builder"
+```
+
+The allowlist replaces the inherited list. If the project also needs native
+builds, retain exactly their already authorized leaf entries (for example,
+`cargo`) rather than adding wrappers. Both requested commands use the `pytest`
+identity:
+
+```sh
+rtk proxy .venv/bin/python -m pytest -q tests/test_ci_path_filter.py tests/test_check_tag_ci_gate.py tests/test_regression_plan.py
+rtk proxy bash -c 'exec .venv/bin/python -m pytest --collect-only -q tests/test_ci_path_filter.py'
+```
+
+Check the policy without executing either workload, from that same checkout and
+caller environment, using the **actual native RTK path selected by the shim**:
+
+```sh
+RCH_SHIM_REAL_TOOL=/absolute/path/to/native/rtk rch --json shim decide --tool rtk -- proxy .venv/bin/python -m pytest -q tests/test_ci_path_filter.py tests/test_check_tag_ci_gate.py tests/test_regression_plan.py
+RCH_SHIM_REAL_TOOL=/absolute/path/to/native/rtk rch --json shim decide --tool rtk -- proxy bash -c 'exec .venv/bin/python -m pytest --collect-only -q tests/test_ci_path_filter.py'
+```
+
+Both successful envelopes must report the expected cwd, `action="controller"`,
+`effective_policy.workload_base="pytest"`, and `workload_permitted=true`. Also check
+`enabled=true`, `force_local=false`, `force_remote=true`, and
+`allow_local_fallback=false` in that effective policy. Changing the project list
+to exclude `pytest` must report `workload_permitted=false`;
+dispatch rechecks that policy and refuses. A decision is neither runtime
+qualification nor a token that bypasses execution admission.
+
+Automatically routed shell payloads contain one literal command, optionally prefixed by
+`exec` or `exec --`. Shell operators, redirections, expansions, assignments,
+login shells, extra arguments, nested shells, and `rtk run` source are unproven
+and refused. The original outer shell keeps short-circuit semantics: a shim
+behind an unreached `false && ...` never runs. Literal argv data, including
+spaces and shell punctuation, remains data. Ordinary commands such as mypy,
+informational requests, and non-test interpreter invocations remain local.
+
+Automatic test routing captures the caller's selected executable from its
+explicit path or PATH (excluding managed shims), retaining the lexical venv
+entry point separately from its symlink target. An activated bare tool must
+resolve inside the selected venv. Worker PATH does not choose a substitute.
+The existing shared mapping is verified, then Rust code validates the executable,
+absolute shebang, `pyvenv.cfg`, ELF architecture, loader and native dependency
+file identities before launch and rechecks them in the launch environment.
+For an activated caller, the selected venv bin directory is prepended to worker
+PATH and the caller's `VIRTUAL_ENV` is retained. Explicit paths without activation
+do not invent a `VIRTUAL_ENV` value. Conflicting activation or explicit controller
+PATH overrides are refused;
+other environment forwarding still follows the existing allowlist and explicit
+environment policy. Ambient agent settings are not imported wholesale.
+
+The initial runtime contract supports Linux ELF64 x86-64/AArch64 with the native
+glibc loader, absolute
+shebangs without arguments, and unambiguous native library resolution. It refuses
+venv relocation, runtimes outside an identical-path mapped venv or system bin
+directory, missing/incompatible files, loader environment overrides, and unsupported loader
+search policy. Venv contents are accessed through the verified shared mapping;
+validation never starts an interpreter or imports test modules. Package imports
+and application behavior remain workload results, not preflight claims. These
+test routes never fall back locally or replay a failed remote command. Absolute
+paths that never enter RCH are outside interception coverage. Host cutover,
+profile retirement and fleet provisioning remain external operator work.
+
 ## Hook/CLI Config File (`config.toml`)
 
 Location:

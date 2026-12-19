@@ -144,6 +144,7 @@ async fn explicit_job_never_uses_verification_local_fallback() {
         workspace: WorkspaceMode::Shared,
         verification: true,
         json_result: None,
+        selected_runtime: None,
     };
     let mut config = rch_common::RchConfig::default();
     config.compilation.allow_local_fallback = true;
@@ -171,6 +172,7 @@ async fn typed_mirror_refusal_writes_terminal_result_without_running_command() {
         workspace: WorkspaceMode::Mirror,
         verification: true,
         json_result: Some(result_path.clone()),
+        selected_runtime: None,
     };
     let context = crate::ui::context::OutputContext::new(Default::default());
     let result = run_exec(

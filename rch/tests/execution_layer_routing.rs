@@ -80,6 +80,7 @@ struct ExecutionRoutingHarness {
     remote_env_dump: PathBuf,
     remote_argv_dump: PathBuf,
     ssh_witness: PathBuf,
+    runtime_tool: String,
     request_count: Arc<AtomicUsize>,
     admitted_count: Arc<AtomicUsize>,
     released_count: Arc<AtomicUsize>,
@@ -155,6 +156,27 @@ printf '%s:%s:%s\n' "$LOC" "{tool}" "$*"
                 local_log = local_witness.display(),
             );
             write_executable(&real_bin.join(tool), &script);
+            if tool == py_name || tool == pytest_name {
+                let venv = shared_controller.join("project/.venv");
+                std::fs::create_dir_all(venv.join("bin")).unwrap();
+                std::fs::write(
+                    venv.join("pyvenv.cfg"),
+                    "home = /usr/bin\nversion = fixture\n",
+                )
+                .unwrap();
+                let interpreter = venv.join("bin/fixture-runtime");
+                if !interpreter.exists() {
+                    std::os::unix::fs::symlink("/bin/sh", &interpreter).unwrap();
+                }
+                write_executable(
+                    &venv.join("bin").join(tool),
+                    &format!(
+                        "#!{}\n{}",
+                        interpreter.display(),
+                        script.strip_prefix("#!/bin/sh\n").unwrap()
+                    ),
+                );
+            }
         }
 
         // Install `rch` symlink in `real_bin` so shims always find our compiled `rch`.
@@ -333,6 +355,7 @@ remote = {{ TMPDIR = "{wkr_tmp}" }}
             remote_env_dump,
             remote_argv_dump,
             ssh_witness,
+            runtime_tool: py_name,
             request_count,
             admitted_count,
             released_count,
@@ -418,11 +441,19 @@ remote = {{ TMPDIR = "{wkr_tmp}" }}
 
     fn shim_path(&self) -> String {
         format!(
-            "{}:{}:{}:/usr/bin:/bin",
+            "{}:{}:{}:{}:/usr/bin:/bin",
             self.home.join(".rch/shims").display(),
             self.user_local_bin.display(),
+            self.shared_controller.join("project/.venv/bin").display(),
             self.real_bin.display()
         )
+    }
+
+    fn install_rtk(&self) {
+        let tool = std::env::var_os("RCH_TEST_RTK_BIN")
+            .expect("set RCH_TEST_RTK_BIN to the native RTK executable for wrapper acceptance");
+        std::os::unix::fs::symlink(tool, self.real_bin.join("rtk")).unwrap();
+        self.install_shims(false);
     }
 
     fn clear_witnesses(&self) {
@@ -559,6 +590,11 @@ fn pre_tool_use_never_emits_updated_input_or_permission_decision() {
         "cd project && git status && go test ./... && echo done",
         "RCH_REQUIRE_REMOTE=1 cargo test --workspace",
         "pytest -q",
+        &format!("rtk proxy .venv/bin/{} -m pytest -q", harness.runtime_tool),
+        &format!(
+            "rtk proxy bash -c 'exec .venv/bin/{} -m pytest --collect-only -q'",
+            harness.runtime_tool
+        ),
     ];
 
     for cmd in commands {
@@ -621,6 +657,535 @@ fn pre_tool_use_never_emits_updated_input_or_permission_decision() {
             String::from_utf8_lossy(&full_out.stdout)
         );
     }
+    harness.assert_no_effects();
+}
+
+#[test]
+fn rtk_permitted_test_leaf_preserves_selected_venv_and_runs_once() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_rtk();
+    harness.set_allowlist(&["pytest"]);
+    let venv = harness.shared_controller.join("project/.venv");
+    let selected = venv.join("bin").join(&harness.runtime_tool);
+    let script = std::fs::read_to_string(&selected).unwrap();
+    let (shebang, body) = script.split_once('\n').unwrap();
+    write_executable(
+        &selected,
+        &format!(
+            "{shebang}\ncase \"$0\" in {}/*|{}/*) ;; *) printf 'lost lexical venv entry point' >&2; exit 92;; esac\nprintf 'runtime-out\\000\\377'\nprintf 'runtime-err\\000\\376' >&2\n{body}",
+            shell_words::quote(venv.join("bin").to_str().unwrap()),
+            shell_words::quote(
+                harness
+                    .shared_controller
+                    .join("project/active-venv/bin")
+                    .to_str()
+                    .unwrap()
+            )
+        ),
+    );
+    // Model a venv whose selected executable points outside the environment,
+    // as a system interpreter does. The payload rejects canonicalized argv[0].
+    let target = harness.root.join("selected-runtime");
+    std::fs::rename(&selected, &target).unwrap();
+    std::os::unix::fs::symlink(target, &selected).unwrap();
+    write_executable(
+        &harness.real_bin.join(&harness.runtime_tool),
+        "#!/bin/sh\nprintf 'wrong worker default' >&2\nexit 91\n",
+    );
+    let tool = harness.runtime_tool.trim_end_matches('3');
+    std::os::unix::fs::symlink(
+        venv.join("bin").join(&harness.runtime_tool),
+        venv.join("bin").join(tool),
+    )
+    .unwrap();
+    // A lexical venv executable can be a symlink to a different installation.
+    // Preserve that entry point rather than replacing it with its target.
+    let alias = venv
+        .join("bin")
+        .join(format!("{}.13", harness.runtime_tool));
+    std::os::unix::fs::symlink(venv.join("bin").join(tool), &alias).unwrap();
+    let commands = [
+        format!(
+            "rtk proxy .venv/bin/{tool} -m pytest -q tests/test_ci_path_filter.py tests/test_check_tag_ci_gate.py tests/test_regression_plan.py"
+        ),
+        format!(
+            "rtk proxy bash -c 'exec .venv/bin/{tool} -m pytest --collect-only -q tests/test_ci_path_filter.py'"
+        ),
+        format!(
+            "rtk proxy .venv/bin/{}.13 -m pytest -q 'literal ; $HOME'",
+            harness.runtime_tool
+        ),
+        format!(
+            "rtk proxy {} -m pytest -q 'two words'",
+            harness.runtime_tool
+        ),
+        "rtk proxy pytest -q 'two words'".into(),
+        "rtk proxy pytest -m unittest -q".into(),
+        format!("rch exec --verification -- rtk proxy .venv/bin/{tool} -m pytest -q"),
+        "rch ci -- pytest -q 'literal space; value'".into(),
+        "rch ci -- /bin/sh -c 'pytest nested'".into(),
+        format!("rtk proxy .venv/bin/{tool} -W ignore -X dev -m pytest -m unittest -q"),
+    ];
+    for (index, command) in commands.iter().enumerate() {
+        let tee_root = harness.root.join("state/job-leases/rtk-output");
+        let previous_tee = std::fs::read_dir(&tee_root)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .collect::<std::collections::BTreeSet<_>>();
+        let before = harness.admitted_count.load(Ordering::SeqCst);
+        let local_before = count_lines(&harness.local_witness).len();
+        let remote_before = count_lines(&harness.remote_witness).len();
+        let mut child = harness.command("/bin/sh");
+        if index > 0 {
+            child.env("VIRTUAL_ENV", &venv);
+        }
+        let output = child
+            .args(["-c", command])
+            .env("CUSTOM_TEST_FLAG", "literal value")
+            .env("CODEX_PRIVATE_SENTINEL", "must-stay-local")
+            .env("FAKE_TOOL_EXIT_CODE", if index == 1 { "7" } else { "0" })
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if index == 1 { 7 } else { 0 }),
+            "{command}: {output:?}"
+        );
+        if index == 0 {
+            assert!(
+                output.stdout.starts_with(b"runtime-out\0\xff"),
+                "{output:?}"
+            );
+            assert!(
+                output
+                    .stderr
+                    .windows(b"runtime-err\0\xfe".len())
+                    .any(|bytes| bytes == b"runtime-err\0\xfe"),
+                "{output:?}"
+            );
+        }
+        assert_eq!(harness.admitted_count.load(Ordering::SeqCst), before + 1);
+        assert_eq!(harness.released_count.load(Ordering::SeqCst), before + 1);
+        assert_eq!(count_lines(&harness.local_witness).len(), local_before);
+        let remote = count_lines(&harness.remote_witness);
+        assert_eq!(remote.len(), remote_before + 1, "{command}: {remote:?}");
+        assert!(
+            remote.last().unwrap().contains(
+                &harness
+                    .shared_controller
+                    .join("project")
+                    .display()
+                    .to_string()
+            )
+        );
+        let environment = std::fs::read_to_string(&harness.remote_env_dump).unwrap();
+        if index == 0 {
+            assert!(!environment.contains("VIRTUAL_ENV="));
+        } else {
+            assert!(environment.contains(&format!("VIRTUAL_ENV={}\n", venv.display())));
+        }
+        assert!(environment.contains("CUSTOM_TEST_FLAG=literal value\n"));
+        assert!(!environment.contains("CODEX_PRIVATE_SENTINEL"));
+        if index == 1 {
+            let added = std::fs::read_dir(&tee_root)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| !previous_tee.contains(path))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                added.len(),
+                1,
+                "failed RTK invocation must retain its own raw output"
+            );
+            let tee = &added[0];
+            assert_eq!(
+                std::fs::metadata(tee).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert!(
+                std::fs::read(tee.join("outer.stdout"))
+                    .unwrap()
+                    .starts_with(b"runtime-out\0\xff")
+            );
+            assert!(
+                std::fs::read(tee.join("outer.stderr"))
+                    .unwrap()
+                    .windows(b"runtime-err\0\xfe".len())
+                    .any(|bytes| bytes == b"runtime-err\0\xfe")
+            );
+        }
+        if index == 2 {
+            assert_eq!(
+                std::fs::read(&harness.remote_argv_dump).unwrap(),
+                b"-m\0pytest\0-q\0literal ; $HOME\0"
+            );
+        }
+        if index == 7 {
+            assert_eq!(
+                std::fs::read(&harness.remote_argv_dump).unwrap(),
+                b"-q\0literal space; value\0"
+            );
+        }
+        if index == 8 {
+            assert_eq!(
+                std::fs::read(&harness.remote_argv_dump).unwrap(),
+                b"nested\0"
+            );
+        }
+    }
+    let alias = harness.shared_controller.join("project/active-venv");
+    std::os::unix::fs::symlink(&venv, &alias).unwrap();
+    let before = harness.admitted_count.load(Ordering::SeqCst);
+    let path = std::env::join_paths([
+        harness.home.join(".rch/shims"),
+        alias.join("bin"),
+        harness.real_bin.clone(),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    let output = harness
+        .command("/bin/sh")
+        .args(["-c", &format!("{} -m pytest -q", harness.runtime_tool)])
+        .env("PATH", path)
+        .env("VIRTUAL_ENV", &alias)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "activated lexical venv alias: {output:?}"
+    );
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), before + 1);
+    assert!(
+        std::fs::read_to_string(&harness.remote_env_dump)
+            .unwrap()
+            .contains(&format!("VIRTUAL_ENV={}\n", alias.display()))
+    );
+}
+
+#[test]
+fn wrapper_authority_never_comes_from_outer_names_or_shell_mixtures() {
+    for allowed in [vec![], vec!["rtk", "sh", "bash"], vec!["cargo"]] {
+        let harness = ExecutionRoutingHarness::new(true, false);
+        harness.install_rtk();
+        harness.set_allowlist(&allowed);
+        for suffix in [
+            format!("proxy .venv/bin/{} -m pytest -q", harness.runtime_tool),
+            format!(
+                "proxy bash -c 'exec .venv/bin/{} -m pytest --collect-only -q'",
+                harness.runtime_tool
+            ),
+        ] {
+            let output = harness
+                .command("rtk")
+                .args(shell_words::split(&suffix).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "{allowed:?}: {suffix}: {output:?}"
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains("execution.allowlist"));
+        }
+        harness.assert_no_effects();
+    }
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_rtk();
+    harness.set_allowlist(&["pytest", "rtk", "sh", "bash"]);
+    for source in [
+        "pytest -q; touch must-not-run",
+        "pytest -q && touch must-not-run",
+        "false || pytest -q",
+        "false && pytest -q",
+        "pytest -q | cat",
+        "exec pytest -q > capture",
+        "exec pytest $DYNAMIC",
+        "exec $(printf pytest) -q",
+        "eval 'pytest -q'",
+        "command pytest -q",
+        "exec -a alternate pytest -q",
+        "export X=1; pytest -q",
+        "exec pytest -q;",
+        "if true; then pytest; fi",
+    ] {
+        let output = harness
+            .command("rtk")
+            .args(["proxy", "bash", "-c", source])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}: {output:?}");
+        let typed = harness
+            .command(rch_bin())
+            .args([
+                "exec",
+                "--verification",
+                "--require-remote",
+                "--shell",
+                source,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !typed.status.success(),
+            "typed verification: {source}: {typed:?}"
+        );
+    }
+    harness.assert_no_effects();
+    // The client-owned shell still owns short circuit evaluation. A command
+    // never reached by that shell causes no decision, admission or execution.
+    let output = harness
+        .command("/bin/sh")
+        .args(["-c", "false && rtk proxy pytest -q"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    harness.assert_no_effects();
+}
+
+#[test]
+fn leaf_decision_obeys_effective_project_policy_and_ordinary_commands_stay_local() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_rtk();
+    let project = harness.shared_controller.join("project");
+    let args = ["proxy", harness.runtime_tool.as_str(), "-m", "pytest", "-q"];
+    // The unmodified built-in default excludes the test leaf.
+    let default = rch_common::ExecutionConfig::default();
+    harness.set_allowlist(
+        &default
+            .allowlist
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    let decide = || {
+        harness
+            .command(rch_bin())
+            .args(["--json", "shim", "decide", "--tool", "rtk", "--"])
+            .args(args)
+            .env("RCH_SHIM_REAL_TOOL", harness.real_bin.join("rtk"))
+            .output()
+            .unwrap()
+    };
+    let output = decide();
+    assert!(output.status.success(), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["data"]["action"], "controller");
+    assert_eq!(value["data"]["effective_policy"]["workload_base"], "pytest");
+    assert_eq!(
+        value["data"]["effective_policy"]["workload_permitted"],
+        false
+    );
+    harness.assert_no_effects();
+    harness.set_allowlist(&[harness.runtime_tool.as_str()]);
+    let output = harness.command("rtk").args(args).output().unwrap();
+    assert!(
+        !output.status.success(),
+        "interpreter entry authorized a denied leaf: {output:?}"
+    );
+    harness.assert_no_effects();
+    harness.set_allowlist(&["pytest"]);
+    let value: Value = serde_json::from_slice(&decide().stdout).unwrap();
+    assert_eq!(
+        value["data"]["effective_policy"]["workload_permitted"],
+        true
+    );
+    std::fs::create_dir_all(project.join(".rch")).unwrap();
+    std::fs::write(
+        project.join(".rch/config.toml"),
+        "[execution]\nallowlist = ['rtk', 'sh']\n",
+    )
+    .unwrap();
+    let value: Value = serde_json::from_slice(&decide().stdout).unwrap();
+    assert_eq!(
+        value["data"]["effective_policy"]["workload_permitted"],
+        false
+    );
+    let output = harness.command("rtk").args(args).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    harness.assert_no_effects();
+    for args in [
+        vec!["proxy", harness.runtime_tool.as_str(), "-m", "mypy", "src"],
+        vec!["proxy", harness.runtime_tool.as_str(), "-c", "pytest"],
+        vec!["proxy", "printf", "%s", "pytest -q"],
+    ] {
+        let output = harness.command("rtk").args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert_eq!(count_lines(&harness.local_witness).len(), 2);
+    assert!(count_lines(&harness.remote_witness).is_empty());
+    assert_eq!(harness.admitted_count.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn selected_runtime_refuses_missing_mismatched_and_unmapped_environments() {
+    for failure in ["missing", "activation", "mapping", "worker-change"] {
+        let harness = ExecutionRoutingHarness::new(true, false);
+        harness.install_rtk();
+        harness.set_allowlist(&["pytest"]);
+        let venv = harness.shared_controller.join("project/.venv");
+        let program = if failure == "missing" {
+            format!(".missing/bin/{}", harness.runtime_tool)
+        } else {
+            harness.runtime_tool.clone()
+        };
+        if failure == "mapping" {
+            let path = harness.home.join(".config/rch/config.toml");
+            let mut config: toml::Value =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            config["jobs"]["shared_workspaces"] = toml::Value::Array(vec![]);
+            config["general"]["force_remote"] = toml::Value::Boolean(false);
+            std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+        }
+        if failure == "worker-change" {
+            let path = harness.real_bin.join("ssh");
+            let original = std::fs::read_to_string(&path).unwrap();
+            // Mutate only this fixture's runtime between controller capture
+            // and worker inspection, before any leaf can start.
+            let script = original.replacen(
+                "set -eu",
+                &format!(
+                    "set -eu\nprintf 'home = /different\\n' > {}",
+                    shell_words::quote(venv.join("pyvenv.cfg").to_str().unwrap())
+                ),
+                1,
+            );
+            write_executable(&path, &script);
+        }
+        let output = harness
+            .command("rtk")
+            .args(["proxy", &program, "-m", "pytest", "-q"])
+            .env(
+                "VIRTUAL_ENV",
+                if failure == "activation" {
+                    harness.root.join("other")
+                } else {
+                    venv
+                },
+            )
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{failure}: {output:?}");
+        assert!(
+            count_lines(&harness.local_witness).is_empty(),
+            "{failure}: hidden local execution"
+        );
+        assert!(
+            count_lines(&harness.remote_witness).is_empty(),
+            "{failure}: workload started"
+        );
+        assert!(
+            harness.admitted_count.load(Ordering::SeqCst) <= 1,
+            "duplicate dispatch"
+        );
+    }
+}
+
+#[test]
+fn selected_runtime_activation_and_explicit_clear_override_worker_defaults() {
+    let harness = ExecutionRoutingHarness::new(true, true);
+    harness.install_rtk();
+    harness.set_allowlist(&["pytest"]);
+    let config_path = harness.home.join(".config/rch/config.toml");
+    let mut config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    config["environment"]["remote"]
+        .as_table_mut()
+        .unwrap()
+        .insert(
+            "VIRTUAL_ENV".into(),
+            toml::Value::String("/unselected/worker-default".into()),
+        );
+    std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+    let venv = harness.shared_controller.join("project/.venv");
+    let executable = venv.join("bin").join(&harness.runtime_tool);
+    let active = harness
+        .command("rtk")
+        .args(["proxy", executable.to_str().unwrap(), "-m", "pytest", "-q"])
+        .env("VIRTUAL_ENV", &venv)
+        .output()
+        .unwrap();
+    assert!(active.status.success(), "{active:?}");
+    assert!(
+        std::fs::read_to_string(&harness.remote_env_dump)
+            .unwrap()
+            .contains(&format!("VIRTUAL_ENV={}\n", venv.display()))
+    );
+    let cleared = harness
+        .command(rch_bin())
+        .args([
+            "exec",
+            "--verification",
+            "--env",
+            "VIRTUAL_ENV=",
+            "--",
+            "rtk",
+            "proxy",
+            executable.to_str().unwrap(),
+            "-m",
+            "pytest",
+            "-q",
+        ])
+        .output()
+        .unwrap();
+    assert!(cleared.status.success(), "{cleared:?}");
+    assert!(
+        std::fs::read_to_string(&harness.remote_env_dump)
+            .unwrap()
+            .contains("VIRTUAL_ENV=\n")
+    );
+    let unselected = harness
+        .command("rtk")
+        .args(["proxy", executable.to_str().unwrap(), "-m", "pytest", "-q"])
+        .output()
+        .unwrap();
+    assert!(!unselected.status.success(), "{unselected:?}");
+    assert!(String::from_utf8_lossy(&unselected.stderr).contains("configured VIRTUAL_ENV differs"));
+    assert_eq!(count_lines(&harness.remote_witness).len(), 2);
+    assert!(count_lines(&harness.local_witness).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        toml::to_string(&config).unwrap()
+    );
+}
+
+#[test]
+fn worker_validates_runtime_identity_without_executing_selected_program() {
+    let harness = ExecutionRoutingHarness::new(false, true);
+    let venv = harness.shared_controller.join("project/.venv");
+    let selected = venv.join("bin/native-runtime");
+    std::fs::copy("/bin/true", &selected).unwrap();
+    let runtime = rch_common::invocation::SelectedRuntime::capture(selected.clone()).unwrap();
+    let request = serde_json::to_string(&runtime).unwrap();
+    let verify = || {
+        harness
+            .command(worker_bin())
+            .args(["validate-runtime", &request])
+            .output()
+            .unwrap()
+    };
+    let result = verify();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"rch-selected-runtime-v1:ok\n");
+    let overridden = harness
+        .command(worker_bin())
+        .args(["validate-runtime", &request])
+        .env(
+            "LD_LIBRARY_PATH",
+            harness.root.join("unconfigured-loader-path"),
+        )
+        .output()
+        .unwrap();
+    assert!(!overridden.status.success());
+    assert!(String::from_utf8_lossy(&overridden.stderr).contains("ambient loader override"));
+    std::fs::copy("/bin/false", &selected).unwrap();
+    let mismatch = verify();
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("identity mismatch"));
+    std::fs::rename(&selected, venv.join("bin/retained-runtime")).unwrap();
+    let absent = verify();
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("not executable"));
     harness.assert_no_effects();
 }
 

@@ -993,6 +993,20 @@ pub(super) async fn execute_shared_invocation(
     verify_mapping(&worker, mapping, &cwd, &remote_cwd, &control).await?;
     let mut options = invocation.clone();
     options.cwd = cwd.clone();
+    if let Some(runtime) = &invocation.selected_runtime {
+        runtime.verify()?;
+        let remote_runtime = runtime.for_mapping(mapping, worker.id.as_str())?;
+        let proof = super::semantic::prove_workload(&invocation.command)?
+            .context("selected runtime has no proven workload")?;
+        options.command = proof.bind(
+            &invocation.command,
+            remote_runtime
+                .executable
+                .to_str()
+                .context("selected runtime path must be UTF-8")?,
+        )?;
+        options.selected_runtime = Some(remote_runtime);
+    }
     anyhow::ensure!(
         !options.env.contains_key("RTK_TEE_DIR"),
         "explicit RTK_TEE_DIR is not allowed; configure jobs.rtk_tee_root"
@@ -1407,6 +1421,7 @@ mod tests {
             workspace: WorkspaceMode::Shared,
             verification: true,
             json_result: None,
+            selected_runtime: None,
         };
         assert!(uses_rtk(&request(&["rtk", "pytest", "-q"])).unwrap());
         assert!(

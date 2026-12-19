@@ -631,7 +631,253 @@ fn literal(word: &Word) -> bool {
     quote.is_none()
 }
 
+/// A single, literal workload. Wrapper names are never policy identities.
+/// Keep the original argv and shell source; only a selected executable may be
+/// replaced with its verified lexical path at the transport boundary.
+#[derive(Debug, Clone)]
+pub(crate) struct Workload {
+    pub(crate) policy_base: String,
+    pub(crate) executable: String,
+    pub(crate) selected_runtime: bool,
+    location: WorkloadLocation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkloadLocation {
+    Argument(usize),
+    Source {
+        argument: usize,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl Workload {
+    pub(crate) fn bind(
+        &self,
+        command: &rch_common::invocation::CommandSpec,
+        executable: &str,
+    ) -> anyhow::Result<rch_common::invocation::CommandSpec> {
+        use rch_common::invocation::CommandSpec;
+        anyhow::ensure!(
+            prove_workload(command)?.is_some_and(|proof| proof.executable == self.executable
+                && proof.policy_base == self.policy_base
+                && proof.location == self.location),
+            "workload changed before executable binding"
+        );
+        fn replace(args: &mut [String], path: &WorkloadLocation, value: &str) {
+            match path {
+                WorkloadLocation::Argument(index) => args[*index] = value.into(),
+                WorkloadLocation::Source {
+                    argument,
+                    start,
+                    end,
+                } => {
+                    let source = &mut args[*argument];
+                    source.replace_range(*start..*end, &shell_words::quote(value));
+                }
+            }
+        }
+        let mut result = command.clone();
+        match &mut result {
+            CommandSpec::Argv(args) => replace(args, &self.location, executable),
+            CommandSpec::Shell(source) => {
+                replace(std::slice::from_mut(source), &self.location, executable)
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// This is admission proof, unlike the rewrite planner's search for stages.
+/// A shell containing even one extra command, redirect, expansion or control
+/// operator cannot borrow the authority of a recognized test somewhere in it.
+pub(crate) fn prove_workload(
+    command: &rch_common::invocation::CommandSpec,
+) -> anyhow::Result<Option<Workload>> {
+    use rch_common::invocation::CommandSpec;
+    fn source(source: &str, depth: usize) -> anyhow::Result<Option<Workload>> {
+        let words = lex(source).map_err(|_| anyhow::anyhow!("unproven workload shell syntax"))?;
+        anyhow::ensure!(
+            !words.is_empty() && words.iter().all(|word| !word.operator && literal(word)),
+            "unproven workload shell: requires one literal command without expansions or operators"
+        );
+        let mut offset = 0;
+        if words[0].value == "exec" {
+            offset = 1;
+            if words.get(offset).is_some_and(|word| word.value == "--") {
+                offset += 1;
+            }
+        }
+        anyhow::ensure!(
+            words
+                .get(offset)
+                .is_some_and(|word| !is_assignment(&word.raw)
+                    && !word.value.starts_with('-')
+                    && !is_control_or_forbidden(&word.value)
+                    && !is_stateful_builtin(&word.value)
+                    && !matches!(word.value.as_str(), "exec" | "command")),
+            "unproven workload shell prefix"
+        );
+        let args = words[offset..]
+            .iter()
+            .map(|word| word.value.clone())
+            .collect::<Vec<_>>();
+        let Some(mut proof) = argv(&args, depth + 1)? else {
+            return Ok(None);
+        };
+        match proof.location {
+            WorkloadLocation::Argument(index) => {
+                let word = &words[offset + index];
+                proof.location = WorkloadLocation::Source {
+                    argument: 0,
+                    start: word.start,
+                    end: word.end,
+                };
+            }
+            WorkloadLocation::Source { .. } => {
+                anyhow::bail!("nested workload shells are unsupported")
+            }
+        }
+        Ok(Some(proof))
+    }
+    fn argv(args: &[String], depth: usize) -> anyhow::Result<Option<Workload>> {
+        anyhow::ensure!(
+            depth <= MAX_DEPTH && !args.is_empty(),
+            "unproven workload wrapper depth or empty argv"
+        );
+        let base = posix_basename(&args[0]);
+        if base == "rtk" {
+            let mut offset = 1;
+            while args.get(offset).is_some_and(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "-v" | "-vv" | "-vvv" | "--verbose" | "--ultra-compact"
+                )
+            }) {
+                offset += 1;
+            }
+            anyhow::ensure!(
+                args.get(offset).is_none_or(|arg| arg != "run"),
+                "unproven RTK run source; use proxy with literal argv"
+            );
+            if args
+                .get(offset)
+                .is_some_and(|arg| matches!(arg.as_str(), "proxy" | "test" | "err" | "summary"))
+            {
+                offset += 1;
+                if args.get(offset).is_some_and(|arg| arg == "--") {
+                    offset += 1;
+                }
+            }
+            if args.get(offset).is_none_or(|arg| arg.starts_with('-')) {
+                return Ok(None);
+            }
+            let Some(mut proof) = argv(&args[offset..], depth + 1)? else {
+                return Ok(None);
+            };
+            match &mut proof.location {
+                WorkloadLocation::Argument(index) => *index += offset,
+                WorkloadLocation::Source { argument, .. } => *argument += offset,
+            }
+            return Ok(Some(proof));
+        }
+        if matches!(base, "sh" | "bash") {
+            anyhow::ensure!(
+                args.len() == 3 && args[1] == "-c",
+                "unproven workload shell: only -c with one literal source is supported"
+            );
+            let Some(mut proof) = source(&args[2], depth + 1)? else {
+                return Ok(None);
+            };
+            let WorkloadLocation::Source { argument, .. } = &mut proof.location else {
+                unreachable!()
+            };
+            *argument = 2;
+            return Ok(Some(proof));
+        }
+        // All argv bytes are already literal data. Never reparse a caller's
+        // argument as shell source or search its text for a workload name.
+        let joined = shell_words::join(args.iter().map(String::as_str));
+        let words = lex(&joined).map_err(|_| anyhow::anyhow!("invalid workload argv"))?;
+        let mut runtime_kind = None;
+        if !family_with_runtime(&words, depth, &mut runtime_kind)
+            && !rch_common::classify_command(&joined).is_compilation
+        {
+            return Ok(None);
+        }
+        if depth > 0 && base == "go" {
+            let values = args[1..].iter().map(String::as_str).collect::<Vec<_>>();
+            anyhow::ensure!(
+                rch_common::patterns::go_subcommand_index(&values) == Some(0),
+                "wrapped go -C requires a separately selected cwd"
+            );
+        }
+        anyhow::ensure!(
+            !matches!(base, "env" | "nice" | "timeout" | "uv" | "exec" | "command"),
+            "unproven workload wrapper"
+        );
+        let module = matches!(runtime_kind, Some(TestRuntime::Module))
+            .then(|| selected_test_module(&args[1..]))
+            .flatten();
+        Ok(Some(Workload {
+            policy_base: module.unwrap_or(base).into(),
+            executable: args[0].clone(),
+            selected_runtime: runtime_kind.is_some(),
+            location: WorkloadLocation::Argument(0),
+        }))
+    }
+    let length = match command {
+        CommandSpec::Argv(args) => shell_words::join(args.iter().map(String::as_str)),
+        CommandSpec::Shell(source) => source.clone(),
+    };
+    anyhow::ensure!(
+        length.len() <= MAX_COMMAND_BYTES && !length.contains('\0'),
+        "workload exceeds the literal command bound"
+    );
+    match command {
+        CommandSpec::Argv(args) => argv(args, 0),
+        CommandSpec::Shell(text) => source(text, 0),
+    }
+}
+
+fn selected_test_module<T: AsRef<str>>(args: &[T]) -> Option<&str> {
+    let mut index = 0;
+    loop {
+        match args.get(index)?.as_ref() {
+            "-I" | "-B" | "-E" | "-s" | "-S" | "-u" => index += 1,
+            "-W" | "-X" => {
+                args.get(index + 1)?;
+                index += 2;
+            }
+            option if option.starts_with("-W") || option.starts_with("-X") => index += 1,
+            "-m" => {
+                return args
+                    .get(index + 1)
+                    .map(AsRef::as_ref)
+                    .filter(|module| matches!(*module, "pytest" | "unittest"));
+            }
+            // A script, -c, --, or informational option owns the remaining
+            // argv. Later -m words are data, including pytest marker options.
+            _ => return None,
+        }
+    }
+}
+
 fn family(words: &[Word], depth: usize) -> bool {
+    family_with_runtime(words, depth, &mut None)
+}
+
+enum TestRuntime {
+    EntryPoint,
+    Module,
+}
+
+fn family_with_runtime(
+    words: &[Word],
+    depth: usize,
+    selected_runtime: &mut Option<TestRuntime>,
+) -> bool {
     if words.is_empty() || depth > MAX_DEPTH || !literal(&words[0]) {
         return false;
     }
@@ -761,16 +1007,12 @@ fn family(words: &[Word], depth: usize) -> bool {
         };
     }
     if exe == "pytest" {
+        *selected_runtime = Some(TestRuntime::EntryPoint);
         return true;
     }
     if is_python_exe(exe) {
-        let mut i = 0usize;
-        while i < values.len() && matches!(values[i], "-I" | "-B" | "-E" | "-s" | "-S" | "-u") {
-            i += 1;
-        }
-        return values
-            .get(i..i + 2)
-            .is_some_and(|pair| pair == ["-m", "pytest"] || pair == ["-m", "unittest"]);
+        *selected_runtime = Some(TestRuntime::Module);
+        return selected_test_module(&values).is_some();
     }
     if exe == "uv" {
         if values.first().copied() != Some("run") {
@@ -1487,6 +1729,96 @@ pub(super) async fn plan_for_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_selection_consumes_option_operands_and_stops_at_the_program() {
+        for args in [
+            vec!["-m", "pytest", "-m", "unittest"],
+            vec!["-W", "ignore", "-X", "dev", "-m", "pytest"],
+            vec!["-Wignore", "-Xdev", "-m", "pytest"],
+        ] {
+            assert_eq!(selected_test_module(&args), Some("pytest"));
+        }
+        for args in [
+            vec!["script.py", "-m", "pytest"],
+            vec!["-c", "pass", "-m", "pytest"],
+            vec!["-W", "-m", "pytest"],
+            vec!["-X", "-m", "pytest"],
+            vec!["--", "-m", "pytest"],
+            vec!["--version", "-m", "pytest"],
+        ] {
+            assert_eq!(selected_test_module(&args), None);
+        }
+    }
+
+    #[test]
+    fn workload_proof_checks_leaf_identity_and_preserves_literal_shell_source() {
+        use rch_common::invocation::CommandSpec;
+        for args in [
+            vec!["rtk", "proxy", "pytest", "-m", "unittest"],
+            vec![
+                "rtk",
+                "proxy",
+                "bash",
+                "-c",
+                "  exec -- pytest -q 'literal ; $HOME'  ",
+            ],
+            vec!["rtk", "cargo", "test"],
+            vec!["make"],
+        ] {
+            let command = CommandSpec::Argv(args.iter().map(|arg| (*arg).into()).collect());
+            let proof = prove_workload(&command).unwrap().unwrap();
+            let expected = if args.contains(&"cargo") {
+                "cargo"
+            } else if args.contains(&"make") {
+                "make"
+            } else {
+                "pytest"
+            };
+            assert_eq!(proof.policy_base, expected);
+            if args.contains(&"bash") {
+                let bound = proof.bind(&command, "/share/a b/bin/pytest").unwrap();
+                assert_eq!(
+                    bound,
+                    CommandSpec::Argv(vec![
+                        "rtk".into(),
+                        "proxy".into(),
+                        "bash".into(),
+                        "-c".into(),
+                        "  exec -- '/share/a b/bin/pytest' -q 'literal ; $HOME'  ".into()
+                    ])
+                );
+            }
+        }
+        for source in [
+            "pytest; id",
+            "false && pytest",
+            "pytest || true",
+            "pytest $ARGS",
+            "exec pytest > out",
+            "X=1 pytest",
+            "pytest\ntrue",
+            "pytest;",
+            "exec -a disguised pytest",
+        ] {
+            let command = CommandSpec::Argv(vec![
+                "rtk".into(),
+                "proxy".into(),
+                "bash".into(),
+                "-c".into(),
+                source.into(),
+            ]);
+            assert!(!matches!(prove_workload(&command), Ok(Some(_))), "{source}");
+        }
+        for args in [
+            vec!["printf", "%s", "pytest"],
+            vec!["mypy", "pytest.py"],
+            vec!["node", "script.js", "--test"],
+        ] {
+            let command = CommandSpec::Argv(args.into_iter().map(str::to_owned).collect());
+            assert!(prove_workload(&command).unwrap().is_none());
+        }
+    }
 
     fn rewrite(command: &str) -> String {
         plan_sync(command)
