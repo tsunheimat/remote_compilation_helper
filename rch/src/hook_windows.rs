@@ -331,45 +331,5 @@ pub(crate) async fn release_worker(
 
 /// Map a classification kind to required runtime.
 pub(crate) fn required_runtime_for_kind(kind: Option<CompilationKind>) -> RequiredRuntime {
-    match kind {
-        Some(k) => match k {
-            CompilationKind::CargoBuild
-            | CompilationKind::CargoTest
-            | CompilationKind::CargoCheck
-            | CompilationKind::CargoClippy
-            | CompilationKind::CargoDoc
-            | CompilationKind::CargoNextest
-            | CompilationKind::CargoBench
-            | CompilationKind::Rustc => RequiredRuntime::Rust,
-
-            // Mirror the Unix hook (hook.rs): a zig cross-build needs its own
-            // runtime gate so selection requires `has_zig()` (cargo-zigbuild +
-            // zig). `RequiredRuntime::Rust` alone would admit a worker that
-            // fails with `error: no such command: 'zigbuild'`.
-            CompilationKind::CargoZigbuild => RequiredRuntime::Zig,
-
-            CompilationKind::BunTest | CompilationKind::BunTypecheck => RequiredRuntime::Bun,
-
-            // Mirror the Unix hook (hook.rs): a nix build must carry the Nix
-            // runtime so worker selection gates it to a nix-capable worker via
-            // `has_nix()`. Without this, a nix build offloaded from a Windows
-            // client fell through to `None` and could be dispatched to a
-            // non-nix worker (where it would fail) instead of being gated.
-            CompilationKind::NixBuild => RequiredRuntime::Nix,
-
-            // Go builds/tests/vets must carry the Go runtime so worker selection
-            // gates them to a go-capable worker via `has_go()`. Falling through to
-            // the `_ => None` catch-all would disable capability gating entirely and
-            // dispatch `go build` to a worker with no Go toolchain.
-            CompilationKind::GoBuild | CompilationKind::GoTest | CompilationKind::GoVet => {
-                RequiredRuntime::Go
-            }
-
-            // TypeScript and Node's built-in test runner share the Node gate.
-            CompilationKind::Tsc | CompilationKind::NodeTest => RequiredRuntime::Node,
-
-            _ => RequiredRuntime::None,
-        },
-        None => RequiredRuntime::None,
-    }
+    kind.map_or(RequiredRuntime::None, CompilationKind::required_runtime)
 }

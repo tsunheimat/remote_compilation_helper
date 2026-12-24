@@ -325,6 +325,115 @@ pub enum CompilationKind {
 }
 
 impl CompilationKind {
+    /// Every `CompilationKind` variant in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::CargoBuild,
+        Self::CargoTest,
+        Self::CargoCheck,
+        Self::CargoClippy,
+        Self::CargoDoc,
+        Self::CargoNextest,
+        Self::CargoBench,
+        Self::CargoZigbuild,
+        Self::Rustc,
+        Self::Gcc,
+        Self::Gpp,
+        Self::Clang,
+        Self::Clangpp,
+        Self::Make,
+        Self::CmakeBuild,
+        Self::Ninja,
+        Self::Meson,
+        Self::BunTest,
+        Self::BunTypecheck,
+        Self::NodeTest,
+        Self::GoBuild,
+        Self::GoTest,
+        Self::GoVet,
+        Self::Tsc,
+        Self::NixBuild,
+        Self::Job,
+    ];
+
+    /// Returns the canonical PascalCase variant name (matching `Debug`).
+    ///
+    /// Exhaustive match: adding a new `CompilationKind` fails to compile until
+    /// its name (and `CompilationKind::ALL`) is updated.
+    #[must_use]
+    pub const fn variant_name(self) -> &'static str {
+        match self {
+            Self::CargoBuild => "CargoBuild",
+            Self::CargoTest => "CargoTest",
+            Self::CargoCheck => "CargoCheck",
+            Self::CargoClippy => "CargoClippy",
+            Self::CargoDoc => "CargoDoc",
+            Self::CargoNextest => "CargoNextest",
+            Self::CargoBench => "CargoBench",
+            Self::CargoZigbuild => "CargoZigbuild",
+            Self::Rustc => "Rustc",
+            Self::Gcc => "Gcc",
+            Self::Gpp => "Gpp",
+            Self::Clang => "Clang",
+            Self::Clangpp => "Clangpp",
+            Self::Make => "Make",
+            Self::CmakeBuild => "CmakeBuild",
+            Self::Ninja => "Ninja",
+            Self::Meson => "Meson",
+            Self::BunTest => "BunTest",
+            Self::BunTypecheck => "BunTypecheck",
+            Self::NodeTest => "NodeTest",
+            Self::GoBuild => "GoBuild",
+            Self::GoTest => "GoTest",
+            Self::GoVet => "GoVet",
+            Self::Tsc => "Tsc",
+            Self::NixBuild => "NixBuild",
+            Self::Job => "Job",
+        }
+    }
+
+    /// Map this compilation kind to its required worker runtime.
+    ///
+    /// Exhaustive match: adding a new `CompilationKind` fails to compile until
+    /// its runtime capability gate is chosen explicitly.
+    #[must_use]
+    pub const fn required_runtime(self) -> crate::types::RequiredRuntime {
+        use crate::types::RequiredRuntime;
+        match self {
+            Self::CargoBuild
+            | Self::CargoTest
+            | Self::CargoCheck
+            | Self::CargoClippy
+            | Self::CargoDoc
+            | Self::CargoNextest
+            | Self::CargoBench
+            | Self::Rustc => RequiredRuntime::Rust,
+
+            // A zig cross-build is a cargo build, but plain `RequiredRuntime::Rust`
+            // is NOT a sufficient gate: workers must also provide `cargo-zigbuild`
+            // and `zig` (`has_zig()`).
+            Self::CargoZigbuild => RequiredRuntime::Zig,
+
+            Self::BunTest | Self::BunTypecheck => RequiredRuntime::Bun,
+
+            Self::NixBuild => RequiredRuntime::Nix,
+
+            Self::GoBuild | Self::GoTest | Self::GoVet => RequiredRuntime::Go,
+
+            // TypeScript and Node's built-in test runner share the Node gate.
+            Self::Tsc | Self::NodeTest => RequiredRuntime::Node,
+
+            Self::Gcc
+            | Self::Gpp
+            | Self::Clang
+            | Self::Clangpp
+            | Self::Make
+            | Self::CmakeBuild
+            | Self::Ninja
+            | Self::Meson
+            | Self::Job => RequiredRuntime::None,
+        }
+    }
+
     /// Returns true if this is a test-related command.
     ///
     /// Test commands have special cache affinity behavior because test binaries
@@ -10348,5 +10457,103 @@ mod tests_go_and_typescript {
         }
         assert_eq!(CompilationKind::GoBuild.command_base(), "go");
         assert_eq!(CompilationKind::Tsc.command_base(), "tsc");
+    }
+
+    #[test]
+    fn compilation_kind_all_and_keywords_stay_in_sync() {
+        use std::collections::BTreeSet;
+
+        // Exhaustive canonical sample table (NO `_ =>` wildcard): adding any new
+        // CompilationKind fails to compile here until its keyword + classifier
+        // round-trip is wired and tested.
+        let canonical_sample = |kind: CompilationKind| -> Option<&'static str> {
+            match kind {
+                CompilationKind::CargoBuild => Some("cargo build"),
+                CompilationKind::CargoTest => Some("cargo test"),
+                CompilationKind::CargoCheck => Some("cargo check"),
+                CompilationKind::CargoClippy => Some("cargo clippy"),
+                CompilationKind::CargoDoc => Some("cargo doc"),
+                CompilationKind::CargoNextest => Some("cargo nextest run"),
+                CompilationKind::CargoBench => Some("cargo bench"),
+                CompilationKind::CargoZigbuild => Some("cargo zigbuild"),
+                CompilationKind::Rustc => Some("rustc main.rs"),
+                CompilationKind::Gcc => Some("gcc main.c -o main"),
+                CompilationKind::Gpp => Some("g++ main.cpp -o main"),
+                CompilationKind::Clang => Some("clang main.c -o main"),
+                CompilationKind::Clangpp => Some("clang++ main.cpp -o main"),
+                CompilationKind::Make => Some("make"),
+                CompilationKind::CmakeBuild => Some("cmake --build build"),
+                CompilationKind::Ninja => Some("ninja"),
+                CompilationKind::Meson => Some("meson compile -C build"),
+                CompilationKind::BunTest => Some("bun test"),
+                CompilationKind::BunTypecheck => Some("bun typecheck"),
+                CompilationKind::NodeTest => Some("node --test"),
+                CompilationKind::GoBuild => Some("go build ./..."),
+                CompilationKind::GoTest => Some("go test ./..."),
+                CompilationKind::GoVet => Some("go vet ./..."),
+                CompilationKind::Tsc => Some("tsc --noEmit"),
+                CompilationKind::NixBuild => Some("nix build .#default"),
+                // Explicit job admission is never emitted by classify_command.
+                CompilationKind::Job => None,
+            }
+        };
+
+        // 1. COMPILATION_KEYWORDS hygiene: non-empty, lowercase, unique.
+        let mut seen_keywords = BTreeSet::new();
+        for &kw in COMPILATION_KEYWORDS {
+            assert!(!kw.is_empty(), "COMPILATION_KEYWORDS contains empty entry");
+            assert_eq!(
+                kw,
+                kw.to_ascii_lowercase(),
+                "COMPILATION_KEYWORDS entry {kw:?} must be lowercase"
+            );
+            assert!(
+                seen_keywords.insert(kw),
+                "duplicate entry {kw:?} in COMPILATION_KEYWORDS"
+            );
+        }
+
+        // 2. CompilationKind::ALL uniqueness, variant_name/Debug parity, and
+        //    Tier-2 keyword + Tier-4 classify_command round-trip.
+        let mut seen_names = BTreeSet::new();
+        for &kind in CompilationKind::ALL {
+            let name = kind.variant_name();
+            assert_eq!(
+                format!("{kind:?}"),
+                name,
+                "variant_name() drifted from Debug for {kind:?}"
+            );
+            assert!(
+                seen_names.insert(name),
+                "duplicate variant {name} in CompilationKind::ALL"
+            );
+
+            match canonical_sample(kind) {
+                Some(sample) => {
+                    assert!(
+                        starts_with_compilation_command(sample),
+                        "{name}: canonical sample {sample:?} failed Tier-2 COMPILATION_KEYWORDS filter"
+                    );
+                    let expected = if kind == CompilationKind::GoBuild && !cfg!(unix) {
+                        None
+                    } else {
+                        Some(kind)
+                    };
+                    let classified = classify_command(sample);
+                    assert_eq!(
+                        classified.kind, expected,
+                        "{name}: canonical sample {sample:?} classified as {:?} (reason: {})",
+                        classified.kind, classified.reason
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        kind,
+                        CompilationKind::Job,
+                        "only CompilationKind::Job may lack a classifier sample"
+                    );
+                }
+            }
+        }
     }
 }

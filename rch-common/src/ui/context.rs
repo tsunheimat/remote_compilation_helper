@@ -173,29 +173,50 @@ impl OutputContext {
         false
     }
 
-    /// Check if an argument is a known RCH subcommand.
-    fn is_known_subcommand(arg: &str) -> bool {
+    /// Check if an argument is a known RCH subcommand (or alias).
+    ///
+    /// Kept in sync with `rch`'s top-level clap `Commands` enum via a unit test
+    /// in `rch/src/main.rs`.
+    #[must_use]
+    pub fn is_known_subcommand(arg: &str) -> bool {
         matches!(
             arg,
-            // Main subcommands
+            // Main subcommands & aliases
             "init"
                 | "setup" // alias for init
                 | "daemon"
                 | "workers"
                 | "status"
+                | "check"
+                | "jobs"
                 | "queue"
                 | "cancel"
+                | "sync"
                 | "config"
+                | "cache"
+                | "footprints"
+                | "gc"
                 | "diagnose"
+                | "why"
+                | "advise"
+                | "rabs"
+                | "admit"
+                | "exec"
+                | "env"
+                | "ci"
                 | "hook"
                 | "agents"
+                | "shim"
                 | "completions"
+                | "error"
                 | "doctor"
                 | "self-test"
                 | "update"
+                | "upgrade" // visible_alias for update
                 | "fleet"
                 | "speedscore"
                 | "dashboard"
+                | "tui" // alias for dashboard
                 | "web"
                 | "schema"
                 | "capabilities"
@@ -538,5 +559,87 @@ mod tests {
         let env = TestEnv::new(&[]);
         let ctx = detect_with(&env, false, false, Some("unknown"));
         assert_eq!(ctx, OutputContext::Hook);
+    }
+
+    #[test]
+    fn test_detection_priority_total_order() {
+        struct PrecedenceCase {
+            label: &'static str,
+            vars: &'static [(&'static str, &'static str)],
+            stderr_is_tty: bool,
+            expected: OutputContext,
+        }
+
+        // Explicit 7-level precedence hierarchy (first match wins):
+        // 1. RCH_JSON=1        -> Machine
+        // 2. RCH_HOOK_MODE=1   -> Hook
+        // 3. NO_COLOR set      -> Plain
+        // 4. FORCE_COLOR=0     -> Plain
+        // 5. stderr_is_tty     -> Interactive
+        // 6. FORCE_COLOR=1     -> Colored
+        // 7. Default           -> Plain
+        let cases = [
+            PrecedenceCase {
+                label: "1>2: RCH_JSON beats RCH_HOOK_MODE",
+                vars: &[
+                    ("RCH_JSON", "1"),
+                    ("RCH_HOOK_MODE", "1"),
+                    ("NO_COLOR", "1"),
+                    ("FORCE_COLOR", "0"),
+                ],
+                stderr_is_tty: true,
+                expected: OutputContext::Machine,
+            },
+            PrecedenceCase {
+                label: "2>3: RCH_HOOK_MODE beats NO_COLOR",
+                vars: &[
+                    ("RCH_HOOK_MODE", "1"),
+                    ("NO_COLOR", "1"),
+                    ("FORCE_COLOR", "1"),
+                ],
+                stderr_is_tty: true,
+                expected: OutputContext::Hook,
+            },
+            PrecedenceCase {
+                label: "3>4/5/6: NO_COLOR beats FORCE_COLOR=1 and stderr TTY",
+                vars: &[("NO_COLOR", "1"), ("FORCE_COLOR", "1")],
+                stderr_is_tty: true,
+                expected: OutputContext::Plain,
+            },
+            PrecedenceCase {
+                label: "4>5: FORCE_COLOR=0 beats stderr TTY",
+                vars: &[("FORCE_COLOR", "0")],
+                stderr_is_tty: true,
+                expected: OutputContext::Plain,
+            },
+            PrecedenceCase {
+                label: "5>6: stderr TTY beats FORCE_COLOR=1 (yields Interactive, not Colored)",
+                vars: &[("FORCE_COLOR", "1")],
+                stderr_is_tty: true,
+                expected: OutputContext::Interactive,
+            },
+            PrecedenceCase {
+                label: "6>7: FORCE_COLOR=1 beats default Plain when stderr is not TTY",
+                vars: &[("FORCE_COLOR", "1")],
+                stderr_is_tty: false,
+                expected: OutputContext::Colored,
+            },
+            PrecedenceCase {
+                label: "7: Default Plain when nothing is set and stderr is not TTY",
+                vars: &[],
+                stderr_is_tty: false,
+                expected: OutputContext::Plain,
+            },
+        ];
+
+        for case in &cases {
+            let env = TestEnv::new(case.vars);
+            let actual = detect_with(&env, true, case.stderr_is_tty, Some("status"));
+            assert_eq!(
+                actual, case.expected,
+                "precedence check failed: {}",
+                case.label
+            );
+        }
     }
 }

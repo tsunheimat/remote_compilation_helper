@@ -517,35 +517,10 @@ fn footprint_scope(wide: bool) -> FootprintScope {
 }
 
 fn known_footprint_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "other"
-            | "CargoBuild"
-            | "CargoTest"
-            | "CargoCheck"
-            | "CargoClippy"
-            | "CargoDoc"
-            | "CargoNextest"
-            | "CargoBench"
-            | "CargoZigbuild"
-            | "Rustc"
-            | "Gcc"
-            | "Gpp"
-            | "Clang"
-            | "Clangpp"
-            | "Make"
-            | "CmakeBuild"
-            | "Ninja"
-            | "Meson"
-            | "BunTest"
-            | "BunTypecheck"
-            | "GoBuild"
-            | "GoTest"
-            | "GoVet"
-            | "Tsc"
-            | "NixBuild"
-            | "Job"
-    )
+    kind == "other"
+        || rch_common::CompilationKind::ALL
+            .iter()
+            .any(|variant| variant.variant_name() == kind)
 }
 
 impl ParsedFootprintKey {
@@ -2187,5 +2162,20 @@ mod tests {
         ] {
             assert_ne!(key, warm_footprint_key("project", "cargo check", &changed));
         }
+    }
+
+    #[test]
+    fn known_footprint_kind_covers_all_compilation_kinds_including_node_test() {
+        assert!(known_footprint_kind("other"));
+        assert!(known_footprint_kind("NodeTest"));
+        for &kind in rch_common::CompilationKind::ALL {
+            assert!(
+                known_footprint_kind(kind.variant_name()),
+                "known_footprint_kind must accept {}",
+                kind.variant_name()
+            );
+        }
+        assert!(!known_footprint_kind(""));
+        assert!(!known_footprint_kind("UnknownKind"));
     }
 }

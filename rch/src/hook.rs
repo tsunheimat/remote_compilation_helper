@@ -8897,47 +8897,7 @@ pub(crate) fn required_runtime_for_job(command: &str) -> RequiredRuntime {
 
 /// Map a classification kind to required runtime.
 pub(crate) fn required_runtime_for_kind(kind: Option<CompilationKind>) -> RequiredRuntime {
-    match kind {
-        Some(k) => match k {
-            CompilationKind::CargoBuild
-            | CompilationKind::CargoTest
-            | CompilationKind::CargoCheck
-            | CompilationKind::CargoClippy
-            | CompilationKind::CargoDoc
-            | CompilationKind::CargoNextest
-            | CompilationKind::CargoBench
-            | CompilationKind::Rustc => RequiredRuntime::Rust,
-
-            // A zig cross-build is a cargo build, but plain `RequiredRuntime::Rust`
-            // is NOT a sufficient gate: `needs_zig` is only enforced by
-            // `assess_admissibility`, which the daemon's selection path never
-            // calls (only fleet smoke tests and bypass recovery do). A Rust-capable
-            // worker without `cargo-zigbuild` would therefore be selected and fail
-            // with `error: no such command: 'zigbuild'` — which is not a rustup
-            // message, so `is_toolchain_failure` doesn't recognize it and the
-            // nonzero exit is surfaced to the user verbatim instead of falling open
-            // to local. Zig's runtime requires usable Rust/Cargo plus both helpers.
-            CompilationKind::CargoZigbuild => RequiredRuntime::Zig,
-
-            CompilationKind::BunTest | CompilationKind::BunTypecheck => RequiredRuntime::Bun,
-
-            CompilationKind::NixBuild => RequiredRuntime::Nix,
-
-            // Go builds/tests/vets must carry the Go runtime so worker selection
-            // gates them to a go-capable worker via `has_go()`. Falling through to
-            // the `_ => None` catch-all would disable capability gating entirely and
-            // dispatch `go build` to a worker with no Go toolchain.
-            CompilationKind::GoBuild | CompilationKind::GoTest | CompilationKind::GoVet => {
-                RequiredRuntime::Go
-            }
-
-            // TypeScript and Node's built-in test runner share the Node gate.
-            CompilationKind::Tsc | CompilationKind::NodeTest => RequiredRuntime::Node,
-
-            _ => RequiredRuntime::None,
-        },
-        None => RequiredRuntime::None,
-    }
+    kind.map_or(RequiredRuntime::None, CompilationKind::required_runtime)
 }
 
 /// Configure the durable Cargo cache for a workload admitted with managed caching.

@@ -174,10 +174,9 @@ pub(super) fn get_artifact_patterns(
         | Some(CompilationKind::GoVet)
         | Some(CompilationKind::Tsc) => Vec::new(),
         // Jobs (`rch exec --job`) are arbitrary commands; nothing may be synced
-        // back automatically — exit status is the payload in this phase. The
-        // `_` rust catch-all would drag a stale worker-side `target/**` home.
+        // back automatically — exit status is the payload in this phase.
         Some(CompilationKind::Job) => Vec::new(),
-        _ => default_rust_artifact_patterns(),
+        None => default_rust_artifact_patterns(),
     };
     // Custom cargo profile outputs (bd-mpbav): `cargo build --profile P` with P
     // not built-in writes to target/P/, which the plain debug/release globs
@@ -642,16 +641,29 @@ pub(super) fn get_custom_target_artifact_patterns(
             }));
             patterns
         }
-        // CargoBuild / Rustc (the `_` arm) previously synced the WHOLE
-        // per-job remote target dir via `**`, dragging deps/, incremental/,
-        // .fingerprint/, and build/ back on every build. Capture only the build
-        // OUTPUTS — final binaries/libs under `<profile>/` and the crate's own
-        // compiled artifacts in `<profile>/deps` (rlibs, the linked binary, etc.) —
-        // plus doc output, while excluding the cache trees. Reuses the same
-        // well-tested output globs as `get_artifact_patterns` (with the `target/`
-        // prefix stripped because the sync root is already the target dir). The
-        // exclude rules are emitted first so rsync never pulls cache bytes.
-        _ => {
+        // CargoBuild / Rustc / fallback kinds (exhaustive match — no `_ =>`
+        // catch-all so adding a new CompilationKind fails to compile until its
+        // custom-target behavior is chosen explicitly). Native/build-system
+        // kinds retain this prepared fallback phase until native/graph output
+        // discovery positively resolves their contract (see RecoverySession).
+        Some(CompilationKind::CargoBuild)
+        | Some(CompilationKind::Rustc)
+        | Some(CompilationKind::Gcc)
+        | Some(CompilationKind::Gpp)
+        | Some(CompilationKind::Clang)
+        | Some(CompilationKind::Clangpp)
+        | Some(CompilationKind::Make)
+        | Some(CompilationKind::CmakeBuild)
+        | Some(CompilationKind::Ninja)
+        | Some(CompilationKind::Meson)
+        | Some(CompilationKind::BunTest)
+        | Some(CompilationKind::BunTypecheck)
+        | Some(CompilationKind::NodeTest)
+        | Some(CompilationKind::GoBuild)
+        | Some(CompilationKind::GoTest)
+        | Some(CompilationKind::GoVet)
+        | Some(CompilationKind::Tsc)
+        | None => {
             let mut patterns: Vec<String> = CARGO_TARGET_CACHE_EXCLUDES
                 .iter()
                 .map(|s| (*s).to_string())

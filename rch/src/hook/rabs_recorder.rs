@@ -55,7 +55,19 @@ pub(super) const fn tool_kind_for(kind: CompilationKind) -> Option<ToolKind> {
         CompilationKind::Rustc => Some(ToolKind::Rustc),
         CompilationKind::Gcc | CompilationKind::Clang => Some(ToolKind::NativeCc),
         CompilationKind::Gpp | CompilationKind::Clangpp => Some(ToolKind::NativeCxx),
-        _ => None,
+        CompilationKind::Make
+        | CompilationKind::CmakeBuild
+        | CompilationKind::Ninja
+        | CompilationKind::Meson
+        | CompilationKind::BunTest
+        | CompilationKind::BunTypecheck
+        | CompilationKind::NodeTest
+        | CompilationKind::GoBuild
+        | CompilationKind::GoTest
+        | CompilationKind::GoVet
+        | CompilationKind::Tsc
+        | CompilationKind::NixBuild
+        | CompilationKind::Job => None,
     }
 }
 

@@ -13540,4 +13540,33 @@ mod tests {
             OutputFormat::Json
         );
     }
+
+    #[test]
+    fn output_context_known_subcommands_stay_in_sync_with_cli() {
+        let cmd = Cli::command();
+        let mut checked = 0usize;
+        for sub in cmd.get_subcommands() {
+            let name = sub.get_name();
+            assert!(
+                rch_common::ui::OutputContext::is_known_subcommand(name),
+                "top-level subcommand `{name}` missing from rch_common::ui::OutputContext::is_known_subcommand"
+            );
+            checked += 1;
+            for alias in sub.get_all_aliases() {
+                assert!(
+                    rch_common::ui::OutputContext::is_known_subcommand(alias),
+                    "top-level subcommand alias `{alias}` (for `{name}`) missing from OutputContext::is_known_subcommand"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 30,
+            "expected at least 30 top-level subcommands + aliases, saw {checked}"
+        );
+        assert!(!rch_common::ui::OutputContext::is_known_subcommand(
+            "nonexistent-subcommand"
+        ));
+        assert!(!rch_common::ui::OutputContext::is_known_subcommand(""));
+    }
 }
