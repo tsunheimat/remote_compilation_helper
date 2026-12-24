@@ -43,7 +43,7 @@ rustix = { version = "1.1.5", default-features = false, features = ["process", "
 # Direct kill(pid, 0) syscall (safe wrapper) for lease liveness checks —
 # forking /bin/kill per stale lease wedged the whole runtime at scale
 # (bd-daspu). nix because this crate forbids unsafe_code.
-nix = { version = "0.31", default-features = false, features = ["signal", "user"] }
+nix = { version = "0.31.3", default-features = false, features = ["signal", "user"] }
 openssh = { workspace = true }
 humantime = { workspace = true }
 tokio-cron-scheduler = { workspace = true }
@@ -70,7 +70,7 @@ ureq = { workspace = true }
 
 # HMAC signing for webhooks
 hmac = "0.13.0"
-sha2 = "0.11.0"
+sha2 = { workspace = true }
 
 # Rich terminal output (optional)
 rich_rust = { workspace = true, optional = true }
@@ -90,5 +90,5 @@ rch-common = { workspace = true, features = ["rich-ui"] }
 proptest = "1.11.0"
 serial_test = "4.0.1"
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

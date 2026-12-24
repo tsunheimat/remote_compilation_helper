@@ -329,6 +329,37 @@ fn workflows_bind_commit_identity_use_rust_test_manifests_and_cover_managed_pool
     }
 }
 
+#[test]
+fn manifest_sync_runs_all_repo_policy_guards() {
+    let root = repo_root();
+    let ci = document(&root.join(".github/workflows/ci.yml"));
+    let steps = ci["jobs"]["manifest_sync"]["steps"]
+        .as_sequence()
+        .expect("manifest_sync steps");
+    let guard_run = steps
+        .iter()
+        .filter_map(|step| step["run"].as_str())
+        .find(|run| run.contains("cargo test --locked -p rch-common"))
+        .expect("manifest_sync must run the rch-common policy guard test step");
+
+    for flag in [
+        "--test ci_workflow_policy",
+        "--test workspace_hygiene_guard",
+        "--test readme_regressions",
+        "--test docs_validation_e2e",
+    ] {
+        assert!(
+            guard_run.contains(flag),
+            "manifest_sync guard step must include `{flag}`: {guard_run}"
+        );
+    }
+    let test_count = guard_run.matches("--test ").count();
+    assert!(
+        test_count >= 5,
+        "manifest_sync must invoke all 5+ rch-common repository policy guards (found {test_count}): {guard_run}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn actual_ci_aggregate_rejects_failed_cancelled_skipped_and_missing_required_results() {

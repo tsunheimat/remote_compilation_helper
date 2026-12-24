@@ -26,5 +26,5 @@ path = "src/main.rs"
 rabs-protocol = { path = "../rabs-protocol" }
 serde_json = { workspace = true }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

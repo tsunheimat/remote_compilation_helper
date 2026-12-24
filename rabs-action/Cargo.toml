@@ -20,5 +20,5 @@ doctest = false
 [dependencies]
 rabs-protocol = { path = "../rabs-protocol" }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

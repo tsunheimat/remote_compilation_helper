@@ -21,7 +21,7 @@ doctest = false
 [dependencies]
 memchr = { workspace = true }
 # Bounded structural validation of native payloads embedded in compiler archives.
-object = { version = "=0.40.0", default-features = false, features = ["read", "std"] }
+object = { workspace = true, features = ["std"] }
 rabs-protocol = { path = "../rabs-protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,5 +33,10 @@ tempfile = "3.25.0"
 # effective-UID checks without unsafe code. The package/version is unchanged.
 rustix = { version = "1.1.5", features = ["fs", "net", "process"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[dev-dependencies]
+# Hermetic manifest guard parses workspace and crate manifests as TOML.
+# Test-only: dev-dependencies are exempt from A002 direction and A012 budgets.
+toml = { workspace = true }
+
+[lints]
+workspace = true

@@ -138,7 +138,8 @@ fn check_error_mapping(
 ) -> Option<DriftFinding> {
     let code_str = mapped_code.code_string();
     // Verify the error code starts with the expected category prefix (format: RCH-Exxx)
-    // Extract numeric part after "RCH-E"
+    // and matches ErrorCode::category() (E0xx=config, E1xx=network, E2xx=worker,
+    // E3xx=build, E4xx=transfer, E5xx=internal).
     let numeric = code_str.strip_prefix("RCH-E").unwrap_or("");
     let actual_category = if numeric.starts_with('0') {
         "config"
@@ -149,10 +150,21 @@ fn check_error_mapping(
     } else if numeric.starts_with('3') {
         "build"
     } else if numeric.starts_with('4') {
-        "daemon"
+        "transfer"
+    } else if numeric.starts_with('5') {
+        "internal"
     } else {
         "unknown"
     };
+    let expected_from_enum = match mapped_code.category() {
+        rch_common::errors::catalog::ErrorCategory::Config => "config",
+        rch_common::errors::catalog::ErrorCategory::Network => "network",
+        rch_common::errors::catalog::ErrorCategory::Worker => "worker",
+        rch_common::errors::catalog::ErrorCategory::Build => "build",
+        rch_common::errors::catalog::ErrorCategory::Transfer => "transfer",
+        rch_common::errors::catalog::ErrorCategory::Internal => "internal",
+    };
+    debug_assert_eq!(actual_category, expected_from_enum);
 
     if actual_category == expected_category {
         return None;
@@ -1133,7 +1145,7 @@ fn e2e_full_compatibility_sweep() {
         HelperComponent::RepoUpdater,
         "timeout",
         map_failure_kind_to_error_code(RepoUpdaterFailureKind::Timeout),
-        "daemon",
+        "transfer",
     ) {
         findings.push(f);
     }

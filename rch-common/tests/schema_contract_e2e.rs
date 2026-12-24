@@ -598,6 +598,25 @@ fn e2e_error_catalog_all_have_nonempty_message() {
 }
 
 #[test]
+fn e2e_error_catalog_all_have_nonempty_remediation() {
+    for code in ErrorCode::all() {
+        let entry = code.entry();
+        assert!(
+            !entry.remediation.is_empty(),
+            "ErrorCode {} must have at least one remediation step",
+            code.code_string()
+        );
+        for (idx, step) in entry.remediation.iter().enumerate() {
+            assert!(
+                !step.trim().is_empty(),
+                "ErrorCode {} remediation step {idx} must be non-empty",
+                code.code_string()
+            );
+        }
+    }
+}
+
+#[test]
 fn e2e_error_catalog_serialization_roundtrip() {
     let catalog = generate_error_catalog();
     let json = serde_json::to_string_pretty(&catalog).unwrap();

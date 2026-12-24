@@ -49,5 +49,5 @@ rustix = { version = "1.1.5", features = ["fs", "process", "event", "time", "pip
 nix = { version = "0.31.3", features = ["signal", "process", "time"] }
 signal-hook = "0.4.4"
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

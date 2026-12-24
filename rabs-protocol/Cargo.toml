@@ -23,5 +23,5 @@ doctest = false
 # Test-only: the protocol's shipped runtime cone remains empty.
 toml = { workspace = true }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

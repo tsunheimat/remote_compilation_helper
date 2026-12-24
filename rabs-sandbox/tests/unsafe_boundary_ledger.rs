@@ -69,27 +69,141 @@ fn ledger_is_current() {
     }
 }
 
+/// All 12 RABS workspace crates whose manifests must forbid unsafe code.
+const RABS_CRATES: &[&str] = &[
+    "rabs-protocol",
+    "rabs-action",
+    "rabs-key",
+    "rabs-cas",
+    "rabs-sandbox",
+    "rabs-wrap",
+    "rabs-cli",
+    "rabs-scheduler",
+    "rabs-replay",
+    "rabs-asupersync",
+    "rabsd",
+    "rabs-wkr",
+];
+
+fn unsafe_code_lint_level(table: &toml::Value) -> Option<&str> {
+    let entry = table.get("rust")?.get("unsafe_code")?;
+    entry
+        .as_str()
+        .or_else(|| entry.get("level").and_then(toml::Value::as_str))
+}
+
+fn manifest_forbids_unsafe_code(
+    krate: &str,
+    crate_manifest: &str,
+    root_manifest: &str,
+) -> Result<(), String> {
+    let manifest: toml::Value =
+        toml::from_str(crate_manifest).map_err(|e| format!("parse {krate}/Cargo.toml: {e}"))?;
+    let lints = manifest
+        .get("lints")
+        .ok_or_else(|| format!("`{krate}` is missing a [lints] table"))?;
+
+    if lints.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+        let root: toml::Value =
+            toml::from_str(root_manifest).map_err(|e| format!("parse root Cargo.toml: {e}"))?;
+        let ws_lints = root
+            .get("workspace")
+            .and_then(|w| w.get("lints"))
+            .ok_or_else(|| "root Cargo.toml is missing [workspace.lints]".to_owned())?;
+        let level = unsafe_code_lint_level(ws_lints);
+        if level == Some("forbid") {
+            return Ok(());
+        }
+        return Err(format!(
+            "`{krate}` inherits [lints] workspace = true, but root \
+             [workspace.lints.rust].unsafe_code is {level:?} (expected \"forbid\")"
+        ));
+    }
+
+    let level = unsafe_code_lint_level(lints);
+    if level == Some("forbid") {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{krate}` has [lints.rust].unsafe_code = {level:?} (expected \"forbid\")"
+        ))
+    }
+}
+
 #[test]
 fn library_crates_still_forbid_unsafe_code() {
     // The ledger only works if privileged code CANNOT hide in libraries:
-    // every rabs crate manifest must keep unsafe_code = "forbid".
-    for krate in [
-        "rabs-protocol",
-        "rabs-action",
-        "rabs-key",
-        "rabs-cas",
-        "rabs-sandbox",
-        "rabs-scheduler",
-        "rabs-asupersync",
-        "rabsd",
-        "rabs-wkr",
-    ] {
-        let manifest = fs::read_to_string(workspace_root().join(krate).join("Cargo.toml"))
-            .unwrap_or_else(|e| panic!("read {krate}/Cargo.toml: {e}"));
-        assert!(
-            manifest.contains(r#"unsafe_code = "forbid""#),
-            "`{krate}` no longer forbids unsafe_code; privileged operations \
-             must live in ledgered helper binaries, not in libraries"
-        );
+    // every RABS crate manifest must forbid unsafe_code (either directly or
+    // via [lints] workspace = true backed by root unsafe_code = "forbid").
+    let root = workspace_root();
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    let root_toml: toml::Value = toml::from_str(&root_manifest).expect("parse root Cargo.toml");
+
+    // Ensure RABS_CRATES covers every rabs-* / rabsd workspace member.
+    let members = root_toml["workspace"]["members"]
+        .as_array()
+        .expect("workspace.members array");
+    for member in members {
+        let name = member.as_str().expect("member name string");
+        if name.starts_with("rabs-") || name == "rabsd" {
+            assert!(
+                RABS_CRATES.contains(&name),
+                "workspace RABS crate `{name}` is missing from RABS_CRATES in unsafe_boundary_ledger.rs"
+            );
+        }
     }
+
+    for krate in RABS_CRATES {
+        let manifest = fs::read_to_string(root.join(krate).join("Cargo.toml"))
+            .unwrap_or_else(|e| panic!("read {krate}/Cargo.toml: {e}"));
+        manifest_forbids_unsafe_code(krate, &manifest, &root_manifest).unwrap_or_else(|err| {
+            panic!(
+                "{err}; privileged operations must live in ledgered helper binaries, not in libraries"
+            )
+        });
+    }
+}
+
+#[test]
+fn unsafe_code_forbid_check_rejects_weakened_manifests() {
+    let root_forbid = "[workspace.lints.rust]\nunsafe_code = \"forbid\"\n";
+    let root_deny = "[workspace.lints.rust]\nunsafe_code = \"deny\"\n";
+    let root_empty = "[workspace]\nmembers = []\n";
+
+    assert!(
+        manifest_forbids_unsafe_code("rabs-x", "[lints]\nworkspace = true\n", root_forbid).is_ok()
+    );
+    assert!(
+        manifest_forbids_unsafe_code(
+            "rabs-x",
+            "[lints.rust]\nunsafe_code = \"forbid\"\n",
+            root_empty
+        )
+        .is_ok()
+    );
+    assert!(
+        manifest_forbids_unsafe_code("rabs-x", "[lints]\nworkspace = true\n", root_deny).is_err()
+    );
+    assert!(
+        manifest_forbids_unsafe_code("rabs-x", "[lints]\nworkspace = true\n", root_empty).is_err()
+    );
+    assert!(
+        manifest_forbids_unsafe_code(
+            "rabs-x",
+            "[lints.rust]\nunsafe_code = \"deny\"\n",
+            root_forbid
+        )
+        .is_err()
+    );
+    assert!(
+        manifest_forbids_unsafe_code(
+            "rabs-x",
+            "[lints.rust]\nunsafe_code = \"allow\"\n",
+            root_forbid
+        )
+        .is_err()
+    );
+    assert!(
+        manifest_forbids_unsafe_code("rabs-x", "[package]\nname = \"x\"\n", root_forbid).is_err()
+    );
 }

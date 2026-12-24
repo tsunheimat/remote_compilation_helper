@@ -48,7 +48,7 @@ colored = "3.1.1"
 unicode-width = { workspace = true }
 is-terminal = "0.4.17"
 terminal_size = "0.4.4"
-regex = "1"
+regex = { workspace = true }
 glob = "0.3"
 indicatif = { version = "0.18.4", features = ["tokio"] }
 chrono = { workspace = true, features = ["serde"] }
@@ -60,7 +60,7 @@ zip = { workspace = true }
 
 # Update system dependencies
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
-sha2 = "0.11.0"
+sha2 = { workspace = true }
 shell-escape = "0.1.5"
 shell-words = "1.1.0"
 
@@ -123,5 +123,5 @@ name = "true_e2e_ssh"
 path = "../tests/true_e2e/ssh_tests.rs"
 required-features = ["true-e2e"]
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

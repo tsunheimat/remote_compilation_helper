@@ -20,8 +20,8 @@ doctest = false
 [dependencies]
 rabs-protocol = { path = "../rabs-protocol" }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [dev-dependencies]
 tempfile = "3.25.0"

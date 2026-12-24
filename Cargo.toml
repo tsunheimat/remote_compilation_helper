@@ -84,7 +84,7 @@ blake3 = "1.8.7"
 sha2 = { version = "0.11.0", default-features = false }
 
 # Binary/object file parsing (ELF, Mach-O, etc.)
-object = { version = "0.40.0", default-features = false, features = ["read", "elf", "macho"] }
+object = { version = "0.40.0", default-features = false, features = ["read"] }
 
 # UUID generation
 uuid = { version = "1.26.1", features = ["v4", "serde"] }
@@ -189,6 +189,13 @@ asupersync = { version = "=0.7.0", git = "https://github.com/Dicklesworthstone/a
 franken-kernel = { version = "=0.7.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "17f7bed01973e5f1df1db10d978d21f04f5bfd0b" }
 franken-evidence = { version = "=0.7.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "17f7bed01973e5f1df1db10d978d21f04f5bfd0b" }
 franken-decision = { version = "=0.7.0", git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "17f7bed01973e5f1df1db10d978d21f04f5bfd0b" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+todo = "deny"
+unimplemented = "deny"
 
 [profile.release]
 opt-level = "z"

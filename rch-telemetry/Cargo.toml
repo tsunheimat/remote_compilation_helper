@@ -39,5 +39,5 @@ proptest = "1.11.0"
 # In-memory metric exporter for deterministic OTLP-instrument tests (no network).
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
-[lints.rust]
-unsafe_code = "deny"
+[lints]
+workspace = true

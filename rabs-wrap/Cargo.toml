@@ -34,5 +34,5 @@ tempfile = "3.25.0"
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

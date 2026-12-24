@@ -62,5 +62,5 @@ rabs-replay = { path = "../rabs-replay" }
 # Exercise real terminal refusal and inherited pipe input at the CLI boundary.
 rustix = { version = "1.1.5", features = ["pty", "pipe"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

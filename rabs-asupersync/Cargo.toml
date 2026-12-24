@@ -47,5 +47,5 @@ syn = { version = "=2.0.119", features = ["full", "visit"] }
 # Reproduce the real combined RCH/RABS workspace provider union in adapter tests.
 rustls = { workspace = true, features = ["aws_lc_rs"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

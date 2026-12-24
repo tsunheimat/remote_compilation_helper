@@ -181,6 +181,7 @@ jobs:
           cargo test --locked -p rch-common \
             --test no_python_guard \
             --test ci_workflow_policy \
+            --test workspace_hygiene_guard \
             --test readme_regressions \
             --test docs_validation_e2e
       - name: Guard canonical rch skill against stale/destructive guidance
