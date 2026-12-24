@@ -267,26 +267,121 @@ fn detect_char_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+/// Extract the balanced parenthesized substring starting at `open_paren`
+/// (which must point to `'('`), returning the inner slice excluding outer parens.
+fn extract_balanced_parens(s: &str, open_paren: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_paren) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (offset, &b) in bytes[open_paren..].iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[open_paren + 1..open_paren + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split a comma-separated argument list at parenthesis depth 0.
+fn split_top_level_args(args: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in args.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(args[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = args[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Return true ONLY when a `cfg(...)` predicate guarantees `cfg(test)` holds:
+/// either `test` directly, or `all(...)` with `test` as a direct top-level
+/// argument. `not(test)`, `any(test, ...)`, and `all(not(test), ...)` compile
+/// in production and MUST return `false`.
+fn cfg_predicate_requires_test(predicate: &str) -> bool {
+    let trimmed = predicate.trim();
+    if trimmed == "test" {
+        return true;
+    }
+    if let Some(after_all) = trimmed.strip_prefix("all") {
+        let after_all = after_all.trim_start();
+        if after_all.starts_with('(')
+            && let Some(inner) = extract_balanced_parens(after_all, 0)
+            && after_all[inner.len() + 2..].trim().is_empty()
+        {
+            return split_top_level_args(inner).contains(&"test");
+        }
+    }
+    false
+}
+
+/// Return true if `line` contains an outer `#[cfg(...)]` attribute whose
+/// predicate guarantees compilation only under `test`.
+fn line_has_cfg_test_only(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let rest = &line[i + 1..];
+            let trimmed_bracket = rest.trim_start();
+            if let Some(after_bracket) = trimmed_bracket.strip_prefix('[') {
+                let after_ws = after_bracket.trim_start();
+                if let Some(after_cfg) = after_ws.strip_prefix("cfg") {
+                    let after_cfg_ws = after_cfg.trim_start();
+                    if after_cfg_ws.starts_with('(')
+                        && let Some(inner) = extract_balanced_parens(after_cfg_ws, 0)
+                    {
+                        let after_paren = after_cfg_ws[inner.len() + 2..].trim_start();
+                        if after_paren.starts_with(']') && cfg_predicate_requires_test(inner) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Detect any `#[allow(...unsafe_code...)]` or `unsafe` keyword outside
 /// `#[cfg(test)]` items/blocks in a Rust source file.
 fn find_production_unsafe_violations(path_label: &str, src: &str) -> Vec<String> {
     let clean = strip_rust_comments_and_literals(src);
     let allow_unsafe_re =
         Regex::new(r"#!?\[\s*allow\s*\([^]]*\bunsafe_code\b[^]]*\)\s*\]").unwrap();
-    let cfg_test_re = Regex::new(r"#\[\s*cfg\s*\([^]]*\btest\b[^]]*\)\s*\]").unwrap();
     let unsafe_kw_re = Regex::new(r"\bunsafe\b").unwrap();
 
     let mut violations = Vec::new();
     let mut brace_depth: usize = 0;
     let mut test_scope_depths: Vec<usize> = Vec::new();
-    // Set when `#[cfg(test)]` is seen on an item before its `{` or `;`.
+    // Set when `#[cfg(test)]` (or `#[cfg(all(..., test, ...))]`) is seen on an item before its `{` or `;`.
     let mut pending_cfg_test = false;
 
     for (idx, line) in clean.lines().enumerate() {
         let lineno = idx + 1;
         let in_test_before_line = !test_scope_depths.is_empty() || pending_cfg_test;
 
-        if cfg_test_re.is_match(line) {
+        if line_has_cfg_test_only(line) {
             pending_cfg_test = true;
         }
 
@@ -931,8 +1026,10 @@ fn no_master_git_branch_references() {
     let mut violations = Vec::new();
     for rel in &files {
         let label = rel.to_string_lossy().replace('\\', "/");
-        let Ok(text) = fs::read_to_string(root.join(rel)) else {
-            continue;
+        let text = match fs::read_to_string(root.join(rel)) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(err) => panic!("failed to read {label}: {err}"),
         };
         violations.extend(patterns.scan_text(&label, &text));
     }
@@ -1009,7 +1106,33 @@ pub fn sneaky() {
         "expected both allow and unsafe hits: {hits:?}"
     );
 
-    // Test-only #[cfg(test)] #[allow(unsafe_code)] mod tests must pass.
+    // Production-compiled cfg(not(test)), cfg(any(test, ...)), and cfg(all(not(test), ...))
+    // MUST NOT bypass the production unsafe_code guard!
+    let bad_cfg_not_test = "#[cfg(not(test))] #[allow(unsafe_code)] unsafe fn bad1() {}\n";
+    let not_test_hits = find_production_unsafe_violations("synthetic.rs", bad_cfg_not_test);
+    assert_eq!(
+        not_test_hits.len(),
+        2,
+        "#[cfg(not(test))] must not bypass unsafe guard: {not_test_hits:?}"
+    );
+
+    let bad_cfg_any_test = "#[cfg(any(test, unix))] unsafe fn bad2() {}\n";
+    let any_test_hits = find_production_unsafe_violations("synthetic.rs", bad_cfg_any_test);
+    assert_eq!(
+        any_test_hits.len(),
+        1,
+        "#[cfg(any(test, unix))] must not bypass unsafe guard: {any_test_hits:?}"
+    );
+
+    let bad_cfg_all_not_test = "#[cfg(all(not(test), unix))] unsafe fn bad3() {}\n";
+    let all_not_test_hits = find_production_unsafe_violations("synthetic.rs", bad_cfg_all_not_test);
+    assert_eq!(
+        all_not_test_hits.len(),
+        1,
+        "#[cfg(all(not(test), unix))] must not bypass unsafe guard: {all_not_test_hits:?}"
+    );
+
+    // Test-only #[cfg(test)] and #[cfg(all(test, unix))] modules must pass.
     let ok_test = r#"
 pub fn safe_fn() -> &'static str {
     "unsafe { not real } #[allow(unsafe_code)]"
@@ -1021,6 +1144,14 @@ mod tests {
     #[test]
     fn env_test() {
         unsafe { std::env::set_var("X", "1"); }
+    }
+}
+#[cfg(all(test, unix))]
+#[allow(unsafe_code)]
+mod unix_tests {
+    #[test]
+    fn unix_env_test() {
+        unsafe { std::env::set_var("Y", "2"); }
     }
 }
 "#;

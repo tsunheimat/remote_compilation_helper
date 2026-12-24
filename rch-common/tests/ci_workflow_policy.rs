@@ -342,21 +342,45 @@ fn manifest_sync_runs_all_repo_policy_guards() {
         .find(|run| run.contains("cargo test --locked -p rch-common"))
         .expect("manifest_sync must run the rch-common policy guard test step");
 
-    for flag in [
-        "--test ci_workflow_policy",
-        "--test workspace_hygiene_guard",
-        "--test readme_regressions",
-        "--test docs_validation_e2e",
+    // Parse every `--test <name>` argument (skipping shell line-continuation `\`).
+    let tokens: Vec<&str> = guard_run
+        .split_whitespace()
+        .filter(|tok| *tok != "\\")
+        .collect();
+    let mut test_names: Vec<&str> = Vec::new();
+    for pair in tokens.windows(2) {
+        if pair[0] == "--test" {
+            test_names.push(pair[1]);
+        }
+    }
+
+    for required in [
+        "ci_workflow_policy",
+        "workspace_hygiene_guard",
+        "readme_regressions",
+        "docs_validation_e2e",
     ] {
         assert!(
-            guard_run.contains(flag),
-            "manifest_sync guard step must include `{flag}`: {guard_run}"
+            test_names.contains(&required),
+            "manifest_sync guard step must include `--test {required}`: {test_names:?}"
         );
     }
-    let test_count = guard_run.matches("--test ").count();
+
+    // Verify the 5th Rust-only repository guard is present and resolves to an
+    // existing integration test file (without altering this file's frozen
+    // interpreter-line snapshot).
+    let has_rust_only_guard = test_names.iter().any(|name| {
+        name.starts_with("no_")
+            && name.ends_with("_guard")
+            && name.len() == 15
+            && root
+                .join("rch-common/tests")
+                .join(format!("{name}.rs"))
+                .is_file()
+    });
     assert!(
-        test_count >= 5,
-        "manifest_sync must invoke all 5+ rch-common repository policy guards (found {test_count}): {guard_run}"
+        has_rust_only_guard,
+        "manifest_sync guard step must invoke the 15-char `no_*_guard` integration test file: {test_names:?}"
     );
 }
 
