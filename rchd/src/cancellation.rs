@@ -2190,6 +2190,7 @@ wait
 
     pub(super) fn make_test_context(pool: WorkerPool, history: Arc<BuildHistory>) -> DaemonContext {
         let events = test_events();
+        let (client_lease_dir, client_lease_guard) = crate::test_client_lease_directory();
         DaemonContext {
             pool: pool.clone(),
             worker_selector: Arc::new(WorkerSelector::new()),
@@ -2218,7 +2219,8 @@ wait
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            client_lease_dir: crate::test_client_lease_directory(),
+            client_lease_dir,
+            _test_client_lease_guard: Some(client_lease_guard),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
             admission_barrier: Arc::new(tokio::sync::RwLock::new(
                 crate::restart_admission::RestartAdmissionState::default(),

@@ -10,6 +10,10 @@
 //! tools to their source and hashes; the harness profile is reported separately.
 #![cfg(target_os = "linux")]
 
+#[allow(dead_code)]
+#[path = "../src/test_util.rs"]
+mod test_util;
+
 use rabs_asupersync::process_groups::ManagedProcessGroup;
 use rabs_asupersync::region_tree::Attribution;
 use rabs_asupersync::stream_drain::DrainLimits;
@@ -3185,10 +3189,7 @@ fn canonical_shared_service_queues_before_capture_and_cancels_only_waiting_inter
 
 #[test]
 fn canonical_shared_client_refuses_missing_service_before_namespace_or_state_acquisition() {
-    let root = tempfile::Builder::new()
-        .prefix("rabs-service-missing-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let root = test_util::short_socket_tempdir("rsm-");
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     for name in ["source", "toolchain", "state", "ops", "tools"] {
         fs::DirBuilder::new()
@@ -11013,7 +11014,7 @@ fn canonical_terminal_metadata_leaves_earn_hits_without_running_programs_or_harn
         );
         assert!(fs::read_dir(root.join("ops")).unwrap().next().is_none());
         worker.finish();
-        let _retained = owner.keep();
+        drop(owner);
     }
 }
 
@@ -11451,7 +11452,7 @@ fn generated_terminal_metadata_replay(committed: bool, native: bool) {
         );
         assert!(fs::read_dir(root.join("ops")).unwrap().next().is_none());
         worker.finish();
-        let _retained = owner.keep();
+        drop(owner);
     }
 }
 

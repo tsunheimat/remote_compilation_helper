@@ -229,12 +229,12 @@ mod tests {
     #[ignore = "requires GDB and explicit RCH_L0_DEBUG_TOOLCHAIN; run with --ignored on the remote validation worker"]
     fn layer0_real_debug_breakpoints_and_size_time() {
         let channel = std::env::var("RCH_L0_DEBUG_TOOLCHAIN").expect("explicit toolchain required");
-        let retained = tempfile::Builder::new()
+        let retained_dir = tempfile::Builder::new()
             .prefix("rch-layer0-debug-")
-            .tempdir_in("/tmp")
-            .unwrap()
-            .keep();
-        eprintln!("retained debug benchmark: {}", retained.display());
+            .tempdir()
+            .unwrap();
+        let retained = retained_dir.path();
+        eprintln!("debug benchmark dir: {}", retained.display());
         let which = |program| {
             let output = Command::new("rustup")
                 .env("RUSTUP_AUTO_INSTALL", "0")
@@ -410,12 +410,12 @@ mod tests {
     #[test]
     #[ignore = "requires explicit RCH_L0_STABLE_TOOLCHAIN and RCH_L0_NIGHTLY_TOOLCHAIN; run with --ignored on the remote validation worker"]
     fn layer0_real_compilers_render_and_compile_supported_and_unsupported() {
-        let retained = tempfile::Builder::new()
+        let retained_dir = tempfile::Builder::new()
             .prefix("rch-layer0-threads-")
-            .tempdir_in("/tmp")
-            .unwrap()
-            .keep();
-        eprintln!("retained Layer 0 compiler fixture: {}", retained.display());
+            .tempdir()
+            .unwrap();
+        let retained = retained_dir.path();
+        eprintln!("Layer 0 compiler fixture dir: {}", retained.display());
         for (label, variable, supported) in [
             ("stable", "RCH_L0_STABLE_TOOLCHAIN", false),
             ("nightly", "RCH_L0_NIGHTLY_TOOLCHAIN", true),

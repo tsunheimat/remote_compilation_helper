@@ -82,10 +82,7 @@ fn request_key(decisions: &[serde_json::Value], decision: &str) -> String {
 
 #[test]
 fn config_only_build_script_dependency_metadata_is_served_across_real_cargo_worktrees() {
-    let dir = tempfile::Builder::new()
-        .prefix("rc-cfg")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = super::short_socket_tempdir("rc-cfg");
     // Exercise the new directory-source adapter as well as build-script reuse.
     let world = World::vendored(dir.path());
     script_dependency(
@@ -168,10 +165,7 @@ fn config_only_build_script_dependency_metadata_is_served_across_real_cargo_work
 #[test]
 fn tracked_out_dir_reads_never_become_cross_worktree_cache_hits() {
     for expression in ["env!(\"OUT_DIR\")", "option_env!(\"OUT_DIR\").unwrap()"] {
-        let dir = tempfile::Builder::new()
-            .prefix("rc-read")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let dir = super::short_socket_tempdir("rc-read");
         let world = World::new(dir.path());
         script_dependency(
             &world,
@@ -227,10 +221,7 @@ fn tracked_out_dir_reads_never_become_cross_worktree_cache_hits() {
 
 #[test]
 fn generated_file_consumers_keep_the_exact_path_lane_with_reuse_enabled() {
-    let dir = tempfile::Builder::new()
-        .prefix("rc-gen")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = super::short_socket_tempdir("rc-gen");
     let world = World::new(dir.path());
     script_dependency(
         &world,

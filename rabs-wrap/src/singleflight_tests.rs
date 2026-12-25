@@ -719,9 +719,22 @@ fn cold_preparation_rolls_over_after_sixty_requests() {
     use std::os::unix::net::UnixListener;
     // The real Unix endpoint must fit sun_path on macOS as well as Linux;
     // a debug-formatted SystemTime beneath Darwin's long TMPDIR does not.
+    let sun_path_max: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let max_base_len = sun_path_max.saturating_sub(1 + "rr-".len() + 6 + 32);
+    let parent = [
+        Some(std::env::temp_dir()),
+        std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
+        Some(std::path::PathBuf::from("/var/tmp")),
+        Some(std::path::PathBuf::from("/tmp")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|p| std::fs::canonicalize(p).ok())
+    .find(|p| p.is_dir() && p.as_os_str().len() <= max_base_len)
+    .unwrap_or_else(std::env::temp_dir);
     let base = tempfile::Builder::new()
         .prefix("rr-")
-        .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+        .tempdir_in(parent)
         .unwrap();
     let socket = base.path().join("edge.sock");
     let listener = UnixListener::bind(&socket).unwrap();

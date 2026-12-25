@@ -4,6 +4,10 @@
 //! binary (CARGO_BIN_EXE): no harness shortcuts.
 #![cfg(unix)]
 
+#[allow(dead_code)]
+#[path = "../src/test_util.rs"]
+mod test_util;
+
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -322,11 +326,8 @@ fn stalled_or_closed_output_does_not_hold_daemon_lifetime() {
     for stream in ["stdout", "stderr"] {
         for broken in [false, true] {
             // Keep sockets short independently of an inherited worker TMPDIR.
-            let root = tempfile::Builder::new()
-                .prefix("rabsd-output-")
-                .tempdir_in("/tmp")
-                .unwrap()
-                .keep();
+            let root_dir = test_util::short_socket_tempdir("rdo-");
+            let root = root_dir.path();
             let marker = root.join("boot");
             let socket = root.join("daemon.sock");
             let state = root.join("state");

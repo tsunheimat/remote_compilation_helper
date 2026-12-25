@@ -1372,27 +1372,36 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Unix domain socket paths are capped by kernel `SUN_LEN` (~108 bytes).
-    /// When `TMPDIR` points to a deep workspace/pool path, anchor socket test
-    /// fixtures under `/tmp` so `UnixListener::bind` and socket-path checks
-    /// never fail from an overly long ambient `TMPDIR`.
-    fn short_socket_tempdir(prefix: &str) -> PathBuf {
-        let mut builder = tempfile::Builder::new();
-        builder
+    /// Unix domain socket paths are capped by kernel `SUN_LEN` (`108` B Linux /
+    /// `104` B macOS). Honors `$TMPDIR` whenever it leaves room for socket paths,
+    /// falling back to `$XDG_RUNTIME_DIR` -> `/var/tmp` -> `/tmp` only when deep.
+    fn short_socket_tempdir(prefix: &str) -> tempfile::TempDir {
+        let sun_path_max: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+        let max_base_len = sun_path_max.saturating_sub(1 + prefix.len() + 6 + 32);
+        let candidates = [
+            Some(std::env::temp_dir()),
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            Some(PathBuf::from("/var/tmp")),
+            Some(PathBuf::from("/tmp")),
+        ];
+        let parent = candidates
+            .into_iter()
+            .flatten()
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .find(|p| p.is_dir() && p.as_os_str().len() <= max_base_len)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
             .prefix(prefix)
-            .permissions(fs::Permissions::from_mode(0o700));
-        let dir = if std::env::temp_dir().as_os_str().len() > 60 && Path::new("/tmp").is_dir() {
-            builder.tempdir_in("/tmp")
-        } else {
-            builder.tempdir()
-        };
-        let path = dir.unwrap().keep();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        path
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+            .unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
     }
 
-    fn retained_job_intent() -> JobIntent {
-        let parent = short_socket_tempdir("rjob-intent-");
+    fn retained_job_intent() -> (tempfile::TempDir, JobIntent) {
+        let parent_dir = short_socket_tempdir("rjob-in-");
+        let parent = parent_dir.path();
         let id = "0123456789abcdef0123456789abcdef";
         let root = parent.join(format!("cargo-{id}"));
         fs::create_dir(&root).unwrap();
@@ -1414,13 +1423,13 @@ mod tests {
         let RetainedIntent::Job(intent) = load_intent(root.as_os_str(), None).unwrap() else {
             panic!("expected daemon-owned intent");
         };
-        *intent
+        (parent_dir, *intent)
     }
 
     #[test]
     fn daemon_job_handoff_revalidation_rejects_replaced_directory_and_record() {
         for changed in ["directory", "record", "record-mode", "record-content"] {
-            let intent = retained_job_intent();
+            let (_parent_dir, intent) = retained_job_intent();
             let record = intent.root.join("operation.json");
             match changed {
                 "directory" => {
@@ -1449,7 +1458,8 @@ mod tests {
 
     #[test]
     fn daemon_endpoint_identity_distinguishes_replacement_from_the_checked_owner() {
-        let root = short_socket_tempdir("rjob-sock-");
+        let root_dir = short_socket_tempdir("rjob-sk-");
+        let root = root_dir.path();
         let socket = root.join("socket");
         let _first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1460,12 +1470,12 @@ mod tests {
         assert_ne!(job_endpoint(&socket).unwrap(), original);
     }
 
-    fn retained_live_intent() -> Intent {
-        let parent = tempfile::Builder::new()
+    fn retained_live_intent() -> (tempfile::TempDir, Intent) {
+        let parent_dir = tempfile::Builder::new()
             .prefix("rabs-recovery-witness-")
             .tempdir()
-            .unwrap()
-            .keep();
+            .unwrap();
+        let parent = parent_dir.path();
         let state = parent.join("state");
         let root = state.join("result");
         fs::create_dir(&state).unwrap();
@@ -1487,7 +1497,7 @@ mod tests {
             fs::write(&path, data).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         }
-        load_live_intent(root).unwrap()
+        (parent_dir, load_live_intent(root).unwrap())
     }
 
     #[test]
@@ -1499,7 +1509,7 @@ mod tests {
             "request.json",
             "request-mode",
         ] {
-            let intent = retained_live_intent();
+            let (_parent_dir, intent) = retained_live_intent();
             match changed {
                 "state" => {
                     fs::rename(&intent.state, intent.state.with_file_name("retained-state"))

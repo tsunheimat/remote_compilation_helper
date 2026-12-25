@@ -65,9 +65,22 @@ struct Layout {
 
 impl Fixture {
     fn new() -> Self {
+        let sun_path_max: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+        let max_base_len = sun_path_max.saturating_sub(1 + "rl".len() + 6 + 32);
+        let parent = [
+            Some(std::env::temp_dir()),
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            Some(PathBuf::from("/var/tmp")),
+            Some(PathBuf::from("/tmp")),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .find(|p| p.is_dir() && p.as_os_str().len() <= max_base_len)
+        .unwrap_or_else(std::env::temp_dir);
         let temporary = tempfile::Builder::new()
             .prefix("rl")
-            .tempdir_in("/tmp")
+            .tempdir_in(parent)
             .unwrap();
         std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = temporary.path();

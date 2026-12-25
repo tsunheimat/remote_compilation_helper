@@ -24,6 +24,10 @@
 //! `RABS_SOCKET_PATH`/`RABS_LOG_LEVEL`/`RABS_PREPARED_CONCURRENCY`. UNKNOWN `[rabs]` keys are a
 //! typed refusal, not a silent ignore (config drift must be loud).
 
+#[cfg(test)]
+#[allow(dead_code)]
+mod test_util;
+
 use rabs_asupersync::daemon_runtime::{
     DaemonRunOptions, LiveObligationTracker, SubsystemWork, run_daemon,
 };
@@ -1384,7 +1388,7 @@ mod doctor_probe_tests {
     }
 
     fn probe_replies(hello: &[u8], status: Option<&[u8]>) -> bool {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = test_util::short_socket_tempdir("rd-");
         let path = root.path().join("sock");
         let listener = UnixListener::bind(&path).unwrap();
         std::thread::scope(|scope| {

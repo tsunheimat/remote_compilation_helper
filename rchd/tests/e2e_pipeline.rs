@@ -834,23 +834,11 @@ mod toolchain_refresh_integration {
         }
     }
 
-    struct FixtureDirectory(Option<tempfile::TempDir>);
+    struct FixtureDirectory(tempfile::TempDir);
 
     impl FixtureDirectory {
         fn path(&self) -> &Path {
-            self.0.as_ref().unwrap().path()
-        }
-    }
-
-    impl Drop for FixtureDirectory {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                let path = self.0.take().unwrap().keep();
-                eprintln!(
-                    "retained toolchain integration logs and outputs: {}",
-                    path.display()
-                );
-            }
+            self.0.path()
         }
     }
 
@@ -940,12 +928,12 @@ mod toolchain_refresh_integration {
             // A small /tmp tmpfs cannot satisfy ordinary Cargo cold-build
             // admission. Keep real project outputs on the build filesystem;
             // the production disk budgets and reserve remain unchanged.
-            let root = FixtureDirectory(Some(
+            let root = FixtureDirectory(
                 tempfile::Builder::new()
                     .prefix("rch-toolchain-refresh-")
                     .tempdir_in(daemon_binary.parent().expect("daemon binary directory"))
                     .unwrap(),
-            ));
+            );
             let ssh = executable("ssh");
             let rustup = executable("rustup");
             let compiler = checked(Command::new("rustc").args(["--print", "sysroot"]));

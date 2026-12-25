@@ -1390,11 +1390,7 @@ mod tests {
     fn long_upload_directory_keeps_the_real_unix_socket_under_the_short_runtime_root() {
         use std::os::unix::net::{UnixListener, UnixStream};
 
-        let parent = tempfile::Builder::new()
-            .prefix("rabs-r-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .unwrap();
+        let parent = crate::test_util::short_socket_tempdir_for_suffix("rabs-r-", 44);
         let input_owner = Arc::new(
             tempfile::Builder::new()
                 .prefix(&"uploaded-inputs-".repeat(10))

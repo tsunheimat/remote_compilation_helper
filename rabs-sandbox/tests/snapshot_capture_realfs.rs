@@ -332,7 +332,7 @@ fn sealed_capture_refuses_special_nodes_lossy_paths_and_escaping_links() {
 
     // Unix socket addresses have a small fixed path limit. RCH's isolated
     // TMPDIR can exceed it before the fixture name is even appended.
-    let socket_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket_dir = rabs_sandbox::short_socket_tempdir("rabs-sc-");
     let socket_root = socket_dir.path().to_path_buf();
     let _socket = UnixListener::bind(socket_root.join("node")).unwrap();
     assert!(matches!(

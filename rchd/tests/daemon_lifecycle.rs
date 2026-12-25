@@ -9,6 +9,8 @@
 //!
 //! These tests use the rch-common e2e test infrastructure.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -127,10 +129,7 @@ mod ssh_guardian_integration {
 
     impl Daemon {
         fn start() -> Self {
-            let root = tempfile::Builder::new()
-                .prefix("rch-ssh-owner-")
-                .tempdir_in("/tmp")
-                .unwrap();
+            let root = super::common::short_socket_tempdir("rch-dl-");
             for directory in ["bin", "config", "run"] {
                 std::fs::create_dir(root.path().join(directory)).unwrap();
             }

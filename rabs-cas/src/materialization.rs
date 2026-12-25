@@ -1696,9 +1696,10 @@ mod tests {
 
     #[test]
     fn h017_production_materialization_preserves_cas_content_and_metadata() {
-        let dir = tempfile::tempdir().unwrap().keep();
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path();
         let bytes = b"shared immutable artifact".repeat(4096);
-        let (mut store, _layout, object) = store_with_object(&dir, &bytes);
+        let (mut store, _layout, object) = store_with_object(dir, &bytes);
         let source = PathBuf::from(&store.object_locations(&object).unwrap()[0].0);
         let before = fs::metadata(&source).unwrap();
         let target = dir.join("target.rlib");
@@ -1735,8 +1736,9 @@ mod tests {
 
     #[test]
     fn h017_reflink_request_still_refuses_corrupt_bytes_before_publication() {
-        let dir = tempfile::tempdir().unwrap().keep();
-        let (mut store, _layout, object) = store_with_object(&dir, b"original object");
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path();
+        let (mut store, _layout, object) = store_with_object(dir, b"original object");
         let source = &store.object_locations(&object).unwrap()[0].0;
         fs::write(source, b"corrupt object").unwrap();
         let target = dir.join("existing.rlib");
@@ -1755,8 +1757,9 @@ mod tests {
 
     #[test]
     fn h017_empty_object_replaces_existing_output_without_stale_suffix() {
-        let dir = tempfile::tempdir().unwrap().keep();
-        let (mut store, _layout, object) = store_with_object(&dir, b"");
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path();
+        let (mut store, _layout, object) = store_with_object(dir, b"");
         let target = dir.join("empty.rlib");
         fs::write(&target, b"previous nonempty output").unwrap();
         assert_eq!(
@@ -1778,14 +1781,15 @@ mod tests {
     ))]
     #[test]
     fn h017_tmpfs_unsupported_reflink_falls_back_to_verified_copy() {
-        let dir = tempfile::tempdir_in("/dev/shm").unwrap().keep();
+        let dir_guard = tempfile::tempdir_in("/dev/shm").unwrap();
+        let dir = dir_guard.path();
         let source = dir.join("source");
         let target = dir.join("target");
         let bytes = b"tmpfs fallback artifact";
         fs::write(&source, bytes).unwrap();
         // This case requires a genuinely unsupported filesystem, not an injected
         // ioctl failure. The separate opt-in test requires real reflink success.
-        assert!(!verify_reflink_isolation(&dir).unwrap());
+        assert!(!verify_reflink_isolation(dir).unwrap());
         let object = crate::digest_set::digest_set(bytes, DigestRequest::default(), None)
             .unwrap()
             .atp_content_id;
@@ -1793,7 +1797,7 @@ mod tests {
             source.to_str().unwrap(),
             &object,
             &digest_key(&object),
-            &dir,
+            dir,
             &target,
             MaterializationMode::VerifiedCowReflink,
             &|_| Ok(()),
@@ -1820,9 +1824,10 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let root = std::env::var_os("RABS_REFLINK_TEST_ROOT").expect("explicit capable filesystem");
-        let dir = tempfile::tempdir_in(root).unwrap().keep();
+        let dir_guard = tempfile::tempdir_in(root).unwrap();
+        let dir = dir_guard.path();
         assert!(
-            verify_reflink_isolation(&dir).unwrap(),
+            verify_reflink_isolation(dir).unwrap(),
             "filesystem must support real reflinks"
         );
         let source = dir.join("source");
@@ -1837,7 +1842,7 @@ mod tests {
             source.to_str().unwrap(),
             &object,
             &digest_key(&object),
-            &dir,
+            dir,
             &target,
             MaterializationMode::VerifiedCowReflink,
             &|_| Ok(()),

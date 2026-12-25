@@ -198,16 +198,59 @@ fn daemon_worker_selector(
     selector
 }
 
+/// Test-only RAII tempdir helpers honoring `$TMPDIR` and `SUN_LEN`.
+#[cfg(test)]
+pub(crate) mod test_temp {
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    /// Unix-domain-socket-safe RAII tempdir parameterized by the caller's exact
+    /// worst-case suffix length after `<base>/<prefix><6-rand>`.
+    pub(crate) fn short_socket_tempdir_for_suffix(
+        prefix: &str,
+        max_suffix_bytes: usize,
+    ) -> TempDir {
+        let sun_path_max: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+        let max_base_len = sun_path_max.saturating_sub(1 + prefix.len() + 6 + max_suffix_bytes);
+        let candidates = [
+            Some(std::env::temp_dir()),
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            Some(PathBuf::from("/var/tmp")),
+            Some(PathBuf::from("/tmp")),
+        ];
+        let parent = candidates
+            .into_iter()
+            .flatten()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .find(|p| p.is_dir() && p.as_os_str().len() <= max_base_len)
+            .unwrap_or_else(std::env::temp_dir);
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(prefix);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        builder
+            .tempdir_in(parent)
+            .expect("create short socket RAII tempdir")
+    }
+
+    /// Convenience wrapper for standard socket leaf names (<= 32 B suffix).
+    pub(crate) fn short_socket_tempdir(prefix: &str) -> TempDir {
+        short_socket_tempdir_for_suffix(prefix, 32)
+    }
+}
+
 /// An isolated journal root so test contexts never inspect operator state.
 #[cfg(test)]
-pub(crate) fn test_client_lease_directory() -> std::path::PathBuf {
-    tempfile::Builder::new()
+pub(crate) fn test_client_lease_directory() -> (std::path::PathBuf, Arc<tempfile::TempDir>) {
+    let dir = tempfile::Builder::new()
         .prefix("rch-test-client-leases-")
-        .disable_cleanup(true)
         .tempdir()
-        .expect("create isolated client lease directory")
-        .path()
-        .to_owned()
+        .expect("create isolated client lease directory");
+    let path = dir.path().to_owned();
+    (path, Arc::new(dir))
 }
 
 /// A minimal `DaemonContext` for unit tests in other modules (the tailnet API
@@ -236,6 +279,7 @@ pub(crate) fn test_daemon_context(pool: workers::WorkerPool) -> DaemonContext {
         runtime.spawn(Arc::new(scheduler).run());
     }
     let history = Arc::new(BuildHistory::new(100));
+    let (client_lease_dir, client_lease_guard) = test_client_lease_directory();
     DaemonContext {
         pool,
         worker_selector: Arc::new(daemon_worker_selector(
@@ -265,7 +309,9 @@ pub(crate) fn test_daemon_context(pool: workers::WorkerPool) -> DaemonContext {
         bypass_store: None,
         admin_disable_store: None,
         workers_config_path: None,
-        client_lease_dir: test_client_lease_directory(),
+        client_lease_dir,
+        #[cfg(test)]
+        _test_client_lease_guard: Some(client_lease_guard),
         client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
         admission_barrier: Arc::new(tokio::sync::RwLock::new(
             restart_admission::RestartAdmissionState::default(),
@@ -329,6 +375,9 @@ pub struct DaemonContext {
     pub workers_config_path: Option<std::path::PathBuf>,
     /// Client journal root resolved at daemon launch; clones retain this binding.
     pub client_lease_dir: std::path::PathBuf,
+    /// RAII guard for isolated test lease directories so they clean up on drop.
+    #[cfg(test)]
+    pub(crate) _test_client_lease_guard: Option<Arc<tempfile::TempDir>>,
     /// One census per daemon; clones share the permit through scan completion.
     pub client_lease_scans: Arc<tokio::sync::Semaphore>,
     /// Stops new worker selection while a restart remediator proves quiescence.
@@ -1664,6 +1713,8 @@ async fn async_main() -> Result<()> {
         admin_disable_store: Some(admin_disable_store.clone()),
         workers_config_path: cli.workers_config.clone(),
         client_lease_dir: rch_common::job_identity::default_job_lease_directory(),
+        #[cfg(test)]
+        _test_client_lease_guard: None,
         client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
         admission_barrier: Arc::new(RwLock::new(
             restart_admission::RestartAdmissionState::default(),
@@ -2238,14 +2289,8 @@ fn init_test_logging() {
 }
 
 #[cfg(test)]
-fn socket_test_dir() -> PathBuf {
-    // Remote jobs can set TMPDIR longer than sockaddr_un can represent.
-    // Keep private socket paths short and retain them for failure inspection.
-    tempfile::Builder::new()
-        .prefix("rch-socket-")
-        .tempdir_in("/tmp")
-        .unwrap()
-        .keep()
+fn socket_test_dir() -> tempfile::TempDir {
+    test_temp::short_socket_tempdir("rch-sk-")
 }
 
 #[cfg(test)]
@@ -2697,7 +2742,8 @@ mod tests {
 
     #[tokio::test]
     async fn socket_binding_preserves_non_socket_entries() {
-        let root = socket_test_dir();
+        let root_dir = socket_test_dir();
+        let root = root_dir.path().to_path_buf();
         let file = root.join("operator-file");
         std::fs::write(&file, "must survive socket misconfiguration").unwrap();
         let link = root.join("socket-link");
@@ -2877,7 +2923,7 @@ mod tests {
     async fn test_bind_daemon_socket_creates_listener() {
         let _guard = test_guard!();
         let temp_dir = socket_test_dir();
-        let socket_path = temp_dir.join("new-parent/rch.sock");
+        let socket_path = temp_dir.path().join("new-parent/rch.sock");
 
         let listener = bind_daemon_socket(&socket_path, false).await.unwrap();
 
@@ -2889,7 +2935,7 @@ mod tests {
     async fn test_bind_daemon_socket_refuses_live_listener() {
         let _guard = test_guard!();
         let temp_dir = socket_test_dir();
-        let socket_path = temp_dir.join("rch.sock");
+        let socket_path = temp_dir.path().join("rch.sock");
         let _existing = UnixListener::bind(&socket_path).unwrap();
 
         // Use the explicit-flag inner function (managed_by_systemd = false)
@@ -2913,7 +2959,7 @@ mod tests {
     async fn test_bind_daemon_socket_replaces_stale_socket() {
         let _guard = test_guard!();
         let temp_dir = socket_test_dir();
-        let socket_path = temp_dir.join("rch.sock");
+        let socket_path = temp_dir.path().join("rch.sock");
         let stale_listener = UnixListener::bind(&socket_path).unwrap();
         drop(stale_listener);
 
@@ -2932,7 +2978,7 @@ mod tests {
     async fn test_bind_daemon_socket_waits_when_systemd_managed() {
         let _guard = test_guard!();
         let temp_dir = socket_test_dir();
-        let socket_path = temp_dir.join("rch.sock");
+        let socket_path = temp_dir.path().join("rch.sock");
         let _holder = UnixListener::bind(&socket_path).unwrap();
 
         // 50 ms backoff (vs the 5 s production value) so the test is quick.
@@ -2960,7 +3006,7 @@ mod tests {
     async fn test_bind_daemon_socket_takes_over_after_holder_exits() {
         let _guard = test_guard!();
         let temp_dir = socket_test_dir();
-        let socket_path = temp_dir.join("rch.sock");
+        let socket_path = temp_dir.path().join("rch.sock");
         let holder = UnixListener::bind(&socket_path).unwrap();
 
         let bind_path = socket_path.clone();
@@ -2996,6 +3042,7 @@ mod tests {
         let history = Arc::new(BuildHistory::new(100));
         let started_at = Instant::now();
 
+        let (client_lease_dir, client_lease_guard) = test_client_lease_directory();
         let context = DaemonContext {
             pool: pool.clone(),
             worker_selector: selector,
@@ -3018,7 +3065,8 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            client_lease_dir: test_client_lease_directory(),
+            client_lease_dir,
+            _test_client_lease_guard: Some(client_lease_guard),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
@@ -3056,6 +3104,7 @@ mod tests {
         let history = Arc::new(BuildHistory::new(100));
         let started_at = Instant::now();
 
+        let (client_lease_dir, client_lease_guard) = test_client_lease_directory();
         let context = DaemonContext {
             pool: pool.clone(),
             worker_selector: selector,
@@ -3078,7 +3127,8 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            client_lease_dir: test_client_lease_directory(),
+            client_lease_dir,
+            _test_client_lease_guard: Some(client_lease_guard),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
@@ -3116,6 +3166,7 @@ mod tests {
         };
         history.record(record);
 
+        let (client_lease_dir, client_lease_guard) = test_client_lease_directory();
         let context = DaemonContext {
             pool: pool.clone(),
             worker_selector: selector,
@@ -3138,7 +3189,8 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            client_lease_dir: test_client_lease_directory(),
+            client_lease_dir,
+            _test_client_lease_guard: Some(client_lease_guard),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
@@ -3159,6 +3211,7 @@ mod tests {
         let selector = Arc::new(WorkerSelector::new());
         let history = Arc::new(BuildHistory::new(100));
 
+        let (client_lease_dir, client_lease_guard) = test_client_lease_directory();
         let context = DaemonContext {
             pool: pool.clone(),
             worker_selector: selector,
@@ -3181,7 +3234,8 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            client_lease_dir: test_client_lease_directory(),
+            client_lease_dir,
+            _test_client_lease_guard: Some(client_lease_guard),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
@@ -3223,6 +3277,7 @@ mod tests {
         let history = Arc::new(BuildHistory::new(100));
         let started_at = Instant::now();
 
+        let (client_lease_dir, client_lease_guard) = test_client_lease_directory();
         let context = DaemonContext {
             pool: pool.clone(),
             worker_selector: selector,
@@ -3245,7 +3300,8 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            client_lease_dir: test_client_lease_directory(),
+            client_lease_dir,
+            _test_client_lease_guard: Some(client_lease_guard),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
@@ -3285,6 +3341,7 @@ mod tests {
         let selector = Arc::new(WorkerSelector::new());
         let history = Arc::new(BuildHistory::new(100));
 
+        let (client_lease_dir, client_lease_guard) = test_client_lease_directory();
         let context = DaemonContext {
             pool: pool.clone(),
             worker_selector: selector,
@@ -3307,7 +3364,8 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            client_lease_dir: test_client_lease_directory(),
+            client_lease_dir,
+            _test_client_lease_guard: Some(client_lease_guard),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
@@ -3465,10 +3523,10 @@ mod launchd_singleton_tests {
     #[cfg(unix)]
     fn shared_manager_shim() -> &'static Path {
         use std::os::unix::fs::PermissionsExt;
-        static SHIM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        static SHIM: std::sync::OnceLock<(tempfile::TempDir, PathBuf)> = std::sync::OnceLock::new();
         SHIM.get_or_init(|| {
-            let dir = tempfile::tempdir().unwrap().keep();
-            let shim = dir.join("manager-shim");
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("manager-shim");
             // `$0` is the hard link the fixture created, so the body is found
             // next to the LINK rather than next to this file.
             std::fs::write(
@@ -3477,17 +3535,18 @@ mod launchd_singleton_tests {
             )
             .unwrap();
             std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
-            shim
+            (dir, shim)
         })
+        .1
         .as_path()
     }
 
-    fn manager_fixture(body: &str) -> (PathBuf, PathBuf) {
-        let retained = tempfile::tempdir().unwrap().keep();
-        let program = retained.join("manager");
-        let calls = retained.join("calls");
+    fn manager_fixture(body: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let retained = tempfile::tempdir().unwrap();
+        let program = retained.path().join("manager");
+        let calls = retained.path().join("calls");
         std::fs::write(
-            retained.join("body"),
+            retained.path().join("body"),
             format!(
                 "printf '%s\\n' \"$*\" >> {}\n{body}\n",
                 shell_escape::escape(calls.to_string_lossy())
@@ -3495,7 +3554,7 @@ mod launchd_singleton_tests {
         )
         .unwrap();
         std::fs::hard_link(shared_manager_shim(), &program).unwrap();
-        (program, calls)
+        (retained, program, calls)
     }
 
     async fn resolve_fixture(program: &Path, custom: bool) -> Result<launchd::Ownership> {
@@ -3512,7 +3571,7 @@ mod launchd_singleton_tests {
 
     #[tokio::test]
     async fn launchd_unknown_listing_uses_verified_domain_without_forced_restart() {
-        let (program, calls) = manager_fixture(
+        let (_dir, program, calls) = manager_fixture(
             "case \"$*\" in\nlist) echo 'Could not enumerate';;\n'print gui/501/com.rch.daemon') exit 0;;\n'print user/501/com.rch.daemon') exit 113;;\n'kickstart -p gui/501/com.rch.daemon') echo 41;;\n*) exit 99;;\nesac",
         );
         assert_eq!(
@@ -3531,7 +3590,7 @@ mod launchd_singleton_tests {
             ("printf 'PID Status Label\\n'", true),
             ("echo 'enumeration failed'", false),
         ] {
-            let (program, calls) = manager_fixture(&format!(
+            let (_dir, program, calls) = manager_fixture(&format!(
                 "case \"$1\" in\nlist) {listing};;\nprint) exit 113;;\n*) exit 99;;\nesac"
             ));
             let result = resolve_fixture(&program, false).await;
@@ -3551,7 +3610,7 @@ mod launchd_singleton_tests {
     #[tokio::test]
     async fn launchd_ambiguous_domains_and_custom_socket_never_start_a_service() {
         for custom in [false, true] {
-            let (program, calls) = manager_fixture(
+            let (_dir, program, calls) = manager_fixture(
                 "case \"$1\" in\nlist) printf 'PID Status Label\\n';;\nprint) exit 0;;\n*) exit 99;;\nesac",
             );
             assert!(resolve_fixture(&program, custom).await.is_err());
@@ -3561,7 +3620,7 @@ mod launchd_singleton_tests {
                     .contains("kickstart")
             );
         }
-        let (program, calls) =
+        let (_dir, program, calls) =
             manager_fixture("printf 'PID Status Label\\n42 0 com.rch.daemon\\n'");
         assert!(resolve_fixture(&program, true).await.is_err());
         assert_eq!(std::fs::read_to_string(calls).unwrap(), "list\n");
@@ -3576,8 +3635,8 @@ mod launchd_singleton_tests {
         // failure became a confident "registered in multiple launchd domains"
         // refusal that sent operators looking for a duplicate registration that
         // did not exist (bd-bd0k6).
-        let dir = tempfile::tempdir().unwrap().keep();
-        let program = dir.join("manager");
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("manager");
         std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -3597,7 +3656,7 @@ mod launchd_singleton_tests {
 
     #[tokio::test]
     async fn launchd_live_owner_is_not_restarted_and_stopped_owner_is_started_once() {
-        let (program, calls) =
+        let (_dir1, program, calls) =
             manager_fixture("printf 'PID Status Label\\n42 0 com.rch.daemon\\n'");
         assert_eq!(
             resolve_fixture(&program, false)
@@ -3612,7 +3671,7 @@ mod launchd_singleton_tests {
             launchd::Ownership::Delegated
         );
         assert_eq!(std::fs::read_to_string(calls).unwrap(), "list\n");
-        let (program, calls) = manager_fixture(
+        let (_dir2, program, calls) = manager_fixture(
             "case \"$1\" in\nlist) if [ -f \"$0.started\" ]; then printf 'PID Status Label\\n42 0 com.rch.daemon\\n'; else printf 'PID Status Label\\n- 0 com.rch.daemon\\n'; fi;;\nstart) printf started > \"$0.started\";;\n*) exit 99;;\nesac",
         );
         assert_eq!(
@@ -3636,7 +3695,7 @@ mod launchd_singleton_tests {
     #[tokio::test]
     async fn launchd_failed_start_or_invalid_pid_never_authorizes_binding() {
         for action in ["exit 7", "echo 0", "echo 'wrong-target: 41'"] {
-            let (program, _) = manager_fixture(&format!(
+            let (_dir, program, _) = manager_fixture(&format!(
                 "case \"$*\" in\nlist) printf 'PID Status Label\\n';;\n'print gui/501/com.rch.daemon') exit 0;;\n'print user/501/com.rch.daemon') exit 113;;\n'kickstart -p gui/501/com.rch.daemon') {action};;\n*) exit 99;;\nesac"
             ));
             assert!(resolve_fixture(&program, false).await.is_err());
@@ -3645,7 +3704,7 @@ mod launchd_singleton_tests {
 
     #[tokio::test]
     async fn launchd_expired_budget_cannot_execute_a_manager_action() {
-        let (program, calls) = manager_fixture("exit 0");
+        let (_dir, program, calls) = manager_fixture("exit 0");
         assert!(
             launchd::command(
                 &program,
@@ -3738,8 +3797,8 @@ mod launchd_singleton_tests {
 
     #[tokio::test]
     async fn launchd_command_deadline_reaps_its_owned_child() {
-        let retained = tempfile::tempdir().unwrap().keep();
-        let pid_path = retained.join("manager.pid");
+        let retained = tempfile::tempdir().unwrap();
+        let pid_path = retained.path().join("manager.pid");
         let command = format!(
             "printf '%s' \"$$\" > {}; exec sleep 60",
             shell_escape::escape(pid_path.to_string_lossy())
@@ -3775,7 +3834,7 @@ mod launchd_singleton_tests {
     #[tokio::test]
     async fn launchd_managed_owner_waits_without_replacing_a_live_socket() {
         let retained = socket_test_dir();
-        let socket = retained.join("rch.sock");
+        let socket = retained.path().join("rch.sock");
         let holder = UnixListener::bind(&socket).unwrap();
         let managed = launchd::ownership(std::process::id(), std::process::id())
             == launchd::Ownership::Managed;
@@ -3882,22 +3941,19 @@ mod launchd_singleton_tests {
             return Ok(());
         }
 
-        // /tmp keeps Unix socket names below macOS's sockaddr_un length limit.
-        let retained = tempfile::Builder::new()
-            .prefix("rch-launchd-")
-            .tempdir_in("/tmp")?
-            .keep();
+        let retained_dir = test_temp::short_socket_tempdir("rch-ld-");
+        let retained = retained_dir.path();
         let label = format!("com.rch.native-test.{}", uuid::Uuid::new_v4());
         // A readable user domain does not imply bootstrap permission. The
         // GUI domain is where the installed per-user RCH LaunchAgent runs.
         let domain = format!("gui/{uid}");
-        let domain_probe = manager(&retained, &["print", &domain]).await?;
+        let domain_probe = manager(retained, &["print", &domain]).await?;
         anyhow::ensure!(
             domain_probe.status.success(),
             "native fixture requires the user's GUI domain: {domain_probe:?}"
         );
         let target = format!("{domain}/{label}");
-        let absent = manager(&retained, &["print", &target]).await?;
+        let absent = manager(retained, &["print", &target]).await?;
         anyhow::ensure!(
             absent.status.code() == Some(113),
             "private job must not exist before bootstrap: {absent:?}"
@@ -3930,7 +3986,7 @@ mod launchd_singleton_tests {
             ),
         )?;
         eprintln!(
-            "native launchd fixture retained at {} ({target})",
+            "native launchd fixture at {} ({target})",
             retained.display()
         );
 
@@ -3938,7 +3994,7 @@ mod launchd_singleton_tests {
         // even partial bootstrap or child failure reaches the owned bootout.
         let result: Result<()> = async {
             let started = manager(
-                &retained,
+                retained,
                 &[
                     "bootstrap",
                     &domain,
@@ -3958,7 +4014,7 @@ mod launchd_singleton_tests {
             timeout(Duration::from_secs(1), holder.accept()).await??;
             drop(connection);
             for _ in 0..2 {
-                let output = manager(&retained, &["kickstart", "-p", &target]).await?;
+                let output = manager(retained, &["kickstart", "-p", &target]).await?;
                 anyhow::ensure!(output.status.success(), "kickstart failed: {output:?}");
                 anyhow::ensure!(
                     launchd::kickstart_pid(std::str::from_utf8(&output.stdout)?, &target)? == pid,
@@ -3993,8 +4049,8 @@ mod launchd_singleton_tests {
             Ok(())
         }
         .await;
-        let cleanup = manager(&retained, &["bootout", &target]).await;
-        let absent = manager(&retained, &["print", &target]).await;
+        let cleanup = manager(retained, &["bootout", &target]).await;
+        let absent = manager(retained, &["print", &target]).await;
         if result.is_err() {
             eprintln!(
                 "native fixture failure: {result:?}; bootout: {cleanup:?}; absence: {absent:?}"

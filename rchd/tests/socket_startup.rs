@@ -2,10 +2,12 @@
 //! The unpinned XDG-default migration is deliberately outside this regression.
 #![cfg(all(target_os = "linux", feature = "unix-sockets"))]
 
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -21,16 +23,12 @@ impl Drop for OwnedDaemon {
     }
 }
 
-fn fixture() -> PathBuf {
-    let root = tempfile::Builder::new()
-        .prefix("rch-socket-pin-")
-        .tempdir_in("/tmp")
-        .unwrap()
-        .keep();
+fn fixture() -> tempfile::TempDir {
+    let root = common::short_socket_tempdir("rch-sp-");
     for directory in ["home", "config", "runtime", "empty-bin"] {
-        fs::create_dir_all(root.join(directory)).unwrap();
+        fs::create_dir_all(root.path().join(directory)).unwrap();
     }
-    fs::write(root.join("config/workers.toml"), "workers = []\n").unwrap();
+    fs::write(root.path().join("config/workers.toml"), "workers = []\n").unwrap();
     root
 }
 
@@ -123,7 +121,8 @@ fn socket_startup_real_daemon_honors_config_environment_and_cli() {
         "cli",
         "cli-default",
     ] {
-        let root = fixture();
+        let root_dir = fixture();
+        let root = root_dir.path();
         let configured = root.join("configured.sock");
         let alias = root.join("alias.sock");
         let canonical = root.join("canonical.sock");
@@ -139,7 +138,7 @@ fn socket_startup_real_daemon_honors_config_environment_and_cli() {
             )
             .unwrap();
         }
-        let mut command = daemon_command(&root);
+        let mut command = daemon_command(root);
         if case != "config" {
             command.env("RCH_DAEMON_SOCKET", &alias);
         }
@@ -162,7 +161,7 @@ fn socket_startup_real_daemon_honors_config_environment_and_cli() {
             _ => unreachable!(),
         };
         let mut child = OwnedDaemon(command.spawn().unwrap());
-        assert_serving(&mut child, expected, &root);
+        assert_serving(&mut child, expected, root);
         for other in [&configured, &alias, &canonical, &explicit, &default] {
             if other != expected {
                 assert!(
@@ -177,7 +176,8 @@ fn socket_startup_real_daemon_honors_config_environment_and_cli() {
 #[test]
 fn socket_startup_invalid_config_or_empty_canonical_refuses_before_binding() {
     for malformed in [true, false] {
-        let root = fixture();
+        let root_dir = fixture();
+        let root = root_dir.path();
         let configured = root.join("configured.sock");
         let alias = root.join("alias.sock");
         let text = if malformed {
@@ -190,13 +190,13 @@ fn socket_startup_invalid_config_or_empty_canonical_refuses_before_binding() {
         };
         let path = root.join("config/config.toml");
         fs::write(&path, &text).unwrap();
-        let mut command = daemon_command(&root);
+        let mut command = daemon_command(root);
         command.env("RCH_DAEMON_SOCKET", &alias);
         if !malformed {
             command.env("RCH_SOCKET_PATH", "");
         }
         let mut child = OwnedDaemon(command.spawn().unwrap());
-        let status = wait_for_exit(&mut child, &root);
+        let status = wait_for_exit(&mut child, root);
         assert!(
             !status.success(),
             "invalid configuration was accepted; fixture={root:?}"

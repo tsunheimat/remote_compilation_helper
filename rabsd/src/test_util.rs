@@ -25,6 +25,83 @@ pub fn private_tempdir() -> tempfile::TempDir {
     dir
 }
 
+/// Unix-domain-socket-safe RAII tempdir parameterized by the caller's exact
+/// worst-case suffix length after `<base>/<prefix><6-rand>`.
+///
+/// Honors `$TMPDIR` whenever its canonical path leaves room under
+/// `sockaddr_un.sun_path` (`107` B Linux / `103` B macOS), falling back to
+/// `$XDG_RUNTIME_DIR` -> `/var/tmp` -> `/tmp` only when `$TMPDIR` is too long.
+#[allow(dead_code)]
+pub fn short_socket_tempdir_for_suffix(prefix: &str, max_suffix_bytes: usize) -> tempfile::TempDir {
+    let sun_path_max: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let max_base_len = sun_path_max.saturating_sub(1 + prefix.len() + 6 + max_suffix_bytes);
+    let candidates = [
+        Some(std::env::temp_dir()),
+        std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
+        Some(std::path::PathBuf::from("/var/tmp")),
+        Some(std::path::PathBuf::from("/tmp")),
+    ];
+    let parent = candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .find(|p| p.is_dir() && p.as_os_str().len() <= max_base_len)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir_in(parent)
+        .expect("create short socket RAII tempdir")
+}
+
+/// Convenience wrapper for standard socket leaf names (<= 32 B suffix).
+#[allow(dead_code)]
+pub fn short_socket_tempdir(prefix: &str) -> tempfile::TempDir {
+    short_socket_tempdir_for_suffix(prefix, 32)
+}
+
+/// RAII tempdir guaranteed to have NO `.git`, `Cargo.toml`, or
+/// `.cargo/config{,.toml}` ancestor.
+#[allow(dead_code)]
+pub fn outside_workspace_tempdir(prefix: &str) -> tempfile::TempDir {
+    let is_clean = |dir: &std::path::Path| {
+        dir.is_dir()
+            && dir.ancestors().all(|a| {
+                !a.join(".git").exists()
+                    && !a.join("Cargo.toml").exists()
+                    && !a.join(".cargo/config.toml").exists()
+                    && !a.join(".cargo/config").exists()
+            })
+    };
+    let candidates = [
+        Some(std::env::temp_dir()),
+        std::env::var_os("RCH_TEST_OUTSIDE_TMPDIR").map(std::path::PathBuf::from),
+        Some(std::path::PathBuf::from("/var/tmp")),
+        Some(std::path::PathBuf::from("/tmp")),
+    ];
+    let parent = candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .find(|p| is_clean(p))
+        .expect("locate OS temp directory outside any Git/Cargo workspace");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir_in(parent)
+        .expect("create outside-workspace RAII tempdir")
+}
+
 /// A structurally closed regular ar containing an ELF64 relocatable object.
 /// The supplied marker is preserved in its own `.data` section, so model tests
 /// keep their byte-identity and corruption controls. This is explicitly a

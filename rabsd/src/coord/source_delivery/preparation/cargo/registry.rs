@@ -1841,10 +1841,7 @@ mod tests {
             // prepare() creates its own planning directories through TMPDIR.
             // Scope a clean physical parent to this subprocess, rather than
             // mutating the test process environment or weakening ancestor checks.
-            let scratch = tempfile::Builder::new()
-                .prefix("rabs-registry-replay-")
-                .tempdir_in("/tmp")
-                .unwrap();
+            let scratch = crate::test_util::outside_workspace_tempdir("rabs-registry-replay-");
             fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let clean_tmp = fs::canonicalize(scratch.path()).unwrap();
             let mut isolated = std::process::Command::new(std::env::current_exe().unwrap());

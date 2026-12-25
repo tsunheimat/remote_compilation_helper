@@ -75,6 +75,42 @@ pub mod unit_convergence;
 pub mod unit_mappings;
 pub mod upload_policy;
 
+/// Unix-domain-socket-safe RAII tempdir parameterized by worst-case suffix bytes
+/// after `<base>/<prefix><6-rand>`, respecting `$TMPDIR` when it fits `SUN_LEN`.
+#[doc(hidden)]
+pub fn short_socket_tempdir_for_suffix(prefix: &str, max_suffix_bytes: usize) -> tempfile::TempDir {
+    let sun_path_max: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let max_base_len = sun_path_max.saturating_sub(1 + prefix.len() + 6 + max_suffix_bytes);
+    let candidates = [
+        Some(std::env::temp_dir()),
+        std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
+        Some(std::path::PathBuf::from("/var/tmp")),
+        Some(std::path::PathBuf::from("/tmp")),
+    ];
+    let parent = candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .find(|p| p.is_dir() && p.as_os_str().len() <= max_base_len)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir_in(parent)
+        .expect("create short socket RAII tempdir")
+}
+
+/// Convenience wrapper for standard socket leaf names (<= 32 B suffix).
+#[doc(hidden)]
+pub fn short_socket_tempdir(prefix: &str) -> tempfile::TempDir {
+    short_socket_tempdir_for_suffix(prefix, 32)
+}
+
 #[cfg(test)]
 pub(crate) fn private_test_directory() -> std::io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();

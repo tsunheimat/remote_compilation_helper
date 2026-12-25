@@ -249,7 +249,7 @@ fn build_reclaim_command(
          before_kb=$(df -Pk \"$base\" 2>/dev/null | awk 'NR==2 {{print $4}}'); \
          if [ -z \"$before_kb\" ]; then before_kb=0; fi; \
          removed=0; dry_removed=0; freed_kb=0; candidates=0; protected=0; remove_errors=0; \
-         tmpfile=$(mktemp /tmp/rch-reclaim.XXXXXX); \
+         tmpfile=$(mktemp \"${{TMPDIR:-/tmp}}/rch-reclaim.XXXXXX\"); \
          find \"$base\" -mindepth 2 -maxdepth 2 -type d -printf '%T@ %p\\n' 2>/dev/null \
            | sort -n | sed 's/^[^ ]* //' > \"$tmpfile\"; \
          while IFS= read -r dir; do \

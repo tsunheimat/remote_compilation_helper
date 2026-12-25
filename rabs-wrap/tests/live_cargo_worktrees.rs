@@ -33,6 +33,26 @@ mod build_script_reuse;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+fn short_socket_tempdir(prefix: &str) -> tempfile::TempDir {
+    let sun_path_max: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let max_base_len = sun_path_max.saturating_sub(1 + prefix.len() + 6 + 32);
+    let parent = [
+        Some(std::env::temp_dir()),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        Some(PathBuf::from("/var/tmp")),
+        Some(PathBuf::from("/tmp")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|p| std::fs::canonicalize(p).ok())
+    .find(|p| p.is_dir() && p.as_os_str().len() <= max_base_len)
+    .unwrap_or_else(std::env::temp_dir);
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .unwrap()
+}
 use std::time::{Duration, Instant};
 
 const INDEX: &str = "index.example-0123456789abcdef";
@@ -392,20 +412,14 @@ fn assert_preparing(decisions: &[serde_json::Value], reason: &str) {
 #[test]
 fn real_cargo_worktrees_receive_served_dependencies_that_stay_fresh() {
     // Short root: the daemon socket path must fit sun_path.
-    let dir = tempfile::Builder::new()
-        .prefix("rc")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = short_socket_tempdir("rc");
     let world = World::new(dir.path());
     let _daemon = exercise_cargo_worktrees(&world);
 }
 
 #[test]
 fn real_cargo_binary_dep_info_worktrees_serve_exact_dependencies_and_stay_fresh() {
-    let dir = tempfile::Builder::new()
-        .prefix("rc-binary")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = short_socket_tempdir("rc-binary");
     let mut world = World::new(dir.path());
     world.binary_dep_info = true;
     // The existing full ladder compares stock/compiled/served metadata, requires
@@ -608,10 +622,7 @@ fn admitted_key(decisions: &[serde_json::Value], unit: &str) -> String {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn real_cargo_vendored_dependencies_serve_and_invalidate_actual_source_changes() {
-    let dir = tempfile::Builder::new()
-        .prefix("rc-vendor")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = short_socket_tempdir("rc-vendor");
     let world = World::vendored(dir.path());
     assert!(!world.registry().starts_with(world.cargo_home()));
     let daemon = exercise_cargo_worktrees(&world);
@@ -676,10 +687,7 @@ fn real_cargo_vendored_dependencies_serve_and_invalidate_actual_source_changes()
 #[test]
 #[allow(clippy::too_many_lines)]
 fn real_cargo_warms_large_packages_and_prebuilt_dependencies_before_execution() {
-    let dir = tempfile::Builder::new()
-        .prefix("rc-large")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = short_socket_tempdir("rc-large");
     let world = World::new(dir.path());
     // Both the source package and the external .rmeta must cross the live
     // observer's 4 MiB synchronous budget. Non-repeating bytes avoid relying

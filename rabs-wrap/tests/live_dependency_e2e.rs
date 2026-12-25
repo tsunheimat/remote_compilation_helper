@@ -616,6 +616,26 @@ fn assert_native_target_refusal(world: &World, daemon: &Daemon, host: &str) {
     }
 }
 
+fn short_socket_tempdir(prefix: &str) -> tempfile::TempDir {
+    let sun_path_max: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let max_base_len = sun_path_max.saturating_sub(1 + prefix.len() + 6 + 32);
+    let parent = [
+        Some(std::env::temp_dir()),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        Some(PathBuf::from("/var/tmp")),
+        Some(PathBuf::from("/tmp")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|p| std::fs::canonicalize(p).ok())
+    .find(|p| p.is_dir() && p.as_os_str().len() <= max_base_len)
+    .unwrap_or_else(std::env::temp_dir);
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .unwrap()
+}
+
 /// Cargo's original codegen command must execute even after enough identical
 /// runs would have satisfied the cache's sampling floor. The changed input is
 /// read by the assembler and absent from rustc's dep-info, so a stale replay
@@ -627,10 +647,7 @@ fn assert_native_target_refusal(world: &World, daemon: &Daemon, host: &str) {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn real_cargo_codegen_never_replays_an_untracked_assembler_input() {
-    let temporary = tempfile::Builder::new()
-        .prefix("rc-asm")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let temporary = short_socket_tempdir("rc-asm");
     let root = temporary.path();
     let package = root.join("vendor/hidden_asm-1.0.0");
     let app = root.join("app");
@@ -814,10 +831,7 @@ fn real_cargo_codegen_never_replays_an_untracked_assembler_input() {
 fn registry_dependency_lane_preserves_results_on_native_target() {
     // Keep the socket short and CARGO_MANIFEST_DIR equal to the wrapper's
     // physical cwd when /tmp is a symlink (as it is on macOS).
-    let dir = tempfile::Builder::new()
-        .prefix("rl")
-        .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
-        .unwrap();
+    let dir = short_socket_tempdir("rl");
     let world = World {
         root: dir.path().to_path_buf(),
         socket: dir.path().join("d.sock"),
@@ -1034,10 +1048,7 @@ fn registry_dependency_lane_preserves_results_on_native_target() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn git_workspace_dependency_lane_preserves_results_on_native_target() {
-    let dir = tempfile::Builder::new()
-        .prefix("gl")
-        .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
-        .unwrap();
+    let dir = short_socket_tempdir("gl");
     let mut world = World {
         root: dir.path().to_path_buf(),
         socket: dir.path().join("d.sock"),

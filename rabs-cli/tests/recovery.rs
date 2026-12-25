@@ -65,15 +65,16 @@ struct Fixture {
     daemon: PathBuf,
     report: PathBuf,
     request_bytes: Vec<u8>,
+    _root_dir: tempfile::TempDir,
 }
 
 impl Fixture {
     fn new(canonical: Option<bool>) -> Self {
-        let root = tempfile::Builder::new()
+        let root_dir = tempfile::Builder::new()
             .prefix("rabs-native-recovery-")
             .tempdir()
-            .unwrap()
-            .keep();
+            .unwrap();
+        let root = root_dir.path().to_path_buf();
         let state = root.join("original state");
         private_directory(&state);
         let intent = if canonical.is_some() {
@@ -158,6 +159,7 @@ impl Fixture {
             daemon,
             report,
             request_bytes,
+            _root_dir: root_dir,
         }
     }
 
@@ -953,28 +955,39 @@ struct JobFixture {
     daemon: PathBuf,
     report: PathBuf,
     _listener: Option<std::os::unix::net::UnixListener>,
+    _root_dir: tempfile::TempDir,
 }
 
 /// Keep Unix-socket fixture directories short enough for kernel `SUN_LEN`
-/// (~108 bytes) even when `TMPDIR` points to a deep worker-scoped path.
-fn short_socket_tempdir(prefix: &str) -> PathBuf {
-    let mut builder = tempfile::Builder::new();
-    builder
+/// (`108` B Linux / `104` B macOS) while honoring `$TMPDIR` when it fits.
+fn short_socket_tempdir(prefix: &str) -> tempfile::TempDir {
+    let sun_path_max: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let max_base_len = sun_path_max.saturating_sub(1 + prefix.len() + 6 + 32);
+    let candidates = [
+        Some(std::env::temp_dir()),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        Some(PathBuf::from("/var/tmp")),
+        Some(PathBuf::from("/tmp")),
+    ];
+    let parent = candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .find(|p| p.is_dir() && p.as_os_str().len() <= max_base_len)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = tempfile::Builder::new()
         .prefix(prefix)
-        .permissions(fs::Permissions::from_mode(0o700));
-    let dir = if std::env::temp_dir().as_os_str().len() > 60 && Path::new("/tmp").is_dir() {
-        builder.tempdir_in("/tmp")
-    } else {
-        builder.tempdir()
-    };
-    let path = dir.unwrap().keep();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    path
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
 }
 
 impl JobFixture {
     fn new(pooled: bool, live_stderr: Option<bool>, online: bool) -> Self {
-        let root = short_socket_tempdir("rjob-");
+        let root_dir = short_socket_tempdir("rjob-");
+        let root = root_dir.path().to_path_buf();
         let operation = root.join(format!("cargo-{JOB_ID}"));
         private_directory(&operation);
         let socket = root.join("owner/socket");
@@ -1052,6 +1065,7 @@ impl JobFixture {
             daemon,
             report,
             _listener: listener,
+            _root_dir: root_dir,
         }
     }
 
@@ -1265,7 +1279,8 @@ fn worker_submission_recovers(
     direct_live: bool,
     nextest: bool,
 ) {
-    let root = short_socket_tempdir("rwrec-");
+    let root_dir = short_socket_tempdir("rwrec-");
+    let root = root_dir.path();
     let source = root.join("source");
     let toolchain = root.join("sdk");
     let operations = root.join("operations");

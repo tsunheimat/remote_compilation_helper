@@ -449,9 +449,23 @@ mod linux {
 
     fn probe_checks(helper: &Path) -> Result<(), String> {
         let deadline = Instant::now() + PROBE_BUDGET;
+        let runtime_prefixes = [
+            "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc",
+        ];
+        let probe_parent = [Some(std::env::temp_dir()), Some(PathBuf::from("/tmp"))]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .find(|p| {
+                p.is_dir()
+                    && !runtime_prefixes
+                        .iter()
+                        .any(|prefix| p.starts_with(Path::new(prefix)))
+            })
+            .unwrap_or_else(std::env::temp_dir);
         let temporary = tempfile::Builder::new()
             .prefix("rabs-landlock-probe-")
-            .tempdir_in("/tmp")
+            .tempdir_in(probe_parent)
             .map_err(|error| format!("cannot create private enforcement probe: {error}"))?;
         let input = temporary.path().join("input");
         fs::write(&input, SENTINEL).map_err(|error| error.to_string())?;

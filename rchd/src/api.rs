@@ -6575,6 +6575,7 @@ mod tests {
         let history = Arc::new(BuildHistory::new(100));
         let mut selector = WorkerSelector::new();
         selector.set_build_history(history.clone());
+        let (client_lease_dir, client_lease_guard) = crate::test_client_lease_directory();
         DaemonContext {
             pool,
             worker_selector: Arc::new(selector),
@@ -6600,7 +6601,8 @@ mod tests {
             bypass_store: None,
             admin_disable_store: None,
             workers_config_path: None,
-            client_lease_dir: crate::test_client_lease_directory(),
+            client_lease_dir,
+            _test_client_lease_guard: Some(client_lease_guard),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
             admission_barrier: Arc::new(tokio::sync::RwLock::new(RestartAdmissionState::default())),
         }
@@ -8300,8 +8302,8 @@ mod tests {
     #[tokio::test]
     async fn failed_disk_growth_api_preserves_owner_and_attributed_cold_bounds() {
         let _guard = test_guard!();
-        let directory = tempfile::tempdir().unwrap().keep();
-        let history_path = directory.join("history.jsonl");
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.jsonl");
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("growth-worker", 8)).await;
         set_test_build_disk(&pool, "growth-worker", 200.0).await;
@@ -8409,8 +8411,8 @@ mod tests {
     #[tokio::test]
     async fn automatic_disk_budget_api_relocates_reported_21_gib_test_and_admits_small_control() {
         let _guard = test_guard!();
-        let directory = tempfile::tempdir().unwrap().keep();
-        let history_path = directory.join("history.jsonl");
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.jsonl");
         let pool = WorkerPool::new();
         for (id, free_gib) in [("hz3", 33.0), ("spare", 100.0)] {
             pool.add_worker(make_test_worker(id, 8)).await;
@@ -10107,10 +10109,7 @@ mod tests {
 
     #[test]
     fn restart_lease_census_is_read_only_even_for_reclaimable_history() {
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut finished = make_test_lease(stale, std::process::id());
@@ -10145,10 +10144,7 @@ mod tests {
 
     #[test]
     fn lease_maintenance_bounds_all_cleanup_and_retains_unmodeled_history() {
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut candidates = Vec::new();
@@ -10211,10 +10207,7 @@ mod tests {
     fn lease_maintenance_accounts_for_journal_and_payload_byte_budget() {
         use rch_common::job_identity::{JobLeaseCustodyRelease, JobLeasePayload};
 
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut paths = Vec::new();
@@ -10261,10 +10254,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         for busy in [true, false] {
-            let directory = tempfile::Builder::new()
-                .disable_cleanup(true)
-                .tempdir()
-                .unwrap();
+            let directory = tempfile::Builder::new().tempdir().unwrap();
             let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
             let stale = now - LEASE_REAP_RETENTION_MS - 1;
             let mut held_gates = Vec::new();
@@ -10346,10 +10336,7 @@ mod tests {
         use rch_common::job_identity::MAX_JOB_LEASE_JOURNAL_BYTES;
 
         for invalid in ["malformed", "symlink", "oversized"] {
-            let directory = tempfile::Builder::new()
-                .disable_cleanup(true)
-                .tempdir()
-                .unwrap();
+            let directory = tempfile::Builder::new().tempdir().unwrap();
             let bad_path = directory
                 .path()
                 .join(format!("rchw-{}.json", Uuid::from_u128(1)));
@@ -10429,10 +10416,7 @@ mod tests {
             JOB_CUSTODY_RELEASE_MAX_BYTES, JobLeaseCustodyRelease, JobLeasePayload,
         };
 
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut lease = make_test_lease(stale, std::process::id());
@@ -10486,10 +10470,7 @@ mod tests {
             JOB_CUSTODY_RELEASE_MAX_BYTES, JobLeaseCustodyRelease, JobLeasePayload,
         };
 
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut paths = Vec::new();
@@ -10561,10 +10542,7 @@ mod tests {
     async fn restart_lease_census_counts_large_mixed_directory_and_preserves_history() {
         const ENTRIES: usize = 65_546;
         const JOURNALS: usize = 27_529;
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut history = make_test_lease(stale, std::process::id());
@@ -10643,10 +10621,7 @@ mod tests {
     #[test]
     fn lease_census_allows_missing_children_but_rejects_replaced_directory() {
         for replace_directory in [false, true] {
-            let root = tempfile::Builder::new()
-                .disable_cleanup(true)
-                .tempdir()
-                .unwrap();
+            let root = tempfile::Builder::new().tempdir().unwrap();
             let directory = root.path().join("jobs");
             std::fs::create_dir(&directory).unwrap();
             let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
@@ -10693,10 +10668,7 @@ mod tests {
 
     #[test]
     fn scan_reaps_only_nonblocking_stale_leases_and_reports_blockers() {
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let dir = directory.path();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let write = |lease: &DurableJobLease| {
@@ -10742,10 +10714,7 @@ mod tests {
             "unknown-receipt-field",
             "busy",
         ] {
-            let directory = tempfile::Builder::new()
-                .disable_cleanup(true)
-                .tempdir()
-                .unwrap();
+            let directory = tempfile::Builder::new().tempdir().unwrap();
             let dir = directory.path();
             let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
             let age = if case == "recent" {
@@ -11054,10 +11023,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
 
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let dir = directory.path();
         let private = |path: &std::path::Path, bytes: &[u8]| {
             let mut file = std::fs::OpenOptions::new()
@@ -11101,10 +11067,7 @@ mod tests {
 
     #[test]
     fn scan_retains_current_recovery_after_worker_source_is_released() {
-        let dir = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let dir = tempfile::Builder::new().tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         // A PID beyond pid_max: provably dead.
@@ -11145,10 +11108,7 @@ mod tests {
 
     #[test]
     fn scan_retains_opaque_recovery_and_unknown_schema_without_blocking_restart() {
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let recipes = [
@@ -11201,10 +11161,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn scan_keeps_unacknowledged_no_recipe_for_background_settlement() {
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         // Background recovery needs this same no-recipe journal after 24h.
         // Neither the one-hour history TTL nor a dead wrapper settles it.
@@ -11223,10 +11180,7 @@ mod tests {
     #[test]
     fn scan_retains_journals_that_do_not_match_the_canonical_writer_identity() {
         for case in ["alias", "mismatched", "malformed", "noncanonical"] {
-            let directory = tempfile::Builder::new()
-                .disable_cleanup(true)
-                .tempdir()
-                .unwrap();
+            let directory = tempfile::Builder::new().tempdir().unwrap();
             let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
             let stale = now - LEASE_REAP_RETENTION_MS - 1;
             let mut lease = make_test_lease(stale, 1);
@@ -11270,10 +11224,7 @@ mod tests {
     #[test]
     fn scan_reloads_changed_evidence_under_gate_and_reports_new_blockers() {
         for change in ["recovery", "running", "heartbeat"] {
-            let directory = tempfile::Builder::new()
-                .disable_cleanup(true)
-                .tempdir()
-                .unwrap();
+            let directory = tempfile::Builder::new().tempdir().unwrap();
             let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
             let stale = now - LEASE_REAP_RETENTION_MS - 1;
             let mut initial = make_test_lease(stale, 1);
@@ -11326,10 +11277,7 @@ mod tests {
     #[test]
     fn scan_does_not_reap_a_journal_held_by_the_shared_writer_gate() {
         use std::os::unix::fs::MetadataExt;
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::Builder::new().tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut lease = make_test_lease(stale, 1);
@@ -11359,7 +11307,8 @@ mod tests {
     fn lease_scan_uses_native_birth_identity_and_preserves_source_authority() {
         use rch_common::process_identity::{ProcessStart, current_process_identity};
 
-        let directory = tempfile::tempdir().unwrap().keep();
+        let directory_guard = tempfile::tempdir().unwrap();
+        let directory = directory_guard.path();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - 2 * LEASE_REAP_RETENTION_MS;
         let current = current_process_identity().expect("native process birth identity");
@@ -11408,7 +11357,7 @@ mod tests {
             std::fs::write(&path, &bytes).unwrap();
             records.push((path, bytes));
         }
-        assert_eq!(scan_client_leases(&directory).unwrap(), expected);
+        assert_eq!(scan_client_leases(directory).unwrap(), expected);
         // Absence permits recovery, not destruction of the only worker-side
         // source authority. Even the stale reused/old-boot files stay intact.
         for (path, bytes) in records {
@@ -13155,7 +13104,6 @@ mod tests {
         let _guard = test_guard!();
         let directory = tempfile::Builder::new()
             .prefix("rch-interrupted-admission-")
-            .disable_cleanup(true)
             .tempdir()
             .unwrap();
         let history_path = directory.path().join("history.jsonl");
@@ -15326,6 +15274,60 @@ mod tests {
             rch_common::SELECTION_RESPONSE_PROTOCOL_VERSION
         );
         assert_eq!(value["reason"], "all_workers_busy");
+    }
+
+    #[tokio::test]
+    async fn test_select_worker_all_circuits_open_returns_all_workers_busy_with_circuit_open_code()
+    {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        let worker_id = WorkerId::new("circuit-open-worker");
+        pool.add_worker(make_test_worker(worker_id.as_str(), 8))
+            .await;
+        pool.get(&worker_id).await.unwrap().open_circuit().await;
+        let ctx = make_test_context(pool);
+
+        let ApiRequest::SelectWorker { request, .. } = parse_request(
+            "GET /select-worker?project=circuit-contract&command=cargo%20check&cores=1&runtime=none",
+        )
+        .unwrap() else {
+            panic!("expected SelectWorker request");
+        };
+
+        let response = handle_select_worker(&ctx, request, false, None)
+            .await
+            .unwrap();
+        assert!(response.worker.is_none());
+        assert_eq!(response.reason, SelectionReason::AllWorkersBusy);
+
+        let diagnostics = response
+            .diagnostics
+            .as_ref()
+            .expect("all-circuits-open response must carry diagnostics");
+        assert!(
+            diagnostics.workers.iter().any(|worker| {
+                worker.worker_id == worker_id
+                    && worker
+                        .reason_codes
+                        .iter()
+                        .any(|code| code == "worker.circuit_open")
+            }),
+            "expected worker.circuit_open in worker diagnostics, got {:?}",
+            diagnostics.workers
+        );
+
+        let json = selection_response_json(&response).expect("selection response serializes");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(value["reason"], "all_workers_busy");
+        assert!(
+            value["diagnostics"]["workers"]
+                .as_array()
+                .expect("workers diagnostics array")
+                .iter()
+                .flat_map(|w| w["reason_codes"].as_array().into_iter().flatten())
+                .any(|code| code == "worker.circuit_open"),
+            "expected worker.circuit_open in serialized JSON diagnostics: {value}"
+        );
     }
 
     // =========================================================================

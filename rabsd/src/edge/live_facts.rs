@@ -4561,10 +4561,7 @@ mod tests {
     // exercises toolchain observation, not a real compiler or cache hit.
     pub(super) fn toolchain_fixture() -> (tempfile::TempDir, PathBuf) {
         // Short paths also fit macOS's smaller Unix-domain socket address.
-        let dir = tempfile::Builder::new()
-            .prefix("rt-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let dir = crate::test_util::short_socket_tempdir("rt-");
         let root = dir.path().join("toolchain");
         for relative in [
             "bin",
