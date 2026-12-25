@@ -5481,11 +5481,8 @@ mod ssh_connection_tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn short_control_test_root() -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix("rch-c-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .unwrap()
+        // Callers append `"e".repeat(35)` + `/rch-XXXXXX/master.XXXXXXXXXXXXXXXX` (71 B).
+        crate::testing::short_socket_tempdir_for_suffix("rch-c-", 71)
     }
 
     fn assert_control_sockets_bind(directory: &SshControlDir) {

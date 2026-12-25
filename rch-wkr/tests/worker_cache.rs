@@ -42,17 +42,14 @@ struct Fixture {
     wrapper: PathBuf,
     daemon: PathBuf,
     socket: PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl Fixture {
     fn new() -> Self {
         // Keep the native socket below SUN_LEN even under managed scratch.
-        let root = tempfile::Builder::new()
-            .prefix("rch-wc-")
-            .tempdir_in("/tmp")
-            .unwrap()
-            .keep();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = rch_common::testing::short_socket_tempdir("rch-wc-");
+        let root = dir.path().to_path_buf();
         fs::create_dir(root.join("bin")).unwrap();
         let cargo = root.join("bin/cargo");
         let wrapper = root.join("bin/rabs-wrap");
@@ -94,6 +91,7 @@ exit 23
             wrapper,
             daemon,
             socket,
+            _dir: dir,
         }
     }
 

@@ -1862,20 +1862,13 @@ mod managed_build_dir_tests {
             }
         }
 
-        let container = tempfile::Builder::new()
-            .prefix("rch-managed-package-src-")
-            .tempdir_in("/tmp")
-            .unwrap()
-            .keep();
-        let root = container.join("pkg");
+        let container = rch_common::testing::outside_workspace_tempdir("rch-managed-package-src-");
+        let root = container.path().join("pkg");
         fs::create_dir(&root).unwrap();
-        let storage = tempfile::Builder::new()
-            .prefix("rch-managed-package-storage-")
-            .tempdir()
-            .unwrap()
-            .keep();
+        let storage_dir = rch_common::testing::test_tempdir("rch-managed-package-storage-");
+        let storage = storage_dir.path();
         eprintln!(
-            "managed packaging fixture retained at {} (storage at {})",
+            "managed packaging fixture at {} (storage at {})",
             root.display(),
             storage.display()
         );
@@ -2152,8 +2145,12 @@ mod managed_build_dir_tests {
         assert!(!outside_file.exists() && !outside_env.exists());
 
         // Planted unselected physical ancestor config is refused before Cargo starts.
-        fs::create_dir(container.join(".cargo")).unwrap();
-        fs::write(container.join(".cargo/config.toml"), "[build]\njobs=1\n").unwrap();
+        fs::create_dir(container.path().join(".cargo")).unwrap();
+        fs::write(
+            container.path().join(".cargo/config.toml"),
+            "[build]\njobs=1\n",
+        )
+        .unwrap();
         let ancestor_pool = storage.join("ancestor pool");
         let refused = run(
             "unselected-ancestor",
@@ -2435,6 +2432,7 @@ mod managed_build_dir_tests {
         home: std::path::PathBuf,
         cargo: std::path::PathBuf,
         sentinel: std::path::PathBuf,
+        _dir: tempfile::TempDir,
     }
 
     #[cfg(unix)]
@@ -2442,11 +2440,8 @@ mod managed_build_dir_tests {
         fn new() -> Self {
             use std::os::unix::fs::PermissionsExt as _;
 
-            let root = tempfile::Builder::new()
-                .prefix("rch-cfg-")
-                .tempdir_in("/tmp")
-                .unwrap()
-                .keep();
+            let dir = rch_common::testing::outside_workspace_tempdir("rch-cfg-");
+            let root = dir.path().to_path_buf();
             let project = root.join("project");
             let home = root.join("cargo home");
             let cargo = root.join("cargo");
@@ -2465,6 +2460,7 @@ mod managed_build_dir_tests {
                 home,
                 cargo,
                 sentinel,
+                _dir: dir,
             }
         }
 

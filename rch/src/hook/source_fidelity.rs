@@ -2459,11 +2459,7 @@ mod tests {
         #[tokio::test]
         async fn granted_receipt_composes_namespace_hash_and_local_recapture() {
             if std::env::var_os(CHILD).is_none() {
-                let fixture = tempfile::Builder::new()
-                    .prefix("rch-source-proof-composition-")
-                    .disable_cleanup(true)
-                    .tempdir()
-                    .unwrap();
+                let fixture = rch_common::testing::test_tempdir("rch-source-proof-composition-");
                 let rsync = rch_common::rsync_flavor::resolve_rsync(None).unwrap();
                 let registry = fixture.path().join("registry");
                 fs::create_dir(&registry).unwrap();
@@ -2742,9 +2738,12 @@ sys.exit(99)
         };
         use std::fs;
 
-        // Retain these small actual-rsync fixtures for diagnosis; no cleanup.
-        fn fixture() -> (PathBuf, PathTopologyPolicy, Vec<SyncClosurePlanEntry>) {
-            let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        fn fixture() -> (
+            super::CanonicalTestDir,
+            PathTopologyPolicy,
+            Vec<SyncClosurePlanEntry>,
+        ) {
+            let root = super::CanonicalTestDir::new(tempfile::tempdir().unwrap());
             for (path, text) in [
                 (
                     "app/Cargo.toml",
@@ -2772,7 +2771,7 @@ sys.exit(99)
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, text).unwrap();
             }
-            let policy = PathTopologyPolicy::new(root.clone(), root.clone());
+            let policy = PathTopologyPolicy::new(root.to_path_buf(), root.to_path_buf());
             let plan = build_sync_closure_plan(
                 &[root.join("dep/macros"), root.join("app"), root.join("dep")],
                 &root.join("app"),
@@ -3163,10 +3162,7 @@ sys.exit(99)
             // Prefix names the owned-closure fixture; the directory itself is
             // created under /tmp so a managed TMPDIR inside a Cargo workspace
             // cannot become a physical ancestor.
-            let temp = tempfile::Builder::new()
-                .prefix("rch-owned-closure-")
-                .tempdir_in("/tmp")
-                .unwrap();
+            let temp = rch_common::testing::outside_workspace_tempdir("rch-owned-closure-");
             let local = temp.path().join("local with ' quotes; $cash");
             fs::create_dir_all(&local).unwrap();
             let local = local.canonicalize().unwrap();
@@ -4278,19 +4274,38 @@ sys.exit(99)
         );
     }
 
-    fn build_source_stamp_fixture_repo() -> (PathBuf, String) {
-        // Retained Git fixtures must stay outside the selected source tree:
+    struct CanonicalTestDir {
+        path: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl CanonicalTestDir {
+        fn new(dir: tempfile::TempDir) -> Self {
+            let path = dir.path().canonicalize().unwrap();
+            Self { path, _dir: dir }
+        }
+    }
+
+    impl std::ops::Deref for CanonicalTestDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for CanonicalTestDir {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn build_source_stamp_fixture_repo() -> (CanonicalTestDir, String) {
+        // Git fixtures must stay outside the selected source tree:
         // the transport correctly refuses a receiver containing a checkout.
-        let scratch = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        let root = tempfile::Builder::new()
-            .prefix("rch-source-stamp-fixture-")
-            .tempdir_in(scratch)
-            .unwrap()
-            .keep()
-            .canonicalize()
-            .unwrap();
+        let root = CanonicalTestDir::new(rch_common::testing::outside_workspace_tempdir(
+            "rch-source-stamp-fixture-",
+        ));
         build_source_stamp_git(&root, &["init", "-q", "-b", "main"]);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(
@@ -4355,6 +4370,8 @@ sys.exit(99)
             remote: PathBuf,
             request: PreparedDependencyRequest,
             state: PreparedDependencyState,
+            _local: super::CanonicalTestDir,
+            _remote: tempfile::TempDir,
         }
 
         async fn fixture() -> Fixture {
@@ -4386,7 +4403,8 @@ sys.exit(99)
             .await
             .unwrap()
             .unwrap();
-            let remote = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+            let remote_dir = tempfile::tempdir().unwrap();
+            let remote = remote_dir.path().canonicalize().unwrap();
             let (entry, pipeline) = clean_overlay_receipt_pipeline(&spec, &remote);
             let pipeline = pipeline.with_compilation_kind(Some(CompilationKind::BunTest));
             let root = prepare_clean_overlay_source_content_root(0, &entry, &pipeline, &spec)
@@ -4469,6 +4487,8 @@ sys.exit(99)
                 remote,
                 request,
                 state,
+                _local: local,
+                _remote: remote_dir,
             }
         }
 
@@ -4486,7 +4506,12 @@ sys.exit(99)
             base_manifest: &str,
             working_manifest: &str,
             select_overlay: bool,
-        ) -> (PreparedSourceContentRoot, PreparedDependencyRequest) {
+        ) -> (
+            super::CanonicalTestDir,
+            tempfile::TempDir,
+            PreparedSourceContentRoot,
+            PreparedDependencyRequest,
+        ) {
             workspace_selection_at(
                 base_manifest,
                 working_manifest,
@@ -4501,7 +4526,12 @@ sys.exit(99)
             working_manifest: &str,
             select_overlay: bool,
             invocation: &str,
-        ) -> (PreparedSourceContentRoot, PreparedDependencyRequest) {
+        ) -> (
+            super::CanonicalTestDir,
+            tempfile::TempDir,
+            PreparedSourceContentRoot,
+            PreparedDependencyRequest,
+        ) {
             let (local, _) = build_source_stamp_fixture_repo();
             std::fs::create_dir_all(local.join("packages/app/src")).unwrap();
             std::fs::write(local.join("package.json"), base_manifest).unwrap();
@@ -4529,7 +4559,8 @@ sys.exit(99)
             .await
             .unwrap()
             .unwrap();
-            let remote = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+            let remote_dir = tempfile::tempdir().unwrap();
+            let remote = remote_dir.path().canonicalize().unwrap();
             let (entry, pipeline) = clean_overlay_receipt_pipeline(&spec, &remote);
             let pipeline = pipeline.with_compilation_kind(Some(CompilationKind::BunTest));
             let root = prepare_clean_overlay_source_content_root(0, &entry, &pipeline, &spec)
@@ -4556,19 +4587,21 @@ sys.exit(99)
             .unwrap()
             .unwrap();
             verify_local_source_content_manifest(&root).await.unwrap();
-            (root, request)
+            (local, remote_dir, root, request)
         }
 
         #[tokio::test]
         async fn workspace_preparation_uses_selected_archive_not_ambient_manifest() {
             let declared = r#"{"workspaces":["packages/*"]}"#;
             let excluded = r#"{"workspaces":["other/*"]}"#;
-            let (_, request) = workspace_selection(declared, excluded, false).await;
+            let (_local, _remote, _, request) =
+                workspace_selection(declared, excluded, false).await;
             assert_eq!(request.project_relative, "packages/app");
             assert_eq!(request.preparation_relative.as_deref(), Some(""));
             assert_eq!(request.preparation_path(), request.source_root);
 
-            let (_, request) = workspace_selection(excluded, declared, false).await;
+            let (_local, _remote, _, request) =
+                workspace_selection(excluded, declared, false).await;
             assert_eq!(request.project_relative, "packages/app");
             assert!(request.preparation_relative.is_none());
             assert!(request.preparation_path().ends_with("/packages/app"));
@@ -4578,7 +4611,7 @@ sys.exit(99)
         async fn subdirectory_preparation_preserves_cwd_and_selected_workspace_authority() {
             let declared = r#"{"workspaces":["packages/*"]}"#;
             let excluded = r#"{"workspaces":["other/*"]}"#;
-            let (root, request) =
+            let (_local, _remote, root, request) =
                 workspace_selection_at(declared, excluded, false, "packages/app/src").await;
             assert_eq!(request.project_relative, "packages/app/src");
             assert_eq!(request.preparation_relative.as_deref(), Some(""));
@@ -4593,7 +4626,7 @@ sys.exit(99)
             request.validate().unwrap();
             verify_local_source_content_manifest(&root).await.unwrap();
 
-            let (_, request) =
+            let (_local, _remote, _, request) =
                 workspace_selection_at(excluded, declared, false, "packages/app/src").await;
             assert_eq!(request.project_relative, "packages/app/src");
             assert_eq!(
@@ -4607,7 +4640,8 @@ sys.exit(99)
         async fn workspace_preparation_tracks_explicit_selected_manifest_overlays() {
             let declared = r#"{"workspaces":["packages/*"]}"#;
             let excluded = r#"{"workspaces":["other/*"]}"#;
-            let (root, request) = workspace_selection(excluded, declared, true).await;
+            let (_local, _remote, root, request) =
+                workspace_selection(excluded, declared, true).await;
             assert_eq!(request.preparation_relative.as_deref(), Some(""));
             let manifest = root
                 .manifest
@@ -4617,7 +4651,7 @@ sys.exit(99)
                 .unwrap();
             assert_eq!(manifest.sha256, sha256_hex(declared.as_bytes()));
 
-            let (_, request) = workspace_selection(declared, excluded, true).await;
+            let (_local, _remote, _, request) = workspace_selection(declared, excluded, true).await;
             assert!(request.preparation_relative.is_none());
         }
 
@@ -4824,7 +4858,8 @@ sys.exit(99)
             .await
             .unwrap()
             .unwrap();
-            let remote = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+            let remote_dir = tempfile::tempdir().unwrap();
+            let remote = remote_dir.path().canonicalize().unwrap();
             let (entry, pipeline) = clean_overlay_receipt_pipeline(&spec, &remote);
             let pipeline = pipeline.with_compilation_kind(Some(CompilationKind::Tsc));
             let root = prepare_clean_overlay_source_content_root(0, &entry, &pipeline, &spec)
@@ -4906,6 +4941,8 @@ sys.exit(99)
                 remote,
                 request,
                 state: evidence.state.clone(),
+                _local: local,
+                _remote: remote_dir,
             };
             assert_eq!(fixture.roots[0].manifest, selected);
             assert_eq!(fixture.roots[0].directories, selected_directories);
@@ -5091,7 +5128,8 @@ sys.exit(99)
         .await
         .unwrap()
         .unwrap();
-        let remote = tempfile::tempdir().unwrap().keep();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = remote_dir.path().to_path_buf();
         let (entry, pipeline) = clean_overlay_receipt_pipeline(&spec, &remote);
         let prepared = prepare_clean_overlay_source_content_root(0, &entry, &pipeline, &spec)
             .await
@@ -5341,7 +5379,8 @@ sys.exit(99)
                 PathBuf::from("src/removed.rs"),
             ]
         );
-        let remote = tempfile::tempdir().unwrap().keep();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = remote_dir.path().to_path_buf();
         let (entry, pipeline) = clean_overlay_receipt_pipeline(&spec, &remote);
         let prepared = prepare_clean_overlay_source_content_root(0, &entry, &pipeline, &spec)
             .await
@@ -5471,7 +5510,8 @@ sys.exit(99)
         .unwrap();
         assert!(!spec.is_base_only());
         assert!(spec.live_overlay_paths().is_empty());
-        let remote = tempfile::tempdir().unwrap().keep();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = remote_dir.path().to_path_buf();
         let (entry, pipeline) = clean_overlay_receipt_pipeline(&spec, &remote);
         let (includes, _, delete, checksum) = pipeline.source_content_filter_policy();
         assert_eq!(includes, Some(Vec::new()));
@@ -5715,7 +5755,8 @@ sys.exit(99)
                 .unwrap()
                 .unwrap();
         assert_eq!(spec.submodules.len(), 2);
-        let remote = tempfile::tempdir().unwrap().keep();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = remote_dir.path().to_path_buf();
         let (entry, pipeline) = clean_overlay_receipt_pipeline(&spec, &remote);
         let prepared = prepare_clean_overlay_source_content_root(0, &entry, &pipeline, &spec)
             .await
@@ -5827,7 +5868,8 @@ sys.exit(99)
             .await
             .unwrap()
             .unwrap();
-        let remote = tempfile::tempdir().unwrap().keep();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = remote_dir.path().to_path_buf();
         let (entry, pipeline) = clean_overlay_receipt_pipeline(&spec, &remote);
         let prepared = prepare_clean_overlay_source_content_root(0, &entry, &pipeline, &spec)
             .await
@@ -5887,7 +5929,8 @@ sys.exit(99)
             .await
             .unwrap()
             .unwrap();
-        let remote = tempfile::tempdir().unwrap().keep();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = remote_dir.path().to_path_buf();
         let (entry, pipeline) = clean_overlay_receipt_pipeline(&spec, &remote);
         let error =
             match prepare_clean_overlay_source_content_root(0, &entry, &pipeline, &spec).await {
@@ -5964,13 +6007,14 @@ sys.exit(99)
 
     #[tokio::test]
     async fn build_source_stamp_non_git_root_is_unknown() {
-        let root = tempfile::tempdir().unwrap().keep();
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path();
         std::fs::write(
             root.join("Cargo.toml"),
             "[package]\nname='not-git'\nversion='0.1.0'\n",
         )
         .unwrap();
-        assert_eq!(capture_build_source_stamp(&root, None).await, "unknown");
+        assert_eq!(capture_build_source_stamp(root, None).await, "unknown");
         eprintln!(
             "build-source non-git fixture retained at {}",
             root.display()
@@ -5999,7 +6043,8 @@ sys.exit(99)
 
     #[tokio::test]
     async fn build_source_stamp_missing_root_is_unknown() {
-        let root = tempfile::tempdir().unwrap().keep();
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path();
         let missing = root.join("absent");
         assert_eq!(capture_build_source_stamp(&missing, None).await, "unknown");
         eprintln!(

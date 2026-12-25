@@ -29,11 +29,7 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
     }
 
     // Keep the socket short even under a managed worker's long TMPDIR.
-    let root = tempfile::Builder::new()
-        .prefix("rch-pin-")
-        .disable_cleanup(true)
-        .tempdir_in("/tmp")
-        .unwrap();
+    let root = rch_common::testing::short_socket_tempdir("rch-pin-");
     let base = root.path().canonicalize().unwrap();
     for path in ["home", "bin", "config", "state", "projects/app/src"] {
         std::fs::create_dir_all(base.join(path)).unwrap();
@@ -321,23 +317,7 @@ mod source_topology_cli {
             // Offloaded tests set TMPDIR inside the synced Git checkout. This
             // fixture executes the real live-checkout guard, so its worker
             // paths must live outside that checkout rather than inherit it.
-            // An OS temp directory may itself be Git-marked on a shared host.
-            let temporary_parent = ["/tmp", "/var/tmp"]
-                .into_iter()
-                .filter_map(|path| std::fs::canonicalize(path).ok())
-                .find(|parent| {
-                    parent.ancestors().all(|ancestor| {
-                        matches!(
-                            std::fs::symlink_metadata(ancestor.join(".git")),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                        )
-                    })
-                })
-                .expect("source topology CLI fixture needs an OS temp directory outside Git");
-            let root = tempfile::Builder::new()
-                .prefix("rch-source-topology-")
-                .tempdir_in(temporary_parent)
-                .expect("create source topology CLI fixture outside the synced checkout");
+            let root = rch_common::testing::outside_workspace_tempdir("rch-source-topology-");
             let base = root.path().canonicalize().unwrap();
             for ancestor in base.ancestors() {
                 match std::fs::symlink_metadata(ancestor.join(".git")) {
@@ -2448,7 +2428,7 @@ fn test_daemon_reload_status_matches_response() {
         for machine in [true, false] {
             // Keep the real Unix socket short even when the caller's TMPDIR
             // points at a long shared-storage path.
-            let fixture = tempfile::tempdir_in("/tmp").unwrap();
+            let fixture = rch_common::testing::short_socket_tempdir("rch-cmd-");
             let socket = fixture.path().join("daemon.sock");
             std::fs::write(fixture.path().join("workers.toml"), "workers = []\n").unwrap();
             if case == "refused" {
@@ -3421,10 +3401,7 @@ fn run_isolated_exec_with_socket(
     use std::os::unix::fs::PermissionsExt;
 
     // Unix socket paths must stay short even when TMPDIR is a synced checkout.
-    let temp = tempfile::Builder::new()
-        .prefix("rch-fallback-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let temp = rch_common::testing::short_socket_tempdir("rch-fb-");
     // The configured root must match the cwd rch observes, including when the
     // temp dir sits behind a symlink (macOS /var -> /private/var).
     let root = std::fs::canonicalize(temp.path()).unwrap();
@@ -4017,10 +3994,7 @@ fn exec_cargo_single_file_packages_never_reserve_a_worker() {
 fn exec_result_destination_refuses_unusable_roots_before_admission() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = tempfile::Builder::new()
-        .prefix("rch-result-dest-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let root = rch_common::testing::test_tempdir("rch-result-dest-");
     let file = root.path().join("regular-file");
     std::fs::write(&file, b"not a directory").unwrap();
     let writable_by_others = root.path().join("shared");
@@ -4063,11 +4037,7 @@ fn exec_result_destination_refuses_unusable_roots_before_admission() {
 fn exec_result_destination_protects_explicit_cargo_workspace_metadata_before_admission() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    let directory = tempfile::Builder::new()
-        .prefix("rch-result-source-")
-        .disable_cleanup(true)
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = rch_common::testing::short_socket_tempdir("rch-rs-");
     let root = directory.path().canonicalize().unwrap();
     let home = root.join("home");
     let config_dir = root.join("config");
@@ -4222,10 +4192,7 @@ fn exec_result_destination_protects_explicit_cargo_workspace_metadata_before_adm
 #[cfg(unix)]
 #[test]
 fn exec_result_destination_never_falls_back_to_an_unmapped_local_job() {
-    let destination = tempfile::Builder::new()
-        .prefix("rch-result-dest-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let destination = rch_common::testing::test_tempdir("rch-result-dest-");
     for policy in ["force_local = true\n", "enabled = false\n", ""] {
         let run = run_isolated_exec(
             policy,

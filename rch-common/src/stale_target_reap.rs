@@ -3203,12 +3203,9 @@ exec /usr/bin/find "$@"
 
     #[cfg(unix)]
     fn posix_inventory_fixture() -> tempfile::TempDir {
-        // Keep forged absolute paths within the production depth bounds even
-        // when the host TMPDIR is a deep staging tree or macOS /var/folders.
-        tempfile::Builder::new()
-            .prefix("rch-gc-framing-")
-            .tempdir_in("/tmp")
-            .unwrap()
+        // Keep forged absolute paths within TMPBASE_MAXDEPTH (6) even when the
+        // host TMPDIR is a deep staging tree or macOS /var/folders.
+        crate::testing::shallow_tempdir("rch-gc-", 3)
     }
 
     #[cfg(unix)]

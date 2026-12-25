@@ -6934,7 +6934,11 @@ mkdir -p {source}
     pub fn remote_run_dir_for_root(remote_root: &str) -> String {
         let project_id = project_id_from_path(Path::new(remote_root));
         let hash = blake3::hash(remote_root.as_bytes()).to_hex();
-        format!("/tmp/rch-run/{}-{}", project_id, &hash[..16])
+        #[cfg(test)]
+        let base = std::env::temp_dir().join("rch-run");
+        #[cfg(not(test))]
+        let base = Path::new("/tmp/rch-run");
+        format!("{}/{}-{}", base.display(), project_id, &hash[..16])
     }
 
     pub fn remote_pgid_file_path_for_root(remote_root: &str, build_id: u64) -> String {
@@ -13163,11 +13167,8 @@ mod tests {
         let built = pipeline.build_remote_command(&options.shell_command(), None);
         let durable = pipeline.durable_execution_command(built.clone());
         let boundary = escape(Cow::Borrowed(&durable));
-        let evidence = tempfile::Builder::new()
-            .prefix("rch-raw-boundary-")
-            .tempdir_in("/var/tmp")
-            .unwrap()
-            .keep();
+        let evidence_dir = rch_common::testing::test_tempdir("rch-raw-boundary-");
+        let evidence = evidence_dir.path();
         std::fs::write(evidence.join("built.sh"), &built).unwrap();
         std::fs::write(evidence.join("durable.sh"), &durable).unwrap();
         std::fs::write(
@@ -13961,12 +13962,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         // This success case needs a trusted ancestor chain. TMPDIR can be a
         // shared build tree, and the default tempdir mode is 0777 & !umask.
-        let root = tempfile::Builder::new()
-            .prefix("rch-archive-script-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
-            .unwrap()
-            .keep();
+        let root_dir = rch_common::testing::outside_workspace_tempdir("rch-archive-script-");
+        let root = std::fs::canonicalize(root_dir.path()).unwrap();
         let source = root.join("source ' $literal `name` α");
         let target = root.join("target ' $literal `name` β");
         let pipeline = TransferPipeline::new(
@@ -24575,14 +24572,34 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
     }
 
     #[cfg(target_os = "linux")]
-    fn managed_storage_fixture_outside_tmp() -> PathBuf {
+    struct ManagedStorageFixtureDir {
+        path: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl std::ops::Deref for ManagedStorageFixtureDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl AsRef<Path> for ManagedStorageFixtureDir {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn managed_storage_fixture_outside_tmp() -> ManagedStorageFixtureDir {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
         std::fs::create_dir_all(&parent).unwrap();
-        tempfile::tempdir_in(parent)
-            .unwrap()
-            .keep()
-            .canonicalize()
-            .unwrap()
+        let dir = tempfile::tempdir_in(parent).unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        ManagedStorageFixtureDir { path, _dir: dir }
     }
 
     #[test]
@@ -24687,11 +24704,12 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
         let _guard = test_guard!();
         for hidden in ["source", "source-alias", "target", "cache", "scratch"] {
             let root = managed_storage_fixture_outside_tmp();
-            let hidden_root = tempfile::tempdir_in("/tmp").unwrap().keep();
+            let hidden_root_dir = tempfile::tempdir_in("/tmp").unwrap();
+            let hidden_root = hidden_root_dir.path();
             let alias = root.join("alias");
-            std::os::unix::fs::symlink(&hidden_root, &alias).unwrap();
-            let source = match hidden {
-                "source" => &hidden_root,
+            std::os::unix::fs::symlink(hidden_root, &alias).unwrap();
+            let source: &Path = match hidden {
+                "source" => hidden_root,
                 "source-alias" => &alias,
                 _ => &root,
             };
@@ -24775,15 +24793,16 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
             "configured",
         ] {
             let root = managed_storage_fixture_outside_tmp();
-            let hidden = tempfile::tempdir_in("/tmp").unwrap().keep();
+            let hidden_dir = tempfile::tempdir_in("/tmp").unwrap();
+            let hidden = hidden_dir.path();
             let worker = WorkerId::new("private-cache-worker");
             let native_cache = root.join("rch-cargo-cache-private-cache-worker");
             let alias = root.join("configured-cache");
             if kind == "native-alias" {
-                std::os::unix::fs::symlink(&hidden, &native_cache).unwrap();
+                std::os::unix::fs::symlink(hidden, &native_cache).unwrap();
             }
             if kind == "configured-alias" {
-                std::os::unix::fs::symlink(&hidden, &alias).unwrap();
+                std::os::unix::fs::symlink(hidden, &alias).unwrap();
             }
             let configured = kind.starts_with("configured");
             let hidden_cache = matches!(kind, "native-tmp" | "native-alias" | "configured-alias");
@@ -24798,7 +24817,7 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
                 .args(["-c", &command])
                 .env(
                     "RCH_CH_BASE",
-                    if kind == "native-tmp" { &hidden } else { &root },
+                    if kind == "native-tmp" { hidden } else { &root },
                 )
                 .env("CARGO_HOME", &alias)
                 .output()
@@ -25019,11 +25038,8 @@ exit "${RCH_PREPARE_FIXTURE_STATUS:-0}"
             GcClass, enumerate_targets_command_for_roots, parse_target_entries,
         };
 
-        let retained = tempfile::Builder::new()
-            .prefix("rch-cargo-inventory-")
-            .tempdir_in("/tmp")
-            .unwrap()
-            .keep();
+        let retained_dir = rch_common::testing::outside_workspace_tempdir("rch-cargo-inventory-");
+        let retained = retained_dir.path();
         let staging = retained.join("staging");
         let shared = retained.join("shared");
         let scratch = retained.join("scratch");
@@ -27893,7 +27909,7 @@ fn main() {
             .remote_pgid_file_path()
             .expect("build_id should enable remote pgid tracking");
 
-        assert!(command.contains("/tmp/rch-run/"));
+        assert!(remote_pgid_file.contains("/rch-run/"));
         assert!(!command.contains("/.rch-run/"));
         assert!(command.contains("RCH_REMOTE_PROCESS_V1:"));
         assert!(command.contains("rch_remote_record \"$1\" \"$4\""));

@@ -63,10 +63,17 @@
 
 pub mod injection;
 mod log;
+pub mod temp;
 
 pub use log::{
     TerminalInfo, TestGuard, TestLogEntry, TestLogger, TestPhase, TestResult,
     init_global_test_logging,
+};
+#[cfg(unix)]
+pub use temp::world_traversable_tempdir;
+pub use temp::{
+    outside_workspace_tempdir, shallow_tempdir, short_socket_tempdir,
+    short_socket_tempdir_for_suffix, test_tempdir,
 };
 
 /// Pin worker-side protocol tests to the explicitly selected or sibling build.

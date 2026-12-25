@@ -3893,21 +3893,15 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// A fresh directory under /tmp whose physical path has no `Cargo.toml` in
-    /// it or any ancestor, or None if this host cannot provide one.
+    /// A fresh RAII directory outside any Git/Cargo workspace whose physical path
+    /// has no `Cargo.toml` in it or any ancestor, or None if this host cannot provide one.
     #[cfg(unix)]
-    fn manifestless_dir(tag: &str) -> Option<PathBuf> {
-        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = Path::new("/tmp").join(format!(
-            "rch-shim-nomanifest-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).ok()?;
-        let physical = dir.join("sub").canonicalize().ok()?;
+    fn manifestless_dir(tag: &str) -> Option<tempfile::TempDir> {
+        let dir =
+            rch_common::testing::outside_workspace_tempdir(&format!("rch-shim-nomanifest-{tag}-"));
+        std::fs::create_dir_all(dir.path().join("sub")).ok()?;
+        let physical = dir.path().join("sub").canonicalize().ok()?;
         if physical.ancestors().any(|a| a.join("Cargo.toml").exists()) {
-            let _ = std::fs::remove_dir_all(&dir);
             return None;
         }
         Some(dir)
@@ -3921,10 +3915,10 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
     #[test]
     fn build_with_no_reachable_manifest_runs_real_cargo() {
         let Some(root) = manifestless_dir("local") else {
-            eprintln!("skipped: /tmp has a Cargo.toml ancestor on this host");
+            eprintln!("skipped: no temp directory without a Cargo.toml ancestor on this host");
             return;
         };
-        let cwd = root.join("sub");
+        let cwd = root.path().join("sub");
         let body = cargo_shim_body(true);
         for args in [
             &["run", "--release", "-p", "flife-studio"][..],
@@ -3944,7 +3938,6 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
             let out = run_shim_from(&body, args, &cwd);
             assert!(out.starts_with("OFFLOAD"), "{args:?} from {cwd:?}: {out}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The manifest check must never keep a build local that cargo could run:
@@ -3954,10 +3947,10 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
     #[test]
     fn manifest_hints_and_ancestor_manifests_still_offload() {
         let Some(root) = manifestless_dir("offload") else {
-            eprintln!("skipped: /tmp has a Cargo.toml ancestor on this host");
+            eprintln!("skipped: no temp directory without a Cargo.toml ancestor on this host");
             return;
         };
-        let cwd = root.join("sub");
+        let cwd = root.path().join("sub");
         let body = cargo_shim_body(true);
         for args in [
             &["build", "--manifest-path", "/elsewhere/Cargo.toml"][..],
@@ -3969,12 +3962,11 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
             let out = run_shim_from(&body, args, &cwd);
             assert!(out.starts_with("OFFLOAD"), "{args:?} from {cwd:?}: {out}");
         }
-        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
-        let nested = root.join("sub/crates/a");
+        std::fs::write(root.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let nested = root.path().join("sub/crates/a");
         std::fs::create_dir_all(&nested).unwrap();
         let out = run_shim_from(&body, &["build"], &nested);
         assert!(out.starts_with("OFFLOAD"), "ancestor manifest: {out}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The regression this whole change exists for: a plain

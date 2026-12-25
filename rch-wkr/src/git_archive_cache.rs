@@ -878,24 +878,18 @@ mod native {
             root: PathBuf,
             source: PathBuf,
             target: PathBuf,
+            _dir: tempfile::TempDir,
         }
 
         impl Fixture {
             fn new() -> Self {
-                let root = tempfile::Builder::new()
-                    .prefix("rch-archive-boundary-")
-                    .permissions(fs::Permissions::from_mode(0o700))
-                    .tempdir_in(if cfg!(target_os = "macos") {
-                        "/private/tmp"
-                    } else {
-                        "/tmp"
-                    })
-                    .unwrap()
-                    .keep();
+                let dir = rch_common::testing::outside_workspace_tempdir("rch-archive-boundary-");
+                let root = dir.path().to_path_buf();
                 Self {
                     source: root.join("source"),
                     target: root.join("target"),
                     root,
+                    _dir: dir,
                 }
             }
 

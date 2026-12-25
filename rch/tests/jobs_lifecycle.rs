@@ -30,11 +30,8 @@ use tempfile::TempDir;
 #[test]
 #[ignore = "requires mount rights, Python 3 and RCH_TEST_NATIVE_RUST_BIN pointing at a native stable toolchain"]
 fn source_mount_native_and_shared_terminal_lifecycle() {
-    let root = tempfile::Builder::new()
-        .prefix("rch-terminal-")
-        .tempdir_in("/var/tmp")
-        .unwrap()
-        .keep();
+    let root_dir = rch_common::testing::test_tempdir("rch-terminal-");
+    let root = root_dir.path();
     let binary = root.join("rch");
     fs::copy(
         std::env::var("RCH_TEST_SUBJECT_BINARY")
@@ -658,7 +655,7 @@ finally:
     (root/'requests.json').write_text(json.dumps(requests,indent=2))
 print('evidence:',root)
 "#)
-        .arg(&root)
+        .arg(root)
         .arg(std::env::var("RCH_TEST_NATIVE_RUST_BIN").expect("set RCH_TEST_NATIVE_RUST_BIN to an installed stable native toolchain bin directory"))
         .output().unwrap();
     assert!(

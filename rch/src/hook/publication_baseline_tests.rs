@@ -1573,11 +1573,14 @@ async fn publication_suitability_refuses_protected_native_and_job_parents_before
     if rustix::process::geteuid().as_raw() == 0 && std::env::var_os(CHILD).is_none() {
         // Root bypasses DAC write permissions. Exercise the real filesystem
         // refusal in an isolated unprivileged child, not an injected error.
-        let state = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir_in("/tmp")
-            .unwrap();
-        std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o733)).unwrap();
+        let state = rch_common::testing::world_traversable_tempdir("rch-pub-nested-");
+        std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let child_tmp = state.path().join("tmp");
+        std::fs::create_dir(&child_tmp).unwrap();
+        std::fs::set_permissions(&child_tmp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let state_home = state.path().join("state");
+        std::fs::create_dir(&state_home).unwrap();
+        std::fs::set_permissions(&state_home, std::fs::Permissions::from_mode(0o777)).unwrap();
         let output = tokio::time::timeout(
             Duration::from_secs(30),
             tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -1588,9 +1591,9 @@ async fn publication_suitability_refuses_protected_native_and_job_parents_before
                     "--test-threads=1",
                 ])
                 .env(CHILD, "1")
-                .env("TMPDIR", "/tmp")
-                .env("RCH_STATE_HOME", state.path().join("state"))
-                .current_dir("/tmp")
+                .env("TMPDIR", &child_tmp)
+                .env("RCH_STATE_HOME", &state_home)
+                .current_dir(&child_tmp)
                 .uid(65534)
                 .gid(65534)
                 .kill_on_drop(true)
@@ -1609,10 +1612,7 @@ async fn publication_suitability_refuses_protected_native_and_job_parents_before
     assert_ne!(rustix::process::geteuid().as_raw(), 0);
     let _guard = test_guard!();
     for native in [true, false] {
-        let root = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let root = tempfile::tempdir().unwrap();
         let local = root.path().join("caller");
         let parent = local.join("build/nested");
         std::fs::create_dir_all(&parent).unwrap();

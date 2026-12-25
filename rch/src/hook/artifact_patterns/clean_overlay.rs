@@ -65,9 +65,10 @@ mod tests {
         // Match the reported RAM-backed caller on Linux without mutating the
         // process-global TMPDIR seen by unrelated parallel tests.
         #[cfg(target_os = "linux")]
-        let root = tempfile::tempdir_in("/dev/shm").unwrap().keep();
+        let root_dir = tempfile::tempdir_in("/dev/shm").unwrap();
         #[cfg(not(target_os = "linux"))]
-        let root = tempfile::tempdir().unwrap().keep();
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
         std::fs::write(root.join("source.c"), b"caller source sentinel\n").unwrap();
         let pipeline = TransferPipeline::new(
             root,

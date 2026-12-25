@@ -691,14 +691,14 @@ fn source_authority_lock_path(root: &str) -> String {
 }
 
 fn source_authority_lock_path_in(root: &str, namespace: SourceAuthorityNamespace) -> String {
+    source_authority_lock_path_in_dir(namespace.lock_dir(), root)
+}
+
+fn source_authority_lock_path_in_dir(lock_dir: &str, root: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"rch.remote_source_authority_lock.v1\0");
     hasher.update(root.as_bytes());
-    format!(
-        "{}/{}.lock",
-        namespace.lock_dir(),
-        hasher.finalize().to_hex()
-    )
+    format!("{lock_dir}/{}.lock", hasher.finalize().to_hex())
 }
 
 fn source_authority_lock_paths(authority_roots: &[String]) -> Vec<String> {
@@ -752,6 +752,18 @@ fn source_authority_lock_plan(
     authority_roots: &[String],
     include_ancestors: bool,
 ) -> anyhow::Result<Vec<SourceAuthorityLockSpec>> {
+    source_authority_lock_plan_in(
+        REMOTE_SOURCE_AUTHORITY_LOCK_DIR,
+        authority_roots,
+        include_ancestors,
+    )
+}
+
+fn source_authority_lock_plan_in(
+    lock_dir: &str,
+    authority_roots: &[String],
+    include_ancestors: bool,
+) -> anyhow::Result<Vec<SourceAuthorityLockSpec>> {
     let mut roots = std::collections::BTreeMap::new();
     for root in authority_roots {
         let path = Path::new(root);
@@ -780,7 +792,7 @@ fn source_authority_lock_plan(
     Ok(roots
         .into_iter()
         .map(|(root, shared)| SourceAuthorityLockSpec {
-            path: source_authority_lock_path(&root),
+            path: source_authority_lock_path_in_dir(lock_dir, &root),
             shared,
         })
         .collect())
@@ -1953,6 +1965,26 @@ fn clean_overlay_source_pair_lock_command(
     ready: &str,
     release: &str,
 ) -> String {
+    clean_overlay_source_pair_lock_command_in(
+        REMOTE_SOURCE_AUTHORITY_LOCK_DIR,
+        REMOTE_SOURCE_CLAIM_REGISTRY,
+        lock_path,
+        source_root,
+        token,
+        ready,
+        release,
+    )
+}
+
+fn clean_overlay_source_pair_lock_command_in(
+    lock_dir: &str,
+    registry: &str,
+    lock_path: &str,
+    source_root: &str,
+    token: &str,
+    ready: &str,
+    release: &str,
+) -> String {
     let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
     let creation = format!(
         "set -eu; token={token}; registry={registry}; \
@@ -1961,14 +1993,14 @@ fn clean_overlay_source_pair_lock_command(
          echo 'RCH: source pair intent was cancelled' >&2; exit 1; fi; done; \
          {claim}",
         token = quote(token),
-        registry = quote(REMOTE_SOURCE_CLAIM_REGISTRY),
+        registry = quote(registry),
         claim = source_pair_custody_command("claim", lock_path, source_root, token),
     );
     let creation = reserve_wrapper(rch_common::recovery_reserve::admission_command(
-        REMOTE_SOURCE_CLAIM_REGISTRY,
+        registry,
         &format!(
             "flock -x -- {} sh -c {}",
-            quote(&format!("{REMOTE_SOURCE_CLAIM_REGISTRY}/metadata.lock")),
+            quote(&format!("{registry}/metadata.lock")),
             quote(&creation),
         ),
     ));
@@ -1978,18 +2010,18 @@ fn clean_overlay_source_pair_lock_command(
         ready = quote(ready),
         waiter = source_release_waiter_command(
             "pair",
-            REMOTE_SOURCE_CLAIM_REGISTRY,
+            registry,
             token,
             &canonical_source_authority_root(source_root),
             release,
         ),
         release = quote(release),
-        setup = source_registry_setup(REMOTE_SOURCE_CLAIM_REGISTRY),
+        setup = source_registry_setup(registry),
         retire = source_pair_custody_command("release", lock_path, source_root, token),
     );
     format!(
         "mkdir -p {} && exec flock -x {} sh -c {}",
-        quote(REMOTE_SOURCE_AUTHORITY_LOCK_DIR),
+        quote(lock_dir),
         quote(lock_path),
         quote(&script),
     )
@@ -3042,13 +3074,15 @@ mod tests {
             content: Vec<u8>,
             digest: String,
             token: &'static str,
+            _dir: super::SourceLockTestDir,
         }
 
         impl Fixture {
             fn new() -> Self {
                 use sha2::{Digest as _, Sha256};
 
-                let root = super::source_lock_test_dir();
+                let dir = super::source_lock_test_dir();
+                let root = dir.to_path_buf();
                 let registry = root.join("registry ' $HOME; $(false) `false` α");
                 for directory in [
                     registry.clone(),
@@ -3080,6 +3114,7 @@ mod tests {
                     content,
                     digest,
                     token: "aa-123",
+                    _dir: dir,
                 }
             }
 
@@ -4058,32 +4093,43 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
     }
 
     #[cfg(target_os = "linux")]
-    fn source_lock_test_dir() -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
+    struct SourceLockTestDir(tempfile::TempDir);
 
-        // RCH places TMPDIR inside its exclusively held source snapshot.
-        // These tests acquire real hierarchical source locks, so their
-        // independent repositories must be outside that enclosing grant.
-        let directory = tempfile::Builder::new()
-            .prefix("rch-source-lock-test-")
-            .tempdir_in("/tmp")
-            .unwrap()
-            .keep();
-        // Custody rejects writable-by-others parents independently of the
-        // caller's umask. Positive fixtures must establish that contract.
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        directory
+    #[cfg(target_os = "linux")]
+    impl std::ops::Deref for SourceLockTestDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            self.0.path()
+        }
     }
 
     #[cfg(target_os = "linux")]
-    async fn claim_test_source_closure(roots: &[String]) -> RemoteSourceAuthorityLock {
-        let locks = source_authority_lock_plan(roots, true).unwrap();
-        let script = build_remote_source_authority_lock_cmd(
-            REMOTE_SOURCE_AUTHORITY_LOCK_DIR,
-            &locks,
-            "CLOSURE_READY",
-        )
-        .unwrap();
+    impl AsRef<Path> for SourceLockTestDir {
+        fn as_ref(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn source_lock_test_dir() -> SourceLockTestDir {
+        // RCH places TMPDIR inside its exclusively held source snapshot.
+        // These tests acquire real hierarchical source locks, so their
+        // independent repositories must be outside that enclosing grant.
+        SourceLockTestDir(rch_common::testing::outside_workspace_tempdir(
+            "rch-source-lock-test-",
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn claim_test_source_closure(
+        lock_dir: &Path,
+        roots: &[String],
+    ) -> RemoteSourceAuthorityLock {
+        let lock_dir_str = lock_dir.to_str().unwrap();
+        let locks = source_authority_lock_plan_in(lock_dir_str, roots, true).unwrap();
+        let script =
+            build_remote_source_authority_lock_cmd(lock_dir_str, &locks, "CLOSURE_READY").unwrap();
         let (child, bootstrap) = local_source_lock_transport(WorkerPlatform::Posix, &script);
         finish_source_authority_lock_acquisition(
             child,
@@ -4104,9 +4150,14 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
         identity: &str,
         operation: &str,
     ) -> anyhow::Result<RemoteSourceAuthorityLock> {
-        let locks = source_authority_lock_plan(roots, true)?;
+        let lock_dir = registry
+            .parent()
+            .expect("test registry has parent dir")
+            .join("locks");
+        let lock_dir_str = lock_dir.to_str().unwrap();
+        let locks = source_authority_lock_plan_in(lock_dir_str, roots, true)?;
         let script = build_durable_source_authority_lock_cmd(
-            REMOTE_SOURCE_AUTHORITY_LOCK_DIR,
+            lock_dir_str,
             registry.to_str().unwrap(),
             &locks,
             roots,
@@ -4590,10 +4641,7 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
             Some("printf '%s\\n' 'rch-wkr source-upload v1' 'surplus'"),
             Some("printf '%s\\n' 'rch-wkr source-upload v1'; exit 9"),
         ] {
-            let directory = tempfile::Builder::new()
-                .disable_cleanup(true)
-                .tempdir()
-                .unwrap();
+            let directory = tempfile::tempdir().unwrap();
             let worker = directory.path().join("worker ' wrong");
             let reached = directory.path().join("unexpected-upload");
             if let Some(probe) = probe {
@@ -4637,10 +4685,7 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
             Some("printf '%s\\n' 'rch-wkr source-settlement v1' 'surplus'"),
             Some("printf '%s\\n' 'rch-wkr source-settlement v1'; exit 9"),
         ] {
-            let directory = tempfile::Builder::new()
-                .disable_cleanup(true)
-                .tempdir()
-                .unwrap();
+            let directory = tempfile::tempdir().unwrap();
             let worker = directory.path().join("worker ' wrong");
             let reached = directory.path().join("unexpected-settlement");
             if let Some(probe) = probe {
@@ -4685,10 +4730,7 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         use tokio::io::AsyncWriteExt as _;
 
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let registry = directory.path().join("registry ' ; $literal `literal`");
         let legacy = directory.path().join("absent legacy ' registry");
         let control = directory.path().join("control receipts");
@@ -4889,10 +4931,7 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
                 .unwrap()
         }
 
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let registry = directory.path().join("registry ' literal");
         let legacy = directory.path().join("absent-legacy");
         for path in [
@@ -5555,7 +5594,8 @@ printf 'legacy identity escaped its fence\n' > "$marker"
     #[tokio::test]
     async fn durable_source_registry_flushes_only_named_objects_and_fails_closed() {
         use std::os::unix::fs::PermissionsExt;
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         for mode in ["ok", "registry", "pending"] {
             let root = retained.join(mode);
             let bin = root.join("bin");
@@ -5637,17 +5677,8 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             eprintln!("skipping: needs flock and GNU realpath (grealpath on macOS)");
             return;
         }
-        let directory = tempfile::Builder::new()
-            .prefix("rch-source-registry-portable-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        // The registry refuses a group-writable parent; under the fleet's
-        // umask 002 this tempdir would be 0775 (bd-t19ig).
-        std::fs::set_permissions(
-            directory.path(),
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
-        )
-        .unwrap();
+        let directory =
+            rch_common::testing::outside_workspace_tempdir("rch-source-registry-portable-");
         let registry = directory.path().join("registry");
         let root = directory.path().join("source");
         std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -6184,7 +6215,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
         )
         .unwrap();
         let source = nested.join("src/lib.rs");
-        let policy = PathTopologyPolicy::new(dir.clone(), dir.join("alias"));
+        let policy = PathTopologyPolicy::new(dir.to_path_buf(), dir.join("alias"));
         // Exercise the production collapse that caused this race: the parent
         // transfer covers the child, while a child-cwd invocation syncs only
         // the child. Neither manifest declares a Cargo workspace.
@@ -6213,7 +6244,8 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             (&nested_roots, &parent_roots),
         ] {
             std::fs::write(&source, "revision A\n").unwrap();
-            let first = claim_test_source_closure(reader_roots).await;
+            let lock_dir = dir.join("locks");
+            let first = claim_test_source_closure(&lock_dir, reader_roots).await;
             let mut reader = Command::new("sh")
                 .args([
                     "-c",
@@ -6236,7 +6268,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                 Some("revision A")
             );
             let mut competing_sync = Box::pin(async {
-                let second = claim_test_source_closure(writer_roots).await;
+                let second = claim_test_source_closure(&lock_dir, writer_roots).await;
                 let status = Command::new("sh")
                     .args(["-c", "printf 'revision B\\n' > \"$1\"", "snapshot-writer"])
                     .arg(&source)
@@ -6295,10 +6327,12 @@ exec "$RCH_TEST_REAL_WKR" "$@"
         let second_root = dir.join("right");
         std::fs::create_dir_all(&first_root).unwrap();
         std::fs::create_dir_all(&second_root).unwrap();
-        let mut first = claim_test_source_closure(&[first_root.display().to_string()]).await;
+        let lock_dir = dir.join("locks");
+        let mut first =
+            claim_test_source_closure(&lock_dir, &[first_root.display().to_string()]).await;
         let second = timeout(
             Duration::from_secs(5),
-            claim_test_source_closure(&[second_root.display().to_string()]),
+            claim_test_source_closure(&lock_dir, &[second_root.display().to_string()]),
         )
         .await
         .expect("shared ancestors must not serialize disjoint sibling closures");
@@ -6320,8 +6354,8 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_authority_hierarchy_reversed_multi_root_claims_finish() {
-        async fn read_under_closure(roots: &[String], source: &Path) -> Vec<u8> {
-            let guard = claim_test_source_closure(roots).await;
+        async fn read_under_closure(lock_dir: &Path, roots: &[String], source: &Path) -> Vec<u8> {
+            let guard = claim_test_source_closure(lock_dir, roots).await;
             let output = Command::new("cat")
                 .arg(source)
                 .kill_on_drop(true)
@@ -6346,10 +6380,11 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             sibling.display().to_string(),
         ];
         let reverse = forward.iter().rev().cloned().collect::<Vec<_>>();
+        let lock_dir = dir.join("locks");
         let (first, second) = timeout(Duration::from_secs(10), async {
             tokio::join!(
-                read_under_closure(&forward, &source),
-                read_under_closure(&reverse, &source)
+                read_under_closure(&lock_dir, &forward, &source),
+                read_under_closure(&lock_dir, &reverse, &source)
             )
         })
         .await
@@ -6371,39 +6406,32 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     const TEST_LOCK_ACQUIRE_BUDGET: Duration = Duration::from_secs(60);
 
     #[cfg(target_os = "linux")]
-    fn ensure_test_source_claim_registry_initialized() {
-        static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(|| {
-            // Nextest executes each test in its own OS process, so std::sync::Once
-            // alone cannot serialize initial creation of REMOTE_SOURCE_CLAIM_REGISTRY
-            // across concurrent processes. Gate first-time setup with a blocking
-            // kernel flock so concurrent test processes never hit non-blocking
-            // "reserve initialization busy" refusals.
-            let inner = format!(
-                "set -eu; {setup}{admit}",
-                setup = source_registry_setup(REMOTE_SOURCE_CLAIM_REGISTRY),
-                admit = reserve_wrapper(rch_common::recovery_reserve::admission_command(
-                    REMOTE_SOURCE_CLAIM_REGISTRY,
-                    "true",
-                )),
-            );
-            let lock_file = format!("{REMOTE_SOURCE_AUTHORITY_LOCK_DIR}/.test-reserve-init.lock");
-            let script = format!(
-                "mkdir -p {dir} && exec flock -x -w 60 -- {lock} sh -c {inner}",
-                dir = shell_escape::escape(REMOTE_SOURCE_AUTHORITY_LOCK_DIR.into()),
-                lock = shell_escape::escape(lock_file.into()),
-                inner = shell_escape::escape(inner.into()),
-            );
-            let output = std::process::Command::new("sh")
-                .args(["-c", &script])
-                .output()
-                .expect("initialize test source claim registry");
-            assert!(
-                output.status.success(),
-                "initialize test source claim registry failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        });
+    fn ensure_test_source_claim_registry_initialized(lock_dir: &Path, registry: &Path) {
+        let inner = format!(
+            "set -eu; {setup}{admit}",
+            setup = source_registry_setup(registry.to_str().unwrap()),
+            admit = reserve_wrapper(rch_common::recovery_reserve::admission_command(
+                registry.to_str().unwrap(),
+                "true",
+            )),
+        );
+        let lock_file = lock_dir.join(".test-reserve-init.lock");
+        let script = format!(
+            "mkdir -p {dir} && chmod 700 {dir} && exec flock -x -w 60 -- {lock} sh -c {inner}",
+            dir = shell_escape::escape(lock_dir.to_str().unwrap().into()),
+            lock = shell_escape::escape(lock_file.to_str().unwrap().into()),
+            inner = shell_escape::escape(inner.into()),
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+            .output()
+            .expect("initialize test source claim registry");
+        assert!(
+            output.status.success(),
+            "initialize test source claim registry failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -6411,11 +6439,15 @@ exec "$RCH_TEST_REAL_WKR" "$@"
         lock: &Path,
         root: &Path,
     ) -> anyhow::Result<RemoteSourceAuthorityLock> {
-        ensure_test_source_claim_registry_initialized();
+        let lock_dir = lock.parent().expect("pair lock has parent").join("locks");
+        let registry = lock_dir.join("claims-v1");
+        ensure_test_source_claim_registry_initialized(&lock_dir, &registry);
         let token = uuid::Uuid::new_v4().to_string();
         let ready = format!("ready:{token}");
         let release = format!("RCH_SOURCE_PAIR_RELEASE:{token}");
-        let script = clean_overlay_source_pair_lock_command(
+        let script = clean_overlay_source_pair_lock_command_in(
+            lock_dir.to_str().unwrap(),
+            registry.to_str().unwrap(),
             lock.to_str().unwrap(),
             root.to_str().unwrap(),
             &token,
@@ -6442,14 +6474,18 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_pair_claim_does_not_mutate_source_before_full_grant() {
-        ensure_test_source_claim_registry_initialized();
         let directory = source_lock_test_dir();
+        let lock_dir = directory.join("locks");
+        let registry = lock_dir.join("claims-v1");
+        ensure_test_source_claim_registry_initialized(&lock_dir, &registry);
         let root = directory.join("not-yet-materialized");
         let lock = directory.join("pair.lock");
         let token = uuid::Uuid::new_v4().simple().to_string();
         let ready = format!("ready:{token}");
         let release = format!("RCH_SOURCE_PAIR_RELEASE:{token}");
-        let script = clean_overlay_source_pair_lock_command(
+        let script = clean_overlay_source_pair_lock_command_in(
+            lock_dir.to_str().unwrap(),
+            registry.to_str().unwrap(),
             lock.to_str().unwrap(),
             root.to_str().unwrap(),
             &token,
@@ -7607,7 +7643,8 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     #[test]
     fn topology_initialization_requires_the_planned_grant_and_probe_is_read_only() {
         let _guard = test_guard!();
-        let directory = tempfile::tempdir().unwrap().keep();
+        let directory_owner = tempfile::tempdir().unwrap();
+        let directory = directory_owner.path().to_path_buf();
         let canonical = directory.join("canonical");
         let alias = directory.join("alias");
         let policy = PathTopologyPolicy::new(canonical.clone(), alias.clone());
@@ -7654,8 +7691,8 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     #[test]
     fn topology_preflight_links_an_absent_canonical_to_the_existing_alias_target() {
         let _guard = test_guard!();
-        let raw = tempfile::tempdir().unwrap().keep();
-        let directory = std::fs::canonicalize(raw).unwrap();
+        let raw = tempfile::tempdir().unwrap();
+        let directory = std::fs::canonicalize(raw.path()).unwrap();
         let physical = directory.join("data/projects");
         let alias = directory.join("dp");
         std::fs::create_dir_all(&physical).unwrap();
@@ -7720,7 +7757,8 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     #[test]
     fn topology_preflight_never_retargets_an_existing_source_alias() {
         let _guard = test_guard!();
-        let directory = tempfile::tempdir().unwrap().keep();
+        let directory_owner = tempfile::tempdir().unwrap();
+        let directory = directory_owner.path().to_path_buf();
         let canonical = directory.join("new canonical");
         let previous = directory.join("existing sources");
         let alias = directory.join("alias");
@@ -8595,7 +8633,8 @@ exec /bin/ln \"$@\"\n",
             (true, 128 * 1024),
             (false, 128 * 1024),
         ] {
-            let directory = tempfile::tempdir().unwrap().keep();
+            let directory_owner = tempfile::tempdir().unwrap();
+            let directory = directory_owner.path().to_path_buf();
             let registry = directory.join("registry");
             let root = directory.join("source");
             std::fs::create_dir(&root).unwrap();
@@ -8750,7 +8789,8 @@ exec /bin/ln \"$@\"\n",
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_lock_scaling_streams_548_roots_and_preserves_exclusion() {
-        let dir = tempfile::tempdir().unwrap().keep();
+        let dir_owner = tempfile::tempdir().unwrap();
+        let dir = dir_owner.path().to_path_buf();
         let lock_dir = dir.join("d".repeat(100));
         std::fs::create_dir_all(&lock_dir).unwrap();
         let mut locks = (0..548)
@@ -8841,7 +8881,8 @@ exec /bin/ln \"$@\"\n",
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_lock_scaling_descriptor_exhaustion_never_publishes_readiness() {
-        let dir = tempfile::tempdir().unwrap().keep();
+        let dir_owner = tempfile::tempdir().unwrap();
+        let dir = dir_owner.path().to_path_buf();
         let locks = (0..32)
             .map(|index| dir.join(format!("{index}.lock")).display().to_string())
             .collect::<Vec<_>>();
@@ -8876,7 +8917,8 @@ exec /bin/ln \"$@\"\n",
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_lock_scaling_cancelled_acquisition_releases_its_prefix() {
-        let dir = tempfile::tempdir().unwrap().keep();
+        let dir_owner = tempfile::tempdir().unwrap();
+        let dir = dir_owner.path().to_path_buf();
         let a = dir.join("a.lock").display().to_string();
         let b = dir.join("b.lock").display().to_string();
         let first_script = build_remote_source_authority_lock_cmd(

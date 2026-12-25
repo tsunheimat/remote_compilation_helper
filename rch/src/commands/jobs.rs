@@ -1831,7 +1831,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn job_listing_preserves_valid_jobs_and_reports_corrupt_journals() {
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         let lease = DurableJobLease::new(
             rch_common::job_identity::JobIdentity::new_local(),
             1,
@@ -1901,7 +1902,8 @@ mod tests {
     #[test]
     fn job_listing_discovers_retained_attempts_without_promoting_them_to_current_jobs() {
         for current_present in [true, false] {
-            let retained = tempfile::tempdir().unwrap().keep();
+            let retained_dir = tempfile::tempdir().unwrap();
+            let retained = retained_dir.path().to_path_buf();
             let mut previous = queued_lease();
             previous.admit(41, "previous-worker".into(), 1);
             previous.exit_code = Some(137);
@@ -2007,7 +2009,8 @@ mod tests {
             "fifo",
             "directory",
         ] {
-            let retained = tempfile::tempdir().unwrap().keep();
+            let retained_dir = tempfile::tempdir().unwrap();
+            let retained = retained_dir.path().to_path_buf();
             let current = admitted_lease();
             let current_path = retained.join(format!("{}.json", current.identity.local_wrapper_id));
             let current_bytes = serde_json::to_vec(&current).unwrap();
@@ -2111,7 +2114,8 @@ mod tests {
     fn job_listing_preserves_jobs_and_exact_non_utf8_error_paths() {
         use std::os::unix::ffi::OsStrExt;
 
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         let directory = retained.join(std::ffi::OsStr::from_bytes(b"journals-\xfe"));
         match std::fs::create_dir(&directory) {
             // APFS and other UTF-8-only filesystems cannot hold such a path.
@@ -2153,7 +2157,8 @@ mod tests {
         use crate::ui::context::{ColorChoice, OutputConfig, OutputFormat, OutputMode};
         use crate::ui::writer::OutputWriter;
 
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         let payload = json!({"status": "observed", "owner_presence": "unknown"});
         for mode in [OutputMode::Json, OutputMode::Plain] {
             for format in [OutputFormat::Json, OutputFormat::Toon] {
@@ -2264,7 +2269,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn job_listing_rejects_nonregular_journals_and_preserves_them() {
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         let target = retained.join("retained-evidence");
         let target_bytes = serde_json::to_vec(&queued_lease()).unwrap();
         std::fs::write(&target, &target_bytes).unwrap();
@@ -2299,7 +2305,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn job_listing_reads_all_regular_journals_with_spaces_and_unicode() {
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         let leases = [queued_lease(), queued_lease()];
         let names = ["first journal.json", "snowman-\u{2603}.json"];
         for (name, lease) in names.iter().zip(&leases) {
@@ -2342,7 +2349,8 @@ mod tests {
     fn job_journal_read_rejects_symlink_replacement_after_regular_observation() {
         use rustix::fs::{Dir, Mode, OFlags};
 
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         let journal = retained.join("observed.json");
         let original_bytes = serde_json::to_vec(&queued_lease()).unwrap();
         std::fs::write(&journal, &original_bytes).unwrap();
@@ -2384,7 +2392,8 @@ mod tests {
         use rustix::fs::{Mode, OFlags};
         use std::os::unix::fs::FileTypeExt;
 
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         let journal = retained.join("observed.json");
         let original_bytes = serde_json::to_vec(&queued_lease()).unwrap();
         std::fs::write(&journal, &original_bytes).unwrap();
@@ -2445,7 +2454,8 @@ mod tests {
     fn job_journal_read_keeps_the_open_directory_identity_after_path_replacement() {
         use rustix::fs::{Dir, Mode, OFlags};
 
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         let directory = retained.join("journals");
         std::fs::create_dir(&directory).unwrap();
         let lease = queued_lease();
@@ -2487,7 +2497,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn job_listing_refuses_a_symlink_root_and_preserves_its_journals() {
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         let directory = retained.join("journals");
         std::fs::create_dir(&directory).unwrap();
         let journal = directory.join("valid.json");
@@ -2509,7 +2520,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn job_listing_of_absent_directory_is_complete_and_does_not_create_it() {
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained_dir = tempfile::tempdir().unwrap();
+        let retained = retained_dir.path().to_path_buf();
         let absent = retained.join("no-journals-yet");
         let listing = read_job_listing(&absent).unwrap();
         assert_eq!(
@@ -2971,11 +2983,7 @@ mod tests {
         }
 
         for case in ["cancelled", "completed", "failed", "foreign", "timeout"] {
-            let directory = tempfile::Builder::new()
-                .prefix("rch-recover-prep-")
-                .disable_cleanup(true)
-                .tempdir()
-                .unwrap();
+            let directory = rch_common::testing::test_tempdir("rch-recover-prep-");
             let state = directory.path().join("state");
             let journals = state.join("job-leases");
             let config = directory.path().join("config");
@@ -3215,11 +3223,7 @@ mod tests {
             "busy",
             "new_recipe",
         ] {
-            let directory = tempfile::Builder::new()
-                .prefix("rch-terminal-recovery-")
-                .disable_cleanup(true)
-                .tempdir_in("/tmp")
-                .unwrap();
+            let directory = rch_common::testing::short_socket_tempdir("rch-tr-");
             let state = directory.path().join("state");
             let journals = state.join("job-leases");
             let config = directory.path().join("config");
@@ -3847,11 +3851,7 @@ mod tests {
             "terminal",
             "unknown_field",
         ] {
-            let directory = tempfile::Builder::new()
-                .prefix("rch-pre-admission-reload-")
-                .disable_cleanup(true)
-                .tempdir()
-                .unwrap();
+            let directory = rch_common::testing::test_tempdir("rch-pre-admission-reload-");
             let state = directory.path().join("state");
             let journals = state.join("job-leases");
             std::fs::create_dir_all(&journals).unwrap();

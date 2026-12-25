@@ -1556,11 +1556,8 @@ mod tests {
 
         let _guard = test_guard!();
         // RCH may provide a long TMPDIR; Unix socket paths have a small fixed
-        // length limit, so keep this fixture under the short system path.
-        let temp_dir = tempfile::Builder::new()
-            .prefix("rch-status-")
-            .tempdir_in("/tmp")
-            .expect("short socket tempdir");
+        // length limit, so keep this fixture under a short socket-safe base.
+        let temp_dir = rch_common::testing::short_socket_tempdir("rch-st-");
         let socket_path = temp_dir.path().join("custom-rch.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind custom socket");
 

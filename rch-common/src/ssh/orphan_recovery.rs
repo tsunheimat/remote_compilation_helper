@@ -429,11 +429,7 @@ mod tests {
 
     #[test]
     fn recovery_discovers_short_fallback_inside_the_same_private_base() {
-        let temp = tempfile::Builder::new()
-            .prefix("rch-r-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .unwrap();
+        let temp = crate::testing::short_socket_tempdir("rch-r-");
         let preferred = temp.path().join("long-worker-workspace-".repeat(5));
         let path = super::super::ssh_effective_control_directory(&preferred).unwrap();
         let control = super::super::create_ssh_control_directory(&preferred).unwrap();
@@ -458,11 +454,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_leaves_a_missing_private_root_uncreated() {
-        let temp = tempfile::Builder::new()
-            .prefix("rch-r-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .unwrap();
+        let temp = crate::testing::short_socket_tempdir("rch-r-");
         let missing = temp.path().join("missing");
         let path = super::super::ssh_effective_control_directory(&missing).unwrap();
         assert_eq!(path, missing);

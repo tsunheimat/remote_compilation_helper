@@ -1299,11 +1299,9 @@ async fn clean_overlay_subdirectory_real_git_archive_and_cargo_preserve_selected
     // ancestor of the selected root. rch points TMPDIR inside the project it
     // builds, and this repository has a `.cargo/config.toml`, so a default temp
     // dir fails every case with RCH-E413 when this test runs through rch.
-    let storage = tempfile::Builder::new()
-        .prefix("rch-clean-overlay-subdirectory-")
-        .tempdir_in("/tmp")
-        .unwrap()
-        .keep();
+    let storage_dir =
+        rch_common::testing::outside_workspace_tempdir("rch-clean-overlay-subdirectory-");
+    let storage = storage_dir.path().to_path_buf();
     let selected_root = storage.join("selected source");
     std::fs::create_dir(&selected_root).unwrap();
     tar::Archive::new(archive.reopen().unwrap())
@@ -7085,10 +7083,12 @@ async fn queued_selection_preconnect_failure_preserves_recovery() {
 #[tokio::test]
 async fn test_daemon_query_protocol() {
     // Create a mock daemon socket
-    let socket_path = format!("/tmp/rch_test_daemon_{}.sock", std::process::id());
-
-    // Clean up any existing socket
-    let _ = std::fs::remove_file(&socket_path);
+    let socket_dir = rch_common::testing::short_socket_tempdir("rch-dq-");
+    let socket_path = socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let listener = UnixListener::bind(&socket_path).expect("Failed to create test socket");
 
@@ -7188,8 +7188,12 @@ async fn test_daemon_query_protocol() {
 
 #[tokio::test]
 async fn test_daemon_query_sends_preferred_workers() {
-    let socket_path = format!("/tmp/rch_test_daemon_preferred_{}.sock", std::process::id());
-    let _ = std::fs::remove_file(&socket_path);
+    let socket_dir = rch_common::testing::short_socket_tempdir("rch-dq-");
+    let socket_path = socket_dir
+        .path()
+        .join("daemon_preferred.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let listener = UnixListener::bind(&socket_path).expect("Failed to create test socket");
 
@@ -7509,8 +7513,12 @@ async fn test_daemon_query_surfaces_unacknowledged_unrequested_worker_release() 
 
 #[tokio::test]
 async fn test_daemon_query_wait_parameters() {
-    let socket_path = format!("/tmp/rch_test_wait_{}.sock", std::process::id());
-    let _ = std::fs::remove_file(&socket_path);
+    let socket_dir = rch_common::testing::short_socket_tempdir("rch-dq-");
+    let socket_path = socket_dir
+        .path()
+        .join("wait.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let listener = UnixListener::bind(&socket_path).expect("Failed to create test socket");
     let expected_wait_timeout_secs = daemon_response_timeout_for(true, false, None, None)
@@ -7604,8 +7612,12 @@ async fn test_daemon_query_wait_parameters() {
 #[tokio::test]
 async fn test_daemon_query_url_encoding() {
     // Verify special characters in project name are encoded
-    let socket_path = format!("/tmp/rch_test_url_{}.sock", std::process::id());
-    let _ = std::fs::remove_file(&socket_path);
+    let socket_dir = rch_common::testing::short_socket_tempdir("rch-dq-");
+    let socket_path = socket_dir
+        .path()
+        .join("url.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let listener = UnixListener::bind(&socket_path).expect("Failed to create test socket");
 
@@ -10482,11 +10494,8 @@ fn test_worker_cache_preparation_survives_cargo_isolation_and_config_guards() {
     // of `source`. rch points TMPDIR inside the project it builds, and this
     // repository has a `.cargo/config.toml`, so a default temp dir fails the
     // guarded command with RCH-E413 when this test runs through rch.
-    let root = tempfile::Builder::new()
-        .prefix("rch-worker-cache-wrappers-")
-        .tempdir_in("/tmp")
-        .unwrap()
-        .keep();
+    let root_dir = rch_common::testing::outside_workspace_tempdir("rch-worker-cache-wrappers-");
+    let root = root_dir.path().to_path_buf();
     let bin = root.join("bin");
     let source = root.join("source");
     std::fs::create_dir(&bin).unwrap();
@@ -14690,10 +14699,7 @@ fn test_layer0_pack_respects_profile_settings_the_project_declares() {
         "CARGO_PROFILE_DEV_DEBUG",
         "CARGO_PROFILE_TEST_DEBUG",
     ];
-    let temp = tempfile::Builder::new()
-        .prefix("rch-layer0-profile-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let temp = rch_common::testing::outside_workspace_tempdir("rch-layer0-profile-");
     let root = temp.path();
     let member = root.join("crates/member");
     std::fs::create_dir_all(member.join(".cargo")).unwrap();

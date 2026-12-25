@@ -955,9 +955,12 @@ async fn test_exit_code_rustc_success() {
     );
 
     // Phase: Local baseline - compile valid.rs
+    let local_out_dir = rch_common::testing::test_tempdir("rch-e2e-rustc-valid-");
+    let local_out_bin = local_out_dir.path().join("rch_test_valid");
+    let local_out_bin_str = local_out_bin.to_string_lossy().into_owned();
     let local_exit_code = run_local_command(
         "rustc",
-        &["valid.rs", "-o", "/tmp/rch_test_valid"],
+        &["valid.rs", "-o", &local_out_bin_str],
         &fixture_dir,
     );
 
@@ -987,8 +990,8 @@ async fn test_exit_code_rustc_success() {
 
     // Phase: Remote execution
     let rustc_cmd = format!(
-        "cd {} && rustc valid.rs -o /tmp/rch_test_valid 2>&1",
-        remote_path
+        "cd {} && rustc valid.rs -o {}/rch_test_valid 2>&1",
+        remote_path, remote_path
     );
     let remote_result = client.execute(&rustc_cmd).await;
 
@@ -1029,8 +1032,7 @@ async fn test_exit_code_rustc_success() {
     assert_eq!(remote_exit_code, 0, "Remote rustc should succeed");
     assert!(codes_match, "Exit codes should match");
 
-    // Cleanup local temp file
-    let _ = std::fs::remove_file("/tmp/rch_test_valid");
+    // Local binary output lives in RAII `local_out_dir` (cleaned automatically on drop).
 
     // Cleanup remote
     if config.settings.cleanup_after_test {
@@ -1088,9 +1090,12 @@ async fn test_exit_code_rustc_error() {
     let remote_path = format!("{}/exit_code_rustc_error", config.settings.remote_work_dir);
 
     // Phase: Local baseline - compile broken.rs
+    let local_out_dir = rch_common::testing::test_tempdir("rch-e2e-rustc-broken-");
+    let local_out_bin = local_out_dir.path().join("rch_test_broken");
+    let local_out_bin_str = local_out_bin.to_string_lossy().into_owned();
     let local_exit_code = run_local_command(
         "rustc",
-        &["broken.rs", "-o", "/tmp/rch_test_broken"],
+        &["broken.rs", "-o", &local_out_bin_str],
         &fixture_dir,
     );
 
@@ -1120,8 +1125,8 @@ async fn test_exit_code_rustc_error() {
 
     // Phase: Remote execution
     let rustc_cmd = format!(
-        "cd {} && rustc broken.rs -o /tmp/rch_test_broken 2>&1",
-        remote_path
+        "cd {} && rustc broken.rs -o {}/rch_test_broken 2>&1",
+        remote_path, remote_path
     );
     let remote_result = client.execute(&rustc_cmd).await;
 

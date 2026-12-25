@@ -16,21 +16,14 @@ async fn run(command: &mut Command) -> std::process::Output {
 }
 
 async fn recover_partial_publication(ram_caller: bool) {
-    let root = tempfile::Builder::new()
-        .disable_cleanup(true)
-        .tempdir()
-        .unwrap()
-        .keep()
-        .canonicalize()
-        .unwrap();
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = root_dir.path().canonicalize().unwrap();
+    let mut _ram_caller_dir = None;
     let caller = if ram_caller {
-        tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir_in("/dev/shm")
-            .unwrap()
-            .keep()
-            .canonicalize()
-            .unwrap()
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        _ram_caller_dir = Some(dir);
+        path
     } else {
         let caller = root.join("caller");
         std::fs::create_dir(&caller).unwrap();
