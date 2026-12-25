@@ -201,45 +201,7 @@ fn daemon_worker_selector(
 /// Test-only RAII tempdir helpers honoring `$TMPDIR` and `SUN_LEN`.
 #[cfg(test)]
 pub(crate) mod test_temp {
-    use std::path::PathBuf;
-    use tempfile::TempDir;
-
-    /// Unix-domain-socket-safe RAII tempdir parameterized by the caller's exact
-    /// worst-case suffix length after `<base>/<prefix><6-rand>`.
-    pub(crate) fn short_socket_tempdir_for_suffix(
-        prefix: &str,
-        max_suffix_bytes: usize,
-    ) -> TempDir {
-        let sun_path_max: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
-        let max_base_len = sun_path_max.saturating_sub(1 + prefix.len() + 6 + max_suffix_bytes);
-        let candidates = [
-            Some(std::env::temp_dir()),
-            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-            Some(PathBuf::from("/var/tmp")),
-            Some(PathBuf::from("/tmp")),
-        ];
-        let parent = candidates
-            .into_iter()
-            .flatten()
-            .filter_map(|p| std::fs::canonicalize(p).ok())
-            .find(|p| p.is_dir() && p.as_os_str().len() <= max_base_len)
-            .unwrap_or_else(std::env::temp_dir);
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(prefix);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        builder
-            .tempdir_in(parent)
-            .expect("create short socket RAII tempdir")
-    }
-
-    /// Convenience wrapper for standard socket leaf names (<= 32 B suffix).
-    pub(crate) fn short_socket_tempdir(prefix: &str) -> TempDir {
-        short_socket_tempdir_for_suffix(prefix, 32)
-    }
+    pub(crate) use rch_common::testing::{short_socket_tempdir, short_socket_tempdir_for_suffix};
 }
 
 /// An isolated journal root so test contexts never inspect operator state.

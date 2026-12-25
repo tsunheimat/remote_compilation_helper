@@ -134,7 +134,8 @@ mod tests {
             output.stdout
         }
 
-        let root = tempfile::tempdir().unwrap().keep();
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path();
         let worker = root.join("worker project");
         let receiver = root.join("durable retrieval");
         std::fs::create_dir_all(&worker).unwrap();

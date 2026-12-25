@@ -20,6 +20,12 @@
 //! 5. **No file-proliferation suffixes:** Rejects `*V2.rs`, `*_improved.rs`,
 //!    `*_enhanced.rs`, `*_backup.rs`, etc. while preserving domain files such as
 //!    `publication_copy.rs`.
+//! 6. **Test tempdir & cleanup hygiene:** Rejects hardcoded `/tmp` & `/var/tmp`
+//!    tempdirs and direct `/tmp` filesystem/socket creation in test code (with
+//!    only the 2 semantic private-mount tests in `rch/src/transfer.rs` allowed),
+//!    forbids `.into_path()`, and enforces a shrink-only per-file ratchet on
+//!    legacy test `.keep()` / `.disable_cleanup(true)` sites (strictly 0 on all
+//!    cleaned files and any new file).
 
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -195,6 +201,118 @@ fn strip_rust_comments_and_literals(src: &str) -> String {
     out
 }
 
+/// Strip `//` line comments and nested `/* ... */` block comments while
+/// **preserving** string, raw-string, and char literals verbatim. Replaces each
+/// stripped comment byte 1-for-1 with an ASCII space (preserving `\n`) so byte
+/// offsets and line numbers remain identical to `src` and
+/// `strip_rust_comments_and_literals(src)`.
+fn strip_rust_comments_preserving_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        // Line comment: // ... \n
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            out.push(' ');
+            out.push(' ');
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+
+        // Nested block comment: /* ... */
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            out.push(' ');
+            out.push(' ');
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
+                } else if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else {
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Raw string literal: copy verbatim so comments inside raw strings stay intact.
+        if let Some((prefix_len, hashes)) = detect_raw_string_start(bytes, i) {
+            let start = i;
+            i += prefix_len;
+            while i < len {
+                if bytes[i] == b'"'
+                    && i + hashes < len
+                    && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+                {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+
+        // Normal string literal: copy verbatim.
+        if bytes[i] == b'"'
+            || ((bytes[i] == b'b' || bytes[i] == b'c')
+                && i + 1 < len
+                && bytes[i + 1] == b'"'
+                && (i == 0 || !is_ident_continue(bytes[i - 1])))
+        {
+            let start = i;
+            if bytes[i] != b'"' {
+                i += 1;
+            }
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                let ch = bytes[i];
+                i += 1;
+                if ch == b'"' {
+                    break;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+
+        // Char or byte-char literal: copy verbatim.
+        if let Some(span) = detect_char_literal_len(bytes, i) {
+            out.push_str(&src[i..i + span]);
+            i += span;
+            continue;
+        }
+
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -334,33 +452,137 @@ fn cfg_predicate_requires_test(predicate: &str) -> bool {
     false
 }
 
-/// Return true if `line` contains an outer `#[cfg(...)]` attribute whose
-/// predicate guarantees compilation only under `test`.
-fn line_has_cfg_test_only(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'#' {
-            let rest = &line[i + 1..];
-            let trimmed_bracket = rest.trim_start();
-            if let Some(after_bracket) = trimmed_bracket.strip_prefix('[') {
-                let after_ws = after_bracket.trim_start();
-                if let Some(after_cfg) = after_ws.strip_prefix("cfg") {
-                    let after_cfg_ws = after_cfg.trim_start();
-                    if after_cfg_ws.starts_with('(')
-                        && let Some(inner) = extract_balanced_parens(after_cfg_ws, 0)
-                    {
-                        let after_paren = after_cfg_ws[inner.len() + 2..].trim_start();
-                        if after_paren.starts_with(']') && cfg_predicate_requires_test(inner) {
-                            return true;
+/// Return true if an outer `#[cfg(...)]` attribute string guarantees
+/// compilation only under `test`.
+fn attr_is_cfg_test_only(attr: &str) -> bool {
+    let trimmed = attr.trim();
+    let Some(after_hash) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    let Some(after_bracket) = after_hash.trim_start().strip_prefix('[') else {
+        return false;
+    };
+    let Some(after_cfg) = after_bracket.trim_start().strip_prefix("cfg") else {
+        return false;
+    };
+    let after_cfg_ws = after_cfg.trim_start();
+    if after_cfg_ws.starts_with('(')
+        && let Some(inner) = extract_balanced_parens(after_cfg_ws, 0)
+    {
+        let after_paren = after_cfg_ws[inner.len() + 2..].trim_start();
+        if after_paren.starts_with(']') && cfg_predicate_requires_test(inner) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute a 0-indexed per-line boolean mask indicating which lines of
+/// `clean_src` (output of `strip_rust_comments_and_literals`) lie inside a
+/// single-line or multi-line `#[cfg(test)]` / `#[cfg(all(..., test, ...))]`
+/// item/module scope.
+fn cfg_test_scope_mask(clean_src: &str) -> Vec<bool> {
+    let lines: Vec<&str> = clean_src.lines().collect();
+    let mut mask = vec![false; lines.len()];
+    let mut brace_depth: usize = 0;
+    let mut test_scope_depths: Vec<usize> = Vec::new();
+    let mut pending_cfg_test = false;
+    let mut attr_buf: Option<(String, usize)> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut line_in_test = !test_scope_depths.is_empty() || pending_cfg_test;
+
+        while i < bytes.len() {
+            if let Some((ref mut buf, ref mut bracket_depth)) = attr_buf {
+                let ch = line[i..].chars().next().unwrap();
+                buf.push(ch);
+                match ch {
+                    '[' => *bracket_depth += 1,
+                    ']' => {
+                        *bracket_depth = bracket_depth.saturating_sub(1);
+                        if *bracket_depth == 0 {
+                            let completed = std::mem::take(buf);
+                            attr_buf = None;
+                            if attr_is_cfg_test_only(&completed) {
+                                pending_cfg_test = true;
+                                line_in_test = true;
+                            }
                         }
                     }
+                    _ => {}
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+
+            if bytes[i] == b'#' {
+                let rest = &line[i + 1..];
+                let ws_len = rest.len() - rest.trim_start().len();
+                if rest[ws_len..].starts_with('[') {
+                    let prefix_end = i + 1 + ws_len + 1;
+                    attr_buf = Some((line[i..prefix_end].to_owned(), 1));
+                    i = prefix_end;
+                    continue;
+                }
+            }
+
+            match bytes[i] {
+                b'{' => {
+                    brace_depth += 1;
+                    if pending_cfg_test {
+                        test_scope_depths.push(brace_depth);
+                        pending_cfg_test = false;
+                        line_in_test = true;
+                    }
+                    i += 1;
+                }
+                b'}' => {
+                    if test_scope_depths.last().copied() == Some(brace_depth) {
+                        test_scope_depths.pop();
+                    }
+                    brace_depth = brace_depth.saturating_sub(1);
+                    i += 1;
+                }
+                // Single-statement `#[cfg(test)] mod foo;` or `use ...;`
+                b';' if pending_cfg_test => {
+                    pending_cfg_test = false;
+                    i += 1;
+                }
+                _ => {
+                    let ch = line[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
                 }
             }
         }
-        i += 1;
+
+        if let Some((ref mut buf, _)) = attr_buf {
+            buf.push('\n');
+        }
+        mask[idx] = line_in_test || !test_scope_depths.is_empty() || pending_cfg_test;
     }
-    false
+
+    mask
+}
+
+fn is_dedicated_test_file(path_label: &str) -> bool {
+    path_label.starts_with("tests/")
+        || path_label.contains("/tests/")
+        || path_label.ends_with("/tests.rs")
+        || path_label.ends_with("_tests.rs")
+        || path_label.ends_with("_test.rs")
+        || path_label.ends_with("/test_data.rs")
+        || path_label.ends_with("/test_harness.rs")
+        || path_label.ends_with("/test_util.rs")
+}
+
+fn test_code_line_mask(path_label: &str, clean_src: &str) -> Vec<bool> {
+    if is_dedicated_test_file(path_label) {
+        vec![true; clean_src.lines().count()]
+    } else {
+        cfg_test_scope_mask(clean_src)
+    }
 }
 
 /// Detect any `#[allow(...unsafe_code...)]` or `unsafe` keyword outside
@@ -370,23 +592,12 @@ fn find_production_unsafe_violations(path_label: &str, src: &str) -> Vec<String>
     let allow_unsafe_re =
         Regex::new(r"#!?\[\s*allow\s*\([^]]*\bunsafe_code\b[^]]*\)\s*\]").unwrap();
     let unsafe_kw_re = Regex::new(r"\bunsafe\b").unwrap();
+    let in_test_mask = cfg_test_scope_mask(&clean);
 
     let mut violations = Vec::new();
-    let mut brace_depth: usize = 0;
-    let mut test_scope_depths: Vec<usize> = Vec::new();
-    // Set when `#[cfg(test)]` (or `#[cfg(all(..., test, ...))]`) is seen on an item before its `{` or `;`.
-    let mut pending_cfg_test = false;
-
     for (idx, line) in clean.lines().enumerate() {
         let lineno = idx + 1;
-        let in_test_before_line = !test_scope_depths.is_empty() || pending_cfg_test;
-
-        if line_has_cfg_test_only(line) {
-            pending_cfg_test = true;
-        }
-
-        let in_test = in_test_before_line || pending_cfg_test;
-        if !in_test {
+        if !in_test_mask.get(idx).copied().unwrap_or(false) {
             if allow_unsafe_re.is_match(line) {
                 violations.push(format!(
                     "{path_label}:{lineno}: `#[allow(unsafe_code)]` outside `#[cfg(test)]`"
@@ -396,29 +607,6 @@ fn find_production_unsafe_violations(path_label: &str, src: &str) -> Vec<String>
                 violations.push(format!(
                     "{path_label}:{lineno}: `unsafe` keyword outside `#[cfg(test)]`"
                 ));
-            }
-        }
-
-        for ch in line.chars() {
-            match ch {
-                '{' => {
-                    brace_depth += 1;
-                    if pending_cfg_test {
-                        test_scope_depths.push(brace_depth);
-                        pending_cfg_test = false;
-                    }
-                }
-                '}' => {
-                    if test_scope_depths.last().copied() == Some(brace_depth) {
-                        test_scope_depths.pop();
-                    }
-                    brace_depth = brace_depth.saturating_sub(1);
-                }
-                // Single-statement `#[cfg(test)] mod foo;` or `use ...;`
-                ';' if pending_cfg_test => {
-                    pending_cfg_test = false;
-                }
-                _ => {}
             }
         }
     }
@@ -1087,6 +1275,544 @@ fn no_file_proliferation_rust_filenames() {
 }
 
 // ============================================================================
+// 6. Test tempdir & cleanup hygiene guard (Rules 1-4)
+// ============================================================================
+
+/// Exact frozen allowlist for test-code `tempdir_in("/tmp")` calls that
+/// semantically test Linux `TmpMode::PrivateMount` hiding `/tmp`.
+/// Never add entries here; both tests must remain RAII (zero `.keep()`).
+const HARDCODED_TMP_TEST_ALLOWLIST: &[(&str, usize)] = &[("rch/src/transfer.rs", 2)];
+
+/// Shrink-only legacy ratchet for pre-existing test `.keep()` and
+/// `.disable_cleanup(true)` sites: `(path, max_test_keep, max_test_disable_cleanup)`.
+///
+/// Rules:
+/// - NEVER add a new file or raise any cap.
+/// - All files cleaned in Phase 4 (`ssh.rs`, `jobs.rs`, `api.rs`, `source_fidelity.rs`,
+///   `clean_overlay.rs`, `e2e_pipeline.rs`, `socket_startup.rs`, `worker_cache.rs`,
+///   `layer0_render.rs`, `recovery.rs`, `daemon_lifecycle.rs`, `command_tests.rs`,
+///   `materialization.rs`, etc.) are absent from this table -> strictly 0 allowed.
+/// - Removing leaks from a listed file must lower or remove its entry in the
+///   same commit (stale over-budget caps fail).
+const TEST_CLEANUP_LEAK_RATCHET: &[(&str, usize, usize)] = &[
+    ("rabs-asupersync/src/stream_drain.rs", 0, 2),
+    ("rabs-cli/src/cargo_worker.rs", 1, 0),
+    ("rabs-cli/tests/cache.rs", 1, 0),
+    ("rabs-cli/tests/cargo.rs", 2, 0),
+    ("rabs-sandbox/src/snapshot_capture.rs", 9, 0),
+    (
+        "rabs-sandbox/src/snapshot_capture/agent_state_tests.rs",
+        1,
+        0,
+    ),
+    (
+        "rabs-sandbox/src/snapshot_capture/cancellation_tests.rs",
+        5,
+        0,
+    ),
+    ("rabs-sandbox/tests/agent_state_capture.rs", 1, 0),
+    ("rabs-wkr/src/session/toolchain_pool/durable/tests.rs", 1, 0),
+    ("rabsd/src/coord/source_delivery/preparation/cargo.rs", 1, 0),
+    (
+        "rabsd/src/coord/source_delivery/toolchain/tests/prefix_tests.rs",
+        1,
+        0,
+    ),
+    ("rch-common/src/job_identity.rs", 0, 15),
+    ("rch-common/src/remote_compilation.rs", 1, 0),
+    ("rch-common/src/ssh.rs", 5, 0),
+    ("rch-common/src/stale_target_reap.rs", 11, 5),
+    ("rch-common/tests/control_deadlines.rs", 1, 0),
+    ("rch-common/tests/remote_process_escalation.rs", 0, 1),
+    ("rch-common/tests/remote_scoped_backpressure.rs", 1, 0),
+    ("rch-common/tests/remote_scoped_launch.rs", 0, 4),
+    ("rch-common/tests/source_sync_excludes.rs", 1, 0),
+    ("rch-common/tests/support/owned_protocol.rs", 0, 1),
+    ("rch-wkr/src/disk_supervisor/ledger.rs", 1, 0),
+    ("rch-wkr/src/disk_supervisor/mod.rs", 5, 0),
+    ("rch-wkr/src/scoped_launch.rs", 0, 1),
+    ("rch-wkr/src/source_claim_link.rs", 0, 1),
+    ("rch-wkr/src/source_control.rs", 1, 0),
+    ("rch-wkr/src/source_freshness.rs", 3, 0),
+    ("rch-wkr/src/source_pair.rs", 1, 0),
+    ("rch-wkr/src/source_release.rs", 0, 1),
+    ("rch-wkr/src/source_settlement.rs", 0, 1),
+    ("rch-wkr/src/source_upload.rs", 1, 0),
+    ("rch-wkr/src/source_verifier.rs", 0, 1),
+    ("rch-wkr/tests/control_capture.rs", 0, 1),
+    ("rch-wkr/tests/cpu_admission.rs", 1, 0),
+    ("rch-wkr/tests/disk_supervisor.rs", 1, 0),
+    ("rch-wkr/tests/git_archive_cache.rs", 1, 0),
+    ("rch-wkr/tests/native_launch_contract.rs", 0, 1),
+    ("rch-wkr/tests/scoped_launch.rs", 0, 10),
+    ("rch-wkr/tests/setsid.rs", 0, 2),
+    ("rch-wkr/tests/source_admission.rs", 0, 1),
+    ("rch-wkr/tests/source_claim_link.rs", 0, 1),
+    ("rch-wkr/tests/source_control.rs", 1, 0),
+    ("rch-wkr/tests/source_release.rs", 0, 1),
+    ("rch-wkr/tests/source_settlement.rs", 0, 1),
+    ("rch-wkr/tests/source_upload.rs", 1, 0),
+    ("rch-wkr/tests/source_verifier.rs", 0, 1),
+    ("rch-wkr/tests/staging_gc.rs", 1, 0),
+    ("rch/src/cache_gc.rs", 1, 1),
+    ("rch/src/commands/config.rs", 2, 0),
+    ("rch/src/commands/config_doctor.rs", 6, 0),
+    ("rch/src/commands/config_init.rs", 3, 0),
+    ("rch/src/commands/shim.rs", 3, 0),
+    ("rch/src/commands/status.rs", 1, 0),
+    ("rch/src/config.rs", 2, 0),
+    ("rch/src/guarded_exec.rs", 1, 1),
+    ("rch/src/hook.rs", 0, 1),
+    ("rch/src/hook/artifact_identity.rs", 2, 0),
+    ("rch/src/hook/artifact_patterns.rs", 2, 0),
+    ("rch/src/hook/artifact_patterns/build_system.rs", 2, 0),
+    ("rch/src/hook/artifact_patterns/direct_compiler.rs", 6, 0),
+    (
+        "rch/src/hook/artifact_patterns/direct_compiler/go_build.rs",
+        1,
+        0,
+    ),
+    ("rch/src/hook/cargo_target_dir.rs", 5, 0),
+    ("rch/src/hook/daemon_ipc.rs", 6, 0),
+    ("rch/src/hook/daemon_ipc/selection_safety_tests.rs", 5, 0),
+    ("rch/src/hook/dependency_closure.rs", 2, 0),
+    ("rch/src/hook/go_workspace.rs", 1, 0),
+    ("rch/src/hook/heartbeat_executor.rs", 1, 3),
+    ("rch/src/hook/node_workspace.rs", 1, 0),
+    ("rch/src/hook/progress_reporting.rs", 4, 0),
+    ("rch/src/hook/publication_baseline_tests.rs", 0, 23),
+    ("rch/src/hook/publication_copy.rs", 2, 2),
+    ("rch/src/hook/publication_copy_io_tests.rs", 1, 1),
+    ("rch/src/hook/publication_copy_range_tests.rs", 1, 1),
+    ("rch/src/hook/publication_kernel_copy.rs", 0, 3),
+    ("rch/src/hook/publication_runtime_tests.rs", 0, 1),
+    ("rch/src/hook/rabs_recorder.rs", 1, 0),
+    ("rch/src/hook/recovery_artifact_policy.rs", 1, 1),
+    ("rch/src/hook/recovery_completion.rs", 0, 1),
+    ("rch/src/hook/recovery_owner.rs", 2, 4),
+    ("rch/src/hook/repo_updater.rs", 4, 0),
+    ("rch/src/hook/repo_updater/status_probe.rs", 2, 0),
+    ("rch/src/hook/retrieval_recovery.rs", 18, 14),
+    ("rch/src/hook/semantic.rs", 1, 0),
+    ("rch/src/hook/shared_job.rs", 2, 0),
+    ("rch/src/hook/source_namespace.rs", 1, 0),
+    ("rch/src/hook/staged_inventory.rs", 1, 1),
+    ("rch/src/hook/tests.rs", 53, 5),
+    ("rch/src/hook/transfer_orchestration.rs", 7, 4),
+    ("rch/src/main.rs", 2, 0),
+    ("rch/src/state/primitives.rs", 1, 8),
+    ("rch/src/transfer.rs", 72, 1),
+    ("rch/src/transfer/node_prepare_tests.rs", 2, 1),
+    ("rch/src/transfer/retrieval_space_tests.rs", 1, 2),
+    ("rch/src/transfer/source_archive/tests.rs", 1, 0),
+    ("rch/src/transfer/source_archive/windows_paths.rs", 1, 0),
+    ("rch/src/ui/context.rs", 1, 0),
+    ("rch/tests/cli_link_policy.rs", 1, 0),
+    ("rch/tests/daemon_force_stop.rs", 0, 1),
+    ("rch/tests/git_archive_cache.rs", 1, 0),
+    ("rch/tests/invocation_replacement.rs", 1, 0),
+    ("rch/tests/node_prepare_paths.rs", 1, 0),
+    ("rch/tests/source_claim_inventory.rs", 1, 0),
+    ("rch/tests/source_lock_admission.rs", 0, 1),
+    ("rch/tests/source_namespace_control.rs", 0, 2),
+    ("rchd/src/cache_cleanup.rs", 8, 8),
+    ("rchd/src/cancellation.rs", 9, 4),
+    ("rchd/src/cancellation/batch.rs", 1, 0),
+    ("rchd/src/cleanup.rs", 1, 0),
+    ("rchd/src/lease_recovery.rs", 2, 3),
+    ("rchd/src/reload.rs", 5, 0),
+    ("rchd/src/self_test.rs", 1, 0),
+    ("rchd/src/stale_target_reap.rs", 1, 0),
+];
+
+#[derive(Debug, Default)]
+struct TestTempdirScanReport {
+    keep_lines: Vec<usize>,
+    disable_cleanup_lines: Vec<usize>,
+    into_path_lines: Vec<usize>,
+    hardcoded_tmp_tempdir_lines: Vec<usize>,
+    direct_tmp_fs_violations: Vec<String>,
+}
+
+fn build_line_starts(src: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn byte_offset_to_line_idx(line_starts: &[usize], offset: usize) -> usize {
+    line_starts
+        .partition_point(|&start| start <= offset)
+        .saturating_sub(1)
+}
+
+/// Extract the byte span `(inner_start, inner_end)` of the balanced
+/// parenthesized argument list starting at `open_paren` in `clean_no_lit`
+/// (which has string literals blanked so parens inside strings never confuse
+/// depth tracking). Because `clean_no_lit` and `clean_with_lit` are
+/// byte-aligned, the returned span slices `clean_with_lit` directly.
+fn balanced_paren_span(clean_no_lit: &str, open_paren: usize) -> Option<(usize, usize)> {
+    let inner = extract_balanced_parens(clean_no_lit, open_paren)?;
+    Some((open_paren + 1, open_paren + 1 + inner.len()))
+}
+
+/// Return the byte slice of the first top-level comma-separated argument in
+/// `clean_with_lit[inner_start..inner_end]`, finding comma depth in
+/// `clean_no_lit` so commas inside string literals are ignored.
+fn first_arg_slice<'a>(
+    clean_no_lit: &str,
+    clean_with_lit: &'a str,
+    inner_start: usize,
+    inner_end: usize,
+) -> &'a str {
+    let mut depth = 0usize;
+    for (rel, b) in clean_no_lit.as_bytes()[inner_start..inner_end]
+        .iter()
+        .enumerate()
+    {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return &clean_with_lit[inner_start..inner_start + rel],
+            _ => {}
+        }
+    }
+    &clean_with_lit[inner_start..inner_end]
+}
+
+struct TempdirHygienePatterns {
+    keep_re: Regex,
+    disable_cleanup_re: Regex,
+    into_path_re: Regex,
+    tempdir_call_re: Regex,
+    tmp_dir_lit_re: Regex,
+    tmp_only_lit_re: Regex,
+    direct_fs_call_re: Regex,
+    fs_write_re: Regex,
+    path_new_re: Regex,
+    dot_join_re: Regex,
+    format_call_re: Regex,
+    tmp_sock_fmt_re: Regex,
+}
+
+impl TempdirHygienePatterns {
+    fn new() -> Self {
+        Self {
+            keep_re: Regex::new(r"\.\s*keep\s*\(\s*\)").unwrap(),
+            disable_cleanup_re: Regex::new(r"\.\s*disable_cleanup\s*\(\s*true\s*\)").unwrap(),
+            into_path_re: Regex::new(r"\.\s*into_path\s*\(\s*\)").unwrap(),
+            tempdir_call_re: Regex::new(r"\b(?:tempdir_in|tempfile_in|new_in)\s*\(").unwrap(),
+            tmp_dir_lit_re: Regex::new(r#"["'](?:/tmp|/private/tmp|/var/tmp)(?:/|["'])"#).unwrap(),
+            tmp_only_lit_re: Regex::new(r#""/tmp(?:/|")"#).unwrap(),
+            direct_fs_call_re: Regex::new(
+                r"\b(?:UnixListener::bind|create_dir_all|create_dir|File::create)\s*\(",
+            )
+            .unwrap(),
+            fs_write_re: Regex::new(r"\bfs::write\s*\(").unwrap(),
+            path_new_re: Regex::new(r"\bPath::new\s*\(").unwrap(),
+            dot_join_re: Regex::new(r"^\s*\.\s*join\s*\(").unwrap(),
+            format_call_re: Regex::new(r"\bformat!\s*\(").unwrap(),
+            tmp_sock_fmt_re: Regex::new(r#""/tmp/[^"]*\.sock"#).unwrap(),
+        }
+    }
+
+    fn scan(&self, path_label: &str, src: &str) -> TestTempdirScanReport {
+        let clean_no_lit = strip_rust_comments_and_literals(src);
+        let clean_with_lit = strip_rust_comments_preserving_strings(src);
+        assert_eq!(
+            clean_no_lit.len(),
+            clean_with_lit.len(),
+            "scanner byte-alignment invariant violated on {path_label}"
+        );
+        let in_test = test_code_line_mask(path_label, &clean_no_lit);
+        let line_starts = build_line_starts(&clean_no_lit);
+        let mut report = TestTempdirScanReport::default();
+
+        // Rules 1 & 2: `.keep()`, `.disable_cleanup(true)`, `.into_path()` in test scopes.
+        for m in self.keep_re.find_iter(&clean_no_lit) {
+            let line_idx = byte_offset_to_line_idx(&line_starts, m.start());
+            if in_test.get(line_idx).copied().unwrap_or(false) {
+                report.keep_lines.push(line_idx + 1);
+            }
+        }
+        for m in self.disable_cleanup_re.find_iter(&clean_no_lit) {
+            let line_idx = byte_offset_to_line_idx(&line_starts, m.start());
+            if in_test.get(line_idx).copied().unwrap_or(false) {
+                report.disable_cleanup_lines.push(line_idx + 1);
+            }
+        }
+        for m in self.into_path_re.find_iter(&clean_no_lit) {
+            let line_idx = byte_offset_to_line_idx(&line_starts, m.start());
+            if in_test.get(line_idx).copied().unwrap_or(false) {
+                report.into_path_lines.push(line_idx + 1);
+            }
+        }
+
+        // Rule 3: Hardcoded `/tmp`, `/private/tmp`, `/var/tmp` in `tempdir_in`/`tempfile_in`/`NamedTempFile::new_in`.
+        for m in self.tempdir_call_re.find_iter(&clean_no_lit) {
+            let line_idx = byte_offset_to_line_idx(&line_starts, m.start());
+            if !in_test.get(line_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            // Only treat `new_in` as tempfile creation when prefixed by `NamedTempFile::`.
+            if m.as_str().starts_with("new_in") {
+                let before = clean_no_lit[..m.start()].trim_end();
+                if !before.ends_with("NamedTempFile::") {
+                    continue;
+                }
+            }
+            let open_paren = m.end() - 1;
+            if let Some((start, end)) = balanced_paren_span(&clean_no_lit, open_paren) {
+                let args = &clean_with_lit[start..end];
+                if self.tmp_dir_lit_re.is_match(args) {
+                    report.hardcoded_tmp_tempdir_lines.push(line_idx + 1);
+                }
+            }
+        }
+
+        // Rule 4a: `UnixListener::bind`, `create_dir`, `create_dir_all`, `File::create` with `"/tmp..."` in test code.
+        for m in self.direct_fs_call_re.find_iter(&clean_no_lit) {
+            let line_idx = byte_offset_to_line_idx(&line_starts, m.start());
+            if !in_test.get(line_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let open_paren = m.end() - 1;
+            if let Some((start, end)) = balanced_paren_span(&clean_no_lit, open_paren) {
+                let args = &clean_with_lit[start..end];
+                if self.tmp_only_lit_re.is_match(args) {
+                    report.direct_tmp_fs_violations.push(format!(
+                        "{path_label}:{}: hardcoded `/tmp` in `{}` (use RAII `rch_common::testing::temp` helper)",
+                        line_idx + 1,
+                        m.as_str().trim_end_matches('(').trim()
+                    ));
+                }
+            }
+        }
+
+        // Rule 4b: `fs::write` anchored strictly on its FIRST (path) argument so
+        // writing `b"/tmp/other.sock"` or `socket_path = "/tmp/x.sock"` as content never false-positives.
+        for m in self.fs_write_re.find_iter(&clean_no_lit) {
+            let line_idx = byte_offset_to_line_idx(&line_starts, m.start());
+            if !in_test.get(line_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let open_paren = m.end() - 1;
+            if let Some((start, end)) = balanced_paren_span(&clean_no_lit, open_paren) {
+                let first_arg = first_arg_slice(&clean_no_lit, &clean_with_lit, start, end);
+                if self.tmp_only_lit_re.is_match(first_arg) {
+                    report.direct_tmp_fs_violations.push(format!(
+                        "{path_label}:{}: hardcoded `/tmp` path in first argument of `fs::write`",
+                        line_idx + 1
+                    ));
+                }
+            }
+        }
+
+        // Rule 4c: `Path::new("/tmp").join(...)` in test code.
+        for m in self.path_new_re.find_iter(&clean_no_lit) {
+            let line_idx = byte_offset_to_line_idx(&line_starts, m.start());
+            if !in_test.get(line_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let open_paren = m.end() - 1;
+            if let Some((start, end)) = balanced_paren_span(&clean_no_lit, open_paren) {
+                let arg = clean_with_lit[start..end].trim();
+                let after_close = &clean_no_lit[end + 1..];
+                if arg == "\"/tmp\"" && self.dot_join_re.is_match(after_close) {
+                    report.direct_tmp_fs_violations.push(format!(
+                        "{path_label}:{}: hardcoded `Path::new(\"/tmp\").join(...)` in test code (use RAII tempdir helper)",
+                        line_idx + 1
+                    ));
+                }
+            }
+        }
+
+        // Rule 4d: `format!("/tmp/...sock", ...)` in test code.
+        for m in self.format_call_re.find_iter(&clean_no_lit) {
+            let line_idx = byte_offset_to_line_idx(&line_starts, m.start());
+            if !in_test.get(line_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let open_paren = m.end() - 1;
+            if let Some((start, end)) = balanced_paren_span(&clean_no_lit, open_paren) {
+                let first_arg = first_arg_slice(&clean_no_lit, &clean_with_lit, start, end);
+                if self.tmp_sock_fmt_re.is_match(first_arg) {
+                    report.direct_tmp_fs_violations.push(format!(
+                        "{path_label}:{}: hardcoded `/tmp/...sock` in `format!` (bind inside `short_socket_tempdir`)",
+                        line_idx + 1
+                    ));
+                }
+            }
+        }
+
+        report
+    }
+}
+
+fn check_report_tempdir_hygiene(
+    path_label: &str,
+    report: &TestTempdirScanReport,
+    hardcoded_tmp_cap: usize,
+    keep_cap: usize,
+    disable_cleanup_cap: usize,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    for line in &report.into_path_lines {
+        violations.push(format!(
+            "{path_label}:{line}: `.into_path()` forbidden in test code (use RAII `TempDir`)"
+        ));
+    }
+    if report.hardcoded_tmp_tempdir_lines.len() > hardcoded_tmp_cap {
+        violations.push(format!(
+            "{path_label}: found {} hardcoded `/tmp`/`/var/tmp` tempdir calls at lines {:?}, cap is {hardcoded_tmp_cap} (use `rch_common::testing::temp` / `rabsd::test_util` RAII helpers)",
+            report.hardcoded_tmp_tempdir_lines.len(),
+            report.hardcoded_tmp_tempdir_lines
+        ));
+    }
+    if report.keep_lines.len() > keep_cap {
+        violations.push(format!(
+            "{path_label}: found {} test `.keep()` calls at lines {:?}, ratchet cap is {keep_cap} (never add leaking test tempdirs)",
+            report.keep_lines.len(),
+            report.keep_lines
+        ));
+    }
+    if report.disable_cleanup_lines.len() > disable_cleanup_cap {
+        violations.push(format!(
+            "{path_label}: found {} test `.disable_cleanup(true)` calls at lines {:?}, ratchet cap is {disable_cleanup_cap} (never disable test tempdir cleanup)",
+            report.disable_cleanup_lines.len(),
+            report.disable_cleanup_lines
+        ));
+    }
+    violations.extend(report.direct_tmp_fs_violations.iter().cloned());
+    violations
+}
+
+fn check_file_tempdir_hygiene(
+    patterns: &TempdirHygienePatterns,
+    path_label: &str,
+    src: &str,
+    hardcoded_tmp_cap: usize,
+    keep_cap: usize,
+    disable_cleanup_cap: usize,
+) -> Vec<String> {
+    let report = patterns.scan(path_label, src);
+    check_report_tempdir_hygiene(
+        path_label,
+        &report,
+        hardcoded_tmp_cap,
+        keep_cap,
+        disable_cleanup_cap,
+    )
+}
+
+#[test]
+fn test_tempdir_and_cleanup_hygiene_guard() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    walk_files(
+        &root,
+        &root,
+        &[
+            ".git",
+            "target",
+            "vendor",
+            "node_modules",
+            ".beads",
+            ".rch-tmp",
+        ],
+        &mut files,
+    );
+    files.retain(|p| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        s.ends_with(".rs") && !s.starts_with("tests/true_e2e/fixtures/")
+    });
+    assert!(
+        files.len() >= 100,
+        "expected >= 100 workspace Rust files, found {}",
+        files.len()
+    );
+
+    let tmp_caps: BTreeMap<&str, usize> = HARDCODED_TMP_TEST_ALLOWLIST.iter().copied().collect();
+    let mut ratchet_caps: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for &(path, keep_cap, dc_cap) in TEST_CLEANUP_LEAK_RATCHET {
+        assert!(
+            ratchet_caps.insert(path, (keep_cap, dc_cap)).is_none(),
+            "duplicate TEST_CLEANUP_LEAK_RATCHET entry: {path}"
+        );
+        assert!(
+            keep_cap > 0 || dc_cap > 0,
+            "zero-cap TEST_CLEANUP_LEAK_RATCHET entry must be removed: {path}"
+        );
+    }
+
+    let patterns = TempdirHygienePatterns::new();
+    let mut violations = Vec::new();
+    let mut seen_ratchet = BTreeSet::new();
+    let mut seen_tmp_allow = BTreeSet::new();
+
+    for rel in &files {
+        let label = rel.to_string_lossy().replace('\\', "/");
+        if label == THIS_FILE {
+            continue;
+        }
+        let text = fs::read_to_string(root.join(rel)).unwrap();
+        let tmp_cap = tmp_caps.get(label.as_str()).copied().unwrap_or(0);
+        let (keep_cap, dc_cap) = ratchet_caps.get(label.as_str()).copied().unwrap_or((0, 0));
+
+        let report = patterns.scan(&label, &text);
+        violations.extend(check_report_tempdir_hygiene(
+            &label, &report, tmp_cap, keep_cap, dc_cap,
+        ));
+
+        if tmp_cap > 0 {
+            seen_tmp_allow.insert(label.clone());
+            if report.hardcoded_tmp_tempdir_lines.len() < tmp_cap {
+                violations.push(format!(
+                    "{label}: HARDCODED_TMP_TEST_ALLOWLIST cap ({tmp_cap}) exceeds observed count ({}); lower it",
+                    report.hardcoded_tmp_tempdir_lines.len()
+                ));
+            }
+        }
+        if keep_cap > 0 || dc_cap > 0 {
+            seen_ratchet.insert(label.clone());
+            if report.keep_lines.len() < keep_cap || report.disable_cleanup_lines.len() < dc_cap {
+                violations.push(format!(
+                    "{label}: TEST_CLEANUP_LEAK_RATCHET cap ({keep_cap}, {dc_cap}) exceeds observed ({}, {}); lower or remove entry",
+                    report.keep_lines.len(),
+                    report.disable_cleanup_lines.len()
+                ));
+            }
+        }
+    }
+
+    for &(path, _) in HARDCODED_TMP_TEST_ALLOWLIST {
+        if !seen_tmp_allow.contains(path) {
+            violations.push(format!(
+                "{path}: stale HARDCODED_TMP_TEST_ALLOWLIST entry (file not found)"
+            ));
+        }
+    }
+    for &(path, _, _) in TEST_CLEANUP_LEAK_RATCHET {
+        if !seen_ratchet.contains(path) {
+            violations.push(format!(
+                "{path}: stale TEST_CLEANUP_LEAK_RATCHET entry (file not found)"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Test tempdir & cleanup hygiene guard failed:\n  {}",
+        violations.join("\n  ")
+    );
+}
+
+// ============================================================================
 // Seeded-failure self-tests (prove every guard turns red on real regressions)
 // ============================================================================
 
@@ -1365,4 +2091,147 @@ fn self_test_file_proliferation_guard_rejects_v2_and_allows_domain_names() {
             "expected legitimate filename to pass: {ok}"
         );
     }
+}
+
+#[test]
+fn self_test_tempdir_hygiene_guard_rejects_leaks_and_hardcoded_tmp() {
+    let patterns = TempdirHygienePatterns::new();
+
+    // 1. Test `.keep()`, `.into_path()`, and `.disable_cleanup(true)` must fail
+    //    in both dedicated test files and single/multi-line #[cfg(test)] blocks.
+    let bad_integration = r#"
+#[test]
+fn leaky() {
+    let a = tempfile::tempdir().unwrap().keep();
+    let b = tempfile::tempdir().unwrap().into_path();
+    let c = tempfile::Builder::new().disable_cleanup(true).tempdir().unwrap();
+}
+"#;
+    let errs = check_file_tempdir_hygiene(
+        &patterns,
+        "rch/tests/synthetic.rs",
+        bad_integration,
+        0,
+        0,
+        0,
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("`.keep()`"))
+            && errs.iter().any(|e| e.contains("`.into_path()`"))
+            && errs.iter().any(|e| e.contains("`.disable_cleanup(true)`")),
+        "expected keep, into_path, and disable_cleanup violations: {errs:?}"
+    );
+
+    let bad_multiline_cfg = r#"
+#[cfg(all(
+    test,
+    any(
+        target_os = "linux",
+        target_vendor = "apple"
+    )
+))]
+mod tests {
+    #[test]
+    fn leaky_multiline() {
+        let _d = tempfile::Builder::new().disable_cleanup(true).tempdir().unwrap();
+    }
+}
+"#;
+    let errs = check_file_tempdir_hygiene(
+        &patterns,
+        "rch-common/src/synthetic.rs",
+        bad_multiline_cfg,
+        0,
+        0,
+        0,
+    );
+    assert_eq!(
+        errs.len(),
+        1,
+        "multi-line #[cfg(all(test, any(...)))] must be detected as test scope: {errs:?}"
+    );
+
+    // 2. Hardcoded `/tmp`, `/private/tmp`, `/var/tmp` in tempdir_in / tempfile_in / NamedTempFile::new_in.
+    let bad_tempdir_in = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bad_dirs() {
+        let _a = tempfile::tempdir_in("/tmp").unwrap();
+        let _b = tempfile::Builder::new().tempdir_in(std::fs::canonicalize("/tmp").unwrap()).unwrap();
+        let _c = tempfile::Builder::new().tempdir_in("/var/tmp").unwrap();
+        let _d = tempfile::Builder::new().tempdir_in(if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        }).unwrap();
+        let _e = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    }
+}
+"#;
+    let report = patterns.scan("rch/src/synthetic.rs", bad_tempdir_in);
+    assert_eq!(
+        report.hardcoded_tmp_tempdir_lines.len(),
+        5,
+        "expected all 5 hardcoded tempdir_in/new_in calls caught: {report:?}"
+    );
+
+    // 3. Direct `/tmp` filesystem/socket creation (Rule 4) must fail.
+    let bad_direct_fs = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bad_fs() {
+        let sock = format!("/tmp/rch_test_{}.sock", std::process::id());
+        let _l = UnixListener::bind("/tmp/direct.sock").unwrap();
+        let _d = Path::new("/tmp").join("leak-dir");
+        std::fs::create_dir_all("/tmp/direct-dir").unwrap();
+        std::fs::write("/tmp/direct-file", b"hello").unwrap();
+    }
+}
+"#;
+    let report = patterns.scan("rch/src/synthetic.rs", bad_direct_fs);
+    assert_eq!(
+        report.direct_tmp_fs_violations.len(),
+        5,
+        "expected all 5 Rule 4 violations caught: {report:?}"
+    );
+
+    // 4. Legitimate patterns MUST pass with zero false positives:
+    //    - production `.keep()` / `.disable_cleanup(true)` outside #[cfg(test)]
+    //    - comments and string literals mentioning forbidden patterns
+    //    - `fs::write(&target, b"/tmp/other.sock")` (content arg, NOT path arg!)
+    //    - `PathBuf::from("/tmp/project")`, `symlink("/tmp", &link)`, `tempdir_in("/dev/shm")`
+    //    - `TelemetryStorage::new_in_memory()` / non-NamedTempFile `Foo::new_in("/tmp")`
+    //    - standard RAII helpers (`short_socket_tempdir`, `outside_workspace_tempdir`, `test_tempdir`)
+    let ok_src = r##"
+pub fn production_persist(parent: &Path) -> std::io::Result<PathBuf> {
+    let dir = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir_in(parent)?;
+    Ok(dir.keep())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clean_tests() {
+        // tempfile::tempdir_in("/tmp").unwrap().keep();
+        let snippet = r#"builder.disable_cleanup(true).tempdir_in("/tmp"); Path::new("/tmp").join("x")"#;
+        let dir = rch_common::testing::short_socket_tempdir("rch-sk-");
+        let _w = rch_common::testing::outside_workspace_tempdir("rch-ws-");
+        let _shm = tempfile::tempdir_in("/dev/shm").unwrap();
+        let _p = PathBuf::from("/tmp/project");
+        let _s = std::os::unix::fs::symlink("/tmp", dir.path().join("link"));
+        std::fs::write(dir.path().join("ptr"), b"/tmp/other.sock").unwrap();
+        std::fs::write(dir.path().join("cfg.toml"), "[rabs]\nsocket_path = \"/tmp/x.sock\"\n").unwrap();
+        assert!(snippet.contains("/tmp"));
+    }
+}
+"##;
+    let errs = check_file_tempdir_hygiene(&patterns, "rch/src/clean_synthetic.rs", ok_src, 0, 0, 0);
+    assert!(
+        errs.is_empty(),
+        "legitimate production & test patterns must have zero false positives: {errs:?}"
+    );
 }

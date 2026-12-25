@@ -7285,14 +7285,12 @@ async fn test_daemon_query_sends_preferred_workers() {
 
 #[tokio::test]
 async fn test_daemon_query_releases_worker_outside_requested_set() {
-    let socket_path = format!(
-        "/tmp/rch_test_daemon_unrequested_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
     let _ = std::fs::remove_file(&socket_path);
     let listener = UnixListener::bind(&socket_path).expect("bind mock daemon socket");
     let socket_path_clone = socket_path.clone();
@@ -7396,14 +7394,12 @@ async fn test_daemon_query_releases_worker_outside_requested_set() {
 
 #[tokio::test]
 async fn test_daemon_query_surfaces_unacknowledged_unrequested_worker_release() {
-    let socket_path = format!(
-        "/tmp/rch_test_daemon_unrequested_release_failure_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
     let _ = std::fs::remove_file(&socket_path);
     let listener = UnixListener::bind(&socket_path).expect("bind mock daemon socket");
     let socket_path_clone = socket_path.clone();
@@ -7754,14 +7750,12 @@ async fn test_fail_open_on_config_error() {
 #[serial(mock_global)]
 async fn test_process_hook_remote_success_mocked() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_hook_success_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -7833,14 +7827,12 @@ async fn test_process_hook_remote_success_mocked() {
 #[serial(mock_global)]
 async fn test_force_local_allows_even_when_remote_available() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_hook_force_local_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -7900,14 +7892,12 @@ async fn test_force_local_allows_even_when_remote_available() {
 #[serial(mock_global)]
 async fn test_force_remote_bypasses_confidence_threshold() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_hook_force_remote_threshold_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -7987,14 +7977,12 @@ async fn test_process_hook_delegates_to_rch_exec() {
     // any remote operations itself. Sync failures (if any) would happen
     // in run_exec, not in process_hook.
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_hook_delegate_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     // Even with sync_failure mock config, the hook should succeed
     // because it doesn't do sync - it just delegates to rch exec
@@ -8040,14 +8028,12 @@ async fn test_process_hook_delegates_to_rch_exec() {
 #[serial(mock_global)]
 async fn test_process_hook_delegates_env_prefixed_cargo_command() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_hook_delegate_env_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -8098,14 +8084,12 @@ async fn test_process_hook_delegates_env_prefixed_cargo_command() {
 #[serial(mock_global)]
 async fn test_process_hook_remote_nonzero_exit_uses_transparent_interception() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_hook_exit_nonzero_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -8209,14 +8193,12 @@ fn test_worker_config_from_selected_worker() {
 #[tokio::test]
 async fn test_fallback_no_workers_configured() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_no_workers_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -8253,14 +8235,12 @@ async fn test_fallback_no_workers_configured() {
 #[tokio::test]
 async fn test_fallback_all_workers_unreachable() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_unreachable_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -8297,14 +8277,12 @@ async fn test_fallback_all_workers_unreachable() {
 #[tokio::test]
 async fn test_fallback_all_workers_busy() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_busy_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -8341,14 +8319,12 @@ async fn test_fallback_all_workers_busy() {
 #[tokio::test]
 async fn test_fallback_all_circuits_open() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_circuits_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -8385,14 +8361,12 @@ async fn test_fallback_all_circuits_open() {
 #[tokio::test]
 async fn test_fallback_selection_error() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_sel_err_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -8429,14 +8403,12 @@ async fn test_fallback_selection_error() {
 #[tokio::test]
 async fn test_fallback_daemon_error_response() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_daemon_err_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -8483,14 +8455,12 @@ async fn test_fallback_daemon_error_response() {
 #[tokio::test]
 async fn test_fallback_daemon_malformed_json() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_malformed_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -8537,14 +8507,12 @@ async fn test_fallback_daemon_malformed_json() {
 async fn test_fallback_daemon_connection_reset() {
     let _lock = test_lock().lock().await;
     // ubs:ignore — unique test socket filename, not an authentication token.
-    let socket_path = format!(
-        "/tmp/rch_test_reset_{}_{}.sock",
-        std::process::id(), // ubs:ignore — test filename collision avoidance only.
-        std::time::SystemTime::now() // ubs:ignore — test filename collision avoidance only.
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -14438,14 +14406,12 @@ async fn test_execute_remote_compilation_syncs_custom_cargo_target_dir_artifacts
     let _lock = test_lock().lock().await;
     let _guard = test_guard!();
 
-    let socket_path = format!(
-        "/tmp/rch_test_custom_target_artifacts_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock should be after epoch")
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -14566,14 +14532,12 @@ async fn test_execute_remote_compilation_syncs_custom_cargo_target_dir_artifacts
 async fn test_terminal_source_sync_failure_never_launches_remote_cargo() {
     let _lock = test_lock().lock().await;
     let _guard = test_guard!();
-    let socket_path = format!(
-        "/tmp/rch_test_pre_cargo_sync_failure_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock should be after epoch")
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
     let rsync_config = MockRsyncConfig {
         fail_sync_attempts: 3,
         ..MockRsyncConfig::success()
@@ -14767,14 +14731,12 @@ fn test_layer0_pack_respects_profile_settings_the_project_declares() {
 async fn test_layer0_pack_reaches_the_executed_remote_command() {
     let _lock = test_lock().lock().await;
     let _guard = test_guard!();
-    let socket_path = format!(
-        "/tmp/rch_test_layer0_exec_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock should be after epoch")
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
     let _overrides = TestOverridesGuard::set(
         &socket_path,
         MockConfig::default(),
@@ -14886,14 +14848,12 @@ async fn test_artifact_sync_failure_fails_an_artifact_producing_build() {
     let _lock = test_lock().lock().await;
     let _guard = test_guard!();
 
-    let socket_path = format!(
-        "/tmp/rch_test_artifact_fail_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock should be after epoch")
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     // Mock SSH succeeds (remote compile exit 0) but rsync artifact retrieval
     // ALWAYS fails — exactly the silent-footgun scenario.
@@ -15329,14 +15289,12 @@ async fn test_cargo_test_with_args_delegates_correctly() {
 #[serial(mock_global)]
 async fn test_cargo_test_remote_build_failure() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_cargo_test_build_fail_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     // Configure mock for build failure (exit 1)
     let _overrides = TestOverridesGuard::set(
@@ -15400,14 +15358,12 @@ async fn test_cargo_test_remote_build_failure() {
 #[serial(mock_global)]
 async fn test_cargo_test_with_filter() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_cargo_test_filter_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -15466,14 +15422,12 @@ async fn test_cargo_test_with_filter() {
 #[serial(mock_global)]
 async fn test_cargo_test_with_test_threads() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_cargo_test_threads_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _overrides = TestOverridesGuard::set(
         &socket_path,
@@ -15532,14 +15486,12 @@ async fn test_cargo_test_with_test_threads() {
 #[serial(mock_global)]
 async fn test_cargo_test_signal_killed() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_cargo_test_signal_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     // Configure mock for OOM kill (exit 137 = 128 + 9 = SIGKILL)
     let _overrides = TestOverridesGuard::set(
@@ -15602,14 +15554,12 @@ async fn test_cargo_test_signal_killed() {
 #[serial(mock_global)]
 async fn test_cargo_test_signal_killed_with_toolchain_path_does_not_fallback_local() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_cargo_test_signal_toolchain_path_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let stderr = "error: could not compile `serde` (lib)\nCaused by:\n  process didn't exit successfully: `/home/ubuntu/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/bin/rustc --crate-name serde ...` (signal: 9, SIGKILL: kill)\n";
 
@@ -15668,14 +15618,12 @@ async fn test_cargo_test_signal_killed_with_toolchain_path_does_not_fallback_loc
 #[serial(mock_global)]
 async fn test_cargo_test_toolchain_fallback() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_cargo_test_toolchain_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     // Configure mock for toolchain failure - should allow local fallback
     let _overrides = TestOverridesGuard::set(
@@ -17013,14 +16961,12 @@ async fn test_daemon_query_connect_timeout_fail_open() {
     //
     // We simulate this by creating a socket that accepts but never responds.
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_connect_timeout_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     // Clean up any existing socket
     let _ = std::fs::remove_file(&socket_path);
@@ -17074,14 +17020,12 @@ async fn test_daemon_query_connect_timeout_fail_open() {
 #[tokio::test]
 async fn test_process_hook_timeout_fail_open() {
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_process_timeout_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     // Create test config with our socket
     let _overrides = TestOverridesGuard::set(
@@ -17129,14 +17073,12 @@ async fn test_process_hook_timeout_fail_open() {
 async fn test_daemon_query_partial_response_timeout() {
     // Test behavior when daemon sends partial response and then hangs
     let _lock = test_lock().lock().await;
-    let socket_path = format!(
-        "/tmp/rch_test_partial_timeout_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let _socket_dir = rch_common::testing::short_socket_tempdir("rch-ht-");
+    let socket_path = _socket_dir
+        .path()
+        .join("daemon.sock")
+        .to_string_lossy()
+        .into_owned();
 
     let _ = std::fs::remove_file(&socket_path);
     let listener = UnixListener::bind(&socket_path).expect("bind");
