@@ -263,3 +263,42 @@ To check the coordinator itself on agent-test, run
 `bash scripts/tests/rch-fleet-coordinator.sh scripts/rch-fleet.sh`. It uses
 an isolated namespace and simulated maintenance channels to exercise the order,
 timing and failure paths. It never contacts production controllers.
+
+## Agent instructions deployed on 2026-12-22
+
+The [agent guide](RCH.md) was installed alongside the instruction file in
+each profile below. Paths are relative to the account's home directory.
+Both controllers were running product revision
+`8cb130bed3e83d2cd2516c1fd165edddfc6c4408`.
+
+| Controller | Account | Codex | Claude Code |
+| --- | --- | --- | --- |
+| u25-code1 | root | `.codex`, `.codex/profiles/ios-acc1` | `.claude`, `.claude-cc` |
+| u25-code1 | matthew | `.codex` | `.claude`, `.claude-cc` |
+| u25-claude1 | matthew | `.codex`, `.codex/profiles/hermes-codex` | `.claude`, `.claude-ds`, `.claude-hermes` |
+
+Codex `AGENTS.md` explicitly requests reading the absolute guide path before
+workloads. Claude Code `CLAUDE.md` imports `@RCH.md`. The Hermes Codex and
+Claude runtime templates also retain their references. Install the guide
+separately when provisioning a profile or updating the text.
+
+All 12 accounts/profile combinations had exactly one reference and a readable
+775-byte file matching SHA-256
+`29ffe45e6903a31f863cb1528967bf92a973b8da9312b832ba32b5ba67c7f3a9`.
+Existing RTK instructions were preserved. This records file placement only.
+Verify agent behavior in fresh sessions and check worker receipts separately.
+No hook, shim, service or binary changed during this instruction rollout.
+
+### 2026-12-22 HKT follow-up, SSH and toolchain guidance
+
+The revised [guide](RCH.md) replaces the original in all 12 profiles above.
+Each account could read its 811-byte copy with exactly one entry point reference.
+The revised SHA-256 is
+`711ebd7b48f8026b791e14312d61406e30f871f67a0dd38a093ef9152f202d10`.
+
+Use `ssh agent-test` for inspection or authorized maintenance.
+Changes to shared environments require explicit user authorization.
+Verify the effective toolchain through an RCH job. On code1 both RCH accounts
+use worker IP `10.0.30.22`. Only root has an SSH alias for `agent-test`.
+Matthew has no user SSH config and system hostname resolution returned no
+address. This update changed no SSH settings or toolchains.
